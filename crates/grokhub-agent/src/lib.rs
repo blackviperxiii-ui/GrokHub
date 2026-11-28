@@ -223,6 +223,9 @@ pub use subagent::{
     answer_peer, drain_side_events, peer_unanswered, requeue_side_events, steer_task, PeerTurn,
     SideEvent,
 };
+pub use subagent_policy::{
+    enforce_explore_readonly, explore_model_for, explore_tool_set, EXPLORE_MODEL_KEY, EXPLORE_TOOLS,
+};
 pub use tasks::{
     drain_task_changes, forget_session, halt_all_sessions, halt_session, halt_tree, hub_for,
     link_child, session_is_live, set_task_watch, watch_cancel, TaskPeek, TaskProgress, TaskRow,
