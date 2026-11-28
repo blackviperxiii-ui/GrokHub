@@ -1376,6 +1376,10 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     if let Some(why) = browser::navigate_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
     }
+    let cb_key = format!("mcp:{}", rec.server);
+    if let Err(err) = crate::circuit_breaker::global().check(&cb_key) {
+        return ToolOutput::err(err.to_string());
+    }
     let slots = slots_now();
     let Some(slot) = slots.get(&rec.server).cloned() else {
         return ToolOutput::err(format!("MCP server `{}` stopped", rec.server));
@@ -1446,8 +1450,12 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         Err(err) => Err(err),
     };
     match result {
-        Ok((text, true, _)) => fenced_error(&text),
+        Ok((text, true, _)) => {
+            crate::circuit_breaker::global().record_success(&cb_key);
+            fenced_error(&text)
+        }
         Ok((text, false, raw)) => {
+            crate::circuit_breaker::global().record_success(&cb_key);
             let mut out = ToolOutput::ok(fence::fence("mcp", &text));
             if let Some(ui) = &rec.ui {
                 let wait = timeout.min(std::time::Duration::from_secs(15));
@@ -1470,6 +1478,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
             out
         }
         Err(err) => {
+            crate::circuit_breaker::global().record_failure(&cb_key);
             drop(conn);
             // An expired sign-in: the next use reconnects, refreshing the token.
             // Checked on the raw text, before it is fenced.

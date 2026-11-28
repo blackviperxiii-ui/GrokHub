@@ -166,6 +166,10 @@ impl HttpLocalRuntime {
         if !self.loopback_ok() {
             return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
         }
+        let cb_key = format!("local:{}", self.base_url);
+        crate::circuit_breaker::global()
+            .check(&cb_key)
+            .map_err(|e| e.to_string())?;
         super::local_sidecar::touch_global();
         let mut body = chat_body(&self.model, messages, stream, &self.effort(effort));
         super::local_repeat::apply_sample(&mut body, &self.sample_key());
@@ -175,12 +179,25 @@ impl HttpLocalRuntime {
         if let Some(lean) = lean {
             lean.apply(&mut body);
         }
-        Self::agent()
+        let sent = Self::agent()
             .post(&format!("{}/v1/chat/completions", self.base_url))
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(request_failed)
+            .send_json(body);
+        match sent {
+            Ok(resp) if resp.status() >= 500 => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+                Ok(resp)
+            }
+            Ok(resp) => {
+                crate::circuit_breaker::global().record_success(&cb_key);
+                Ok(resp)
+            }
+            Err(err) => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+                Err(request_failed(err))
+            }
+        }
     }
 
     fn chat_once(

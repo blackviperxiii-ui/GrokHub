@@ -253,6 +253,9 @@ pub enum LoopEvent {
     },
 }
 
+/// Maximum pending mid-turn steering interjections buffered per turn.
+pub const MAX_STEER_QUEUE: usize = 32;
+
 #[derive(Clone)]
 pub struct SteerQueue {
     inner: Arc<Mutex<VecDeque<String>>>,
@@ -266,14 +269,34 @@ impl SteerQueue {
     }
 
     pub fn push(&self, text: impl Into<String>) {
+        let _ = self.try_push(text);
+    }
+
+    /// Enqueue a non-empty steering interjection, bounded by [`MAX_STEER_QUEUE`].
+    /// Returns `false` if `text` is blank; drops the oldest queued item if full.
+    pub fn try_push(&self, text: impl Into<String>) -> bool {
         let text = text.into();
-        if text.trim().is_empty() {
-            return;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
         }
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_STEER_QUEUE {
+            queue.pop_front();
+        }
+        queue.push_back(trimmed.to_string());
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back(text);
+            .is_empty()
     }
 
     pub fn drain(&self) -> Vec<String> {
@@ -10163,6 +10186,100 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let output_at = second.find("FunctionCallOutput").expect(&second);
         let steer_at = second.find("please look again").expect(&second);
         assert!(output_at < steer_at, "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_turn_interjection_queue_delivers_in_order_without_aborting_turn() {
+        let dir = workspace("mid-turn-interject");
+        std::fs::write(dir.join("note.txt"), "context-kept").unwrap();
+        let steer = SteerQueue::new();
+        assert!(!steer.try_push("   "));
+        assert!(steer.is_empty());
+
+        struct MultiSteerClient {
+            turns: Mutex<Vec<ScriptTurn>>,
+            seen: Mutex<Vec<Vec<InputItem>>>,
+            steer: SteerQueue,
+            pushed: std::sync::atomic::AtomicBool,
+        }
+        impl ModelClient for MultiSteerClient {
+            fn stream(
+                &self,
+                req: &ResponsesRequest,
+                _cancel: &CancelToken,
+                sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<crate::TurnOutput, ClientError> {
+                self.seen.lock().unwrap().push(req.input.clone());
+                let turn = {
+                    let mut q = self.turns.lock().unwrap();
+                    if q.is_empty() {
+                        ScriptTurn::text("done")
+                    } else {
+                        q.remove(0)
+                    }
+                };
+                if !self.pushed.swap(true, Ordering::SeqCst) {
+                    assert!(self.steer.try_push("  first steering note "));
+                    assert!(self.steer.try_push("second steering note"));
+                    assert_eq!(self.steer.len(), 2);
+                }
+                if !turn.text.is_empty() {
+                    sink(StreamEvent::TextDelta(turn.text.clone()));
+                }
+                Ok(crate::TurnOutput {
+                    text: turn.text,
+                    calls: turn.calls,
+                    usage: turn.usage,
+                    truncated: turn.truncated,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let client = MultiSteerClient {
+            turns: Mutex::new(vec![
+                ScriptTurn {
+                    text: String::new(),
+                    calls: vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                    usage: Usage::default(),
+                    truncated: false,
+                },
+                ScriptTurn::text("done with both notes"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            steer: steer.clone(),
+            pushed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let (out, history, _events) =
+            run_with(&client, &dir, 4, &CancelToken::new(), &steer, &NeverHalt);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(steer.is_empty());
+
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second = format!("{:?}", seen[1]);
+        let tool_out = second.find("context-kept").expect(&second);
+        let first_note = second.find("first steering note").expect(&second);
+        let second_note = second.find("second steering note").expect(&second);
+        assert!(tool_out < first_note, "{second}");
+        assert!(first_note < second_note, "{second}");
+        let hist_blob = format!("{history:?}");
+        assert!(hist_blob.contains("done with both notes"), "{hist_blob}");
+
+        // Bounded queue caps at MAX_STEER_QUEUE by dropping oldest.
+        let bounded = SteerQueue::new();
+        for i in 0..(MAX_STEER_QUEUE + 3) {
+            assert!(bounded.try_push(format!("msg-{i}")));
+        }
+        let drained = bounded.drain();
+        assert_eq!(drained.len(), MAX_STEER_QUEUE);
+        assert_eq!(drained[0], "msg-3");
+        assert_eq!(
+            drained[MAX_STEER_QUEUE - 1],
+            format!("msg-{}", MAX_STEER_QUEUE + 2)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
