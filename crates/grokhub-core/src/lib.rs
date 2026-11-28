@@ -128,6 +128,7 @@ pub mod imagine_auth;
 pub mod imagine_pick;
 pub use grokhub_proto::inhabit;
 pub mod ask_offers;
+pub mod board_watch;
 /// The conversation core under every personality.
 pub mod conversation;
 pub mod day_brief;
@@ -340,6 +341,15 @@ pub use autonomy::{
     host_step_autorun, should_anticipate, HostAuto, LearnMode, Policy, SkillFollow, SkillWrite,
 };
 pub use bg_task::{bg_result_body, bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
+pub use board_watch::{
+    activities as board_watch_activities, exercise_contract, load_config as load_board_watch,
+    queue_write as queue_board_write, release_lease as release_board_lease,
+    save_config as save_board_watch, tick as tick_board_watch, try_acquire as try_board_lease,
+    wait_after as board_watch_wait, watcher_id as board_watcher_id, BoardProvider, BoardState,
+    ClaimProof, ProjectBoard, Registry as BoardRegistry, StartOrder, StartPermission,
+    Tick as BoardTick, WatchConfig as BoardWatchConfig, CONFIG_FILE as BOARD_WATCH_CONFIG,
+    DEFAULT_POLL_MS as BOARD_WATCH_POLL_MS, STATE_FILE as BOARD_WATCH_STATE,
+};
 pub use browser::{
     browser_windshield_line, cdp_activate_payload, cdp_new_tab_path, cdp_page_close_payload,
     cdp_page_focus_payload, format_tab_list, match_browser_tabs, parse_cdp_targets,

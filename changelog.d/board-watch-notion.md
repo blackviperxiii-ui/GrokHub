@@ -1,0 +1,1 @@
+- Code tab can watch a Notion board for cards assigned to it, claim one at a time, and open a Code session. The switch defaults off.

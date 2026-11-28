@@ -3,6 +3,7 @@
 mod agent_message;
 mod auto_review;
 pub mod batch;
+pub mod board_notion;
 pub mod brain;
 mod builtin_skills;
 pub mod cache_watch;
