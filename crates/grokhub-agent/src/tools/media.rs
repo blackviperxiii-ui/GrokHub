@@ -368,7 +368,16 @@ fn image_generate_schema() -> Value {
                 "resolution": {"type": "string", "description": "1k or 2k. Default 1k."},
                 "aspect_ratio": {"type": "string"},
                 "quality": {"type": "string", "description": "auto, low, or medium."},
-                "model": {"type": "string"}
+                "model": {"type": "string"},
+                "file_id": {"type": "string", "description": "Optional Files API file_id input."},
+                "storage_options": {
+                    "type": "object",
+                    "properties": {
+                        "ttl_seconds": {"type": "integer"},
+                        "persist": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                }
             },
             "required": ["prompt"],
             "additionalProperties": false
@@ -387,11 +396,23 @@ fn image_edit_schema() -> Value {
                 "prompt": {"type": "string"},
                 "image": {"type": "string", "description": "Source image URL."},
                 "images": {"type": "array", "items": {"type": "string"}, "description": "One to three source URLs."},
+                "file_id": {"type": "string", "description": "Source Files API file_id."},
+                "file_ids": {"type": "array", "items": {"type": "string"}, "description": "One to three source Files API file_ids."},
                 "mask": {"type": "string"},
+                "mask_file_id": {"type": "string", "description": "Optional mask Files API file_id."},
                 "n": {"type": "integer"},
                 "resolution": {"type": "string"},
                 "aspect_ratio": {"type": "string"},
-                "model": {"type": "string"}
+                "quality": {"type": "string", "description": "auto, low, or medium."},
+                "model": {"type": "string"},
+                "storage_options": {
+                    "type": "object",
+                    "properties": {
+                        "ttl_seconds": {"type": "integer"},
+                        "persist": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                }
             },
             "required": ["prompt"],
             "additionalProperties": false
@@ -403,7 +424,7 @@ fn video_generate_schema() -> Value {
     json!({
         "type": "function",
         "name": "video_generate",
-        "description": "Text-to-video, or image-to-video when image is set. duration is 1 to 15 seconds. resolution is 480p, 720p, or 1080p. Spends credits and is not read-only.",
+        "description": "Text-to-video, or image-to-video when image or image_file_id is set. duration is 1 to 15 seconds. resolution is 480p, 720p, or 1080p. Spends credits and is not read-only.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -412,8 +433,44 @@ fn video_generate_schema() -> Value {
                 "resolution": {"type": "string"},
                 "aspect_ratio": {"type": "string"},
                 "image": {"type": "string", "description": "When set, the call is image-to-video."},
+                "image_file_id": {"type": "string", "description": "Source image Files API file_id."},
+                "last_frame_url": {"type": "string"},
+                "last_frame_file_id": {"type": "string"},
+                "keyframes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "timestamp": {"type": "number"},
+                            "image_url": {"type": "string"},
+                            "file_id": {"type": "string"}
+                        },
+                        "required": ["timestamp"],
+                        "additionalProperties": false
+                    },
+                    "description": "Up to 4 keyframes with timestamp and image_url or file_id."
+                },
+                "reference_audios": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "file_id": {"type": "string"}
+                        },
+                        "additionalProperties": false
+                    }
+                },
                 "generate_audio": {"type": "boolean"},
-                "model": {"type": "string"}
+                "model": {"type": "string"},
+                "storage_options": {
+                    "type": "object",
+                    "properties": {
+                        "ttl_seconds": {"type": "integer"},
+                        "persist": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                }
             },
             "required": ["prompt"],
             "additionalProperties": false
@@ -431,9 +488,18 @@ fn video_edit_schema() -> Value {
             "properties": {
                 "prompt": {"type": "string"},
                 "video": {"type": "string"},
-                "model": {"type": "string"}
+                "video_file_id": {"type": "string", "description": "Source video Files API file_id."},
+                "model": {"type": "string"},
+                "storage_options": {
+                    "type": "object",
+                    "properties": {
+                        "ttl_seconds": {"type": "integer"},
+                        "persist": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                }
             },
-            "required": ["prompt", "video"],
+            "required": ["prompt"],
             "additionalProperties": false
         }
     })
@@ -449,10 +515,19 @@ fn video_extend_schema() -> Value {
             "properties": {
                 "prompt": {"type": "string"},
                 "video": {"type": "string"},
+                "video_file_id": {"type": "string", "description": "Source video Files API file_id."},
                 "duration": {"type": "integer"},
-                "model": {"type": "string"}
+                "model": {"type": "string"},
+                "storage_options": {
+                    "type": "object",
+                    "properties": {
+                        "ttl_seconds": {"type": "integer"},
+                        "persist": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                }
             },
-            "required": ["prompt", "video"],
+            "required": ["prompt"],
             "additionalProperties": false
         }
     })
@@ -758,17 +833,22 @@ fn image_generate(args: &Value) -> Result<MediaCall, String> {
     let resolution = image_resolution(args)?;
     let aspect = aspect_of(args)?;
     let quality = image_quality(args)?;
+    let file_id = optional_str(args, "file_id");
+    let storage_options = storage_options_of(args)?;
+    let body = grokhub_core::imagine_generation_req_body(&grokhub_core::ImageGenerationReq {
+        prompt: &prompt,
+        model: &model,
+        n,
+        resolution: &resolution,
+        aspect: &aspect,
+        quality: &quality,
+        response_format: "url",
+        file_id: file_id.as_deref(),
+        storage_options,
+    });
     Ok(MediaCall {
         path: "images/generations",
-        body: grokhub_core::imagine_generation_body(
-            &prompt,
-            &model,
-            n,
-            &resolution,
-            &aspect,
-            &quality,
-            "url",
-        ),
+        body,
         poll: false,
         mask_fallback: None,
     })
@@ -777,29 +857,44 @@ fn image_generate(args: &Value) -> Result<MediaCall, String> {
 fn image_edit(args: &Value) -> Result<MediaCall, String> {
     let prompt = prompt_of(args)?;
     let model = model_of(args);
-    let sources = image_sources(args)?;
+    let sources = image_source_refs(args)?;
     let n = image_n(args)?;
     let resolution = image_resolution(args)?;
     let aspect = aspect_of(args)?;
-    let mask = optional_str(args, "mask");
-    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let mask_ref = mask.as_deref();
-    let body = grokhub_core::imagine_edit_body(
-        &prompt,
-        &model,
-        &refs,
-        mask_ref,
+    let quality = image_quality(args)?;
+    let mask_url = optional_str(args, "mask");
+    let mask_file_id = optional_str(args, "mask_file_id");
+    let storage_options = storage_options_of(args)?;
+    let mask = if mask_file_id.is_some() || mask_url.is_some() {
+        Some(grokhub_core::MediaSourceRef {
+            url: mask_url.clone(),
+            file_id: mask_file_id.clone(),
+        })
+    } else {
+        None
+    };
+    let body = grokhub_core::imagine_edit_req_body(&grokhub_core::ImageEditReq {
+        prompt: &prompt,
+        model: &model,
+        sources: &sources,
+        mask,
         n,
-        &resolution,
-        &aspect,
-        "url",
-    );
-    let mask_fallback = if mask_ref.is_some_and(|item| !item.is_empty()) {
+        resolution: &resolution,
+        aspect: &aspect,
+        quality: &quality,
+        response_format: "url",
+        storage_options,
+    });
+    let mask_fallback = if mask_file_id.is_none()
+        && mask_url.as_deref().is_some_and(|item| !item.is_empty())
+        && sources.iter().all(|s| s.file_id.is_none())
+    {
+        let refs: Vec<&str> = sources.iter().filter_map(|s| s.url.as_deref()).collect();
         Some(grokhub_core::imagine_edit_mask_fallback(
             &prompt,
             &model,
             &refs,
-            mask_ref,
+            mask_url.as_deref(),
             n,
             &resolution,
             &aspect,
@@ -824,91 +919,104 @@ fn video_generate(args: &Value) -> Result<MediaCall, String> {
     let aspect = aspect_of(args)?;
     let generate_audio = audio_flag(args)?;
     let image = optional_str(args, "image").unwrap_or_default();
-    let op = if image.is_empty() {
+    let image_file_id = optional_str(args, "image_file_id").unwrap_or_default();
+    let last_frame_url = optional_str(args, "last_frame_url").unwrap_or_default();
+    let last_frame_file_id = optional_str(args, "last_frame_file_id").unwrap_or_default();
+    let keyframes = keyframes_of(args)?;
+    let reference_audios = reference_audios_of(args)?;
+    let storage_options = storage_options_of(args)?;
+    let op = if image.is_empty() && image_file_id.is_empty() {
         grokhub_core::ImagineVideoOp::TextToVideo
     } else {
         grokhub_core::ImagineVideoOp::ImageToVideo
     };
-    Ok(video_call(
-        "videos/generations",
-        &prompt,
-        &model,
+    let body = grokhub_core::try_imagine_video_body(&grokhub_core::VideoBodyReq {
+        prompt: &prompt,
+        model: &model,
         op,
         duration,
-        &resolution,
-        &aspect,
+        resolution: &resolution,
+        aspect: &aspect,
         generate_audio,
-        &image,
-        "",
-    ))
+        image_url: &image,
+        video_url: "",
+        image_file_id: &image_file_id,
+        video_file_id: "",
+        last_frame_url: &last_frame_url,
+        last_frame_file_id: &last_frame_file_id,
+        keyframes: &keyframes,
+        reference_audios: &reference_audios,
+        storage_options,
+    })?;
+    Ok(MediaCall {
+        path: "videos/generations",
+        body,
+        poll: true,
+        mask_fallback: None,
+    })
 }
 
 fn video_edit(args: &Value) -> Result<MediaCall, String> {
     let prompt = prompt_of(args)?;
     let model = model_of(args);
-    let video = video_of(args)?;
-    Ok(video_call(
-        "videos/edits",
-        &prompt,
-        &model,
-        grokhub_core::ImagineVideoOp::Edit,
-        0,
-        "",
-        "",
-        false,
-        "",
-        &video,
-    ))
+    let (video_url, video_file_id) = video_source_of(args)?;
+    let storage_options = storage_options_of(args)?;
+    let body = grokhub_core::try_imagine_video_body(&grokhub_core::VideoBodyReq {
+        prompt: &prompt,
+        model: &model,
+        op: grokhub_core::ImagineVideoOp::Edit,
+        duration: 0,
+        resolution: "",
+        aspect: "",
+        generate_audio: false,
+        image_url: "",
+        video_url: &video_url,
+        image_file_id: "",
+        video_file_id: &video_file_id,
+        last_frame_url: "",
+        last_frame_file_id: "",
+        keyframes: &[],
+        reference_audios: &[],
+        storage_options,
+    })?;
+    Ok(MediaCall {
+        path: "videos/edits",
+        body,
+        poll: true,
+        mask_fallback: None,
+    })
 }
 
 fn video_extend(args: &Value) -> Result<MediaCall, String> {
     let prompt = prompt_of(args)?;
     let model = model_of(args);
-    let video = video_of(args)?;
+    let (video_url, video_file_id) = video_source_of(args)?;
     let duration = opt_u32(args, "duration")?.unwrap_or_default();
-    Ok(video_call(
-        "videos/extensions",
-        &prompt,
-        &model,
-        grokhub_core::ImagineVideoOp::Extend,
+    let storage_options = storage_options_of(args)?;
+    let body = grokhub_core::try_imagine_video_body(&grokhub_core::VideoBodyReq {
+        prompt: &prompt,
+        model: &model,
+        op: grokhub_core::ImagineVideoOp::Extend,
         duration,
-        "",
-        "",
-        false,
-        "",
-        &video,
-    ))
-}
-
-fn video_call(
-    path: &'static str,
-    prompt: &str,
-    model: &str,
-    op: grokhub_core::ImagineVideoOp,
-    duration: u32,
-    resolution: &str,
-    aspect: &str,
-    generate_audio: bool,
-    image_url: &str,
-    video_url: &str,
-) -> MediaCall {
-    let body = grokhub_core::imagine_video_body(&grokhub_core::VideoBodyReq {
-        prompt,
-        model,
-        op,
-        duration,
-        resolution,
-        aspect,
-        generate_audio,
-        image_url,
-        video_url,
-    });
-    MediaCall {
-        path,
+        resolution: "",
+        aspect: "",
+        generate_audio: false,
+        image_url: "",
+        video_url: &video_url,
+        image_file_id: "",
+        video_file_id: &video_file_id,
+        last_frame_url: "",
+        last_frame_file_id: "",
+        keyframes: &[],
+        reference_audios: &[],
+        storage_options,
+    })?;
+    Ok(MediaCall {
+        path: "videos/extensions",
         body,
         poll: true,
         mask_fallback: None,
-    }
+    })
 }
 
 /// The result text, and the client that took the job when it is not `api`.
@@ -1086,14 +1194,22 @@ fn optional_str(args: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn video_of(args: &Value) -> Result<String, String> {
-    optional_str(args, "video").ok_or_else(|| "video is required".into())
+fn video_source_of(args: &Value) -> Result<(String, String), String> {
+    let video = optional_str(args, "video").unwrap_or_default();
+    let file_id = optional_str(args, "video_file_id").unwrap_or_default();
+    if video.is_empty() && file_id.is_empty() {
+        return Err("video or video_file_id is required".into());
+    }
+    Ok((video, file_id))
 }
 
-fn image_sources(args: &Value) -> Result<Vec<String>, String> {
+fn image_source_refs(args: &Value) -> Result<Vec<grokhub_core::MediaSourceRef>, String> {
     let mut out = Vec::new();
     if let Some(one) = optional_str(args, "image") {
-        out.push(one);
+        out.push(grokhub_core::MediaSourceRef::url(one));
+    }
+    if let Some(fid) = optional_str(args, "file_id") {
+        out.push(grokhub_core::MediaSourceRef::file_id(fid));
     }
     if let Some(arr) = args.get("images") {
         let Some(arr) = arr.as_array() else {
@@ -1105,7 +1221,21 @@ fn image_sources(args: &Value) -> Result<Vec<String>, String> {
             };
             let text = text.trim();
             if !text.is_empty() {
-                out.push(text.to_string());
+                out.push(grokhub_core::MediaSourceRef::url(text));
+            }
+        }
+    }
+    if let Some(arr) = args.get("file_ids") {
+        let Some(arr) = arr.as_array() else {
+            return Err("file_ids must be an array of strings".into());
+        };
+        for item in arr {
+            let Some(text) = item.as_str() else {
+                return Err("file_ids entries must be strings".into());
+            };
+            let text = text.trim();
+            if !text.is_empty() {
+                out.push(grokhub_core::MediaSourceRef::file_id(text));
             }
         }
     }
@@ -1114,6 +1244,116 @@ fn image_sources(args: &Value) -> Result<Vec<String>, String> {
     }
     if out.len() > 3 {
         return Err("at most 3 images".into());
+    }
+    Ok(out)
+}
+
+fn storage_options_of(args: &Value) -> Result<Option<grokhub_core::StorageOptions>, String> {
+    let Some(raw) = args.get("storage_options") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err("storage_options must be an object".into());
+    };
+    let ttl_seconds = match obj.get("ttl_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(
+            n.as_u64()
+                .ok_or_else(|| "storage_options.ttl_seconds must be an integer".to_string())?,
+        ),
+        Some(_) => return Err("storage_options.ttl_seconds must be an integer".into()),
+    };
+    let persist = match obj.get("persist") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("storage_options.persist must be a boolean".into()),
+    };
+    Ok(Some(grokhub_core::StorageOptions {
+        ttl_seconds,
+        persist,
+    }))
+}
+
+fn keyframes_of(args: &Value) -> Result<Vec<grokhub_core::VideoKeyframe>, String> {
+    let Some(raw) = args.get("keyframes") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err("keyframes must be an array".into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            return Err("keyframes entries must be objects".into());
+        };
+        let timestamp = obj
+            .get("timestamp")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "keyframe timestamp must be a number".to_string())?;
+        let image_url = obj
+            .get("image_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let file_id = obj
+            .get("file_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(grokhub_core::VideoKeyframe {
+            timestamp,
+            image_url,
+            file_id,
+        });
+    }
+    Ok(out)
+}
+
+fn reference_audios_of(args: &Value) -> Result<Vec<grokhub_core::ReferenceAudio>, String> {
+    let Some(raw) = args.get("reference_audios") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err("reference_audios must be an array".into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(url) = item.as_str() {
+            let url = url.trim();
+            if !url.is_empty() {
+                out.push(grokhub_core::ReferenceAudio {
+                    url: Some(url.to_string()),
+                    file_id: None,
+                });
+            }
+        } else if let Some(obj) = item.as_object() {
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let file_id = obj
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(grokhub_core::ReferenceAudio { url, file_id });
+        } else {
+            return Err("reference_audios entries must be strings or objects".into());
+        }
     }
     Ok(out)
 }
@@ -1323,6 +1563,13 @@ pub(crate) mod tests {
                 generate_audio: true,
                 image_url: "",
                 video_url: "",
+                image_file_id: "",
+                video_file_id: "",
+                last_frame_url: "",
+                last_frame_file_id: "",
+                keyframes: &[],
+                reference_audios: &[],
+                storage_options: None,
             })
         );
         assert_eq!(video.body["resolution"], "1080p");
@@ -1370,10 +1617,59 @@ pub(crate) mod tests {
                     generate_audio: false,
                     image_url: "",
                     video_url: "https://cdn.example/v.mp4",
+                    image_file_id: "",
+                    video_file_id: "",
+                    last_frame_url: "",
+                    last_frame_file_id: "",
+                    keyframes: &[],
+                    reference_audios: &[],
+                    storage_options: None,
                 })
             );
             assert_eq!(extended.body["duration"], expect);
         }
+
+        let vid_15 = body_of(
+            "video_generate",
+            json!({
+                "prompt": "aurora",
+                "model": "grok-imagine-video-1.5",
+                "duration": 8,
+                "resolution": "1080p",
+                "image_file_id": "file_start",
+                "last_frame_file_id": "file_end",
+                "generate_audio": false,
+                "keyframes": [
+                    { "timestamp": 0.0, "file_id": "file_kf1" },
+                    { "timestamp": 8.0, "image_url": "https://cdn.example/kf2.png" }
+                ],
+                "reference_audios": [{ "file_id": "file_aud" }],
+                "storage_options": { "ttl_seconds": 900, "persist": false }
+            }),
+        );
+        assert_eq!(vid_15.body["resolution"], "1080p");
+        assert_eq!(vid_15.body["image"], json!({ "file_id": "file_start" }));
+        assert_eq!(vid_15.body["last_frame_file_id"], "file_end");
+        assert_eq!(vid_15.body["generate_audio"], false);
+        assert_eq!(
+            vid_15.body["storage_options"],
+            json!({ "ttl_seconds": 900, "persist": false })
+        );
+        assert!(build_media_call(
+            "video_generate",
+            &json!({
+                "prompt": "too many keyframes",
+                "duration": 10,
+                "keyframes": [
+                    { "timestamp": 1.0, "file_id": "f1" },
+                    { "timestamp": 2.0, "file_id": "f2" },
+                    { "timestamp": 3.0, "file_id": "f3" },
+                    { "timestamp": 4.0, "file_id": "f4" },
+                    { "timestamp": 5.0, "file_id": "f5" }
+                ]
+            })
+        )
+        .is_err());
     }
 
     #[test]

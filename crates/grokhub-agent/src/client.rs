@@ -89,24 +89,49 @@ pub enum ContentPart {
 /// The `type` of a provider's reasoning item ([`InputItem::provider_reasoning`]).
 pub const PROVIDER_REASONING: &str = "reasoning_details";
 
-/// Output items of xAI's hosted search: `web_search_call`, and `custom_tool_call`
-/// for X search (`xs_` call ids) and attachment search (`as_`). They go back
-/// with the next request like sealed reasoning, as xAI asks for every output
-/// item, so the reasoning that refers to them still lines up.
-pub const HOSTED_CALLS: [&str; 3] = ["web_search_call", "x_search_call", "custom_tool_call"];
+/// Output items of xAI's hosted tools: `web_search_call`, `x_search_call`,
+/// `custom_tool_call`, and `image_generation_call`. They go back with the next
+/// request like sealed reasoning, as xAI asks for every output item, so the
+/// reasoning and multi-turn edits that refer to them still line up.
+pub const HOSTED_CALLS: [&str; 4] = [
+    "web_search_call",
+    "x_search_call",
+    "custom_tool_call",
+    "image_generation_call",
+];
 
-/// A hosted search call item: one of [`HOSTED_CALLS`] with an `id` or `call_id`.
+/// A hosted call item: one of [`HOSTED_CALLS`] with an `id`, `call_id`, or `tool_call_id`.
 pub fn is_hosted_call(value: &Value) -> bool {
     value
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| HOSTED_CALLS.contains(&t))
-        && ["id", "call_id"].iter().any(|k| {
+        && ["id", "call_id", "tool_call_id"].iter().any(|k| {
             value
                 .get(*k)
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
         })
+}
+
+/// Server-side tool output item (for example an `image_generation` tool-role
+/// replay message or `image_generation_call_output`) that must preserve its
+/// originating `tool_call_id` across turns without `previous_response_id`.
+pub fn is_server_tool_output(value: &Value) -> bool {
+    let role_tool = value.get("role").and_then(Value::as_str) == Some("tool")
+        && value
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    let call_output = value.get("type").and_then(Value::as_str)
+        == Some("image_generation_call_output")
+        && ["tool_call_id", "call_id"].iter().any(|k| {
+            value
+                .get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+    role_tool || call_output
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +246,7 @@ impl InputItem {
     pub fn reasoning(raw: &str, model: &str) -> Option<InputItem> {
         let value: Value = serde_json::from_str(raw).ok()?;
         let sealed = is_hosted_call(&value)
+            || is_server_tool_output(&value)
             || match value.get("type").and_then(Value::as_str) {
                 Some("reasoning") => value
                     .get("encrypted_content")
@@ -233,6 +259,16 @@ impl InputItem {
                 _ => false,
             };
         sealed.then(|| InputItem::Reasoning {
+            raw: raw.to_string(),
+            model: model.trim().to_string(),
+        })
+    }
+
+    /// Wrap a server-side tool-role output JSON item so multi-turn follow-up
+    /// edits replay its `tool_call_id` verbatim to the originating model.
+    pub fn server_tool_output(raw: &str, model: &str) -> Option<InputItem> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        is_server_tool_output(&value).then(|| InputItem::Reasoning {
             raw: raw.to_string(),
             model: model.trim().to_string(),
         })
@@ -354,6 +390,53 @@ pub fn apply_service_tier(body: &mut Value, tier: ServiceTier) {
     }
 }
 
+/// Action mode for xAI's hosted server-side `image_generation` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerImageAction {
+    #[default]
+    Auto,
+    Generate,
+    Edit,
+}
+
+impl ServerImageAction {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Generate => "generate",
+            Self::Edit => "edit",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "generate" => Some(Self::Generate),
+            "edit" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+}
+
+/// Hosted server-side `image_generation` tool declaration for `/v1/responses`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerImageGenerationTool {
+    pub action: ServerImageAction,
+}
+
+impl ServerImageGenerationTool {
+    pub fn wire(&self) -> Value {
+        json!({
+            "type": "image_generation",
+            "action": self.action.as_wire(),
+        })
+    }
+}
+
+pub fn is_server_image_generation_tool(tool: &Value) -> bool {
+    tool.get("type").and_then(Value::as_str) == Some("image_generation")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -369,6 +452,16 @@ pub struct ResponsesRequest {
     pub call_timeout: Option<Duration>,
     /// A strict JSON schema for the reply ([`TextFormat`]). `None` for free text.
     pub text_format: Option<TextFormat>,
+}
+
+impl ResponsesRequest {
+    /// Configure xAI's hosted server-side `image_generation` tool (`auto`,
+    /// `generate`, or `edit`), replacing any existing declaration.
+    pub fn with_server_image_generation(mut self, action: ServerImageAction) -> Self {
+        self.tools.retain(|t| !is_server_image_generation_tool(t));
+        self.tools.push(ServerImageGenerationTool { action }.wire());
+        self
+    }
 }
 
 /// One call to xAI's server-side compaction.
@@ -872,7 +965,9 @@ pub(crate) fn input_wire(items: &[InputItem], model: Option<&str>) -> (Vec<Value
                 if let Some(item) = same
                     .then(|| serde_json::from_str::<Value>(raw).ok())
                     .flatten()
-                    .filter(|v| v["type"] == "reasoning" || is_hosted_call(v))
+                    .filter(|v| {
+                        v["type"] == "reasoning" || is_hosted_call(v) || is_server_tool_output(v)
+                    })
                 {
                     input.push(item);
                 }
@@ -3216,5 +3311,37 @@ mod tests {
             );
             assert_eq!(responses_body(&req)["max_turns"], turns, "{intent:?}");
         }
+    }
+
+    #[test]
+    fn server_image_generation_tool_serializes_every_action_and_replays_tool_call_id() {
+        for (raw_action, expected) in [("auto", "auto"), ("generate", "generate"), ("edit", "edit")]
+        {
+            let parsed = ServerImageAction::parse(raw_action).expect("valid action");
+            let req = grok_req("grok-4.7", Some("low")).with_server_image_generation(parsed);
+            let body = responses_body(&req);
+            assert_eq!(
+                body["tools"],
+                json!([{ "type": "image_generation", "action": expected }])
+            );
+        }
+        assert!(ServerImageAction::parse("invalid").is_none());
+
+        let call_item = r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/out.png"}"#;
+        let tool_output = r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"generated image"}]}"#;
+        let mut req =
+            grok_req("grok-4.7", Some("low")).with_server_image_generation(ServerImageAction::Edit);
+        req.input
+            .push(InputItem::reasoning(call_item, "grok-4.7").unwrap());
+        req.input
+            .push(InputItem::server_tool_output(tool_output, "grok-4.7").unwrap());
+        let body = responses_body(&req);
+        let sent = body["input"].as_array().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["type"], "image_generation_call");
+        assert_eq!(sent[1]["id"], "img_call_1");
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["tool_call_id"], "img_call_1");
+        assert!(body.get("previous_response_id").is_none());
     }
 }
