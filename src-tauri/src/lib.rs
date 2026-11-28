@@ -116,6 +116,7 @@ pub mod model_wait;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_install;
+#[cfg(desktop)]
 mod net_watch;
 #[cfg(desktop)]
 mod night;
