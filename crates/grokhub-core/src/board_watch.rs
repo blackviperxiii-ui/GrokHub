@@ -231,6 +231,9 @@ pub struct Activity {
     pub kind: String,
     pub card_id: String,
     pub detail: String,
+    /// Card page, when the event has one. Empty for watcher-level lines.
+    #[serde(default)]
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -279,6 +282,31 @@ pub fn save_config(config_dir: &Path, config: &WatchConfig) -> Result<(), String
     write_private_atomic(&config_dir.join(CONFIG_FILE), raw.as_bytes())
 }
 
+/// Replace one project's board row. The toggle stays as it was (off when the
+/// file is new).
+pub fn upsert_project(config_dir: &Path, project: ProjectBoard) -> Result<WatchConfig, String> {
+    let mut config = load_config(config_dir)?;
+    if let Some(slot) = config
+        .projects
+        .iter_mut()
+        .find(|row| row.project_id == project.project_id)
+    {
+        *slot = project;
+    } else {
+        config.projects.push(project);
+    }
+    save_config(config_dir, &config)?;
+    Ok(config)
+}
+
+/// Persist the watcher toggle. Project rows are left as they are.
+pub fn set_enabled(config_dir: &Path, enabled: bool) -> Result<WatchConfig, String> {
+    let mut config = load_config(config_dir)?;
+    config.enabled = enabled;
+    save_config(config_dir, &config)?;
+    Ok(config)
+}
+
 fn load_state(config_dir: &Path) -> WatchState {
     fs::read_to_string(config_dir.join(STATE_FILE))
         .ok()
@@ -293,11 +321,23 @@ fn save_state(config_dir: &Path, state: &WatchState) {
 }
 
 fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: impl Into<String>) {
+    note_url(state, at_ms, kind, card_id, "", detail);
+}
+
+fn note_url(
+    state: &mut WatchState,
+    at_ms: u64,
+    kind: &str,
+    card_id: &str,
+    url: &str,
+    detail: impl Into<String>,
+) {
     state.log.push(Activity {
         at_ms,
         kind: kind.to_string(),
         card_id: card_id.to_string(),
         detail: detail.into(),
+        url: url.to_string(),
     });
     if state.log.len() > LOG_CAP {
         let drop_n = state.log.len() - LOG_CAP;
@@ -307,6 +347,42 @@ fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: i
 
 pub fn activities(config_dir: &Path) -> Vec<Activity> {
     load_state(config_dir).log
+}
+
+fn remembered_url(state: &WatchState, card_id: &str) -> String {
+    state
+        .log
+        .iter()
+        .rev()
+        .find(|row| row.card_id == card_id && !row.url.is_empty())
+        .map(|row| row.url.clone())
+        .unwrap_or_default()
+}
+
+/// A successful status write. In Progress stays `write_back`. A PR, Done, or
+/// Blocked line uses its own kind so the Code tab can show it.
+fn log_write(
+    state: &mut WatchState,
+    at_ms: u64,
+    card: &BoardCard,
+    written: &BoardState,
+    pr_url: Option<&str>,
+    retry: bool,
+) {
+    let (kind, detail) = match written {
+        BoardState::InProgress => (
+            "write_back",
+            if retry {
+                "retry ok".to_string()
+            } else {
+                "in progress".to_string()
+            },
+        ),
+        BoardState::Pr => ("pr", pr_url.unwrap_or("").to_string()),
+        BoardState::Done { reason } => ("done", reason.clone()),
+        BoardState::Blocked { reason } => ("blocked", reason.clone()),
+    };
+    note_url(state, at_ms, kind, &card.id, &card.url, detail);
 }
 
 fn backoff_ms(poll_ms: u64, fails: u32) -> u64 {
@@ -534,7 +610,14 @@ pub fn tick(
             }
             match provider.claim(project, &card) {
                 Ok(proof) if proof.confirmed => {
-                    note(&mut state, now_ms, "claimed", &card.id, card.title.clone());
+                    note_url(
+                        &mut state,
+                        now_ms,
+                        "claimed",
+                        &card.id,
+                        &card.url,
+                        card.title.clone(),
+                    );
                 }
                 Ok(_) => {
                     release_lease(config_dir, &card.id, &watcher);
@@ -550,7 +633,7 @@ pub fn tick(
                 Err(err) => {
                     release_lease(config_dir, &card.id, &watcher);
                     errors.push(err.clone());
-                    note(&mut state, now_ms, "error", &card.id, err);
+                    note_url(&mut state, now_ms, "error", &card.id, &card.url, err);
                     continue;
                 }
             }
@@ -558,11 +641,12 @@ pub fn tick(
             debug_assert!(!order.grants_approval());
             match starter(&order) {
                 Ok(session) => {
-                    note(
+                    note_url(
                         &mut state,
                         now_ms,
                         "started",
                         &card.id,
+                        &card.url,
                         format!("session {session}"),
                     );
                     started.push(order);
@@ -573,7 +657,7 @@ pub fn tick(
                         provider.write_status(project, &card, &BoardState::InProgress, None)
                     {
                         errors.push(err.clone());
-                        note(&mut state, now_ms, "write_failed", &card.id, err);
+                        note_url(&mut state, now_ms, "write_failed", &card.id, &card.url, err);
                         state.pending.push(PendingWrite {
                             project_id: project.project_id.clone(),
                             provider: project.provider.clone(),
@@ -582,7 +666,14 @@ pub fn tick(
                             pr_url: None,
                         });
                     } else {
-                        note(&mut state, now_ms, "write_back", &card.id, "in progress");
+                        log_write(
+                            &mut state,
+                            now_ms,
+                            &card,
+                            &BoardState::InProgress,
+                            None,
+                            false,
+                        );
                     }
                 }
                 Err(err) => {
@@ -636,10 +727,24 @@ fn retry_pending(
             continue;
         };
         match provider.write_status(project, &item.card, &item.state, item.pr_url.as_deref()) {
-            Ok(()) => note(state, now_ms, "write_back", &item.card.id, "retry ok"),
+            Ok(()) => log_write(
+                state,
+                now_ms,
+                &item.card,
+                &item.state,
+                item.pr_url.as_deref(),
+                true,
+            ),
             Err(err) => {
                 errors.push(err.clone());
-                note(state, now_ms, "write_failed", &item.card.id, err);
+                note_url(
+                    state,
+                    now_ms,
+                    "write_failed",
+                    &item.card.id,
+                    &item.card.url,
+                    err,
+                );
                 state.pending.push(item);
             }
         }
@@ -678,14 +783,27 @@ pub fn queue_write(
     let provider = registry
         .get(&project.provider)
         .ok_or_else(|| format!("no board provider {}", project.provider))?;
+    let url = if card.url.is_empty() {
+        remembered_url(&saved, card_id)
+    } else {
+        card.url.clone()
+    };
+    let card = BoardCard { url, ..card };
     match provider.write_status(project, &card, &state_to_write, pr_url) {
         Ok(()) => {
-            note(&mut saved, now_ms, "write_back", card_id, "queued write ok");
+            log_write(&mut saved, now_ms, &card, &state_to_write, pr_url, false);
             save_state(config_dir, &saved);
             Ok(())
         }
         Err(err) => {
-            note(&mut saved, now_ms, "write_failed", card_id, err.clone());
+            note_url(
+                &mut saved,
+                now_ms,
+                "write_failed",
+                card_id,
+                &card.url,
+                err.clone(),
+            );
             saved.pending.push(PendingWrite {
                 project_id: project.project_id.clone(),
                 provider: project.provider.clone(),
@@ -990,6 +1108,103 @@ mod tests {
         assert!(!again.enabled);
         assert_eq!(again.poll_ms, 12_000);
         assert_eq!(again.projects[0].mine, "Code");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_saved_project_stays_off_until_the_toggle_and_then_claims_only_mine() {
+        let d = dir("wired");
+        let saved = upsert_project(&d, project()).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.projects.len(), 1);
+        assert_eq!(saved.projects[0].provider, "notion");
+        assert_eq!(saved.projects[0].board_id, "collection://board");
+        assert_eq!(saved.projects[0].mine, "Code");
+        let script = Arc::new(Script::new(
+            vec![
+                card("card-mine", "Code", "Ready"),
+                card("card-other", "Cursor", "Ready"),
+            ],
+            true,
+        ));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let idle = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("off"));
+        assert!(!idle.polled);
+        assert!(script.calls.lock().unwrap().is_empty());
+
+        let on = set_enabled(&d, true).unwrap();
+        assert!(on.enabled);
+        assert_eq!(on.projects[0].mine, "Code");
+        let seen = super::tick(&d, &registry, NOW + 1, 7, &mut |order| {
+            assert!(!order.grants_approval());
+            assert_eq!(order.permission, StartPermission::Ask);
+            assert_eq!(order.card_id, "card-mine");
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(seen.started.len(), 1);
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|line| !line.contains("card-other")));
+        let claimed = activities(&d)
+            .into_iter()
+            .find(|row| row.kind == "claimed")
+            .unwrap();
+        assert_eq!(claimed.card_id, "card-mine");
+        assert_eq!(claimed.detail, "Card card-mine");
+        assert_eq!(claimed.url, "https://example.com/card-mine");
+        assert_eq!(claimed.at_ms, NOW + 1);
+
+        let pr = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-mine",
+            BoardState::Pr,
+            Some("https://example.com/pr/9"),
+            NOW + 2,
+        );
+        assert!(pr.is_ok());
+        let done = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-mine",
+            BoardState::Done {
+                reason: "shipped".into(),
+            },
+            Some("https://example.com/pr/9"),
+            NOW + 3,
+        );
+        assert!(done.is_ok());
+        let blocked = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-other",
+            BoardState::Blocked {
+                reason: "needs a decision".into(),
+            },
+            None,
+            NOW + 4,
+        );
+        assert!(blocked.is_ok());
+        let log = activities(&d);
+        let pr_row = log.iter().find(|row| row.kind == "pr").unwrap();
+        assert_eq!(pr_row.detail, "https://example.com/pr/9");
+        assert_eq!(pr_row.url, "https://example.com/card-mine");
+        assert_eq!(pr_row.at_ms, NOW + 2);
+        let done_row = log.iter().find(|row| row.kind == "done").unwrap();
+        assert_eq!(done_row.detail, "shipped");
+        assert_eq!(done_row.url, "https://example.com/card-mine");
+        let blocked_row = log.iter().find(|row| row.kind == "blocked").unwrap();
+        assert_eq!(blocked_row.card_id, "card-other");
+        assert_eq!(blocked_row.detail, "needs a decision");
+        assert_eq!(blocked_row.url, "");
+
+        let off = set_enabled(&d, false).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.projects[0].board_id, "collection://board");
+        assert_eq!(load_config(&d).unwrap().projects[0].mine, "Code");
         let _ = fs::remove_dir_all(&d);
     }
 

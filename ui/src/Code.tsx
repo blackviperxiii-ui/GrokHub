@@ -40,6 +40,7 @@ import { CodeReviewPanel } from "./ReviewPanel";
 import { Agents } from "./Agents";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { CodeDeploy } from "./CodeDeploy";
+import { BoardWatchPanel } from "./BoardWatchPanel";
 import { CodePanelSettings } from "./CodePanelSettings";
 import { CodeProjects, folderName } from "./CodeProjects";
 import type { View } from "./Palette";
@@ -563,12 +564,15 @@ export function Code({
               />
             </div>
             {sideTab === "settings" && (
-              <CodePanelSettings
-                key={switches}
-                refresh={ended}
-                onState={onPanelState}
-                onRestored={() => setShipped((n) => n + 1)}
-              />
+              <>
+                <BoardWatchPanel key={`board-${switches}`} refresh={ended} />
+                <CodePanelSettings
+                  key={switches}
+                  refresh={ended}
+                  onState={onPanelState}
+                  onRestored={() => setShipped((n) => n + 1)}
+                />
+              </>
             )}
             {sideTab !== "helpers" && sideTab !== "projects" && sideTab !== "settings" && (
               <CodeWorkspace

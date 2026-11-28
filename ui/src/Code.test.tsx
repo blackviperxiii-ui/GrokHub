@@ -42,6 +42,9 @@ const api = vi.hoisted(() => ({
   codePanelState: vi.fn(),
   codePanelSettingsSave: vi.fn(),
   codePanelBackupRestore: vi.fn(),
+  boardWatchView: vi.fn(),
+  boardWatchSave: vi.fn(),
+  boardWatchBoards: vi.fn(),
   vstackSyncStatus: vi.fn(),
   vstackSyncNow: vi.fn(),
   loadChat: vi.fn(),
@@ -274,6 +277,21 @@ describe("Code tab", () => {
     });
     api.codePanelSettingsSave.mockReset();
     api.codePanelBackupRestore.mockReset();
+    api.boardWatchView.mockReset();
+    api.boardWatchView.mockResolvedValue({
+      enabled: false,
+      projectId: "proj-1",
+      projectName: "Example",
+      provider: "notion",
+      boardId: "",
+      mine: "",
+      assigneeProperty: "Assigned",
+      assigneeKind: "select",
+      providers: ["notion"],
+      activities: [],
+    });
+    api.boardWatchSave.mockReset();
+    api.boardWatchBoards.mockReset();
     api.loadChat.mockReset();
     api.loadChat.mockResolvedValue({ id: "shell-new-1", title: "Code", lines: [], earlier: 0 });
   });

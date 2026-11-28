@@ -6106,6 +6106,56 @@ export function codePanelBackupRestore(
   });
 }
 
+/** One board the Code tab picker can select. */
+export interface BoardPick {
+  id: string;
+  title: string;
+}
+
+/** One line in the board watcher activity log. */
+export interface BoardActivity {
+  atMs: number;
+  kind: string;
+  cardId: string;
+  detail: string;
+  url: string;
+}
+
+/** Code tab board watcher for the open project. `enabled` defaults off. */
+export interface BoardWatchView {
+  enabled: boolean;
+  projectId: string;
+  projectName: string;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+  providers: string[];
+  activities: BoardActivity[];
+}
+
+export interface BoardWatchSave {
+  enabled: boolean;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+}
+
+export function boardWatchView(): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_view");
+}
+
+export function boardWatchSave(input: BoardWatchSave): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_save", { input });
+}
+
+export function boardWatchBoards(provider: string, query: string): Promise<BoardPick[]> {
+  return invoke<BoardPick[]>("board_watch_boards", { provider, query });
+}
+
 /** Settings → Code → Coding skills (vstack): active version/commit and sync state. */
 export interface VstackStatus {
   repo: string;

@@ -344,8 +344,10 @@ pub use bg_task::{bg_result_body, bg_task_prompt, bg_task_title, BgEnd, BG_TASK_
 pub use board_watch::{
     activities as board_watch_activities, exercise_contract, load_config as load_board_watch,
     queue_write as queue_board_write, release_lease as release_board_lease,
-    save_config as save_board_watch, tick as tick_board_watch, try_acquire as try_board_lease,
-    wait_after as board_watch_wait, watcher_id as board_watcher_id, BoardProvider, BoardState,
+    save_config as save_board_watch, set_enabled as set_board_watch_enabled,
+    tick as tick_board_watch, try_acquire as try_board_lease,
+    upsert_project as upsert_board_project, wait_after as board_watch_wait,
+    watcher_id as board_watcher_id, Activity as BoardActivity, BoardProvider, BoardState,
     ClaimProof, ProjectBoard, Registry as BoardRegistry, StartOrder, StartPermission,
     Tick as BoardTick, WatchConfig as BoardWatchConfig, CONFIG_FILE as BOARD_WATCH_CONFIG,
     DEFAULT_POLL_MS as BOARD_WATCH_POLL_MS, STATE_FILE as BOARD_WATCH_STATE,

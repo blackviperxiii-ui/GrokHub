@@ -57,6 +57,7 @@ pub use grokhub_code::term as code_term;
 pub mod battlenet;
 #[cfg(desktop)]
 mod board_watch;
+mod board_watch_cmd;
 pub mod connectors;
 pub mod credential;
 #[cfg(desktop)]
@@ -10216,6 +10217,9 @@ pub fn run() {
             code_panel_cmd::code_panel_settings_save,
             code_panel_cmd::code_panel_backups,
             code_panel_cmd::code_panel_backup_restore,
+            board_watch_cmd::board_watch_view,
+            board_watch_cmd::board_watch_save,
+            board_watch_cmd::board_watch_boards,
             code_secret_list,
             code_secret_set,
             code_secret_delete,
