@@ -6052,6 +6052,8 @@ export type CodeBackupStrategy =
 
 export interface CodePanelSettings {
   localOnlyNonstop: boolean;
+  /** Code tab only. Separate from Settings → Privacy offline-only. */
+  codeLocalOnly: boolean;
   backupBeforeRisky: boolean;
   maxRepeatedFailures: number;
   stallTimeoutMins: number;

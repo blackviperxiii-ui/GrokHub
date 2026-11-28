@@ -262,6 +262,7 @@ describe("Code tab", () => {
       branch: "beta",
       settings: {
         localOnlyNonstop: false,
+        codeLocalOnly: false,
         backupBeforeRisky: false,
         maxRepeatedFailures: 3,
         stallTimeoutMins: 15,
@@ -1157,6 +1158,7 @@ describe("Code tab", () => {
       branch: "beta",
       settings: {
         localOnlyNonstop: true,
+        codeLocalOnly: true,
         backupBeforeRisky: false,
         maxRepeatedFailures: 3,
         stallTimeoutMins: 15,
@@ -1170,7 +1172,7 @@ describe("Code tab", () => {
     expect(screen.queryByLabelText("Model route: Local")).toBeNull();
     await openSideTab("Settings");
     const toggle = await screen.findByRole("switch", {
-      name: "Local models only and nonstop coding",
+      name: "Code tab only: local models and nonstop coding",
     });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     await userEvent.click(toggle);
