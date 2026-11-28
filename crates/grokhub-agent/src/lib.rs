@@ -108,11 +108,12 @@ pub mod xai_keychain;
 
 pub use agent_message::MAX_MESSAGE as AGENT_MESSAGE_CHARS;
 pub use client::{
-    apply_service_tier, map_http_status, request_headers, resource_id_error, responses_body,
-    take_watermarked, xai_resource_path, AuthKind, CancelToken, ClientError, ContentPart,
-    FunctionCall, InputItem, ModelClient, ResponsesRequest, ServiceTier, StreamEvent, TextFormat,
-    TurnOutput, Usage, XaiClient, DEFAULT_MODEL, PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL,
-    USER_AGENT,
+    apply_service_tier, is_hosted_call, is_server_image_generation_tool, is_server_tool_output,
+    map_http_status, request_headers, resource_id_error, responses_body, take_watermarked,
+    xai_resource_path, AuthKind, CancelToken, ClientError, ContentPart, FunctionCall, InputItem,
+    ModelClient, ResponsesRequest, ServerImageAction, ServerImageGenerationTool, ServiceTier,
+    StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
+    PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
 };
 pub use compact::{estimate_input_tokens, message_text};
 pub use config_file::config_warnings;

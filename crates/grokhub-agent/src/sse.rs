@@ -186,6 +186,19 @@ impl SseParser {
     /// once: `response.completed` repeats what `response.output_item.done`
     /// already sent. A message gives the pages it cites.
     fn take_item(&mut self, item: &Value) -> Option<SseEvent> {
+        if crate::client::is_server_tool_output(item) {
+            let raw = serde_json::to_string(item).ok()?;
+            let id = item
+                .get("tool_call_id")
+                .or(item.get("call_id"))
+                .or(item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return self
+                .seen
+                .insert(format!("server_tool_output:{id}"))
+                .then_some(SseEvent::ReasoningItem(raw));
+        }
         let typ = item.get("type").and_then(Value::as_str);
         if typ == Some("message") {
             let urls = cited_urls(item);
@@ -196,6 +209,7 @@ impl SseParser {
             let id = item
                 .get("id")
                 .or(item.get("call_id"))
+                .or(item.get("tool_call_id"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             return self
@@ -707,5 +721,34 @@ mod tests {
             r#"{"type":"response.completed","response":{"usage":{"input_tokens":1},"output":[]}}"#,
         ));
         assert!(take_service_tier().is_none());
+    }
+
+    #[test]
+    fn server_image_generation_call_and_tool_output_keep_tool_call_id_once() {
+        let mut p = SseParser::new();
+        let img_call = r#"{"id":"ig_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/gen.png"}"#;
+        let tool_out = r#"{"type":"message","role":"tool","tool_call_id":"ig_1","content":[{"type":"output_text","text":"image ready"}]}"#;
+        let mut events = Vec::new();
+        for item in [img_call, tool_out] {
+            events.extend(p.push(&frame(&format!(
+                r#"{{"type":"response.output_item.done","item":{item}}}"#
+            ))));
+        }
+        let raw =
+            |s: &str| serde_json::to_string(&serde_json::from_str::<Value>(s).unwrap()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                SseEvent::ReasoningItem(raw(img_call)),
+                SseEvent::ReasoningItem(raw(tool_out)),
+            ]
+        );
+        // Repeated items inside response.completed are deduplicated.
+        let done = p.push(&frame(&format!(
+            r#"{{"type":"response.completed","response":{{"usage":{{"input_tokens":1,"output_tokens":1}},"output":[{img_call},{tool_out}]}}}}"#
+        )));
+        assert_eq!(done.len(), 1);
+        assert!(matches!(done[0], SseEvent::Completed { .. }));
+        p.finish().unwrap();
     }
 }
