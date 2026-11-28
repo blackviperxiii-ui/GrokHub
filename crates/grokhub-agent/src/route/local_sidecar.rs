@@ -2784,6 +2784,12 @@ pub fn cut_reason() -> Option<&'static str> {
         .then_some("the on-device model stopped because a game started")
 }
 
+/// Tests set the same note a game cut leaves, then clear it.
+#[cfg(test)]
+pub(crate) fn set_cut_for_test(on: bool) {
+    CUT_AT_MS.store(if on { unix_ms() } else { 0 }, Ordering::SeqCst);
+}
+
 /// Process id of the running sidecar.
 pub fn global_pid() -> Option<u32> {
     let slot = global_slot().lock().expect("sidecar global");

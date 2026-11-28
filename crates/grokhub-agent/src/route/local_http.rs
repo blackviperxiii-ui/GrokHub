@@ -195,7 +195,7 @@ impl HttpLocalRuntime {
             }
             Err(err) => {
                 crate::circuit_breaker::global().record_failure(&cb_key);
-                Err(request_failed(err))
+                Err(request_failed_http(err))
             }
         }
     }
@@ -211,7 +211,7 @@ impl HttpLocalRuntime {
         if resp.status() >= 400 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            return Err(format!("local model HTTP {status}: {body}"));
+            return Err(status_message(status, &body));
         }
         let v: Value = resp
             .into_json()
@@ -255,11 +255,11 @@ impl HttpLocalRuntime {
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
             .send_json(body)
-            .map_err(request_failed)?;
+            .map_err(request_failed_http)?;
         if resp.status() >= 400 {
             let status = resp.status();
             let err_body = resp.into_string().unwrap_or_default();
-            return Err(format!("local embeddings HTTP {status}: {err_body}"));
+            return Err(status_message(status, &err_body));
         }
         let v: Value = resp
             .into_json()
@@ -419,6 +419,49 @@ impl HttpLocalRuntime {
             .ok()?;
         n_ctx_from_props(&v)
     }
+
+    /// Prompt budget for tool results: the slot's context minus the reply
+    /// reserve. `0` when this body has no tool results, so a plain turn
+    /// does not ask `/props`.
+    fn tool_budget(&self, body: &Value) -> u64 {
+        if !has_tool_results(body) {
+            return 0;
+        }
+        let n_ctx = self
+            .context_tokens()
+            .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+        n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx))
+    }
+
+    fn send_tools(
+        &self,
+        body: &Value,
+        stop: &grokhub_core::http::StopSwitch,
+        cancel: &CancelToken,
+    ) -> Result<Result<grokhub_core::http::Response, StatusBody>, String> {
+        let sent = grokhub_core::http::with_stop(stop, || {
+            Self::agent()
+                .post(&format!("{}/v1/chat/completions", self.base_url))
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .header("Content-Type", "application/json")
+                .send_json(body)
+        });
+        if sent.is_err() && cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        match sent {
+            Ok(resp) if resp.status() >= 400 => {
+                let code = resp.status();
+                let body = resp.into_string().unwrap_or_default();
+                Ok(Err(StatusBody { code, body }))
+            }
+            Ok(resp) => Ok(Ok(resp)),
+            Err(grokhub_core::http::Error::Status { code, body, .. }) => {
+                Ok(Err(StatusBody { code, body }))
+            }
+            Err(other) => Err(request_failed_http(other)),
+        }
+    }
 }
 
 impl LocalRuntime for HttpLocalRuntime {
@@ -466,7 +509,7 @@ impl LocalRuntime for HttpLocalRuntime {
         if resp.status() >= 400 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            return Err(format!("local model HTTP {status}: {body}"));
+            return Err(status_message(status, &body));
         }
         let ctype = resp.content_type().to_string();
         if ctype.contains("text/event-stream") || ctype.contains("stream") {
@@ -529,45 +572,220 @@ impl LocalRuntime for HttpLocalRuntime {
         body["stream_options"] = json!({ "include_usage": true });
         self.effort(req.effort.as_deref()).apply(&mut body);
         super::local_repeat::apply_sample(&mut body, &self.sample_key());
+        // llama-server reads `content` as a string. An assistant turn that
+        // is only tool calls leaves it null, and the next completion is the
+        // first request that carries that message.
+        string_content(&mut body);
+        let budget = self.tool_budget(&body);
+        if budget > 0 {
+            compact_old_tool_results(&mut body, budget);
+        }
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
         let stop = cancel.stop_switch();
-        let sent = grokhub_core::http::with_stop(&stop, || {
-            Self::agent()
-                .post(&format!("{}/v1/chat/completions", self.base_url))
-                .header("Authorization", &format!("Bearer {}", self.token))
-                .header("Content-Type", "application/json")
-                .send_json(body)
-        });
-        if sent.is_err() && cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        let resp = sent.map_err(request_failed)?;
-        if resp.status() >= 400 {
-            let status = resp.status();
-            let body = resp.into_string().unwrap_or_default();
-            return Err(format!("local model HTTP {status}: {body}"));
-        }
-        let text = if resp.content_type().contains("event-stream") {
-            let body = grokhub_core::http::with_stop(&stop, || resp.into_reader());
-            let reply = assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?;
-            note_chat_timings(&reply);
-            reply.to_string()
-        } else {
-            // A server (or the test fake) that answers in one body.
-            resp.into_string()
-                .map_err(|e| format!("local model read: {e}"))?
+        let resp = match self.send_tools(&body, &stop, cancel)? {
+            Ok(resp) => resp,
+            Err(status) => {
+                if let Some(why) = super::local_sidecar::cut_reason() {
+                    return Err(why.to_string());
+                }
+                // One shorter try. The bytes/4 budget can still be over the
+                // server's real token count, and a result already at the floor
+                // is sent once more so the server can accept it.
+                let again = context_overflow(&status.body) && budget > 0;
+                if !again {
+                    return Err(status_outcome(&status));
+                }
+                compact_old_tool_results(&mut body, budget / 2);
+                match self.send_tools(&body, &stop, cancel)? {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        if let Some(why) = super::local_sidecar::cut_reason() {
+                            return Err(why.to_string());
+                        }
+                        return Err(status_outcome(&status));
+                    }
+                }
+            }
         };
-        parse_openai_reply(&text).map_err(|e| e.to_string())
+        read_tool_reply(resp, cancel, &stop)
     }
 }
 
+fn read_tool_reply(
+    resp: grokhub_core::http::Response,
+    cancel: &CancelToken,
+    stop: &grokhub_core::http::StopSwitch,
+) -> Result<TurnOutput, String> {
+    let text = if resp.content_type().contains("event-stream") {
+        let body = grokhub_core::http::with_stop(stop, || resp.into_reader());
+        let reply = assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?;
+        note_chat_timings(&reply);
+        reply.to_string()
+    } else {
+        // A server (or the test fake) that answers in one body.
+        resp.into_string()
+            .map_err(|e| format!("local model read: {e}"))?
+    };
+    parse_openai_reply(&text).map_err(|e| e.to_string())
+}
+
+/// A 4xx/5xx body, already capped when it arrived as [`grokhub_core::http::Error::Status`].
+struct StatusBody {
+    code: u16,
+    body: String,
+}
+
+/// What the person sees for a local HTTP failure. A context rejection says
+/// the window is full and still carries the server's text.
+fn status_outcome(status: &StatusBody) -> String {
+    let http = status_message(status.code, &status.body);
+    if context_overflow(&status.body) {
+        format!("{CONTEXT_FULL} {http}")
+    } else {
+        http
+    }
+}
+
+/// Plain line when the prompt still does not fit after one shorter retry.
+const CONTEXT_FULL: &str = "The on-device context is full.";
+
+fn context_overflow(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("exceeds the available context size") || lower.contains("exceed_context_size")
+}
+
+fn status_message(code: u16, body: &str) -> String {
+    format!("local model HTTP {code}: {}", capped_status_body(body))
+}
+
+fn capped_status_body(body: &str) -> &str {
+    if body.len() <= grokhub_core::http::STATUS_BODY_CAP {
+        return body;
+    }
+    let mut end = grokhub_core::http::STATUS_BODY_CAP;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
 /// A failed request's message; a game cutting the server says so.
-fn request_failed(e: impl std::fmt::Display) -> String {
+fn request_failed_http(e: grokhub_core::http::Error) -> String {
+    match super::local_sidecar::cut_reason() {
+        Some(why) => why.to_string(),
+        None => match e {
+            grokhub_core::http::Error::Status { code, body, .. } => status_message(code, &body),
+            other => format!("local model request failed: {other}"),
+        },
+    }
+}
+
+fn request_failed_io(e: impl std::fmt::Display) -> String {
     match super::local_sidecar::cut_reason() {
         Some(why) => why.to_string(),
         None => format!("local model request failed: {e}"),
     }
+}
+
+fn has_tool_results(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+        })
+}
+
+/// llama-server rejects a null `content`. Every message gets a string.
+fn string_content(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        if message.get("content").is_none_or(Value::is_null) {
+            message["content"] = json!("");
+        }
+    }
+}
+
+const TOOL_CUT_NOTE: &str = "\n[… tool result left out to fit the on-device model …]\n";
+/// Shortest tool result `compact_old_tool_results` will leave, note included.
+const TOOL_RESULT_FLOOR: usize = 480;
+
+fn body_tokens(body: &Value) -> u64 {
+    serde_json::to_string(body)
+        .map(|text| (text.len() as u64).div_ceil(4))
+        .unwrap_or(u64::MAX)
+}
+
+/// Shrink tool results, oldest first, until the body fits `budget` tokens
+/// with the reply reserve already taken out of `budget`. Returns whether
+/// any result changed.
+fn compact_old_tool_results(body: &mut Value, budget: u64) -> bool {
+    let mut changed = false;
+    // A result already at the floor cannot get shorter. Skip it and cut the
+    // next oldest, instead of stopping the whole pass on that one.
+    let mut stuck = Vec::new();
+    for _ in 0..64 {
+        if body_tokens(body) <= budget {
+            return changed;
+        }
+        let Some(index) = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| {
+                messages.iter().enumerate().find_map(|(index, message)| {
+                    (!stuck.contains(&index)
+                        && message.get("role").and_then(Value::as_str) == Some("tool")
+                        && message
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.len() > TOOL_RESULT_FLOOR))
+                    .then_some(index)
+                })
+            })
+        else {
+            return changed;
+        };
+        let text = body["messages"][index]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let over = body_tokens(body).saturating_sub(budget);
+        let cut = (over as usize).saturating_mul(4).max(text.len() / 2).max(1);
+        let next = clip_tool_result(&text, cut);
+        if next.len() >= text.len() {
+            stuck.push(index);
+            continue;
+        }
+        body["messages"][index]["content"] = json!(next);
+        changed = true;
+    }
+    changed
+}
+
+fn clip_tool_result(text: &str, cut: usize) -> String {
+    let keep = text
+        .len()
+        .saturating_sub(cut)
+        .max(TOOL_RESULT_FLOOR.min(text.len()));
+    if keep >= text.len() {
+        return text.to_string();
+    }
+    let mut head = keep / 2;
+    while head > 0 && !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (keep - head);
+    while tail < text.len() && !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    if tail <= head {
+        return text.to_string();
+    }
+    format!("{}{TOOL_CUT_NOTE}{}", &text[..head], &text[tail..])
 }
 
 /// One streamed tool call being put back together.
@@ -596,7 +814,7 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
         if cancelled() {
             return Err("cancelled".into());
         }
-        let line = line.map_err(request_failed)?;
+        let line = line.map_err(request_failed_io)?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             continue;
         };
@@ -1383,5 +1601,304 @@ mod tests {
             .unwrap();
         handle.join().unwrap();
         assert_eq!(vecs, vec![vec![0.5, 0.5], vec![0.25, 0.75]]);
+    }
+
+    const CONTEXT_400: &str =
+        r#"{"error":{"message":"the request exceeds the available context size"}}"#;
+
+    fn write_status(stream: &mut std::net::TcpStream, status: u16, body: &str) {
+        use std::io::Write;
+        let reason = if status == 200 { "OK" } else { "Bad Request" };
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    }
+
+    /// `n` connections. Each call gets the request line and body.
+    fn http_hits(
+        n: usize,
+        on: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        use std::io::{BufRead, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut hits = Vec::new();
+            for _ in 0..n {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let path = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let (status, reply) = on(&path, &body);
+                write_status(&mut stream, status, &reply);
+                hits.push((path, body));
+            }
+            hits
+        });
+        (base, handle)
+    }
+
+    fn tool_followup(outputs: Vec<(&str, String)>) -> ResponsesRequest {
+        use crate::client::{ContentPart, InputItem};
+        let mut input = vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("read these files".into())],
+        }];
+        for (id, output) in outputs {
+            input.push(InputItem::FunctionCall {
+                call_id: id.into(),
+                name: "read_file".into(),
+                arguments: format!(r#"{{"path":"{id}.rs"}}"#),
+            });
+            input.push(InputItem::FunctionCallOutput {
+                call_id: id.into(),
+                output,
+            });
+        }
+        ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input,
+            conversation_id: "code".into(),
+            tools: vec![json!({
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a file.",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            })],
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        }
+    }
+
+    fn large_read() -> String {
+        let mut text = "HEAD-".to_string();
+        text.push_str(&"a".repeat(12_000));
+        text.push_str("the-middle-of-a-large-file");
+        text.push_str(&"b".repeat(12_000));
+        text.push_str("-TAIL");
+        text
+    }
+
+    #[test]
+    fn a_tool_followup_sends_string_arguments_a_matching_id_and_string_content() {
+        let (base, server) = http_hits(2, |path, _| {
+            if path.contains("GET /props") {
+                return (200, r#"{"n_ctx":8192}"#.into());
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#.into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let out = rt
+            .chat_tools(
+                &tool_followup(vec![("c1", "fn main() {}".into())]),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(out.text, "ok");
+        let hits = server.join().unwrap();
+        let body: Value = serde_json::from_str(&hits[1].1).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            json!(r#"{"path":"c1.rs"}"#)
+        );
+        assert!(assistant["tool_calls"][0]["function"]["arguments"].is_string());
+        assert!(!assistant["content"].is_null());
+        assert_eq!(assistant["content"], json!(""));
+        let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+        assert_eq!(tool["tool_call_id"], json!("c1"));
+        assert_eq!(tool["content"], json!("fn main() {}"));
+        assert!(messages.iter().all(|m| !m["content"].is_null()));
+    }
+
+    #[test]
+    fn a_local_http_error_includes_the_server_body_on_every_call() {
+        let exact = CONTEXT_400;
+        let (base, server) = http_hits(1, move |_, _| (400, exact.into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt
+            .chat_tools(
+                &ResponsesRequest {
+                    model: "local".into(),
+                    effort: None,
+                    input: Vec::new(),
+                    conversation_id: "c".into(),
+                    tools: Vec::new(),
+                    hosted_search: false,
+                    call_timeout: None,
+                    text_format: None,
+                },
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains(
+                r#"{"error":{"message":"the request exceeds the available context size"}}"#
+            ),
+            "{err}"
+        );
+        assert!(err.contains("local model HTTP 400:"), "{err}");
+        server.join().unwrap();
+
+        let (base, server) = http_hits(1, |_, _| (400, "stream broke".into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt
+            .chat_stream(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(err, "local model HTTP 400: stream broke");
+        server.join().unwrap();
+
+        let (base, server) = http_hits(1, |_, _| (500, "embed broke".into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt.embed(&["hi".into()], Some("embed")).unwrap_err();
+        assert_eq!(err, "local model HTTP 500: embed broke");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_long_error_body_is_capped() {
+        let marker = "UNIQUE_TAIL_MARKER";
+        let body = format!(
+            "{}{marker}",
+            "x".repeat(grokhub_core::http::STATUS_BODY_CAP)
+        );
+        let (base, server) = http_hits(1, move |_, _| (400, body.clone()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt
+            .chat_stream(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(err.starts_with("local model HTTP 400: "), "{err}");
+        assert!(!err.contains(marker), "{err}");
+        assert!(err.len() <= "local model HTTP 400: ".len() + grokhub_core::http::STATUS_BODY_CAP);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_game_cut_still_names_the_game() {
+        super::super::local_sidecar::set_cut_for_test(true);
+        let (base, server) = http_hits(1, |_, _| (400, "status code 400".into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt.chat_stream(
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            &mut |_| {},
+        );
+        super::super::local_sidecar::set_cut_for_test(false);
+        assert_eq!(
+            err.unwrap_err(),
+            "the on-device model stopped because a game started"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn three_large_reads_fit_and_the_next_completion_continues() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, server) = http_hits(3, move |path, body| {
+            if path.contains("GET /props") {
+                return (200, r#"{"n_ctx":4096}"#.into());
+            }
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 || body.contains("the-middle-of-a-large-file") {
+                return (400, CONTEXT_400.into());
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"next"}}]}"#.into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(vec![
+            ("cargo", large_read()),
+            ("mcp", large_read()),
+            ("idem", large_read()),
+        ]);
+        let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.text, "next");
+        let hits = server.join().unwrap();
+        let posts: Vec<_> = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .collect();
+        assert_eq!(
+            posts.len(),
+            2,
+            "{:?}",
+            hits.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
+        assert!(
+            !posts[0].1.contains("the-middle-of-a-large-file"),
+            "first request still carried the unread middle"
+        );
+        assert!(!posts[1].1.contains("the-middle-of-a-large-file"));
+    }
+
+    #[test]
+    fn a_context_rejection_that_still_does_not_fit_says_the_context_is_full() {
+        let (base, server) = http_hits(3, |path, _| {
+            if path.contains("GET /props") {
+                return (200, r#"{"n_ctx":4096}"#.into());
+            }
+            (400, CONTEXT_400.into())
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(vec![
+            ("cargo", large_read()),
+            ("mcp", large_read()),
+            ("idem", large_read()),
+        ]);
+        let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
+        assert!(err.contains("The on-device context is full."), "{err}");
+        assert!(
+            err.contains(
+                r#"{"error":{"message":"the request exceeds the available context size"}}"#
+            ),
+            "{err}"
+        );
+        let hits = server.join().unwrap();
+        let posts = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .count();
+        assert_eq!(posts, 2);
     }
 }
