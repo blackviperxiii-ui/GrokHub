@@ -317,6 +317,12 @@ fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
             "{line}. Its tools join the next turn once this chat's tool list refreshes."
         )),
         Err(err) => {
+            let kept = crate::mcp::configured().iter().any(|row| {
+                row.name == name && matches!(row.sign_in, crate::mcp::SignIn::SignedIn(_))
+            });
+            if kept {
+                return Err(err);
+            }
             drop_catalog_setup(&name, "cancelled connector sign-in");
             if !offered.load(Ordering::SeqCst) {
                 return Err(err);

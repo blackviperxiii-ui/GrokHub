@@ -320,6 +320,8 @@ pub(super) mod tests {
         pub refreshes: Arc<AtomicUsize>,
         pub tool_calls: Arc<AtomicUsize>,
         pub seen: Arc<Mutex<Vec<String>>>,
+        /// When set, `/mcp` stays 401 even with the live bearer.
+        pub down: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     }
 
@@ -334,19 +336,21 @@ pub(super) mod tests {
                 refreshes: Arc::new(AtomicUsize::new(0)),
                 tool_calls: Arc::new(AtomicUsize::new(0)),
                 seen: Arc::new(Mutex::new(Vec::new())),
+                down: Arc::new(AtomicBool::new(false)),
                 stop: Arc::new(AtomicBool::new(false)),
             };
-            let (live, refreshes, calls, seen, stop) = (
+            let (live, refreshes, calls, seen, down, stop) = (
                 me.live.clone(),
                 me.refreshes.clone(),
                 me.tool_calls.clone(),
                 me.seen.clone(),
+                me.down.clone(),
                 me.stop.clone(),
             );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((sock, _)) => serve(sock, port, &live, &refreshes, &calls, &seen),
+                        Ok((sock, _)) => serve(sock, port, &live, &refreshes, &calls, &seen, &down),
                         Err(_) => std::thread::sleep(Duration::from_millis(5)),
                     }
                 }
@@ -380,6 +384,7 @@ pub(super) mod tests {
         refreshes: &AtomicUsize,
         calls: &AtomicUsize,
         seen: &Mutex<Vec<String>>,
+        down: &AtomicBool,
     ) {
         let _ = sock.set_nonblocking(false);
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
@@ -453,7 +458,8 @@ pub(super) mod tests {
                 }
             }
             ("POST", "/mcp") => {
-                if auth != format!("Bearer {}", live.lock().unwrap()) {
+                if down.load(Ordering::SeqCst) || auth != format!("Bearer {}", live.lock().unwrap())
+                {
                     let challenge = format!(
                         "WWW-Authenticate: Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp:tools\"\r\n"
                     );
