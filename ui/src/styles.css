@@ -7965,6 +7965,39 @@ button.primary:not(.quick-chip) {
   margin: 0;
 }
 
+.code-session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.code-session-row .code-skill {
+  flex: 1;
+  min-width: 0;
+}
+
+.code-session-row .card-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-session-row > button {
+  flex: none;
+}
+
+.code-session-more {
+  flex: none;
+  opacity: 0;
+}
+
+.code-session-row:hover .code-session-more,
+.code-session-row:focus-within .code-session-more,
+.code-session-more[aria-expanded="true"] {
+  opacity: 1;
+}
+
 .code-project-list {
   list-style: none;
   margin: 0;
