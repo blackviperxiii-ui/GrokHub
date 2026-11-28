@@ -647,15 +647,34 @@ fn next_token() -> String {
     )
 }
 
-fn file_url(path: &Path, id: &str) -> String {
-    let text = path.to_string_lossy();
-    let mut encoded = String::from("file://");
-    if !text.starts_with('/') {
-        encoded.push('/');
+/// Drop the Windows `\\?\` / `\\?\UNC\` prefix so card URLs stay stable.
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
+}
+
+/// Relative vault titles always use `/`, even on Windows.
+fn vault_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn file_url(path: &Path, id: &str) -> String {
+    let clean = strip_verbatim(path);
+    let mut text = clean.to_string_lossy().replace('\\', "/");
+    if !text.starts_with('/') {
+        text.insert(0, '/');
+    }
+    let mut encoded = String::from("file://");
     for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+            // Keep `:` so Windows drive letters stay `file:///C:/…`.
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
                 encoded.push(byte as char);
             }
             _ => encoded.push_str(&format!("%{byte:02X}")),
@@ -694,11 +713,7 @@ fn scan_vault(dir: &Path, root: &Path, depth: usize, out: &mut Vec<VaultBoard>) 
         if canon.is_dir() {
             scan_vault(&canon, root, depth + 1, out);
         } else if name.ends_with(".md") && kanban_head(&canon) {
-            let title = canon
-                .strip_prefix(root)
-                .unwrap_or(&canon)
-                .to_string_lossy()
-                .to_string();
+            let title = vault_rel(canon.strip_prefix(root).unwrap_or(&canon));
             out.push(VaultBoard {
                 id: canon.to_string_lossy().to_string(),
                 title,
@@ -763,6 +778,23 @@ mod tests {
     }
 
     #[test]
+    fn file_url_strips_verbatim_and_uses_forward_slashes() {
+        assert_eq!(
+            file_url(Path::new(r"\\?\C:\Users\user\vault\Code.md"), "card-mine"),
+            "file:///C:/Users/user/vault/Code.md#^card-mine"
+        );
+        assert_eq!(
+            file_url(Path::new(r"C:\Users\user\vault\Code.md"), "card-mine"),
+            "file:///C:/Users/user/vault/Code.md#^card-mine"
+        );
+        assert_eq!(
+            file_url(Path::new("/home/user/vault/Code.md"), "card-mine"),
+            "file:///home/user/vault/Code.md#^card-mine"
+        );
+        assert_eq!(vault_rel(Path::new(r"boards\Later.md")), "boards/Later.md");
+    }
+
+    #[test]
     fn the_fixture_vault_passes_the_shared_contract() {
         let (root, board) = vault("contract");
         let provider = ObsidianBoard::live();
@@ -776,10 +808,24 @@ mod tests {
         assert_eq!(listed[0].assignee, "Code");
         assert_eq!(listed[0].status, "Ready");
         let canon = board.canonicalize().unwrap();
-        assert_eq!(
-            listed[0].url,
-            format!("file://{}#^card-mine", canon.display())
+        let expected = file_url(&canon, "card-mine");
+        assert!(
+            expected.starts_with("file:///"),
+            "card urls are absolute file URLs: {expected}"
         );
+        assert!(
+            expected.ends_with("#^card-mine"),
+            "card urls keep the block id: {expected}"
+        );
+        assert!(
+            !expected.contains('\\') && !expected.contains("%5C"),
+            "card urls never carry Windows separators: {expected}"
+        );
+        assert!(
+            !expected.contains("%3F"),
+            "card urls strip the Windows verbatim prefix: {expected}"
+        );
+        assert_eq!(listed[0].url, expected);
         exercise_contract(&provider, &config).unwrap();
         let text = fs::read_to_string(&board).unwrap();
         assert_eq!(
