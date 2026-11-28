@@ -4021,7 +4021,7 @@ fn lone_field(value: &serde_json::Value) -> Option<String> {
 fn card_fields(tool: &str) -> &'static [&'static str] {
     match tool {
         "read_file" => &["target_file"],
-        "list_dir" | "grep" | "glob" | "repo_map" | "skill" => &["path"],
+        "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
         "write" => &["path", "file_path", "target_file"],
         "search_replace" => &["file_path", "path", "target_file"],
         "run_terminal_command" | "monitor" => &["command"],
@@ -12478,6 +12478,11 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ("repo_map", r#"{"path":"crates"}"#, "crates"),
             ("repo_map", "{}", ALL),
             (
+                "lsp",
+                r#"{"operation":"definition","path":"crates/lib.rs","line":1}"#,
+                "crates/lib.rs",
+            ),
+            (
                 "get_command_or_subagent_output",
                 r#"{"task_id":"t1","path":"README.md"}"#,
                 ALL,
@@ -12828,7 +12833,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 83);
+        assert_eq!(native.len(), 84);
     }
 
     #[test]

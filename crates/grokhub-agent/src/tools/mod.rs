@@ -447,6 +447,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "list_dir"
             | "grep"
             | "glob"
+            | "lsp"
             | "repo_map"
             | "write"
             | "search_replace"

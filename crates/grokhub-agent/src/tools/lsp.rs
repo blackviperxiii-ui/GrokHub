@@ -533,9 +533,9 @@ fn uri_to_display(workspace: &Path, uri: &str) -> String {
         .unwrap_or(uri)
         .replace("%3A", ":")
         .replace("%3a", ":");
-    let path = if cfg!(windows) && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-        PathBuf::from(trimmed)
-    } else if !uri.starts_with("file:///") {
+    let path = if (cfg!(windows) && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        || !uri.starts_with("file:///")
+    {
         PathBuf::from(trimmed)
     } else {
         PathBuf::from(format!("/{trimmed}"))
