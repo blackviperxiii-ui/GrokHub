@@ -1162,4 +1162,65 @@ mod tests {
         );
         assert!(crate::harness::open_mcp_signin(&root, "auth-ok").is_some());
     }
+
+    #[test]
+    fn a_chat_oauth_finish_seals_with_no_credentials_park() {
+        crate::mcp::TEST_CREDENTIALS_REQUIRED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let root = crate::harness::test_dir("conn-catalog-oauth-no-park");
+        crate::harness::use_key_store_for(
+            &root,
+            std::sync::Arc::new(crate::harness::MemoryKeyStore::new()),
+        );
+        let _guard = crate::perm::ConfigGuard::set(&root);
+        let server = crate::mcp::AuthMcp::start();
+        let entry = CatalogEntry {
+            id: "auth-chat".into(),
+            name: "Auth Chat".into(),
+            publisher: "Test".into(),
+            category: "Test".into(),
+            description: "OAuth fixture".into(),
+            logo: "A".into(),
+            transport: "http".into(),
+            command: Vec::new(),
+            url: server.url(),
+            auth: CatalogAuth::Oauth,
+            key_env: String::new(),
+            key_hint: String::new(),
+            registry_id: String::new(),
+            source: "https://example.com/auth-chat".into(),
+            capabilities: vec!["echo".into()],
+            permissions: "Test only.".into(),
+            tools: Vec::new(),
+            env: Default::default(),
+        };
+        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
+        crate::mcp::attach_elicit("oauth-chat", inbox);
+        let approve = crate::mcp::approving_browser("good-code");
+        let mut emit = move |view: crate::mcp::ElicitView| {
+            assert_eq!(view.mode, "url");
+            approve(&view.url).unwrap();
+            let _ = tx.send(crate::mcp::ElicitNote {
+                id: view.id,
+                action: "accept".into(),
+                content: Some(json!({})),
+            });
+        };
+        let mut wait = |_id: &str| crate::mcp::ElicitAnswer::Accept(json!({}));
+        let mut ask = |_m: &str| None;
+        let out = crate::mcp::with_elicit(true, "oauth-chat", &mut emit, &mut wait, || {
+            add_catalog(&entry, "connect from chat", &mut ask)
+        });
+        crate::mcp::detach_elicit("oauth-chat");
+        crate::mcp::TEST_CREDENTIALS_REQUIRED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let line = out.expect("chat oauth should finish");
+        assert_eq!(
+            line,
+            "Signed in to auth-chat. Its tools join the next turn once this chat's tool list refreshes."
+        );
+        assert!(
+            crate::harness::pending_parks(&root).is_empty(),
+            "chat sign-in posts no second approval"
+        );
+        assert!(crate::harness::open_mcp_signin(&root, "auth-chat").is_some());
+    }
 }

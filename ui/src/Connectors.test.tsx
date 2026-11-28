@@ -144,6 +144,7 @@ describe("Connectors", () => {
     await userEvent.click(within(box).getByRole("button", { name: "Disconnect…" }));
     expect(api.disconnectConnector).not.toHaveBeenCalled();
     const question = within(box).getByRole("group", { name: "Disconnect box?" });
+    expect(screen.getAllByRole("group")).toHaveLength(1);
     expect(question).toHaveTextContent("its sign-in and saved token are deleted");
 
     await userEvent.click(within(question).getByRole("button", { name: "Keep" }));
@@ -213,8 +214,11 @@ describe("Connectors", () => {
     expect(within(screen.getByRole("listitem", { name: "box" })).getByRole("switch")).not.toBeChecked();
 
     const notion = screen.getByRole("listitem", { name: "notion" });
+    expect(within(notion).queryByRole("group")).not.toBeInTheDocument();
     await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    expect(api.signInConnector).toHaveBeenCalledTimes(1);
     expect(api.signInConnector).toHaveBeenCalledWith("notion");
+    expect(within(notion).queryByRole("group")).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Signed in to Notion as ada@example.com");
   });
 
