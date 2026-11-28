@@ -9670,6 +9670,8 @@ pub fn run() {
             // The learned-tier key (sealed memory, scope grants and what the
             // indexers learn) lives in the OS keyring too, as in the cabin.
             grokhub_agent::harness::use_os_keyring();
+            // Saved connector sign-ins connect here, before anyone opens Connectors.
+            grokhub_agent::mcp::connect_in_background(&agent::workspace_for(&loaded.workspace));
             // The full device profile, shared with the cabin: sizes local
             // model launches and sets the router's battery and low-end tier.
             #[cfg(desktop)]
