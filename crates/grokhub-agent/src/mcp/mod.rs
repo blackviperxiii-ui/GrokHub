@@ -1495,6 +1495,41 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     }
 }
 
+/// Board-watcher calls on the signed-in Notion connector. Not an approval
+/// and not a session tool: only the three board tools, and a refusal here
+/// does not set Always or grant a hard gate.
+pub fn notion_board_call(tool: &str, args: &Value) -> Result<Value, String> {
+    const ALLOWED: &[&str] = &[
+        "notion-fetch",
+        "notion-query-data-sources",
+        "notion-update-page",
+    ];
+    if !ALLOWED.contains(&tool) {
+        return Err(format!("board watcher does not call {tool}"));
+    }
+    let slots = slots_now();
+    let Some(slot) = slots.get("notion").cloned() else {
+        return Err("Notion connector is not connected".into());
+    };
+    let (shared, timeout) = {
+        let inner = lock_slot(&slot);
+        let Some(shared) = inner.conn.clone() else {
+            return Err("Notion connector is not connected".into());
+        };
+        (shared, inner.def.tool_timeout)
+    };
+    let (text, failed, raw) =
+        lock_conn(&shared).call(tool, args, None, timeout, &|| false, true)?;
+    if failed {
+        return Err(if text.is_empty() {
+            "Notion tool failed".into()
+        } else {
+            text
+        });
+    }
+    Ok(raw)
+}
+
 /// Call an app-visible MCP tool from an in-chat MCP App iframe. Rejects tools
 /// that are not app-visible. Returns the JSON-RPC `tools/call` result value.
 pub fn app_call_tool(server: &str, name: &str, args: &Value) -> Result<Value, String> {
