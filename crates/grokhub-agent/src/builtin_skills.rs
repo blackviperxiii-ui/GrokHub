@@ -3,10 +3,10 @@
 //! `python3 .github/scripts/vstack_sync.py sync --tag vX.Y.Z`.
 
 /// Bundled upstream vstack tag.
-pub const BUILTIN_VSTACK_TAG: &str = "v1.8.0";
+pub const BUILTIN_VSTACK_TAG: &str = "v1.8.1";
 
 /// Bundled upstream vstack commit.
-pub const BUILTIN_VSTACK_COMMIT: &str = "1f92bd32792f001a16191a6297056c350c5caff5";
+pub const BUILTIN_VSTACK_COMMIT: &str = "8ec6c01297dfdc0cc85695ca905739bdc54a9736";
 
 /// Bundled vstack skills (MIT; see `assets/skills/CREDITS.md`): folder and
 /// `SKILL.md`.
@@ -82,6 +82,10 @@ pub const BUILTIN_SKILL_BODIES: &[(&str, &str)] = &[
     (
         "lean-tests",
         include_str!("../assets/skills/lean-tests/SKILL.md"),
+    ),
+    (
+        "log-papercut",
+        include_str!("../assets/skills/log-papercut/SKILL.md"),
     ),
     (
         "maintain-formal-verification-skill",
