@@ -40,6 +40,7 @@ import { CodeReviewPanel } from "./ReviewPanel";
 import { Agents } from "./Agents";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { CodeDeploy } from "./CodeDeploy";
+import { BoardWatchPanel } from "./BoardWatchPanel";
 import { CodePanelSettings } from "./CodePanelSettings";
 import { CodeProjects, folderName } from "./CodeProjects";
 import type { View } from "./Palette";
@@ -331,7 +332,7 @@ export function Code({
   }, []);
 
   const onPanelState = useCallback((next: CodePanelState) => {
-    setLocalOnlyRoute(Boolean(next?.settings?.localOnlyNonstop));
+    setLocalOnlyRoute(Boolean(next?.settings?.codeLocalOnly));
   }, []);
 
   // Refresh the active project's route chip whenever the project switches or a turn ends.
@@ -339,7 +340,7 @@ export function Code({
     let active = true;
     codePanelState().then(
       (next) => {
-        if (active && next?.settings) setLocalOnlyRoute(next.settings.localOnlyNonstop);
+        if (active && next?.settings) setLocalOnlyRoute(next.settings.codeLocalOnly);
       },
       () => {},
     );
@@ -563,12 +564,15 @@ export function Code({
               />
             </div>
             {sideTab === "settings" && (
-              <CodePanelSettings
-                key={switches}
-                refresh={ended}
-                onState={onPanelState}
-                onRestored={() => setShipped((n) => n + 1)}
-              />
+              <>
+                <BoardWatchPanel key={`board-${switches}`} refresh={ended} />
+                <CodePanelSettings
+                  key={switches}
+                  refresh={ended}
+                  onState={onPanelState}
+                  onRestored={() => setShipped((n) => n + 1)}
+                />
+              </>
             )}
             {sideTab !== "helpers" && sideTab !== "projects" && sideTab !== "settings" && (
               <CodeWorkspace

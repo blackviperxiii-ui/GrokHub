@@ -1,0 +1,1324 @@
+//! Code-tab board watcher (Spec v1, slice S1).
+//!
+//! Polls a configured board for cards assigned to `mine`, claims each one
+//! with a local lease plus a board-side claim, and hands the host a start
+//! order. The order is always Ask and never an approval. The toggle defaults
+//! off. Hard gates inside a session stay on the normal approval path.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::scheduler_lease::{lease_fresh, read_lease, shell_may_fire, SchedulerLease};
+use crate::work_file::write_private_atomic;
+
+pub const CONFIG_FILE: &str = "board-watch.json";
+pub const STATE_FILE: &str = "board-watch-state.json";
+pub const LEASE_DIR: &str = "board-watch-leases";
+/// Default poll. A configured `poll_ms` replaces it.
+pub const DEFAULT_POLL_MS: u64 = 5 * 60 * 1000;
+/// Backoff stops growing here.
+pub const MAX_BACKOFF_MS: u64 = 30 * 60 * 1000;
+pub const LOG_CAP: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_poll")]
+    pub poll_ms: u64,
+    #[serde(default)]
+    pub projects: Vec<ProjectBoard>,
+}
+
+fn default_poll() -> u64 {
+    DEFAULT_POLL_MS
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_ms: DEFAULT_POLL_MS,
+            projects: Vec::new(),
+        }
+    }
+}
+
+/// One project's board. `mine` is the assignee value this watcher may touch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoard {
+    pub project_id: String,
+    pub provider: String,
+    /// Provider board id (a Notion data source URL, later a GitHub project).
+    pub board_id: String,
+    pub mine: String,
+    #[serde(default = "assigned_property")]
+    pub assignee_property: String,
+    /// `select` or `person`.
+    #[serde(default = "select_kind")]
+    pub assignee_kind: String,
+    #[serde(default = "status_property")]
+    pub status_property: String,
+    #[serde(default = "in_progress_label")]
+    pub in_progress: String,
+    #[serde(default = "done_label")]
+    pub done: String,
+    #[serde(default = "blocked_label")]
+    pub blocked: String,
+    #[serde(default = "pr_property")]
+    pub pr_property: String,
+}
+
+fn assigned_property() -> String {
+    "Assigned".into()
+}
+fn select_kind() -> String {
+    "select".into()
+}
+fn status_property() -> String {
+    "Status".into()
+}
+fn in_progress_label() -> String {
+    "In Progress".into()
+}
+fn done_label() -> String {
+    "Done".into()
+}
+fn blocked_label() -> String {
+    "Blocked".into()
+}
+fn pr_property() -> String {
+    "PR".into()
+}
+
+impl ProjectBoard {
+    pub fn notion(
+        project_id: impl Into<String>,
+        board_id: impl Into<String>,
+        mine: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: project_id.into(),
+            provider: "notion".into(),
+            board_id: board_id.into(),
+            mine: mine.into(),
+            assignee_property: assigned_property(),
+            assignee_kind: select_kind(),
+            status_property: status_property(),
+            in_progress: in_progress_label(),
+            done: done_label(),
+            blocked: blocked_label(),
+            pr_property: pr_property(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardCard {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    /// The assignee value the provider read. The watcher still checks `mine`.
+    pub assignee: String,
+    /// Status before this tick's claim.
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardState {
+    InProgress,
+    Pr,
+    Done { reason: String },
+    Blocked { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimProof {
+    pub confirmed: bool,
+}
+
+/// What the host starts. Always Ask. This is not an approval grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOrder {
+    pub project_id: String,
+    pub card_id: String,
+    pub title: String,
+    pub url: String,
+    pub permission: StartPermission,
+    pub brief: String,
+}
+
+/// The only permission a board start carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPermission {
+    Ask,
+}
+
+impl StartOrder {
+    pub fn new(project_id: &str, card: &BoardCard) -> Self {
+        Self {
+            project_id: project_id.to_string(),
+            card_id: card.id.clone(),
+            title: card.title.clone(),
+            url: card.url.clone(),
+            permission: StartPermission::Ask,
+            brief: format!("{}\n{}", card.title, card.url),
+        }
+    }
+
+    /// A start never grants an approval. Hard gates stay on the session path.
+    pub fn grants_approval(&self) -> bool {
+        false
+    }
+}
+
+pub trait BoardProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String>;
+    fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String>;
+    fn write_status(
+        &self,
+        config: &ProjectBoard,
+        card: &BoardCard,
+        state: &BoardState,
+        pr_url: Option<&str>,
+    ) -> Result<(), String>;
+    fn release(&self, config: &ProjectBoard, card: &BoardCard) -> Result<(), String>;
+}
+
+#[derive(Default)]
+pub struct Registry {
+    providers: BTreeMap<String, Arc<dyn BoardProvider>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, provider: Arc<dyn BoardProvider>) {
+        self.providers.insert(provider.id().to_string(), provider);
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn BoardProvider> {
+        self.providers.get(id).map(|p| p.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingWrite {
+    project_id: String,
+    provider: String,
+    card: BoardCard,
+    state: BoardState,
+    #[serde(default)]
+    pr_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    pub at_ms: u64,
+    pub kind: String,
+    pub card_id: String,
+    pub detail: String,
+    /// Card page, when the event has one. Empty for watcher-level lines.
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct WatchState {
+    #[serde(default)]
+    fails: u32,
+    #[serde(default)]
+    was_enabled: bool,
+    #[serde(default)]
+    started: Vec<String>,
+    #[serde(default)]
+    pending: Vec<PendingWrite>,
+    #[serde(default)]
+    log: Vec<Activity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tick {
+    pub polled: bool,
+    pub started: Vec<StartOrder>,
+    pub errors: Vec<String>,
+    pub next_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaseMeta {
+    watcher: String,
+    pid: u32,
+    beat_ms: u64,
+}
+
+pub fn load_config(config_dir: &Path) -> Result<WatchConfig, String> {
+    let path = config_dir.join(CONFIG_FILE);
+    match fs::read_to_string(&path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(WatchConfig::default()),
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("board watch config: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WatchConfig::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn save_config(config_dir: &Path, config: &WatchConfig) -> Result<(), String> {
+    let raw = serde_json::to_string(config).map_err(|e| e.to_string())?;
+    write_private_atomic(&config_dir.join(CONFIG_FILE), raw.as_bytes())
+}
+
+/// Replace one project's board row. The toggle stays as it was (off when the
+/// file is new).
+pub fn upsert_project(config_dir: &Path, project: ProjectBoard) -> Result<WatchConfig, String> {
+    let mut config = load_config(config_dir)?;
+    if let Some(slot) = config
+        .projects
+        .iter_mut()
+        .find(|row| row.project_id == project.project_id)
+    {
+        *slot = project;
+    } else {
+        config.projects.push(project);
+    }
+    save_config(config_dir, &config)?;
+    Ok(config)
+}
+
+/// Persist the watcher toggle. Project rows are left as they are.
+pub fn set_enabled(config_dir: &Path, enabled: bool) -> Result<WatchConfig, String> {
+    let mut config = load_config(config_dir)?;
+    config.enabled = enabled;
+    save_config(config_dir, &config)?;
+    Ok(config)
+}
+
+fn load_state(config_dir: &Path) -> WatchState {
+    fs::read_to_string(config_dir.join(STATE_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(config_dir: &Path, state: &WatchState) {
+    if let Ok(raw) = serde_json::to_string(state) {
+        let _ = write_private_atomic(&config_dir.join(STATE_FILE), raw.as_bytes());
+    }
+}
+
+fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: impl Into<String>) {
+    note_url(state, at_ms, kind, card_id, "", detail);
+}
+
+fn note_url(
+    state: &mut WatchState,
+    at_ms: u64,
+    kind: &str,
+    card_id: &str,
+    url: &str,
+    detail: impl Into<String>,
+) {
+    state.log.push(Activity {
+        at_ms,
+        kind: kind.to_string(),
+        card_id: card_id.to_string(),
+        detail: detail.into(),
+        url: url.to_string(),
+    });
+    if state.log.len() > LOG_CAP {
+        let drop_n = state.log.len() - LOG_CAP;
+        state.log.drain(0..drop_n);
+    }
+}
+
+pub fn activities(config_dir: &Path) -> Vec<Activity> {
+    load_state(config_dir).log
+}
+
+fn remembered_url(state: &WatchState, card_id: &str) -> String {
+    state
+        .log
+        .iter()
+        .rev()
+        .find(|row| row.card_id == card_id && !row.url.is_empty())
+        .map(|row| row.url.clone())
+        .unwrap_or_default()
+}
+
+/// A successful status write. In Progress stays `write_back`. A PR, Done, or
+/// Blocked line uses its own kind so the Code tab can show it.
+fn log_write(
+    state: &mut WatchState,
+    at_ms: u64,
+    card: &BoardCard,
+    written: &BoardState,
+    pr_url: Option<&str>,
+    retry: bool,
+) {
+    let (kind, detail) = match written {
+        BoardState::InProgress => (
+            "write_back",
+            if retry {
+                "retry ok".to_string()
+            } else {
+                "in progress".to_string()
+            },
+        ),
+        BoardState::Pr => ("pr", pr_url.unwrap_or("").to_string()),
+        BoardState::Done { reason } => ("done", reason.clone()),
+        BoardState::Blocked { reason } => ("blocked", reason.clone()),
+    };
+    note_url(state, at_ms, kind, &card.id, &card.url, detail);
+}
+
+fn backoff_ms(poll_ms: u64, fails: u32) -> u64 {
+    if fails == 0 {
+        return poll_ms.max(1);
+    }
+    let shift = fails.min(8);
+    poll_ms
+        .saturating_mul(1u64 << shift)
+        .clamp(poll_ms, MAX_BACKOFF_MS)
+}
+
+fn lease_key(card_id: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in card_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn lease_dir(config_dir: &Path, card_id: &str) -> PathBuf {
+    config_dir.join(LEASE_DIR).join(lease_key(card_id))
+}
+
+fn read_meta(dir: &Path) -> Option<LeaseMeta> {
+    serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).ok()?).ok()
+}
+
+fn meta_fresh(meta: &LeaseMeta, now_ms: u64) -> bool {
+    lease_fresh(
+        &SchedulerLease {
+            owner: crate::scheduler_lease::LeaseOwner::Shell,
+            pid: meta.pid,
+            beat_ms: meta.beat_ms,
+        },
+        now_ms,
+    )
+}
+
+/// Take the local lease for `card_id`. One winner. A lease older than
+/// [`crate::scheduler_lease::LEASE_FRESH_MS`] can be retaken. A meta file
+/// that is still being written is left alone.
+pub fn try_acquire(
+    config_dir: &Path,
+    card_id: &str,
+    watcher: &str,
+    pid: u32,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let dir = lease_dir(config_dir, card_id);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("meta.json");
+    for _ in 0..4 {
+        let meta = LeaseMeta {
+            watcher: watcher.to_string(),
+            pid,
+            beat_ms: now_ms,
+        };
+        let raw = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let Some(held) = read_meta(&dir) else {
+                    return Ok(false);
+                };
+                if held.watcher == watcher && meta_fresh(&held, now_ms) {
+                    write_private_atomic(&path, raw.as_bytes())?;
+                    return Ok(true);
+                }
+                if meta_fresh(&held, now_ms) {
+                    return Ok(false);
+                }
+                let _ = fs::remove_file(&path);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+pub fn release_lease(config_dir: &Path, card_id: &str, watcher: &str) {
+    let dir = lease_dir(config_dir, card_id);
+    if read_meta(&dir).is_some_and(|meta| meta.watcher == watcher) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+pub fn watcher_id(pid: u32, project_id: &str) -> String {
+    format!("{pid}:{project_id}")
+}
+
+/// One poll. Toggle off does not call a provider. A provider error is logged
+/// and retried on a later tick.
+pub fn tick(
+    config_dir: &Path,
+    registry: &Registry,
+    now_ms: u64,
+    pid: u32,
+    starter: &mut dyn FnMut(&StartOrder) -> Result<String, String>,
+) -> Tick {
+    let config = match load_config(config_dir) {
+        Ok(config) => config,
+        Err(err) => {
+            let mut state = load_state(config_dir);
+            state.fails = state.fails.saturating_add(1);
+            note(&mut state, now_ms, "error", "", err.clone());
+            let wait = backoff_ms(DEFAULT_POLL_MS, state.fails);
+            save_state(config_dir, &state);
+            return Tick {
+                polled: false,
+                started: Vec::new(),
+                errors: vec![err],
+                next_wait_ms: wait,
+            };
+        }
+    };
+    let poll = if config.poll_ms == 0 {
+        DEFAULT_POLL_MS
+    } else {
+        config.poll_ms
+    };
+    let mut state = load_state(config_dir);
+    if !config.enabled {
+        if state.was_enabled {
+            note(
+                &mut state,
+                now_ms,
+                "polling_stopped",
+                "",
+                "toggle off; claimed cards left as they are",
+            );
+        }
+        state.was_enabled = false;
+        save_state(config_dir, &state);
+        return Tick {
+            polled: false,
+            started: Vec::new(),
+            errors: Vec::new(),
+            next_wait_ms: poll,
+        };
+    }
+    state.was_enabled = true;
+    if !shell_may_fire(read_lease(config_dir).as_ref(), pid, now_ms) {
+        save_state(config_dir, &state);
+        return Tick {
+            polled: false,
+            started: Vec::new(),
+            errors: Vec::new(),
+            next_wait_ms: poll,
+        };
+    }
+
+    let mut started = Vec::new();
+    let mut errors = Vec::new();
+    retry_pending(
+        config_dir,
+        registry,
+        &config,
+        &mut state,
+        now_ms,
+        &mut errors,
+    );
+
+    for project in &config.projects {
+        let Some(provider) = registry.get(&project.provider) else {
+            let err = format!("no board provider {}", project.provider);
+            errors.push(err.clone());
+            note(&mut state, now_ms, "error", "", err);
+            continue;
+        };
+        let cards = match provider.list_mine(project) {
+            Ok(cards) => cards,
+            Err(err) => {
+                errors.push(err.clone());
+                note(&mut state, now_ms, "error", "", err);
+                continue;
+            }
+        };
+        for card in cards {
+            if card.assignee != project.mine {
+                note(
+                    &mut state,
+                    now_ms,
+                    "skipped",
+                    &card.id,
+                    format!("assignee {} is not {}", card.assignee, project.mine),
+                );
+                continue;
+            }
+            if state.started.iter().any(|id| id == &card.id) {
+                continue;
+            }
+            let watcher = watcher_id(pid, &project.project_id);
+            let held = match try_acquire(config_dir, &card.id, &watcher, pid, now_ms) {
+                Ok(held) => held,
+                Err(err) => {
+                    errors.push(err.clone());
+                    note(&mut state, now_ms, "error", &card.id, err);
+                    continue;
+                }
+            };
+            if !held {
+                note(&mut state, now_ms, "skipped", &card.id, "lease held");
+                continue;
+            }
+            if card.status == project.in_progress {
+                release_lease(config_dir, &card.id, &watcher);
+                note(
+                    &mut state,
+                    now_ms,
+                    "skipped",
+                    &card.id,
+                    "already in progress on the board",
+                );
+                continue;
+            }
+            match provider.claim(project, &card) {
+                Ok(proof) if proof.confirmed => {
+                    note_url(
+                        &mut state,
+                        now_ms,
+                        "claimed",
+                        &card.id,
+                        &card.url,
+                        card.title.clone(),
+                    );
+                }
+                Ok(_) => {
+                    release_lease(config_dir, &card.id, &watcher);
+                    note(
+                        &mut state,
+                        now_ms,
+                        "skipped",
+                        &card.id,
+                        "board claim was not confirmed",
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    release_lease(config_dir, &card.id, &watcher);
+                    errors.push(err.clone());
+                    note_url(&mut state, now_ms, "error", &card.id, &card.url, err);
+                    continue;
+                }
+            }
+            let order = StartOrder::new(&project.project_id, &card);
+            debug_assert!(!order.grants_approval());
+            match starter(&order) {
+                Ok(session) => {
+                    note_url(
+                        &mut state,
+                        now_ms,
+                        "started",
+                        &card.id,
+                        &card.url,
+                        format!("session {session}"),
+                    );
+                    started.push(order);
+                    if !state.started.iter().any(|id| id == &card.id) {
+                        state.started.push(card.id.clone());
+                    }
+                    if let Err(err) =
+                        provider.write_status(project, &card, &BoardState::InProgress, None)
+                    {
+                        errors.push(err.clone());
+                        note_url(&mut state, now_ms, "write_failed", &card.id, &card.url, err);
+                        state.pending.push(PendingWrite {
+                            project_id: project.project_id.clone(),
+                            provider: project.provider.clone(),
+                            card: card.clone(),
+                            state: BoardState::InProgress,
+                            pr_url: None,
+                        });
+                    } else {
+                        log_write(
+                            &mut state,
+                            now_ms,
+                            &card,
+                            &BoardState::InProgress,
+                            None,
+                            false,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Err(release_err) = provider.release(project, &card) {
+                        errors.push(release_err.clone());
+                        note(&mut state, now_ms, "error", &card.id, release_err);
+                    }
+                    release_lease(config_dir, &card.id, &watcher);
+                    errors.push(err.clone());
+                    note(&mut state, now_ms, "error", &card.id, err);
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        state.fails = 0;
+    } else {
+        state.fails = state.fails.saturating_add(1);
+    }
+    let wait = backoff_ms(poll, state.fails);
+    save_state(config_dir, &state);
+    Tick {
+        polled: true,
+        started,
+        errors,
+        next_wait_ms: wait,
+    }
+}
+
+fn retry_pending(
+    _config_dir: &Path,
+    registry: &Registry,
+    config: &WatchConfig,
+    state: &mut WatchState,
+    now_ms: u64,
+    errors: &mut Vec<String>,
+) {
+    let pending = std::mem::take(&mut state.pending);
+    for item in pending {
+        let Some(project) = config
+            .projects
+            .iter()
+            .find(|p| p.project_id == item.project_id && p.provider == item.provider)
+        else {
+            state.pending.push(item);
+            continue;
+        };
+        let Some(provider) = registry.get(&item.provider) else {
+            state.pending.push(item);
+            continue;
+        };
+        match provider.write_status(project, &item.card, &item.state, item.pr_url.as_deref()) {
+            Ok(()) => log_write(
+                state,
+                now_ms,
+                &item.card,
+                &item.state,
+                item.pr_url.as_deref(),
+                true,
+            ),
+            Err(err) => {
+                errors.push(err.clone());
+                note_url(
+                    state,
+                    now_ms,
+                    "write_failed",
+                    &item.card.id,
+                    &item.card.url,
+                    err,
+                );
+                state.pending.push(item);
+            }
+        }
+    }
+}
+
+/// Record a later PR link or a Done / Blocked line. A failed write is queued.
+pub fn queue_write(
+    config_dir: &Path,
+    registry: &Registry,
+    project_id: &str,
+    card_id: &str,
+    state_to_write: BoardState,
+    pr_url: Option<&str>,
+    now_ms: u64,
+) -> Result<(), String> {
+    let config = load_config(config_dir)?;
+    let project = config
+        .projects
+        .iter()
+        .find(|p| p.project_id == project_id)
+        .ok_or_else(|| format!("no board config for project {project_id}"))?;
+    let mut saved = load_state(config_dir);
+    let card = saved
+        .pending
+        .iter()
+        .find(|p| p.card.id == card_id)
+        .map(|p| p.card.clone())
+        .unwrap_or_else(|| BoardCard {
+            id: card_id.to_string(),
+            title: String::new(),
+            url: String::new(),
+            assignee: project.mine.clone(),
+            status: project.in_progress.clone(),
+        });
+    let provider = registry
+        .get(&project.provider)
+        .ok_or_else(|| format!("no board provider {}", project.provider))?;
+    let url = if card.url.is_empty() {
+        remembered_url(&saved, card_id)
+    } else {
+        card.url.clone()
+    };
+    let card = BoardCard { url, ..card };
+    match provider.write_status(project, &card, &state_to_write, pr_url) {
+        Ok(()) => {
+            log_write(&mut saved, now_ms, &card, &state_to_write, pr_url, false);
+            save_state(config_dir, &saved);
+            Ok(())
+        }
+        Err(err) => {
+            note_url(
+                &mut saved,
+                now_ms,
+                "write_failed",
+                card_id,
+                &card.url,
+                err.clone(),
+            );
+            saved.pending.push(PendingWrite {
+                project_id: project.project_id.clone(),
+                provider: project.provider.clone(),
+                card,
+                state: state_to_write,
+                pr_url: pr_url.map(str::to_string),
+            });
+            save_state(config_dir, &saved);
+            Ok(())
+        }
+    }
+}
+
+/// Shared contract every provider runs. Literal values, one card named Mine.
+pub fn exercise_contract(
+    provider: &dyn BoardProvider,
+    project: &ProjectBoard,
+) -> Result<(), String> {
+    let cards = provider.list_mine(project)?;
+    if cards.len() != 1 {
+        return Err(format!("contract list_mine returned {} cards", cards.len()));
+    }
+    if cards[0].assignee != project.mine || cards[0].id != "card-mine" {
+        return Err(format!(
+            "contract card {} assignee {}",
+            cards[0].id, cards[0].assignee
+        ));
+    }
+    let proof = provider.claim(project, &cards[0])?;
+    if !proof.confirmed {
+        return Err("contract claim was not confirmed".into());
+    }
+    provider.write_status(project, &cards[0], &BoardState::InProgress, None)?;
+    provider.write_status(
+        project,
+        &cards[0],
+        &BoardState::Pr,
+        Some("https://example.com/pr/1"),
+    )?;
+    provider.write_status(
+        project,
+        &cards[0],
+        &BoardState::Done {
+            reason: "shipped".into(),
+        },
+        Some("https://example.com/pr/1"),
+    )?;
+    provider.write_status(
+        project,
+        &cards[0],
+        &BoardState::Blocked {
+            reason: "needs a decision".into(),
+        },
+        None,
+    )?;
+    provider.release(project, &cards[0])?;
+    Ok(())
+}
+
+/// How long the host sleeps after a tick. Exposed for the shell loop.
+pub fn wait_after(tick: &Tick) -> std::time::Duration {
+    std::time::Duration::from_millis(tick.next_wait_ms.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler_lease::{write_lease, LeaseOwner, LEASE_FRESH_MS};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "grokhub-board-watch-{name}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    struct Script {
+        cards: Mutex<Vec<BoardCard>>,
+        confirm: std::sync::atomic::AtomicBool,
+        fail_write: std::sync::atomic::AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Script {
+        fn new(cards: Vec<BoardCard>, confirm: bool) -> Self {
+            Self {
+                cards: Mutex::new(cards),
+                confirm: std::sync::atomic::AtomicBool::new(confirm),
+                fail_write: std::sync::atomic::AtomicBool::new(false),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push(&self, line: impl Into<String>) {
+            self.calls.lock().unwrap().push(line.into());
+        }
+    }
+
+    impl BoardProvider for Script {
+        fn id(&self) -> &str {
+            "notion"
+        }
+        fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            self.push(format!("list {}", config.mine));
+            Ok(self.cards.lock().unwrap().clone())
+        }
+        fn claim(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
+            self.push(format!("claim {}", card.id));
+            Ok(ClaimProof {
+                confirmed: self.confirm.load(Ordering::SeqCst),
+            })
+        }
+        fn write_status(
+            &self,
+            _config: &ProjectBoard,
+            card: &BoardCard,
+            state: &BoardState,
+            pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            self.push(format!(
+                "write {} {} {}",
+                card.id,
+                match state {
+                    BoardState::InProgress => "in-progress",
+                    BoardState::Pr => "pr",
+                    BoardState::Done { .. } => "done",
+                    BoardState::Blocked { .. } => "blocked",
+                },
+                pr_url.unwrap_or("")
+            ));
+            if self.fail_write.load(Ordering::SeqCst) {
+                return Err("notion write failed".into());
+            }
+            Ok(())
+        }
+        fn release(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<(), String> {
+            self.push(format!("release {}", card.id));
+            Ok(())
+        }
+    }
+
+    fn card(id: &str, assignee: &str, status: &str) -> BoardCard {
+        BoardCard {
+            id: id.into(),
+            title: format!("Card {id}"),
+            url: format!("https://example.com/{id}"),
+            assignee: assignee.into(),
+            status: status.into(),
+        }
+    }
+
+    fn project() -> ProjectBoard {
+        ProjectBoard::notion("proj-1", "collection://board", "Code")
+    }
+
+    fn enabled(d: &Path, projects: Vec<ProjectBoard>) {
+        save_config(
+            d,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: DEFAULT_POLL_MS,
+                projects,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_missing_config_is_off_and_does_not_poll() {
+        let d = dir("off");
+        let script = Script::new(vec![card("card-mine", "Code", "Ready")], true);
+        let mut registry = Registry::new();
+        registry.insert(Arc::new(script));
+        let mut starts = 0;
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |_| {
+            starts += 1;
+            Ok("shell-1".into())
+        });
+        assert!(!seen.polled);
+        assert!(seen.started.is_empty());
+        assert_eq!(starts, 0);
+        assert!(!load_config(&d).unwrap().enabled);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_poll_claims_only_the_mine_card_and_starts_it_as_ask() {
+        let d = dir("mine");
+        enabled(&d, vec![project()]);
+        let script = Arc::new(Script::new(
+            vec![
+                card("card-mine", "Code", "Ready"),
+                card("card-other", "Cursor", "Ready"),
+            ],
+            true,
+        ));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |order| {
+            assert_eq!(order.permission, StartPermission::Ask);
+            assert!(!order.grants_approval());
+            assert_eq!(order.project_id, "proj-1");
+            assert_eq!(order.card_id, "card-mine");
+            assert_eq!(order.brief, "Card card-mine\nhttps://example.com/card-mine");
+            Ok("shell-board-1".into())
+        });
+        assert!(seen.polled);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(seen.started.len(), 1);
+        assert_eq!(seen.next_wait_ms, DEFAULT_POLL_MS);
+        let calls = script.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "list Code".to_string(),
+                "claim card-mine".to_string(),
+                "write card-mine in-progress ".to_string(),
+            ]
+        );
+        assert!(calls.iter().all(|c| !c.contains("card-other")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unconfirmed_claim_does_not_start_and_a_failed_write_is_retried() {
+        let d = dir("retry");
+        enabled(&d, vec![project()]);
+        let script = Arc::new(Script::new(vec![card("card-mine", "Code", "Ready")], false));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("started"));
+        assert!(seen.started.is_empty());
+        assert_eq!(
+            script.calls.lock().unwrap().as_slice(),
+            ["list Code".to_string(), "claim card-mine".to_string()]
+        );
+
+        script.confirm.store(true, Ordering::SeqCst);
+        script.fail_write.store(true, Ordering::SeqCst);
+        // Drop the lease the unconfirmed claim released; the next tick acquires it.
+        let seen = super::tick(&d, &registry, NOW + 1, 7, &mut |_| {
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(seen.started.len(), 1);
+        assert_eq!(seen.errors, vec!["notion write failed".to_string()]);
+        assert_eq!(seen.next_wait_ms, DEFAULT_POLL_MS * 2);
+        let kinds: Vec<String> = activities(&d).into_iter().map(|a| a.kind).collect();
+        assert!(kinds.iter().any(|k| k == "write_failed"));
+        assert!(kinds.iter().any(|k| k == "started"));
+
+        script.fail_write.store(false, Ordering::SeqCst);
+        script.cards.lock().unwrap().clear();
+        let seen = super::tick(&d, &registry, NOW + 2, 7, &mut |_| panic!("second start"));
+        assert!(seen.started.is_empty(), "{:?}", seen.started);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(seen.next_wait_ms, DEFAULT_POLL_MS);
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c == "write card-mine in-progress "));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn toggle_off_stops_within_one_tick_and_keeps_the_lease() {
+        let d = dir("toggle");
+        enabled(&d, vec![project()]);
+        let script = Arc::new(Script::new(vec![card("card-mine", "Code", "Ready")], true));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |_| Ok("shell-1".into()));
+        assert_eq!(seen.started.len(), 1);
+        let lease = lease_dir(&d, "card-mine");
+        assert!(lease.join("meta.json").is_file());
+
+        save_config(
+            &d,
+            &WatchConfig {
+                enabled: false,
+                poll_ms: 12_000,
+                projects: vec![project()],
+            },
+        )
+        .unwrap();
+        script.calls.lock().unwrap().clear();
+        let seen = super::tick(&d, &registry, NOW + 1, 7, &mut |_| {
+            panic!("polled while off")
+        });
+        assert!(!seen.polled);
+        assert_eq!(seen.next_wait_ms, 12_000);
+        assert!(script.calls.lock().unwrap().is_empty());
+        assert!(lease.join("meta.json").is_file(), "claimed card stays");
+        let stopped = activities(&d).iter().any(|a| a.kind == "polling_stopped");
+        assert!(stopped);
+        let again = load_config(&d).unwrap();
+        assert!(!again.enabled);
+        assert_eq!(again.poll_ms, 12_000);
+        assert_eq!(again.projects[0].mine, "Code");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_saved_project_stays_off_until_the_toggle_and_then_claims_only_mine() {
+        let d = dir("wired");
+        let saved = upsert_project(&d, project()).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.projects.len(), 1);
+        assert_eq!(saved.projects[0].provider, "notion");
+        assert_eq!(saved.projects[0].board_id, "collection://board");
+        assert_eq!(saved.projects[0].mine, "Code");
+        let script = Arc::new(Script::new(
+            vec![
+                card("card-mine", "Code", "Ready"),
+                card("card-other", "Cursor", "Ready"),
+            ],
+            true,
+        ));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let idle = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("off"));
+        assert!(!idle.polled);
+        assert!(script.calls.lock().unwrap().is_empty());
+
+        let on = set_enabled(&d, true).unwrap();
+        assert!(on.enabled);
+        assert_eq!(on.projects[0].mine, "Code");
+        let seen = super::tick(&d, &registry, NOW + 1, 7, &mut |order| {
+            assert!(!order.grants_approval());
+            assert_eq!(order.permission, StartPermission::Ask);
+            assert_eq!(order.card_id, "card-mine");
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(seen.started.len(), 1);
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|line| !line.contains("card-other")));
+        let claimed = activities(&d)
+            .into_iter()
+            .find(|row| row.kind == "claimed")
+            .unwrap();
+        assert_eq!(claimed.card_id, "card-mine");
+        assert_eq!(claimed.detail, "Card card-mine");
+        assert_eq!(claimed.url, "https://example.com/card-mine");
+        assert_eq!(claimed.at_ms, NOW + 1);
+
+        let pr = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-mine",
+            BoardState::Pr,
+            Some("https://example.com/pr/9"),
+            NOW + 2,
+        );
+        assert!(pr.is_ok());
+        let done = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-mine",
+            BoardState::Done {
+                reason: "shipped".into(),
+            },
+            Some("https://example.com/pr/9"),
+            NOW + 3,
+        );
+        assert!(done.is_ok());
+        let blocked = queue_write(
+            &d,
+            &registry,
+            "proj-1",
+            "card-other",
+            BoardState::Blocked {
+                reason: "needs a decision".into(),
+            },
+            None,
+            NOW + 4,
+        );
+        assert!(blocked.is_ok());
+        let log = activities(&d);
+        let pr_row = log.iter().find(|row| row.kind == "pr").unwrap();
+        assert_eq!(pr_row.detail, "https://example.com/pr/9");
+        assert_eq!(pr_row.url, "https://example.com/card-mine");
+        assert_eq!(pr_row.at_ms, NOW + 2);
+        let done_row = log.iter().find(|row| row.kind == "done").unwrap();
+        assert_eq!(done_row.detail, "shipped");
+        assert_eq!(done_row.url, "https://example.com/card-mine");
+        let blocked_row = log.iter().find(|row| row.kind == "blocked").unwrap();
+        assert_eq!(blocked_row.card_id, "card-other");
+        assert_eq!(blocked_row.detail, "needs a decision");
+        assert_eq!(blocked_row.url, "");
+
+        let off = set_enabled(&d, false).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.projects[0].board_id, "collection://board");
+        assert_eq!(load_config(&d).unwrap().projects[0].mine, "Code");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_claims_race_and_a_stale_lease_can_be_retaken() {
+        let d = dir("race");
+        let wins = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for name in ["left", "right"] {
+            let d = d.clone();
+            let wins = wins.clone();
+            let barrier = barrier.clone();
+            let watcher = name.to_string();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                if try_acquire(&d, "card-mine", &watcher, 3, NOW).unwrap() {
+                    wins.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(wins.load(Ordering::SeqCst), 1);
+
+        let stale_at = NOW;
+        let d2 = dir("stale");
+        assert!(try_acquire(&d2, "card-mine", "first", 3, stale_at).unwrap());
+        assert!(!try_acquire(&d2, "card-mine", "second", 4, stale_at + 1_000).unwrap());
+        assert!(try_acquire(&d2, "card-mine", "second", 4, stale_at + LEASE_FRESH_MS).unwrap());
+        let meta = read_meta(&lease_dir(&d2, "card-mine")).unwrap();
+        assert_eq!(meta.watcher, "second");
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn the_shell_defers_while_another_lease_is_fresh_and_a_contract_provider_passes() {
+        let d = dir("cabin");
+        enabled(&d, vec![project()]);
+        write_lease(
+            &d,
+            &SchedulerLease {
+                owner: LeaseOwner::Cabin,
+                pid: 99,
+                beat_ms: NOW,
+            },
+        )
+        .unwrap();
+        let script = Arc::new(Script::new(vec![card("card-mine", "Code", "Ready")], true));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let seen = super::tick(&d, &registry, NOW + 1_000, 7, &mut |_| panic!("fired"));
+        assert!(!seen.polled);
+        assert!(script.calls.lock().unwrap().is_empty());
+
+        let provider = ContractProvider {
+            calls: Mutex::new(Vec::new()),
+        };
+        exercise_contract(&provider, &project()).unwrap();
+        assert_eq!(
+            provider.calls.lock().unwrap().as_slice(),
+            [
+                "list".to_string(),
+                "claim".to_string(),
+                "in-progress".to_string(),
+                "pr https://example.com/pr/1".to_string(),
+                "done shipped".to_string(),
+                "blocked needs a decision".to_string(),
+                "release".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    struct ContractProvider {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl BoardProvider for ContractProvider {
+        fn id(&self) -> &str {
+            "memory"
+        }
+        fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            self.calls.lock().unwrap().push("list".into());
+            assert_eq!(config.mine, "Code");
+            Ok(vec![card("card-mine", "Code", "Ready")])
+        }
+        fn claim(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
+            assert_eq!(card.id, "card-mine");
+            self.calls.lock().unwrap().push("claim".into());
+            Ok(ClaimProof { confirmed: true })
+        }
+        fn write_status(
+            &self,
+            _config: &ProjectBoard,
+            _card: &BoardCard,
+            state: &BoardState,
+            pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            let line = match state {
+                BoardState::InProgress => "in-progress".to_string(),
+                BoardState::Pr => format!("pr {}", pr_url.unwrap()),
+                BoardState::Done { reason } => format!("done {reason}"),
+                BoardState::Blocked { reason } => format!("blocked {reason}"),
+            };
+            self.calls.lock().unwrap().push(line);
+            Ok(())
+        }
+        fn release(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<(), String> {
+            assert_eq!(card.status, "Ready");
+            self.calls.lock().unwrap().push("release".into());
+            Ok(())
+        }
+    }
+}

@@ -890,6 +890,7 @@ fn run_turn(
     let mut stop_hook_active = false;
     let mut truncated_streak = 0u32;
     let mut bad_args_streak = 0u32;
+    let mut text_edit_retries = 0u32;
     // Local schema misses sent back for one repair. The next miss in this
     // turn is a plain error and the turn stops.
     let mut schema_repairs = 0u32;
@@ -1290,7 +1291,7 @@ fn run_turn(
                 std::mem::take(&mut req.tools),
             );
         }
-        let turn = match streamed {
+        let mut turn = match streamed {
             Ok(turn) => {
                 // Failover PR 7: the step landed; its failures stop
                 // shadowing the next step's hand-off packet.
@@ -1538,6 +1539,26 @@ fn run_turn(
             }
             stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
             return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+        }
+        if turn.calls.is_empty() && !turn.text.is_empty() {
+            let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
+            if !parsed_edits.is_empty() {
+                match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
+                    Ok(()) => {
+                        turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                        text_edit_retries = 0;
+                    }
+                    Err(why) => {
+                        text_edit_retries = text_edit_retries.saturating_add(1);
+                        if text_edit_retries <= BAD_ARGS_RETRIES {
+                            history.push(cabin_note(&why));
+                            continue;
+                        }
+                        stop_with_note(history, on_event, why);
+                        return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                    }
+                }
+            }
         }
         if turn.calls.is_empty() {
             // The conversation core reads the reply the person sees; the next
@@ -2982,7 +3003,7 @@ fn failure_sticks(text: &str) -> bool {
 }
 
 fn is_image_tool(name: &str) -> bool {
-    matches!(name, "image_generate" | "image_edit")
+    matches!(name, "image_generate" | "image_edit" | "image_generation")
 }
 
 fn output_produced_image(output: &ToolOutput) -> bool {
@@ -13037,6 +13058,105 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &second[at + 1],
             InputItem::FunctionCall { call_id, .. } if call_id == "c1"
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ImageReplayClient {
+        seen_wire: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl ModelClient for ImageReplayClient {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let mut seen = self.seen_wire.lock().unwrap();
+            seen.push(crate::responses_body(req));
+            if seen.len() == 1 {
+                return Ok(crate::TurnOutput {
+                    text: "Here is the generated fox.".into(),
+                    reasoning_items: vec![
+                        InputItem::reasoning(
+                            r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/fox-v1.png"}"#,
+                            &req.model,
+                        )
+                        .unwrap(),
+                        InputItem::server_tool_output(
+                            r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"fox-v1"}]}"#,
+                            &req.model,
+                        )
+                        .unwrap(),
+                    ],
+                    ..Default::default()
+                });
+            }
+            Ok(crate::TurnOutput {
+                text: "Added a wizard hat.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn two_turn_image_edit_replays_tool_call_id_without_previous_response_id() {
+        let dir = workspace("image-tool-replay");
+        let conv = format!("image-tool-replay-{}", std::process::id());
+        let client = ImageReplayClient {
+            seen_wire: Mutex::new(Vec::new()),
+        };
+        let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: &conv,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let turn1 = run_loop(&input, &mut history, "draw a fox", None, &mut |_| {});
+        assert_eq!(turn1.stop, StopReason::EndTurn);
+        let turn2 = run_loop(
+            &input,
+            &mut history,
+            "give that fox a wizard hat",
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(turn2.stop, StopReason::EndTurn);
+
+        let seen = client.seen_wire.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let wire_input = seen[1]["input"].as_array().unwrap();
+        let call_pos = wire_input
+            .iter()
+            .position(|v| v["type"] == "image_generation_call" && v["id"] == "img_call_1")
+            .expect("image_generation_call replayed in turn 2");
+        let out_pos = wire_input
+            .iter()
+            .position(|v| v["role"] == "tool" && v["tool_call_id"] == "img_call_1")
+            .expect("tool-role output replayed with tool_call_id in turn 2");
+        assert!(call_pos < out_pos);
+        assert!(seen[1].get("previous_response_id").is_none());
+        assert!(is_image_tool("image_generation"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

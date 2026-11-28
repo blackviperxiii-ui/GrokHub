@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use grokhub_core::model_registry::cost_class::{classify, route_key, CostClass, RouteOpts};
 use grokhub_core::model_registry::discover::split_provider_model;
 use grokhub_core::model_registry::profile::ModelProfile;
-use grokhub_core::model_registry::{health, ModelState, Prices, Registry};
+use grokhub_core::model_registry::{health, ModelRecord, ModelState, Prices, Registry};
 
 use super::spend::{allowed, Spend};
 use super::table::RoutingTable;
@@ -283,6 +283,41 @@ pub fn fits(
     fits_any_cost(reg, profiles, id, fit, now_ms) && approved(reg, id, fit.grok_build, spend)
 }
 
+/// Resolve a model's tool adapter (`"native"`, `"text"`, or `"none"`).
+/// Allowlisted/capable models stay `"native"`; unlisted usable models fall back
+/// to `"text"` instead of being dropped from coding turns.
+pub fn effective_tool_adapter(
+    id: &str,
+    rec: Option<&ModelRecord>,
+    profile: Option<&ModelProfile>,
+) -> &'static str {
+    if let Some(p) = profile {
+        return match p.runtime.tool_adapter.as_str() {
+            "none" => "none",
+            "text" => "text",
+            "native"
+                if grokhub_core::model_registry::is_native_tool_allowlisted(
+                    id,
+                    &p.metadata,
+                    &p.probe,
+                ) =>
+            {
+                "native"
+            }
+            _ => "text",
+        };
+    }
+    let meta = rec
+        .map(|r| grokhub_core::model_registry::profile::ProfileMeta::from(&r.meta))
+        .unwrap_or_default();
+    let probe = grokhub_core::model_registry::profile::ProbeResult::default();
+    if grokhub_core::model_registry::is_native_tool_allowlisted(id, &meta, &probe) {
+        "native"
+    } else {
+        "text"
+    }
+}
+
 /// [`fits`] without the cost check: a Fast variant the latency policy may
 /// pick, or a model outside the plan the upgrade nudge counts.
 pub fn fits_any_cost(
@@ -313,10 +348,7 @@ pub fn fits_any_cost(
     if fit.needs_image && modalities.is_some_and(|m| !m.iter().any(|x| x == "image")) {
         return false;
     }
-    if fit.needs_tools
-        && (rec.meta.tool_calling == Some(false)
-            || profile.is_some_and(|p| p.runtime.tool_adapter == "none"))
-    {
+    if fit.needs_tools && effective_tool_adapter(id, Some(rec), profile) == "none" {
         return false;
     }
     if !fit.grok_build
@@ -676,5 +708,85 @@ mod tests {
             pin_switch(&old, &Prices::default(), "chat:default", 20_000, 4),
             None
         );
+    }
+
+    #[test]
+    fn unlisted_model_routes_to_text_adapter_without_being_excluded_for_tools() {
+        use grokhub_core::model_registry::profile::ProbeResult;
+        use grokhub_core::model_registry::{ModelMeta, ModelRecord, ModelState};
+
+        let mut reg = Registry::default();
+        let unlisted_meta = ModelMeta {
+            id: "local/unlisted-coder".into(),
+            tool_calling: Some(false),
+            api_shape: Some("responses".into()),
+            context_length: Some(32_000),
+            ..ModelMeta::default()
+        };
+        let unlisted_rec = ModelRecord {
+            meta: unlisted_meta.clone(),
+            state: ModelState::Live,
+            ..ModelRecord::default()
+        };
+        let unlisted_profile = ModelProfile::build(&unlisted_meta, ProbeResult::status("ok"), 1);
+        assert_eq!(unlisted_profile.runtime.tool_adapter, "text");
+        assert_eq!(
+            effective_tool_adapter(
+                &unlisted_meta.id,
+                Some(&unlisted_rec),
+                Some(&unlisted_profile)
+            ),
+            "text"
+        );
+
+        let allowlisted_meta = ModelMeta {
+            id: "grok-4.7".into(),
+            tool_calling: Some(true),
+            api_shape: Some("responses".into()),
+            context_length: Some(500_000),
+            ..ModelMeta::default()
+        };
+        let allowlisted_rec = ModelRecord {
+            meta: allowlisted_meta.clone(),
+            state: ModelState::Live,
+            ..ModelRecord::default()
+        };
+        let allowlisted_profile =
+            ModelProfile::build(&allowlisted_meta, ProbeResult::status("ok"), 1);
+        assert_eq!(allowlisted_profile.runtime.tool_adapter, "native");
+        assert_eq!(
+            effective_tool_adapter(
+                &allowlisted_meta.id,
+                Some(&allowlisted_rec),
+                Some(&allowlisted_profile)
+            ),
+            "native"
+        );
+
+        reg.models.insert(unlisted_meta.id.clone(), unlisted_rec);
+        reg.models
+            .insert(allowlisted_meta.id.clone(), allowlisted_rec);
+        let mut profiles = BTreeMap::new();
+        profiles.insert(unlisted_meta.id.clone(), unlisted_profile);
+        profiles.insert(allowlisted_meta.id.clone(), allowlisted_profile);
+
+        let fit = Fit {
+            needs_tools: true,
+            grok_build: false,
+            ctx_tokens: 4_000,
+            ..Fit::default()
+        };
+        assert_eq!(
+            reg.get("local/unlisted-coder").unwrap().state,
+            ModelState::Live
+        );
+        assert!(fits_any_cost(
+            &reg,
+            &profiles,
+            "local/unlisted-coder",
+            fit,
+            10
+        ));
+        assert!(fits_any_cost(&reg, &profiles, "grok-4.7", fit, 10));
     }
 }

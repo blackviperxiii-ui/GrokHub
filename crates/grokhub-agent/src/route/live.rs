@@ -943,9 +943,9 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         })
     };
     let voice_reply = super::voice_route::active_reply_pref(config_dir);
-    let code_local_only = call.code_local_only
-        || crate::code_panel::session_local_only(call.session)
-        || crate::code_panel::session_local_only(call.episode);
+    // Code-tab local-only follows the conversation being answered. A Code
+    // chat in `session` does not force a different episode (Chat, Pulse).
+    let code_local_only = crate::code_panel::call_code_local_only(call.session, call.episode);
     let sticky = sticky
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
@@ -1033,6 +1033,10 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
     super::sizing::note_latest(call.session, turn, size_est.size);
+    let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
+    if crate::code_panel::app_wide_local_only(config_dir) {
+        local_gate.offline_switch = true;
+    }
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1050,7 +1054,7 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),
-        local: LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool),
+        local: local_gate,
         goal: goal.clone(),
         text: call.text,
         escalate_bias,
@@ -1990,7 +1994,7 @@ pub fn stream_routed(
     } else {
         ask_adult || must_stay
     };
-    let code_local_only = crate::code_panel::session_local_only(&req.conversation_id);
+    let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
     let mut call = RouteCall {
         provider: super::PROVIDER_XAI,
         class,

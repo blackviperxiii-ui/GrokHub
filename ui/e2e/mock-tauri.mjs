@@ -610,6 +610,41 @@ export function initScript(theme = "ops-dark") {
     const fix = ${payload};
     const emptyList = [];
     const emptyObj = {};
+    function boardWatchFixture() {
+      let mode = "before";
+      try {
+        mode = localStorage.getItem("grokhub-board-shot") || "before";
+      } catch {
+        mode = "before";
+      }
+      const off = {
+        enabled: false,
+        projectId: "proj-1",
+        projectName: "Example",
+        provider: "notion",
+        boardId: "",
+        mine: "",
+        assigneeProperty: "Assigned",
+        assigneeKind: "select",
+        providers: ["notion"],
+        activities: [],
+      };
+      if (mode !== "after") return off;
+      return {
+        ...off,
+        enabled: true,
+        boardId: "collection://11111111-1111-1111-1111-111111111111",
+        mine: "Code",
+        activities: [
+          { atMs: 1700000000000, kind: "claimed", cardId: "card-mine", detail: "Card card-mine", url: "https://example.com/card-mine" },
+          { atMs: 1700000001000, kind: "started", cardId: "card-mine", detail: "session shell-board-1", url: "https://example.com/card-mine" },
+          { atMs: 1700000002000, kind: "pr", cardId: "card-mine", detail: "https://example.com/pr/9", url: "https://example.com/card-mine" },
+          { atMs: 1700000003000, kind: "done", cardId: "card-mine", detail: "shipped", url: "https://example.com/card-mine" },
+          { atMs: 1700000004000, kind: "blocked", cardId: "card-other", detail: "needs a decision", url: "https://example.com/card-other" },
+          { atMs: 1700000005000, kind: "error", cardId: "card-mine", detail: "notion write failed", url: "https://example.com/card-mine" },
+        ],
+      };
+    }
     function reply(cmd, args) {
       switch (cmd) {
         case "plugin:event|listen":
@@ -994,6 +1029,7 @@ export function initScript(theme = "ops-dark") {
             branch: "beta",
             settings: args?.settings ?? {
               localOnlyNonstop: false,
+              codeLocalOnly: false,
               backupBeforeRisky: false,
               maxRepeatedFailures: 3,
               stallTimeoutMins: 15,
@@ -1003,6 +1039,16 @@ export function initScript(theme = "ops-dark") {
             retentionWarnLimit: 20,
             retentionWarning: null,
           };
+        case "board_watch_view":
+        case "board_watch_save":
+          return boardWatchFixture();
+        case "board_watch_boards":
+          return [
+            {
+              id: "collection://11111111-1111-1111-1111-111111111111",
+              title: "Example board",
+            },
+          ];
         case "code_panel_backups":
           return {
             workspace: "/work/demo",

@@ -55,6 +55,9 @@ pub use grokhub_code::secrets as code_secrets;
 pub use grokhub_code::ship as code_ship;
 pub use grokhub_code::term as code_term;
 pub mod battlenet;
+#[cfg(desktop)]
+mod board_watch;
+mod board_watch_cmd;
 pub mod connectors;
 pub mod credential;
 #[cfg(desktop)]
@@ -113,7 +116,6 @@ pub mod model_wait;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_install;
-#[cfg(desktop)]
 mod net_watch;
 #[cfg(desktop)]
 mod night;
@@ -9861,6 +9863,9 @@ pub fn run() {
             // The internet log, when it's on and the cabin isn't running.
             #[cfg(desktop)]
             net_watch::start(app.state::<ShellState>().config_dir.clone());
+            // Code-tab board watcher. Off until a project turns it on.
+            #[cfg(desktop)]
+            board_watch::start(app.state::<ShellState>().config_dir.clone());
             // Game launch cards, the ping and the note offer after a game.
             game_companion::start(app.handle().clone());
             // The wellbeing helpers' minute tick, while the cabin is closed.
@@ -10212,6 +10217,9 @@ pub fn run() {
             code_panel_cmd::code_panel_settings_save,
             code_panel_cmd::code_panel_backups,
             code_panel_cmd::code_panel_backup_restore,
+            board_watch_cmd::board_watch_view,
+            board_watch_cmd::board_watch_save,
+            board_watch_cmd::board_watch_boards,
             code_secret_list,
             code_secret_set,
             code_secret_delete,

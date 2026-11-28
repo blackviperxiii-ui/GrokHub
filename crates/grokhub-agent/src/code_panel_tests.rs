@@ -103,6 +103,7 @@ fn defaults_are_off_and_saved_independently_per_project() {
         &proj_a,
         PanelSettings {
             local_only_nonstop: true,
+            code_local_only: true,
             backup_before_risky: true,
             max_repeated_failures: 4,
             stall_timeout_mins: 10,
@@ -114,6 +115,182 @@ fn defaults_are_off_and_saved_independently_per_project() {
     assert!(saved.backup_before_risky);
     assert_eq!(load_settings(&cfg, &proj_a), saved);
     assert_eq!(load_settings(&cfg, &proj_b), PanelSettings::default());
+}
+
+fn surface_route(code_local_only: bool, app_local_only: bool) -> crate::route::Route {
+    let reg = test_registry();
+    let profiles = BTreeMap::new();
+    let table = RoutingTable::default();
+    let input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.2,
+        ctx_tokens: 2_000,
+        needs_tools: true,
+        local: LocalGate {
+            enabled: true,
+            tier: "local:small".into(),
+            offline_switch: app_local_only,
+            capacity: LocalCapacity {
+                ready: true,
+                level: grokhub_core::local_governor::Level::Normal,
+            },
+            ..LocalGate::default()
+        },
+        code_local_only,
+        text: "hello",
+        ..RouteInput::default()
+    };
+    Router::choose(&input, &reg, &profiles, &table, 1_000)
+}
+
+fn write_scope_files(cfg: &Path, proj: &Path, origin: &str, app_on: bool, previous: bool) {
+    fs::create_dir_all(cfg).unwrap();
+    fs::create_dir_all(proj).unwrap();
+    let key = project_key(proj);
+    let settings = serde_json::json!({
+        "entries": [{
+            "projectKey": key,
+            "localOnlyNonstop": false,
+            "codeLocalOnly": false,
+            "backupBeforeRisky": false,
+            "maxRepeatedFailures": 3,
+            "stallTimeoutMins": 15,
+            "backupRetentionWarn": 20
+        }]
+    });
+    fs::write(
+        cfg.join(SETTINGS_FILE),
+        serde_json::to_string_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let app = serde_json::json!({
+        "localOnly": app_on,
+        "origin": origin,
+        "previous": previous,
+        "migrated": false,
+        "log": ""
+    });
+    fs::write(
+        cfg.join(APP_LOCAL_ONLY_FILE),
+        serde_json::to_string_pretty(&app).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Code local-only on, app-wide off: Chat and Pulse stay on grok-4.7.
+/// The Code session is local:small with rule code:local_only.
+#[test]
+fn code_local_only_does_not_force_chat_or_pulse() {
+    let _scope = TestSessionScope::enter();
+    let root = scratch_dir("scope-code-on");
+    let cfg = root.join("config");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    save_settings(
+        &cfg,
+        &proj,
+        PanelSettings {
+            local_only_nonstop: true,
+            code_local_only: true,
+            ..PanelSettings::default()
+        },
+    )
+    .unwrap();
+    bind_session("code-chat", &cfg, Some(&proj));
+
+    assert!(session_local_only("code-chat"));
+    assert!(!session_local_only("hangout-chat"));
+    assert!(!session_local_only("pulse-writer"));
+    assert!(!call_code_local_only("code-chat", "pulse-writer"));
+    assert!(!call_code_local_only("code-chat", "hangout-chat"));
+    assert!(call_code_local_only("code-chat", ""));
+    assert!(call_code_local_only("code-chat", "ep-1a-1"));
+    assert!(call_code_local_only("code-chat", "code-chat/agent-1"));
+    assert!(!app_wide_local_only(&cfg));
+
+    let code = surface_route(true, false);
+    assert_eq!(code.model, "local:small");
+    assert!(code.rule_ids.iter().any(|rule| rule == "code:local_only"));
+
+    let chat = surface_route(
+        session_local_only("hangout-chat"),
+        app_wide_local_only(&cfg),
+    );
+    assert_eq!(chat.model, "grok-4.7");
+    assert!(!chat.rule_ids.iter().any(|rule| rule == "code:local_only"));
+
+    let pulse = surface_route(
+        session_local_only("pulse-writer"),
+        app_wide_local_only(&cfg),
+    );
+    assert_eq!(pulse.model, "grok-4.7");
+    assert!(!pulse.rule_ids.iter().any(|rule| rule == "code:local_only"));
+}
+
+/// App-wide local-only on, Code setting off: the Code session follows the
+/// app-wide rule and the Code setting stays false.
+#[test]
+fn app_wide_local_only_applies_when_code_setting_is_off() {
+    let _scope = TestSessionScope::enter();
+    let root = scratch_dir("scope-app-on");
+    let cfg = root.join("config");
+    let proj = root.join("proj");
+    write_scope_files(&cfg, &proj, "settings", true, false);
+    let first = migrate_local_only_scope(&cfg);
+    assert_eq!(
+        first.log,
+        "kept settings app-wide local_only true; code setting left false"
+    );
+    let saved = load_settings(&cfg, &proj);
+    assert!(!saved.code_local_only);
+    assert!(!saved.local_only_nonstop);
+    assert!(app_wide_local_only(&cfg));
+
+    bind_session("code-chat", &cfg, Some(&proj));
+    assert!(!session_local_only("code-chat"));
+    let route = surface_route(false, true);
+    assert_eq!(route.model, "grok-4.7");
+    assert!(route.no_route);
+    assert!(route.rule_ids.iter().any(|rule| rule == "offline:switch"));
+    assert!(!route.rule_ids.iter().any(|rule| rule == "code:local_only"));
+
+    let app_before = fs::read(cfg.join(APP_LOCAL_ONLY_FILE)).unwrap();
+    let settings_before = fs::read(cfg.join(SETTINGS_FILE)).unwrap();
+    let second = migrate_local_only_scope(&cfg);
+    assert_eq!(second.log, "already migrated, no-op");
+    assert!(!second.moved);
+    assert_eq!(fs::read(cfg.join(APP_LOCAL_ONLY_FILE)).unwrap(), app_before);
+    assert_eq!(fs::read(cfg.join(SETTINGS_FILE)).unwrap(), settings_before);
+}
+
+/// A Code-toggle app-wide value moves onto the Code setting and the app-wide
+/// flag returns to the previous value. A user-set value stays. Second run is a no-op.
+#[test]
+fn migration_moves_code_toggle_origin_and_keeps_settings_origin() {
+    let root = scratch_dir("scope-migrate");
+    let cfg = root.join("config");
+    let proj = root.join("proj");
+    write_scope_files(&cfg, &proj, "code_toggle", true, false);
+    let key = project_key(&proj);
+    let moved = migrate_local_only_scope(&cfg);
+    assert!(moved.moved);
+    assert!(moved.log.contains("moved code_toggle"));
+    assert!(moved.log.contains(&key));
+    assert!(moved.log.contains("reset app-wide local_only to false"));
+    let saved = load_settings(&cfg, &proj);
+    assert!(saved.code_local_only);
+    assert!(saved.local_only_nonstop);
+    assert!(!app_wide_local_only(&cfg));
+
+    let app_before = fs::read(cfg.join(APP_LOCAL_ONLY_FILE)).unwrap();
+    let settings_before = fs::read(cfg.join(SETTINGS_FILE)).unwrap();
+    let again = migrate_local_only_scope(&cfg);
+    assert_eq!(again.log, "already migrated, no-op");
+    assert!(!again.moved);
+    assert_eq!(fs::read(cfg.join(APP_LOCAL_ONLY_FILE)).unwrap(), app_before);
+    assert_eq!(fs::read(cfg.join(SETTINGS_FILE)).unwrap(), settings_before);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 mod agent_message;
 mod auto_review;
 pub mod batch;
+pub mod board_notion;
 pub mod brain;
 mod builtin_skills;
 pub mod cache_watch;
@@ -92,6 +93,7 @@ mod subagent_policy;
 pub mod sudo_pass;
 pub mod tasks;
 pub mod telephony_net;
+pub mod text_edit;
 pub mod timing;
 pub mod tokens;
 mod tools;
@@ -106,11 +108,12 @@ pub mod xai_keychain;
 
 pub use agent_message::MAX_MESSAGE as AGENT_MESSAGE_CHARS;
 pub use client::{
-    apply_service_tier, map_http_status, request_headers, resource_id_error, responses_body,
-    take_watermarked, xai_resource_path, AuthKind, CancelToken, ClientError, ContentPart,
-    FunctionCall, InputItem, ModelClient, ResponsesRequest, ServiceTier, StreamEvent, TextFormat,
-    TurnOutput, Usage, XaiClient, DEFAULT_MODEL, PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL,
-    USER_AGENT,
+    apply_service_tier, is_hosted_call, is_server_image_generation_tool, is_server_tool_output,
+    map_http_status, request_headers, resource_id_error, responses_body, take_watermarked,
+    xai_resource_path, AuthKind, CancelToken, ClientError, ContentPart, FunctionCall, InputItem,
+    ModelClient, ResponsesRequest, ServerImageAction, ServerImageGenerationTool, ServiceTier,
+    StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
+    PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
 };
 pub use compact::{estimate_input_tokens, message_text};
 pub use config_file::config_warnings;
@@ -220,6 +223,9 @@ pub use sse::SseParser;
 pub use subagent::{
     answer_peer, drain_side_events, peer_unanswered, requeue_side_events, steer_task, PeerTurn,
     SideEvent,
+};
+pub use subagent_policy::{
+    enforce_explore_readonly, explore_model_for, explore_tool_set, EXPLORE_MODEL_KEY, EXPLORE_TOOLS,
 };
 pub use tasks::{
     drain_task_changes, forget_session, halt_all_sessions, halt_session, halt_tree, hub_for,
