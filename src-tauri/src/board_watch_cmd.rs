@@ -6,6 +6,7 @@ use std::path::Path;
 
 use grokhub_agent::board_github::GithubBoard;
 use grokhub_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
+use grokhub_agent::board_obsidian::ObsidianBoard;
 use grokhub_core::{
     load_board_watch, set_board_watch_enabled, upsert_board_project, BoardActivity, ProjectBoard,
 };
@@ -50,7 +51,7 @@ impl NotionCall for PickerCall {
 }
 
 fn providers() -> Vec<String> {
-    vec!["notion".into(), "github".into()]
+    vec!["notion".into(), "github".into(), "obsidian".into()]
 }
 
 fn open_project(config_dir: &Path, workspace: &Path) -> Result<Option<(String, String)>, String> {
@@ -113,15 +114,25 @@ pub fn save(
         let Some((project_id, _)) = project.clone() else {
             return Err("Open a project first.".into());
         };
-        if input.provider != "notion" && input.provider != "github" {
+        if input.provider != "notion" && input.provider != "github" && input.provider != "obsidian"
+        {
             return Err("That provider is not available yet.".into());
         }
         let github = input.provider == "github";
+        let obsidian = input.provider == "obsidian";
+        let mut board_id = board_id.to_string();
         if github {
-            grokhub_agent::board_github::parse_board_id(board_id)?;
+            grokhub_agent::board_github::parse_board_id(&board_id)?;
+        }
+        if obsidian {
+            board_id = grokhub_agent::board_obsidian::require_board(&board_id)?
+                .to_string_lossy()
+                .into_owned();
         }
         let kind = if github {
             "assignee"
+        } else if obsidian {
+            "tag"
         } else if input.assignee_kind == "person" {
             "person"
         } else if input.assignee_kind == "select" || input.assignee_kind.trim().is_empty() {
@@ -132,15 +143,19 @@ pub fn save(
         let property = input.assignee_property.trim();
         let property = if github {
             "assignee"
+        } else if obsidian {
+            "tag"
         } else if property.is_empty() {
             "Assigned"
         } else {
             property
         };
         let mut row = if github {
-            ProjectBoard::github(project_id, board_id, mine)
+            ProjectBoard::github(project_id, &board_id, mine)
+        } else if obsidian {
+            ProjectBoard::obsidian(project_id, &board_id, mine)
         } else {
-            ProjectBoard::notion(project_id, board_id, mine)
+            ProjectBoard::notion(project_id, &board_id, mine)
         };
         if let Some((id, _)) = project.clone() {
             if let Some(existing) = load_board_watch(config_dir)?
@@ -152,7 +167,7 @@ pub fn save(
             }
         }
         row.provider = input.provider.clone();
-        row.board_id = board_id.to_string();
+        row.board_id = board_id;
         row.mine = mine.to_string();
         row.assignee_property = property.to_string();
         row.assignee_kind = kind.to_string();
@@ -163,6 +178,16 @@ pub fn save(
 }
 
 pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String> {
+    if provider == "obsidian" {
+        return Ok(ObsidianBoard::live()
+            .list_boards(query)?
+            .into_iter()
+            .map(|hit| BoardPick {
+                id: hit.id,
+                title: hit.title,
+            })
+            .collect());
+    }
     if provider == "github" {
         return Ok(GithubBoard::live()
             .list_boards(query)?
@@ -261,7 +286,11 @@ mod tests {
         assert_eq!(first.assignee_kind, "select");
         assert_eq!(
             first.providers,
-            vec!["notion".to_string(), "github".to_string()]
+            vec![
+                "notion".to_string(),
+                "github".to_string(),
+                "obsidian".to_string()
+            ]
         );
         assert!(first.activities.is_empty());
 
@@ -341,5 +370,47 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&config);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_obsidian_vault_file_is_the_board() {
+        let config = dir("obsidian");
+        let folder = dir("obsidian-repo");
+        project(&config, &folder);
+        let vault = dir("vault");
+        let board = vault.join("Code.md");
+        std::fs::write(
+            &board,
+            "---\n\nkanban-plugin: board\n\n---\n\n## Ready\n\n- [ ] Mine #Code ^card-mine\n",
+        )
+        .unwrap();
+        let mut bad = input(false);
+        bad.provider = "obsidian".into();
+        bad.board_id = "https://evil.example/x.md".into();
+        assert_eq!(
+            save(&config, &folder, bad).unwrap_err(),
+            "An Obsidian board is an absolute path to a kanban markdown file."
+        );
+        let mut row = input(false);
+        row.provider = "obsidian".into();
+        row.board_id = board.to_string_lossy().into_owned();
+        row.mine = "Code".into();
+        let saved = save(&config, &folder, row).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.provider, "obsidian");
+        assert_eq!(
+            saved.board_id,
+            board.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(saved.mine, "Code");
+        assert_eq!(saved.assignee_kind, "tag");
+        assert_eq!(saved.assignee_property, "tag");
+        let hits = list_boards("obsidian", &vault.to_string_lossy()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Code.md");
+        assert_eq!(hits[0].id, saved.board_id);
+        let _ = std::fs::remove_dir_all(&config);
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(&vault);
     }
 }

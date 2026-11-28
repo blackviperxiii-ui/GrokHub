@@ -2,7 +2,7 @@
 
 ## Owns
 - Code-tab board watcher, Spec v1: `BoardProvider`, the poll, the lease, and the Code settings panel.
-- Notion uses the signed-in connector. GitHub uses the saved token and polls (`DELIVERY`). The toggle in `board-watch.json` defaults off. A start is `StartOrder` with `StartPermission::Ask`.
+- Notion uses the signed-in connector. GitHub polls with the saved token (`DELIVERY`). Obsidian reads a kanban file in a vault the user picks. The toggle in `board-watch.json` defaults off. A start is `StartOrder` with `StartPermission::Ask`.
 
 ## Quick commands
 - `cargo test -p grokhub-core board_watch --locked -- --test-threads=1`
@@ -11,7 +11,7 @@
 
 ## Key files
 - `crates/grokhub-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
-- `crates/grokhub-agent/src/board_notion.rs` (`NotionBoard`) and `crates/grokhub-agent/src/board_github.rs` (`GithubBoard`).
+- `crates/grokhub-agent/src/board_notion.rs` (`NotionBoard`), `crates/grokhub-agent/src/board_github.rs` (`GithubBoard`), and `crates/grokhub-agent/src/board_obsidian.rs` (`ObsidianBoard`).
 - `crates/grokhub-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
 - `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it.
 
@@ -29,7 +29,7 @@
 
 ## Non-obvious
 - Two projects share one card lease. A fresh `scheduler_lease` held by the cabin skips the tick.
-- Toggle off leaves a claimed card. A failed write is queued and retried.
+- Toggle off leaves a claimed card. A failed write is queued and retried. Obsidian claims with `LOCK_MARK`.
 
 ## See also
 - [grokhub-core](grokhub-core.md), [grokhub-agent](grokhub-agent.md)

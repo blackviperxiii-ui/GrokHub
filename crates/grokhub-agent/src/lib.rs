@@ -5,6 +5,7 @@ mod auto_review;
 pub mod batch;
 pub mod board_github;
 pub mod board_notion;
+pub mod board_obsidian;
 pub mod brain;
 mod builtin_skills;
 pub mod cache_watch;

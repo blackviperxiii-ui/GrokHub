@@ -139,6 +139,27 @@ impl ProjectBoard {
             pr_property: pr_property(),
         }
     }
+
+    /// Obsidian Kanban file. `board_id` is the markdown path. `mine` is a tag.
+    pub fn obsidian(
+        project_id: impl Into<String>,
+        board_id: impl Into<String>,
+        mine: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: project_id.into(),
+            provider: "obsidian".into(),
+            board_id: board_id.into(),
+            mine: mine.into(),
+            assignee_property: "tag".into(),
+            assignee_kind: "tag".into(),
+            status_property: status_property(),
+            in_progress: in_progress_label(),
+            done: done_label(),
+            blocked: blocked_label(),
+            pr_property: pr_property(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

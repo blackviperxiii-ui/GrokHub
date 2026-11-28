@@ -16,6 +16,7 @@ import {
   ACTIVITY_EMPTY,
   BOARD_WATCH_APPROVAL,
   BOARD_WATCH_GITHUB_MINE,
+  BOARD_WATCH_OBSIDIAN_MINE,
   BOARD_WATCH_OFF,
   BOARD_WATCH_TOGGLE,
   BoardWatchPanel,
@@ -211,6 +212,46 @@ describe("BoardWatchPanel", () => {
         mine: "Code",
         assigneeProperty: "assignee",
         assigneeKind: "assignee",
+      });
+    });
+  });
+
+  it("saves an Obsidian kanban file from a vault folder", async () => {
+    const board = "/home/user/vault/Code.md";
+    api.boardWatchView.mockResolvedValue(view({ providers: ["notion", "github", "obsidian"] }));
+    api.boardWatchBoards.mockResolvedValue([{ id: board, title: "Code.md" }]);
+    api.boardWatchSave.mockResolvedValue(
+      view({
+        provider: "obsidian",
+        boardId: board,
+        mine: "Code",
+        assigneeProperty: "tag",
+        assigneeKind: "tag",
+        providers: ["notion", "github", "obsidian"],
+      }),
+    );
+    render(<BoardWatchPanel />);
+    await screen.findByRole("switch", { name: BOARD_WATCH_TOGGLE });
+    await userEvent.selectOptions(screen.getByLabelText("Board provider"), "obsidian");
+    expect(screen.getByRole("option", { name: "Obsidian" })).toBeInTheDocument();
+    expect(screen.getByText(BOARD_WATCH_OBSIDIAN_MINE)).toBeInTheDocument();
+    expect(screen.getByLabelText("Assignee kind")).toHaveValue("tag");
+    expect(screen.getByLabelText("Assignee kind")).toBeDisabled();
+    await userEvent.type(screen.getByLabelText("Find a board"), "/home/user/vault");
+    await userEvent.click(screen.getByRole("button", { name: "Load boards" }));
+    expect(api.boardWatchBoards).toHaveBeenCalledWith("obsidian", "/home/user/vault");
+    await screen.findByRole("option", { name: "Code.md" });
+    await userEvent.selectOptions(screen.getByLabelText("Board"), board);
+    await userEvent.type(screen.getByLabelText("Mine"), "Code");
+    await userEvent.click(screen.getByRole("button", { name: "Save board" }));
+    await waitFor(() => {
+      expect(api.boardWatchSave).toHaveBeenCalledWith({
+        enabled: false,
+        provider: "obsidian",
+        boardId: board,
+        mine: "Code",
+        assigneeProperty: "tag",
+        assigneeKind: "tag",
       });
     });
   });

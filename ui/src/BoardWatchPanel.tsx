@@ -19,6 +19,8 @@ export const BOARD_WATCH_APPROVAL =
 export const ACTIVITY_EMPTY = "No board activity yet.";
 export const BOARDS_EMPTY = "Type a board name, then load the list.";
 export const BOARD_WATCH_GITHUB_MINE = "Mine matches an assignee login or a label name.";
+export const BOARD_WATCH_OBSIDIAN_MINE =
+  "Mine matches a #tag on the card. The path you load is the vault folder.";
 
 function providerLabel(id: string): string {
   switch (id) {
@@ -26,9 +28,28 @@ function providerLabel(id: string): string {
       return "Notion";
     case "github":
       return "GitHub";
+    case "obsidian":
+      return "Obsidian";
     default:
       return id;
   }
+}
+
+function assigneeFields(
+  provider: string,
+  property: string,
+  kind: string,
+): { assigneeProperty: string; assigneeKind: string } {
+  if (provider === "github") {
+    return { assigneeProperty: "assignee", assigneeKind: "assignee" };
+  }
+  if (provider === "obsidian") {
+    return { assigneeProperty: "tag", assigneeKind: "tag" };
+  }
+  return {
+    assigneeProperty: property.trim() || "Assigned",
+    assigneeKind: kind === "person" ? "person" : "select",
+  };
 }
 
 function formatWhen(ms: number): string {
@@ -80,25 +101,25 @@ interface Draft {
 }
 
 function draftFrom(view: BoardWatchView): Draft {
-  const github = view.provider === "github";
+  const fields = assigneeFields(view.provider, view.assigneeProperty, view.assigneeKind);
   return {
     provider: view.provider || "notion",
     boardId: view.boardId,
     mine: view.mine,
-    assigneeProperty: github ? "assignee" : view.assigneeProperty || "Assigned",
-    assigneeKind: github ? "assignee" : view.assigneeKind === "person" ? "person" : "select",
+    assigneeProperty: fields.assigneeProperty,
+    assigneeKind: fields.assigneeKind,
   };
 }
 
 function saveBody(draft: Draft, enabled: boolean): BoardWatchSave {
-  const github = draft.provider === "github";
+  const fields = assigneeFields(draft.provider, draft.assigneeProperty, draft.assigneeKind);
   return {
     enabled,
     provider: draft.provider || "notion",
     boardId: draft.boardId.trim(),
     mine: draft.mine.trim(),
-    assigneeProperty: github ? "assignee" : draft.assigneeProperty.trim() || "Assigned",
-    assigneeKind: github ? "assignee" : draft.assigneeKind === "person" ? "person" : "select",
+    assigneeProperty: fields.assigneeProperty,
+    assigneeKind: fields.assigneeKind,
   };
 }
 
@@ -223,11 +244,12 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                   disabled={busy}
                   onChange={(event) => {
                     const provider = event.target.value;
+                    const fields = assigneeFields(provider, "Assigned", "select");
                     setDraft({
                       ...draft,
                       provider,
-                      assigneeProperty: provider === "github" ? "assignee" : "Assigned",
-                      assigneeKind: provider === "github" ? "assignee" : "select",
+                      assigneeProperty: fields.assigneeProperty,
+                      assigneeKind: fields.assigneeKind,
                     });
                   }}
                 >
@@ -273,7 +295,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                 <input
                   aria-label="Assignee column"
                   value={draft.assigneeProperty}
-                  disabled={busy}
+                  disabled={busy || draft.provider === "github" || draft.provider === "obsidian"}
                   onChange={(event) => setDraft({ ...draft, assigneeProperty: event.target.value })}
                 />
               </label>
@@ -282,7 +304,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                 <select
                   aria-label="Assignee kind"
                   value={draft.assigneeKind}
-                  disabled={busy || draft.provider === "github"}
+                  disabled={busy || draft.provider === "github" || draft.provider === "obsidian"}
                   onChange={(event) =>
                     setDraft({
                       ...draft,
@@ -292,6 +314,8 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                 >
                   {draft.provider === "github" ? (
                     <option value="assignee">Assignee or label</option>
+                  ) : draft.provider === "obsidian" ? (
+                    <option value="tag">Tag</option>
                   ) : (
                     <>
                       <option value="select">Select</option>
@@ -301,6 +325,9 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                 </select>
               </label>
               {draft.provider === "github" ? <p className="note">{BOARD_WATCH_GITHUB_MINE}</p> : null}
+              {draft.provider === "obsidian" ? (
+                <p className="note">{BOARD_WATCH_OBSIDIAN_MINE}</p>
+              ) : null}
               <label>
                 Mine
                 <input
