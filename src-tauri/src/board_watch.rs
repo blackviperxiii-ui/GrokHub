@@ -26,6 +26,9 @@ fn registry() -> BoardRegistry {
     let mut registry = BoardRegistry::new();
     registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
     registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
+    registry.insert(Arc::new(
+        grokhub_agent::board_obsidian::ObsidianBoard::live(),
+    ));
     registry
 }
 
@@ -145,7 +148,9 @@ mod tests {
         );
         let src = include_str!("board_watch.rs");
         assert!(src.contains("GithubBoard::live()"));
+        assert!(src.contains("ObsidianBoard::live()"));
         assert_eq!(grokhub_agent::board_github::DELIVERY, "poll");
+        assert_eq!(grokhub_agent::board_obsidian::DELIVERY, "poll");
         for parts in [["Perm", "Mode"], ["Approve", "Always"]] {
             let needle: String = parts.into_iter().collect();
             assert!(!src.contains(&needle), "{needle} is in the shell watcher");
