@@ -1,0 +1,1 @@
+- Code tab board watcher can follow a GitHub project or a repository's issues with the saved GitHub sign-in. Mine is an assignee or a label. The switch still defaults off.

@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use grokhub_agent::board_github::GithubBoard;
 use grokhub_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
 use grokhub_core::{
     load_board_watch, set_board_watch_enabled, upsert_board_project, BoardActivity, ProjectBoard,
@@ -49,7 +50,7 @@ impl NotionCall for PickerCall {
 }
 
 fn providers() -> Vec<String> {
-    vec!["notion".into()]
+    vec!["notion".into(), "github".into()]
 }
 
 fn open_project(config_dir: &Path, workspace: &Path) -> Result<Option<(String, String)>, String> {
@@ -112,10 +113,16 @@ pub fn save(
         let Some((project_id, _)) = project.clone() else {
             return Err("Open a project first.".into());
         };
-        if input.provider != "notion" {
+        if input.provider != "notion" && input.provider != "github" {
             return Err("That provider is not available yet.".into());
         }
-        let kind = if input.assignee_kind == "person" {
+        let github = input.provider == "github";
+        if github {
+            grokhub_agent::board_github::parse_board_id(board_id)?;
+        }
+        let kind = if github {
+            "assignee"
+        } else if input.assignee_kind == "person" {
             "person"
         } else if input.assignee_kind == "select" || input.assignee_kind.trim().is_empty() {
             "select"
@@ -123,12 +130,18 @@ pub fn save(
             return Err("Assignee kind is select or person.".into());
         };
         let property = input.assignee_property.trim();
-        let property = if property.is_empty() {
+        let property = if github {
+            "assignee"
+        } else if property.is_empty() {
             "Assigned"
         } else {
             property
         };
-        let mut row = ProjectBoard::notion(project_id, board_id, mine);
+        let mut row = if github {
+            ProjectBoard::github(project_id, board_id, mine)
+        } else {
+            ProjectBoard::notion(project_id, board_id, mine)
+        };
         if let Some((id, _)) = project.clone() {
             if let Some(existing) = load_board_watch(config_dir)?
                 .projects
@@ -138,7 +151,7 @@ pub fn save(
                 row = existing;
             }
         }
-        row.provider = "notion".into();
+        row.provider = input.provider.clone();
         row.board_id = board_id.to_string();
         row.mine = mine.to_string();
         row.assignee_property = property.to_string();
@@ -150,6 +163,16 @@ pub fn save(
 }
 
 pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String> {
+    if provider == "github" {
+        return Ok(GithubBoard::live()
+            .list_boards(query)?
+            .into_iter()
+            .map(|hit| BoardPick {
+                id: hit.id,
+                title: hit.title,
+            })
+            .collect());
+    }
     if provider != "notion" {
         return Err("That provider is not available yet.".into());
     }
@@ -236,7 +259,10 @@ mod tests {
         assert_eq!(first.mine, "");
         assert_eq!(first.assignee_property, "Assigned");
         assert_eq!(first.assignee_kind, "select");
-        assert_eq!(first.providers, vec!["notion".to_string()]);
+        assert_eq!(
+            first.providers,
+            vec!["notion".to_string(), "github".to_string()]
+        );
         assert!(first.activities.is_empty());
 
         let saved = save(&config, &folder, input(false)).unwrap();
@@ -271,15 +297,43 @@ mod tests {
     }
 
     #[test]
-    fn a_board_without_a_project_is_refused_and_github_is_not_listed() {
+    fn a_board_without_a_project_is_refused_and_github_uses_the_saved_token() {
         let config = dir("none");
         let folder = dir("loose");
         let err = save(&config, &folder, input(true)).unwrap_err();
         assert_eq!(err, "Open a project first.");
         assert!(!view(&config, &folder).unwrap().enabled);
+        grokhub_agent::route::providers::use_vault_for(
+            &config,
+            std::sync::Arc::new(grokhub_agent::route::providers::MemoryVault::default()),
+        );
+        let _pin = grokhub_agent::perm::ConfigGuard::set(&config);
         let boards = list_boards("github", "Example").unwrap_err();
-        assert_eq!(boards, "That provider is not available yet.");
+        assert_eq!(boards, "Save a GitHub token first.");
+        assert!(list_boards("github", " ").unwrap().is_empty());
         assert!(list_boards("notion", " ").unwrap().is_empty());
+        let mut github = input(false);
+        github.provider = "github".into();
+        github.board_id = "acme/widgets".into();
+        github.mine = "Code".into();
+        let saved = save(&config, &folder, github).unwrap_err();
+        assert_eq!(saved, "Open a project first.");
+        project(&config, &folder);
+        let mut github = input(false);
+        github.provider = "github".into();
+        github.board_id = "https://evil.example/x".into();
+        let bad = save(&config, &folder, github).unwrap_err();
+        assert_eq!(bad, "A GitHub board is owner/repo or project:owner/number.");
+        let mut github = input(false);
+        github.provider = "github".into();
+        github.board_id = "project:acme/4".into();
+        let saved = save(&config, &folder, github).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.provider, "github");
+        assert_eq!(saved.board_id, "project:acme/4");
+        assert_eq!(saved.mine, "Code");
+        assert_eq!(saved.assignee_kind, "assignee");
+        assert_eq!(saved.assignee_property, "assignee");
         let src = include_str!("board_watch_cmd.rs");
         for parts in [["Perm", "Mode"], ["Approve", "Always"]] {
             let needle: String = parts.into_iter().collect();

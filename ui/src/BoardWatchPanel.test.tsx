@@ -15,6 +15,7 @@ vi.mock("./api", () => api);
 import {
   ACTIVITY_EMPTY,
   BOARD_WATCH_APPROVAL,
+  BOARD_WATCH_GITHUB_MINE,
   BOARD_WATCH_OFF,
   BOARD_WATCH_TOGGLE,
   BoardWatchPanel,
@@ -175,5 +176,42 @@ describe("BoardWatchPanel", () => {
       CARD,
     ]);
     expect(items[5].querySelector("time")).toHaveAttribute("dateTime", "2023-11-14T22:13:20.000Z");
+  });
+
+  it("saves a GitHub project when mine is an assignee or a label", async () => {
+    api.boardWatchView.mockResolvedValue(view({ providers: ["notion", "github"] }));
+    api.boardWatchBoards.mockResolvedValue([{ id: "project:acme/4", title: "Widget lane" }]);
+    api.boardWatchSave.mockResolvedValue(
+      view({
+        provider: "github",
+        boardId: "project:acme/4",
+        mine: "Code",
+        assigneeProperty: "assignee",
+        assigneeKind: "assignee",
+        providers: ["notion", "github"],
+      }),
+    );
+    render(<BoardWatchPanel />);
+    await screen.findByRole("switch", { name: BOARD_WATCH_TOGGLE });
+    await userEvent.selectOptions(screen.getByLabelText("Board provider"), "github");
+    expect(screen.getByText(BOARD_WATCH_GITHUB_MINE)).toBeInTheDocument();
+    expect(screen.getByLabelText("Assignee kind")).toHaveValue("assignee");
+    await userEvent.type(screen.getByLabelText("Find a board"), "Wid");
+    await userEvent.click(screen.getByRole("button", { name: "Load boards" }));
+    expect(api.boardWatchBoards).toHaveBeenCalledWith("github", "Wid");
+    await screen.findByRole("option", { name: "Widget lane" });
+    await userEvent.selectOptions(screen.getByLabelText("Board"), "project:acme/4");
+    await userEvent.type(screen.getByLabelText("Mine"), "Code");
+    await userEvent.click(screen.getByRole("button", { name: "Save board" }));
+    await waitFor(() => {
+      expect(api.boardWatchSave).toHaveBeenCalledWith({
+        enabled: false,
+        provider: "github",
+        boardId: "project:acme/4",
+        mine: "Code",
+        assigneeProperty: "assignee",
+        assigneeKind: "assignee",
+      });
+    });
   });
 });

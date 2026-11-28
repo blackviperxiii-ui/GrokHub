@@ -117,6 +117,28 @@ impl ProjectBoard {
             pr_property: pr_property(),
         }
     }
+
+    /// GitHub Projects v2 (`project:owner/number`) or a repo's issues (`owner/repo`).
+    /// `mine` matches an assignee login or a label name.
+    pub fn github(
+        project_id: impl Into<String>,
+        board_id: impl Into<String>,
+        mine: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: project_id.into(),
+            provider: "github".into(),
+            board_id: board_id.into(),
+            mine: mine.into(),
+            assignee_property: "assignee".into(),
+            assignee_kind: "assignee".into(),
+            status_property: status_property(),
+            in_progress: in_progress_label(),
+            done: done_label(),
+            blocked: blocked_label(),
+            pr_property: pr_property(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

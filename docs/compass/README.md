@@ -18,7 +18,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [self-improve](self-improve.md) | Spike-7: task outcomes, the weekly self-review, skill drafts, the replay gate, revert offers |
 | [mission](mission.md) | foreground mission read model (`MissionView`) and Work-tree paint |
 | [nudge-watchers](nudge-watchers.md) | Command Centre card 42: proactive Pulse nudges from local watchers |
-| [board-watch](board-watch.md) | Code-tab board watcher: `BoardProvider`, Notion adapter, lease |
+| [board-watch](board-watch.md) | Code-tab board watcher: `BoardProvider`, Notion and GitHub adapters, lease |
 | [pc-health](pc-health.md) | Opt-in PC health while gaming: temps, throttle flags, post-session tips |
 | [learn](learn.md) | `crates/grokhub-core/src/learn/`: the learning engine's signal stream, beliefs, confidence ladder and files |
 | [ask-offers](ask-offers.md) | Repeated local asks → one Automate / Skill offer (intent × hour) |
