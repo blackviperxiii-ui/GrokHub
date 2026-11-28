@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai, media,
+    connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai, lsp, media,
     models_check, mods, ptc, read_file, repo_map, run_routine, save_routine, search_replace,
     session_search, shell, show_panel, web_fetch, web_search, write,
 };
@@ -83,7 +83,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 19] = [
+    static DEFS: [ToolDef; 20] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -124,6 +124,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             blurb: "Ranked tree-sitter symbol map of the workspace",
             defer: true,
             schema: repo_map::schema,
+            visible: always,
+        },
+        ToolDef {
+            name: lsp::NAME,
+            blurb: "LSP diagnostics, definition, references, and hover via an installed language server",
+            defer: true,
+            schema: lsp::schema,
             visible: always,
         },
         ToolDef {

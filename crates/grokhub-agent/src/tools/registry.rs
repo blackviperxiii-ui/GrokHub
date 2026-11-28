@@ -842,8 +842,10 @@ mod tests {
 
     /// Schema byte budget per profile with deferred tools + tool_search on.
     /// Order 979 measured chat/agent 12_726, plan/ask 8_376, background 8_683
-    /// (prior lean eager ~12_030 before the tool_search bridge). To raise a
-    /// budget, rerun this test and name the delta in the PR.
+    /// (prior lean eager ~12_030 before the tool_search bridge). Order 0.14
+    /// adds the deferred `lsp` index line (+89 bytes in the tool_search index,
+    /// measuring chat/agent 12_880, plan/ask 8_530). To raise a budget, rerun
+    /// this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -853,20 +855,20 @@ mod tests {
                 "chat",
                 profile(PermMode::Ask, false, true),
                 full.clone(),
-                12_800,
+                12_950,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                12_800,
+                12_950,
             ),
-            ("plan/ask", profile(PermMode::Ask, true, true), full, 8_500),
+            ("plan/ask", profile(PermMode::Ask, true, true), full, 8_600),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                8_800,
+                8_900,
             ),
         ];
         for (label, gate, set, budget) in cases {
