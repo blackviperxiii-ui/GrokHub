@@ -237,6 +237,7 @@ pub use tools::home_assistant::{
     available as home_assistant_available, clear_host as clear_home_assistant_host,
     set_host as set_home_assistant_host, HomeAssistantOps, OFF_MSG as HOME_ASSISTANT_OFF,
 };
+pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::{
     brave_key_present, confine as confine_workspace, deferred_tools_enabled,

@@ -288,6 +288,7 @@ pub fn cancel_session(id: &str) {
         return;
     };
     crate::tasks::halt_session(id);
+    crate::tools::lsp::shutdown_session(id);
     cancel_token(id);
 }
 
@@ -839,6 +840,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     );
     drop(_hooks);
     tombstone(&id);
+    crate::tools::lsp::shutdown_session(&id);
     stop_run(&id);
     if path.is_file() {
         fs::remove_file(&path).map_err(|err| err.to_string())?;
