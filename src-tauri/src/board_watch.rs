@@ -25,10 +25,12 @@ pub fn start(config_dir: PathBuf) {
 fn registry() -> BoardRegistry {
     let mut registry = BoardRegistry::new();
     registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
+    registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
     registry
 }
 
 fn tick_once(config_dir: &Path) -> Duration {
+    let _pin = grokhub_agent::perm::ConfigGuard::set(config_dir);
     let registry = registry();
     let tick = tick_board_watch(
         config_dir,
@@ -142,6 +144,8 @@ mod tests {
             "Mine card\nhttps://example.com/card-mine"
         );
         let src = include_str!("board_watch.rs");
+        assert!(src.contains("GithubBoard::live()"));
+        assert_eq!(grokhub_agent::board_github::DELIVERY, "poll");
         for parts in [["Perm", "Mode"], ["Approve", "Always"]] {
             let needle: String = parts.into_iter().collect();
             assert!(!src.contains(&needle), "{needle} is in the shell watcher");
