@@ -85,15 +85,16 @@ pub fn system_prompt_for(
         rules.push_str("\n\n");
         rules.push_str(&crate::code_agent::skills_block());
     }
-    if !voice.trim().is_empty() {
-        rules.push_str("\n\n");
-        rules.push_str(voice);
-    }
+    // Real OS paths before personality (voice rides after the paths block).
     let home = grokhub_core::user_home();
     let paths = grokhub_agent::paths_block(workspace, home.as_deref());
     if !paths.is_empty() {
         rules.push_str("\n\n");
         rules.push_str(&paths);
+    }
+    if !voice.trim().is_empty() {
+        rules.push_str("\n\n");
+        rules.push_str(voice);
     }
     grokhub_agent::system_prompt_parts(&rules, &volatile, workspace)
 }
