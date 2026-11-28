@@ -218,6 +218,54 @@ describe("Connectors", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Signed in to Notion as ada@example.com");
   });
 
+  it("lists the tools after a sign-in that connects", async () => {
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.signInConnector.mockResolvedValue({
+      status: "Signed in to notion",
+      rows: [
+        row({
+          name: "notion",
+          status: "connected",
+          tools: 1,
+          account: "Signed in to notion",
+          needsSignIn: false,
+          toolRows: [{ name: "echo", enabled: true }],
+        }),
+      ],
+    });
+    render(<Connectors />);
+    const notion = await screen.findByRole("listitem", { name: "notion" });
+    await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    const connected = await screen.findByRole("listitem", { name: "notion" });
+    expect(connected).toHaveTextContent("Connected · 1 tool");
+    expect(connected).toHaveTextContent("echo");
+    expect(await screen.findByRole("status")).toHaveClass("status--ok");
+  });
+
+  it("shows a failed connect on the row, not a success line", async () => {
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.signInConnector.mockRejectedValue(new Error("HTTP 401"));
+    api.checkConnectors.mockResolvedValue([
+      row({
+        name: "notion",
+        status: "error",
+        error: "HTTP 401",
+        account: "Signed in to notion",
+        needsSignIn: false,
+      }),
+    ]);
+    render(<Connectors />);
+    const notion = await screen.findByRole("listitem", { name: "notion" });
+    await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("HTTP 401");
+    expect(status).toHaveClass("status--error");
+    const failed = await screen.findByRole("listitem", { name: "notion" });
+    expect(failed).toHaveTextContent("Not connected");
+    expect(failed).toHaveTextContent("HTTP 401");
+    expect(api.checkConnectors).toHaveBeenCalled();
+  });
+
   it("the web remote lists and checks but adds and switches nothing", async () => {
     api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
     render(<Connectors remote />);

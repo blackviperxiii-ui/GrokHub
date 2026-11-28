@@ -1,0 +1,1 @@
+- MCP connectors connect after sign-in and on launch, and a failed connect shows on the row.
