@@ -331,7 +331,7 @@ export function Code({
   }, []);
 
   const onPanelState = useCallback((next: CodePanelState) => {
-    setLocalOnlyRoute(Boolean(next?.settings?.localOnlyNonstop));
+    setLocalOnlyRoute(Boolean(next?.settings?.codeLocalOnly));
   }, []);
 
   // Refresh the active project's route chip whenever the project switches or a turn ends.
@@ -339,7 +339,7 @@ export function Code({
     let active = true;
     codePanelState().then(
       (next) => {
-        if (active && next?.settings) setLocalOnlyRoute(next.settings.localOnlyNonstop);
+        if (active && next?.settings) setLocalOnlyRoute(next.settings.codeLocalOnly);
       },
       () => {},
     );

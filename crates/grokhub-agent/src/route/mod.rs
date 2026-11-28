@@ -352,8 +352,8 @@ pub fn call_model(
     let started = std::time::Instant::now();
     crate::harness::replay::clear_last();
     let allow_failover = voice_route::active_reply_pref(&dir).is_none()
-        && !crate::code_panel::session_local_only(&call.conversation_id)
-        && !crate::code_panel::session_local_only(&call.session);
+        && !crate::code_panel::call_code_local_only(&call.session, &call.conversation_id)
+        && !crate::code_panel::app_wide_local_only(&dir);
     let session_key = if call.session.is_empty() {
         call.conversation_id.as_str()
     } else {

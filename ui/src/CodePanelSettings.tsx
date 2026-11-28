@@ -11,7 +11,7 @@ import {
 import { folderName } from "./CodeProjects";
 
 export const CODE_PANEL_SETTINGS_TITLE = "Project settings";
-export const LOCAL_NONSTOP_LABEL = "Local models only and nonstop coding";
+export const LOCAL_NONSTOP_LABEL = "Code tab only: local models and nonstop coding";
 export const BACKUP_RISKY_LABEL = "Backup before risky actions";
 export const HARD_RULE_NOTE =
   "Hard-class and dangerous commands still ask, even with both toggles on.";
@@ -171,28 +171,32 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
               <div className="code-toggle-copy">
                 <div className="code-toggle-title">
                   <span>{LOCAL_NONSTOP_LABEL}</span>
-                  {settings.localOnlyNonstop && (
+                  {settings.codeLocalOnly && (
                     <span className="code-route-chip local" data-route="local">
                       Local
                     </span>
                   )}
                 </div>
                 <p className="note">
-                  Routes Code turns to local models only (never escalates to a frontier model), keeps working through
-                  the task list without waiting, checkpoints on a work branch before risky steps, and stops with a
-                  status card on repeated failures, no progress, or a repetition-guard cut.
+                  Applies to the Code tab only. Routes those turns to local models only (never escalates to a frontier
+                  model), keeps working through the task list without waiting, checkpoints on a work branch before
+                  risky steps, and stops with a status card on repeated failures, no progress, or a repetition-guard
+                  cut.
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-checked={settings.localOnlyNonstop}
+                aria-checked={settings.codeLocalOnly}
                 aria-label={LOCAL_NONSTOP_LABEL}
-                className={`code-switch${settings.localOnlyNonstop ? " on" : ""}`}
+                className={`code-switch${settings.codeLocalOnly ? " on" : ""}`}
                 disabled={saving}
-                onClick={() => void save({ localOnlyNonstop: !settings.localOnlyNonstop })}
+                onClick={() => {
+                  const on = !settings.codeLocalOnly;
+                  void save({ codeLocalOnly: on, localOnlyNonstop: on });
+                }}
               >
-                {settings.localOnlyNonstop ? "On" : "Off"}
+                {settings.codeLocalOnly ? "On" : "Off"}
               </button>
             </div>
             <div className="code-guard-limits">

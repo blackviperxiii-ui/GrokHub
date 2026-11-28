@@ -994,6 +994,7 @@ export function initScript(theme = "ops-dark") {
             branch: "beta",
             settings: args?.settings ?? {
               localOnlyNonstop: false,
+              codeLocalOnly: false,
               backupBeforeRisky: false,
               maxRepeatedFailures: 3,
               stallTimeoutMins: 15,
