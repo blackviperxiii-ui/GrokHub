@@ -3,7 +3,16 @@
 //! results, including the Command Center `Assigned` select filter.
 
 use grokhub_core::board_watch::{BoardCard, BoardProvider, BoardState, ClaimProof, ProjectBoard};
+use serde::Serialize;
 use serde_json::{json, Value};
+
+/// One board the Code tab can offer in the picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardPick {
+    pub id: String,
+    pub title: String,
+}
 
 const QUERY: &str = "notion-query-data-sources";
 const FETCH: &str = "notion-fetch";
@@ -36,6 +45,125 @@ impl NotionBoard<LiveNotion> {
 impl<C> NotionBoard<C> {
     pub fn new(call: C) -> Self {
         Self { call }
+    }
+}
+
+impl<C: NotionCall> NotionBoard<C> {
+    /// Databases from a Notion search. An empty query does not call Notion.
+    pub fn list_boards(&self, query: &str) -> Result<Vec<BoardPick>, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = self.call.call(
+            "notion-search",
+            &json!({
+                "query": query,
+                "query_type": "internal",
+                "page_size": 25,
+                "max_highlight_length": 0
+            }),
+        )?;
+        Ok(boards_from_search(&payload(&raw)))
+    }
+}
+
+/// Pull database rows out of a Notion search payload. Pages are skipped.
+pub fn boards_from_search(value: &Value) -> Vec<BoardPick> {
+    let mut out = Vec::new();
+    collect_boards(value, &mut out);
+    out
+}
+
+fn collect_boards(value: &Value, out: &mut Vec<BoardPick>) {
+    match value {
+        Value::String(text) => collect_board_text(text, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_boards(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(pick) = pick_from_object(map) {
+                push_board(out, pick);
+            }
+            for (key, child) in map {
+                if key == "highlight" || key == "highlights" {
+                    continue;
+                }
+                collect_boards(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_board(out: &mut Vec<BoardPick>, pick: BoardPick) {
+    if pick.id.is_empty() || out.iter().any(|row| row.id == pick.id) {
+        return;
+    }
+    out.push(pick);
+}
+
+fn pick_from_object(map: &serde_json::Map<String, Value>) -> Option<BoardPick> {
+    let kind = map
+        .get("type")
+        .or_else(|| map.get("object"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind == "page" || kind == "user" {
+        return None;
+    }
+    let id = map
+        .get("data_source_url")
+        .or_else(|| map.get("dataSourceUrl"))
+        .or_else(|| map.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let database = kind == "database" || kind == "data_source" || id.starts_with("collection://");
+    if !database || id.is_empty() {
+        return None;
+    }
+    let title = map
+        .get("title")
+        .or_else(|| map.get("name"))
+        .or_else(|| map.get("Name"))
+        .and_then(Value::as_str)
+        .unwrap_or(id);
+    Some(BoardPick {
+        id: id.to_string(),
+        title: title.to_string(),
+    })
+}
+
+fn collect_board_text(text: &str, out: &mut Vec<BoardPick>) {
+    let needle = "<data-source url=\"";
+    let mut rest = text;
+    while let Some(start) = rest.find(needle) {
+        rest = &rest[start + needle.len()..];
+        let Some(end) = rest.find('"') else { break };
+        let id = &rest[..end];
+        rest = &rest[end + 1..];
+        let title = rest
+            .find('>')
+            .and_then(|from| {
+                let body = &rest[from + 1..];
+                body.find("</data-source>").map(|to| body[..to].trim())
+            })
+            .unwrap_or("");
+        if id.starts_with("collection://") {
+            push_board(
+                out,
+                BoardPick {
+                    id: id.to_string(),
+                    title: if title.is_empty() {
+                        id.to_string()
+                    } else {
+                        title.to_string()
+                    },
+                },
+            );
+        }
     }
 }
 
@@ -445,5 +573,54 @@ mod tests {
         let err =
             crate::mcp::notion_board_call("notion-search", &serde_json::json!({})).unwrap_err();
         assert_eq!(err, "board watcher does not call notion-search");
+        let picker = crate::mcp::notion_picker_call("notion-update-page", &serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(picker, "board picker does not call notion-update-page");
+    }
+
+    #[test]
+    fn a_search_lists_the_database_and_skips_the_page() {
+        let tape = Tape::new(vec![Ok(json!({
+            "results": [
+                {
+                    "title": "Example board",
+                    "url": "collection://11111111-1111-1111-1111-111111111111",
+                    "type": "database"
+                },
+                {
+                    "title": "A note",
+                    "url": "https://example.com/note",
+                    "type": "page"
+                }
+            ]
+        }))]);
+        let boards = NotionBoard::new(&tape).list_boards("Example").unwrap();
+        assert_eq!(
+            boards,
+            vec![BoardPick {
+                id: "collection://11111111-1111-1111-1111-111111111111".into(),
+                title: "Example board".into(),
+            }]
+        );
+        let calls = tape.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "notion-search");
+        assert_eq!(calls[0].1["query"], "Example");
+        assert_eq!(calls[0].1["query_type"], "internal");
+        assert!(NotionBoard::new(&tape)
+            .list_boards("  ")
+            .unwrap()
+            .is_empty());
+        assert!(tape.calls.lock().unwrap().len() == 1);
+
+        let marked = boards_from_search(&json!(
+            "<data-source url=\"collection://22222222-2222-2222-2222-222222222222\">Loadout</data-source>"
+        ));
+        assert_eq!(marked.len(), 1);
+        assert_eq!(
+            marked[0].id,
+            "collection://22222222-2222-2222-2222-222222222222"
+        );
+        assert_eq!(marked[0].title, "Loadout");
     }
 }

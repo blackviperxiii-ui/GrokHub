@@ -1,7 +1,7 @@
 # Compass: board watch
 
 ## Owns
-- Code-tab board watcher, Spec v1 slice S1: `BoardProvider`, the registry, the poll, and the local lease.
+- Code-tab board watcher, Spec v1: `BoardProvider`, the poll, the lease, and the Code settings panel.
 - Notion goes through the signed-in connector. The toggle in `board-watch.json` defaults off. A start is `StartOrder` with `StartPermission::Ask`.
 
 ## Quick commands
@@ -10,18 +10,19 @@
 - `cargo test --manifest-path src-tauri/Cargo.toml board_watch --locked -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/board_watch.rs`: `tick_board_watch`, `try_board_lease`, `exercise_contract`.
-- `crates/grokhub-agent/src/board_notion.rs`: `NotionBoard`, `mine_query`.
-- `crates/grokhub-agent/src/mcp/mod.rs`: `notion_board_call`.
-- `src-tauri/src/board_watch.rs` hosts the loop and writes the session with `record_turn`.
+- `crates/grokhub-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
+- `crates/grokhub-agent/src/board_notion.rs`: `NotionBoard`, `boards_from_search`.
+- `crates/grokhub-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
+- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it.
 
 ## Change recipe
 - New provider: implement `BoardProvider`, `registry.insert`, and run `exercise_contract`.
-- Notion tool names stay `notion-fetch`, `notion-query-data-sources`, and `notion-update-page`.
+- The poll stays on `notion-fetch`, `notion-query-data-sources`, and `notion-update-page`.
+- The board picker is the only caller of `notion-search`, via `notion_picker_call`.
 
 ## What breaks it
 - A start that sets an approval, or a lease that ignores `LEASE_FRESH_MS`.
-- Calling a Notion tool outside the three board tools.
+- A poll that calls `notion-search`.
 
 ## What depends on it
 - The shell loop in `src-tauri/src/lib.rs` and the Code session file from `record_turn`.

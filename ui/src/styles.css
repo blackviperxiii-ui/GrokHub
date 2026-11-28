@@ -8828,11 +8828,75 @@ fieldset.channel label {
   color: var(--amber);
 }
 
-.code-panel-settings {
+.code-panel-settings,
+.board-watch {
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding-bottom: 16px;
+}
+
+.board-watch-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.board-watch-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+}
+
+.board-watch-fields input,
+.board-watch-fields select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, var(--surface));
+  color: var(--text);
+}
+
+.board-watch-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.board-watch-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.board-watch-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.board-watch-log li {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.board-watch-log li span:nth-child(3) {
+  overflow-wrap: anywhere;
+}
+
+.board-watch-log time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .code-settings-card {

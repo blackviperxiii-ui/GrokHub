@@ -1507,6 +1507,18 @@ pub fn notion_board_call(tool: &str, args: &Value) -> Result<Value, String> {
     if !ALLOWED.contains(&tool) {
         return Err(format!("board watcher does not call {tool}"));
     }
+    notion_connector_call(tool, args)
+}
+
+/// Board picker only. The poll never uses this, and it cannot update a page.
+pub fn notion_picker_call(tool: &str, args: &Value) -> Result<Value, String> {
+    if tool != "notion-search" {
+        return Err(format!("board picker does not call {tool}"));
+    }
+    notion_connector_call(tool, args)
+}
+
+fn notion_connector_call(tool: &str, args: &Value) -> Result<Value, String> {
     let slots = slots_now();
     let Some(slot) = slots.get("notion").cloned() else {
         return Err("Notion connector is not connected".into());
