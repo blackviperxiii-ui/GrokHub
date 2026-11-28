@@ -2356,6 +2356,59 @@ async fn chat_tab_restore_deleted(
     off_main(move || chat_tabs::restore_deleted_tab(&dir, &id)).await?
 }
 
+/// Code tab: live sessions for one project (not archived, not deleted).
+#[tauri::command]
+async fn list_project_sessions(
+    state: State<'_, ShellState>,
+    project: String,
+) -> Result<Vec<chat_tabs::ChatTab>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::list_project_sessions(&dir, &project)).await
+}
+
+/// Code tab: archived sessions for one project.
+#[tauri::command]
+async fn list_archived_project_sessions(
+    state: State<'_, ShellState>,
+    project: String,
+) -> Result<Vec<chat_tabs::ChatTab>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::list_archived_project_sessions(&dir, &project)).await
+}
+
+/// Code tab: archive one project session in the chat-tab store. The file stays.
+#[tauri::command]
+async fn archive_project_session(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<chat_tabs::ChatTab, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::archive_project_session(&dir, &id, grokhub_core::now_ms())).await?
+}
+
+/// Code tab: put an archived project session back on the live list.
+#[tauri::command]
+async fn restore_project_session(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<chat_tabs::ChatTab, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
+}
+
+/// Code tab: stop a running reply, then remove the chat and its session dir.
+/// Main is refused before anything stops.
+#[tauri::command]
+async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    let check = id.clone();
+    off_main(move || chat_tabs::require_project_session(&dir, &check)).await??;
+    end_chat(&state, &id);
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::delete_project_session(&dir, &id)).await??;
+    Ok(())
+}
+
 #[tauri::command]
 async fn get_hangout_mode(state: State<'_, ShellState>) -> Result<chat_tabs::HangoutMode, String> {
     let dir = state.config_dir.clone();
@@ -10066,6 +10119,11 @@ pub fn run() {
             chat_tab_unarchive,
             chat_tab_soft_delete,
             chat_tab_restore_deleted,
+            list_project_sessions,
+            list_archived_project_sessions,
+            archive_project_session,
+            restore_project_session,
+            delete_project_session,
             clear_chat,
             get_hangout_mode,
             set_hangout_mode,

@@ -201,6 +201,15 @@ export function Code({
   const [localOnlyRoute, setLocalOnlyRoute] = useState(false);
   /** Counts replies ended, so the Sessions list reads again. */
   const [ended, setEnded] = useState(0);
+  /** Sessions deleted from the Code tab, folded into the agent window's delete signal. */
+  const [sessionGone, setSessionGone] = useState<{ id: string; ids: string[]; n: number }>();
+  const agentDeleted = sessionGone
+    ? {
+        id: sessionGone.id,
+        ids: [...(deleted?.ids ?? (deleted ? [deleted.id] : [])), ...sessionGone.ids],
+        n: (deleted?.n ?? 0) + sessionGone.n,
+      }
+    : deleted;
   const sessionNow = useRef<string>(undefined);
   const busyNow = useRef(false);
   const appFolder = useRef<string>(undefined);
@@ -451,7 +460,7 @@ export function Code({
           onConversation={onConversation}
           onBusy={onBusy}
           onRan={onRan}
-          deleted={deleted}
+          deleted={agentDeleted}
           onOpenSettings={onOpenSettings}
           onSignIn={onSignIn}
           onOpenView={onOpenView}
@@ -532,6 +541,13 @@ export function Code({
                 onFolder={onFolder}
                 agentBusy={busy}
                 openSession={session}
+                onSessionDeleted={(id) =>
+                  setSessionGone((now) => ({
+                    id,
+                    ids: [...(now?.ids ?? []), id],
+                    n: (now?.n ?? 0) + 1,
+                  }))
+                }
                 refresh={ended}
               />
             </div>

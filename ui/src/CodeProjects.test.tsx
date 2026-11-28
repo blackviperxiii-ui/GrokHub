@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatRow, CodeProjects as ProjectList } from "./api";
@@ -17,7 +17,19 @@ const api = vi.hoisted(() => ({
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
 }));
 
+const sessions = vi.hoisted(() => ({
+  listProjectSessions: vi.fn<(project: string) => Promise<ChatRow[]>>(),
+  listArchivedProjectSessions: vi.fn<(project: string) => Promise<ChatRow[]>>(),
+  archiveProjectSession: vi.fn<(id: string) => Promise<ChatRow>>(),
+  restoreProjectSession: vi.fn<(id: string) => Promise<ChatRow>>(),
+  deleteProjectSession: vi.fn<(id: string) => Promise<void>>(),
+}));
+
 vi.mock("./api", () => api);
+vi.mock("./codeSessionArchive", async () => {
+  const actual = await vi.importActual<typeof import("./codeSessionArchive")>("./codeSessionArchive");
+  return { ...actual, ...sessions };
+});
 vi.mock("./History", () => ({ whenLabel: (updated: number) => `at ${updated}` }));
 
 import {
@@ -28,7 +40,11 @@ import {
   projectLinkLine,
   projectRulesLine,
   projectSessions,
+  ARCHIVE,
+  ARCHIVED_EMPTY,
+  DELETE_SESSION,
   IMPORT_CLAUDE,
+  RESTORE,
   IMPORT_CLAUDE_EMPTY,
   IMPORT_CLAUDE_LIST,
   IMPORT_CLAUDE_PICK,
@@ -72,6 +88,18 @@ function chat(id: string, project: string | null, updated: number): ChatRow {
   return { id, title: `Chat ${id}`, created: 1, updated, project };
 }
 
+const seeded = [chat("a", "p1", 10), chat("b", "p2", 30), chat("c", "p1", 20), chat("d", null, 40)];
+
+function forProject(project: string, rows: ChatRow[] = seeded): ChatRow[] {
+  return rows.filter((row) => row.project === project).sort((a, b) => b.updated - a.updated);
+}
+
+function sessionButtons(list: HTMLElement): HTMLElement[] {
+  return within(list)
+    .getAllByRole("button")
+    .filter((button) => button.classList.contains("code-skill"));
+}
+
 function show() {
   const calls = {
     onSwitched: vi.fn(),
@@ -87,7 +115,18 @@ describe("CodeProjects", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.codeProjects.mockResolvedValue(onHarbor());
-    api.listChats.mockResolvedValue([chat("a", "p1", 10), chat("b", "p2", 30), chat("c", "p1", 20), chat("d", null, 40)]);
+    api.listChats.mockResolvedValue(seeded);
+    sessions.listProjectSessions.mockImplementation(async (project: string) => forProject(project));
+    sessions.listArchivedProjectSessions.mockResolvedValue([]);
+    sessions.archiveProjectSession.mockImplementation(async (id: string) => {
+      const row = seeded.find((item) => item.id === id);
+      return row ?? chat(id, "p1", 1);
+    });
+    sessions.restoreProjectSession.mockImplementation(async (id: string) => {
+      const row = seeded.find((item) => item.id === id);
+      return row ?? chat(id, "p1", 1);
+    });
+    sessions.deleteProjectSession.mockResolvedValue(undefined);
     api.claudeSessionsList.mockResolvedValue([]);
     api.claudeSessionImport.mockResolvedValue({
       title: "Fix the auth bug",
@@ -105,7 +144,7 @@ describe("CodeProjects", () => {
     expect(screen.getByText("/work/harbor")).toBeInTheDocument();
     expect(screen.getByText(/https:\/\/github.com\/org\/harbor.git · on feat · PR base beta · 1 ahead, 0 behind/)).toBeInTheDocument();
     expect(screen.getByText(/Rules: AGENTS.md, \.cursor\/rules\/ship\.mdc/)).toBeInTheDocument();
-    const rows = within(await screen.findByRole("list", { name: "Sessions" })).getAllByRole("button");
+    const rows = sessionButtons(await screen.findByRole("list", { name: "Sessions" }));
     expect(rows.map((r) => r.textContent)).toEqual(["Chat cat 20", "Chat aat 10"]);
     await userEvent.click(rows[0]);
     expect(calls.onOpenSession).toHaveBeenCalledWith("c");
@@ -154,7 +193,7 @@ describe("CodeProjects", () => {
     expect(api.codeProjectOpen).toHaveBeenCalledWith("/work/dawn");
     await waitFor(() => expect(calls.onSwitched).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("list", { name: "Projects" })).not.toBeInTheDocument();
-    const rows = within(screen.getByRole("list", { name: "Sessions" })).getAllByRole("button");
+    const rows = sessionButtons(screen.getByRole("list", { name: "Sessions" }));
     expect(rows.map((r) => r.textContent)).toEqual(["Chat bat 30"]);
     expect(screen.getByText("/work/dawn")).toBeInTheDocument();
   });
@@ -231,12 +270,15 @@ describe("CodeProjects", () => {
   });
 
   it("folds a long session list until Show all", async () => {
-    api.listChats.mockResolvedValue(Array.from({ length: 8 }, (_, i) => chat(`s${i}`, "p1", i + 1)));
+    const many = Array.from({ length: 8 }, (_, i) => chat(`s${i}`, "p1", i + 1));
+    sessions.listProjectSessions.mockResolvedValue(many);
+    sessions.listArchivedProjectSessions.mockResolvedValue([chat("old", "p1", 1), chat("older", "p1", 2)]);
     show();
     const list = await screen.findByRole("list", { name: "Sessions" });
-    expect(within(list).getAllByRole("button")).toHaveLength(6);
+    expect(sessionButtons(list)).toHaveLength(6);
+    expect(await screen.findByRole("button", { name: "Archived (2)" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Show all 8" }));
-    expect(within(list).getAllByRole("button")).toHaveLength(8);
+    expect(sessionButtons(list)).toHaveLength(8);
   });
 
   it("holds the project and the other sessions while the agent replies", async () => {
@@ -247,7 +289,7 @@ describe("CodeProjects", () => {
       onImportClaude: vi.fn(),
     };
     render(<CodeProjects {...calls} agentBusy openSession="c" />);
-    const rows = within(await screen.findByRole("list", { name: "Sessions" })).getAllByRole("button");
+    const rows = sessionButtons(await screen.findByRole("list", { name: "Sessions" }));
     expect(rows[0]).toHaveAttribute("aria-current", "true");
     expect(rows[0]).toBeEnabled();
     expect(rows[1]).not.toHaveAttribute("aria-current");
@@ -319,18 +361,96 @@ describe("CodeProjects", () => {
     const onFolder = vi.fn();
     const view = render(<CodeProjects {...calls} onFolder={onFolder} refresh={1} />);
     await waitFor(() => expect(onFolder).toHaveBeenCalledWith("/work/harbor"));
-    expect(api.listChats).toHaveBeenCalledTimes(1);
+    expect(sessions.listProjectSessions).toHaveBeenCalledWith("p1");
     // A command typed in the agent window moved the app to Dawn meanwhile.
     api.codeProjects.mockResolvedValue(onDawn());
-    api.listChats.mockResolvedValue([chat("z", "p2", 50)]);
+    sessions.listProjectSessions.mockImplementation(async (project: string) =>
+      project === "p2" ? [chat("z", "p2", 50)] : [],
+    );
     view.rerender(<CodeProjects {...calls} onFolder={onFolder} refresh={2} />);
-    expect(await screen.findByRole("button", { name: /Chat z/ })).toBeInTheDocument();
-    expect(api.listChats).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("button", { name: /^Chat z/ })).toBeInTheDocument();
+    expect(sessions.listProjectSessions).toHaveBeenCalledWith("p2");
     expect(api.codeProjects).toHaveBeenCalledTimes(2);
     // The folder is reported from an effect after the project list lands, which
     // can commit after the chat list, so wait for it rather than read it once.
     await waitFor(() => expect(onFolder).toHaveBeenLastCalledWith("/work/dawn"));
     expect(calls.onSwitched).not.toHaveBeenCalled();
+  });
+
+  it("offers Archive and Delete from the overflow button and the context menu", async () => {
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    const actions = within(list).getByRole("button", { name: "Session actions for Chat c" });
+    expect(actions).toHaveAttribute("aria-haspopup", "menu");
+    actions.focus();
+    expect(actions).toHaveFocus();
+    await userEvent.click(actions);
+    expect(screen.getByRole("menuitem", { name: ARCHIVE })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: DELETE_SESSION })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    fireEvent.contextMenu(sessionButtons(list)[0]);
+    expect(screen.getByRole("menuitem", { name: ARCHIVE })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: DELETE_SESSION })).toBeInTheDocument();
+  });
+
+  it("moves an archived session to Archived and restores it in updated order", async () => {
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.contextMenu(sessionButtons(list)[0]);
+    await userEvent.click(screen.getByRole("menuitem", { name: ARCHIVE }));
+    expect(sessions.archiveProjectSession).toHaveBeenCalledWith("c");
+    expect(sessionButtons(screen.getByRole("list", { name: "Sessions" })).map((row) => row.textContent)).toEqual([
+      "Chat aat 10",
+    ]);
+    await userEvent.click(screen.getByRole("button", { name: "Archived (1)" }));
+    const archived = screen.getByRole("list", { name: "Archived" });
+    expect(within(archived).getByText("Chat c")).toBeInTheDocument();
+    await userEvent.click(within(archived).getByRole("button", { name: RESTORE }));
+    expect(sessions.restoreProjectSession).toHaveBeenCalledWith("c");
+    const back = sessionButtons(screen.getByRole("list", { name: "Sessions" }));
+    expect(back.map((row) => row.textContent)).toEqual(["Chat cat 20", "Chat aat 10"]);
+  });
+
+  it("keeps the row when Delete is cancelled and removes it when Delete is confirmed", async () => {
+    const calls = show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: DELETE_SESSION }));
+    const dialog = screen.getByRole("alertdialog", { name: "Delete Chat c?" });
+    expect(dialog).toHaveTextContent("Delete Chat c?");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(sessions.deleteProjectSession).not.toHaveBeenCalled();
+    expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(2);
+
+    await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: DELETE_SESSION }));
+    await userEvent.click(within(screen.getByRole("alertdialog", { name: "Delete Chat c?" })).getByRole("button", { name: DELETE_SESSION }));
+    expect(sessions.deleteProjectSession).toHaveBeenCalledTimes(1);
+    expect(sessions.deleteProjectSession).toHaveBeenCalledWith("c");
+    expect(calls.onOpenSession).not.toHaveBeenCalled();
+    await waitFor(() => expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(1));
+    expect(screen.queryByRole("list", { name: "Archived" })).not.toBeInTheDocument();
+  });
+
+  it("tells the tab when the open session is deleted and hides it from Archived", async () => {
+    const onSessionDeleted = vi.fn();
+    render(
+      <CodeProjects
+        onSwitched={vi.fn()}
+        onNewSession={vi.fn()}
+        onOpenSession={vi.fn()}
+        openSession="c"
+        onSessionDeleted={onSessionDeleted}
+      />,
+    );
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: DELETE_SESSION }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: DELETE_SESSION }));
+    await waitFor(() => expect(onSessionDeleted).toHaveBeenCalledWith("c"));
+    await userEvent.click(screen.getByRole("button", { name: "Archived (0)" }));
+    expect(screen.getByText(ARCHIVED_EMPTY)).toBeInTheDocument();
+    expect(screen.queryByText("Chat c")).not.toBeInTheDocument();
   });
 });
 

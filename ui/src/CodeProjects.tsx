@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   claudeSessionImport,
   claudeSessionPick,
@@ -9,13 +9,24 @@ import {
   codeProjectPick,
   codeProjectSetBranch,
   codeProjects,
-  listChats,
   type ChatRow,
   type ClaudeSessionRow,
   type CodeProject,
   type CodeProjects as ProjectList,
 } from "./api";
+import {
+  archiveProjectSession,
+  deleteProjectSession,
+  deleteSessionQuestion,
+  listArchivedProjectSessions,
+  listProjectSessions,
+  restoreProjectSession,
+  sessionActionsLabel,
+  type ProjectSession,
+} from "./codeSessionArchive";
 import { whenLabel } from "./History";
+import { Menu, MenuItem } from "./Menu";
+import { useDismiss, useModalFocus } from "./ui";
 
 export const PROJECTS_NONE_OPEN = "No project open";
 export const PROJECTS_EMPTY = "No projects yet. Open a folder or start a new project.";
@@ -23,6 +34,11 @@ export const PROJECTS_NOT_LISTED = "This folder isn't in your project list yet."
 export const PROJECTS_MISSING = "folder not found";
 export const SESSIONS_TITLE = "Sessions";
 export const SESSIONS_EMPTY = "No sessions in this project yet.";
+export const ARCHIVED_EMPTY = "No archived sessions.";
+export const ARCHIVE = "Archive";
+export const RESTORE = "Restore";
+export const DELETE_SESSION = "Delete";
+export const CANCEL_DELETE = "Cancel";
 /** Sessions shown before Show all. */
 export const SESSIONS_SHOWN = 6;
 export const PROJECTS_AGENT_BUSY = "The agent is still replying. Stop it or wait, then switch.";
@@ -100,6 +116,8 @@ interface Props {
   agentBusy?: boolean;
   /** The session in the agent window, marked in the list. */
   openSession?: string;
+  /** The session was deleted. The agent window leaves it when it is the one open. */
+  onSessionDeleted?: (id: string) => void;
   /** A new value reads the open project and its sessions again (a reply
    * ended, or a command typed in the agent window ran). */
   refresh?: number;
@@ -115,10 +133,12 @@ export function CodeProjects({
   onFolder,
   agentBusy = false,
   openSession,
+  onSessionDeleted,
   refresh = 0,
 }: Props) {
   const [list, setList] = useState<ProjectList | null>(null);
-  const [chats, setChats] = useState<ChatRow[]>([]);
+  const [live, setLive] = useState<ProjectSession[]>([]);
+  const [archived, setArchived] = useState<ProjectSession[]>([]);
   const [picking, setPicking] = useState(false);
   const [naming, setNaming] = useState(false);
   const [linking, setLinking] = useState(false);
@@ -130,12 +150,15 @@ export function CodeProjects({
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [all, setAll] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [menu, setMenu] = useState<{ id: string; archived: boolean; at: { x: number; y: number } } | null>(null);
+  const [confirm, setConfirm] = useState<ProjectSession | null>(null);
+  const [reload, setReload] = useState(0);
 
   // Runs each time the tab shows, so a project bound in chat and a session
   // started since are both here.
   useEffect(() => {
     codeProjects().then(setList, (err) => setNote(String(err)));
-    listChats().then(setChats, () => {});
   }, [refresh]);
   const bound = list?.bound;
   useEffect(() => {
@@ -163,7 +186,8 @@ export function CodeProjects({
       setRemoteUrl("");
       setBranchOverride("");
       setAll(false);
-      listChats().then(setChats, () => {});
+      setShowArchived(false);
+      setReload((n) => n + 1);
       if (moved) onSwitched();
     } catch (err) {
       setNote(String(err));
@@ -263,7 +287,84 @@ export function CodeProjects({
   }
 
   const current = list?.projects.find((p) => p.current);
-  const sessions = current ? projectSessions(chats, current.id) : [];
+  const projectId = current?.id;
+  useEffect(() => {
+    if (!projectId) return;
+    let cancel = false;
+    listProjectSessions(projectId).then(
+      (rows) => {
+        if (!cancel) setLive(rows);
+      },
+      () => {},
+    );
+    listArchivedProjectSessions(projectId).then(
+      (rows) => {
+        if (!cancel) setArchived(rows);
+      },
+      () => {},
+    );
+    return () => {
+      cancel = true;
+    };
+  }, [projectId, refresh, reload]);
+
+  function byUpdated(rows: ProjectSession[]): ProjectSession[] {
+    return [...rows].sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id));
+  }
+
+  async function archive(row: ProjectSession) {
+    setMenu(null);
+    setLive((rows) => rows.filter((item) => item.id !== row.id));
+    setArchived((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+    try {
+      await archiveProjectSession(row.id);
+    } catch (err) {
+      setNote(String(err));
+      setReload((n) => n + 1);
+    }
+  }
+
+  async function restore(row: ProjectSession) {
+    setMenu(null);
+    setShowArchived(false);
+    setArchived((rows) => rows.filter((item) => item.id !== row.id));
+    setLive((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+    try {
+      await restoreProjectSession(row.id);
+    } catch (err) {
+      setNote(String(err));
+      setReload((n) => n + 1);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!confirm) return;
+    const row = confirm;
+    setConfirm(null);
+    setMenu(null);
+    setLive((rows) => rows.filter((item) => item.id !== row.id));
+    setArchived((rows) => rows.filter((item) => item.id !== row.id));
+    try {
+      await deleteProjectSession(row.id);
+      onSessionDeleted?.(row.id);
+    } catch (err) {
+      setNote(String(err));
+      setReload((n) => n + 1);
+    }
+  }
+
+  function openMenu(event: ReactMouseEvent, id: string, archivedRow: boolean) {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const at = event.type === "contextmenu" ? { x: event.clientX, y: event.clientY } : { x: rect.left, y: rect.bottom };
+    setMenu({ id, archived: archivedRow, at });
+  }
+
+  const sessions = live;
+  const menuRow = menu
+    ? (menu.archived ? archived : live).find((row) => row.id === menu.id) ?? null
+    : null;
   const shown = all ? sessions : sessions.slice(0, SESSIONS_SHOWN);
   // With nothing open the list is the start of the tab.
   const showList = list !== null && (picking || !bound);
@@ -417,6 +518,14 @@ export function CodeProjects({
           <div className="code-head">
             <h3>{SESSIONS_TITLE}</h3>
             <div className="card-buttons">
+              <button
+                type="button"
+                className="quiet"
+                aria-pressed={showArchived}
+                onClick={() => setShowArchived((open) => !open)}
+              >
+                {`Archived (${archived.length})`}
+              </button>
               {onImportClaude && (
                 <button
                   type="button"
@@ -464,33 +573,201 @@ export function CodeProjects({
               )}
             </div>
           )}
-          {sessions.length === 0 ? (
+          {showArchived ? (
+            archived.length === 0 ? (
+              <p className="note">{ARCHIVED_EMPTY}</p>
+            ) : (
+              <ul className="rows code-project-list" aria-label="Archived">
+                {archived.map((c) => (
+                  <li
+                    key={c.id}
+                    className="code-session-row"
+                    onContextMenu={(event) => openMenu(event, c.id, true)}
+                  >
+                    <div className="code-skill">
+                      <span className="card-title">{c.title || "Untitled chat"}</span>
+                      <span className="note">{whenLabel(c.updated)}</span>
+                    </div>
+                    <button type="button" className="quiet" onClick={() => void restore(c)}>
+                      {RESTORE}
+                    </button>
+                    <button type="button" className="danger" onClick={() => setConfirm(c)}>
+                      {DELETE_SESSION}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : sessions.length === 0 ? (
             <p className="note">{SESSIONS_EMPTY}</p>
           ) : (
             <ul className="rows code-project-list" aria-label={SESSIONS_TITLE}>
-              {shown.map((c) => (
-                <li key={c.id}>
-                  <button
-                    type="button"
-                    className="code-skill quiet"
-                    aria-current={c.id === openSession ? "true" : undefined}
-                    disabled={agentBusy && c.id !== openSession}
-                    onClick={() => onOpenSession(c.id)}
-                  >
-                    <span className="card-title">{c.title || "Untitled chat"}</span>
-                    <span className="note">{whenLabel(c.updated)}</span>
-                  </button>
-                </li>
-              ))}
+              {shown.map((c) => {
+                const title = c.title || "Untitled chat";
+                return (
+                  <li key={c.id} className="code-session-row" onContextMenu={(event) => openMenu(event, c.id, false)}>
+                    <button
+                      type="button"
+                      className="code-skill quiet"
+                      aria-current={c.id === openSession ? "true" : undefined}
+                      disabled={agentBusy && c.id !== openSession}
+                      onClick={() => onOpenSession(c.id)}
+                    >
+                      <span className="card-title">{title}</span>
+                      <span className="note">{whenLabel(c.updated)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet code-session-more"
+                      aria-label={sessionActionsLabel(title)}
+                      aria-haspopup="menu"
+                      aria-expanded={menu?.id === c.id && !menu.archived}
+                      onClick={(event) => openMenu(event, c.id, false)}
+                    >
+                      …
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
-          {sessions.length > SESSIONS_SHOWN && (
+          {!showArchived && sessions.length > SESSIONS_SHOWN && (
             <button type="button" className="quiet" aria-expanded={all} onClick={() => setAll((open) => !open)}>
               {all ? "Show fewer" : `Show all ${sessions.length}`}
             </button>
           )}
         </div>
       )}
+      {menu && menuRow && (
+        <SessionMenu
+          at={menu.at}
+          archived={menu.archived}
+          onClose={() => setMenu(null)}
+          onArchive={() => void archive(menuRow)}
+          onRestore={() => void restore(menuRow)}
+          onDelete={() => {
+            setMenu(null);
+            setConfirm(menuRow);
+          }}
+        />
+      )}
+      {confirm && (
+        <DeleteSessionDialog title={confirm.title || "Untitled chat"} onCancel={() => setConfirm(null)} onDelete={() => void confirmDelete()} />
+      )}
+    </div>
+  );
+}
+
+function SessionMenu({
+  at,
+  archived,
+  onClose,
+  onArchive,
+  onRestore,
+  onDelete,
+}: {
+  at: { x: number; y: number };
+  archived: boolean;
+  onClose: () => void;
+  onArchive: () => void;
+  onRestore: () => void;
+  onDelete: () => void;
+}) {
+  const ref = useDismiss<HTMLDivElement>(true, onClose);
+  const first = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    first.current?.focus();
+  }, []);
+  // The row's overflow sits on the right edge of the Code side panel. Pull the
+  // fixed menu back inside the window so Archive and Delete stay readable.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const box = el.getBoundingClientRect();
+    const pad = 8;
+    const right = window.innerWidth - pad;
+    const bottom = window.innerHeight - pad;
+    const dx = box.right > right ? right - box.right : box.left < pad ? pad - box.left : 0;
+    const dy = box.bottom > bottom ? bottom - box.bottom : box.top < pad ? pad - box.top : 0;
+    if (dx !== 0) el.style.left = `${box.left + dx}px`;
+    if (dy !== 0) el.style.top = `${box.top + dy}px`;
+  }, [at.x, at.y, ref]);
+  return (
+    <Menu
+      ref={ref}
+      className="feed-menu tab-menu"
+      aria-label="Session actions"
+      style={{ left: at.x, top: at.y }}
+      onClose={onClose}
+    >
+      {archived ? (
+        <MenuItem
+          ref={first}
+          onClick={() => {
+            onClose();
+            onRestore();
+          }}
+        >
+          {RESTORE}
+        </MenuItem>
+      ) : (
+        <MenuItem
+          ref={first}
+          onClick={() => {
+            onClose();
+            onArchive();
+          }}
+        >
+          {ARCHIVE}
+        </MenuItem>
+      )}
+      <MenuItem
+        className="danger"
+        onClick={() => {
+          onClose();
+          onDelete();
+        }}
+      >
+        {DELETE_SESSION}
+      </MenuItem>
+    </Menu>
+  );
+}
+
+function DeleteSessionDialog({ title, onCancel, onDelete }: { title: string; onCancel: () => void; onDelete: () => void }) {
+  const cancel = useRef<HTMLButtonElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const question = deleteSessionQuestion(title);
+  useModalFocus(box);
+  useEffect(() => {
+    cancel.current?.focus();
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") onCancel();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+  return (
+    <div className="fix-backdrop" onClick={onCancel}>
+      <div
+        ref={box}
+        className="card fix-window confirm-window"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={question}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2>{question}</h2>
+        <p>This removes the session and its saved files from this computer.</p>
+        <div className="card-buttons">
+          <button ref={cancel} type="button" className="quiet" onClick={onCancel}>
+            {CANCEL_DELETE}
+          </button>
+          <button type="button" className="danger" onClick={onDelete}>
+            {DELETE_SESSION}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
