@@ -1702,7 +1702,21 @@ impl ModelClient for XaiClient {
                 crate::batch::Deferred::Fallback(_) => {}
             }
         }
-        stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink)
+        let cb_key = format!("xai:{}", self.url);
+        crate::circuit_breaker::global()
+            .check(&cb_key)
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let out = stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink);
+        match &out {
+            Ok(_) => crate::circuit_breaker::global().record_success(&cb_key),
+            Err(
+                ClientError::Transport(_) | ClientError::Server { .. } | ClientError::IdleTimeout,
+            ) => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+            }
+            Err(_) => {}
+        }
+        out
     }
 
     fn compacts_server_side(&self) -> bool {

@@ -10,6 +10,7 @@ pub mod channels_email;
 pub mod channels_net;
 pub mod check_decide;
 mod checkpoint;
+pub mod circuit_breaker;
 pub mod claude_plan;
 mod client;
 mod close_check;

@@ -140,7 +140,7 @@ import {
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
-  | { kind: "user"; text: string; sent?: string }
+  | { kind: "user"; text: string; sent?: string; steered?: boolean }
   | { kind: "assistant"; text: string; streaming: boolean }
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
@@ -557,9 +557,18 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   );
 }
 
-const UserBubble = memo(function UserBubble({ text, onMenu }: { text: string; onMenu?: MenuAt }) {
+const UserBubble = memo(function UserBubble({
+  text,
+  steered,
+  onMenu,
+}: {
+  text: string;
+  steered?: boolean;
+  onMenu?: MenuAt;
+}) {
   return (
     <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
+      {steered && <span className="steer-badge">Steered</span>}
       {text}
       {onMenu && <MoreButton onMenu={onMenu} />}
     </div>
@@ -921,7 +930,7 @@ function LogItem({
   "use memo";
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} onMenu={busy ? undefined : onMenu} />;
+      return <UserBubble text={item.text} steered={item.steered} onMenu={busy ? undefined : onMenu} />;
     case "assistant": {
       const menu = busy || item.streaming ? undefined : onMenu;
       if (nyxUrl)
@@ -1973,7 +1982,25 @@ export function Chat({
     }
     if (!took || queueRef.current[index] !== text) return;
     changeQueue(queueRef.current.filter((_, i) => i !== index));
-    setItems((now) => [...now, { kind: "user", text }]);
+    setItems((now) => [...now, { kind: "user", text, steered: true }]);
+  }
+
+  /** Steer immediately from the active-turn composer without cancelling the turn. */
+  async function steerDirect() {
+    const typed = draft.trim();
+    if (!typed || !busyHere || isSlashCommand(typed, remote)) return;
+    let took: boolean;
+    try {
+      took = await steerChat(conversationId, typed);
+    } catch (err) {
+      setError(String(err));
+      return;
+    }
+    if (!took) return;
+    boxUntyped.current = [];
+    setDraft("");
+    setAck("Steered into running reply");
+    setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
   }
 
   async function answer(id: string, choice: Answer) {
@@ -2096,7 +2123,7 @@ export function Chat({
       case "steer": {
         const took = await steerChat(conversationId, text).catch(() => false);
         if (took) {
-          setItems((now) => [...now, { kind: "user", text }]);
+          setItems((now) => [...now, { kind: "user", text, steered: true }]);
           return;
         }
         // The reply ended first: the words wait their turn instead.
@@ -2834,13 +2861,23 @@ export function Chat({
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
-              <button
-                type="submit"
-                className="quiet"
-                title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
-              >
-                Send
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  title="Inject this steering note into the active turn at its next step without stopping"
+                  onClick={() => void steerDirect()}
+                >
+                  Steer
+                </button>
+                <button
+                  type="submit"
+                  className="quiet"
+                  title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
+                >
+                  Send
+                </button>
+              </>
             )}
             <button type="button" onClick={stopReply}>
               Stop
