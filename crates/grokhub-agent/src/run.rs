@@ -890,6 +890,7 @@ fn run_turn(
     let mut stop_hook_active = false;
     let mut truncated_streak = 0u32;
     let mut bad_args_streak = 0u32;
+    let mut text_edit_retries = 0u32;
     // Local schema misses sent back for one repair. The next miss in this
     // turn is a plain error and the turn stops.
     let mut schema_repairs = 0u32;
@@ -1290,7 +1291,7 @@ fn run_turn(
                 std::mem::take(&mut req.tools),
             );
         }
-        let turn = match streamed {
+        let mut turn = match streamed {
             Ok(turn) => {
                 // Failover PR 7: the step landed; its failures stop
                 // shadowing the next step's hand-off packet.
@@ -1538,6 +1539,26 @@ fn run_turn(
             }
             stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
             return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+        }
+        if turn.calls.is_empty() && !turn.text.is_empty() {
+            let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
+            if !parsed_edits.is_empty() {
+                match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
+                    Ok(()) => {
+                        turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                        text_edit_retries = 0;
+                    }
+                    Err(why) => {
+                        text_edit_retries = text_edit_retries.saturating_add(1);
+                        if text_edit_retries <= BAD_ARGS_RETRIES {
+                            history.push(cabin_note(&why));
+                            continue;
+                        }
+                        stop_with_note(history, on_event, why);
+                        return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                    }
+                }
+            }
         }
         if turn.calls.is_empty() {
             // The conversation core reads the reply the person sees; the next
