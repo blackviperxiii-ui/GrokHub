@@ -1,8 +1,8 @@
 {
   "about": "vstack skills bundled as Loadout built-ins. .github/scripts/vstack_sync.py reads this list and keeps the folders, CREDITS.md and src/builtin_skills.rs in step with it. always_on skills ride in full in every Code tab session; the rest load with the skill tool. A sync bundles a new upstream skill that is in neither list, and its PR then waits for a person.",
   "repo": "https://github.com/blackviperxiii-ui/vstack",
-  "tag": "v1.8.0",
-  "commit": "1f92bd32792f001a16191a6297056c350c5caff5",
+  "tag": "v1.8.1",
+  "commit": "8ec6c01297dfdc0cc85695ca905739bdc54a9736",
   "always_on": [
     "qa-walkthrough",
     "av-qa-walkthrough",
@@ -35,6 +35,7 @@
     "land-it",
     "lean-ci",
     "lean-tests",
+    "log-papercut",
     "maintain-formal-verification-skill",
     "maintain-verification-skill",
     "make-bot-ui",

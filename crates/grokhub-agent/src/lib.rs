@@ -3,6 +3,9 @@
 mod agent_message;
 mod auto_review;
 pub mod batch;
+pub mod board_github;
+pub mod board_notion;
+pub mod board_obsidian;
 pub mod brain;
 mod builtin_skills;
 pub mod cache_watch;
@@ -10,6 +13,7 @@ pub mod channels_email;
 pub mod channels_net;
 pub mod check_decide;
 mod checkpoint;
+pub mod circuit_breaker;
 pub mod claude_plan;
 mod client;
 mod close_check;
@@ -30,6 +34,7 @@ mod eval;
 mod events;
 mod file_checkpoint;
 mod gate;
+pub mod grounding;
 pub mod harness;
 mod held;
 mod hooks;
@@ -91,6 +96,7 @@ mod subagent_policy;
 pub mod sudo_pass;
 pub mod tasks;
 pub mod telephony_net;
+pub mod text_edit;
 pub mod timing;
 pub mod tokens;
 mod tools;
@@ -105,14 +111,21 @@ pub mod xai_keychain;
 
 pub use agent_message::MAX_MESSAGE as AGENT_MESSAGE_CHARS;
 pub use client::{
-    map_http_status, request_headers, responses_body, AuthKind, CancelToken, ClientError,
-    ContentPart, FunctionCall, InputItem, ModelClient, ResponsesRequest, StreamEvent, TextFormat,
-    TurnOutput, Usage, XaiClient, DEFAULT_MODEL, RESPONSES_URL, USER_AGENT,
+    apply_service_tier, is_hosted_call, is_server_image_generation_tool, is_server_tool_output,
+    map_http_status, request_headers, resource_id_error, responses_body, take_watermarked,
+    xai_resource_path, AuthKind, CancelToken, ClientError, ContentPart, FunctionCall, InputItem,
+    ModelClient, ResponsesRequest, ServerImageAction, ServerImageGenerationTool, ServiceTier,
+    StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
+    PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
 };
 pub use compact::{estimate_input_tokens, message_text};
 pub use config_file::config_warnings;
 pub use dream_model::sleep_dream;
 pub use eval::efficiency::{render_bench, run_bench, BenchRow};
+pub use eval::effort_sweep::{
+    parse_efforts, render_markdown as render_effort_sweep, write_results as write_effort_sweep,
+    EffortArmMetrics, EffortSweepReport,
+};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed, dream_lessons_passed,
     parse_budget as parse_live_budget, read_progress as read_live_progress, render_live, run_live,
@@ -175,8 +188,10 @@ pub use plan_skills::{
     CREATE_VERIFICATION, FOLLOW_THROUGH, MAINTAIN_VERIFICATION, QA_WALKTHROUGH,
 };
 pub use prompt::{
-    chat_volatile_tail, paths_block, prompt_need_from_job, system_prompt, system_prompt_parts,
-    system_prompt_with, tool_set_from_job, ChatTail, PromptNeed, PromptProfile,
+    apply_no_tool_prompt, assemble, chat_volatile_tail, paths_block, prompt_need_from_job,
+    system_prompt, system_prompt_from_chat, system_prompt_parts, system_prompt_with,
+    tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed, PromptProfile,
+    DYNAMIC_BOUNDARY,
 };
 pub use repo_rules::{
     discover as discover_repo_rules, resolve_preferred_branch,
@@ -212,6 +227,9 @@ pub use subagent::{
     answer_peer, drain_side_events, peer_unanswered, requeue_side_events, steer_task, PeerTurn,
     SideEvent,
 };
+pub use subagent_policy::{
+    enforce_explore_readonly, explore_model_for, explore_tool_set, EXPLORE_MODEL_KEY, EXPLORE_TOOLS,
+};
 pub use tasks::{
     drain_task_changes, forget_session, halt_all_sessions, halt_session, halt_tree, hub_for,
     link_child, session_is_live, set_task_watch, watch_cancel, TaskPeek, TaskProgress, TaskRow,
@@ -222,6 +240,7 @@ pub use tools::home_assistant::{
     available as home_assistant_available, clear_host as clear_home_assistant_host,
     set_host as set_home_assistant_host, HomeAssistantOps, OFF_MSG as HOME_ASSISTANT_OFF,
 };
+pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::{
     brave_key_present, confine as confine_workspace, deferred_tools_enabled,

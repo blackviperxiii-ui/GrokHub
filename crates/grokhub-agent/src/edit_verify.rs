@@ -1,10 +1,12 @@
-//! Edit-test-fix verification loop before a coding turn reports done (Order 24).
+//! Edit-lint-test-fix verification loop before a coding turn reports done
+//! (Order 24 + Order 0.13).
 //!
 //! When a root coding turn modifies source files and tries to finish without a
-//! passing test or check run covering its latest edits, the runner executes the
-//! detected workspace check inside the OS sandbox, feeds any failure back into
-//! the conversation so the model can fix it, and bounds retries at
-//! [`MAX_ATTEMPTS`].
+//! passing test or check run covering its latest edits, the runner first runs
+//! the detected workspace lint ([`detect_lint`]: clippy, eslint, or ruff) when
+//! one exists, then the test/check ([`detect_command`]) inside the OS sandbox.
+//! Failures feed back into the conversation so the model can fix them, bounded
+//! by [`MAX_ATTEMPTS`]. Missing lint is a logged skip, not a failure.
 
 use std::path::Path;
 
@@ -20,6 +22,9 @@ pub const VERIFY_TIMEOUT_MS: u64 = 120_000;
 
 /// Maximum characters of failure output included in a retry cabin note.
 const NOTE_OUTPUT_MAX: usize = 3_000;
+
+/// Cabin / thought note when no lint tool is detected for the edited files.
+pub const LINT_SKIP_NOTE: &str = "No lint command detected for these edits; skipping auto-lint.";
 
 /// Extensions treated as code/build inputs that warrant verification on edit.
 const CODE_EXTENSIONS: &[&str] = &[
@@ -249,6 +254,83 @@ pub fn is_verify_command(command: &str) -> bool {
         .any(|seg| PREFIXES.iter().any(|p| seg.starts_with(p)))
 }
 
+/// Detects a sandboxed lint command for `workspace` given the files modified
+/// in the current turn (clippy, eslint, or ruff). Returns `None` when no
+/// linter config or toolchain match is found — callers should skip with
+/// [`LINT_SKIP_NOTE`], not treat it as a failure.
+pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
+    if !modified_paths.iter().any(|p| is_code_path(p)) {
+        return None;
+    }
+
+    // 1. Cargo clippy when Rust sources changed in a Cargo project.
+    if workspace.join("Cargo.toml").is_file()
+        && modified_paths
+            .iter()
+            .any(|p| has_ext(p, "rs") || file_name_eq(p, "cargo.toml"))
+    {
+        if let Some(pkg) = single_workspace_crate(workspace, modified_paths) {
+            return Some(VerifyCommand {
+                kind: "cargo-clippy",
+                command: format!("cargo clippy -p {pkg}"),
+                label: format!("cargo clippy -p {pkg}"),
+            });
+        }
+        return Some(VerifyCommand {
+            kind: "cargo-clippy",
+            command: "cargo clippy".to_string(),
+            label: "cargo clippy".to_string(),
+        });
+    }
+
+    // 2. ESLint scoped to changed JS/TS files when an eslint config is present.
+    let js_paths: Vec<&str> = modified_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| {
+            has_ext(p, "ts")
+                || has_ext(p, "tsx")
+                || has_ext(p, "js")
+                || has_ext(p, "jsx")
+                || has_ext(p, "mjs")
+                || has_ext(p, "cjs")
+        })
+        .collect();
+    if !js_paths.is_empty() && has_eslint_config(workspace) {
+        let mut command = String::from("npx eslint --no-error-on-unmatched-pattern");
+        for p in &js_paths {
+            command.push(' ');
+            command.push_str(&shell_single_arg(p));
+        }
+        return Some(VerifyCommand {
+            kind: "eslint",
+            command,
+            label: "eslint".to_string(),
+        });
+    }
+
+    // 3. Ruff scoped to changed Python files when a ruff config is present.
+    let py_paths: Vec<&str> = modified_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| has_ext(p, "py"))
+        .collect();
+    if !py_paths.is_empty() && has_ruff_config(workspace) {
+        let mut command = String::from("ruff check");
+        for p in &py_paths {
+            command.push(' ');
+            command.push_str(&shell_single_arg(p));
+        }
+        return Some(VerifyCommand {
+            kind: "ruff",
+            command,
+            label: "ruff check".to_string(),
+        });
+    }
+
+    None
+}
+
 /// Detects the most targeted sandboxed test or build command for `workspace`
 /// given the files modified in the current turn.
 pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
@@ -379,6 +461,70 @@ fn single_workspace_crate(workspace: &Path, modified_paths: &[String]) -> Option
     found
 }
 
+fn has_eslint_config(workspace: &Path) -> bool {
+    const FILES: &[&str] = &[
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        ".eslintrc",
+        ".eslintrc.js",
+        ".eslintrc.cjs",
+        ".eslintrc.json",
+        ".eslintrc.yml",
+        ".eslintrc.yaml",
+    ];
+    if FILES.iter().any(|name| workspace.join(name).is_file()) {
+        return true;
+    }
+    let pkg = workspace.join("package.json");
+    let Ok(raw) = std::fs::read_to_string(&pkg) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    for section in ["dependencies", "devDependencies", "peerDependencies"] {
+        if val
+            .get(section)
+            .and_then(|d| d.get("eslint"))
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ruff_config(workspace: &Path) -> bool {
+    if workspace.join("ruff.toml").is_file() || workspace.join(".ruff.toml").is_file() {
+        return true;
+    }
+    let pyproject = workspace.join("pyproject.toml");
+    let Ok(raw) = std::fs::read_to_string(pyproject) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "[tool.ruff]" || trimmed.starts_with("[tool.ruff.")
+    })
+}
+
+/// Quote a path for a POSIX-ish shell so spaces and special characters stay one arg.
+fn shell_single_arg(path: &str) -> String {
+    if path.is_empty() {
+        return "''".to_string();
+    }
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@' | '+' | '='))
+    {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
 fn has_real_npm_test(package_json: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(package_json) else {
         return false;
@@ -494,6 +640,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn detect_lint_rust_triggers_clippy_before_tests() {
+        let dir = temp_ws("lint-rust");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\n",
+        )
+        .unwrap();
+
+        let paths = vec!["crates/alpha/src/lib.rs".to_string()];
+        let lint = detect_lint(&dir, &paths).expect("clippy for rust edit");
+        assert_eq!(lint.kind, "cargo-clippy");
+        assert_eq!(lint.command, "cargo clippy -p alpha");
+
+        let test = detect_command(&dir, &paths).expect("cargo test after lint");
+        assert_eq!(test.kind, "cargo-crate");
+        assert_eq!(test.command, "cargo test -p alpha");
+        // Lint is a distinct phase that must run before the test command.
+        assert_ne!(lint.command, test.command);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_lint_failure_feeds_retry_under_max_attempts() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("crates/alpha/src/lib.rs");
+        assert!(st.needs_verify());
+
+        let outcome = st.record_result(
+            "cargo clippy -p alpha",
+            false,
+            "error: this function has too many arguments",
+        );
+        assert!(matches!(outcome, VerifyOutcome::Failed { attempt: 1, .. }));
+        let note = EditVerifyState::failure_note(&outcome).expect("retry message");
+        assert!(
+            note.contains("attempt 1 of 3"),
+            "expected bounded retry note, got: {note}"
+        );
+        assert!(
+            note.contains("cargo clippy -p alpha"),
+            "expected lint command in note, got: {note}"
+        );
+        assert!(
+            note.contains("too many arguments"),
+            "expected lint output in note, got: {note}"
+        );
+        assert!(st.needs_verify());
+        assert_eq!(st.attempts(), 1);
+    }
+
+    #[test]
+    fn detect_lint_skips_cleanly_when_no_linter() {
+        let dir = temp_ws("lint-none");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/bug.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+        // Eval v1 rustc layout: tests exist, but no Cargo.toml → no clippy.
+        assert!(detect_lint(&dir, &["src/bug.rs".to_string()]).is_none());
+        assert_eq!(
+            LINT_SKIP_NOTE,
+            "No lint command detected for these edits; skipping auto-lint."
+        );
+
+        let test = detect_command(&dir, &["src/bug.rs".to_string()]).unwrap();
+        assert_eq!(test.kind, "rustc-test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_lint_eslint_and_ruff_scope_changed_files() {
+        let node = temp_ws("lint-eslint");
+        std::fs::write(node.join("eslint.config.js"), "export default [];\n").unwrap();
+        std::fs::write(
+            node.join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        let lint = detect_lint(
+            &node,
+            &["src/app.ts".to_string(), "src/util.js".to_string()],
+        )
+        .unwrap();
+        assert_eq!(lint.kind, "eslint");
+        assert!(lint
+            .command
+            .starts_with("npx eslint --no-error-on-unmatched-pattern"));
+        assert!(lint.command.contains("src/app.ts"));
+        assert!(lint.command.contains("src/util.js"));
+        let _ = std::fs::remove_dir_all(&node);
+
+        let py = temp_ws("lint-ruff");
+        std::fs::write(py.join("ruff.toml"), "line-length = 100\n").unwrap();
+        let lint = detect_lint(&py, &["app.py".to_string(), "pkg/mod.py".to_string()]).unwrap();
+        assert_eq!(lint.kind, "ruff");
+        assert!(lint.command.starts_with("ruff check"));
+        assert!(lint.command.contains("app.py"));
+        assert!(lint.command.contains("pkg/mod.py"));
+        let _ = std::fs::remove_dir_all(&py);
+
+        let plain = temp_ws("lint-plain-py");
+        std::fs::write(plain.join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        assert!(detect_lint(&plain, &["app.py".to_string()]).is_none());
+        let _ = std::fs::remove_dir_all(&plain);
     }
 
     #[test]

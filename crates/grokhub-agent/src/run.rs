@@ -251,7 +251,16 @@ pub enum LoopEvent {
         id: String,
         app: crate::mcp::McpAppView,
     },
+    /// Grounding check on the final reply: cites repo paths that failed verification.
+    /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
+    Unverified {
+        paths: Vec<String>,
+        replaced_text: Option<String>,
+    },
 }
+
+/// Maximum pending mid-turn steering interjections buffered per turn.
+pub const MAX_STEER_QUEUE: usize = 32;
 
 #[derive(Clone)]
 pub struct SteerQueue {
@@ -266,14 +275,34 @@ impl SteerQueue {
     }
 
     pub fn push(&self, text: impl Into<String>) {
+        let _ = self.try_push(text);
+    }
+
+    /// Enqueue a non-empty steering interjection, bounded by [`MAX_STEER_QUEUE`].
+    /// Returns `false` if `text` is blank; drops the oldest queued item if full.
+    pub fn try_push(&self, text: impl Into<String>) -> bool {
         let text = text.into();
-        if text.trim().is_empty() {
-            return;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
         }
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_STEER_QUEUE {
+            queue.pop_front();
+        }
+        queue.push_back(trimmed.to_string());
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back(text);
+            .is_empty()
     }
 
     pub fn drain(&self) -> Vec<String> {
@@ -867,6 +896,7 @@ fn run_turn(
     let mut stop_hook_active = false;
     let mut truncated_streak = 0u32;
     let mut bad_args_streak = 0u32;
+    let mut text_edit_retries = 0u32;
     // Local schema misses sent back for one repair. The next miss in this
     // turn is a plain error and the turn stops.
     let mut schema_repairs = 0u32;
@@ -920,6 +950,10 @@ fn run_turn(
     // Order 24: automatic sandboxed test/build verification before a coding turn ends.
     let mut edit_verify = crate::edit_verify::EditVerifyState::default();
     let mut verify_escalated = false;
+    // Order 0.063: ledger of read_file/grep/list_dir outcomes + heavy-skill activation flag.
+    let mut read_ledger = crate::grounding::ReadLedger::default();
+    let mut heavy_skill_active =
+        crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some();
     // Brain 2: the turn's Brief and the changes still waiting on a check.
     let brief = drive
         .as_ref()
@@ -1149,7 +1183,9 @@ fn run_turn(
         // prompt). Hangout chat-only still wins with an empty list.
         let lean_coding = !chat_only
             && tools::coding::wants(input.conversation_id, input.model, turn_brief.as_ref());
-        if lean_coding {
+        if chat_only {
+            crate::prompt::apply_no_tool_prompt(&mut wire);
+        } else if lean_coding {
             tools::coding::apply_lean_prompt(&mut wire);
             if crate::repo_map::enabled(&crate::perm::config_dir()) {
                 let budget = if input.context_length > 0 && input.context_length <= 8_192 {
@@ -1265,7 +1301,7 @@ fn run_turn(
                 std::mem::take(&mut req.tools),
             );
         }
-        let turn = match streamed {
+        let mut turn = match streamed {
             Ok(turn) => {
                 // Failover PR 7: the step landed; its failures stop
                 // shadowing the next step's hand-off packet.
@@ -1514,6 +1550,26 @@ fn run_turn(
             stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
             return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
         }
+        if turn.calls.is_empty() && !turn.text.is_empty() {
+            let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
+            if !parsed_edits.is_empty() {
+                match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
+                    Ok(()) => {
+                        turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                        text_edit_retries = 0;
+                    }
+                    Err(why) => {
+                        text_edit_retries = text_edit_retries.saturating_add(1);
+                        if text_edit_retries <= BAD_ARGS_RETRIES {
+                            history.push(cabin_note(&why));
+                            continue;
+                        }
+                        stop_with_note(history, on_event, why);
+                        return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                    }
+                }
+            }
+        }
         if turn.calls.is_empty() {
             // The conversation core reads the reply the person sees; the next
             // turn's note names any slip. No model call, no edit.
@@ -1549,8 +1605,119 @@ fn run_turn(
                     && !crate::session_tools::plan_on(input.conversation_id)
                     && edit_verify.needs_verify()
                 {
-                    if let Some(cmd) =
-                        crate::edit_verify::detect_command(input.workspace, modified_paths)
+                    // Order 0.13: auto-lint before the test/check step.
+                    let lint_cmd = crate::edit_verify::detect_lint(input.workspace, modified_paths);
+                    let mut skip_test_after_lint = false;
+                    if let Some(ref lint) = lint_cmd {
+                        let lint_id = format!("edit-lint-{}", edit_verify.attempts() + 1);
+                        on_event(LoopEvent::Tool {
+                            id: lint_id.clone(),
+                            name: "edit_lint".into(),
+                            status: "in_progress".into(),
+                            detail: lint.command.clone(),
+                            image: None,
+                        });
+                        let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+                        let lint_out = crate::edit_verify::run_sandboxed(
+                            input.workspace,
+                            Some(input.conversation_id),
+                            lint,
+                            &stop,
+                        );
+                        on_event(LoopEvent::Tool {
+                            id: lint_id,
+                            name: "edit_lint".into(),
+                            status: if lint_out.failed {
+                                "failed".into()
+                            } else {
+                                "completed".into()
+                            },
+                            detail: lint_out.text.clone(),
+                            image: None,
+                        });
+                        if input.cancel.is_cancelled() {
+                            return finish(
+                                input,
+                                StopReason::Cancelled,
+                                usage,
+                                compacted_once,
+                                true,
+                            );
+                        }
+                        if stop_for_halt(input) {
+                            return finish(input, StopReason::Halted, usage, compacted_once, true);
+                        }
+                        let ran_args = serde_json::json!({ "command": lint.command }).to_string();
+                        ran.push(crate::post_check::Ran::new(
+                            "run_terminal_command",
+                            &ran_args,
+                            !lint_out.failed,
+                            &lint_out.text,
+                        ));
+                        if lint_out.failed {
+                            // Lint failures share MAX_ATTEMPTS with the test step.
+                            let outcome =
+                                edit_verify.record_result(&lint.command, false, &lint_out.text);
+                            let on_local = crate::route::live::step_on_device()
+                                || crate::route::local::is_local(input.model);
+                            crate::edit_verify::sync_local_verify_flag(&outcome, on_local);
+                            match outcome {
+                                crate::edit_verify::VerifyOutcome::Passed { .. } => {}
+                                crate::edit_verify::VerifyOutcome::Failed { .. } => {
+                                    if let Some(note) =
+                                        crate::edit_verify::EditVerifyState::failure_note(&outcome)
+                                    {
+                                        crate::route::ladder::note_low_check();
+                                        history.push(cabin_note(&note));
+                                        continue;
+                                    }
+                                }
+                                crate::edit_verify::VerifyOutcome::Exhausted {
+                                    command,
+                                    output,
+                                    attempts,
+                                } => {
+                                    if on_local
+                                        && !verify_escalated
+                                        && !crate::code_panel::session_local_only(
+                                            input.conversation_id,
+                                        )
+                                        && !grokhub_core::offline::enabled()
+                                    {
+                                        verify_escalated = true;
+                                        edit_verify.reset_attempts_for_escalation();
+                                        on_event(LoopEvent::Thought(format!(
+                                            "Local verification (`{}`) failed after {attempts} \
+                                             attempts — escalating to frontier model.",
+                                            lint.label
+                                        )));
+                                        history.push(cabin_note(
+                                            &crate::edit_verify::escalation_note(
+                                                &command, &output, attempts,
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                    on_event(LoopEvent::Thought(format!(
+                                        "Verification (`{}`) still failing after {attempts} \
+                                         attempts.",
+                                        lint.label
+                                    )));
+                                    // Exhausted without escalate: end the turn; do not run tests.
+                                    skip_test_after_lint = true;
+                                }
+                            }
+                        }
+                        // Lint passed: do not mark verified yet — run the test step next.
+                    } else {
+                        on_event(LoopEvent::Thought(
+                            crate::edit_verify::LINT_SKIP_NOTE.to_string(),
+                        ));
+                    }
+
+                    if !skip_test_after_lint
+                        && let Some(cmd) =
+                            crate::edit_verify::detect_command(input.workspace, modified_paths)
                     {
                         let verify_id = format!("edit-verify-{}", edit_verify.attempts() + 1);
                         on_event(LoopEvent::Tool {
@@ -1828,8 +1995,24 @@ fn run_turn(
                         history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
                         continue;
                     }
+                    finalize_grounding(
+                        &last_assistant,
+                        input.workspace,
+                        heavy_skill_active,
+                        &read_ledger,
+                        history,
+                        on_event,
+                    );
                     return finish(input, StopReason::EndTurn, usage, compacted_once, false);
                 }
+                finalize_grounding(
+                    &last_assistant,
+                    input.workspace,
+                    heavy_skill_active,
+                    &read_ledger,
+                    history,
+                    on_event,
+                );
                 return finish(input, StopReason::EndTurn, usage, compacted_once, true);
             }
             for note in notes {
@@ -1930,6 +2113,8 @@ fn run_turn(
                         &mut evidence,
                         ran,
                         fresh,
+                        &mut read_ledger,
+                        &mut heavy_skill_active,
                         modified_paths,
                         history,
                         &mut usage,
@@ -2427,6 +2612,15 @@ fn run_turn(
                     output.text
                 );
             }
+            note_grounding_result(
+                input.workspace,
+                &call.name,
+                &call.arguments,
+                refused,
+                &mut output,
+                &mut read_ledger,
+                &mut heavy_skill_active,
+            );
             if permitted && output.failed && failure_sticks(&output.text) {
                 crate::perm::note_failure(
                     input.conversation_id,
@@ -2957,7 +3151,7 @@ fn failure_sticks(text: &str) -> bool {
 }
 
 fn is_image_tool(name: &str) -> bool {
-    matches!(name, "image_generate" | "image_edit")
+    matches!(name, "image_generate" | "image_edit" | "image_generation")
 }
 
 fn output_produced_image(output: &ToolOutput) -> bool {
@@ -3623,6 +3817,75 @@ enum ReadonlyBatchOutcome {
     Stop(StopReason),
 }
 
+fn note_grounding_result(
+    workspace: &Path,
+    name: &str,
+    arguments: &str,
+    refused: bool,
+    output: &mut ToolOutput,
+    read_ledger: &mut crate::grounding::ReadLedger,
+    heavy_skill_active: &mut bool,
+) {
+    if !output.failed && name == "skill" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) {
+            let sname = v
+                .get("name")
+                .or_else(|| v.get("skill"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if crate::skills::skill_weight(workspace, sname).is_heavy() {
+                *heavy_skill_active = true;
+            }
+        }
+    }
+    if crate::grounding::is_read_lookup_tool(name) {
+        read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
+        if !refused
+            && output.failed
+            && output.text.trim() != "path escapes the workspace"
+            && output.text.trim() != crate::scratch::NO_READS
+            && !output
+                .text
+                .contains(crate::grounding::FAILED_READ_NUDGE.trim())
+        {
+            output.text.push_str(crate::grounding::FAILED_READ_NUDGE);
+        }
+    }
+}
+
+fn finalize_grounding(
+    last_assistant: &str,
+    workspace: &Path,
+    heavy_skill_active: bool,
+    read_ledger: &crate::grounding::ReadLedger,
+    history: &mut [InputItem],
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if last_assistant.trim().is_empty() && !(heavy_skill_active && read_ledger.any_failed()) {
+        return;
+    }
+    let report = crate::grounding::verify_citations(last_assistant, workspace, Some(read_ledger));
+    if heavy_skill_active && crate::grounding::should_replace_heavy_reply(&report, read_ledger) {
+        let msg = crate::grounding::ungrounded_failure_message(&report, read_ledger);
+        if let Some(InputItem::Message { content, .. }) = history
+            .iter_mut()
+            .rev()
+            .find(|item| matches!(item, InputItem::Message { role, .. } if role == "assistant"))
+        {
+            *content = vec![ContentPart::InputText(msg.clone())];
+        }
+        on_event(LoopEvent::Unverified {
+            paths: report.unverified,
+            replaced_text: Some(msg),
+        });
+    } else if !report.unverified.is_empty() {
+        on_event(LoopEvent::Unverified {
+            paths: report.unverified,
+            replaced_text: None,
+        });
+    }
+}
+
 /// Gate a consecutive read-only run and dispatch in parallel when every call is `Run`.
 #[allow(clippy::too_many_arguments)]
 fn run_readonly_tool_batch(
@@ -3636,6 +3899,8 @@ fn run_readonly_tool_batch(
     evidence: &mut usize,
     ran: &mut Vec<crate::post_check::Ran>,
     fresh: &mut crate::checkpoint::Fresh,
+    read_ledger: &mut crate::grounding::ReadLedger,
+    heavy_skill_active: &mut bool,
     modified_paths: &mut Vec<String>,
     history: &mut Vec<InputItem>,
     usage: &mut Usage,
@@ -3733,6 +3998,7 @@ fn run_readonly_tool_batch(
     let tasks = input.tasks.clone();
     let owner = input.agent_id;
     let cancel = input.cancel.clone();
+    let context_length = input.context_length;
     let should_stop = || cancel.is_cancelled() || tasks.as_ref().is_some_and(|hub| hub.is_halted());
     let indices: Vec<usize> = (0..calls.len()).collect();
     let raw_outputs = tools::batch::run_parallel(&indices, Some(session), &should_stop, |slot| {
@@ -3740,6 +4006,7 @@ fn run_readonly_tool_batch(
         if should_stop() {
             return ToolOutput::err(gate::user_cancelled(&call.name));
         }
+        let _budget = tools::output_budget::bind(context_length);
         let ctx = ToolCtx {
             workspace,
             desktop: None,
@@ -3754,7 +4021,7 @@ fn run_readonly_tool_batch(
 
     for (slot, (call, id, pre_context)) in prepared.into_iter().enumerate() {
         let output = raw_outputs[slot].clone();
-        let (output, extra_usage) = finish_tool_output(
+        let (mut output, extra_usage) = finish_tool_output(
             input,
             call,
             &id,
@@ -3772,6 +4039,15 @@ fn run_readonly_tool_batch(
             status,
             &output.text,
             output.image_data_url.clone(),
+        );
+        note_grounding_result(
+            input.workspace,
+            &call.name,
+            &call.arguments,
+            false,
+            &mut output,
+            read_ledger,
+            heavy_skill_active,
         );
         if usage_pending(&extra_usage) {
             usage.add(&extra_usage);
@@ -3815,6 +4091,7 @@ fn dispatch_tool_call(
     let cancel = input.cancel.clone();
     let tasks = input.tasks.clone();
     let halt = input.halt;
+    let _budget = tools::output_budget::bind(input.context_length);
     let ctx = ToolCtx {
         workspace: input.workspace,
         desktop: input.desktop,
@@ -3996,7 +4273,7 @@ fn lone_field(value: &serde_json::Value) -> Option<String> {
 fn card_fields(tool: &str) -> &'static [&'static str] {
     match tool {
         "read_file" => &["target_file"],
-        "list_dir" | "grep" | "glob" | "repo_map" | "skill" => &["path"],
+        "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
         "write" => &["path", "file_path", "target_file"],
         "search_replace" => &["file_path", "path", "target_file"],
         "run_terminal_command" | "monitor" => &["command"],
@@ -9343,6 +9620,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         // First turn: plain chat, no tool calls. Tools list must be empty.
         struct RecordsTools {
             tools: Mutex<Vec<usize>>,
+            dropped_tool_block: Mutex<Vec<bool>>,
             inner: Script,
         }
         impl ModelClient for RecordsTools {
@@ -9353,21 +9631,37 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 sink: &mut dyn FnMut(StreamEvent),
             ) -> Result<crate::TurnOutput, ClientError> {
                 self.tools.lock().unwrap().push(req.tools.len());
+                let system = req.input.iter().find_map(|item| match item {
+                    InputItem::Message { role, content } if role == "system" => {
+                        content.iter().find_map(|part| match part {
+                            crate::client::ContentPart::InputText(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                });
+                let dropped = system.is_some_and(|t| {
+                    !t.contains("<tools>") && !t.contains("Use the tools offered for this turn")
+                });
+                self.dropped_tool_block.lock().unwrap().push(dropped);
                 self.inner.stream(req, cancel, sink)
             }
         }
         let plain = RecordsTools {
             tools: Mutex::new(Vec::new()),
+            dropped_tool_block: Mutex::new(Vec::new()),
             inner: said(&["hey, same — what's good?"]),
         };
         let (history, events) = {
             let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+            let system = crate::system_prompt("Cabin rule.", &dir);
+            assert!(system.contains("<tools>"));
             let input = LoopIn {
                 client: &plain,
                 workspace: &dir,
                 model: "grok-4.7",
                 effort: None,
-                system: "",
+                system: &system,
                 conversation_id: conv,
                 max_turns: 2,
                 usage_base: Usage::default(),
@@ -9394,6 +9688,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             (history, events)
         };
         assert_eq!(plain.tools.lock().unwrap().as_slice(), &[0]);
+        assert_eq!(plain.dropped_tool_block.lock().unwrap().as_slice(), &[true]);
         assert!(
             !history
                 .iter()
@@ -10143,6 +10438,100 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let output_at = second.find("FunctionCallOutput").expect(&second);
         let steer_at = second.find("please look again").expect(&second);
         assert!(output_at < steer_at, "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_turn_interjection_queue_delivers_in_order_without_aborting_turn() {
+        let dir = workspace("mid-turn-interject");
+        std::fs::write(dir.join("note.txt"), "context-kept").unwrap();
+        let steer = SteerQueue::new();
+        assert!(!steer.try_push("   "));
+        assert!(steer.is_empty());
+
+        struct MultiSteerClient {
+            turns: Mutex<Vec<ScriptTurn>>,
+            seen: Mutex<Vec<Vec<InputItem>>>,
+            steer: SteerQueue,
+            pushed: std::sync::atomic::AtomicBool,
+        }
+        impl ModelClient for MultiSteerClient {
+            fn stream(
+                &self,
+                req: &ResponsesRequest,
+                _cancel: &CancelToken,
+                sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<crate::TurnOutput, ClientError> {
+                self.seen.lock().unwrap().push(req.input.clone());
+                let turn = {
+                    let mut q = self.turns.lock().unwrap();
+                    if q.is_empty() {
+                        ScriptTurn::text("done")
+                    } else {
+                        q.remove(0)
+                    }
+                };
+                if !self.pushed.swap(true, Ordering::SeqCst) {
+                    assert!(self.steer.try_push("  first steering note "));
+                    assert!(self.steer.try_push("second steering note"));
+                    assert_eq!(self.steer.len(), 2);
+                }
+                if !turn.text.is_empty() {
+                    sink(StreamEvent::TextDelta(turn.text.clone()));
+                }
+                Ok(crate::TurnOutput {
+                    text: turn.text,
+                    calls: turn.calls,
+                    usage: turn.usage,
+                    truncated: turn.truncated,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let client = MultiSteerClient {
+            turns: Mutex::new(vec![
+                ScriptTurn {
+                    text: String::new(),
+                    calls: vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                    usage: Usage::default(),
+                    truncated: false,
+                },
+                ScriptTurn::text("done with both notes"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            steer: steer.clone(),
+            pushed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let (out, history, _events) =
+            run_with(&client, &dir, 4, &CancelToken::new(), &steer, &NeverHalt);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(steer.is_empty());
+
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second = format!("{:?}", seen[1]);
+        let tool_out = second.find("context-kept").expect(&second);
+        let first_note = second.find("first steering note").expect(&second);
+        let second_note = second.find("second steering note").expect(&second);
+        assert!(tool_out < first_note, "{second}");
+        assert!(first_note < second_note, "{second}");
+        let hist_blob = format!("{history:?}");
+        assert!(hist_blob.contains("done with both notes"), "{hist_blob}");
+
+        // Bounded queue caps at MAX_STEER_QUEUE by dropping oldest.
+        let bounded = SteerQueue::new();
+        for i in 0..(MAX_STEER_QUEUE + 3) {
+            assert!(bounded.try_push(format!("msg-{i}")));
+        }
+        let drained = bounded.drain();
+        assert_eq!(drained.len(), MAX_STEER_QUEUE);
+        assert_eq!(drained[0], "msg-3");
+        assert_eq!(
+            drained[MAX_STEER_QUEUE - 1],
+            format!("msg-{}", MAX_STEER_QUEUE + 2)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12341,6 +12730,11 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ("repo_map", r#"{"path":"crates"}"#, "crates"),
             ("repo_map", "{}", ALL),
             (
+                "lsp",
+                r#"{"operation":"definition","path":"crates/lib.rs","line":1}"#,
+                "crates/lib.rs",
+            ),
+            (
                 "get_command_or_subagent_output",
                 r#"{"task_id":"t1","path":"README.md"}"#,
                 ALL,
@@ -12691,7 +13085,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 83);
+        assert_eq!(native.len(), 84);
     }
 
     #[test]
@@ -12895,6 +13289,105 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &second[at + 1],
             InputItem::FunctionCall { call_id, .. } if call_id == "c1"
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ImageReplayClient {
+        seen_wire: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl ModelClient for ImageReplayClient {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let mut seen = self.seen_wire.lock().unwrap();
+            seen.push(crate::responses_body(req));
+            if seen.len() == 1 {
+                return Ok(crate::TurnOutput {
+                    text: "Here is the generated fox.".into(),
+                    reasoning_items: vec![
+                        InputItem::reasoning(
+                            r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/fox-v1.png"}"#,
+                            &req.model,
+                        )
+                        .unwrap(),
+                        InputItem::server_tool_output(
+                            r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"fox-v1"}]}"#,
+                            &req.model,
+                        )
+                        .unwrap(),
+                    ],
+                    ..Default::default()
+                });
+            }
+            Ok(crate::TurnOutput {
+                text: "Added a wizard hat.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn two_turn_image_edit_replays_tool_call_id_without_previous_response_id() {
+        let dir = workspace("image-tool-replay");
+        let conv = format!("image-tool-replay-{}", std::process::id());
+        let client = ImageReplayClient {
+            seen_wire: Mutex::new(Vec::new()),
+        };
+        let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: &conv,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let turn1 = run_loop(&input, &mut history, "draw a fox", None, &mut |_| {});
+        assert_eq!(turn1.stop, StopReason::EndTurn);
+        let turn2 = run_loop(
+            &input,
+            &mut history,
+            "give that fox a wizard hat",
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(turn2.stop, StopReason::EndTurn);
+
+        let seen = client.seen_wire.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let wire_input = seen[1]["input"].as_array().unwrap();
+        let call_pos = wire_input
+            .iter()
+            .position(|v| v["type"] == "image_generation_call" && v["id"] == "img_call_1")
+            .expect("image_generation_call replayed in turn 2");
+        let out_pos = wire_input
+            .iter()
+            .position(|v| v["role"] == "tool" && v["tool_call_id"] == "img_call_1")
+            .expect("tool-role output replayed with tool_call_id in turn 2");
+        assert!(call_pos < out_pos);
+        assert!(seen[1].get("previous_response_id").is_none());
+        assert!(is_image_tool("image_generation"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13105,6 +13598,240 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
+    fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
+        let dir = workspace("edit-verify-lint-order");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/src/lib.rs"),
+            "pub fn n() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let kinds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let kinds_ref = kinds.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            kinds_ref.lock().unwrap().push(cmd.kind.to_string());
+            ToolOutput::ok(format!("{} ok", cmd.kind))
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 2 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            *kinds.lock().unwrap(),
+            vec!["cargo-clippy".to_string(), "cargo-crate".to_string()],
+            "clippy must run before cargo test"
+        );
+        let tool_names: Vec<&str> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                LoopEvent::Tool { name, status, .. }
+                    if status == "in_progress"
+                        && (name == "edit_lint" || name == "edit_verify") =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_names, vec!["edit_lint", "edit_verify"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_verify_lint_failure_produces_one_retry_message() {
+        let dir = workspace("edit-verify-lint-fail");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/src/lib.rs"),
+            "pub fn n() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            if cmd.kind == "cargo-clippy" {
+                if n == 0 {
+                    ToolOutput::err("error: this function has too many arguments")
+                } else {
+                    ToolOutput::ok("clippy ok")
+                }
+            } else {
+                ToolOutput::ok("test ok")
+            }
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 2 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("first try"),
+                ScriptTurn::calls(
+                    vec![call(
+                        "w2",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 3 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("fixed"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, _events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+
+        let seen = script.seen.lock().unwrap();
+        assert!(seen.len() >= 3, "expected retry turn, got {}", seen.len());
+        let retry_prompt = format!("{:?}", seen[2]);
+        assert!(
+            retry_prompt.contains("Verification failed before completing your coding turn"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("cargo clippy -p alpha"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("too many arguments"),
+            "{retry_prompt}"
+        );
+        // First attempt: lint only (failed). Second: lint + test.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_verify_skips_lint_cleanly_when_none_detected() {
+        let dir = workspace("edit-verify-lint-skip");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 42 }\n").unwrap();
+        std::fs::write(
+            dir.join("tests/check.rs"),
+            "#[test] fn t() { assert_eq!(42, 42); }\n",
+        )
+        .unwrap();
+
+        let _runner = crate::edit_verify::TestRunnerGuard::set(|_ws, cmd| {
+            assert_eq!(cmd.kind, "rustc-test");
+            ToolOutput::ok("test result: ok. 1 passed; 0 failed")
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 42 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE
+        )));
+        assert!(!events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, .. } if name == "edit_lint"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, status, .. }
+                if name == "edit_verify" && status == "completed"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn edit_verify_retries_failing_check_then_finishes_when_fixed() {
         let dir = workspace("edit-verify-fix");
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -13276,6 +14003,116 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ev,
             LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
         )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
+        let dir = workspace("heavy-grounding-repro");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        crate::skills::invalidate_discover_cache();
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "r1",
+                        "read_file",
+                        r#"{"target_file":"crates/grokhub-desktop/src/main.rs"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text(
+                    "QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`.",
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let mut history = vec![user_message("/qa-walkthrough", None)];
+        let mut events = Vec::new();
+        let out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: "",
+                conversation_id: "heavy-repro",
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, false, false),
+                desktop: None,
+                permits: &permits,
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            "/qa-walkthrough",
+            None,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+
+        // AC-4: failed read returned to model includes the nudge to list/search instead of guessing.
+        let tool_out = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .expect("tool output");
+        assert!(
+            tool_out.contains("Use list_dir, glob, or grep"),
+            "{tool_out}"
+        );
+
+        // AC-6: ungrounded heavy skill reply is replaced with the short failure message.
+        let unverified_ev = events.iter().find_map(|ev| match ev {
+            LoopEvent::Unverified {
+                paths,
+                replaced_text,
+            } => Some((paths.clone(), replaced_text.clone())),
+            _ => None,
+        });
+        let (paths, replaced) = unverified_ev.expect("Unverified event");
+        assert_eq!(
+            paths,
+            vec![
+                "src/commands.rs:42".to_string(),
+                "ui/editor.rs:88".to_string()
+            ]
+        );
+        let msg = replaced.expect("replaced_text");
+        assert!(msg.starts_with("Couldn't ground this walkthrough: 2 cited files don't exist"));
+        let final_reply = history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                InputItem::Message { role, content } if role == "assistant" => {
+                    content.iter().find_map(|p| match p {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("final assistant message");
+        assert_eq!(final_reply, msg);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -23,6 +23,7 @@ import {
   type PairedBrowser,
   type Share,
 } from "./api";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 /** How often the page re-reads the list, so a browser that just paired shows. */
@@ -417,7 +418,7 @@ export function Devices({
   }
 
   return (
-    <section className="devices" aria-label="Devices">
+    <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
       <div className="card device" aria-label="This computer">
         <div className="card-title">{devices?.computer ?? "This computer"}</div>
@@ -525,6 +526,6 @@ export function Devices({
           {busy ? "Signing out…" : "Sign out all browsers"}
         </button>
       </div>
-    </section>
+    </PageShell>
   );
 }

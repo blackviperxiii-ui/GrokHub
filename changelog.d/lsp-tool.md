@@ -1,0 +1,1 @@
+- Added read-only `lsp` tool supporting `diagnostics`, `definition`, `references`, and `hover` over installed language servers (`rust-analyzer`, `typescript-language-server`, `pyright-langserver`) with lazy per-session lifecycle, fallback guidance to `grep` / `repo_map`, and 40 KB capped output.

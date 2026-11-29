@@ -1067,6 +1067,261 @@ fn response_format_field(fmt: &str) -> &'static str {
     }
 }
 
+/// Maximum number of keyframes supported by `grok-imagine-video-1.5`.
+pub const MAX_VIDEO_KEYFRAMES: usize = 4;
+
+/// Optional xAI storage retention policy for generated media and Files API outputs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist: Option<bool>,
+}
+
+impl StorageOptions {
+    /// Wire JSON representation, or `None` when no storage options are set.
+    pub fn to_json(&self) -> Option<Value> {
+        let mut map = serde_json::Map::new();
+        if let Some(ttl) = self.ttl_seconds {
+            map.insert("ttl_seconds".into(), json!(ttl));
+        }
+        if let Some(persist) = self.persist {
+            map.insert("persist".into(), json!(persist));
+        }
+        (!map.is_empty()).then_some(Value::Object(map))
+    }
+}
+
+/// Reference to an image, video, or mask by remote/data URL or Files API `file_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSourceRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl MediaSourceRef {
+    pub fn url(url: impl Into<String>) -> Self {
+        Self {
+            url: Some(url.into()),
+            file_id: None,
+        }
+    }
+
+    pub fn file_id(file_id: impl Into<String>) -> Self {
+        Self {
+            url: None,
+            file_id: Some(file_id.into()),
+        }
+    }
+
+    /// Serialize as `{"file_id": ...}` or `{"url": ...}` (preferring non-empty `file_id`).
+    pub fn to_json(&self) -> Option<Value> {
+        if let Some(id) = self
+            .file_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(json!({ "file_id": id }));
+        }
+        if let Some(url) = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(json!({ "url": url }));
+        }
+        None
+    }
+}
+
+/// Keyframe pin for `grok-imagine-video-1.5` generation (up to 4 keyframes).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VideoKeyframe {
+    pub timestamp: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl VideoKeyframe {
+    /// Wire JSON representation, or `None` if neither `image_url` nor `file_id` is set.
+    pub fn to_json(&self) -> Option<Value> {
+        let image = MediaSourceRef {
+            url: self.image_url.clone(),
+            file_id: self.file_id.clone(),
+        }
+        .to_json()?;
+        Some(json!({
+            "timestamp": self.timestamp,
+            "image": image,
+        }))
+    }
+}
+
+/// Reference audio input for `grok-imagine-video-1.5` generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceAudio {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl ReferenceAudio {
+    pub fn to_json(&self) -> Option<Value> {
+        MediaSourceRef {
+            url: self.url.clone(),
+            file_id: self.file_id.clone(),
+        }
+        .to_json()
+    }
+}
+
+/// Validate `grok-imagine-video-1.5` keyframes: at most 4 entries, finite
+/// non-negative timestamp within optional duration, and exactly one media source.
+pub fn validate_video_keyframes(
+    keyframes: &[VideoKeyframe],
+    duration_secs: Option<u32>,
+) -> Result<(), String> {
+    if keyframes.len() > MAX_VIDEO_KEYFRAMES {
+        return Err(format!(
+            "keyframes may contain at most {MAX_VIDEO_KEYFRAMES} entries"
+        ));
+    }
+    for (idx, kf) in keyframes.iter().enumerate() {
+        if !kf.timestamp.is_finite() || kf.timestamp < 0.0 {
+            return Err(format!(
+                "keyframe[{idx}] timestamp must be a finite non-negative number"
+            ));
+        }
+        if duration_secs.is_some_and(|d| d > 0 && kf.timestamp > d as f64) {
+            return Err(format!("keyframe[{idx}] timestamp exceeds duration"));
+        }
+        let has_url = kf
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_file = kf
+            .file_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match (has_url, has_file) {
+            (false, false) => {
+                return Err(format!(
+                    "keyframe[{idx}] requires either image_url or file_id"
+                ));
+            }
+            (true, true) => {
+                return Err(format!(
+                    "keyframe[{idx}] cannot set both image_url and file_id"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Request builder inputs for `POST /v1/images/generations` including `file_id`
+/// and `storage_options`.
+pub struct ImageGenerationReq<'a> {
+    pub prompt: &'a str,
+    pub model: &'a str,
+    pub n: u32,
+    pub resolution: &'a str,
+    pub aspect: &'a str,
+    pub quality: &'a str,
+    pub response_format: &'a str,
+    pub file_id: Option<&'a str>,
+    pub storage_options: Option<StorageOptions>,
+}
+
+/// Build `POST /v1/images/generations` JSON with optional `file_id` and `storage_options`.
+pub fn imagine_generation_req_body(req: &ImageGenerationReq<'_>) -> Value {
+    let mut body = imagine_generation_body(
+        req.prompt,
+        req.model,
+        req.n,
+        req.resolution,
+        req.aspect,
+        req.quality,
+        req.response_format,
+    );
+    if let Some(id) = req.file_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["file_id"] = json!(id);
+    }
+    if let Some(opts) = req
+        .storage_options
+        .as_ref()
+        .and_then(StorageOptions::to_json)
+    {
+        body["storage_options"] = opts;
+    }
+    body
+}
+
+/// Request builder inputs for `POST /v1/images/edits` with `MediaSourceRef`
+/// (`url` or `file_id`), `quality`, and `storage_options`.
+pub struct ImageEditReq<'a> {
+    pub prompt: &'a str,
+    pub model: &'a str,
+    pub sources: &'a [MediaSourceRef],
+    pub mask: Option<MediaSourceRef>,
+    pub n: u32,
+    pub resolution: &'a str,
+    pub aspect: &'a str,
+    pub quality: &'a str,
+    pub response_format: &'a str,
+    pub storage_options: Option<StorageOptions>,
+}
+
+/// Build `POST /v1/images/edits` JSON supporting Files API `file_id` sources,
+/// `grok-imagine-image-2.0` `quality`, and `storage_options`.
+pub fn imagine_edit_req_body(req: &ImageEditReq<'_>) -> Value {
+    let model = imagine_image_model_id(req.model);
+    let source_vals: Vec<Value> = req
+        .sources
+        .iter()
+        .filter_map(MediaSourceRef::to_json)
+        .take(3)
+        .collect();
+    let mut body = json!({
+        "model": model,
+        "prompt": req.prompt,
+        "n": clamp_image_n(req.n),
+        "resolution": clamp_image_resolution(req.resolution),
+        "response_format": response_format_field(req.response_format),
+    });
+    if source_vals.len() <= 1 {
+        body["image"] = source_vals
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| json!({ "url": "" }));
+    } else {
+        body["images"] = json!(source_vals);
+    }
+    if let Some(a) = imagine_api_aspect(req.aspect) {
+        body["aspect_ratio"] = json!(a);
+    }
+    if let Some(q) = imagine_quality_field(&model, req.quality) {
+        body["quality"] = json!(q);
+    }
+    if let Some(mask) = req.mask.as_ref().and_then(MediaSourceRef::to_json) {
+        body["mask"] = mask;
+    }
+    if let Some(opts) = req
+        .storage_options
+        .as_ref()
+        .and_then(StorageOptions::to_json)
+    {
+        body["storage_options"] = opts;
+    }
+    body
+}
+
 /// `POST /v1/images/generations`. `n` is 1–10. Unknown aspects are omitted.
 pub fn imagine_generation_body(
     prompt: &str,
@@ -1248,6 +1503,13 @@ pub struct VideoBodyReq<'a> {
     pub generate_audio: bool,
     pub image_url: &'a str,
     pub video_url: &'a str,
+    pub image_file_id: &'a str,
+    pub video_file_id: &'a str,
+    pub last_frame_url: &'a str,
+    pub last_frame_file_id: &'a str,
+    pub keyframes: &'a [VideoKeyframe],
+    pub reference_audios: &'a [ReferenceAudio],
+    pub storage_options: Option<StorageOptions>,
 }
 
 fn extend_duration(duration: u32) -> u32 {
@@ -1258,26 +1520,46 @@ fn extend_duration(duration: u32) -> u32 {
     }
 }
 
-/// Video generations, edits, and extensions. Edit omits duration, aspect, and resolution.
-pub fn imagine_video_body(req: &VideoBodyReq<'_>) -> Value {
+fn media_ref_json(url: &str, file_id: &str) -> Option<Value> {
+    MediaSourceRef {
+        url: (!url.trim().is_empty()).then(|| url.trim().to_string()),
+        file_id: (!file_id.trim().is_empty()).then(|| file_id.trim().to_string()),
+    }
+    .to_json()
+}
+
+/// Video generations, edits, and extensions with `grok-imagine-video-1.5`
+/// controls (`keyframes`, `last_frame_*`, `reference_audios`, `file_id`,
+/// `storage_options`). Returns an error if keyframe bounds are invalid.
+pub fn try_imagine_video_body(req: &VideoBodyReq<'_>) -> Result<Value, String> {
     let model = imagine_video_model_id(req.model);
-    match req.op {
-        ImagineVideoOp::Edit => json!({
-            "model": model,
-            "prompt": req.prompt,
-            "video": { "url": req.video_url },
-        }),
-        ImagineVideoOp::Extend => json!({
-            "model": model,
-            "prompt": req.prompt,
-            "video": { "url": req.video_url },
-            "duration": extend_duration(req.duration),
-        }),
+    let mut body = match req.op {
+        ImagineVideoOp::Edit => {
+            let video = media_ref_json(req.video_url, req.video_file_id)
+                .unwrap_or_else(|| json!({ "url": req.video_url }));
+            json!({
+                "model": model,
+                "prompt": req.prompt,
+                "video": video,
+            })
+        }
+        ImagineVideoOp::Extend => {
+            let video = media_ref_json(req.video_url, req.video_file_id)
+                .unwrap_or_else(|| json!({ "url": req.video_url }));
+            json!({
+                "model": model,
+                "prompt": req.prompt,
+                "video": video,
+                "duration": extend_duration(req.duration),
+            })
+        }
         ImagineVideoOp::TextToVideo | ImagineVideoOp::ImageToVideo => {
+            let duration = req.duration.clamp(1, 15);
+            validate_video_keyframes(req.keyframes, Some(duration))?;
             let mut body = json!({
                 "model": model,
                 "prompt": req.prompt,
-                "duration": req.duration.clamp(1, 15),
+                "duration": duration,
                 "resolution": video_resolution_for(&model, req.op, req.resolution),
                 "generate_audio": req.generate_audio,
             });
@@ -1287,14 +1569,50 @@ pub fn imagine_video_body(req: &VideoBodyReq<'_>) -> Value {
                 }
             }
             if req.op == ImagineVideoOp::ImageToVideo {
-                let url = req.image_url.trim();
-                if !url.is_empty() {
-                    body["image"] = json!({ "url": url });
+                if let Some(image) = media_ref_json(req.image_url, req.image_file_id) {
+                    body["image"] = image;
                 }
+            }
+            let last_frame_url = req.last_frame_url.trim();
+            if !last_frame_url.is_empty() {
+                body["last_frame_url"] = json!(last_frame_url);
+            }
+            let last_frame_file_id = req.last_frame_file_id.trim();
+            if !last_frame_file_id.is_empty() {
+                body["last_frame_file_id"] = json!(last_frame_file_id);
+            }
+            if !req.keyframes.is_empty() {
+                let kfs: Vec<Value> = req
+                    .keyframes
+                    .iter()
+                    .filter_map(VideoKeyframe::to_json)
+                    .collect();
+                body["keyframes"] = json!(kfs);
+            }
+            let audios: Vec<Value> = req
+                .reference_audios
+                .iter()
+                .filter_map(ReferenceAudio::to_json)
+                .collect();
+            if !audios.is_empty() {
+                body["reference_audios"] = json!(audios);
             }
             body
         }
+    };
+    if let Some(opts) = req
+        .storage_options
+        .as_ref()
+        .and_then(StorageOptions::to_json)
+    {
+        body["storage_options"] = opts;
     }
+    Ok(body)
+}
+
+/// Video generations, edits, and extensions. Edit omits duration, aspect, and resolution.
+pub fn imagine_video_body(req: &VideoBodyReq<'_>) -> Value {
+    try_imagine_video_body(req).unwrap_or_else(|_| json!({}))
 }
 
 /// Every URL in `data` / `images`, then a single image or top-level URL.
@@ -1936,6 +2254,13 @@ mod tests {
             generate_audio: true,
             image_url: "data:image/png;base64,aa",
             video_url: "https://vid.example/in.mp4",
+            image_file_id: "",
+            video_file_id: "",
+            last_frame_url: "",
+            last_frame_file_id: "",
+            keyframes: &[],
+            reference_audios: &[],
+            storage_options: None,
         }
     }
 
@@ -2147,5 +2472,185 @@ mod tests {
         ] {
             assert!(!src.contains(banned), "{banned}");
         }
+    }
+
+    #[test]
+    fn video_15_image_20_file_id_and_storage_options_serialize_literally() {
+        let img_gen = imagine_generation_req_body(&ImageGenerationReq {
+            prompt: "a lighthouse",
+            model: "grok-imagine-image-2.0",
+            n: 1,
+            resolution: "2k",
+            aspect: "16:9",
+            quality: "low",
+            response_format: "url",
+            file_id: Some("file_img_01"),
+            storage_options: Some(StorageOptions {
+                ttl_seconds: Some(3600),
+                persist: Some(true),
+            }),
+        });
+        assert_eq!(img_gen["model"], "grok-imagine-image-2.0");
+        assert_eq!(img_gen["quality"], "low");
+        assert_eq!(img_gen["file_id"], "file_img_01");
+        assert_eq!(
+            img_gen["storage_options"],
+            json!({ "ttl_seconds": 3600, "persist": true })
+        );
+
+        let img_edit = imagine_edit_req_body(&ImageEditReq {
+            prompt: "brighten",
+            model: "grok-imagine-image-2.0",
+            sources: &[MediaSourceRef::file_id("file_src_1")],
+            mask: Some(MediaSourceRef::file_id("file_mask_1")),
+            n: 1,
+            resolution: "2k",
+            aspect: "1:1",
+            quality: "medium",
+            response_format: "url",
+            storage_options: Some(StorageOptions {
+                ttl_seconds: Some(600),
+                persist: Some(false),
+            }),
+        });
+        assert_eq!(img_edit["model"], "grok-imagine-image-2.0");
+        assert_eq!(img_edit["quality"], "medium");
+        assert_eq!(img_edit["image"], json!({ "file_id": "file_src_1" }));
+        assert_eq!(img_edit["mask"], json!({ "file_id": "file_mask_1" }));
+        assert_eq!(
+            img_edit["storage_options"],
+            json!({ "ttl_seconds": 600, "persist": false })
+        );
+
+        let kfs = [
+            VideoKeyframe {
+                timestamp: 0.0,
+                image_url: Some("https://cdn.example/kf0.png".into()),
+                file_id: None,
+            },
+            VideoKeyframe {
+                timestamp: 3.5,
+                image_url: None,
+                file_id: Some("file_kf_1".into()),
+            },
+            VideoKeyframe {
+                timestamp: 7.0,
+                image_url: Some("https://cdn.example/kf2.png".into()),
+                file_id: None,
+            },
+            VideoKeyframe {
+                timestamp: 10.0,
+                image_url: None,
+                file_id: Some("file_kf_3".into()),
+            },
+        ];
+        let audios = [
+            ReferenceAudio {
+                url: Some("https://cdn.example/a.mp3".into()),
+                file_id: None,
+            },
+            ReferenceAudio {
+                url: None,
+                file_id: Some("file_audio_2".into()),
+            },
+        ];
+        let vid = try_imagine_video_body(&VideoBodyReq {
+            prompt: "ocean storm",
+            model: "grok-imagine-video-1.5",
+            op: ImagineVideoOp::ImageToVideo,
+            duration: 10,
+            resolution: "1080p",
+            aspect: "16:9",
+            generate_audio: false,
+            image_url: "",
+            video_url: "",
+            image_file_id: "file_start_1",
+            video_file_id: "",
+            last_frame_url: "https://cdn.example/last.png",
+            last_frame_file_id: "file_last_9",
+            keyframes: &kfs,
+            reference_audios: &audios,
+            storage_options: Some(StorageOptions {
+                ttl_seconds: Some(7200),
+                persist: Some(true),
+            }),
+        })
+        .expect("valid video 1.5 request");
+        assert_eq!(vid["model"], "grok-imagine-video-1.5");
+        assert_eq!(vid["resolution"], "1080p");
+        assert_eq!(vid["generate_audio"], false);
+        assert_eq!(vid["image"], json!({ "file_id": "file_start_1" }));
+        assert_eq!(vid["last_frame_url"], "https://cdn.example/last.png");
+        assert_eq!(vid["last_frame_file_id"], "file_last_9");
+        assert_eq!(
+            vid["keyframes"],
+            json!([
+                { "timestamp": 0.0, "image": { "url": "https://cdn.example/kf0.png" } },
+                { "timestamp": 3.5, "image": { "file_id": "file_kf_1" } },
+                { "timestamp": 7.0, "image": { "url": "https://cdn.example/kf2.png" } },
+                { "timestamp": 10.0, "image": { "file_id": "file_kf_3" } },
+            ])
+        );
+        assert_eq!(
+            vid["reference_audios"],
+            json!([
+                { "url": "https://cdn.example/a.mp3" },
+                { "file_id": "file_audio_2" },
+            ])
+        );
+        assert_eq!(
+            vid["storage_options"],
+            json!({ "ttl_seconds": 7200, "persist": true })
+        );
+    }
+
+    #[test]
+    fn video_keyframes_validation_enforces_max_4_and_bounds() {
+        let valid_one = VideoKeyframe {
+            timestamp: 1.0,
+            image_url: Some("https://cdn.example/1.png".into()),
+            file_id: None,
+        };
+        assert!(validate_video_keyframes(&vec![valid_one.clone(); 4], Some(10)).is_ok());
+
+        let too_many = vec![valid_one.clone(); 5];
+        let err_count = validate_video_keyframes(&too_many, Some(10)).unwrap_err();
+        assert!(err_count.contains("4"), "{err_count}");
+
+        let neg = [VideoKeyframe {
+            timestamp: -0.5,
+            image_url: Some("https://cdn.example/1.png".into()),
+            file_id: None,
+        }];
+        assert!(validate_video_keyframes(&neg, Some(10))
+            .unwrap_err()
+            .contains("non-negative"));
+
+        let past_end = [VideoKeyframe {
+            timestamp: 11.0,
+            image_url: Some("https://cdn.example/1.png".into()),
+            file_id: None,
+        }];
+        assert!(validate_video_keyframes(&past_end, Some(10))
+            .unwrap_err()
+            .contains("duration"));
+
+        let empty_src = [VideoKeyframe {
+            timestamp: 2.0,
+            image_url: None,
+            file_id: None,
+        }];
+        assert!(validate_video_keyframes(&empty_src, Some(10))
+            .unwrap_err()
+            .contains("image_url or file_id"));
+
+        let both_src = [VideoKeyframe {
+            timestamp: 2.0,
+            image_url: Some("https://cdn.example/1.png".into()),
+            file_id: Some("file_1".into()),
+        }];
+        assert!(validate_video_keyframes(&both_src, Some(10))
+            .unwrap_err()
+            .contains("both"));
     }
 }

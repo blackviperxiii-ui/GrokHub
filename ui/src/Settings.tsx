@@ -24,6 +24,7 @@ import { BrowserAttach } from "./BrowserAttach";
 import { CodeSettings } from "./CodeSettings";
 import { Defaults } from "./Defaults";
 import { GrokSignIn } from "./GrokSignIn";
+import { PriorityServiceTier } from "./PriorityServiceTier";
 import { Labs } from "./Labs";
 import { onArrowFocus, usePeek } from "./peek";
 import { Interests } from "./Interests";
@@ -61,6 +62,7 @@ import { ChatArchive } from "./ChatArchive";
 import { MemoryRetention } from "./MemoryRetention";
 import { WorkboardTidy } from "./WorkboardTidy";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
+import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 
 export const DESKTOP_NOTE =
@@ -227,7 +229,7 @@ export function Settings({
   }
 
   if (!settings) {
-    return <section className="settings">{note?.text ?? "Loading settings…"}</section>;
+    return <PageShell className="settings">{note?.text ?? "Loading settings…"}</PageShell>;
   }
 
   if (caps.remote) return <RemoteSettings settings={settings} />;
@@ -243,7 +245,7 @@ export function Settings({
   const category = categoryOf(section);
 
   return (
-    <div className="settings-page" ref={page}>
+    <div className="page-shell settings-page" data-layout-shell="true" ref={page}>
       <header className="settings-top">
         {onClose && (
           <button type="button" className="settings-back" onClick={onClose}>
@@ -418,6 +420,7 @@ export function Settings({
           canPick={caps.tray}
         />
         {caps.grokSignIn && <GrokSignIn signedIn={loaded.signedIn} planNote={loaded.planNote} onChange={setSettings} />}
+        <PriorityServiceTier />
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>
           <p>{loaded.hasApiKey ? "A key is saved." : "No key saved yet."}</p>

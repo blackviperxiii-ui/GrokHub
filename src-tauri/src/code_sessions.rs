@@ -85,8 +85,9 @@ impl Folders {
         })
     }
 
-    /// The session was closed or deleted. Opened again in the agent window,
-    /// it takes the project open then.
+    /// The session was closed. Opened again in the agent window, it takes
+    /// the project open then. Deletes the workspace and checkpoint files
+    /// only; [`remove_session_dir`] drops the rest of the directory.
     pub fn forget(&self, conversation_id: &str) {
         self.map
             .lock()
@@ -120,6 +121,14 @@ fn safe(conversation_id: &str) -> Option<&str> {
 /// `<config>/sessions/<id>`, or `None` for an id that could leave that folder.
 pub(crate) fn session_dir(config_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
     Some(config_dir.join("sessions").join(safe(conversation_id)?))
+}
+
+/// Deletes `<config>/sessions/<id>`: the workspace file, the checkpoint,
+/// the plan and anything else kept for that session.
+pub fn remove_session_dir(config_dir: &Path, conversation_id: &str) {
+    if let Some(dir) = session_dir(config_dir, conversation_id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 fn workspace_file(config_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
@@ -227,6 +236,29 @@ mod tests {
         assert_eq!(third.bind("s1", &second), second);
         assert_eq!(third.of("s1"), Some(second));
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn delete_removes_the_session_dir_files() {
+        let cfg = temp_dir("purge-dir");
+        let project = temp_dir("purge-dir-project");
+        let folders = Folders::open(&cfg);
+        folders.bind("shell-del", &project);
+        let dir = session_dir(&cfg, "shell-del").expect("dir");
+        std::fs::write(
+            dir.join(CHECKPOINT_FILE),
+            "{\"goal\":\"g\",\"next\":\"n\",\"blocker\":\"\"}",
+        )
+        .expect("checkpoint");
+        std::fs::write(dir.join("plan.md"), "Ship the note").expect("plan");
+        assert!(dir.join(WORKSPACE_FILE).is_file());
+        assert!(dir.join(CHECKPOINT_FILE).is_file());
+        remove_session_dir(&cfg, "shell-del");
+        folders.forget("shell-del");
+        assert!(!dir.exists(), "session dir remains at {}", dir.display());
+        assert!(!folders.holds("shell-del"));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

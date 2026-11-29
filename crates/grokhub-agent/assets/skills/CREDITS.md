@@ -1,7 +1,7 @@
 # Built-in vstack skills: credit and license
 
 Bundled from [vstack](https://github.com/blackviperxiii-ui/vstack) release
-[`v1.8.0`](https://github.com/blackviperxiii-ui/vstack/releases/tag/v1.8.0) (commit `1f92bd32792f001a16191a6297056c350c5caff5`).
+[`v1.8.1`](https://github.com/blackviperxiii-ui/vstack/releases/tag/v1.8.1) (commit `8ec6c01297dfdc0cc85695ca905739bdc54a9736`).
 `.github/scripts/vstack_sync.py` writes this file, the skill folders and
 `../../src/builtin_skills.rs` from `vstack.json`; edit that list, not these files.
 
@@ -38,6 +38,7 @@ Skills shipped here (read-only built-ins inside Loadout / GrokHub):
 - land-it
 - lean-ci
 - lean-tests
+- log-papercut
 - maintain-formal-verification-skill
 - maintain-verification-skill
 - make-bot-ui
@@ -94,4 +95,4 @@ Left out:
 
 Do not install these as a Cursor plugin from this tree; they are app built-ins.
 
-Bundle SHA-256: `70171695247be34ee1e61b9ae3b3c0842622f9f08c691a9621068e44c0860096`
+Bundle SHA-256: `4c2b2e155c77917e4a8cb3cc4b2916ced4ed311c876f820e402a49168bf4576f`

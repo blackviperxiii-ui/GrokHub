@@ -4809,6 +4809,26 @@ a.feed-title:focus-visible {
   box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
 }
 
+/* Nested hover submenu panel (Menu.tsx SubMenu). Theme tokens only. */
+.menu-submenu {
+  position: relative;
+}
+
+.menu-submenu-panel {
+  position: absolute;
+  top: 0;
+  left: 100%;
+  margin-left: 2px;
+  z-index: 6;
+}
+
+.menu-submenu-panel[data-side="left"] {
+  left: auto;
+  right: 100%;
+  margin-left: 0;
+  margin-right: 2px;
+}
+
 .feed-menu button {
   border: none;
   background: transparent;
@@ -7945,6 +7965,39 @@ button.primary:not(.quick-chip) {
   margin: 0;
 }
 
+.code-session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.code-session-row .code-skill {
+  flex: 1;
+  min-width: 0;
+}
+
+.code-session-row .card-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-session-row > button {
+  flex: none;
+}
+
+.code-session-more {
+  flex: none;
+  opacity: 0;
+}
+
+.code-session-row:hover .code-session-more,
+.code-session-row:focus-within .code-session-more,
+.code-session-more[aria-expanded="true"] {
+  opacity: 1;
+}
+
 .code-project-list {
   list-style: none;
   margin: 0;
@@ -8019,6 +8072,63 @@ button.primary:not(.quick-chip) {
   display: inline-block;
   min-width: 7.5em;
   opacity: 0.75;
+}
+
+.code-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.code-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-8) var(--space-12);
+}
+
+.code-review-summary {
+  margin: 0;
+  flex: 1 1 12rem;
+}
+
+.code-review-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.code-review-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.code-review-finding.card {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: var(--space-8);
+  align-items: flex-start;
+  align-self: stretch;
+  max-width: none;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.code-review-finding-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.code-review-place {
+  font-family: ui-monospace, monospace;
 }
 
 .code-diff {
@@ -8718,11 +8828,75 @@ fieldset.channel label {
   color: var(--amber);
 }
 
-.code-panel-settings {
+.code-panel-settings,
+.board-watch {
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding-bottom: 16px;
+}
+
+.board-watch-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.board-watch-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+}
+
+.board-watch-fields input,
+.board-watch-fields select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, var(--surface));
+  color: var(--text);
+}
+
+.board-watch-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.board-watch-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.board-watch-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.board-watch-log li {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.board-watch-log li span:nth-child(3) {
+  overflow-wrap: anywhere;
+}
+
+.board-watch-log time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .code-settings-card {
@@ -9587,3 +9761,561 @@ fieldset.channel label {
   justify-items: start;
   margin: 8px 0 0;
 }
+
+/* Grounding citation check banner shown on assistant replies with unverified paths. */
+.unverified-banner {
+  margin-bottom: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--amber-wash);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.unverified-banner strong {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+/* Order 0.064: shared fluid full-window layout primitives and Core page rules. */
+.views {
+  container: views / inline-size;
+}
+
+.views > div:not([hidden]) {
+  width: 100%;
+  min-width: 0;
+}
+
+.page-shell {
+  container: page / inline-size;
+  --page-gap: clamp(var(--space-12), 1.4cqi, var(--space-24));
+  --page-pad-inline: clamp(var(--space-12), 1.5cqi, var(--space-32));
+  --page-headline: clamp(1.25rem, 1.15rem + 0.6cqi, 1.75rem);
+  --page-display: clamp(1.5rem, 1.3rem + 1.1cqi, 2.25rem);
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--page-gap);
+}
+
+.page-shell[hidden] {
+  display: none;
+}
+
+/* Preserve flex-row split panes (`Chat`, `Code`) while filling full area. */
+.chat-frame.page-shell,
+.code-tab.page-shell {
+  flex-direction: row;
+  height: 100%;
+  min-height: 100%;
+}
+
+.fluid-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--grid-min, 280px)), 1fr));
+  gap: var(--page-gap);
+  min-width: 0;
+}
+
+.prose-measure {
+  max-width: min(100%, 72ch);
+}
+
+.split-pane {
+  display: grid;
+  grid-template-columns: var(--split-cols, minmax(0, 1.6fr) minmax(300px, 1fr));
+  gap: var(--page-gap);
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+/* Core -> Home: fill height continuously and adapt column count to container width. */
+.home.page-shell > .home-grid {
+  flex: 1 1 auto;
+  gap: var(--page-gap);
+  grid-auto-rows: minmax(140px, 1fr);
+}
+
+@container page (min-width: 1680px) {
+  .home.page-shell > .home-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+@container page (max-width: 1020px) {
+  .home.page-shell > .home-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(136px, auto);
+  }
+}
+
+@container page (max-width: 680px) {
+  .home.page-shell > .home-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: auto;
+  }
+
+  .home.page-shell .home-tile.large,
+  .home.page-shell .home-tile.medium {
+    grid-column: auto;
+    grid-row: auto;
+  }
+}
+
+/* Core -> Chat: container-aware side columns and full-area log height. */
+.chat-frame.page-shell > .chat {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+@container page (min-width: 1800px) {
+  .chat-frame.page-shell > .chat-side {
+    width: clamp(320px, 20cqi, 420px);
+  }
+
+  .chat-frame.page-shell > .chat-left {
+    width: clamp(260px, 16cqi, 360px);
+  }
+
+  .chat-frame.page-shell > .chat-snapshot {
+    width: clamp(240px, 16cqi, 360px);
+  }
+}
+
+@container page (max-width: 740px) {
+  .chat-frame.page-shell > .chat-side,
+  .chat-frame.page-shell > .chat-left,
+  .chat-frame.page-shell > .chat-snapshot {
+    display: none;
+  }
+}
+
+/* Core -> Code: stack panes when the page container itself is narrow (not viewport). */
+.code-tab.page-shell > .code-side {
+  container: code-side / inline-size;
+}
+
+@container views (max-width: 780px) {
+  .views > .code-tab.page-shell:not([hidden]) {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .code-tab.page-shell > .code-agent {
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 45vh;
+    padding-right: 0;
+  }
+
+  .code-tab.page-shell > .code-split-handle {
+    display: none;
+  }
+
+  .code-tab.page-shell > .code-side {
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow-y: visible;
+    padding-left: 0;
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding-top: var(--space-8);
+  }
+}
+
+@container code-side (max-width: 540px) {
+  .code-split {
+    grid-template-columns: 1fr;
+  }
+
+  .code > .code-split > .code-changed {
+    max-height: 35vh;
+  }
+}
+
+/* Core -> Library: fluid game cover tracks + container-driven detail reflow. */
+.library.page-shell .library-head .switch {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.library.page-shell .library-detail {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.library.page-shell .game-companion-note textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.library.page-shell > .library-body.split-pane {
+  grid-template-columns: var(--split-cols, minmax(0, 1fr) clamp(280px, 24cqi, 420px));
+  gap: var(--page-gap);
+}
+
+.library.page-shell .library-grid.fluid-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--grid-min, 168px)), 1fr));
+  gap: var(--space-12);
+}
+
+@container page (max-width: 820px) {
+  .library.page-shell > .library-body.split-pane {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
+
+  .library.page-shell .library-grid.fluid-grid {
+    overflow-y: visible;
+  }
+}
+
+/* Compact icon-only rail on narrow/snapped desktop widths so pages keep room. */
+@media (max-width: 980px) and (min-width: 601px) {
+  .rail-advanced {
+    width: auto;
+    overflow-y: auto;
+    padding-right: var(--space-8);
+  }
+
+  .rail-advanced .rail-mode,
+  .rail-advanced .rail-section-label,
+  .rail-advanced .rail-more-count {
+    display: none;
+  }
+
+  .rail-advanced button:not(.rail-mode-btn):not(.rail-section-toggle) {
+    width: 40px;
+    height: 36px;
+    justify-content: center;
+    gap: 0;
+    padding: 0;
+  }
+
+  .rail-advanced .rail-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* Height-aware tightening for short windows (~700px tall or 800x600). */
+@media (max-height: 740px) {
+  .app {
+    gap: var(--space-8);
+    padding-bottom: var(--space-8);
+  }
+
+  .topbar {
+    padding-top: var(--space-8);
+    padding-bottom: var(--space-4);
+  }
+
+  .page-shell {
+    gap: var(--space-8);
+  }
+
+  .home.page-shell > .home-grid {
+    grid-auto-rows: minmax(112px, auto);
+  }
+
+  .hangout-header,
+  .page-head {
+    margin-bottom: var(--space-4);
+  }
+}
+
+/* Order 0.064 Slice S2 (Work views): remove 880/760px page caps and adapt grids via @container page. */
+.automations.page-shell,
+.agents.page-shell,
+.team.page-shell,
+.command-box.page-shell,
+.objectives.page-shell,
+.workboard.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.objectives.page-shell > *,
+.objectives.page-shell .objectives-card {
+  max-width: none;
+  margin-inline: 0;
+  align-self: stretch;
+}
+
+.objectives.page-shell .objectives-back {
+  align-self: flex-start;
+}
+
+.workboard.page-shell .workboard-kinds {
+  flex-wrap: wrap;
+}
+
+.workboard.page-shell .board-columns {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--page-gap);
+  flex: 1 1 auto;
+  align-items: start;
+}
+
+.automations.page-shell .add {
+  flex-wrap: wrap;
+}
+
+.team.page-shell .team-about,
+.team.page-shell .team-reply {
+  max-width: min(100%, 72ch);
+}
+
+.command-box.page-shell .code-test-row {
+  flex-wrap: wrap;
+}
+
+.command-box.page-shell .command-box-line {
+  flex: 1 1 240px;
+  width: 100%;
+  min-width: 0;
+}
+
+.command-box.page-shell pre,
+.command-box.page-shell .command-box-list,
+.automations.page-shell pre,
+.agents.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.workboard.page-shell .card,
+.automations.page-shell .card,
+.agents.page-shell .card,
+.team.page-shell .card,
+.objectives.page-shell .card,
+.command-box.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+@container page (min-width: 960px) {
+  .automations.page-shell .rows,
+  .team.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+
+  .agents.page-shell:not(.helpers-panel) .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1080px) {
+  .objectives.page-shell .goal-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+/* Order 0.064 Slice S3 (Make views): remove 880px page caps and adapt grids/panes via @container page. */
+.skills.page-shell,
+.connectors.page-shell,
+.marketplace.page-shell,
+.mods.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.skills.page-shell .card,
+.connectors.page-shell .card,
+.marketplace.page-shell .card,
+.mods.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.skills.page-shell pre,
+.connectors.page-shell pre,
+.marketplace.page-shell pre,
+.mods.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.marketplace.page-shell .marketplace-tabs,
+.skills.page-shell .switch,
+.connectors.page-shell .switch {
+  flex-wrap: wrap;
+}
+
+.mods.page-shell .mods-requested {
+  max-width: min(100%, 72ch);
+}
+
+.mods.page-shell .mods-summary {
+  max-width: min(100%, 72ch);
+}
+
+.mods.page-shell .mods-body {
+  grid-template-columns: clamp(200px, 20cqi, 320px) minmax(0, 1fr);
+  gap: var(--page-gap);
+}
+
+@container page (min-width: 960px) {
+  .skills.page-shell .rows,
+  .connectors.page-shell .rows,
+  .marketplace.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1400px) {
+  .mods.page-shell .mods-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (max-width: 720px) {
+  .mods.page-shell .mods-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
+
+  .mods.page-shell .mods-main {
+    overflow-y: visible;
+  }
+}
+
+/* Order 0.064 Slice S4 (You + PC + Settings): remove remaining 880px page caps and adapt via @container page. */
+.memory.page-shell,
+.pulse.page-shell,
+.journal.page-shell,
+.meetings.page-shell,
+.history.page-shell,
+.devices.page-shell,
+.fleet.page-shell,
+.updates-page.page-shell,
+.settings.page-shell,
+.settings-page.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.pulse.page-shell .rows.feed,
+.pulse.page-shell .idea-group {
+  max-width: none;
+  margin: 0;
+}
+
+.settings-page.page-shell {
+  overflow: hidden;
+  height: 100%;
+}
+
+.settings-page.page-shell .settings-head {
+  max-width: none;
+}
+
+.memory.page-shell .card,
+.pulse.page-shell .card,
+.journal.page-shell .card,
+.meetings.page-shell .card,
+.history.page-shell .card,
+.devices.page-shell .card,
+.fleet.page-shell .card,
+.updates-page.page-shell .card,
+.settings-page.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.memory.page-shell .memory-view-tabs,
+.pulse.page-shell .pulse-head,
+.pulse.page-shell .switch,
+.history.page-shell .history-head {
+  flex-wrap: wrap;
+}
+
+.pulse.page-shell .day-end {
+  grid-column: 1 / -1;
+}
+
+.pulse.page-shell .feed-body,
+.journal.page-shell .note,
+.meetings.page-shell .note {
+  max-width: min(100%, 72ch);
+}
+
+.memory.page-shell pre,
+.pulse.page-shell pre,
+.journal.page-shell pre,
+.meetings.page-shell pre,
+.history.page-shell pre,
+.devices.page-shell pre,
+.updates-page.page-shell pre,
+.settings-page.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@container page (min-width: 960px) {
+  .memory.page-shell .rows,
+  .journal.page-shell .rows,
+  .meetings.page-shell .rows,
+  .history.page-shell .rows,
+  .devices.page-shell .rows,
+  .fleet.page-shell .rows,
+  .updates-page.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1080px) {
+  .pulse.page-shell .rows.feed,
+  .pulse.page-shell .idea-rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (max-width: 720px) {
+  .settings-page.page-shell .settings-side {
+    display: none;
+  }
+}
+
+
+
+

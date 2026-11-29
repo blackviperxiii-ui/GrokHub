@@ -331,7 +331,7 @@ pub fn sign_in(
     let status = mcp::sign_in(name, &|url| https_only(url, open))?;
     Ok(Changed {
         status,
-        rows: rows(mcp::configured()),
+        rows: rows(mcp::doctor()),
     })
 }
 

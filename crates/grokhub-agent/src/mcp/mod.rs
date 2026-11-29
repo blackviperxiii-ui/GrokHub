@@ -29,6 +29,8 @@ pub(crate) use elicit::{
 
 #[cfg(test)]
 pub(crate) use oauth::tests::{approving_browser, AuthMcp};
+#[cfg(test)]
+pub(crate) use oauth::TEST_CREDENTIALS_REQUIRED;
 
 pub(crate) use elicit::with_elicit;
 
@@ -482,7 +484,9 @@ pub fn set_workspace(path: &Path) {
 /// when a chat starts joins that chat's tools at its next user turn.
 pub fn connect_in_background(workspace: &Path) {
     set_workspace(workspace);
-    std::thread::spawn(|| {
+    let pin = crate::perm::pinned_config();
+    std::thread::spawn(move || {
+        let _config = pin.map(crate::perm::ConfigGuard::set);
         let _ = current_tools();
     });
 }
@@ -722,11 +726,10 @@ pub fn sign_in_until(
         open,
         std::time::Duration::from_secs(oauth::LOOPBACK_SECS),
         stop,
+        oauth::Seal::UserFinished,
     )?;
-    match restart(name) {
-        Ok(()) => Ok(line),
-        Err(err) => Ok(format!("{line}, but it didn't connect: {err}")),
-    }
+    restart(name)?;
+    Ok(line)
 }
 
 /// Forget a server's sign-in and drop its connection.
@@ -1376,6 +1379,10 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     if let Some(why) = browser::navigate_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
     }
+    let cb_key = format!("mcp:{}", rec.server);
+    if let Err(err) = crate::circuit_breaker::global().check(&cb_key) {
+        return ToolOutput::err(err.to_string());
+    }
     let slots = slots_now();
     let Some(slot) = slots.get(&rec.server).cloned() else {
         return ToolOutput::err(format!("MCP server `{}` stopped", rec.server));
@@ -1446,8 +1453,12 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         Err(err) => Err(err),
     };
     match result {
-        Ok((text, true, _)) => fenced_error(&text),
+        Ok((text, true, _)) => {
+            crate::circuit_breaker::global().record_success(&cb_key);
+            fenced_error(&text)
+        }
         Ok((text, false, raw)) => {
+            crate::circuit_breaker::global().record_success(&cb_key);
             let mut out = ToolOutput::ok(fence::fence("mcp", &text));
             if let Some(ui) = &rec.ui {
                 let wait = timeout.min(std::time::Duration::from_secs(15));
@@ -1470,6 +1481,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
             out
         }
         Err(err) => {
+            crate::circuit_breaker::global().record_failure(&cb_key);
             drop(conn);
             // An expired sign-in: the next use reconnects, refreshing the token.
             // Checked on the raw text, before it is fenced.
@@ -1481,6 +1493,53 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
             out
         }
     }
+}
+
+/// Board-watcher calls on the signed-in Notion connector. Not an approval
+/// and not a session tool: only the three board tools, and a refusal here
+/// does not set Always or grant a hard gate.
+pub fn notion_board_call(tool: &str, args: &Value) -> Result<Value, String> {
+    const ALLOWED: &[&str] = &[
+        "notion-fetch",
+        "notion-query-data-sources",
+        "notion-update-page",
+    ];
+    if !ALLOWED.contains(&tool) {
+        return Err(format!("board watcher does not call {tool}"));
+    }
+    notion_connector_call(tool, args)
+}
+
+/// Board picker only. The poll never uses this, and it cannot update a page.
+pub fn notion_picker_call(tool: &str, args: &Value) -> Result<Value, String> {
+    if tool != "notion-search" {
+        return Err(format!("board picker does not call {tool}"));
+    }
+    notion_connector_call(tool, args)
+}
+
+fn notion_connector_call(tool: &str, args: &Value) -> Result<Value, String> {
+    let slots = slots_now();
+    let Some(slot) = slots.get("notion").cloned() else {
+        return Err("Notion connector is not connected".into());
+    };
+    let (shared, timeout) = {
+        let inner = lock_slot(&slot);
+        let Some(shared) = inner.conn.clone() else {
+            return Err("Notion connector is not connected".into());
+        };
+        (shared, inner.def.tool_timeout)
+    };
+    let (text, failed, raw) =
+        lock_conn(&shared).call(tool, args, None, timeout, &|| false, true)?;
+    if failed {
+        return Err(if text.is_empty() {
+            "Notion tool failed".into()
+        } else {
+            text
+        });
+    }
+    Ok(raw)
 }
 
 /// Call an app-visible MCP tool from an in-chat MCP App iframe. Rejects tools
@@ -2018,8 +2077,9 @@ fn install_test_recs(tools: Vec<ToolRec>) -> TestGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_schema_named_in, begin_turn, chat_schema_tools, import_documents,
-        install_test_listing, install_test_tools, read_mcp_text, schema_tools, search_output,
+        bare_schema_named_in, begin_turn, chat_schema_tools, connect_in_background, doctor,
+        import_documents, install_test_listing, install_test_tools, invalidate, lock_slot, oauth,
+        read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now, tool_list,
         try_dispatch,
     };
     use crate::gate::{decide, decide_with, mcp_policy_deny, Decision, Gate, PermMode};
@@ -3352,6 +3412,93 @@ mod tests {
             .ends_with("Sign in on its row under Native MCP"));
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn oauth_fixture(label: &str) -> (std::path::PathBuf, oauth::tests::AuthMcp) {
+        let dir = crate::harness::test_dir(label);
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start();
+        let doc = format!(
+            r#"{{"mcpServers": {{"linear": {{"url": "{}", "type": "http"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        (dir, server)
+    }
+
+    #[test]
+    fn sign_in_then_connect_lists_the_server_tools() {
+        let (dir, server) = oauth_fixture("mcp-oauth-tools");
+        let _guard = ConfigGuard::set(&dir);
+        let line = sign_in("linear", &oauth::tests::approving_browser("good-code")).unwrap();
+        assert_eq!(line, "Signed in to linear");
+        let row = doctor().into_iter().find(|r| r.name == "linear").unwrap();
+        assert_eq!(row.status, "connected");
+        assert_eq!(
+            row.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["echo"]
+        );
+        let listed: Vec<_> = tool_list()
+            .into_iter()
+            .filter(|t| t.server == "linear")
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(listed, vec!["echo".to_string()]);
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_sign_in_connects_on_a_fresh_load() {
+        let (dir, server) = oauth_fixture("mcp-oauth-fresh");
+        let _guard = ConfigGuard::set(&dir);
+        sign_in("linear", &oauth::tests::approving_browser("good-code")).unwrap();
+        shutdown_all();
+        connect_in_background(&dir);
+        let mut names = Vec::new();
+        for _ in 0..200 {
+            let slots = slots_now();
+            let Some(slot) = slots.get("linear") else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            let inner = lock_slot(slot);
+            if inner.connecting || (!inner.tried && inner.conn.is_none()) {
+                drop(inner);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            names = inner.raw.iter().map(|t| t.name.clone()).collect();
+            break;
+        }
+        assert_eq!(names, vec!["echo".to_string()]);
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_connect_after_sign_in_is_an_error() {
+        let (dir, server) = oauth_fixture("mcp-oauth-down");
+        let _guard = ConfigGuard::set(&dir);
+        server.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = sign_in("linear", &oauth::tests::approving_browser("good-code")).unwrap_err();
+        assert!(err.contains("HTTP 401"), "{err}");
+        assert!(
+            !err.contains("didn't connect") && !err.starts_with("Signed in"),
+            "{err}"
+        );
+        let row = doctor().into_iter().find(|r| r.name == "linear").unwrap();
+        assert_eq!(row.status, "error");
+        assert!(row.last_error.contains("HTTP 401"), "{}", row.last_error);
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two HTTP MCP servers on one port, `/slow` with a `hang` tool that

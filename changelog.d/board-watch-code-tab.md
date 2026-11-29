@@ -1,0 +1,1 @@
+- Code tab: per-project board watcher config, an off-by-default toggle, and an activity log with a time and a card link.

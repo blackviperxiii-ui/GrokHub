@@ -24,6 +24,7 @@ import {
   type SkillsHubHit,
 } from "./api";
 import { Toggle } from "./Toggle";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
 
@@ -355,7 +356,7 @@ export function Skills({
   const activeShown = shown.filter((r) => !(r.source === "cabin" && r.archived));
 
   return (
-    <section className="skills" aria-label="Skills">
+    <PageShell className="skills" aria-label="Skills">
       <PageHead title="Skills" />
       <div className="card-buttons">
         <input
@@ -769,6 +770,6 @@ export function Skills({
           </ul>
         </div>
       )}
-    </section>
+    </PageShell>
   );
 }

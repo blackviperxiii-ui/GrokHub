@@ -21,6 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
+import { runLayoutSweep } from "./layout-sweep.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 
@@ -36,6 +37,23 @@ const VIEWPORTS = [
   // The window's default size (src-tauri/tauri.conf.json).
   { name: "narrow", width: 900, height: 700 },
 ];
+
+const FLUID_KEY_VIEWPORTS = [
+  { name: "ultrawide-5k", width: 5120, height: 1440, dpr: 1 },
+  { name: "ultrawide-3440", width: 3440, height: 1440, dpr: 1 },
+  { name: "4k-2x", width: 3840, height: 2160, dpr: 2 },
+  { name: "qhd-15x", width: 2560, height: 1440, dpr: 1.5 },
+  { name: "fhd", width: 1920, height: 1080, dpr: 1 },
+  { name: "hd-laptop", width: 1366, height: 768, dpr: 1 },
+  { name: "surface-1280", width: 1280, height: 800, dpr: 1 },
+  { name: "portrait-1080", width: 1080, height: 1920, dpr: 1 },
+  { name: "tablet-portrait", width: 1024, height: 1366, dpr: 1 },
+  { name: "snap-960", width: 960, height: 800, dpr: 1 },
+  { name: "small-800", width: 800, height: 600, dpr: 1 },
+  { name: "short-1920x700", width: 1920, height: 700, dpr: 1 },
+];
+
+const FLUID_VIEWS = ["home", "chat", "code", "library", "pulse"];
 
 const THEMES = [
   { id: "ops-dark", label: "ops-dark" },
@@ -284,6 +302,33 @@ async function run() {
         await check(page, `fit-${width}_chat`);
         await context.close();
       }
+
+      // Key fluid layout matrix (Order 0.064) for Core + Pulse under Ops Dark.
+      for (const vp of FLUID_KEY_VIEWPORTS) {
+        const context = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          deviceScaleFactor: vp.dpr,
+        });
+        const page = await context.newPage();
+        let at = "fluid-start";
+        page.on("pageerror", (err) => errors.push(`fluid/${vp.name}/${at}: ${err.message}`));
+        await page.addInitScript(initScript("ops-dark"));
+        await page.goto(ORIGIN, { waitUntil: "networkidle", timeout: 60_000 });
+        await sleep(600);
+        await page.keyboard.press("Escape").catch(() => {});
+        for (const view of FLUID_VIEWS) {
+          const label = view[0].toUpperCase() + view.slice(1);
+          at = label;
+          await openTab(page, label);
+          const file = `ops-dark_${vp.name}_${view}.png`;
+          await shoot(page, join(OUT, file));
+          await check(page, file);
+          manifest.push({ file, theme: "ops-dark", viewport: vp.name, dpr: vp.dpr, view });
+        }
+        await context.close();
+      }
+
+      await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
     } finally {
       await browser.close();
     }

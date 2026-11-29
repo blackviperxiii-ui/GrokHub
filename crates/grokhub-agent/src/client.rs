@@ -89,24 +89,49 @@ pub enum ContentPart {
 /// The `type` of a provider's reasoning item ([`InputItem::provider_reasoning`]).
 pub const PROVIDER_REASONING: &str = "reasoning_details";
 
-/// Output items of xAI's hosted search: `web_search_call`, and `custom_tool_call`
-/// for X search (`xs_` call ids) and attachment search (`as_`). They go back
-/// with the next request like sealed reasoning, as xAI asks for every output
-/// item, so the reasoning that refers to them still lines up.
-pub const HOSTED_CALLS: [&str; 3] = ["web_search_call", "x_search_call", "custom_tool_call"];
+/// Output items of xAI's hosted tools: `web_search_call`, `x_search_call`,
+/// `custom_tool_call`, and `image_generation_call`. They go back with the next
+/// request like sealed reasoning, as xAI asks for every output item, so the
+/// reasoning and multi-turn edits that refer to them still line up.
+pub const HOSTED_CALLS: [&str; 4] = [
+    "web_search_call",
+    "x_search_call",
+    "custom_tool_call",
+    "image_generation_call",
+];
 
-/// A hosted search call item: one of [`HOSTED_CALLS`] with an `id` or `call_id`.
+/// A hosted call item: one of [`HOSTED_CALLS`] with an `id`, `call_id`, or `tool_call_id`.
 pub fn is_hosted_call(value: &Value) -> bool {
     value
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| HOSTED_CALLS.contains(&t))
-        && ["id", "call_id"].iter().any(|k| {
+        && ["id", "call_id", "tool_call_id"].iter().any(|k| {
             value
                 .get(*k)
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
         })
+}
+
+/// Server-side tool output item (for example an `image_generation` tool-role
+/// replay message or `image_generation_call_output`) that must preserve its
+/// originating `tool_call_id` across turns without `previous_response_id`.
+pub fn is_server_tool_output(value: &Value) -> bool {
+    let role_tool = value.get("role").and_then(Value::as_str) == Some("tool")
+        && value
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    let call_output = value.get("type").and_then(Value::as_str)
+        == Some("image_generation_call_output")
+        && ["tool_call_id", "call_id"].iter().any(|k| {
+            value
+                .get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+    role_tool || call_output
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +246,7 @@ impl InputItem {
     pub fn reasoning(raw: &str, model: &str) -> Option<InputItem> {
         let value: Value = serde_json::from_str(raw).ok()?;
         let sealed = is_hosted_call(&value)
+            || is_server_tool_output(&value)
             || match value.get("type").and_then(Value::as_str) {
                 Some("reasoning") => value
                     .get("encrypted_content")
@@ -233,6 +259,16 @@ impl InputItem {
                 _ => false,
             };
         sealed.then(|| InputItem::Reasoning {
+            raw: raw.to_string(),
+            model: model.trim().to_string(),
+        })
+    }
+
+    /// Wrap a server-side tool-role output JSON item so multi-turn follow-up
+    /// edits replay its `tool_call_id` verbatim to the originating model.
+    pub fn server_tool_output(raw: &str, model: &str) -> Option<InputItem> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        is_server_tool_output(&value).then(|| InputItem::Reasoning {
             raw: raw.to_string(),
             model: model.trim().to_string(),
         })
@@ -318,6 +354,89 @@ impl TextFormat {
     }
 }
 
+/// Processing tier on `/v1/responses`. `Default` is omitted on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServiceTier {
+    #[default]
+    Default,
+    Priority,
+}
+
+/// `app.json` key for Settings → Priority service tier. Off by default.
+pub const PRIORITY_SERVICE_TIER_KEY: &str = "priorityServiceTier";
+
+impl ServiceTier {
+    pub fn from_config(config_dir: &std::path::Path) -> Self {
+        if grokhub_core::app_json::bool_or(config_dir, PRIORITY_SERVICE_TIER_KEY, false) {
+            Self::Priority
+        } else {
+            Self::Default
+        }
+    }
+
+    /// `None` means leave the field off the request (`default` / omitted).
+    pub fn as_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Priority => Some("priority"),
+        }
+    }
+}
+
+/// Adds `service_tier` only for [`ServiceTier::Priority`].
+pub fn apply_service_tier(body: &mut Value, tier: ServiceTier) {
+    if let Some(s) = tier.as_wire() {
+        body["service_tier"] = json!(s);
+    }
+}
+
+/// Action mode for xAI's hosted server-side `image_generation` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerImageAction {
+    #[default]
+    Auto,
+    Generate,
+    Edit,
+}
+
+impl ServerImageAction {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Generate => "generate",
+            Self::Edit => "edit",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "generate" => Some(Self::Generate),
+            "edit" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+}
+
+/// Hosted server-side `image_generation` tool declaration for `/v1/responses`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerImageGenerationTool {
+    pub action: ServerImageAction,
+}
+
+impl ServerImageGenerationTool {
+    pub fn wire(&self) -> Value {
+        json!({
+            "type": "image_generation",
+            "action": self.action.as_wire(),
+        })
+    }
+}
+
+pub fn is_server_image_generation_tool(tool: &Value) -> bool {
+    tool.get("type").and_then(Value::as_str) == Some("image_generation")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -333,6 +452,16 @@ pub struct ResponsesRequest {
     pub call_timeout: Option<Duration>,
     /// A strict JSON schema for the reply ([`TextFormat`]). `None` for free text.
     pub text_format: Option<TextFormat>,
+}
+
+impl ResponsesRequest {
+    /// Configure xAI's hosted server-side `image_generation` tool (`auto`,
+    /// `generate`, or `edit`), replacing any existing declaration.
+    pub fn with_server_image_generation(mut self, action: ServerImageAction) -> Self {
+        self.tools.retain(|t| !is_server_image_generation_tool(t));
+        self.tools.push(ServerImageGenerationTool { action }.wire());
+        self
+    }
 }
 
 /// One call to xAI's server-side compaction.
@@ -836,7 +965,9 @@ pub(crate) fn input_wire(items: &[InputItem], model: Option<&str>) -> (Vec<Value
                 if let Some(item) = same
                     .then(|| serde_json::from_str::<Value>(raw).ok())
                     .flatten()
-                    .filter(|v| v["type"] == "reasoning" || is_hosted_call(v))
+                    .filter(|v| {
+                        v["type"] == "reasoning" || is_hosted_call(v) || is_server_tool_output(v)
+                    })
                 {
                     input.push(item);
                 }
@@ -1067,6 +1198,8 @@ pub struct XaiClient {
     /// WebSocket mode's sockets (`ws_mode`), for api.x.ai or a loopback test
     /// server; `None` for a plain loopback client.
     ws: Option<crate::ws_mode::WsPool>,
+    /// Settings toggle; [`ServiceTier::Default`] omits the field.
+    service_tier: ServiceTier,
 }
 
 /// One Batch API call on api.x.ai: the root, or a batch id with `/requests`,
@@ -1134,7 +1267,14 @@ impl XaiClient {
             compact_key_refused: AtomicBool::new(false),
             // Unit tests never dial api.x.ai; their sockets are loopback only.
             ws: (!cfg!(test)).then(|| crate::ws_mode::WsPool::new(crate::ws_mode::WS_URL)),
+            service_tier: ServiceTier::Default,
         }
+    }
+
+    /// Opt-in Priority processing on `/v1/responses`. Off (`Default`) omits the field.
+    pub fn with_service_tier(mut self, tier: ServiceTier) -> Self {
+        self.service_tier = tier;
+        self
     }
 
     /// For night passes that can wait: a one-shot text ask goes through xAI's
@@ -1337,7 +1477,13 @@ impl XaiClient {
             return Err(ClientError::Cancelled);
         }
         let _ = crate::sse::take_served_model();
-        let body = crate::timing::time("client:body", || responses_body(req));
+        let _ = crate::sse::take_service_tier();
+        let _ = take_watermarked();
+        let body = crate::timing::time("client:body", || {
+            let mut body = responses_body(req);
+            apply_service_tier(&mut body, self.service_tier);
+            body
+        });
         // Round 3 item 28: kept sealed by hash, so this exact request can be replayed.
         crate::harness::replay::note_request(&crate::perm::config_dir(), &body);
         if !crate::pace::take(&req.model, cancel) {
@@ -1379,6 +1525,7 @@ impl XaiClient {
             }
         })?;
         crate::pace::note_ok(&req.model);
+        note_watermarked(response.header("x-watermark"));
         let reader = grokhub_core::http::with_stop(&stop, || response.into_reader());
         let mut turn = read_sse(reader, cancel, idle, sink)?;
         for item in &mut turn.reasoning_items {
@@ -1650,7 +1797,21 @@ impl ModelClient for XaiClient {
                 crate::batch::Deferred::Fallback(_) => {}
             }
         }
-        stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink)
+        let cb_key = format!("xai:{}", self.url);
+        crate::circuit_breaker::global()
+            .check(&cb_key)
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let out = stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink);
+        match &out {
+            Ok(_) => crate::circuit_breaker::global().record_success(&cb_key),
+            Err(
+                ClientError::Transport(_) | ClientError::Server { .. } | ClientError::IdleTimeout,
+            ) => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+            }
+            Err(_) => {}
+        }
+        out
     }
 
     fn compacts_server_side(&self) -> bool {
@@ -1698,6 +1859,9 @@ impl XaiClient {
     }
 
     fn batch_id_url(&self, batch_id: &str, tail: &str) -> Result<String, ClientError> {
+        if let Some(why) = resource_id_error(batch_id) {
+            return Err(ClientError::Protocol(why.to_string()));
+        }
         if !crate::batch::valid_batch_id(batch_id) {
             return Err(ClientError::Protocol(format!("not a batch id: {batch_id}")));
         }
@@ -1799,6 +1963,46 @@ fn retry_after_header(resp: &grokhub_core::http::Response) -> Option<u64> {
     resp.header("retry-after")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
+}
+
+/// Reject ids that a URL parser would treat as empty or as `.` / `..` path
+/// segments, before they are interpolated into `/v1/{files,batches,responses,videos,voice}/…`.
+pub fn resource_id_error(id: &str) -> Option<&'static str> {
+    if id.is_empty() {
+        return Some("resource id is empty");
+    }
+    if id == "." || id == ".." {
+        return Some("resource id cannot be '.' or '..'");
+    }
+    if id.contains('/') || id.contains('\\') {
+        return Some("resource id cannot contain a path separator");
+    }
+    None
+}
+
+/// `/v1/{kind}/{id}{tail}` on api.x.ai after [`resource_id_error`].
+pub fn xai_resource_path(kind: &str, id: &str, tail: &str) -> Result<String, ClientError> {
+    if let Some(why) = resource_id_error(id) {
+        return Err(ClientError::Protocol(why.to_string()));
+    }
+    Ok(format!(
+        "{}/{kind}/{id}{tail}",
+        RESPONSES_URL.trim_end_matches("/responses")
+    ))
+}
+
+thread_local! {
+    static WATERMARKED: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
+}
+
+fn note_watermarked(header: Option<&str>) {
+    let on = header.is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    WATERMARKED.with(|s| *s.borrow_mut() = on);
+}
+
+/// Whether the last `/v1/responses` reply on this thread sent `x-watermark: true`.
+pub fn take_watermarked() -> bool {
+    WATERMARKED.with(|s| s.replace(false))
 }
 
 fn read_error_body(resp: grokhub_core::http::Response) -> String {
@@ -1916,24 +2120,47 @@ fn read_sse(
     let mut pending: Vec<u8> = Vec::new();
     let mut last = std::time::Instant::now();
     let mut longest = Duration::ZERO;
+    let mut drain_until: Option<std::time::Instant> = None;
     let gap_done = |longest: Duration| crate::timing::record("stream:longest_gap", longest);
+    let transport_err = |msg: String| {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            ClientError::IdleTimeout
+        } else {
+            ClientError::Transport(msg)
+        }
+    };
     loop {
         if cancel.is_cancelled() {
+            if parser.is_complete() {
+                break;
+            }
             return Err(ClientError::Cancelled);
         }
-        let buf = match chunks.recv_timeout(READ_POLL.min(idle)) {
+        let wait = match drain_until {
+            Some(until) => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                READ_POLL.min(left)
+            }
+            None => READ_POLL.min(idle),
+        };
+        let buf = match chunks.recv_timeout(wait) {
             Ok(Ok(buf)) if buf.is_empty() => break,
             Ok(Ok(buf)) => buf,
             Ok(Err(e)) => {
                 gap_done(longest.max(last.elapsed()));
-                let msg = e.to_string();
-                let lower = msg.to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
-                    return Err(ClientError::IdleTimeout);
+                if parser.is_complete() {
+                    break;
                 }
-                return Err(ClientError::Transport(msg));
+                return Err(transport_err(e.to_string()));
             }
             Err(RecvTimeoutError::Timeout) => {
+                if parser.is_complete() {
+                    break;
+                }
                 if last.elapsed() >= idle {
                     gap_done(last.elapsed());
                     return Err(ClientError::IdleTimeout);
@@ -1941,6 +2168,9 @@ fn read_sse(
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => {
+                if parser.is_complete() {
+                    break;
+                }
                 return Err(ClientError::Transport("the stream reader stopped".into()));
             }
         };
@@ -1950,12 +2180,19 @@ fn read_sse(
         pending.extend_from_slice(&buf[..n]);
         let chunk = take_utf8(&mut pending);
         fold_events(parser.push(&chunk), sink, &mut out)?;
+        if parser.is_complete() && drain_until.is_none() {
+            drain_until = Some(std::time::Instant::now() + READ_POLL);
+        }
     }
     if !pending.is_empty() {
         let tail = String::from_utf8_lossy(&pending).into_owned();
-        fold_events(parser.push(&tail), sink, &mut out)?;
+        let _ = fold_events(parser.push(&tail), sink, &mut out);
     }
-    fold_events(parser.finish()?, sink, &mut out)?;
+    match parser.finish() {
+        Ok(rest) => fold_events(rest, sink, &mut out)?,
+        Err(_) if parser.is_complete() => {}
+        Err(err) => return Err(err),
+    }
     gap_done(longest);
     Ok(out)
 }
@@ -2210,6 +2447,124 @@ mod tests {
         pending.extend_from_slice(b"\xA9!");
         text.push_str(&take_utf8(&mut pending));
         assert_eq!(text, "ok\u{FFFD} café!");
+    }
+
+    #[test]
+    fn a_socket_drop_after_response_completed_still_returns_ok() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1},\"output\":[]}}\n\n",
+        )
+        .as_bytes()
+        .to_vec();
+        struct DropAfter {
+            body: Vec<u8>,
+            at: usize,
+        }
+        impl Read for DropAfter {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.at >= self.body.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "peer reset",
+                    ));
+                }
+                let n = (self.body.len() - self.at).min(out.len());
+                out[..n].copy_from_slice(&self.body[self.at..self.at + n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let out = read_sse(
+            DropAfter { body, at: 0 },
+            &CancelToken::new(),
+            Duration::from_secs(5),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(out.usage.input_tokens, 3);
+        assert_eq!(out.usage.output_tokens, 1);
+        assert!(!out.truncated);
+    }
+
+    #[test]
+    fn crlf_multiline_sse_event_parses_as_one_frame() {
+        let body = concat!(
+            "event: response.output_text.delta\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\r\n",
+            "data: \"delta\":\"hello\"}\r\n",
+            "\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"output\":[]}}\r\n",
+            "\r\n",
+        );
+        let mut parser = SseParser::new();
+        let events = parser.push(body);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SseEvent::TextDelta(_)))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events.iter().find_map(|e| match e {
+                SseEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            }),
+            Some("hello")
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SseEvent::Completed {
+                incomplete: false,
+                ..
+            }
+        )));
+        parser.finish().unwrap();
+    }
+
+    #[test]
+    fn resource_ids_with_empty_dot_or_slash_are_rejected_before_http() {
+        let client = XaiClient::new(
+            "test-access-token",
+            AuthKind::ApiKey,
+            Duration::from_secs(1),
+        );
+        use crate::batch::BatchApi;
+        for (id, want) in [
+            ("", "resource id is empty"),
+            (".", "resource id cannot be '.' or '..'"),
+            ("..", "resource id cannot be '.' or '..'"),
+            ("a/b", "resource id cannot contain a path separator"),
+        ] {
+            match client.get(id) {
+                Err(ClientError::Protocol(msg)) => assert_eq!(msg, want, "{id}"),
+                other => panic!("{id}: {other:?}"),
+            }
+            for kind in ["files", "batches", "responses", "videos", "voice"] {
+                match xai_resource_path(kind, id, "") {
+                    Err(ClientError::Protocol(msg)) => assert_eq!(msg, want, "{kind} {id}"),
+                    other => panic!("{kind} {id}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            xai_resource_path("files", "file_1", "").unwrap(),
+            "https://api.x.ai/v1/files/file_1"
+        );
+    }
+
+    #[test]
+    fn x_watermark_true_is_taken_as_client_metadata() {
+        note_watermarked(Some("true"));
+        assert!(take_watermarked());
+        assert!(!take_watermarked(), "take clears the flag");
+        note_watermarked(Some("false"));
+        assert!(!take_watermarked());
+        note_watermarked(Some(" TRUE "));
+        assert!(take_watermarked());
     }
 
     #[test]
@@ -2520,6 +2875,7 @@ mod tests {
             "include",
             "text",
             "parallel_tool_calls",
+            "service_tier",
         ];
         const NEVER: &[&str] = &[
             "context_management",
@@ -2814,6 +3170,28 @@ mod tests {
     const SEALED: &str = r#"{"id":"rs_1","summary":[],"type":"reasoning","status":"completed","encrypted_content":"gAAAA=="}"#;
 
     #[test]
+    fn service_tier_is_omitted_by_default_and_priority_is_literal() {
+        let mut body = responses_body(&grok_req("grok-4.7", Some("high")));
+        assert!(body.get("service_tier").is_none(), "{body}");
+        apply_service_tier(&mut body, ServiceTier::Default);
+        assert!(body.get("service_tier").is_none(), "{body}");
+        apply_service_tier(&mut body, ServiceTier::Priority);
+        assert_eq!(body["service_tier"], "priority");
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-tier-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(ServiceTier::from_config(&dir), ServiceTier::Default);
+        grokhub_core::app_json::patch(&dir, &[(PRIORITY_SERVICE_TIER_KEY, json!(true))]).unwrap();
+        assert_eq!(ServiceTier::from_config(&dir), ServiceTier::Priority);
+        grokhub_core::app_json::patch(&dir, &[(PRIORITY_SERVICE_TIER_KEY, json!(false))]).unwrap();
+        assert_eq!(ServiceTier::from_config(&dir), ServiceTier::Default);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn grok_bodies_carry_the_cache_key_and_ask_for_sealed_reasoning() {
         let body = responses_body(&grok_req("grok-4.7", Some("high"))).to_string();
         assert_eq!(
@@ -2947,5 +3325,37 @@ mod tests {
             );
             assert_eq!(responses_body(&req)["max_turns"], turns, "{intent:?}");
         }
+    }
+
+    #[test]
+    fn server_image_generation_tool_serializes_every_action_and_replays_tool_call_id() {
+        for (raw_action, expected) in [("auto", "auto"), ("generate", "generate"), ("edit", "edit")]
+        {
+            let parsed = ServerImageAction::parse(raw_action).expect("valid action");
+            let req = grok_req("grok-4.7", Some("low")).with_server_image_generation(parsed);
+            let body = responses_body(&req);
+            assert_eq!(
+                body["tools"],
+                json!([{ "type": "image_generation", "action": expected }])
+            );
+        }
+        assert!(ServerImageAction::parse("invalid").is_none());
+
+        let call_item = r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/out.png"}"#;
+        let tool_output = r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"generated image"}]}"#;
+        let mut req =
+            grok_req("grok-4.7", Some("low")).with_server_image_generation(ServerImageAction::Edit);
+        req.input
+            .push(InputItem::reasoning(call_item, "grok-4.7").unwrap());
+        req.input
+            .push(InputItem::server_tool_output(tool_output, "grok-4.7").unwrap());
+        let body = responses_body(&req);
+        let sent = body["input"].as_array().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["type"], "image_generation_call");
+        assert_eq!(sent[1]["id"], "img_call_1");
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["tool_call_id"], "img_call_1");
+        assert!(body.get("previous_response_id").is_none());
     }
 }

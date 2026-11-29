@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use grokhub_core::local_governor::Level;
 use grokhub_core::local_skills::TaskKind;
+use grokhub_core::model_registry::profile::ModelProfile;
 use grokhub_core::model_registry::{CatalogSource, Listing, ModelMeta, Prices, SourceKind};
 
 use super::ladder::PREPARE_HARD;
@@ -48,6 +49,8 @@ pub const LOCAL_PREFIX: &str = "local:";
 pub const LOCAL_CTX_CAP: u64 = 4_096;
 
 static CTX_CAP: AtomicU64 = AtomicU64::new(LOCAL_CTX_CAP);
+/// GGUF training max from the last Ollama `/api/show` probe (0 = unknown).
+static OLLAMA_MODEL_MAX: AtomicU64 = AtomicU64::new(0);
 
 /// Live context cap for eligibility and registry metadata (at least [`LOCAL_CTX_CAP`]).
 pub fn ctx_cap() -> u64 {
@@ -57,6 +60,18 @@ pub fn ctx_cap() -> u64 {
 /// Raise (or reset) the on-device context cap after a hardware probe.
 pub fn set_ctx_cap(cap: u64) {
     CTX_CAP.store(cap.max(LOCAL_CTX_CAP), Ordering::SeqCst);
+}
+
+/// Training-max context from the last Ollama show probe, when known.
+pub fn ollama_model_max() -> Option<u64> {
+    match OLLAMA_MODEL_MAX.load(Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+fn set_ollama_model_max(max: u64) {
+    OLLAMA_MODEL_MAX.store(max, Ordering::SeqCst);
 }
 
 /// When an Ollama HTTP server is up, probe `/api/show` for the effective
@@ -86,12 +101,36 @@ pub fn apply_ollama_num_ctx(
         .or_else(|| os::parse_tags(&tags).into_iter().next())?;
     let body = post(&os::show_url(&root), &os::show_body(&name)).ok()?;
     let detected = os::show_context(&body, false)?;
+    let model_max = os::show_model_max(&body).unwrap_or(detected);
     let cap = os::capped(detected, ceiling);
     if cap == 0 {
         return None;
     }
+    set_ollama_model_max(model_max);
     set_ctx_cap(cap);
     Some(ctx_cap())
+}
+
+/// When `base` is Ollama, set `options.num_ctx` from the prompt size and the
+/// last show probe. Llama-server and other bases leave `body` alone.
+pub fn apply_ollama_request_num_ctx(
+    base: &str,
+    body: &mut Value,
+    prompt_tokens: u64,
+    reply_budget: u64,
+) -> Option<u64> {
+    let host = std::env::var("OLLAMA_HOST").ok();
+    let model_max = ollama_model_max().unwrap_or(0);
+    grokhub_core::ollama_show::apply_request_num_ctx(
+        base,
+        host.as_deref(),
+        body,
+        prompt_tokens,
+        reply_budget,
+        ctx_cap(),
+        model_max,
+        None,
+    )
 }
 
 /// Probe the default local Ollama root with a short-timeout agent and apply
@@ -471,6 +510,102 @@ fn config_dir() -> Option<PathBuf> {
 
 pub fn is_local(id: &str) -> bool {
     id.trim().starts_with(LOCAL_PREFIX)
+}
+
+/// Minimum parameter count (billions) for unattended local execution of a
+/// `needs: deep-tools` heavy skill without user confirmation.
+pub const HEAVY_SKILL_MIN_PARAMS_B: f64 = 30.0;
+
+/// True when `id` names an on-device model (either `local:*` or listed from
+/// `SourceKind::Local`).
+pub fn is_local_model(reg: &grokhub_core::model_registry::Registry, id: &str) -> bool {
+    is_local(id)
+        || reg
+            .get(id)
+            .is_some_and(|r| r.sources.contains(&SourceKind::Local))
+}
+
+/// Extract parameter size in billions from a local model id (`gpt-oss:20b` -> 20.0,
+/// `qwen3-coder:30b` -> 30.0).
+pub fn model_params_b(id: &str) -> Option<f64> {
+    grokhub_core::local_model_news::params_b(id.trim())
+}
+
+/// True when the profile/listing reports native tool calling support.
+pub fn native_tool_support(profile: Option<&ModelProfile>, meta: Option<&ModelMeta>) -> bool {
+    match profile {
+        Some(p) => p.runtime.tool_adapter == "native",
+        None => meta.and_then(|m| m.tool_calling) != Some(false),
+    }
+}
+
+/// Rank tuple for choosing the strongest local model for heavy skills:
+/// `(native_tool_support, params_in_tenths_of_B, context_length)`.
+pub fn local_capability_rank(
+    id: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> (u8, u64, u64) {
+    let native = u8::from(native_tool_support(profile, meta));
+    let params_tenths = model_params_b(id).map_or(0, |b| (b * 10.0).round() as u64);
+    let ctx = profile
+        .and_then(|p| p.metadata.context_length)
+        .or_else(|| meta.and_then(|m| m.context_length))
+        .unwrap_or(0);
+    (native, params_tenths, ctx)
+}
+
+/// Heavy-skill capability bar checked in one place: >= 30B params and native tool adapter.
+pub fn meets_heavy_skill_bar(
+    id: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> bool {
+    model_params_b(id).is_some_and(|b| b >= HEAVY_SKILL_MIN_PARAMS_B)
+        && native_tool_support(profile, meta)
+}
+
+/// Pick the strongest local candidate by capability (`native_tool_support`,
+/// parameter size, context length).
+pub fn best_local_for_heavy<'a>(
+    candidates: &[&'a str],
+    profiles: &std::collections::BTreeMap<String, ModelProfile>,
+    reg: &grokhub_core::model_registry::Registry,
+) -> Option<&'a str> {
+    candidates.iter().copied().max_by(|a, b| {
+        let pa = profiles.get(*a);
+        let ma = reg.get(a).map(|r| &r.meta);
+        let pb = profiles.get(*b);
+        let mb = reg.get(b).map(|r| &r.meta);
+        local_capability_rank(a, pa, ma)
+            .cmp(&local_capability_rank(b, pb, mb))
+            .then_with(|| b.cmp(a))
+    })
+}
+
+/// Plain reason shown when the strongest installed local model is below the
+/// heavy-skill bar. Contains only local model info (never a cloud model id).
+pub fn heavy_skill_confirm_reason(
+    best_local: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> String {
+    let display = best_local.strip_prefix(LOCAL_PREFIX).unwrap_or(best_local);
+    let native = native_tool_support(profile, meta);
+    match (model_params_b(best_local), native) {
+        (Some(p), true) => format!(
+            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills."
+        ),
+        (Some(p), false) => format!(
+            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills."
+        ),
+        (None, true) => format!(
+            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills."
+        ),
+        (None, false) => format!(
+            "Best local model {display} lacks native tool calling for heavy skills."
+        ),
+    }
 }
 
 /// What the downshift ladder looks at.
@@ -1320,7 +1455,9 @@ mod ollama_ctx_tests {
         );
         assert_eq!(cap, Some(8192));
         assert_eq!(ctx_cap(), 8192);
+        assert_eq!(ollama_model_max(), Some(32_768));
         set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
     }
 
     #[test]
@@ -1335,6 +1472,68 @@ mod ollama_ctx_tests {
         );
         assert_eq!(cap, None);
         assert_eq!(ctx_cap(), LOCAL_CTX_CAP);
+    }
+
+    #[test]
+    fn request_num_ctx_ten_k_prompt_rounds_to_at_least_12288() {
+        use grokhub_core::ollama_show::request_num_ctx;
+        let n = request_num_ctx(10_000, 2_000, 4_096, 131_072, None);
+        assert!(n >= 12_288, "got {n}");
+        assert_eq!(n, 12_288);
+    }
+
+    #[test]
+    fn request_num_ctx_clamps_to_model_max_8192() {
+        use grokhub_core::ollama_show::request_num_ctx;
+        assert_eq!(request_num_ctx(10_000, 2_000, 4_096, 8_192, None), 8_192);
+    }
+
+    #[test]
+    fn ollama_base_body_gets_options_num_ctx() {
+        set_ctx_cap(4_096);
+        set_ollama_model_max(131_072);
+        let mut body = serde_json::json!({"model": "gemma4:e4b", "messages": []});
+        let n = apply_ollama_request_num_ctx("http://127.0.0.1:11434", &mut body, 10_000, 2_000);
+        assert_eq!(n, Some(12_288));
+        assert_eq!(body["options"]["num_ctx"], 12_288);
+        set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
+    }
+
+    #[test]
+    fn llama_server_base_body_stays_without_num_ctx() {
+        set_ctx_cap(4_096);
+        set_ollama_model_max(131_072);
+        let mut body = serde_json::json!({"model": "local", "messages": []});
+        let n = apply_ollama_request_num_ctx("http://127.0.0.1:8080", &mut body, 10_000, 2_000);
+        assert_eq!(n, None);
+        assert!(body.get("options").is_none());
+        set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
+    }
+
+    #[test]
+    fn hosted_route_body_sends_no_num_ctx() {
+        use crate::client::{ContentPart, InputItem, ResponsesRequest};
+        use crate::route::providers::{request_body, ProviderKind};
+        let req = ResponsesRequest {
+            model: "grok-4".into(),
+            effort: None,
+            input: vec![InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hello".into())],
+            }],
+            conversation_id: "c".into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let body = request_body(ProviderKind::OpenAiCompatible, "grok-4", None, &req, None);
+        assert!(
+            body.get("options").and_then(|o| o.get("num_ctx")).is_none(),
+            "hosted body must not carry options.num_ctx: {body}"
+        );
     }
 }
 

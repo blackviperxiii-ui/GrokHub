@@ -60,6 +60,12 @@ impl SseParser {
         out
     }
 
+    /// A terminal event (`response.completed` / `incomplete`) already decided
+    /// the turn. Later socket noise must not fail it.
+    pub fn is_complete(&self) -> bool {
+        self.completed
+    }
+
     /// Whether a reasoning delta is new, not a repeat of what another reasoning kind
     /// already sent.
     fn new_reasoning(&mut self, kind: &str, delta: &str) -> bool {
@@ -94,14 +100,19 @@ impl SseParser {
     }
 
     fn parse_frame(&mut self, frame: &str) -> Vec<SseEvent> {
+        if self.completed {
+            return Vec::new();
+        }
         let mut data = String::new();
-        for line in frame.split(['\n', '\r']) {
-            let line = line.trim_end();
-            if let Some(rest) = line.strip_prefix("data:") {
+        let mut rest = frame;
+        while let Some((line, next)) = next_line(rest) {
+            rest = next;
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(payload) = line.strip_prefix("data:") {
                 if !data.is_empty() {
                     data.push('\n');
                 }
-                data.push_str(rest.trim_start());
+                data.push_str(payload.trim_start());
             }
         }
         let data = data.trim();
@@ -148,6 +159,7 @@ impl SseParser {
                 }
             }
             note_served_model(&v);
+            note_service_tier(&v);
             let hosted = parse_hosted_usage(&v);
             if !hosted.is_empty() {
                 out.push(SseEvent::Hosted(hosted));
@@ -161,6 +173,9 @@ impl SseParser {
             return out;
         }
         if kind == "error" || kind == "response.failed" || kind == "response.error" {
+            if self.completed {
+                return Vec::new();
+            }
             self.errored = true;
             return vec![SseEvent::Error(error_message(&v))];
         }
@@ -171,6 +186,19 @@ impl SseParser {
     /// once: `response.completed` repeats what `response.output_item.done`
     /// already sent. A message gives the pages it cites.
     fn take_item(&mut self, item: &Value) -> Option<SseEvent> {
+        if crate::client::is_server_tool_output(item) {
+            let raw = serde_json::to_string(item).ok()?;
+            let id = item
+                .get("tool_call_id")
+                .or(item.get("call_id"))
+                .or(item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return self
+                .seen
+                .insert(format!("server_tool_output:{id}"))
+                .then_some(SseEvent::ReasoningItem(raw));
+        }
         let typ = item.get("type").and_then(Value::as_str);
         if typ == Some("message") {
             let urls = cited_urls(item);
@@ -181,6 +209,7 @@ impl SseParser {
             let id = item
                 .get("id")
                 .or(item.get("call_id"))
+                .or(item.get("tool_call_id"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             return self
@@ -220,13 +249,47 @@ impl Default for SseParser {
 }
 
 fn split_frame(buf: &str) -> Option<(String, String)> {
-    if let Some(i) = buf.find("\r\n\r\n") {
-        return Some((buf[..i].to_string(), buf[i + 4..].to_string()));
-    }
-    if let Some(i) = buf.find("\n\n") {
-        return Some((buf[..i].to_string(), buf[i + 2..].to_string()));
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    let mut prev_eol_end: Option<usize> = None;
+    while i < bytes.len() {
+        let n = match (bytes[i], bytes.get(i + 1).copied()) {
+            (b'\r', Some(b'\n')) => 2,
+            (b'\n', _) | (b'\r', _) => 1,
+            _ => {
+                prev_eol_end = None;
+                i += 1;
+                continue;
+            }
+        };
+        if prev_eol_end == Some(i) {
+            return Some((buf[..i].to_string(), buf[i + n..].to_string()));
+        }
+        prev_eol_end = Some(i + n);
+        i += n;
     }
     None
+}
+
+/// One SSE line, treating `\r\n`, `\n`, and `\r` as the same ending.
+fn next_line(s: &str) -> Option<(&str, &str)> {
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = match (bytes[i], bytes.get(i + 1).copied()) {
+            (b'\r', Some(b'\n')) => 2,
+            (b'\n', _) | (b'\r', _) => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        return Some((&s[..i], &s[i + n..]));
+    }
+    Some((s, ""))
 }
 
 fn text_delta(v: &Value) -> Option<String> {
@@ -279,6 +342,7 @@ fn parse_call(item: &Value) -> Option<FunctionCall> {
 
 thread_local! {
     static SERVED_MODEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static SERVICE_TIER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Router R0 passive health: the `response.model` of the last completed stream
@@ -296,6 +360,21 @@ fn note_served_model(v: &Value) {
 /// Take (and clear) the model the last completed stream on this thread said it was.
 pub fn take_served_model() -> Option<String> {
     SERVED_MODEL.with(|s| s.borrow_mut().take())
+}
+
+fn note_service_tier(v: &Value) {
+    let tier = v
+        .get("response")
+        .and_then(|r| r.get("service_tier"))
+        .and_then(|t| t.as_str())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    SERVICE_TIER.with(|s| *s.borrow_mut() = tier);
+}
+
+/// Take (and clear) `response.service_tier` from the last completed stream.
+pub fn take_service_tier() -> Option<String> {
+    SERVICE_TIER.with(|s| s.borrow_mut().take())
 }
 
 /// The `url_citation` URLs on a message's `output_text` parts, once each.
@@ -626,5 +705,50 @@ mod tests {
         ));
         assert_eq!(done.len(), 1, "{done:?}");
         assert!(matches!(done[0], SseEvent::Completed { .. }));
+    }
+
+    #[test]
+    fn completed_response_records_service_tier() {
+        let _ = take_service_tier();
+        let mut p = SseParser::new();
+        let _ = p.push(&frame(
+            r#"{"type":"response.completed","response":{"service_tier":"priority","usage":{"input_tokens":1},"output":[]}}"#,
+        ));
+        assert_eq!(take_service_tier().as_deref(), Some("priority"));
+        assert!(take_service_tier().is_none());
+        let mut p = SseParser::new();
+        let _ = p.push(&frame(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":1},"output":[]}}"#,
+        ));
+        assert!(take_service_tier().is_none());
+    }
+
+    #[test]
+    fn server_image_generation_call_and_tool_output_keep_tool_call_id_once() {
+        let mut p = SseParser::new();
+        let img_call = r#"{"id":"ig_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/gen.png"}"#;
+        let tool_out = r#"{"type":"message","role":"tool","tool_call_id":"ig_1","content":[{"type":"output_text","text":"image ready"}]}"#;
+        let mut events = Vec::new();
+        for item in [img_call, tool_out] {
+            events.extend(p.push(&frame(&format!(
+                r#"{{"type":"response.output_item.done","item":{item}}}"#
+            ))));
+        }
+        let raw =
+            |s: &str| serde_json::to_string(&serde_json::from_str::<Value>(s).unwrap()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                SseEvent::ReasoningItem(raw(img_call)),
+                SseEvent::ReasoningItem(raw(tool_out)),
+            ]
+        );
+        // Repeated items inside response.completed are deduplicated.
+        let done = p.push(&frame(&format!(
+            r#"{{"type":"response.completed","response":{{"usage":{{"input_tokens":1,"output_tokens":1}},"output":[{img_call},{tool_out}]}}}}"#
+        )));
+        assert_eq!(done.len(), 1);
+        assert!(matches!(done[0], SseEvent::Completed { .. }));
+        p.finish().unwrap();
     }
 }
