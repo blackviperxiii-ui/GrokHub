@@ -326,6 +326,73 @@ fn an_unknown_window_falls_back_to_the_launch_default() {
     assert!(fits(&rt.sent.lock().unwrap()[0], n_ctx));
 }
 
+const CODE_ASK: &str = "In two sentences, what does src/sandbox.rs do? Read the file first.";
+
+/// A Code tab session's first ask as the cabin composes it: the chat prompt
+/// with the always-on skills in their section and the repo's AGENTS.md
+/// (this checkout's own, as on a real repo).
+fn code_tab_request(id: &str) -> ResponsesRequest {
+    let cfg = crate::harness::test_dir(&format!("{id}-cfg"));
+    let _config = crate::perm::ConfigGuard::set(&cfg);
+    let always = crate::active_always_on();
+    let mut skills: Vec<String> = always
+        .iter()
+        .filter_map(|name| Some(format!("### {name}\n\n{}", crate::builtin_text(name)?)))
+        .collect();
+    for (name, body) in crate::active_builtin_bodies() {
+        if !always.contains(&name.as_str()) {
+            skills.push(format!("- {name}: {}", body.lines().nth(2).unwrap_or("")));
+        }
+    }
+    let rules = format!(
+        "{}\n\n{}",
+        grokhub_core::cabin_rules::cabin_static_rules(false),
+        crate::code_skills_section(&skills.join("\n\n"))
+    );
+    let ws = crate::harness::test_dir(id);
+    let mut req = real_request(vec![text("user", CODE_ASK)]);
+    req.input[0] = text("system", &crate::system_prompt_parts(&rules, "", &ws));
+    req.conversation_id = id.into();
+    req
+}
+
+#[test]
+fn a_code_tab_ask_on_an_8k_device_window_drops_its_skills_and_fits() {
+    let id = "local-fit-code-8k";
+    let req = code_tab_request(id);
+    crate::code_guard::set(id, Some(std::sync::Arc::new(|_, _, _| None)));
+    let rt = std::sync::Arc::new(SmallWindow {
+        n_ctx: Some(8_192),
+        sent: Default::default(),
+    });
+    let _on = crate::route::local::ForceOn::with(Some(rt.clone()));
+    let out = crate::route::local::serve_request(
+        "chat:default",
+        &req,
+        &crate::client::CancelToken::new(),
+    );
+    crate::code_guard::set(id, None);
+    assert_eq!(out.unwrap().text, "ok");
+    let sent = rt.sent.lock().unwrap();
+    assert!(fits(&sent[0], 8_192), "{} tokens", request_tokens(&sent[0]));
+    let system = first_text(&sent[0].input[0]);
+    assert!(!system.contains("<code_skills>"));
+    assert!(system.contains("<dangerous_actions>"));
+    assert!(system.contains("<agents>"));
+    // The ask reaches the model whole, with the code tools to answer it.
+    assert_eq!(first_text(sent[0].input.last().unwrap()), CODE_ASK);
+    assert!(tool_names(&sent[0]).contains(&"read_file"));
+}
+
+#[test]
+fn a_device_window_that_holds_the_code_skills_keeps_them() {
+    let req = code_tab_request("local-fit-code-64k");
+    let (out, _) = fit(&req, 65_536);
+    let system = first_text(&out.input[0]);
+    assert!(system.contains("<code_skills>"));
+    assert!(system.contains("\n### follow-through\n"), "{system}");
+}
+
 #[test]
 fn one_message_longer_than_the_window_keeps_its_start_and_end() {
     let start = "START of the pasted log. ";

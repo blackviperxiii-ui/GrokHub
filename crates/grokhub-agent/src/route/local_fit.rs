@@ -8,8 +8,9 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
-//! 2. System: drop the optional guidance sections. Safety, memory, the cabin
-//!    rules, the personality and AGENTS.md stay.
+//! 2. System: drop the optional guidance sections, the Code tab's always-on
+//!    skills last. Safety, memory, the cabin rules, the personality and
+//!    AGENTS.md stay.
 //! 3. Older user turns lose the per-turn cabin notes (the newest keeps them).
 //! 4. AGENTS.md: at most a quarter of the window, cut at a line, saying so.
 //! 5. History: keep the newest whole turns that fit, and say earlier turns
@@ -50,6 +51,8 @@ pub const CORE_TOOLS: &[&str] = &[
 pub const SPARE_TOOLS: &[&str] = &["get_command_or_subagent_output", "glob", "grep", "list_dir"];
 
 /// System sections that are guidance, not safety, dropped in this order.
+/// The Code tab's always-on skills (about 10k tokens) go last, so they stay
+/// whenever cutting the small sections is enough.
 const OPTIONAL_SECTIONS: &[&str] = &[
     "formatting",
     "tools",
@@ -57,6 +60,7 @@ const OPTIONAL_SECTIONS: &[&str] = &[
     "work_policy",
     "turn_endings",
     "communication",
+    crate::prompt::CODE_SKILLS_SECTION,
 ];
 
 /// Said in the system message when older turns were left out.

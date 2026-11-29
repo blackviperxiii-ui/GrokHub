@@ -80,11 +80,14 @@ pub fn system_prompt_for(
         rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
     }
     // A Code tab session (its push guard is on) codes with the bundled
-    // skills always loaded, and never carries the chat personality.
+    // skills always loaded, and never carries the chat personality. They
+    // ride in their own section so a small on-device window can drop them.
     let code_session = grokhub_agent::code_guard::is_set(conversation_id);
     if code_session {
         rules.push_str("\n\n");
-        rules.push_str(&crate::code_agent::skills_block());
+        rules.push_str(&grokhub_agent::code_skills_section(
+            &crate::code_agent::skills_block(),
+        ));
     }
     // Real OS paths before personality (voice rides after the paths block).
     let home = grokhub_core::user_home();
