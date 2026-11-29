@@ -2505,6 +2505,7 @@ fn run_turn(
                 input.workspace,
                 &call.name,
                 &call.arguments,
+                refused,
                 &mut output,
                 &mut read_ledger,
                 &mut heavy_skill_active,
@@ -3709,6 +3710,7 @@ fn note_grounding_result(
     workspace: &Path,
     name: &str,
     arguments: &str,
+    refused: bool,
     output: &mut ToolOutput,
     read_ledger: &mut crate::grounding::ReadLedger,
     heavy_skill_active: &mut bool,
@@ -3727,8 +3729,10 @@ fn note_grounding_result(
     }
     if crate::grounding::is_read_lookup_tool(name) {
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
-        if output.failed
+        if !refused
+            && output.failed
             && output.text.trim() != "path escapes the workspace"
+            && output.text.trim() != crate::scratch::NO_READS
             && !output
                 .text
                 .contains(crate::grounding::FAILED_READ_NUDGE.trim())
@@ -3927,6 +3931,7 @@ fn run_readonly_tool_batch(
             input.workspace,
             &call.name,
             &call.arguments,
+            false,
             &mut output,
             read_ledger,
             heavy_skill_active,
