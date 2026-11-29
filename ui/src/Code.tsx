@@ -422,7 +422,8 @@ export function Code({
   return (
     <div
       ref={tabRef}
-      className="code-tab"
+      className="page-shell code-tab"
+      data-layout-shell="true"
       hidden={!shown}
       style={{ ["--code-agent-pct" as string]: `${agentPct}%` }}
     >

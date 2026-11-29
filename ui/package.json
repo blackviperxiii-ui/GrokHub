@@ -15,6 +15,7 @@
     "smoke": "node e2e/smoke.mjs",
     "web": "node e2e/web.mjs",
     "shots": "node e2e/shots.mjs",
+    "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
   },
   "dependencies": {
