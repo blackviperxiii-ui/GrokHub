@@ -1494,13 +1494,13 @@ mod tests {
         assert_eq!(super::plain_dir(r"\\?\Volume{x}\ws"), r"\\?\Volume{x}\ws");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use super::run;
     use serde_json::json;
     #[cfg(unix)]
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "gh-sh-{tag}-{}-{}",
@@ -1594,6 +1594,24 @@ mod tests {
             started.elapsed()
         );
         assert!(out.text.starts_with("killed"), "{}", out.text);
+    }
+
+    /// Where the process container can't start PowerShell, the first try says
+    /// to run it again and the second runs with the restricted token.
+    #[cfg(windows)]
+    #[test]
+    fn an_echo_prints_by_the_second_try_where_the_container_cannot_start_it() {
+        let dir = scratch("container-echo");
+        let args = json!({"command": "echo container-check"});
+        let first = run(&dir, &args, &|| false);
+        let out = if first.text.contains("container-check") {
+            first
+        } else {
+            assert!(first.text.contains("run it again"), "{}", first.text);
+            run(&dir, &args, &|| false)
+        };
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("container-check"), "{}", out.text);
     }
 
     #[cfg(unix)]
