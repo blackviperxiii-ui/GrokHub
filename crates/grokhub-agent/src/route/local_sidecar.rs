@@ -3115,11 +3115,23 @@ pub fn resident() -> Resident {
 /// keeping its cache as a quiet unload does. Checked under the slot lock:
 /// with a request in flight, Keep loaded on, or another model loaded since
 /// it was priced, it stays and this returns false. Nothing loaded is true.
+///
+/// `even_if_kept`: a picture (or its guard) may unload a Keep-loaded idle
+/// model so drawing is not refused for an idle coding model sitting in RAM.
 pub fn unload_for(reason: &str, model: &Path) -> bool {
+    unload_for_opts(reason, model, false)
+}
+
+/// [`unload_for`] with an option to drop Keep loaded for short media jobs.
+pub fn unload_for_opts(reason: &str, model: &Path, even_if_kept: bool) -> bool {
     let mut slot = global_slot().lock().expect("sidecar global");
     match slot.as_ref() {
         None => return true,
-        Some(side) if side.model != model || in_flight() > 0 || keep_loaded() => return false,
+        Some(side)
+            if side.model != model || in_flight() > 0 || (!even_if_kept && keep_loaded()) =>
+        {
+            return false
+        }
         Some(_) => {}
     }
     if let Some(side) = slot.take() {

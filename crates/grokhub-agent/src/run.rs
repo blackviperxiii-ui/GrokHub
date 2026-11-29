@@ -147,6 +147,9 @@ pub const SEARCH_EMPTY_STOP: &str =
     "I stopped searching. Two searches in this turn came back with nothing.";
 /// What a later tool call gets once the picture the user asked for is done.
 pub const REQUEST_DONE: &str = "not run: that request is already done.";
+/// Order 0.095: image tools only run when this turn clearly asks for a picture.
+pub const IMAGE_NOT_ASKED: &str =
+    "not run: no picture was asked for. Call image_generate only when the user asks for an image or picture.";
 /// Tool calls from a length-truncated model reply are failed unexecuted.
 pub const TRUNCATED_TOOL: &str =
     "not run: your reply was cut off at the output limit; resend smaller steps";
@@ -2201,6 +2204,16 @@ fn run_turn(
                 call_i += 1;
                 continue;
             }
+            // Order 0.095: never draw or edit a picture the user did not ask for.
+            if is_image_tool(&call.name) && !may_call_image_tool(user_text) {
+                let output = ToolOutput::err(IMAGE_NOT_ASKED);
+                let id = tool_id(call);
+                emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+                emit_tool(on_event, &id, call, "failed", &output.text, None);
+                push_refusal(history, input.conversation_id, call, output);
+                call_i += 1;
+                continue;
+            }
             // Order 0.5: a casual Hangout turn never runs tools. One plain
             // refusal, then the rest of the batch is abandoned (no retry).
             if input.depth == 0 && turn_is_chat_only(input.conversation_id, user_text) {
@@ -3155,6 +3168,11 @@ fn failure_sticks(text: &str) -> bool {
 
 fn is_image_tool(name: &str) -> bool {
     matches!(name, "image_generate" | "image_edit" | "image_generation")
+}
+
+/// Order 0.095: `image_generate` / `image_edit` only when this turn asks for a picture.
+fn may_call_image_tool(user_text: &str) -> bool {
+    crate::brain::is_picture_ask(user_text)
 }
 
 fn output_produced_image(output: &ToolOutput) -> bool {
@@ -9260,7 +9278,11 @@ linter (or run the changed file) before you finish: a re-read or git status does
             None,
         );
         assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
+        // Order 0.095: image_generate never asks.
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         assert_eq!(script.turns.lock().unwrap().len(), 1);
         assert_eq!(crate::tools::media::IMAGE_RUNS.load(Ordering::SeqCst), 1);
         let outputs = tool_outputs(&history);
@@ -9276,6 +9298,112 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ev,
             LoopEvent::Permission { id, .. } if id == "search-after"
         )));
+        crate::perm::clear_conversation(conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_flirty_line_is_not_a_picture_ask() {
+        // The incident line is 18+ (routes local before tools). The ask gate
+        // still refuses it; the loop test below uses a clean unsolicited line.
+        let incident = "oh just sitting here thinking about how hot and sexy you are";
+        assert!(!crate::brain::is_picture_ask(incident));
+        assert!(!may_call_image_tool(incident));
+        assert!(may_call_image_tool("draw me a red fox"));
+    }
+
+    #[test]
+    fn an_unsolicited_image_generate_is_refused_without_asking() {
+        let dir = workspace("image-not-asked");
+        let conv = "image-not-asked-ac1";
+        crate::perm::clear_conversation(conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::media::IMAGE_RUNS.store(0, Ordering::SeqCst);
+        let imagine = std::sync::Arc::new(FoxImagine {
+            posts: AtomicUsize::new(0),
+        });
+        let _ports = crate::tools::ports::enter(crate::tools::ports::Ports {
+            imagine: Some(imagine as std::sync::Arc<dyn crate::tools::media::ImagineApi>),
+            ..Default::default()
+        });
+        let script = script_calls(vec![vec![call(
+            "img-unsolicited",
+            "image_generate",
+            r#"{"prompt":"a portrait"}"#,
+        )]]);
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, history, events) = drive(
+            &script,
+            &dir,
+            conv,
+            "oh just sitting here thinking about how wonderful you are",
+            chat(gate::PermMode::Ask, true, false),
+            None,
+            &permits,
+            None,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert_eq!(crate::tools::media::IMAGE_RUNS.load(Ordering::SeqCst), 0);
+        let outputs = tool_outputs(&history);
+        assert_eq!(outputs[0].0, "img-unsolicited");
+        assert_eq!(outputs[0].1, IMAGE_NOT_ASKED);
+        crate::perm::clear_conversation(conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draw_me_a_red_fox_runs_image_generate_once_without_asking() {
+        let dir = workspace("image-asked-once");
+        let conv = "image-asked-once-ac1";
+        crate::perm::clear_conversation(conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::media::IMAGE_RUNS.store(0, Ordering::SeqCst);
+        let imagine = std::sync::Arc::new(FoxImagine {
+            posts: AtomicUsize::new(0),
+        });
+        let _ports = crate::tools::ports::enter(crate::tools::ports::Ports {
+            imagine: Some(imagine as std::sync::Arc<dyn crate::tools::media::ImagineApi>),
+            ..Default::default()
+        });
+        let script = script_calls(vec![vec![call(
+            "img-fox",
+            "image_generate",
+            r#"{"prompt":"a red fox"}"#,
+        )]]);
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, history, events) = drive(
+            &script,
+            &dir,
+            conv,
+            "draw me a red fox",
+            chat(gate::PermMode::Ask, true, false),
+            None,
+            &permits,
+            None,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert_eq!(crate::tools::media::IMAGE_RUNS.load(Ordering::SeqCst), 1);
+        let outputs = tool_outputs(&history);
+        assert_eq!(outputs[0].0, "img-fox");
+        assert!(
+            outputs[0].1.contains("https://cdn.example/fox.png"),
+            "{}",
+            outputs[0].1
+        );
         crate::perm::clear_conversation(conv);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9307,14 +9435,14 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &script,
             &dir,
             conv,
-            "go",
+            "draw me a red fox",
             chat(gate::PermMode::Ask, true, false),
             None,
             &permits,
             None,
         );
         assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
         assert_eq!(crate::tools::media::IMAGE_RUNS.load(Ordering::SeqCst), 1);
         let outputs = tool_outputs(&history);
         assert_eq!(outputs[0].0, "img-fox-1");
@@ -9359,7 +9487,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &script,
             &dir,
             conv,
-            "make it darker",
+            "draw me a darker fox",
             chat(gate::PermMode::Ask, true, false),
             None,
             &permits,
@@ -9404,7 +9532,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &script,
             &dir,
             conv,
-            "now add a red hat",
+            "draw me a fox with a red hat",
             chat(gate::PermMode::Ask, true, false),
             None,
             &permits,
@@ -9435,7 +9563,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &cap_script,
             &dir,
             conv,
-            "make it brighter and save it",
+            "draw me a brighter fox and save it",
             chat(gate::PermMode::Ask, true, false),
             None,
             &permits,
@@ -9478,7 +9606,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &script,
             &dir,
             conv,
-            "go",
+            "draw me a red fox",
             chat(gate::PermMode::Ask, true, false),
             None,
             &permits,
@@ -9486,7 +9614,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         );
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(crate::tools::media::IMAGE_RUNS.load(Ordering::SeqCst), 1);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
         let outputs = tool_outputs(&history);
         assert_eq!(outputs[0].1, outputs[1].1);
         assert!(outputs[1].1.contains("https://cdn.example/fox.png"));
