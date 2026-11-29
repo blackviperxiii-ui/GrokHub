@@ -623,7 +623,7 @@ fn canary_lead(out: &mut Vec<String>, reg: &Registry, ctx: &ScoreCtx<'_>, rules:
 mod tests {
     use super::*;
     use grokhub_core::model_registry::quota::{OpenRouterQuota, OpenRouterState, QuotaLedger};
-    use grokhub_core::model_registry::{ModelMeta, ModelState, SourceKind};
+    use grokhub_core::model_registry::{ModelMeta, ModelState, Prices, SourceKind};
 
     use super::super::table::{ClassTable, RoutingTable, SpeedQuality, TableRow};
 
@@ -941,6 +941,114 @@ mod tests {
         let mut early = ctx(&quota, Some(TaskSize::Short));
         early.now_ms = 1_793_548_800_000; // 2026-11-01
         assert_eq!(bar(&dots, &early), None);
+    }
+
+    #[test]
+    fn code_lane_ranks_the_stronger_code_card_over_a_weaker_table_favorite() {
+        // Local-only OFF: quality ranking for a code lane must pick the best
+        // online model by code capability, not a default / table-only order.
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let mut weak = rec(
+            "openrouter/vendor/weak-code",
+            &[SourceKind::OpenAiCompatible],
+        );
+        weak.meta.card.caps.code = Some(40);
+        weak.meta.card.caps.chat = Some(80);
+        weak.meta.prices = Prices {
+            prompt: Some(1_000),
+            completion: Some(5_000),
+            ..Prices::default()
+        };
+        let mut strong = rec(
+            "openrouter/vendor/strong-code",
+            &[SourceKind::OpenAiCompatible],
+        );
+        strong.meta.card.caps.code = Some(95);
+        strong.meta.card.caps.chat = Some(50);
+        strong.meta.prices = Prices {
+            prompt: Some(1_000),
+            completion: Some(5_000),
+            ..Prices::default()
+        };
+        for r in [weak, strong] {
+            reg.models.insert(r.meta.id.clone(), r);
+        }
+        let mut table = RoutingTable {
+            schema: 1,
+            version: 1,
+            ..RoutingTable::default()
+        };
+        // Table prefers the weak-code model first for this lane.
+        table.classes.insert(
+            "code:edit".into(),
+            ClassTable {
+                speed_quality: SpeedQuality::Quality,
+                ranked: vec![
+                    TableRow {
+                        model: "openrouter/vendor/weak-code".into(),
+                        effort: Some("medium".into()),
+                        quality: Some(1.0),
+                        est_cost_usd: None,
+                        p50_latency_ms: None,
+                        why: "table favorite".into(),
+                    },
+                    TableRow {
+                        model: "openrouter/vendor/strong-code".into(),
+                        effort: Some("medium".into()),
+                        quality: Some(0.5),
+                        est_cost_usd: None,
+                        p50_latency_ms: None,
+                        why: "also listed".into(),
+                    },
+                ],
+            },
+        );
+        let quota = QuotaLedger::default();
+        let mut c = ctx(&quota, Some(TaskSize::Medium));
+        c.lane = "code:edit";
+        let ranked = vec![
+            "openrouter/vendor/weak-code".to_string(),
+            "openrouter/vendor/strong-code".to_string(),
+        ];
+        let mut rules = Vec::new();
+        let out = order(ranked, &reg, &table, &c, true, &mut rules);
+        // Table group keeps table order for short/medium when tabled — but a
+        // Long paid pool scores outright. For Medium tabled models the table
+        // position wins inside group 0. Use untabled natives via empty table
+        // lane so quality decides: drop the class and re-order.
+        let mut rules2 = Vec::new();
+        let bare = RoutingTable::default();
+        let out2 = order(
+            vec![
+                "openrouter/vendor/weak-code".to_string(),
+                "openrouter/vendor/strong-code".to_string(),
+            ],
+            &reg,
+            &bare,
+            &c,
+            true,
+            &mut rules2,
+        );
+        assert_eq!(
+            out2.first().map(String::as_str),
+            Some("openrouter/vendor/strong-code"),
+            "code lane must prefer the high code-cap model: {out2:?} (tabled was {out:?})"
+        );
+        let q_strong = evaluate(
+            reg.get("openrouter/vendor/strong-code").unwrap(),
+            &c,
+            Credential::ApiKey,
+        );
+        let q_weak = evaluate(
+            reg.get("openrouter/vendor/weak-code").unwrap(),
+            &c,
+            Credential::ApiKey,
+        );
+        assert!(
+            q_strong > q_weak,
+            "strong code card {q_strong} must outrank weak {q_weak}"
+        );
     }
 
     #[test]

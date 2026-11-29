@@ -62,6 +62,17 @@ pub fn tool_set() -> ToolSet {
     ToolSet::only_strict(CODING_TOOLS.iter().copied())
 }
 
+/// Code tab local turns: coding tools plus MCP connectors (Notion and the
+/// rest) so Command Center cards are reachable.
+pub fn tool_set_for_session(session: &str) -> ToolSet {
+    let set = tool_set();
+    if crate::code_guard::is_set(session) {
+        set.with_mcp()
+    } else {
+        set
+    }
+}
+
 /// True when this turn should use the lean coding profile: a local model on
 /// a Code tab session or a Task / Repair Brief.
 pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
@@ -78,11 +89,14 @@ pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
 }
 
 /// Drop every tool outside [`CODING_TOOLS`] (Order 27 local path).
-pub fn filter_tools(tools: &mut Vec<serde_json::Value>) {
+/// When `keep_mcp` is set (Code tab), keep MCP discovery and `server__tool`
+/// names so connectors such as Notion stay available.
+pub fn filter_tools_keeping_mcp(tools: &mut Vec<serde_json::Value>, keep_mcp: bool) {
     tools.retain(|t| {
-        t["name"]
-            .as_str()
-            .is_some_and(|n| CODING_TOOLS.contains(&n))
+        t["name"].as_str().is_some_and(|n| {
+            CODING_TOOLS.contains(&n)
+                || (keep_mcp && (n == "search_tool" || n == "use_tool" || n.contains("__")))
+        })
     });
 }
 
@@ -178,7 +192,7 @@ mod tests {
     use super::*;
     use crate::brain::Brief;
     use crate::client::{ContentPart, InputItem};
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     fn brief(intent: Intent) -> Brief {
         Brief {
@@ -307,6 +321,44 @@ mod tests {
         assert!(!set.allows("todo_write"));
         assert!(!set.allows("skill"));
         assert!(!set.allows("tool_search"));
+        assert!(!set.allows("search_tool"));
+        assert!(!set.allows("notion__notion-search"));
+    }
+
+    #[test]
+    fn code_tab_coding_set_keeps_mcp_connectors() {
+        crate::code_guard::set("code-mcp", Some(std::sync::Arc::new(|_, _, _| None)));
+        let set = tool_set_for_session("code-mcp");
+        for name in CODING_TOOLS {
+            assert!(set.allows(name), "{name}");
+        }
+        assert!(set.allows("search_tool"));
+        assert!(set.allows("use_tool"));
+        assert!(set.allows("notion__notion-search"));
+        assert!(!set.allows("web_search"));
+        crate::code_guard::set("code-mcp", None);
+        let plain = tool_set_for_session("not-code");
+        assert!(!plain.allows("search_tool"));
+        assert!(!plain.allows("notion__notion-fetch"));
+    }
+
+    #[test]
+    fn filter_tools_keeps_mcp_when_asked() {
+        let mut tools = vec![
+            json!({"name": "read_file"}),
+            json!({"name": "search_tool"}),
+            json!({"name": "notion__notion-search"}),
+            json!({"name": "web_search"}),
+        ];
+        filter_tools_keeping_mcp(&mut tools, true);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["read_file", "search_tool", "notion__notion-search"]
+        );
+        filter_tools_keeping_mcp(&mut tools, false);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["read_file"]);
     }
 
     #[test]
