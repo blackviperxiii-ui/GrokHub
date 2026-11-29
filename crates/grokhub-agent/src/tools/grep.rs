@@ -100,11 +100,12 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|ent| ent.file_name() != ".git")
         .build();
+    let byte_budget = super::output_budget::for_tool(OUTPUT_BYTES);
     let mut push = |hits: &mut Vec<String>, line: String| -> bool {
         bytes += line.len() + 1;
         shown += 1;
         hits.push(line);
-        shown < MAX_HITS && bytes < OUTPUT_BYTES
+        shown < MAX_HITS && bytes < byte_budget
     };
     let mut room = true;
     for ent in walker.flatten() {
