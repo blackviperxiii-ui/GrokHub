@@ -1,0 +1,1 @@
+- Windows: where the Windows 11 process container can't start PowerShell (exit 0xC0000142), the agent's terminal command now says to run it again and the next one runs with the restricted token, instead of every command failing.

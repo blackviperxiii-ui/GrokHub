@@ -1976,6 +1976,8 @@ mod win {
 
     /// After the job is ended, how long its pipes get to close.
     const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
+    /// A process whose DLLs failed to initialize exits with this NTSTATUS.
+    const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
     pub(super) fn run_hook(
         cwd: &Path,
@@ -2058,7 +2060,7 @@ mod win {
     ) -> Result<super::ToolOutput, String> {
         if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
             let bg = container(cwd, command, plan)?;
-            return Ok(wait_container(bg, timeout_ms, stop));
+            return wait_container(bg, timeout_ms, stop);
         }
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
@@ -2134,10 +2136,7 @@ mod win {
         );
         let dir = super::plain_dir(&cwd.display().to_string());
         let env = crate::sandbox::windows::proxy_env(plan);
-        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(|err| {
-            crate::sandbox::mxc::mark_broken();
-            format!("{err}. Commands from now on run with the restricted token; run it again.")
-        })?;
+        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(container_off)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
         let proc = Arc::new(Mutex::new(proc));
@@ -2167,12 +2166,22 @@ mod win {
         })
     }
 
-    /// Run a container's command to its end, a stop or the timeout.
+    /// Turn containers off for the session after `err`, so the next command
+    /// runs with the restricted token and the gate asks for it again.
+    fn container_off(err: impl std::fmt::Display) -> String {
+        crate::sandbox::mxc::mark_broken();
+        format!("{err}. Commands from now on run with the restricted token; run it again.")
+    }
+
+    /// Run a container's command to its end, a stop or the timeout. A
+    /// PowerShell that dies starting up (some Windows builds refuse its DLLs
+    /// inside the container) never ran the command, so that is a container
+    /// that did not start.
     fn wait_container(
         mut bg: super::BgProc,
         timeout_ms: u64,
         stop: &dyn Fn() -> bool,
-    ) -> super::ToolOutput {
+    ) -> Result<super::ToolOutput, String> {
         let out_buf = Arc::new(Mutex::new(CapBuf::new()));
         let err_buf = Arc::new(Mutex::new(CapBuf::new()));
         let readers = [
@@ -2198,20 +2207,25 @@ mod win {
                 }
                 super::WaitPoll::Failed(err) => {
                     bg.kill_tree();
-                    return finish(&format!("wait failed: {err}"), &[], true);
+                    return Ok(finish(&format!("wait failed: {err}"), &[], true));
                 }
             }
         };
+        if matches!(kind, Kind::Exited(STATUS_DLL_INIT_FAILED)) {
+            return Err(container_off(
+                "the Windows process container could not start PowerShell (0xC0000142)",
+            ));
+        }
         let drained = super::drain_readers(&readers, stop, super::DRAIN_GRACE);
         let mut raw = super::merge_output(super::take_buf(&out_buf), super::take_buf(&err_buf));
         if !drained {
             raw.extend_from_slice(super::HELD_OPEN.as_bytes());
         }
-        match kind {
+        Ok(match kind {
             Kind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
             Kind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
             Kind::Killed => finish("killed", &raw, true),
-        }
+        })
     }
 
     /// `CreateProcessW`, or `CreateProcessAsUserW` with the sandbox's
