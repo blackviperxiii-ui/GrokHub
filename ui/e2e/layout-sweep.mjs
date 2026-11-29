@@ -55,6 +55,10 @@ export const DEFAULT_REQUIRED_VIEWS = [
   "team",
   "objectives",
   "command",
+  "skills",
+  "connectors",
+  "marketplace",
+  "mods",
 ];
 
 const WIDTHS = [];

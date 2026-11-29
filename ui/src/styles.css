@@ -10138,4 +10138,80 @@ fieldset.channel label {
   }
 }
 
+/* Order 0.064 Slice S3 (Make views): remove 880px page caps and adapt grids/panes via @container page. */
+.skills.page-shell,
+.connectors.page-shell,
+.marketplace.page-shell,
+.mods.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.skills.page-shell .card,
+.connectors.page-shell .card,
+.marketplace.page-shell .card,
+.mods.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.skills.page-shell pre,
+.connectors.page-shell pre,
+.marketplace.page-shell pre,
+.mods.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.marketplace.page-shell .marketplace-tabs,
+.skills.page-shell .switch,
+.connectors.page-shell .switch {
+  flex-wrap: wrap;
+}
+
+.mods.page-shell .mods-requested {
+  max-width: min(100%, 72ch);
+}
+
+.mods.page-shell .mods-summary {
+  max-width: min(100%, 72ch);
+}
+
+.mods.page-shell .mods-body {
+  grid-template-columns: clamp(200px, 20cqi, 320px) minmax(0, 1fr);
+  gap: var(--page-gap);
+}
+
+@container page (min-width: 960px) {
+  .skills.page-shell .rows,
+  .connectors.page-shell .rows,
+  .marketplace.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1400px) {
+  .mods.page-shell .mods-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (max-width: 720px) {
+  .mods.page-shell .mods-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
+
+  .mods.page-shell .mods-main {
+    overflow-y: visible;
+  }
+}
+
+
 

@@ -16,6 +16,7 @@ import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
 import { Github } from "./Github";
 import { Hooks } from "./Hooks";
+import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 export const DISCONNECT_DETAIL =
@@ -108,7 +109,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
   }
 
   return (
-    <section className="connectors" aria-label={PAGE_TITLE}>
+    <PageShell className="connectors" aria-label={PAGE_TITLE}>
       <PageHead title={PAGE_TITLE} />
       <div className="card-buttons">
         <button type="button" disabled={busy !== null || !rows?.length} onClick={() => void check()}>
@@ -244,6 +245,6 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       {!remote && <Github />}
       {!remote && <Channels />}
       {!remote && <Hooks />}
-    </section>
+    </PageShell>
   );
 }

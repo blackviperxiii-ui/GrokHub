@@ -23,6 +23,7 @@ import {
   StepLine,
   useInstall,
 } from "./ModsInstall";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
 
 export type ModsTab = ModList | "newFinds" | "installed";
@@ -218,7 +219,7 @@ export function Mods() {
   const subtitle = [SUBTITLE, view?.status].filter(Boolean).join(" ");
 
   return (
-    <section className="mods" aria-label="Mods">
+    <PageShell className="mods" aria-label="Mods">
       <PageHead title="Mods">{subtitle}</PageHead>
       {note && (
         <p className="note" role="status">
@@ -371,6 +372,6 @@ export function Mods() {
         </div>
       )}
       <InstallSheet install={install} />
-    </section>
+    </PageShell>
   );
 }
