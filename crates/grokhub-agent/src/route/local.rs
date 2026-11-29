@@ -48,6 +48,8 @@ pub const LOCAL_PREFIX: &str = "local:";
 pub const LOCAL_CTX_CAP: u64 = 4_096;
 
 static CTX_CAP: AtomicU64 = AtomicU64::new(LOCAL_CTX_CAP);
+/// GGUF training max from the last Ollama `/api/show` probe (0 = unknown).
+static OLLAMA_MODEL_MAX: AtomicU64 = AtomicU64::new(0);
 
 /// Live context cap for eligibility and registry metadata (at least [`LOCAL_CTX_CAP`]).
 pub fn ctx_cap() -> u64 {
@@ -57,6 +59,18 @@ pub fn ctx_cap() -> u64 {
 /// Raise (or reset) the on-device context cap after a hardware probe.
 pub fn set_ctx_cap(cap: u64) {
     CTX_CAP.store(cap.max(LOCAL_CTX_CAP), Ordering::SeqCst);
+}
+
+/// Training-max context from the last Ollama show probe, when known.
+pub fn ollama_model_max() -> Option<u64> {
+    match OLLAMA_MODEL_MAX.load(Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+fn set_ollama_model_max(max: u64) {
+    OLLAMA_MODEL_MAX.store(max, Ordering::SeqCst);
 }
 
 /// When an Ollama HTTP server is up, probe `/api/show` for the effective
@@ -86,12 +100,36 @@ pub fn apply_ollama_num_ctx(
         .or_else(|| os::parse_tags(&tags).into_iter().next())?;
     let body = post(&os::show_url(&root), &os::show_body(&name)).ok()?;
     let detected = os::show_context(&body, false)?;
+    let model_max = os::show_model_max(&body).unwrap_or(detected);
     let cap = os::capped(detected, ceiling);
     if cap == 0 {
         return None;
     }
+    set_ollama_model_max(model_max);
     set_ctx_cap(cap);
     Some(ctx_cap())
+}
+
+/// When `base` is Ollama, set `options.num_ctx` from the prompt size and the
+/// last show probe. Llama-server and other bases leave `body` alone.
+pub fn apply_ollama_request_num_ctx(
+    base: &str,
+    body: &mut Value,
+    prompt_tokens: u64,
+    reply_budget: u64,
+) -> Option<u64> {
+    let host = std::env::var("OLLAMA_HOST").ok();
+    let model_max = ollama_model_max().unwrap_or(0);
+    grokhub_core::ollama_show::apply_request_num_ctx(
+        base,
+        host.as_deref(),
+        body,
+        prompt_tokens,
+        reply_budget,
+        ctx_cap(),
+        model_max,
+        None,
+    )
 }
 
 /// Probe the default local Ollama root with a short-timeout agent and apply
@@ -1320,7 +1358,9 @@ mod ollama_ctx_tests {
         );
         assert_eq!(cap, Some(8192));
         assert_eq!(ctx_cap(), 8192);
+        assert_eq!(ollama_model_max(), Some(32_768));
         set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
     }
 
     #[test]
@@ -1335,6 +1375,68 @@ mod ollama_ctx_tests {
         );
         assert_eq!(cap, None);
         assert_eq!(ctx_cap(), LOCAL_CTX_CAP);
+    }
+
+    #[test]
+    fn request_num_ctx_ten_k_prompt_rounds_to_at_least_12288() {
+        use grokhub_core::ollama_show::request_num_ctx;
+        let n = request_num_ctx(10_000, 2_000, 4_096, 131_072, None);
+        assert!(n >= 12_288, "got {n}");
+        assert_eq!(n, 12_288);
+    }
+
+    #[test]
+    fn request_num_ctx_clamps_to_model_max_8192() {
+        use grokhub_core::ollama_show::request_num_ctx;
+        assert_eq!(request_num_ctx(10_000, 2_000, 4_096, 8_192, None), 8_192);
+    }
+
+    #[test]
+    fn ollama_base_body_gets_options_num_ctx() {
+        set_ctx_cap(4_096);
+        set_ollama_model_max(131_072);
+        let mut body = serde_json::json!({"model": "gemma4:e4b", "messages": []});
+        let n = apply_ollama_request_num_ctx("http://127.0.0.1:11434", &mut body, 10_000, 2_000);
+        assert_eq!(n, Some(12_288));
+        assert_eq!(body["options"]["num_ctx"], 12_288);
+        set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
+    }
+
+    #[test]
+    fn llama_server_base_body_stays_without_num_ctx() {
+        set_ctx_cap(4_096);
+        set_ollama_model_max(131_072);
+        let mut body = serde_json::json!({"model": "local", "messages": []});
+        let n = apply_ollama_request_num_ctx("http://127.0.0.1:8080", &mut body, 10_000, 2_000);
+        assert_eq!(n, None);
+        assert!(body.get("options").is_none());
+        set_ctx_cap(LOCAL_CTX_CAP);
+        set_ollama_model_max(0);
+    }
+
+    #[test]
+    fn hosted_route_body_sends_no_num_ctx() {
+        use crate::client::{ContentPart, InputItem, ResponsesRequest};
+        use crate::route::providers::{request_body, ProviderKind};
+        let req = ResponsesRequest {
+            model: "grok-4".into(),
+            effort: None,
+            input: vec![InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hello".into())],
+            }],
+            conversation_id: "c".into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let body = request_body(ProviderKind::OpenAiCompatible, "grok-4", None, &req, None);
+        assert!(
+            body.get("options").and_then(|o| o.get("num_ctx")).is_none(),
+            "hosted body must not carry options.num_ctx: {body}"
+        );
     }
 }
 

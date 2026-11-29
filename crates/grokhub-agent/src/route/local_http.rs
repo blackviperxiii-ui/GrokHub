@@ -179,6 +179,21 @@ impl HttpLocalRuntime {
         if let Some(lean) = lean {
             lean.apply(&mut body);
         }
+        // Ollama only: size options.num_ctx so the server does not keep a 4k
+        // default and drop the prompt. Llama-server bases are unchanged.
+        let prompt_tokens = messages
+            .iter()
+            .map(|m| {
+                crate::tokens::estimate_tokens(&m.role) + crate::tokens::estimate_tokens(&m.content)
+            })
+            .sum();
+        let reply = super::local_fit::reply_reserve(super::local::ctx_cap());
+        let _ = super::local::apply_ollama_request_num_ctx(
+            &self.base_url,
+            &mut body,
+            prompt_tokens,
+            reply,
+        );
         let sent = Self::agent()
             .post(&format!("{}/v1/chat/completions", self.base_url))
             .header("Authorization", &format!("Bearer {}", self.token))
@@ -572,6 +587,16 @@ impl LocalRuntime for HttpLocalRuntime {
         body["stream_options"] = json!({ "include_usage": true });
         self.effort(req.effort.as_deref()).apply(&mut body);
         super::local_repeat::apply_sample(&mut body, &self.sample_key());
+        // Ollama only: options.num_ctx from prompt + reply budget. Sidecar
+        // llama-server bases skip this.
+        let prompt_tokens = crate::compact::estimate_input_tokens(&req.input);
+        let reply = super::local_fit::reply_reserve(super::local::ctx_cap());
+        let _ = super::local::apply_ollama_request_num_ctx(
+            &self.base_url,
+            &mut body,
+            prompt_tokens,
+            reply,
+        );
         // llama-server reads `content` as a string. An assistant turn that
         // is only tool calls leaves it null, and the next completion is the
         // first request that carries that message.
