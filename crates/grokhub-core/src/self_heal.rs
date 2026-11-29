@@ -521,7 +521,9 @@ fn redact_absolute_paths(input: &str) -> String {
                 i += 1;
             }
             let span: String = chars[start..i].iter().collect();
-            if span.matches('/').count() >= 2 || span.starts_with("/home/") || span.starts_with("/Users/")
+            if span.matches('/').count() >= 2
+                || span.starts_with("/home/")
+                || span.starts_with("/Users/")
             {
                 out.push_str("[path]");
                 continue;
@@ -701,8 +703,12 @@ mod tests {
             fails: vec![],
             ran: vec![],
         };
-        let (attempts, outcome) =
-            run_playbook(ErrorCategory::LocalModel, &mut fake, 100, Some("/home/alice"));
+        let (attempts, outcome) = run_playbook(
+            ErrorCategory::LocalModel,
+            &mut fake,
+            100,
+            Some("/home/alice"),
+        );
         assert_eq!(outcome, HealOutcome::Healed);
         assert_eq!(fake.ran, vec![HealAction::RestartLocalModel]);
         assert_eq!(attempts.len(), 1);
@@ -715,8 +721,12 @@ mod tests {
             fails: playbook(ErrorCategory::LocalModel).to_vec(),
             ran: vec![],
         };
-        let (attempts, outcome) =
-            run_playbook(ErrorCategory::LocalModel, &mut fake, 100, Some("/home/alice"));
+        let (attempts, outcome) = run_playbook(
+            ErrorCategory::LocalModel,
+            &mut fake,
+            100,
+            Some("/home/alice"),
+        );
         assert_eq!(outcome, HealOutcome::NeedsDev);
         assert!(fake.ran.len() <= MAX_HEAL_TRIES as usize);
         assert!(attempts.len() <= MAX_HEAL_TRIES as usize);
@@ -756,7 +766,11 @@ mod tests {
             fails: vec![],
             ran: vec![],
         };
-        let first = ingest(sample_input(ErrorCategory::Ui, "pane died"), &mut store, &mut fake);
+        let first = ingest(
+            sample_input(ErrorCategory::Ui, "pane died"),
+            &mut store,
+            &mut fake,
+        );
         let second = ingest(
             sample_input(ErrorCategory::Ui, "pane died"),
             &mut store,
