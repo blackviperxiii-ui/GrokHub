@@ -34,6 +34,7 @@ mod eval;
 mod events;
 mod file_checkpoint;
 mod gate;
+pub mod grounding;
 pub mod harness;
 mod held;
 mod hooks;

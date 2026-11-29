@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use grokhub_core::local_governor::Level;
 use grokhub_core::local_skills::TaskKind;
+use grokhub_core::model_registry::profile::ModelProfile;
 use grokhub_core::model_registry::{CatalogSource, Listing, ModelMeta, Prices, SourceKind};
 
 use super::ladder::PREPARE_HARD;
@@ -471,6 +472,102 @@ fn config_dir() -> Option<PathBuf> {
 
 pub fn is_local(id: &str) -> bool {
     id.trim().starts_with(LOCAL_PREFIX)
+}
+
+/// Minimum parameter count (billions) for unattended local execution of a
+/// `needs: deep-tools` heavy skill without user confirmation.
+pub const HEAVY_SKILL_MIN_PARAMS_B: f64 = 30.0;
+
+/// True when `id` names an on-device model (either `local:*` or listed from
+/// `SourceKind::Local`).
+pub fn is_local_model(reg: &grokhub_core::model_registry::Registry, id: &str) -> bool {
+    is_local(id)
+        || reg
+            .get(id)
+            .is_some_and(|r| r.sources.contains(&SourceKind::Local))
+}
+
+/// Extract parameter size in billions from a local model id (`gpt-oss:20b` -> 20.0,
+/// `qwen3-coder:30b` -> 30.0).
+pub fn model_params_b(id: &str) -> Option<f64> {
+    grokhub_core::local_model_news::params_b(id.trim())
+}
+
+/// True when the profile/listing reports native tool calling support.
+pub fn native_tool_support(profile: Option<&ModelProfile>, meta: Option<&ModelMeta>) -> bool {
+    match profile {
+        Some(p) => p.runtime.tool_adapter == "native",
+        None => meta.and_then(|m| m.tool_calling) != Some(false),
+    }
+}
+
+/// Rank tuple for choosing the strongest local model for heavy skills:
+/// `(native_tool_support, params_in_tenths_of_B, context_length)`.
+pub fn local_capability_rank(
+    id: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> (u8, u64, u64) {
+    let native = u8::from(native_tool_support(profile, meta));
+    let params_tenths = model_params_b(id).map_or(0, |b| (b * 10.0).round() as u64);
+    let ctx = profile
+        .and_then(|p| p.metadata.context_length)
+        .or_else(|| meta.and_then(|m| m.context_length))
+        .unwrap_or(0);
+    (native, params_tenths, ctx)
+}
+
+/// Heavy-skill capability bar checked in one place: >= 30B params and native tool adapter.
+pub fn meets_heavy_skill_bar(
+    id: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> bool {
+    model_params_b(id).is_some_and(|b| b >= HEAVY_SKILL_MIN_PARAMS_B)
+        && native_tool_support(profile, meta)
+}
+
+/// Pick the strongest local candidate by capability (`native_tool_support`,
+/// parameter size, context length).
+pub fn best_local_for_heavy<'a>(
+    candidates: &[&'a str],
+    profiles: &std::collections::BTreeMap<String, ModelProfile>,
+    reg: &grokhub_core::model_registry::Registry,
+) -> Option<&'a str> {
+    candidates.iter().copied().max_by(|a, b| {
+        let pa = profiles.get(*a);
+        let ma = reg.get(a).map(|r| &r.meta);
+        let pb = profiles.get(*b);
+        let mb = reg.get(b).map(|r| &r.meta);
+        local_capability_rank(a, pa, ma)
+            .cmp(&local_capability_rank(b, pb, mb))
+            .then_with(|| b.cmp(a))
+    })
+}
+
+/// Plain reason shown when the strongest installed local model is below the
+/// heavy-skill bar. Contains only local model info (never a cloud model id).
+pub fn heavy_skill_confirm_reason(
+    best_local: &str,
+    profile: Option<&ModelProfile>,
+    meta: Option<&ModelMeta>,
+) -> String {
+    let display = best_local.strip_prefix(LOCAL_PREFIX).unwrap_or(best_local);
+    let native = native_tool_support(profile, meta);
+    match (model_params_b(best_local), native) {
+        (Some(p), true) => format!(
+            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills."
+        ),
+        (Some(p), false) => format!(
+            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills."
+        ),
+        (None, true) => format!(
+            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills."
+        ),
+        (None, false) => format!(
+            "Best local model {display} lacks native tool calling for heavy skills."
+        ),
+    }
 }
 
 /// What the downshift ladder looks at.

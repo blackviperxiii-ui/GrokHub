@@ -9761,3 +9761,22 @@ fieldset.channel label {
   justify-items: start;
   margin: 8px 0 0;
 }
+
+/* Grounding citation check banner shown on assistant replies with unverified paths. */
+.unverified-banner {
+  margin-bottom: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--amber-wash);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.unverified-banner strong {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+

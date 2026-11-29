@@ -248,6 +248,22 @@ export type ChatEvent =
       confidence: string;
       recovery: string;
       toolRanNotVerified: boolean;
+    }
+  /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
+  | {
+      kind: "unverified";
+      paths: string[];
+      replacedText?: string;
+    }
+  /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
+  | {
+      kind: "heavySkillConfirm";
+      id: string;
+      skill: string;
+      bestLocal: string;
+      reason: string;
+      cloudModel?: string | null;
+      prompt: string;
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -440,6 +456,20 @@ export function sendChat(
     attachments,
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
+  });
+}
+
+export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
+
+export function answerHeavySkillConfirm(
+  conversationId: string,
+  choice: HeavySkillConfirmChoice,
+  cloudModel?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>("answer_heavy_skill_confirm", {
+    conversationId,
+    choice,
+    cloudModel: cloudModel ?? null,
   });
 }
 
@@ -847,6 +877,7 @@ export type LineRole = "user" | "assistant" | "tools" | "thought";
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  unverified?: string[];
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */

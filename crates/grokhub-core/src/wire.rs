@@ -218,6 +218,13 @@ pub enum AcpEvent {
     /// Steers the run never read: sent after its last steer check, or left
     /// from a run that already ended. The host sends each as its own turn.
     Unsteered(Vec<String>),
+    /// Grounding check on the final reply: cites repo paths that could not be verified
+    /// (missing file, line past EOF, or never read in the turn). When `replaced_text`
+    /// is set (heavy skill ungrounded guard), the bubble text should be replaced by it.
+    Unverified {
+        paths: Vec<String>,
+        replaced_text: Option<String>,
+    },
     Done {
         stop_reason: String,
     },

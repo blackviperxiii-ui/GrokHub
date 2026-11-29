@@ -613,6 +613,8 @@ pub struct RouteInput<'a> {
     pub voice_reply: Option<voice_route::ReplyPref>,
     /// Code tab "Local models only and nonstop coding" is enabled for this project.
     pub code_local_only: bool,
+    /// Run invokes a `needs: deep-tools` heavy skill (needs strong local model or confirmation).
+    pub heavy_skill: bool,
     /// Warm coding turns try local first and escalate to frontier if verification fails.
     pub local_coding_first: bool,
     /// User-benched models/providers to exclude from routing.
@@ -649,6 +651,9 @@ pub struct Route {
     pub base: Option<String>,
     /// A premium route this call wanted but you haven't approved: the cabin asks once.
     pub premium_ask: Option<String>,
+    /// When set, a heavy skill under local-only matched a weak local model and
+    /// needs user confirmation before making the first model call.
+    pub needs_confirm: Option<String>,
 }
 
 /// Pure and deterministic. R1 sends its effort for listed classes; R2a sends
@@ -1584,22 +1589,31 @@ impl Router {
             hard_tool: false,
             ..input.local.clone()
         };
+        let code_local_fit = policy::Fit {
+            ctx_tokens: 0,
+            needs_image: false,
+            ..fit
+        };
         let code_local_id = reg.models.keys().map(String::as_str).find(|id| {
             !input.user_bench.matches_model(id)
                 && local::admits(&code_local_gate, id, input.class, input.ctx_tokens)
-                && policy::fits(
-                    reg,
-                    profiles,
-                    id,
-                    policy::Fit {
-                        ctx_tokens: 0,
-                        needs_image: false,
-                        ..fit
-                    },
-                    &input.spend,
-                    now_ms,
-                )
+                && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
+        let heavy_local_candidates: Vec<&str> = if input.code_local_only && input.heavy_skill {
+            let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
+            reg.models
+                .keys()
+                .map(String::as_str)
+                .filter(|id| {
+                    elig_ok
+                        && !input.user_bench.matches_model(id)
+                        && local::is_local_model(reg, id)
+                        && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Failover PR 5, the warm-local rule (corrected 2026-11-07): a model
         // already loaded on the device takes a less challenging turn by
         // default — no cloud spend, no cold start — unless the turn is
@@ -1635,6 +1649,7 @@ impl Router {
         } else {
             None
         };
+        let mut needs_confirm: Option<String> = None;
         let chosen = if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
@@ -1650,9 +1665,27 @@ impl Router {
         } else if input.code_local_only {
             // Code tab "Local models only and nonstop coding": route strictly to
             // local models and never escalate to a frontier model.
-            match code_local_id {
+            let picked = if input.heavy_skill {
+                local::best_local_for_heavy(&heavy_local_candidates, profiles, reg)
+                    .or(code_local_id)
+            } else {
+                code_local_id
+            };
+            match picked {
                 Some(id) => {
-                    rules.push("code:local_only".into());
+                    if input.heavy_skill {
+                        let profile = profiles.get(id);
+                        let meta = reg.get(id).map(|r| &r.meta);
+                        if local::meets_heavy_skill_bar(id, profile, meta) {
+                            rules.push("code:local_only:heavy".into());
+                        } else {
+                            rules.push("code:local_only:heavy_confirm".into());
+                            needs_confirm =
+                                Some(local::heavy_skill_confirm_reason(id, profile, meta));
+                        }
+                    } else {
+                        rules.push("code:local_only".into());
+                    }
                     ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -1897,19 +1930,26 @@ impl Router {
         };
         // Offline only (LU-13): whatever branch picked a cloud model (verify
         // escalate, no keys, cloud down, hard work), nothing goes to the cloud.
-        let chosen =
-            if input.local.offline_switch && !chosen.no_route && !local::is_local(&chosen.model) {
-                rules.push("offline:switch".into());
-                ModelPick {
-                    model: input.current_model.trim().to_string(),
-                    no_route: true,
-                    replaced: None,
-                }
-            } else {
-                chosen
-            };
+        let chosen = if input.local.offline_switch
+            && !chosen.no_route
+            && !local::is_local(&chosen.model)
+            && !local::is_local_model(reg, &chosen.model)
+        {
+            rules.push("offline:switch".into());
+            ModelPick {
+                model: input.current_model.trim().to_string(),
+                no_route: true,
+                replaced: None,
+            }
+        } else {
+            chosen
+        };
         let provider = match split_provider_model(&chosen.model) {
-            _ if local::is_local(&chosen.model) && !chosen.no_route => local::PROVIDER_LOCAL,
+            _ if (local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model))
+                && !chosen.no_route =>
+            {
+                local::PROVIDER_LOCAL
+            }
             Some((p, _)) if !chosen.no_route && policy::is_new_provider(reg, &chosen.model) => p,
             _ => provider,
         };
@@ -2119,6 +2159,7 @@ impl Router {
             cost_class,
             base,
             premium_ask,
+            needs_confirm,
         }
     }
 }

@@ -1383,6 +1383,45 @@ async fn chat_turn(
         &state.config_dir,
         own_folder.as_deref(),
     );
+    if coding {
+        let work = own_folder
+            .clone()
+            .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
+        if let Some(pf) = grokhub_agent::route::live::heavy_skill_preflight(
+            &state.config_dir,
+            &conversation_id,
+            &work,
+            &text,
+        ) {
+            let confirm_ev = agent::UiEvent::HeavySkillConfirm {
+                id: format!("heavy-{}", grokhub_core::now_ms()),
+                skill: pf.skill,
+                best_local: pf.best_local,
+                reason: pf.reason,
+                cloud_model: pf.cloud_model,
+                prompt: asked.clone(),
+            };
+            inbox::note(&conversation_id, &confirm_ev);
+            let _ = app.emit(
+                CHAT_EVENT,
+                ChatEvent {
+                    conversation_id: &conversation_id,
+                    event: &confirm_ev,
+                },
+            );
+            let stop = "needs_confirm".to_string();
+            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            inbox::note(&conversation_id, &done_ev);
+            let _ = app.emit(
+                CHAT_EVENT,
+                ChatEvent {
+                    conversation_id: &conversation_id,
+                    event: &done_ev,
+                },
+            );
+            return Ok(stop);
+        }
+    }
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
     let scratch = grokhub_agent::scratch::is_scratch(&conversation_id);
@@ -1488,6 +1527,7 @@ async fn chat_turn(
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, grokhub_core::now_ms());
     }
     if coding {
+        let _ = grokhub_agent::code_panel::take_heavy_override(&ended_chat);
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
@@ -1496,6 +1536,39 @@ async fn chat_turn(
         code_keep::record(&ended_dir, &ended_chat, why);
     }
     stop
+}
+
+#[tauri::command]
+fn answer_heavy_skill_confirm(
+    conversation_id: String,
+    choice: String,
+    cloud_model: Option<String>,
+) -> Result<bool, String> {
+    match choice.trim() {
+        "local_anyway" => {
+            grokhub_agent::code_panel::set_heavy_override(
+                &conversation_id,
+                grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway,
+            );
+            Ok(true)
+        }
+        "cloud_once" => {
+            let model = cloud_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| "cloud model is required for cloud_once".to_string())?;
+            grokhub_agent::code_panel::set_heavy_override(
+                &conversation_id,
+                grokhub_agent::code_panel::HeavySkillOverride::CloudOnce(model),
+            );
+            Ok(true)
+        }
+        "pick_model" | "cancel" => {
+            let _ = grokhub_agent::code_panel::take_heavy_override(&conversation_id);
+            Ok(false)
+        }
+        other => Err(format!("unknown heavy skill confirm choice: {other}")),
+    }
 }
 
 /// A chat that paused because no model in your plan answered, once one is
@@ -10218,6 +10291,7 @@ pub fn run() {
             code_panel_cmd::code_panel_settings_save,
             code_panel_cmd::code_panel_backups,
             code_panel_cmd::code_panel_backup_restore,
+            answer_heavy_skill_confirm,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_boards,

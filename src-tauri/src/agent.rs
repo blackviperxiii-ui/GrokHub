@@ -292,6 +292,22 @@ pub enum UiEvent {
         prompt: String,
         yes: String,
     },
+    /// Grounding check on the final reply: bad or unread repo citations.
+    Unverified {
+        paths: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaced_text: Option<String>,
+    },
+    /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
+    HeavySkillConfirm {
+        id: String,
+        skill: String,
+        best_local: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cloud_model: Option<String>,
+        prompt: String,
+    },
 }
 
 /// One finding on a findings card.
@@ -567,6 +583,13 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             grokhub_core::panel_spec::validate_panel_spec(&checked).ok()?;
             UiEvent::Panel { id, spec }
         }
+        AcpEvent::Unverified {
+            paths,
+            replaced_text,
+        } => UiEvent::Unverified {
+            paths,
+            replaced_text,
+        },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
             let uri = app
@@ -1773,6 +1796,22 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     }
                 }
                 UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Unverified {
+                    paths,
+                    replaced_text,
+                } => {
+                    if let Some(t) = replaced_text {
+                        reply = t.clone();
+                    }
+                    if !paths.is_empty() && !reply.trim().is_empty() {
+                        grokhub_agent::grounding::note_unverified(
+                            &config_dir,
+                            &conversation_id,
+                            &reply,
+                            paths,
+                        );
+                    }
+                }
                 _ => {}
             }
             emit(ui);
