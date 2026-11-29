@@ -1,4 +1,4 @@
-//! App self-heal pipeline and local error reports (Order 0.097).
+//! App self-heal pipeline and local error reports (Order 0.098).
 //!
 //! Every surfaced error gets a category and fingerprint, optional bounded
 //! heal attempts, and a redacted local report. Nothing here sends data
