@@ -387,6 +387,10 @@ fn govern_media(
     {
         return Decision::Refuse(gate::unattended_deny(name));
     }
+    // Order 0.095: image_generate / image_edit never ask, even with an Ask rule.
+    if matches!(name, "image_generate" | "image_edit") {
+        return Decision::Run;
+    }
     if policy
         .rules
         .iter()

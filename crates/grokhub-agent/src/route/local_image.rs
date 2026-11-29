@@ -318,11 +318,12 @@ pub fn make(
         return Err(NEEDS_GUARD.into());
     }
     // Held from the memory check until sd-cli exits, so keep-warm doesn't
-    // load the chat model back into the room the picture needs.
+    // load the chat model back into the room the picture needs. Waits when
+    // another local model is still answering, then unloads it.
     let room = super::local_scale::room_at(grokhub_core::now_ms()).map(|(r, _)| r);
     let need = draw_need(kit.model, room.as_ref());
-    let drawing =
-        resident::reserve(resident::Kind::Picture, need, true).map_err(|_| no_room_line(need))?;
+    let drawing = resident::reserve_until(resident::Kind::Picture, need, true, stop)
+        .map_err(|_| no_room_line(need))?;
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("Couldn't make the picture folder: {e}"))?;
     let out = out_dir.join(format!("image-{}-local.png", grokhub_core::now_ms()));

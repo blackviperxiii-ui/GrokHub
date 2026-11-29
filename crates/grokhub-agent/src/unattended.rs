@@ -385,7 +385,9 @@ mod tests {
         );
         assert!(seen.contains(&unattended_deny("screenshot")), "{seen}");
         assert!(seen.contains(&unattended_deny("web_fetch")), "{seen}");
-        assert!(seen.contains(&unattended_deny("image_generate")), "{seen}");
+        // Order 0.095: image tools refuse when the turn did not ask for a picture
+        // (they no longer hit the unattended Ask deny).
+        assert!(seen.contains(crate::run::IMAGE_NOT_ASKED), "{seen}");
         assert!(
             seen.contains("docs__lookup")
                 && (seen.contains("unknown tool") || seen.contains("deny rule")),
