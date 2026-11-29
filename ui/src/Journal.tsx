@@ -10,6 +10,7 @@ import {
   type JournalQuestion,
 } from "./api";
 import { newConversationId } from "./Chat";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 export const JOURNAL_EMPTY =
@@ -81,7 +82,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
   }
 
   return (
-    <section className="journal" aria-label="Journal">
+    <PageShell className="journal" aria-label="Journal">
       <PageHead title="Journal" />
       <form className="journal-add" onSubmit={(e) => void add(e)}>
         <label>
@@ -204,6 +205,6 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
           </ul>
         </details>
       )}
-    </section>
+    </PageShell>
   );
 }

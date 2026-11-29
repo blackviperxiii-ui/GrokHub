@@ -44,22 +44,7 @@ export const NAV_VIEWS = [
   { id: "settings", label: "Settings" },
 ];
 
-export const DEFAULT_REQUIRED_VIEWS = [
-  "home",
-  "chat",
-  "code",
-  "library",
-  "workboard",
-  "automations",
-  "agents",
-  "team",
-  "objectives",
-  "command",
-  "skills",
-  "connectors",
-  "marketplace",
-  "mods",
-];
+export const DEFAULT_REQUIRED_VIEWS = NAV_VIEWS.map((v) => v.id);
 
 const WIDTHS = [];
 for (let w = 640; w <= 5120; w += 160) WIDTHS.push(w);

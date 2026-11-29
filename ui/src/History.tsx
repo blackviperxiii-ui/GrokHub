@@ -28,6 +28,7 @@ import {
 import { isCodeSession } from "./CodeProjects";
 import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
+import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useDismiss, useNote } from "./ui";
 
 /** Project sessions live in the Code Editor Projects tab, not here. */
@@ -449,7 +450,7 @@ export function History({
     r.source === "cli" ? "Grok CLI" : "Older chat";
 
   return (
-    <section className="history" aria-label="History">
+    <PageShell className="history" aria-label="History">
       <PageHead title="History" />
       <div className="history-head">
         <input
@@ -602,6 +603,6 @@ export function History({
           </ul>
         </section>
       )}
-    </section>
+    </PageShell>
   );
 }

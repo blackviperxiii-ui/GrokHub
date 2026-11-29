@@ -10213,5 +10213,109 @@ fieldset.channel label {
   }
 }
 
+/* Order 0.064 Slice S4 (You + PC + Settings): remove remaining 880px page caps and adapt via @container page. */
+.memory.page-shell,
+.pulse.page-shell,
+.journal.page-shell,
+.meetings.page-shell,
+.history.page-shell,
+.devices.page-shell,
+.fleet.page-shell,
+.updates-page.page-shell,
+.settings.page-shell,
+.settings-page.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.pulse.page-shell .rows.feed,
+.pulse.page-shell .idea-group {
+  max-width: none;
+  margin: 0;
+}
+
+.settings-page.page-shell {
+  overflow: hidden;
+  height: 100%;
+}
+
+.settings-page.page-shell .settings-head {
+  max-width: none;
+}
+
+.memory.page-shell .card,
+.pulse.page-shell .card,
+.journal.page-shell .card,
+.meetings.page-shell .card,
+.history.page-shell .card,
+.devices.page-shell .card,
+.fleet.page-shell .card,
+.updates-page.page-shell .card,
+.settings-page.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.memory.page-shell .memory-view-tabs,
+.pulse.page-shell .pulse-head,
+.pulse.page-shell .switch,
+.history.page-shell .history-head {
+  flex-wrap: wrap;
+}
+
+.pulse.page-shell .day-end {
+  grid-column: 1 / -1;
+}
+
+.pulse.page-shell .feed-body,
+.journal.page-shell .note,
+.meetings.page-shell .note {
+  max-width: min(100%, 72ch);
+}
+
+.memory.page-shell pre,
+.pulse.page-shell pre,
+.journal.page-shell pre,
+.meetings.page-shell pre,
+.history.page-shell pre,
+.devices.page-shell pre,
+.updates-page.page-shell pre,
+.settings-page.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@container page (min-width: 960px) {
+  .memory.page-shell .rows,
+  .journal.page-shell .rows,
+  .meetings.page-shell .rows,
+  .history.page-shell .rows,
+  .devices.page-shell .rows,
+  .fleet.page-shell .rows,
+  .updates-page.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1080px) {
+  .pulse.page-shell .rows.feed,
+  .pulse.page-shell .idea-rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (max-width: 720px) {
+  .settings-page.page-shell .settings-side {
+    display: none;
+  }
+}
+
+
 
 
