@@ -557,6 +557,20 @@ const EMPTY_MODEL_LIBRARY = {
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
 };
 
+const LIBRARY_GAMES = {
+  steamFound: true,
+  games: [
+    { appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 1732500000, playtimeMin: 5160 },
+    { appId: 10202, name: "Hollow Peak", installed: true, lastPlayed: 1732400000, playtimeMin: 1840 },
+    { appId: 10303, name: "Starfall Ops", installed: true, lastPlayed: 1732300000, playtimeMin: 920 },
+    { appId: 10404, name: "Iron Tide", installed: true, lastPlayed: 1732200000, playtimeMin: 640 },
+    { appId: 10505, name: "Glass Orbit", installed: false, lastPlayed: 1732100000, playtimeMin: 310 },
+    { appId: 10606, name: "Dustline", installed: true, lastPlayed: 1732000000, playtimeMin: 480 },
+    { appId: 10707, name: "Night Vault", installed: false, lastPlayed: 0, playtimeMin: 0 },
+    { appId: 10808, name: "Echo Front", installed: true, lastPlayed: 1731900000, playtimeMin: 215 },
+  ],
+};
+
 /** Browser init script: installs `__TAURI_INTERNALS__` for one theme. */
 export function initScript(theme = "ops-dark") {
   const payload = JSON.stringify({
@@ -602,6 +616,7 @@ export function initScript(theme = "ops-dark") {
     codeDeploy: EMPTY_CODE_DEPLOY,
     codeSecrets: EMPTY_CODE_SECRETS,
     modelLibrary: EMPTY_MODEL_LIBRARY,
+    library: LIBRARY_GAMES,
     codeRepo: EMPTY_CODE_REPO,
     codeProjects: EMPTY_CODE_PROJECTS,
     codeTestPlan: EMPTY_CODE_TEST_PLAN,
@@ -709,6 +724,8 @@ export function initScript(theme = "ops-dark") {
           return { on: false, ping: false, note: "" };
         case "companion_note":
           return { game: "Hades", note: "" };
+        case "companion_frame":
+          return { note: "", news: [], guidesUrl: null };
         case "companion_set_note":
           return "";
         case "get_living_wall":
@@ -1126,8 +1143,33 @@ export function initScript(theme = "ops-dark") {
           };
         case "get_memory_files":
           return fix.memoryFiles;
+        case "get_library":
+          return fix.library;
+        case "library_cover":
+          return null;
         case "get_battlenet":
           return { found: false, games: [] };
+        case "list_chat_artifacts":
+          return [
+            {
+              id: "art-1",
+              kind: "link",
+              name: "Setup guide",
+              path: "https://example.com/guide",
+              chatId: "shot-chat",
+              chatTitle: "Hangout",
+              created: 1732500000,
+            },
+            {
+              id: "art-2",
+              kind: "file",
+              name: "notes.md",
+              path: "/work/demo/notes.md",
+              chatId: "shot-chat-2",
+              chatTitle: "Fan curve",
+              created: 1732400000,
+            },
+          ];
         case "get_imagine":
           return { tiles: [], ready: true, account: null, canSignIn: false };
         case "imagine_cancel":

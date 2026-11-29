@@ -3071,7 +3071,7 @@ export function Chat({
   // no companion dock. A paired browser keeps the dock layout.
   if (!remote && settings?.chatObjectives && left !== undefined) {
     return (
-      <div className="chat-frame chat-first">
+      <div className="page-shell chat-frame chat-first" data-layout-shell="true">
         {leftWide && left}
         {lane}
         {sideWide && snapshot}
@@ -3082,7 +3082,7 @@ export function Chat({
   // under it from SIDE_MIN_WIDTH (slides 02 and 20).
   const cards = side !== undefined && sideWide;
   return (
-    <div className="chat-frame">
+    <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
       {(nyx || cards) && (
         <div className="chat-side">
