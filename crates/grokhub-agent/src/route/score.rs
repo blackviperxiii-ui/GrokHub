@@ -234,10 +234,10 @@ fn quality(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
             w[4] = 2.0;
         }
     }
-    if is_code_lane(ctx.lane) {
-        w[1] = 2.0;
-        w[3] = w[3].max(1.5);
-    }
+    // Local-only OFF: lean the axis the job type actually wants so the
+    // best online card for chat / image / code / flagship work wins,
+    // not a default or a strong card on the wrong axis.
+    apply_job_weights(&mut w, ctx.lane);
     let vals = [
         caps.chat,
         caps.code,
@@ -281,6 +281,23 @@ fn quality(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
     q.min(ceiling).clamp(0.0, 1.0)
 }
 
+/// Boost the capability axis the lane's job type cares about.
+fn apply_job_weights(w: &mut [f64; 7], lane: &str) {
+    if is_chat_lane(lane) {
+        w[0] = 2.0;
+        if lane == "chat:reason" {
+            w[3] = w[3].max(2.0);
+        }
+    } else if is_code_lane(lane) {
+        w[1] = 2.0;
+        w[3] = w[3].max(1.5);
+    } else if is_flagship_lane(lane) {
+        // Plan, design, diagnose, hard prepare: deepest reasoner first.
+        w[3] = w[3].max(2.5);
+        w[1] = w[1].max(1.2);
+    }
+}
+
 /// Plan, design, a multi-file change, debugging, math and the other lanes
 /// the table serves for quality ([`SpeedQuality::Quality`]).
 fn hard_lane(lane: &str) -> bool {
@@ -299,10 +316,18 @@ fn ladder_size(ctx: &ScoreCtx<'_>) -> Option<TaskSize> {
     })
 }
 
+fn is_chat_lane(lane: &str) -> bool {
+    lane.starts_with("chat:")
+}
+
 fn is_code_lane(lane: &str) -> bool {
-    lane.starts_with("code:")
-        || lane.starts_with("repair:")
-        || matches!(lane, "plan" | "design" | "debug")
+    lane.starts_with("code:") || lane == "debug"
+}
+
+/// Plan, design, host repair, hard prepare — quality ranking wants the
+/// strongest reasoner, not the best coding mid.
+fn is_flagship_lane(lane: &str) -> bool {
+    lane.starts_with("repair:") || matches!(lane, "plan" | "design" | "prepare:hard")
 }
 
 /// Speed: the card's tokens-per-second (a prior until measurement
@@ -1049,6 +1074,134 @@ mod tests {
             q_strong > q_weak,
             "strong code card {q_strong} must outrank weak {q_weak}"
         );
+    }
+
+    /// Two online cards, same price; `strong_axis` / `weak_axis` set the
+    /// capability that should decide the lane (chat / code / vision / reasoning).
+    fn two_online(
+        strong_id: &str,
+        weak_id: &str,
+        set: impl Fn(&mut ModelRecord, &mut ModelRecord),
+    ) -> Registry {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let mut weak = rec(weak_id, &[SourceKind::OpenAiCompatible]);
+        let mut strong = rec(strong_id, &[SourceKind::OpenAiCompatible]);
+        let prices = Prices {
+            prompt: Some(1_000),
+            completion: Some(5_000),
+            ..Prices::default()
+        };
+        weak.meta.prices = prices.clone();
+        strong.meta.prices = prices;
+        set(&mut strong, &mut weak);
+        for r in [weak, strong] {
+            reg.models.insert(r.meta.id.clone(), r);
+        }
+        reg
+    }
+
+    fn ranks_first(
+        lane: &str,
+        size: TaskSize,
+        vision: bool,
+        reg: &Registry,
+        weak_id: &str,
+        want: &str,
+    ) {
+        let quota = QuotaLedger::default();
+        let mut c = ctx(&quota, Some(size));
+        c.lane = lane;
+        if let Some(est) = c.size.as_mut() {
+            est.needs.vision = vision;
+        }
+        // Weak first so a no-op reorder would fail the assertion.
+        let ids = vec![weak_id.to_string(), want.to_string()];
+        let mut rules = Vec::new();
+        let out = order(ids, reg, &RoutingTable::default(), &c, true, &mut rules);
+        assert_eq!(
+            out.first().map(String::as_str),
+            Some(want),
+            "lane {lane} must pick {want}, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn chat_lane_ranks_the_stronger_chat_card() {
+        // Local-only OFF: everyday chat picks the best chat card, not a
+        // coding mid that scores higher on code alone.
+        let reg = two_online(
+            "openrouter/vendor/strong-chat",
+            "openrouter/vendor/weak-chat",
+            |strong, weak| {
+                strong.meta.card.caps.chat = Some(95);
+                strong.meta.card.caps.code = Some(40);
+                weak.meta.card.caps.chat = Some(45);
+                weak.meta.card.caps.code = Some(90);
+            },
+        );
+        ranks_first(
+            "chat:default",
+            TaskSize::Medium,
+            false,
+            &reg,
+            "openrouter/vendor/weak-chat",
+            "openrouter/vendor/strong-chat",
+        );
+    }
+
+    #[test]
+    fn image_job_ranks_the_stronger_vision_card() {
+        // Local-only OFF: a turn that needs an image picks the best vision
+        // card across providers, not the stronger chat/code card.
+        let reg = two_online(
+            "openrouter/vendor/strong-vision",
+            "openrouter/vendor/weak-vision",
+            |strong, weak| {
+                strong.meta.card.caps.vision = Some(95);
+                strong.meta.card.caps.chat = Some(40);
+                strong.meta.card.caps.code = Some(40);
+                weak.meta.card.caps.vision = Some(20);
+                weak.meta.card.caps.chat = Some(90);
+                weak.meta.card.caps.code = Some(90);
+            },
+        );
+        ranks_first(
+            "chat:default",
+            TaskSize::Medium,
+            true,
+            &reg,
+            "openrouter/vendor/weak-vision",
+            "openrouter/vendor/strong-vision",
+        );
+    }
+
+    #[test]
+    fn flagship_lane_ranks_the_stronger_reasoner() {
+        // Local-only OFF: plan / design / repair pick the deepest reasoner,
+        // not a high-code mid that would win a code lane.
+        let reg = two_online(
+            "openrouter/vendor/strong-reason",
+            "openrouter/vendor/weak-reason",
+            |strong, weak| {
+                strong.meta.card.caps.reasoning = Some(95);
+                strong.meta.card.caps.code = Some(40);
+                strong.meta.card.caps.chat = Some(50);
+                weak.meta.card.caps.reasoning = Some(45);
+                weak.meta.card.caps.code = Some(92);
+                weak.meta.card.caps.chat = Some(80);
+            },
+        );
+        for lane in ["plan", "design", "repair:diagnose", "prepare:hard"] {
+            ranks_first(
+                lane,
+                TaskSize::Medium,
+                false,
+                &reg,
+                "openrouter/vendor/weak-reason",
+                "openrouter/vendor/strong-reason",
+            );
+        }
     }
 
     #[test]
