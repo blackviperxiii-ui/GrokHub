@@ -62,6 +62,7 @@ import { ChatArchive } from "./ChatArchive";
 import { MemoryRetention } from "./MemoryRetention";
 import { WorkboardTidy } from "./WorkboardTidy";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
+import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 
 export const DESKTOP_NOTE =
@@ -228,7 +229,7 @@ export function Settings({
   }
 
   if (!settings) {
-    return <section className="settings">{note?.text ?? "Loading settings…"}</section>;
+    return <PageShell className="settings">{note?.text ?? "Loading settings…"}</PageShell>;
   }
 
   if (caps.remote) return <RemoteSettings settings={settings} />;
@@ -244,7 +245,7 @@ export function Settings({
   const category = categoryOf(section);
 
   return (
-    <div className="settings-page" ref={page}>
+    <div className="page-shell settings-page" data-layout-shell="true" ref={page}>
       <header className="settings-top">
         {onClose && (
           <button type="button" className="settings-back" onClick={onClose}>

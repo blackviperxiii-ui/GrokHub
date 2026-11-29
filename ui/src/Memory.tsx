@@ -33,6 +33,7 @@ import { PRODUCT_NAME } from "./brand";
 import { MemoryMap } from "./MemoryMap";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
+import { PageShell } from "./LayoutPrimitives";
 import { inShell } from "./transport";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
@@ -355,7 +356,7 @@ export function Memory() {
   }
 
   if (!notes) {
-    return <section className="memory">{note?.text ?? "Loading…"}</section>;
+    return <PageShell className="memory">{note?.text ?? "Loading…"}</PageShell>;
   }
 
   const editor = (scope: Scope, title: string, path: string) => (
@@ -478,7 +479,7 @@ export function Memory() {
   );
 
   return (
-    <section className="memory" aria-label="Personal">
+    <PageShell className="memory" aria-label="Personal">
       <PageHead title="Personal">
         What {PRODUCT_NAME} knows about you, and where it learned it. It all stays on this computer.
       </PageHead>
@@ -773,6 +774,6 @@ export function Memory() {
           )}
         </details>
       </section>
-    </section>
+    </PageShell>
   );
 }

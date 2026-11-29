@@ -8,6 +8,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { Toggle } from "./Toggle";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 export const MEETINGS_EMPTY =
@@ -217,7 +218,7 @@ export function Meetings() {
   }
 
   return (
-    <section className="meetings journal" aria-label="Meetings">
+    <PageShell className="meetings journal" aria-label="Meetings">
       <PageHead title="Meetings">
         Live notes and Talk during a call. Transcripts stay on this computer, and you can search them after.
       </PageHead>
@@ -383,6 +384,6 @@ export function Meetings() {
           ))}
         </div>
       )}
-    </section>
+    </PageShell>
   );
 }
