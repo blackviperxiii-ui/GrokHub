@@ -437,6 +437,55 @@ pub fn session_settings(conversation_id: &str) -> Option<(PathBuf, PathBuf, Pane
     Some((bound.config_dir, bound.workspace, cfg))
 }
 
+/// Per-run override after the user confirms a heavy skill warning in Code local-only mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeavySkillOverride {
+    LocalAnyway,
+    CloudOnce(String),
+}
+
+static HEAVY_OVERRIDES: OnceLock<Mutex<HashMap<String, HeavySkillOverride>>> = OnceLock::new();
+
+fn heavy_overrides() -> &'static Mutex<HashMap<String, HeavySkillOverride>> {
+    HEAVY_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn heavy_override_key(conversation_id: &str) -> String {
+    conversation_id
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn set_heavy_override(conversation_id: &str, ov: HeavySkillOverride) {
+    let key = heavy_override_key(conversation_id);
+    if !key.is_empty() {
+        heavy_overrides()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, ov);
+    }
+}
+
+pub fn peek_heavy_override(conversation_id: &str) -> Option<HeavySkillOverride> {
+    let key = heavy_override_key(conversation_id);
+    heavy_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+pub fn take_heavy_override(conversation_id: &str) -> Option<HeavySkillOverride> {
+    let key = heavy_override_key(conversation_id);
+    heavy_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+}
+
 /// True when `conversation_id` is a Code tab chat (a bound project, or a
 /// `/` child such as a subagent) whose Code-tab local-only setting is on.
 ///
@@ -445,13 +494,25 @@ pub fn session_local_only(conversation_id: &str) -> bool {
     session_settings(conversation_id).is_some_and(|(_, _, s)| s.code_local_only)
 }
 
-/// Whether this routed call is Code-tab local-only.
+/// Whether this routed call is Code-tab local-only. A one-run `CloudOnce`
+/// heavy-skill override bypasses local-only for that run while keeping
+/// [`session_local_only`] true.
 ///
 /// The Code setting applies to the conversation being answered when that id
 /// is a bound Code chat. A span `session` that points at a Code chat does not
 /// pull a different conversation (`pulse-writer`, a hangout chat) onto the
 /// Code rule. An episode id (`ep-…`) or a `/` child still follows its Code chat.
 pub fn call_code_local_only(session: &str, episode: &str) -> bool {
+    let overridden = matches!(
+        peek_heavy_override(if episode.is_empty() { session } else { episode }),
+        Some(HeavySkillOverride::CloudOnce(_))
+    ) || matches!(
+        peek_heavy_override(session),
+        Some(HeavySkillOverride::CloudOnce(_))
+    );
+    if overridden {
+        return false;
+    }
     if !episode.is_empty() && session_local_only(episode) {
         return true;
     }

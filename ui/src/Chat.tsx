@@ -15,6 +15,8 @@ import {
   answerElicit,
   codeSessionPlan,
   answerPermission,
+  answerHeavySkillConfirm,
+  type HeavySkillConfirmChoice,
   cancelChat,
   chatMedia,
   chatPicture,
@@ -141,7 +143,7 @@ export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
   | { kind: "user"; text: string; sent?: string; steered?: boolean }
-  | { kind: "assistant"; text: string; streaming: boolean }
+  | { kind: "assistant"; text: string; streaming: boolean; unverified?: string[] }
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
@@ -208,6 +210,7 @@ export type Item =
   | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
+  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
   | ElicitItem;
 
 type Ended = "ended" | "halted";
@@ -312,7 +315,12 @@ export function itemsFrom(transcript: Transcript): Item[] {
     if (line.role === "user") return { kind: "user", text: line.text };
     if (line.role === "tools") return { kind: "tools", text: line.text };
     if (line.role === "thought") return { kind: "thought", text: line.text };
-    return { kind: "assistant", text: line.text, streaming: false };
+    return {
+      kind: "assistant",
+      text: line.text,
+      streaming: false,
+      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+    };
   });
 }
 
@@ -461,6 +469,39 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
             );
       return [...swapped, { ...event }];
     }
+    case "unverified": {
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        if (items[i].kind === "assistant") {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) {
+        return event.replacedText
+          ? [
+              ...items,
+              {
+                kind: "assistant",
+                text: event.replacedText,
+                streaming: false,
+                unverified: event.paths,
+              },
+            ]
+          : items;
+      }
+      return items.map((item, i) =>
+        i === at && item.kind === "assistant"
+          ? {
+              ...item,
+              text: event.replacedText ?? item.text,
+              unverified: event.paths,
+            }
+          : item,
+      );
+    }
+    case "heavySkillConfirm":
+      return [...items, { ...event }];
     // A reply's follow-ups join the chip row under the box (`useChipRow`).
     default:
       return items;
@@ -578,10 +619,12 @@ const UserBubble = memo(function UserBubble({
 const AssistantBubble = memo(function AssistantBubble({
   text,
   streaming,
+  unverified,
   onMenu,
 }: {
   text: string;
   streaming: boolean;
+  unverified?: string[];
   onMenu?: MenuAt;
 }) {
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
@@ -594,6 +637,12 @@ const AssistantBubble = memo(function AssistantBubble({
       data-role="assistant"
       onContextMenu={contextMenuAt(onMenu)}
     >
+      {unverified && unverified.length > 0 && (
+        <div className="unverified-banner" role="status" aria-label="Unverified paths">
+          <strong>Unverified</strong>
+          <span> — unverified repo refs: {unverified.join(", ")}</span>
+        </div>
+      )}
       {split ? (
         <>
           {split.answer && <Markdown text={split.answer} />}
@@ -895,6 +944,7 @@ function LogItem({
   onPanelDismiss,
   onFix,
   onChipPick,
+  onAnswerHeavySkill,
   nyxUrl,
   editable,
   thoughtsFolded,
@@ -912,6 +962,7 @@ function LogItem({
   onMenu?: MenuAt;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
+  /** The reply's follow-ups / heavy-skill confirmation. */
   onAnswer: (id: string, answer: Answer) => void;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
@@ -926,6 +977,11 @@ function LogItem({
   onPanelDismiss: () => void;
   /** A reply chip was picked; the shell remembers it for the next card. */
   onChipPick: (key: string) => void;
+  /** Decision on a heavy-skill weak-local confirmation card. */
+  onAnswerHeavySkill: (
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -937,10 +993,22 @@ function LogItem({
         return (
           <div className="nyx-row">
             <NyxFace url={nyxUrl} size={32} />
-            <AssistantBubble text={item.text} streaming={Boolean(item.streaming)} onMenu={menu} />
+            <AssistantBubble
+              text={item.text}
+              streaming={Boolean(item.streaming)}
+              unverified={item.unverified}
+              onMenu={menu}
+            />
           </div>
         );
-      return <AssistantBubble text={item.text} streaming={Boolean(item.streaming)} onMenu={menu} />;
+      return (
+        <AssistantBubble
+          text={item.text}
+          streaming={Boolean(item.streaming)}
+          unverified={item.unverified}
+          onMenu={menu}
+        />
+      );
     }
     case "thought":
       return <ThoughtCard text={item.text} fold={foldOf(item.fold, thoughtsFolded)} onFold={onFold} />;
@@ -1054,6 +1122,57 @@ function LogItem({
               Cancel
             </button>
           </div>
+        </div>
+      );
+    case "heavySkillConfirm":
+      return (
+        <div
+          className="card notice confirm-window"
+          role="group"
+          aria-label={`Confirm running ${item.skill} on ${item.bestLocal}`}
+        >
+          <span className="card-title">{item.skill} on local model</span>
+          <p className="card-detail-line plain">{item.reason}</p>
+          {item.answered ? (
+            <p className="note">{item.answered}</p>
+          ) : (
+            <div className="card-buttons">
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "local_anyway")}
+              >
+                Run locally anyway
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "pick_model")}
+              >
+                Pick another model
+              </button>
+              {item.cloudModel && (
+                <button
+                  type="button"
+                  className="cta"
+                  disabled={busy}
+                  onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                >
+                  Use {item.cloudModel} for this run
+                </button>
+              )}
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "cancel")}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
         </div>
       );
     case "saved":
@@ -2003,6 +2122,36 @@ export function Chat({
     setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
   }
 
+  async function answerHeavySkill(
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) {
+    const label =
+      choice === "local_anyway"
+        ? "Running locally anyway."
+        : choice === "cloud_once" && item.cloudModel
+          ? `Using ${item.cloudModel} for this run.`
+          : choice === "pick_model"
+            ? "Opening model settings."
+            : "Cancelled.";
+    setItems((now) =>
+      now.map((it) => (it.kind === "heavySkillConfirm" && it.id === item.id ? { ...it, answered: label } : it)),
+    );
+    if (choice === "cancel") return;
+    if (choice === "pick_model") {
+      onOpenSettings?.();
+      return;
+    }
+    try {
+      const shouldSend = await answerHeavySkillConfirm(conversationId, choice, item.cloudModel);
+      if (shouldSend) {
+        await deliver(item.prompt, [], false, undefined, true);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   async function answer(id: string, choice: Answer) {
     const mark = (from: Answer | null, to: Answer | null) =>
       setItems((now) =>
@@ -2736,6 +2885,9 @@ export function Chat({
                 void Promise.resolve()
                   .then(() => replyPick(key))
                   .catch(() => {});
+              }}
+              onAnswerHeavySkill={(it, choice) => {
+                void answerHeavySkill(it, choice);
               }}
             />
           </Fragment>

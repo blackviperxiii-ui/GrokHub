@@ -799,3 +799,135 @@ fn ac5_and_ac6_git_repo_backup_and_one_click_restore_preserves_backup() {
     assert_eq!(listed.backups.len(), 1);
     assert!(listed.backups[0].restored_at_ms.is_some());
 }
+
+#[test]
+fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud() {
+    let reg_both = {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let cloud = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(500_000),
+            tool_calling: Some(true),
+            prices: Prices {
+                prompt: Some(20_000),
+                completion: Some(100_000),
+                ..Prices::default()
+            },
+            ..ModelMeta::default()
+        };
+        let weak = ModelMeta {
+            id: "local:gpt-oss:20b".into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        let strong = ModelMeta {
+            id: "local:qwen3-coder:30b".into(),
+            context_length: Some(65_536),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::XaiApi, vec![cloud]),
+                Listing::new(SourceKind::Local, vec![weak, strong]),
+            ],
+            &[],
+            1_000,
+        );
+        reg
+    };
+    let profiles = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = LocalGate {
+        enabled: true,
+        tier: "local:gpt-oss:20b".into(),
+        capacity: LocalCapacity {
+            ready: true,
+            level: grokhub_core::local_governor::Level::Normal,
+        },
+        ..LocalGate::default()
+    };
+    let input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.9,
+        needs_tools: true,
+        local: gate.clone(),
+        code_local_only: true,
+        heavy_skill: true,
+        text: "/qa-walkthrough",
+        ..RouteInput::default()
+    };
+    let strong_route = Router::choose(&input, &reg_both, &profiles, &table, 1_000);
+    assert!(!strong_route.no_route);
+    assert_eq!(strong_route.model, "local:qwen3-coder:30b");
+    assert_eq!(strong_route.needs_confirm, None);
+
+    // With only gpt-oss:20b installed, route asks to confirm and NEVER leaks any cloud model id.
+    let reg_weak_only = {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let cloud = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(500_000),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        let weak = ModelMeta {
+            id: "local:gpt-oss:20b".into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::XaiApi, vec![cloud]),
+                Listing::new(SourceKind::Local, vec![weak]),
+            ],
+            &[],
+            1_000,
+        );
+        reg
+    };
+    let weak_route = Router::choose(&input, &reg_weak_only, &profiles, &table, 1_000);
+    assert!(weak_route.needs_confirm.is_some());
+    assert_eq!(weak_route.model, "local:gpt-oss:20b");
+    assert!(!weak_route.model.contains("grok-4.7"));
+    assert!(!weak_route.reason.contains("grok-4.7"));
+    assert!(!weak_route
+        .needs_confirm
+        .as_deref()
+        .unwrap_or("")
+        .contains("grok-4.7"));
+
+    // Confirming "Use <cloud> for this run" routes that one run to cloud and keeps code_local_only == true.
+    let root = scratch_dir("heavy-cloud-once");
+    let cfg = root.join("config");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    save_settings(
+        &cfg,
+        &repo,
+        PanelSettings {
+            code_local_only: true,
+            ..PanelSettings::default()
+        },
+    )
+    .unwrap();
+    let chat = "shell-heavy-override-1";
+    bind_session(chat, &cfg, Some(&repo));
+    assert!(session_local_only(chat));
+    assert!(call_code_local_only(chat, ""));
+
+    set_heavy_override(chat, HeavySkillOverride::CloudOnce("grok-4.7".into()));
+    assert!(!call_code_local_only(chat, ""));
+    assert!(session_local_only(chat));
+
+    let _ = take_heavy_override(chat);
+    assert!(call_code_local_only(chat, ""));
+    assert!(session_local_only(chat));
+    let _ = fs::remove_dir_all(&root);
+}

@@ -251,6 +251,12 @@ pub enum LoopEvent {
         id: String,
         app: crate::mcp::McpAppView,
     },
+    /// Grounding check on the final reply: cites repo paths that failed verification.
+    /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
+    Unverified {
+        paths: Vec<String>,
+        replaced_text: Option<String>,
+    },
 }
 
 /// Maximum pending mid-turn steering interjections buffered per turn.
@@ -944,6 +950,10 @@ fn run_turn(
     // Order 24: automatic sandboxed test/build verification before a coding turn ends.
     let mut edit_verify = crate::edit_verify::EditVerifyState::default();
     let mut verify_escalated = false;
+    // Order 0.063: ledger of read_file/grep/list_dir outcomes + heavy-skill activation flag.
+    let mut read_ledger = crate::grounding::ReadLedger::default();
+    let mut heavy_skill_active =
+        crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some();
     // Brain 2: the turn's Brief and the changes still waiting on a check.
     let brief = drive
         .as_ref()
@@ -1985,8 +1995,24 @@ fn run_turn(
                         history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
                         continue;
                     }
+                    finalize_grounding(
+                        &last_assistant,
+                        input.workspace,
+                        heavy_skill_active,
+                        &read_ledger,
+                        history,
+                        on_event,
+                    );
                     return finish(input, StopReason::EndTurn, usage, compacted_once, false);
                 }
+                finalize_grounding(
+                    &last_assistant,
+                    input.workspace,
+                    heavy_skill_active,
+                    &read_ledger,
+                    history,
+                    on_event,
+                );
                 return finish(input, StopReason::EndTurn, usage, compacted_once, true);
             }
             for note in notes {
@@ -2087,6 +2113,8 @@ fn run_turn(
                         &mut evidence,
                         ran,
                         fresh,
+                        &mut read_ledger,
+                        &mut heavy_skill_active,
                         modified_paths,
                         history,
                         &mut usage,
@@ -2584,6 +2612,15 @@ fn run_turn(
                     output.text
                 );
             }
+            note_grounding_result(
+                input.workspace,
+                &call.name,
+                &call.arguments,
+                refused,
+                &mut output,
+                &mut read_ledger,
+                &mut heavy_skill_active,
+            );
             if permitted && output.failed && failure_sticks(&output.text) {
                 crate::perm::note_failure(
                     input.conversation_id,
@@ -3780,6 +3817,75 @@ enum ReadonlyBatchOutcome {
     Stop(StopReason),
 }
 
+fn note_grounding_result(
+    workspace: &Path,
+    name: &str,
+    arguments: &str,
+    refused: bool,
+    output: &mut ToolOutput,
+    read_ledger: &mut crate::grounding::ReadLedger,
+    heavy_skill_active: &mut bool,
+) {
+    if !output.failed && name == "skill" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) {
+            let sname = v
+                .get("name")
+                .or_else(|| v.get("skill"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if crate::skills::skill_weight(workspace, sname).is_heavy() {
+                *heavy_skill_active = true;
+            }
+        }
+    }
+    if crate::grounding::is_read_lookup_tool(name) {
+        read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
+        if !refused
+            && output.failed
+            && output.text.trim() != "path escapes the workspace"
+            && output.text.trim() != crate::scratch::NO_READS
+            && !output
+                .text
+                .contains(crate::grounding::FAILED_READ_NUDGE.trim())
+        {
+            output.text.push_str(crate::grounding::FAILED_READ_NUDGE);
+        }
+    }
+}
+
+fn finalize_grounding(
+    last_assistant: &str,
+    workspace: &Path,
+    heavy_skill_active: bool,
+    read_ledger: &crate::grounding::ReadLedger,
+    history: &mut [InputItem],
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if last_assistant.trim().is_empty() && !(heavy_skill_active && read_ledger.any_failed()) {
+        return;
+    }
+    let report = crate::grounding::verify_citations(last_assistant, workspace, Some(read_ledger));
+    if heavy_skill_active && crate::grounding::should_replace_heavy_reply(&report, read_ledger) {
+        let msg = crate::grounding::ungrounded_failure_message(&report, read_ledger);
+        if let Some(InputItem::Message { content, .. }) = history
+            .iter_mut()
+            .rev()
+            .find(|item| matches!(item, InputItem::Message { role, .. } if role == "assistant"))
+        {
+            *content = vec![ContentPart::InputText(msg.clone())];
+        }
+        on_event(LoopEvent::Unverified {
+            paths: report.unverified,
+            replaced_text: Some(msg),
+        });
+    } else if !report.unverified.is_empty() {
+        on_event(LoopEvent::Unverified {
+            paths: report.unverified,
+            replaced_text: None,
+        });
+    }
+}
+
 /// Gate a consecutive read-only run and dispatch in parallel when every call is `Run`.
 #[allow(clippy::too_many_arguments)]
 fn run_readonly_tool_batch(
@@ -3793,6 +3899,8 @@ fn run_readonly_tool_batch(
     evidence: &mut usize,
     ran: &mut Vec<crate::post_check::Ran>,
     fresh: &mut crate::checkpoint::Fresh,
+    read_ledger: &mut crate::grounding::ReadLedger,
+    heavy_skill_active: &mut bool,
     modified_paths: &mut Vec<String>,
     history: &mut Vec<InputItem>,
     usage: &mut Usage,
@@ -3913,7 +4021,7 @@ fn run_readonly_tool_batch(
 
     for (slot, (call, id, pre_context)) in prepared.into_iter().enumerate() {
         let output = raw_outputs[slot].clone();
-        let (output, extra_usage) = finish_tool_output(
+        let (mut output, extra_usage) = finish_tool_output(
             input,
             call,
             &id,
@@ -3931,6 +4039,15 @@ fn run_readonly_tool_batch(
             status,
             &output.text,
             output.image_data_url.clone(),
+        );
+        note_grounding_result(
+            input.workspace,
+            &call.name,
+            &call.arguments,
+            false,
+            &mut output,
+            read_ledger,
+            heavy_skill_active,
         );
         if usage_pending(&extra_usage) {
             usage.add(&extra_usage);
@@ -13886,6 +14003,116 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ev,
             LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
         )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
+        let dir = workspace("heavy-grounding-repro");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        crate::skills::invalidate_discover_cache();
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "r1",
+                        "read_file",
+                        r#"{"target_file":"crates/grokhub-desktop/src/main.rs"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text(
+                    "QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`.",
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let mut history = vec![user_message("/qa-walkthrough", None)];
+        let mut events = Vec::new();
+        let out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: "",
+                conversation_id: "heavy-repro",
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, false, false),
+                desktop: None,
+                permits: &permits,
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            "/qa-walkthrough",
+            None,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+
+        // AC-4: failed read returned to model includes the nudge to list/search instead of guessing.
+        let tool_out = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .expect("tool output");
+        assert!(
+            tool_out.contains("Use list_dir, glob, or grep"),
+            "{tool_out}"
+        );
+
+        // AC-6: ungrounded heavy skill reply is replaced with the short failure message.
+        let unverified_ev = events.iter().find_map(|ev| match ev {
+            LoopEvent::Unverified {
+                paths,
+                replaced_text,
+            } => Some((paths.clone(), replaced_text.clone())),
+            _ => None,
+        });
+        let (paths, replaced) = unverified_ev.expect("Unverified event");
+        assert_eq!(
+            paths,
+            vec![
+                "src/commands.rs:42".to_string(),
+                "ui/editor.rs:88".to_string()
+            ]
+        );
+        let msg = replaced.expect("replaced_text");
+        assert!(msg.starts_with("Couldn't ground this walkthrough: 2 cited files don't exist"));
+        let final_reply = history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                InputItem::Message { role, content } if role == "assistant" => {
+                    content.iter().find_map(|p| match p {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("final assistant message");
+        assert_eq!(final_reply, msg);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
