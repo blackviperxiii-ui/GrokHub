@@ -3728,6 +3728,7 @@ fn note_grounding_result(
     if crate::grounding::is_read_lookup_tool(name) {
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
         if output.failed
+            && output.text.trim() != "path escapes the workspace"
             && !output
                 .text
                 .contains(crate::grounding::FAILED_READ_NUDGE.trim())
