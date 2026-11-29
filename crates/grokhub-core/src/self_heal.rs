@@ -267,18 +267,18 @@ pub fn run_playbook(
     let mut attempts = Vec::new();
     let mut healed_any = false;
     let mut failed_any = false;
-    let mut try_n = 0u32;
 
-    for action in steps.iter().copied() {
-        if try_n >= MAX_HEAL_TRIES {
-            break;
-        }
+    for (try_n, action) in steps
+        .iter()
+        .copied()
+        .take(MAX_HEAL_TRIES as usize)
+        .enumerate()
+    {
         let backoff = HEAL_BACKOFF_MS
-            .get(try_n as usize)
+            .get(try_n)
             .copied()
             .unwrap_or(*HEAL_BACKOFF_MS.last().unwrap_or(&0));
         let at = now_ms.saturating_add(backoff);
-        try_n += 1;
         match executor.run(action) {
             Ok(()) => {
                 healed_any = true;
@@ -414,7 +414,7 @@ impl ReportStore {
     /// Newest first.
     pub fn list(&self) -> Vec<&ErrorReport> {
         let mut rows: Vec<&ErrorReport> = self.reports.iter().collect();
-        rows.sort_by(|a, b| b.occurred_at_ms.cmp(&a.occurred_at_ms));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.occurred_at_ms));
         rows
     }
 
@@ -430,7 +430,7 @@ impl ReportStore {
             }
         }
         let mut rows: Vec<&ErrorReport> = best.into_values().collect();
-        rows.sort_by(|a, b| b.occurred_at_ms.cmp(&a.occurred_at_ms));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.occurred_at_ms));
         rows
     }
 

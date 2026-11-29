@@ -164,8 +164,8 @@ pub fn export(config_dir: &Path, save: bool) -> Result<Export, String> {
             });
         }
         let stamp = std::time::SystemTime::now();
-        let zip_path = grokhub_core::diagnostics::diagnostics_zip_path_in(config_dir, stamp)
-            .map(|p| {
+        let zip_path =
+            grokhub_core::diagnostics::diagnostics_zip_path_in(config_dir, stamp).map(|p| {
                 let name = format!("error-reports-{}.zip", grokhub_core::now_ms());
                 p.with_file_name(name)
             })?;
