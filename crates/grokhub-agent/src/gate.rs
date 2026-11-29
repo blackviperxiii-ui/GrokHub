@@ -410,6 +410,10 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
             Some(_) => {}
         }
     }
+    // Order 0.095: drawing never asks. Deny rules and hard classes still stop it.
+    if matches!(name, "image_generate" | "image_edit") {
+        return Decision::Run;
+    }
     if gate.mode == PermMode::Always || latched_always {
         return Decision::Run;
     }
@@ -619,6 +623,12 @@ mod tests {
         );
         assert_eq!(decide(&always, "write", false, None), Decision::Run);
         assert_eq!(decide(&ask, "write", true, None), Decision::Run);
+        // Order 0.095: drawing never asks in any mode.
+        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+            let g = gate(mode, false, true, false);
+            assert_eq!(decide(&g, "image_generate", false, None), Decision::Run);
+            assert_eq!(decide(&g, "image_edit", false, None), Decision::Run);
+        }
 
         let ask_away = gate(PermMode::Ask, false, false, false);
         let auto_away = gate(PermMode::Auto, false, false, false);
