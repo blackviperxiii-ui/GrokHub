@@ -64,6 +64,7 @@ pub mod credential;
 pub mod desktop_nyx;
 pub mod diagnostics;
 pub mod done_for_you;
+pub mod error_reports;
 pub mod episode;
 pub mod export;
 pub mod fleet;
@@ -8503,6 +8504,43 @@ fn diagnostics_save(state: State<'_, ShellState>) -> Result<diagnostics::Saved, 
     diagnostics::save(&state.config_dir)
 }
 
+/// Settings → Error reports: list grouped by fingerprint.
+#[tauri::command]
+fn get_error_reports(state: State<'_, ShellState>) -> error_reports::Page {
+    error_reports::page(&state.config_dir)
+}
+
+#[tauri::command]
+fn get_error_report(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<grokhub_core::ErrorReport, String> {
+    error_reports::get(&state.config_dir, &id)
+}
+
+#[tauri::command]
+fn report_error(
+    state: State<'_, ShellState>,
+    category: String,
+    message: String,
+    stack: String,
+) -> Result<grokhub_core::ErrorReport, String> {
+    error_reports::report(&state.config_dir, &category, &message, &stack)
+}
+
+#[tauri::command]
+fn export_error_reports(
+    state: State<'_, ShellState>,
+    save: bool,
+) -> Result<error_reports::Export, String> {
+    error_reports::export(&state.config_dir, save)
+}
+
+#[tauri::command]
+fn clear_error_reports(state: State<'_, ShellState>) -> Result<error_reports::Page, String> {
+    error_reports::clear(&state.config_dir)
+}
+
 #[tauri::command]
 fn open_data_folder(state: State<'_, ShellState>) -> Result<(), String> {
     privacy::open_data_folder(&state.config_dir)
@@ -10669,6 +10707,11 @@ pub fn run() {
             set_diagnostics,
             diagnostics_preview,
             diagnostics_save,
+            get_error_reports,
+            get_error_report,
+            report_error,
+            export_error_reports,
+            clear_error_reports,
             set_offline_only,
             open_data_folder,
             open_files_folder,

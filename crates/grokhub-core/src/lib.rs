@@ -221,6 +221,7 @@ pub mod scheduler_lease;
 pub mod screen_record;
 pub mod screenshot_offer;
 pub mod sddl;
+pub mod self_heal;
 pub mod self_review;
 pub mod shell_line;
 pub mod shortcuts;
@@ -713,6 +714,11 @@ pub use screenshot_offer::{
     dismiss as dismiss_screenshot_offer, is_image_name, newest_in_watch_dirs,
     tick as tick_screenshot_offer, watch_dirs, ScreenshotExplainSettings, ScreenshotOfferLedger,
     TickOutcome, CHIP_LABEL, CHIP_TTL_MS, DISMISS_LABEL, EXPLAIN_PROMPT,
+};
+pub use self_heal::{
+    fingerprint, ingest, playbook, redact_for_error_report, report_markdown, run_playbook,
+    ErrorCategory, ErrorReport, HealAction, HealAttempt, HealExecutor, HealOutcome, IngestInput,
+    ReportStore, HEAL_BACKOFF_MS, MAX_HEAL_TRIES, REPORT_CAP, STORE_FILE,
 };
 pub use shortcuts::{
     apply_composer_enter, composer_enter, composer_go, composer_go_tip, filter_palette,
