@@ -1452,7 +1452,7 @@ async fn chat_turn(
             code_local.then(|| grokhub_agent::route::local_swap::CodingOnlyGuard::arm(true));
         let _heavy_no_downgrade = (code_local
             && !allow_weak_local
-            && grokhub_agent::skills::heavy_skill_in_prompt(&work, &text).is_some())
+            && grokhub_agent::heavy_skill_in_prompt(&work, &text).is_some())
         .then(|| grokhub_agent::route::local_swap::HeavyNoDowngradeGuard::arm(true));
         let mut route = chat_route(&settings, mode, &config_dir, &conversation_id)?;
         // A resumed card's turn runs no looser than its run started.
