@@ -111,6 +111,10 @@ pub struct RouteDone {
     pub usage: Usage,
     pub latency_ms: u64,
     pub served_model: Option<String>,
+    /// Last `/v1/responses` reply sent `x-watermark: true`.
+    pub watermarked: bool,
+    /// `response.service_tier` from the last completed stream, when present.
+    pub service_tier: Option<String>,
     /// The call was cancelled, or its result is not ours to see (Grok Build
     /// runs the turn): no outcome and nothing about the model is learned.
     pub cancelled: bool,
@@ -150,6 +154,8 @@ impl RouteDone {
     pub fn of(out: &Result<TurnOutput, ClientError>, elapsed: Duration) -> Self {
         let latency_ms = elapsed.as_millis() as u64;
         let served_model = crate::sse::take_served_model();
+        let service_tier = crate::sse::take_service_tier();
+        let watermarked = crate::client::take_watermarked();
         match out {
             Ok(turn) => Self {
                 ok: true,
@@ -157,6 +163,8 @@ impl RouteDone {
                 usage: turn.usage.clone(),
                 latency_ms,
                 served_model,
+                service_tier,
+                watermarked,
                 hosted: turn.hosted,
                 sources: u32::try_from(turn.sources.len()).unwrap_or(u32::MAX),
                 ..Self::default()
@@ -935,9 +943,31 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         })
     };
     let voice_reply = super::voice_route::active_reply_pref(config_dir);
-    let code_local_only = call.code_local_only
-        || crate::code_panel::session_local_only(call.session)
-        || crate::code_panel::session_local_only(call.episode);
+    // Code-tab local-only follows the conversation being answered. A Code
+    // chat in `session` does not force a different episode (Chat, Pulse).
+    let code_local_only = crate::code_panel::call_code_local_only(call.session, call.episode);
+    let override_key = if call.episode.is_empty() {
+        call.session
+    } else {
+        call.episode
+    };
+    let heavy_override = crate::code_panel::peek_heavy_override(override_key)
+        .or_else(|| crate::code_panel::peek_heavy_override(call.session));
+    let heavy_cloud_override = match &heavy_override {
+        Some(crate::code_panel::HeavySkillOverride::CloudOnce(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let heavy_local_confirmed = matches!(
+        heavy_override,
+        Some(crate::code_panel::HeavySkillOverride::LocalAnyway)
+    );
+    let heavy_skill = code_local_only
+        && !heavy_local_confirmed
+        && crate::code_panel::session_settings(override_key)
+            .or_else(|| crate::code_panel::session_settings(call.session))
+            .is_some_and(|(_, ws, _)| {
+                crate::skills::heavy_skill_in_prompt(&ws, call.text).is_some()
+            });
     let sticky = sticky
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
@@ -1025,6 +1055,10 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
     super::sizing::note_latest(call.session, turn, size_est.size);
+    let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
+    if crate::code_panel::app_wide_local_only(config_dir) {
+        local_gate.offline_switch = true;
+    }
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1042,14 +1076,14 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),
-        local: LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool),
+        local: local_gate,
         goal: goal.clone(),
         text: call.text,
         escalate_bias,
         prior_escalated,
         care_first,
         lane,
-        named_model: named_model.as_deref(),
+        named_model: heavy_cloud_override.as_deref().or(named_model.as_deref()),
         named_effort: named_effort.as_deref(),
         model_tier: agent_tier.as_deref(),
         size: Some(size_est),
@@ -1078,6 +1112,7 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         .then_some(key),
         voice_reply,
         code_local_only,
+        heavy_skill,
         user_bench,
     };
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
@@ -1238,6 +1273,93 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         timing,
         goal,
     }
+}
+
+/// Preflight result when a heavy (`needs: deep-tools`) skill is invoked under
+/// Code local-only mode and the best local model falls below the bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeavySkillPreflight {
+    pub skill: String,
+    pub best_local: String,
+    pub reason: String,
+    /// Optional configured cloud model id to offer as a one-run override.
+    pub cloud_model: Option<String>,
+}
+
+/// Check whether `prompt` invokes a heavy skill in `conversation_id` while Code
+/// local-only is active and the strongest installed local model is below the bar.
+pub fn heavy_skill_preflight(
+    config_dir: &Path,
+    conversation_id: &str,
+    workspace: &Path,
+    prompt: &str,
+) -> Option<HeavySkillPreflight> {
+    if !crate::code_panel::session_local_only(conversation_id)
+        || crate::code_panel::peek_heavy_override(conversation_id).is_some()
+    {
+        return None;
+    }
+    let skill = crate::skills::heavy_skill_in_prompt(workspace, prompt)?;
+    let now_ms = grokhub_core::now_ms();
+    let (reg, profiles) = snapshot(config_dir);
+    let reg = paced(config_dir, reg, now_ms);
+    let settings = spend::spend_settings();
+    let table = table_snapshot(config_dir);
+    let mut local_gate = LocalGate::now(false, false, false);
+    if crate::code_panel::app_wide_local_only(config_dir) {
+        local_gate.offline_switch = true;
+    }
+    let spend = Spend {
+        settings,
+        latency: Latency::of(current_origin(), true, 1, None, now_ms),
+        background: false,
+        budget_tight: false,
+        grants: spend::premium_grants(config_dir),
+        providers: super::providers::usable(config_dir, super::providers::call_data(false)),
+    };
+    let input = RouteInput {
+        provider: super::PROVIDER_XAI,
+        class: "chat:default",
+        current_model: crate::client::DEFAULT_MODEL,
+        d: 0.9,
+        needs_tools: true,
+        local: local_gate,
+        text: prompt,
+        code_local_only: true,
+        heavy_skill: true,
+        spend: spend.clone(),
+        user_bench: super::user_bench::load(config_dir),
+        ..RouteInput::default()
+    };
+    let route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    let reason = route.needs_confirm?;
+    // Only offer a one-run cloud override when a cloud model is actually configured and usable.
+    let cloud_probe = Router::choose(
+        &RouteInput {
+            code_local_only: false,
+            heavy_skill: false,
+            local: LocalGate::default(),
+            ..input
+        },
+        &reg,
+        &profiles,
+        &table,
+        now_ms,
+    );
+    let cloud_model = (!cloud_probe.no_route
+        && !super::local::is_local_model(&reg, &cloud_probe.model))
+    .then_some(cloud_probe.model);
+    let best_local = route
+        .model
+        .strip_prefix(super::local::LOCAL_PREFIX)
+        .unwrap_or(&route.model)
+        .to_string();
+    Some(HeavySkillPreflight {
+        skill,
+        best_local,
+        reason,
+        cloud_model,
+    })
 }
 
 /// A shadow candidate computed next to the live pick, logged only:
@@ -1982,7 +2104,7 @@ pub fn stream_routed(
     } else {
         ask_adult || must_stay
     };
-    let code_local_only = crate::code_panel::session_local_only(&req.conversation_id);
+    let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
     let mut call = RouteCall {
         provider: super::PROVIDER_XAI,
         class,

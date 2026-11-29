@@ -55,6 +55,9 @@ pub use grokhub_code::secrets as code_secrets;
 pub use grokhub_code::ship as code_ship;
 pub use grokhub_code::term as code_term;
 pub mod battlenet;
+#[cfg(desktop)]
+mod board_watch;
+mod board_watch_cmd;
 pub mod connectors;
 pub mod credential;
 #[cfg(desktop)]
@@ -119,6 +122,7 @@ mod net_watch;
 mod night;
 mod nudges;
 pub mod nyx;
+mod priority_tier;
 mod profile;
 mod prompt_tidy;
 pub use grokhub_agent::xai_keychain as oauth;
@@ -205,7 +209,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::{AuthKind, XaiClient};
+use grokhub_agent::{AuthKind, ServiceTier, XaiClient};
 use grokhub_core::review_pass::SuggestedTile;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -1046,12 +1050,16 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
     signed_client(oauth::bearer(&oauth::Keychain), credential::load_key, idle)
 }
 
+fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
+    client.with_service_tier(ServiceTier::from_config(config_dir))
+}
+
 /// [`model_client`] for a chat turn. With no usable sign-in or key and either
 /// Local AI or an added provider ready, the client has no xAI bearer and the
 /// router answers on that route instead.
 fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
     match model_client() {
-        Ok(found) => Ok(found),
+        Ok((client, kind)) => Ok((with_service_tier(client, config_dir), kind)),
         Err(_)
             if grokhub_agent::route::local::available()
                 || !grokhub_agent::route::providers::usable(
@@ -1061,7 +1069,10 @@ fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
                 .is_empty() =>
         {
             Ok((
-                XaiClient::new(String::new(), AuthKind::ApiKey, Duration::from_secs(120)),
+                with_service_tier(
+                    XaiClient::new(String::new(), AuthKind::ApiKey, Duration::from_secs(120)),
+                    config_dir,
+                ),
                 AuthKind::ApiKey,
             ))
         }
@@ -1372,6 +1383,45 @@ async fn chat_turn(
         &state.config_dir,
         own_folder.as_deref(),
     );
+    if coding {
+        let work = own_folder
+            .clone()
+            .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
+        if let Some(pf) = grokhub_agent::route::live::heavy_skill_preflight(
+            &state.config_dir,
+            &conversation_id,
+            &work,
+            &text,
+        ) {
+            let confirm_ev = agent::UiEvent::HeavySkillConfirm {
+                id: format!("heavy-{}", grokhub_core::now_ms()),
+                skill: pf.skill,
+                best_local: pf.best_local,
+                reason: pf.reason,
+                cloud_model: pf.cloud_model,
+                prompt: asked.clone(),
+            };
+            inbox::note(&conversation_id, &confirm_ev);
+            let _ = app.emit(
+                CHAT_EVENT,
+                ChatEvent {
+                    conversation_id: &conversation_id,
+                    event: &confirm_ev,
+                },
+            );
+            let stop = "needs_confirm".to_string();
+            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            inbox::note(&conversation_id, &done_ev);
+            let _ = app.emit(
+                CHAT_EVENT,
+                ChatEvent {
+                    conversation_id: &conversation_id,
+                    event: &done_ev,
+                },
+            );
+            return Ok(stop);
+        }
+    }
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
     let scratch = grokhub_agent::scratch::is_scratch(&conversation_id);
@@ -1477,6 +1527,7 @@ async fn chat_turn(
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, grokhub_core::now_ms());
     }
     if coding {
+        let _ = grokhub_agent::code_panel::take_heavy_override(&ended_chat);
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
@@ -1485,6 +1536,39 @@ async fn chat_turn(
         code_keep::record(&ended_dir, &ended_chat, why);
     }
     stop
+}
+
+#[tauri::command]
+fn answer_heavy_skill_confirm(
+    conversation_id: String,
+    choice: String,
+    cloud_model: Option<String>,
+) -> Result<bool, String> {
+    match choice.trim() {
+        "local_anyway" => {
+            grokhub_agent::code_panel::set_heavy_override(
+                &conversation_id,
+                grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway,
+            );
+            Ok(true)
+        }
+        "cloud_once" => {
+            let model = cloud_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| "cloud model is required for cloud_once".to_string())?;
+            grokhub_agent::code_panel::set_heavy_override(
+                &conversation_id,
+                grokhub_agent::code_panel::HeavySkillOverride::CloudOnce(model),
+            );
+            Ok(true)
+        }
+        "pick_model" | "cancel" => {
+            let _ = grokhub_agent::code_panel::take_heavy_override(&conversation_id);
+            Ok(false)
+        }
+        other => Err(format!("unknown heavy skill confirm choice: {other}")),
+    }
 }
 
 /// A chat that paused because no model in your plan answered, once one is
@@ -2346,6 +2430,59 @@ async fn chat_tab_restore_deleted(
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
     off_main(move || chat_tabs::restore_deleted_tab(&dir, &id)).await?
+}
+
+/// Code tab: live sessions for one project (not archived, not deleted).
+#[tauri::command]
+async fn list_project_sessions(
+    state: State<'_, ShellState>,
+    project: String,
+) -> Result<Vec<chat_tabs::ChatTab>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::list_project_sessions(&dir, &project)).await
+}
+
+/// Code tab: archived sessions for one project.
+#[tauri::command]
+async fn list_archived_project_sessions(
+    state: State<'_, ShellState>,
+    project: String,
+) -> Result<Vec<chat_tabs::ChatTab>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::list_archived_project_sessions(&dir, &project)).await
+}
+
+/// Code tab: archive one project session in the chat-tab store. The file stays.
+#[tauri::command]
+async fn archive_project_session(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<chat_tabs::ChatTab, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::archive_project_session(&dir, &id, grokhub_core::now_ms())).await?
+}
+
+/// Code tab: put an archived project session back on the live list.
+#[tauri::command]
+async fn restore_project_session(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<chat_tabs::ChatTab, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
+}
+
+/// Code tab: stop a running reply, then remove the chat and its session dir.
+/// Main is refused before anything stops.
+#[tauri::command]
+async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    let check = id.clone();
+    off_main(move || chat_tabs::require_project_session(&dir, &check)).await??;
+    end_chat(&state, &id);
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::delete_project_session(&dir, &id)).await??;
+    Ok(())
 }
 
 #[tauri::command]
@@ -3837,6 +3974,72 @@ async fn code_project_rules(
         ))
     })
     .await?
+}
+
+/// Code tab: recent Claude Code sessions that match the open workspace.
+#[tauri::command]
+async fn claude_sessions_list(
+    state: State<'_, ShellState>,
+) -> Result<Vec<grokhub_code::claude_import::ClaudeSessionRow>, String> {
+    let workspace = current(&state).workspace;
+    // off_main wraps T; return the Vec directly (same shape as list_connectors).
+    off_main(move || {
+        let Some(dir) = fleet::claude_dir() else {
+            return Vec::new();
+        };
+        grokhub_code::claude_import::list_sessions(&dir, &workspace, false)
+    })
+    .await
+}
+
+/// Code tab: import one Claude Code session JSONL into sanitized context.
+#[tauri::command]
+async fn claude_session_import(
+    path: String,
+) -> Result<grokhub_code::claude_import::ClaudeImport, String> {
+    off_main(move || {
+        let Some(dir) = fleet::claude_dir() else {
+            return Err("Claude Code isn't on this computer.".into());
+        };
+        grokhub_code::claude_import::import_session(Path::new(&path), &dir)
+    })
+    .await?
+}
+
+/// Code tab: pick a Claude Code `.jsonl` under `~/.claude/projects/` and import it.
+#[tauri::command]
+async fn claude_session_pick(
+    app: AppHandle,
+) -> Result<Option<grokhub_code::claude_import::ClaudeImport>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        off_main(move || {
+            let Some(dir) = fleet::claude_dir() else {
+                return Err("Claude Code isn't on this computer.".into());
+            };
+            let projects = dir.join("projects");
+            let mut picker = app
+                .dialog()
+                .file()
+                .set_title("Import a Claude Code session")
+                .add_filter("Claude session", &["jsonl"]);
+            if projects.is_dir() {
+                picker = picker.set_directory(&projects);
+            }
+            let picked = picker.blocking_pick_file().and_then(|p| p.into_path().ok());
+            match picked {
+                Some(path) => grokhub_code::claude_import::import_session(&path, &dir).map(Some),
+                None => Ok(None),
+            }
+        })
+        .await?
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err("Picking a Claude session file needs the desktop app.".into())
+    }
 }
 
 /// Code tab: the agent window shows this session. It takes the open
@@ -5654,10 +5857,11 @@ async fn plugin_act(
 async fn install_plugin(
     state: State<'_, ShellState>,
     source: String,
+    sha: Option<String>,
 ) -> Result<plugins::Page, String> {
     capabilities::needs(capabilities::current().plugins, "Plugins")?;
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    off_main(move || plugins::install(&dir, &workspace, &source)).await
+    off_main(move || plugins::install(&dir, &workspace, &source, sha.as_deref())).await
 }
 
 #[tauri::command]
@@ -6087,6 +6291,24 @@ async fn set_game_watch(
     let dir = state.config_dir.clone();
     off_main(move || game_watch::set(&dir, on, None, grokhub_core::game_watch_gsi::GSI_PORT))
         .await?
+}
+
+/// Settings → Account → Priority service tier: off until switched on.
+#[tauri::command]
+async fn get_priority_service_tier(
+    state: State<'_, ShellState>,
+) -> Result<priority_tier::View, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || priority_tier::view(&dir)).await
+}
+
+#[tauri::command]
+async fn set_priority_service_tier(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<priority_tier::View, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || priority_tier::set(&dir, on)).await?
 }
 
 /// Settings → Behavior → Living wall: off until switched on.
@@ -9577,6 +9799,8 @@ pub fn run() {
             // The learned-tier key (sealed memory, scope grants and what the
             // indexers learn) lives in the OS keyring too, as in the cabin.
             grokhub_agent::harness::use_os_keyring();
+            // Saved connector sign-ins connect here, before anyone opens Connectors.
+            grokhub_agent::mcp::connect_in_background(&agent::workspace_for(&loaded.workspace));
             // The full device profile, shared with the cabin: sizes local
             // model launches and sets the router's battery and low-end tier.
             #[cfg(desktop)]
@@ -9713,6 +9937,9 @@ pub fn run() {
             // The internet log, when it's on and the cabin isn't running.
             #[cfg(desktop)]
             net_watch::start(app.state::<ShellState>().config_dir.clone());
+            // Code-tab board watcher. Off until a project turns it on.
+            #[cfg(desktop)]
+            board_watch::start(app.state::<ShellState>().config_dir.clone());
             // Game launch cards, the ping and the note offer after a game.
             game_companion::start(app.handle().clone());
             // The wellbeing helpers' minute tick, while the cabin is closed.
@@ -9973,6 +10200,11 @@ pub fn run() {
             chat_tab_unarchive,
             chat_tab_soft_delete,
             chat_tab_restore_deleted,
+            list_project_sessions,
+            list_archived_project_sessions,
+            archive_project_session,
+            restore_project_session,
+            delete_project_session,
             clear_chat,
             get_hangout_mode,
             set_hangout_mode,
@@ -10059,6 +10291,10 @@ pub fn run() {
             code_panel_cmd::code_panel_settings_save,
             code_panel_cmd::code_panel_backups,
             code_panel_cmd::code_panel_backup_restore,
+            answer_heavy_skill_confirm,
+            board_watch_cmd::board_watch_view,
+            board_watch_cmd::board_watch_save,
+            board_watch_cmd::board_watch_boards,
             code_secret_list,
             code_secret_set,
             code_secret_delete,
@@ -10080,6 +10316,9 @@ pub fn run() {
             code_project_link_remote,
             code_project_set_branch,
             code_project_rules,
+            claude_sessions_list,
+            claude_session_import,
+            claude_session_pick,
             code_session_bind,
             code_session_lead,
             code_session_plan,
@@ -10462,6 +10701,8 @@ pub fn run() {
             set_game_companion,
             set_game_companion_ping,
             get_game_watch,
+            get_priority_service_tier,
+            set_priority_service_tier,
             #[cfg(desktop)]
             get_living_wall,
             #[cfg(desktop)]

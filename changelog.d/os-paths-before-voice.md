@@ -1,0 +1,1 @@
+- Fix system prompt so real OS paths sit before personality (voice), restoring the order the cabin tests expect after the prompt-cache prefix change.

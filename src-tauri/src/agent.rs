@@ -73,7 +73,7 @@ pub fn system_prompt_for(
     conversation_id: &str,
     chips: bool,
 ) -> String {
-    let volatile = volatile_tail(voice, &grokhub_agent::perm::config_dir(), conversation_id);
+    let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
     let mut rules = grokhub_core::cabin_rules::cabin_static_rules(desktop);
     if chips {
         rules.push_str("\n\n");
@@ -85,22 +85,25 @@ pub fn system_prompt_for(
         rules.push_str("\n\n");
         rules.push_str(&crate::code_agent::skills_block());
     }
+    // Real OS paths before personality (voice rides after the paths block).
     let home = grokhub_core::user_home();
     let paths = grokhub_agent::paths_block(workspace, home.as_deref());
     if !paths.is_empty() {
         rules.push_str("\n\n");
         rules.push_str(&paths);
     }
+    if !voice.trim().is_empty() {
+        rules.push_str("\n\n");
+        rules.push_str(voice);
+    }
     grokhub_agent::system_prompt_parts(&rules, &volatile, workspace)
 }
 
-/// Voice, then the capped SOUL and USER blocks, then open intentions, then the
-/// safety closer. The closer is present only when that tail has something to outrank.
-fn volatile_tail(voice: &str, config_dir: &std::path::Path, conversation_id: &str) -> String {
+/// SOUL and USER blocks, then open intentions, then the safety closer.
+/// Personality lives in the cached static prefix, not here. The closer is
+/// present only when that tail has something to outrank.
+fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String {
     let mut parts = Vec::new();
-    if !voice.trim().is_empty() {
-        parts.push(voice.to_string());
-    }
     // A scratch chat reads none of SOUL.md, USER.md or the user model.
     if !grokhub_agent::scratch::is_scratch(conversation_id) {
         let identity = grokhub_agent::identity_blocks(config_dir);
@@ -288,6 +291,22 @@ pub enum UiEvent {
         command: String,
         prompt: String,
         yes: String,
+    },
+    /// Grounding check on the final reply: bad or unread repo citations.
+    Unverified {
+        paths: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaced_text: Option<String>,
+    },
+    /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
+    HeavySkillConfirm {
+        id: String,
+        skill: String,
+        best_local: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cloud_model: Option<String>,
+        prompt: String,
     },
 }
 
@@ -564,6 +583,13 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             grokhub_core::panel_spec::validate_panel_spec(&checked).ok()?;
             UiEvent::Panel { id, spec }
         }
+        AcpEvent::Unverified {
+            paths,
+            replaced_text,
+        } => UiEvent::Unverified {
+            paths,
+            replaced_text,
+        },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
             let uri = app
@@ -1770,6 +1796,22 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     }
                 }
                 UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Unverified {
+                    paths,
+                    replaced_text,
+                } => {
+                    if let Some(t) = replaced_text {
+                        reply = t.clone();
+                    }
+                    if !paths.is_empty() && !reply.trim().is_empty() {
+                        grokhub_agent::grounding::note_unverified(
+                            &config_dir,
+                            &conversation_id,
+                            &reply,
+                            paths,
+                        );
+                    }
+                }
                 _ => {}
             }
             emit(ui);
@@ -3045,8 +3087,10 @@ mod tests {
             let voice = crate::personality::voice(&cfg, &settings);
             assert!(!voice.is_empty());
             let prompt = system_prompt(ws, false, &voice);
-            assert_eq!(prompt.matches(closer).count(), 1, "{prompt}");
-            assert!(prompt.trim_end().ends_with(closer), "{prompt}");
+            assert!(prompt.contains(&voice), "{prompt}");
+            // Personality sits in the static prefix after cabin rules, so a
+            // closer is not needed until identity or notes join the suffix.
+            assert_eq!(prompt.matches(closer).count(), 0, "{prompt}");
         }
     }
 

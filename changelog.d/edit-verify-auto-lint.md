@@ -1,0 +1,1 @@
+- Agent: auto-run detected lint (clippy / eslint / ruff) before the edit-verify test step; skip cleanly when none is found.

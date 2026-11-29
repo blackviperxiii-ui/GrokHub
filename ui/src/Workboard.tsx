@@ -5,7 +5,6 @@ import {
   type CSSProperties,
   type DragEvent,
   type FormEvent,
-  type KeyboardEvent,
 } from "react";
 import {
   getWorkboard,
@@ -32,6 +31,8 @@ import { StatusTracker, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
+import { PageShell } from "./LayoutPrimitives";
+import { Menu, MenuItem } from "./Menu";
 import { PageHead } from "./ui";
 
 export type WorkboardKind = "cards" | "sessions";
@@ -278,7 +279,7 @@ export function Workboard({
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
 
   return (
-    <section className="workboard" aria-label="Workboard">
+    <PageShell className="workboard" aria-label="Workboard">
       <PageHead title="Workboard" />
       <div className="workboard-kinds" role="tablist" aria-label="Board kind">
         <button
@@ -451,7 +452,7 @@ export function Workboard({
       )}
         </>
       )}
-    </section>
+    </PageShell>
   );
 }
 
@@ -573,19 +574,6 @@ function MoveMenu({
     button.current?.focus();
   }
 
-  function onKey(event: KeyboardEvent) {
-    const items = [...(menu.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
-    const at = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close();
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      items[(at + step + items.length) % items.length]?.focus();
-    }
-  }
-
   return (
     <span className="board-move">
       <button
@@ -599,21 +587,19 @@ function MoveMenu({
         Move
       </button>
       {open && (
-        <div ref={menu} className="board-menu" role="menu" aria-label="Move to" onKeyDown={onKey}>
+        <Menu ref={menu} className="board-menu" aria-label="Move to" onClose={close}>
           {dests.map((d) => (
-            <button
+            <MenuItem
               key={d.lane}
-              type="button"
-              role="menuitem"
               onClick={() => {
                 close();
                 onMove(d.lane);
               }}
             >
               {d.label}
-            </button>
+            </MenuItem>
           ))}
-        </div>
+        </Menu>
       )}
     </span>
   );

@@ -9,8 +9,8 @@ use super::{confine, str_field, u32_field, ToolOutput};
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LIMIT: u32 = 5000;
 const IMAGE_MAX_BYTES: usize = 1_500_000;
-/// One read returns at most this much text (about 12k tokens). Whole lines
-/// only; the note says which offset continues, so nothing is out of reach.
+/// Historical ceiling for one read. The live budget
+/// ([`super::output_budget::current_chars`]) may be lower on small windows.
 const READ_CHARS: usize = 50_000;
 /// A single line longer than this (minified code, a base64 blob) is cut.
 const LINE_CHARS: usize = 2_000;
@@ -103,6 +103,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
 /// note naming the offset that continues. `sparse` numbers only the first row
 /// and every tenth line; the rest read `|line`.
 pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: bool) -> String {
+    let budget = super::output_budget::for_tool(READ_CHARS);
     let mut out = String::new();
     let mut used = 0usize;
     for (i, line) in lines[start..end].iter().enumerate() {
@@ -121,7 +122,7 @@ pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: b
             None => format!("{label}|{line}\n"),
         };
         let len = row.chars().count();
-        if i > 0 && used + len > READ_CHARS {
+        if i > 0 && used + len > budget {
             out.push_str(&format!(
                 "(stopped at line {} of {} to keep this read small; read again with offset {n} to continue)\n",
                 n - 1,

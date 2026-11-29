@@ -344,8 +344,10 @@ fn cap_raw(body: &[u8]) -> (&[u8], bool) {
 }
 
 fn cap_text(text: String, raw_cut: bool) -> String {
-    let over = text.chars().count() > MD_CAP;
-    let mut text: String = text.chars().take(MD_CAP).collect();
+    // Size only: markdown conversion stays upstream of this cut.
+    let budget = super::output_budget::for_tool(MD_CAP);
+    let over = text.chars().count() > budget;
+    let mut text: String = text.chars().take(budget).collect();
     if over || raw_cut {
         if !text.ends_with('\n') {
             text.push('\n');

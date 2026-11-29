@@ -3115,4 +3115,35 @@ describe("Chat queue", () => {
     );
     expect(api.codeSessionPlan).not.toHaveBeenCalled();
   });
+
+  it("Steer button sends a mid-turn interjection without cancelling and labels it Steered", async () => {
+    let finish!: () => void;
+    api.sendChat.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = () => resolve("");
+        }),
+    );
+    api.steerChat.mockReset().mockResolvedValue(true);
+    const onConversation = vi.fn();
+    render(<Chat onOpenSettings={() => {}} onConversation={onConversation} />);
+    await waitFor(() => expect(onConversation).toHaveBeenCalledTimes(1));
+    const id = onConversation.mock.calls[0][0];
+
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "initial task{Enter}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+
+    await userEvent.type(box, "focus on tests first");
+    const steerBtn = screen.getByRole("button", { name: "Steer" });
+    expect(steerBtn).toBeVisible();
+    await userEvent.click(steerBtn);
+
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "focus on tests first"));
+    expect(api.cancelChat).not.toHaveBeenCalled();
+    expect(screen.getByText("Steered")).toBeVisible();
+    expect(screen.getByText("focus on tests first")).toBeVisible();
+
+    finish();
+  });
 });

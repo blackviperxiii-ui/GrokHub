@@ -28,6 +28,7 @@ import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { COMPANION_NAME } from "./brand";
 import { openExternal } from "./external";
+import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { artUrl } from "./nyx";
 import type { View } from "./Palette";
@@ -550,7 +551,7 @@ export function Home({
   }, [every, reads]);
 
   return (
-    <section className="home" aria-label="Home">
+    <PageShell className="home" aria-label="Home">
       <div className="home-head">
         <h2>Home</h2>
         {page?.xpBar && <XpBar xp={page.xp} full />}
@@ -633,6 +634,6 @@ export function Home({
           </p>
         </>
       )}
-    </section>
+    </PageShell>
   );
 }

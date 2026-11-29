@@ -58,9 +58,12 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Line {
     pub role: Role,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
 }
 
 /// A saved chat as the Chat page shows it.
@@ -238,6 +241,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             out.push(Line {
                 role: Role::Thought,
                 text,
+                unverified: Vec::new(),
             });
             continue;
         }
@@ -251,6 +255,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 Some(Line {
                     role: Role::Tools,
                     text,
+                    ..
                 }) => {
                     text.push_str(", ");
                     text.push_str(name);
@@ -258,6 +263,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 _ => out.push(Line {
                     role: Role::Tools,
                     text: name.clone(),
+                    unverified: Vec::new(),
                 }),
             },
             (None, true) => {}
@@ -267,10 +273,12 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 text: grokhub_core::objectives::without_markers(
                     &grokhub_core::split_chip_trailer(&text).0,
                 ),
+                unverified: Vec::new(),
             }),
             (None, false) => out.push(Line {
                 role: Role::User,
                 text,
+                unverified: Vec::new(),
             }),
         }
     }
@@ -288,6 +296,12 @@ pub fn saved(config_dir: &Path, id: &str) -> Result<SessionInfo, String> {
 pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, String> {
     let info = saved(config_dir, id)?;
     let mut all = lines(&info);
+    for line in &mut all {
+        if line.role == Role::Assistant {
+            line.unverified =
+                grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
+        }
+    }
     let earlier = all.len().saturating_sub(limit.max(1));
     let lines = all.split_off(earlier);
     Ok(Transcript {
@@ -708,6 +722,7 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
                     Role::Assistant
                 },
                 text,
+                unverified: Vec::new(),
             })
             .collect());
     }
@@ -727,7 +742,11 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
         }
         let text = texts.join("\n").trim().to_string();
         if !text.is_empty() {
-            out.push(Line { role, text });
+            out.push(Line {
+                role,
+                text,
+                unverified: Vec::new(),
+            });
         }
     }
     Ok(out)
@@ -956,6 +975,7 @@ mod tests {
         Line {
             role,
             text: text.into(),
+            unverified: Vec::new(),
         }
     }
 

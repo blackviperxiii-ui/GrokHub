@@ -16,6 +16,7 @@ import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
 import { Github } from "./Github";
 import { Hooks } from "./Hooks";
+import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 export const DISCONNECT_DETAIL =
@@ -86,8 +87,29 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
     }
   }
 
+  async function signIn(name: string) {
+    setBusy(name);
+    setAsking(null);
+    try {
+      const changed = await signInConnector(name);
+      setRows(changed.rows);
+      const mine = changed.rows.find((row) => row.name === name);
+      if (mine?.status === "error") fail(mine.error || changed.status);
+      else ok(changed.status);
+    } catch (err) {
+      fail(err);
+      try {
+        setRows(await checkConnectors());
+      } catch {
+        // The status line already names the failure.
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
-    <section className="connectors" aria-label={PAGE_TITLE}>
+    <PageShell className="connectors" aria-label={PAGE_TITLE}>
       <PageHead title={PAGE_TITLE} />
       <div className="card-buttons">
         <button type="button" disabled={busy !== null || !rows?.length} onClick={() => void check()}>
@@ -190,7 +212,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() => void act(row.name, () => signInConnector(row.name))}
+                    onClick={() => void signIn(row.name)}
                   >
                     {busy === row.name ? "Waiting for the browser…" : "Sign in"}
                   </button>
@@ -223,6 +245,6 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       {!remote && <Github />}
       {!remote && <Channels />}
       {!remote && <Hooks />}
-    </section>
+    </PageShell>
   );
 }

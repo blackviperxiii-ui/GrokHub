@@ -25,6 +25,7 @@ import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
+import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 
 export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
@@ -377,7 +378,7 @@ export function Pulse({
   const ideaCount = page?.ideas.reduce((n, g) => n + g.ideas.length, 0) ?? 0;
 
   return (
-    <section className="pulse" aria-label="Pulse">
+    <PageShell className="pulse" aria-label="Pulse">
       <div className="pulse-head">
         <div className="switch" role="group" aria-label="Pulse view">
           <button type="button" aria-pressed={tab === "feed"} onClick={() => {
@@ -547,6 +548,6 @@ export function Pulse({
           }}
         />
       )}
-    </section>
+    </PageShell>
   );
 }

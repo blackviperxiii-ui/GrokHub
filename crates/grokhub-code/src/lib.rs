@@ -8,12 +8,14 @@
 
 pub mod activity;
 pub mod chat_push;
+pub mod claude_import;
 pub mod commit;
 pub mod deploy;
 pub mod files;
 pub mod link;
 pub mod push;
 pub mod repo;
+pub mod review;
 pub mod rollback;
 pub mod runs;
 pub mod secrets;

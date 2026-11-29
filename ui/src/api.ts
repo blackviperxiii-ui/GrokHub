@@ -248,6 +248,22 @@ export type ChatEvent =
       confidence: string;
       recovery: string;
       toolRanNotVerified: boolean;
+    }
+  /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
+  | {
+      kind: "unverified";
+      paths: string[];
+      replacedText?: string;
+    }
+  /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
+  | {
+      kind: "heavySkillConfirm";
+      id: string;
+      skill: string;
+      bestLocal: string;
+      reason: string;
+      cloudModel?: string | null;
+      prompt: string;
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -440,6 +456,20 @@ export function sendChat(
     attachments,
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
+  });
+}
+
+export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
+
+export function answerHeavySkillConfirm(
+  conversationId: string,
+  choice: HeavySkillConfirmChoice,
+  cloudModel?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>("answer_heavy_skill_confirm", {
+    conversationId,
+    choice,
+    cloudModel: cloudModel ?? null,
   });
 }
 
@@ -847,6 +877,7 @@ export type LineRole = "user" | "assistant" | "tools" | "thought";
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  unverified?: string[];
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */
@@ -2291,6 +2322,13 @@ export interface MeetingLine {
   text: string;
 }
 
+export interface MeetingActionItem {
+  owner: string;
+  action: string;
+  due: string;
+  sourceQuote: string;
+}
+
 export interface MeetingRow {
   id: string;
   title: string;
@@ -2299,6 +2337,7 @@ export interface MeetingRow {
   endedMs: number | null;
   liveNotes: string;
   transcript: MeetingLine[];
+  actionItems?: MeetingActionItem[];
 }
 
 export interface MeetingHit {
@@ -2312,7 +2351,7 @@ export interface MeetingHit {
 }
 
 export interface MeetingsPage {
-  consent: { join: boolean; record: boolean };
+  consent: { join: boolean; record: boolean; redactPii: boolean };
   live: MeetingRow | null;
   past: MeetingRow[];
   hits: MeetingHit[];
@@ -2322,6 +2361,7 @@ export interface MeetingsPage {
 export type MeetingsAct =
   | { kind: "setJoin"; on: boolean }
   | { kind: "setRecord"; on: boolean }
+  | { kind: "setRedactPii"; on: boolean }
   | { kind: "start"; title: string }
   | { kind: "followNotes"; notes: string }
   | { kind: "talk"; text: string }
@@ -3584,6 +3624,8 @@ export interface PluginRow {
   enabled: boolean;
   /** Installed through GrokHub, so it can be removed here. */
   installed: boolean;
+  /** Git commit the copy was checked out at, or empty. */
+  installedSha?: string;
 }
 
 export interface PluginPage {
@@ -3604,6 +3646,9 @@ export interface PluginEntry {
   /** An https page about the plugin, or empty. */
   homepage?: string;
   keywords?: string[];
+  /** Pinned git commit from the index, or empty. */
+  sha?: string;
+  domains?: string[];
 }
 
 export interface PluginMarket {
@@ -3660,8 +3705,8 @@ export function pluginAct(name: string, act: PluginAct): Promise<PluginPage> {
   return invoke<PluginPage>("plugin_act", { name, act });
 }
 
-export function installPlugin(source: string): Promise<PluginPage> {
-  return invoke<PluginPage>("install_plugin", { source });
+export function installPlugin(source: string, sha?: string): Promise<PluginPage> {
+  return invoke<PluginPage>("install_plugin", { source, sha: sha || null });
 }
 
 export function fetchPluginMarket(url: string): Promise<PluginMarket> {
@@ -5217,6 +5262,19 @@ export function setLivingWall(on: boolean): Promise<LivingWall> {
   return invoke<LivingWall>("set_living_wall", { on });
 }
 
+/** Settings → Account → Priority service tier (`app.json` priorityServiceTier). Off by default. */
+export interface PriorityServiceTier {
+  on: boolean;
+}
+
+export function getPriorityServiceTier(): Promise<PriorityServiceTier> {
+  return invoke<PriorityServiceTier>("get_priority_service_tier");
+}
+
+export function setPriorityServiceTier(on: boolean): Promise<PriorityServiceTier> {
+  return invoke<PriorityServiceTier>("set_priority_service_tier", { on });
+}
+
 /** The living wall's cover as it starts, lands in the Imagine gallery, or
  * fails (`living_wall::News`). */
 export type WallNews = { state: "painting"; title: string } | { state: "painted"; title: string } | { state: "failed" };
@@ -5515,6 +5573,41 @@ export interface RepoRulesBundle {
     bytes: number;
   }>;
   promptBlock: string;
+}
+
+/** One Claude Code session row for the Code tab import picker. */
+export interface ClaudeSessionRow {
+  id: string;
+  title: string;
+  cwd?: string | null;
+  path: string;
+  turnCount: number;
+  updatedMs: number;
+  matchesWorkspace: boolean;
+}
+
+/** Sanitized Claude Code session context ready for a Code thread. */
+export interface ClaudeImport {
+  title: string;
+  cwd?: string | null;
+  turns: Array<{ role: string; text: string }>;
+  files: string[];
+  context: string;
+}
+
+/** Recent Claude Code sessions matching the open workspace. */
+export function claudeSessionsList(): Promise<ClaudeSessionRow[]> {
+  return invoke<ClaudeSessionRow[]>("claude_sessions_list");
+}
+
+/** Import one Claude Code session JSONL into sanitized context text. */
+export function claudeSessionImport(path: string): Promise<ClaudeImport> {
+  return invoke<ClaudeImport>("claude_session_import", { path });
+}
+
+/** System file picker for a Claude Code `.jsonl`; null when cancelled. */
+export function claudeSessionPick(): Promise<ClaudeImport | null> {
+  return invoke<ClaudeImport | null>("claude_session_pick");
 }
 
 export function codeProjects(): Promise<CodeProjects> {
@@ -5990,6 +6083,8 @@ export type CodeBackupStrategy =
 
 export interface CodePanelSettings {
   localOnlyNonstop: boolean;
+  /** Code tab only. Separate from Settings → Privacy offline-only. */
+  codeLocalOnly: boolean;
   backupBeforeRisky: boolean;
   maxRepeatedFailures: number;
   stallTimeoutMins: number;
@@ -6040,6 +6135,56 @@ export function codePanelBackupRestore(
   return invoke<CodeBackupRestoreResult>("code_panel_backup_restore", {
     backupId,
   });
+}
+
+/** One board the Code tab picker can select. */
+export interface BoardPick {
+  id: string;
+  title: string;
+}
+
+/** One line in the board watcher activity log. */
+export interface BoardActivity {
+  atMs: number;
+  kind: string;
+  cardId: string;
+  detail: string;
+  url: string;
+}
+
+/** Code tab board watcher for the open project. `enabled` defaults off. */
+export interface BoardWatchView {
+  enabled: boolean;
+  projectId: string;
+  projectName: string;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+  providers: string[];
+  activities: BoardActivity[];
+}
+
+export interface BoardWatchSave {
+  enabled: boolean;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+}
+
+export function boardWatchView(): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_view");
+}
+
+export function boardWatchSave(input: BoardWatchSave): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_save", { input });
+}
+
+export function boardWatchBoards(provider: string, query: string): Promise<BoardPick[]> {
+  return invoke<BoardPick[]>("board_watch_boards", { provider, query });
 }
 
 /** Settings → Code → Coding skills (vstack): active version/commit and sync state. */

@@ -1,0 +1,1 @@
+- A connector sign-in the user just finished connects without a second approval. A failed, canceled, agent-started, or background refresh still keeps its gate.
