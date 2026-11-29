@@ -1595,8 +1595,119 @@ fn run_turn(
                     && !crate::session_tools::plan_on(input.conversation_id)
                     && edit_verify.needs_verify()
                 {
-                    if let Some(cmd) =
-                        crate::edit_verify::detect_command(input.workspace, modified_paths)
+                    // Order 0.13: auto-lint before the test/check step.
+                    let lint_cmd = crate::edit_verify::detect_lint(input.workspace, modified_paths);
+                    let mut skip_test_after_lint = false;
+                    if let Some(ref lint) = lint_cmd {
+                        let lint_id = format!("edit-lint-{}", edit_verify.attempts() + 1);
+                        on_event(LoopEvent::Tool {
+                            id: lint_id.clone(),
+                            name: "edit_lint".into(),
+                            status: "in_progress".into(),
+                            detail: lint.command.clone(),
+                            image: None,
+                        });
+                        let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+                        let lint_out = crate::edit_verify::run_sandboxed(
+                            input.workspace,
+                            Some(input.conversation_id),
+                            lint,
+                            &stop,
+                        );
+                        on_event(LoopEvent::Tool {
+                            id: lint_id,
+                            name: "edit_lint".into(),
+                            status: if lint_out.failed {
+                                "failed".into()
+                            } else {
+                                "completed".into()
+                            },
+                            detail: lint_out.text.clone(),
+                            image: None,
+                        });
+                        if input.cancel.is_cancelled() {
+                            return finish(
+                                input,
+                                StopReason::Cancelled,
+                                usage,
+                                compacted_once,
+                                true,
+                            );
+                        }
+                        if stop_for_halt(input) {
+                            return finish(input, StopReason::Halted, usage, compacted_once, true);
+                        }
+                        let ran_args = serde_json::json!({ "command": lint.command }).to_string();
+                        ran.push(crate::post_check::Ran::new(
+                            "run_terminal_command",
+                            &ran_args,
+                            !lint_out.failed,
+                            &lint_out.text,
+                        ));
+                        if lint_out.failed {
+                            // Lint failures share MAX_ATTEMPTS with the test step.
+                            let outcome =
+                                edit_verify.record_result(&lint.command, false, &lint_out.text);
+                            let on_local = crate::route::live::step_on_device()
+                                || crate::route::local::is_local(input.model);
+                            crate::edit_verify::sync_local_verify_flag(&outcome, on_local);
+                            match outcome {
+                                crate::edit_verify::VerifyOutcome::Passed { .. } => {}
+                                crate::edit_verify::VerifyOutcome::Failed { .. } => {
+                                    if let Some(note) =
+                                        crate::edit_verify::EditVerifyState::failure_note(&outcome)
+                                    {
+                                        crate::route::ladder::note_low_check();
+                                        history.push(cabin_note(&note));
+                                        continue;
+                                    }
+                                }
+                                crate::edit_verify::VerifyOutcome::Exhausted {
+                                    command,
+                                    output,
+                                    attempts,
+                                } => {
+                                    if on_local
+                                        && !verify_escalated
+                                        && !crate::code_panel::session_local_only(
+                                            input.conversation_id,
+                                        )
+                                        && !grokhub_core::offline::enabled()
+                                    {
+                                        verify_escalated = true;
+                                        edit_verify.reset_attempts_for_escalation();
+                                        on_event(LoopEvent::Thought(format!(
+                                            "Local verification (`{}`) failed after {attempts} \
+                                             attempts — escalating to frontier model.",
+                                            lint.label
+                                        )));
+                                        history.push(cabin_note(
+                                            &crate::edit_verify::escalation_note(
+                                                &command, &output, attempts,
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                    on_event(LoopEvent::Thought(format!(
+                                        "Verification (`{}`) still failing after {attempts} \
+                                         attempts.",
+                                        lint.label
+                                    )));
+                                    // Exhausted without escalate: end the turn; do not run tests.
+                                    skip_test_after_lint = true;
+                                }
+                            }
+                        }
+                        // Lint passed: do not mark verified yet — run the test step next.
+                    } else {
+                        on_event(LoopEvent::Thought(
+                            crate::edit_verify::LINT_SKIP_NOTE.to_string(),
+                        ));
+                    }
+
+                    if !skip_test_after_lint
+                        && let Some(cmd) =
+                            crate::edit_verify::detect_command(input.workspace, modified_paths)
                     {
                         let verify_id = format!("edit-verify-{}", edit_verify.attempts() + 1);
                         on_event(LoopEvent::Tool {
@@ -13366,6 +13477,240 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(row.cost_in_usd_ticks, 3_000_000);
         assert_eq!(row.stop_reasons.get("end_turn").copied(), Some(1));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
+        let dir = workspace("edit-verify-lint-order");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/src/lib.rs"),
+            "pub fn n() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let kinds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let kinds_ref = kinds.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            kinds_ref.lock().unwrap().push(cmd.kind.to_string());
+            ToolOutput::ok(format!("{} ok", cmd.kind))
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 2 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            *kinds.lock().unwrap(),
+            vec!["cargo-clippy".to_string(), "cargo-crate".to_string()],
+            "clippy must run before cargo test"
+        );
+        let tool_names: Vec<&str> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                LoopEvent::Tool { name, status, .. }
+                    if status == "in_progress"
+                        && (name == "edit_lint" || name == "edit_verify") =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_names, vec!["edit_lint", "edit_verify"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_verify_lint_failure_produces_one_retry_message() {
+        let dir = workspace("edit-verify-lint-fail");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/src/lib.rs"),
+            "pub fn n() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            if cmd.kind == "cargo-clippy" {
+                if n == 0 {
+                    ToolOutput::err("error: this function has too many arguments")
+                } else {
+                    ToolOutput::ok("clippy ok")
+                }
+            } else {
+                ToolOutput::ok("test ok")
+            }
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 2 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("first try"),
+                ScriptTurn::calls(
+                    vec![call(
+                        "w2",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 3 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("fixed"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, _events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+
+        let seen = script.seen.lock().unwrap();
+        assert!(seen.len() >= 3, "expected retry turn, got {}", seen.len());
+        let retry_prompt = format!("{:?}", seen[2]);
+        assert!(
+            retry_prompt.contains("Verification failed before completing your coding turn"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("cargo clippy -p alpha"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("too many arguments"),
+            "{retry_prompt}"
+        );
+        // First attempt: lint only (failed). Second: lint + test.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_verify_skips_lint_cleanly_when_none_detected() {
+        let dir = workspace("edit-verify-lint-skip");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 42 }\n").unwrap();
+        std::fs::write(
+            dir.join("tests/check.rs"),
+            "#[test] fn t() { assert_eq!(42, 42); }\n",
+        )
+        .unwrap();
+
+        let _runner = crate::edit_verify::TestRunnerGuard::set(|_ws, cmd| {
+            assert_eq!(cmd.kind, "rustc-test");
+            ToolOutput::ok("test result: ok. 1 passed; 0 failed")
+        });
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 42 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE
+        )));
+        assert!(!events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, .. } if name == "edit_lint"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, status, .. }
+                if name == "edit_verify" && status == "completed"
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
