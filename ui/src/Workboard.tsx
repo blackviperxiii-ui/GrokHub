@@ -31,6 +31,7 @@ import { StatusTracker, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
+import { PageShell } from "./LayoutPrimitives";
 import { Menu, MenuItem } from "./Menu";
 import { PageHead } from "./ui";
 
@@ -278,7 +279,7 @@ export function Workboard({
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
 
   return (
-    <section className="workboard" aria-label="Workboard">
+    <PageShell className="workboard" aria-label="Workboard">
       <PageHead title="Workboard" />
       <div className="workboard-kinds" role="tablist" aria-label="Board kind">
         <button
@@ -451,7 +452,7 @@ export function Workboard({
       )}
         </>
       )}
-    </section>
+    </PageShell>
   );
 }
 
