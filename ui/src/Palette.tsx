@@ -209,6 +209,7 @@ const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
   appearance: ["theme", "dark mode", "light mode", "colors", "text size", "reduce motion"],
   account: ["api key"],
   aiModels: ["provider"],
+  errorReports: ["errors", "crash", "self heal", "heal", "bug report"],
 };
 
 /** The rows for `query`, in order: suggestions (while nothing is typed),

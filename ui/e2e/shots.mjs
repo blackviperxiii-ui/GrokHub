@@ -83,6 +83,7 @@ const SETTINGS_SECTIONS = [
   { section: "Local AI", category: "AI & chat" },
   { section: "AI models", category: "AI & chat" },
   { section: "Web access", category: "Privacy & safety" },
+  { section: "Error reports", category: "Help & updates" },
   { section: "Labs", category: "Help & updates" },
   { section: "About", category: "Help & updates" },
 ];

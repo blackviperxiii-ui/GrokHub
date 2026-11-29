@@ -1,17 +1,21 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { ErrorBoundary, installGlobalErrorReporting } from "./ErrorBoundary";
 import { Root } from "./Pair";
 import "./styles.css";
 import { applyCachedTheme } from "./theme";
 
 // Paint in last time's theme; Settings corrects it once it loads.
 applyCachedTheme();
+installGlobalErrorReporting();
 
 const root = document.getElementById("root");
 if (root) {
   createRoot(root).render(
     <StrictMode>
-      <Root />
+      <ErrorBoundary label="App">
+        <Root />
+      </ErrorBoundary>
     </StrictMode>,
   );
 }

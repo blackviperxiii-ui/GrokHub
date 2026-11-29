@@ -47,6 +47,7 @@ import { Personality } from "./Personality";
 import { Playbooks } from "./Playbooks";
 import { Learned } from "./Learned";
 import { Privacy } from "./Privacy";
+import { ErrorReports } from "./ErrorReports";
 import {
   CATEGORY_LABELS,
   SECTION_LABELS,
@@ -332,6 +333,7 @@ export function Settings({
             {section === "aiModels" && caps.localAi && <AiModels />}
             {section === "webAccess" && caps.webAccess && <WebAccess />}
             {section === "labs" && caps.plugins && <Labs />}
+            {section === "errorReports" && <ErrorReports />}
             {section === "about" && <About version={loaded.version} />}
           </section>
         </div>

@@ -85,6 +85,7 @@ vi.mock("./Behavior", () => ({
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
 }));
+vi.mock("./ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
 vi.mock("./Background", () => ({ Background: () => <p>Background panel</p> }));
 // Auto setup has its own tests (AutoSetup.test.tsx); here it stands for a page
 // that saves settings on its own.
@@ -406,7 +407,7 @@ describe("Settings", () => {
       "AI & chat": ["Defaults", "Personality", "Playbooks"],
       "Your PC": ["General", "Behavior", "Background"],
       "Privacy & safety": ["Privacy & data", "Permissions"],
-      "Help & updates": ["About"],
+      "Help & updates": ["About", "Error reports"],
     });
   });
 
@@ -421,7 +422,7 @@ describe("Settings", () => {
       "AI & chat": ["Defaults", "Personality", "Playbooks", "Pulse", "Local AI", "AI models"],
       "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers", "Code"],
       "Privacy & safety": ["Privacy & data", "Permissions", "Web access"],
-      "Help & updates": ["About", "Labs"],
+      "Help & updates": ["About", "Error reports", "Labs"],
     });
     // A category opens on its first page.
     expect(screen.getByRole("heading", { level: 1, name: "About" })).toBeTruthy();
