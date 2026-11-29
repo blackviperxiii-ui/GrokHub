@@ -97,7 +97,7 @@ fn turn_tool_set(session: &str, model: &str) -> Option<ToolSet> {
     }
     let brief = crate::checkpoint::turn_brief(session);
     if tools::coding::wants(session, model, brief.as_ref()) {
-        return Some(ToolSet::coding());
+        return Some(tools::coding::tool_set_for_session(session));
     }
     None
 }
@@ -1208,7 +1208,10 @@ fn run_turn(
             ) {
                 (Some(parents), _) => parents,
                 (None, Some(set)) => tools::schemas_for_job(&gate, &set),
-                (None, None) if lean_coding => tools::schemas_for_job(&gate, &ToolSet::coding()),
+                (None, None) if lean_coding => tools::schemas_for_job(
+                    &gate,
+                    &tools::coding::tool_set_for_session(input.conversation_id),
+                ),
                 (None, None) => tools::schemas_for(&gate),
             }
         };

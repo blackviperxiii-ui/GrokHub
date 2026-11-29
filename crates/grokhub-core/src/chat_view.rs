@@ -795,13 +795,17 @@ pub(crate) fn host_cmd_heredoc_delim(line: &str) -> Option<String> {
 }
 
 /// Drop “an image is attached” narration. Cabin eyes / a drop already sent the frame.
+/// Also strips raw `<chips>` markup so reply-chip trailers never show in the
+/// thought process.
 pub fn scrub_thought(text: &str) -> String {
     let text = crate::turn_timeline::thought_text(text);
+    let (text, _) = crate::chip_trailer::split_chip_trailer(&text);
     let mut out = String::new();
     for chunk in split_thought_chunks(&text) {
         if thought_chunk_is_attach_noise(chunk)
             || thought_chunk_is_false_no_computer(chunk)
             || thought_chunk_is_mode_chatter(chunk)
+            || thought_chunk_is_chip_markup(chunk)
         {
             continue;
         }
@@ -812,6 +816,27 @@ pub fn scrub_thought(text: &str) -> String {
         .join(" ")
         .trim()
         .to_string()
+}
+
+/// A thought chunk that is only leftover chip-trailer markup or a chip line.
+fn thought_chunk_is_chip_markup(chunk: &str) -> bool {
+    let t = chunk.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower == "<chips>" || lower == "</chips>" || lower.starts_with("<chips>") {
+        return true;
+    }
+    // kind|target|label lines that leaked from a chips block.
+    let parts: Vec<&str> = t.splitn(3, '|').collect();
+    if parts.len() == 3 {
+        let kind = parts[0].trim().to_ascii_lowercase();
+        if kind == "ask" || kind == "open" {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn split_thought_chunks(text: &str) -> Vec<&str> {
@@ -1955,6 +1980,28 @@ mod tests {
         assert!(v
             .iter()
             .any(|x| x.kind == ChatKind::Assistant && x.body.contains("Bluetooth")));
+    }
+
+    #[test]
+    fn thought_drops_raw_chips_markup() {
+        assert_eq!(
+            scrub_thought(
+                "I should open the board.\n<chips>\nask|Show the Command Center|Open board\nopen|settings|Settings\n</chips>"
+            ),
+            "I should open the board."
+        );
+        assert_eq!(
+            scrub_thought("Plan the edit. ask|Add a test for login|Test login"),
+            "Plan the edit."
+        );
+        assert_eq!(scrub_thought("Need a snapshot."), "Need a snapshot.");
+        let kept = visible_chat(&[(
+            "assistant".into(),
+            "THINKING:\nCall Notion next.\n<chips>\nask|List ready cards|Ready cards\n</chips>\n\nWorking on it.".into(),
+        )]);
+        assert_eq!(kinds(&kept), vec![ChatKind::Thought, ChatKind::Assistant]);
+        assert_eq!(kept[0].body, "Call Notion next.");
+        assert_eq!(kept[1].body, "Working on it.");
     }
 
     #[test]

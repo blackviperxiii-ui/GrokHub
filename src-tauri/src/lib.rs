@@ -1438,17 +1438,42 @@ async fn chat_turn(
         chat_trials::said(&config_dir, &conversation_id, &text, started);
     }
     let stop = tauri::async_runtime::spawn_blocking(move || {
+        let work = own_folder
+            .clone()
+            .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
+        // Heavy skills without "Run locally anyway" never silently stand in a
+        // weaker local model for low memory / power / battery / a game.
+        let allow_weak_local = matches!(
+            grokhub_agent::code_panel::peek_heavy_override(&conversation_id),
+            Some(grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway)
+        );
+        let code_local = coding && grokhub_agent::code_panel::session_local_only(&conversation_id);
+        let _coding_only =
+            code_local.then(|| grokhub_agent::route::local_swap::CodingOnlyGuard::arm(true));
+        let _heavy_no_downgrade = (code_local
+            && !allow_weak_local
+            && grokhub_agent::skills::heavy_skill_in_prompt(&work, &text).is_some())
+        .then(|| grokhub_agent::route::local_swap::HeavyNoDowngradeGuard::arm(true));
         let mut route = chat_route(&settings, mode, &config_dir, &conversation_id)?;
         // A resumed card's turn runs no looser than its run started.
         route.mode = card_chat::turn_mode(&conversation_id, route.mode);
         if let Some(dir) = own_folder {
             route.workspace = dir;
+        } else {
+            route.workspace = work;
         }
         route.lead = lead;
-        // Dynamic chat and quips step per turn from this chat's voice settings,
-        // at the page's local hour (UTC when the page sent no clock).
-        let offset = clock.map_or(0, |c| c.at(grokhub_core::now_ms()).utc_offset_min());
-        route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
+        // Code tab sessions keep chat personality out of the system prompt and
+        // the per-turn voice flow.
+        if coding {
+            route.voice.clear();
+            route.voice_session = None;
+        } else {
+            // Dynamic chat and quips step per turn from this chat's voice settings,
+            // at the page's local hour (UTC when the page sent no clock).
+            let offset = clock.map_or(0, |c| c.at(grokhub_core::now_ms()).utc_offset_min());
+            route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
+        }
         let id = conversation_id.clone();
         // The episode panel follows the chat's open episode while it runs.
         let halt_watch = Arc::new(std::sync::atomic::AtomicBool::new(false));

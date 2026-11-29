@@ -161,3 +161,22 @@ fn only_a_code_session_prompt_carries_the_skills() {
     assert!(!plain.contains(SKILLS_HEAD));
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn a_code_session_prompt_drops_chat_personality() {
+    let cfg = std::env::temp_dir().join(format!("code-agent-voice-cfg-{}", std::process::id()));
+    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let dir = std::env::temp_dir();
+    let voice = "Personality: Sarcastic Sidekick. Be snarky.";
+    bind(&dir, "code-agent-no-voice", true);
+    let coding = crate::agent::system_prompt_for(&dir, false, voice, "code-agent-no-voice", false);
+    assert!(coding.contains(SKILLS_HEAD));
+    assert!(
+        !coding.contains(voice),
+        "Code tab must not carry chat personality: {coding}"
+    );
+    bind(&dir, "code-agent-no-voice", false);
+    let plain = crate::agent::system_prompt_for(&dir, false, voice, "code-agent-no-voice", false);
+    assert!(plain.contains(voice), "{plain}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}

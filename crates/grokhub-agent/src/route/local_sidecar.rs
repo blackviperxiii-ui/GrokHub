@@ -1518,6 +1518,24 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
             Plan::Later { model, stand_in } => Plan::Load { model, stand_in },
             other => other,
         };
+        // A heavy skill without LocalAnyway never keeps or starts on a silent
+        // capacity stand-in (tight memory, OOM, lighter, battery, game).
+        if super::local_swap::heavy_no_downgrade() {
+            let keep_why = matches!(swap, Plan::Keep | Plan::Later { .. })
+                .then(|| slot.as_ref().and_then(|s| s.stand_in))
+                .flatten()
+                .filter(|s| s.is_capacity_downgrade());
+            let load_why = match &swap {
+                Plan::Load { stand_in, .. } => stand_in.filter(|s| s.is_capacity_downgrade()),
+                _ => None,
+            };
+            if let Some(why) = keep_why.or(load_why) {
+                return Err(format!(
+                    "heavy skill needs confirmation before running as {}",
+                    why.reason()
+                ));
+            }
+        }
         let (model, stand_in) = match swap {
             Plan::Keep | Plan::Later { .. } => (paths.model.clone(), None),
             Plan::Load { model, stand_in } => {
@@ -1679,6 +1697,11 @@ fn start_or_stand_in(
     let mut refused = super::local_swap::Refusals::default();
     let mut started = start(&paths);
     while let Err(e) = &started {
+        // Heavy skills must not walk down to a weaker model after an OOM or
+        // pair-fit miss; the confirm card owns that choice.
+        if super::local_swap::heavy_no_downgrade() {
+            break;
+        }
         let oom_before = walk == Some(StandIn::OutOfMemory);
         let Some((model, why)) = next_step(e, &paths.model, &disk, oom_before) else {
             break;
