@@ -10,6 +10,7 @@ import {
   type PluginRow,
 } from "./api";
 import { Connectors } from "./Connectors";
+import { PageShell } from "./LayoutPrimitives";
 import { Skills } from "./Skills";
 import { StatusLine, useNote } from "./ui";
 
@@ -109,7 +110,7 @@ export function Marketplace({
 }) {
   const [tab, setTab] = useState<Tab>("plugins");
   return (
-    <section className="labs marketplace" aria-label="Marketplace">
+    <PageShell className="labs marketplace" aria-label="Marketplace">
       <h2>Marketplace</h2>
       <p className="note">{MARKETPLACE_NOTE}</p>
       <div className="code-side-tabs marketplace-tabs" role="tablist" aria-label="Marketplace kinds">
@@ -142,7 +143,7 @@ export function Marketplace({
         {tab === "skills" && <Skills onUse={onUse} onOpenConnectors={() => setTab("connectors")} remote={remote} />}
         {tab === "connectors" && <Connectors remote={remote} />}
       </div>
-    </section>
+    </PageShell>
   );
 }
 
