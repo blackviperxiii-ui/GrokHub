@@ -10042,4 +10042,100 @@ fieldset.channel label {
   }
 }
 
+/* Order 0.064 Slice S2 (Work views): remove 880/760px page caps and adapt grids via @container page. */
+.automations.page-shell,
+.agents.page-shell,
+.team.page-shell,
+.command-box.page-shell,
+.objectives.page-shell,
+.workboard.page-shell {
+  max-width: none;
+  margin-inline: 0;
+}
+
+.objectives.page-shell > *,
+.objectives.page-shell .objectives-card {
+  max-width: none;
+  margin-inline: 0;
+  align-self: stretch;
+}
+
+.objectives.page-shell .objectives-back {
+  align-self: flex-start;
+}
+
+.workboard.page-shell .workboard-kinds {
+  flex-wrap: wrap;
+}
+
+.workboard.page-shell .board-columns {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--page-gap);
+  flex: 1 1 auto;
+  align-items: start;
+}
+
+.automations.page-shell .add {
+  flex-wrap: wrap;
+}
+
+.team.page-shell .team-about,
+.team.page-shell .team-reply {
+  max-width: min(100%, 72ch);
+}
+
+.command-box.page-shell .code-test-row {
+  flex-wrap: wrap;
+}
+
+.command-box.page-shell .command-box-line {
+  flex: 1 1 240px;
+  width: 100%;
+  min-width: 0;
+}
+
+.command-box.page-shell pre,
+.command-box.page-shell .command-box-list,
+.automations.page-shell pre,
+.agents.page-shell pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.workboard.page-shell .card,
+.automations.page-shell .card,
+.agents.page-shell .card,
+.team.page-shell .card,
+.objectives.page-shell .card,
+.command-box.page-shell .card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+@container page (min-width: 960px) {
+  .automations.page-shell .rows,
+  .team.page-shell .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+
+  .agents.page-shell:not(.helpers-panel) .rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
+@container page (min-width: 1080px) {
+  .objectives.page-shell .goal-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+    gap: var(--page-gap);
+    align-items: start;
+  }
+}
+
 

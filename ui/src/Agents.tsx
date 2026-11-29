@@ -900,7 +900,8 @@ export function Agents({
   return (
     <section
       ref={section}
-      className={onOpenChat ? "agents" : "agents helpers-panel"}
+      className={onOpenChat ? "page-shell agents" : "page-shell agents helpers-panel"}
+      data-layout-shell="true"
       aria-label={onOpenChat ? "Agents" : "Helpers"}
     >
       {onOpenChat && <PageHead title="Agents">Background jobs and to-dos for the open chat.</PageHead>}

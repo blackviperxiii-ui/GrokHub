@@ -44,7 +44,18 @@ export const NAV_VIEWS = [
   { id: "settings", label: "Settings" },
 ];
 
-export const DEFAULT_REQUIRED_VIEWS = ["home", "chat", "code", "library"];
+export const DEFAULT_REQUIRED_VIEWS = [
+  "home",
+  "chat",
+  "code",
+  "library",
+  "workboard",
+  "automations",
+  "agents",
+  "team",
+  "objectives",
+  "command",
+];
 
 const WIDTHS = [];
 for (let w = 640; w <= 5120; w += 160) WIDTHS.push(w);
@@ -131,9 +142,12 @@ function measureInPage() {
 
   const views = document.querySelector(".views");
   const viewsRect = views ? views.getBoundingClientRect() : null;
-  const activeWrapper = Array.from(document.querySelectorAll(".views > div")).find(
-    (d) => !d.hidden && d.getBoundingClientRect().width > 0,
-  );
+  const activeWrapper = views
+    ? Array.from(views.children).find((el) => {
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && !el.hidden && el.getBoundingClientRect().width > 0;
+      })
+    : null;
   // Look through direct wrapper / dock to the active view's top-level container.
   const pageContainer = activeWrapper
     ? activeWrapper.matches('[data-layout-shell="true"]')
@@ -278,6 +292,19 @@ function measureInPage() {
 async function openView(page, label) {
   const btn = page.getByRole("navigation", { name: "Views" }).getByRole("button", { name: label, exact: true });
   await btn.click({ timeout: 15_000 });
+  await page
+    .waitForFunction(
+      () => {
+        const v = document.querySelector(".views");
+        if (!v) return false;
+        return Array.from(v.children).some((el) => {
+          const cs = getComputedStyle(el);
+          return cs.display !== "none" && !el.hidden && el.getBoundingClientRect().width > 0;
+        });
+      },
+      { timeout: 10_000 },
+    )
+    .catch(() => {});
   await page.evaluate(
     () =>
       new Promise((resolve) =>
