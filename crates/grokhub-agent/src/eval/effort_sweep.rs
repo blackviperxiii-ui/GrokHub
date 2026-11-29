@@ -281,6 +281,7 @@ mod tests {
             picks: Vec::new(),
             tool_calls: 0,
             malformed_calls: 0,
+            tools_run: 0,
         });
         report.attempts.push(crate::eval::live::Attempt {
             task: "beta",
@@ -306,6 +307,7 @@ mod tests {
             picks: Vec::new(),
             tool_calls: 0,
             malformed_calls: 0,
+            tools_run: 0,
         });
         let arm = EffortArmMetrics::from_report("low", &report);
         assert_eq!(arm.effort, "low");
