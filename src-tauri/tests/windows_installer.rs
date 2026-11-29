@@ -13,5 +13,9 @@ fn the_windows_installer_hooks_file_is_where_the_config_points() {
         .expect("bundle.windows.nsis.installerHooks");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(hooks);
     let text = std::fs::read_to_string(&path).expect("installer hooks file");
-    assert!(text.contains("!macro NSIS_HOOK_POSTINSTALL"), "{}", path.display());
+    assert!(
+        text.contains("!macro NSIS_HOOK_POSTINSTALL"),
+        "{}",
+        path.display()
+    );
 }
