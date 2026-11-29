@@ -154,7 +154,9 @@ fn only_a_code_session_prompt_carries_the_skills() {
     let dir = std::env::temp_dir();
     bind(&dir, "code-agent-prompt", true);
     let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-prompt", false);
-    assert!(coding.contains(SKILLS_HEAD));
+    // In their own section, so a small on-device window can drop them.
+    assert!(coding.contains(&format!("<code_skills>\n{SKILLS_HEAD}")));
+    assert!(coding.contains("</code_skills>"));
     assert!(coding.contains("\n### follow-through\n"));
     bind(&dir, "code-agent-prompt", false);
     let plain = crate::agent::system_prompt_for(&dir, false, "", "code-agent-prompt", false);
