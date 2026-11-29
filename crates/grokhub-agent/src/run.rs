@@ -3779,6 +3779,7 @@ fn run_readonly_tool_batch(
     let tasks = input.tasks.clone();
     let owner = input.agent_id;
     let cancel = input.cancel.clone();
+    let context_length = input.context_length;
     let should_stop = || cancel.is_cancelled() || tasks.as_ref().is_some_and(|hub| hub.is_halted());
     let indices: Vec<usize> = (0..calls.len()).collect();
     let raw_outputs = tools::batch::run_parallel(&indices, Some(session), &should_stop, |slot| {
@@ -3786,6 +3787,7 @@ fn run_readonly_tool_batch(
         if should_stop() {
             return ToolOutput::err(gate::user_cancelled(&call.name));
         }
+        let _budget = tools::output_budget::bind(context_length);
         let ctx = ToolCtx {
             workspace,
             desktop: None,
@@ -3861,6 +3863,7 @@ fn dispatch_tool_call(
     let cancel = input.cancel.clone();
     let tasks = input.tasks.clone();
     let halt = input.halt;
+    let _budget = tools::output_budget::bind(input.context_length);
     let ctx = ToolCtx {
         workspace: input.workspace,
         desktop: input.desktop,

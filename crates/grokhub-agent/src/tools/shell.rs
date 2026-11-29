@@ -14,7 +14,6 @@ use super::ToolOutput;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
-const OUTPUT_CHARS: usize = 20_000;
 const MARKER: &str = "\n\n... (output truncated) ...\n\n";
 const POLL: Duration = Duration::from_millis(20);
 
@@ -473,20 +472,22 @@ fn timeout_ms(args: &Value) -> u64 {
 
 /// Keeps the head and tail of long output; shell and background tasks share
 /// it. With `keep`, the whole text is saved first and the marker says where.
+/// The char budget comes from [`super::output_budget`] (live context window).
 pub(crate) fn cap_output(raw: &str, keep: Option<&super::spool::Keep<'_>>) -> String {
     let text = raw.trim();
-    if text.chars().count() <= OUTPUT_CHARS {
+    let max_chars = super::output_budget::current_chars();
+    if text.chars().count() <= max_chars {
         return text.to_string();
     }
     let saved = keep.and_then(|keep| super::spool::save(keep, text));
-    cut_middle(text, saved.as_deref())
+    cut_middle(text, saved.as_deref(), max_chars)
 }
 
-/// `text`'s first and last `OUTPUT_CHARS / 2` characters. With `saved`, the
+/// `text`'s first and last `max_chars / 2` characters. With `saved`, the
 /// marker between them names the lines it cut (as `read_file` counts them)
 /// and the file that holds them all.
-fn cut_middle(text: &str, saved: Option<&str>) -> String {
-    let half = OUTPUT_CHARS / 2;
+fn cut_middle(text: &str, saved: Option<&str>, max_chars: usize) -> String {
+    let half = max_chars / 2;
     let total = text.chars().count();
     let front: String = text.chars().take(half).collect();
     let back: String = text.chars().skip(total.saturating_sub(half)).collect();
@@ -1753,10 +1754,11 @@ mod tests {
 
     #[test]
     fn a_cut_names_the_lines_it_left_out_and_the_file_that_has_them() {
+        let max = super::super::output_budget::MAX_CHARS;
         let numbers: Vec<String> = (1..=6000).map(|n| n.to_string()).collect();
         let text = format!("exit 0\n{}", numbers.join("\n"));
         assert_eq!(text.chars().count(), 28_899);
-        let cut = super::cut_middle(&text, Some("/c/tool-output/ab/shell-1.txt"));
+        let cut = super::cut_middle(&text, Some("/c/tool-output/ab/shell-1.txt"), max);
         assert!(
             cut.contains("\n\n... (output truncated: lines 2222-4001 of 6001 are cut. The whole output is in `/c/tool-output/ab/shell-1.txt`; read_file it with offset 2222.) ...\n\n"),
             "{}",
@@ -1764,17 +1766,66 @@ mod tests {
         );
         assert!(cut.starts_with("exit 0\n1\n2\n3\n"), "{}", &cut[..20]);
         assert!(cut.ends_with("5999\n6000"), "{}", &cut[cut.len() - 20..]);
-        let plain = super::cut_middle(&text, None);
+        let plain = super::cut_middle(&text, None, max);
         assert!(plain.contains(super::MARKER));
         assert_eq!(plain.chars().count(), 20_030);
         let one_line = format!("exit 0\n{}", "x".repeat(30_000));
         assert!(
-            super::cut_middle(&one_line, Some("/p"))
+            super::cut_middle(&one_line, Some("/p"), max)
                 .contains("(output truncated: line 2 of 2 is cut."),
             "one long line"
         );
         // Short output is never cut, so nothing is saved for it.
         assert_eq!(super::cap_output("  short\n", None), "short");
+    }
+
+    #[test]
+    fn tool_output_budget_scales_with_context_and_keeps_spill_path() {
+        let big = format!("exit 0\n{}", "x".repeat(30_000));
+        let _small = super::super::output_budget::bind(8_192);
+        let cut_small = super::cap_output(&big, None);
+        assert!(
+            cut_small.chars().count() < super::super::output_budget::MAX_CHARS,
+            "ctx 8192 must cap below today's 20k, got {}",
+            cut_small.chars().count()
+        );
+        assert_eq!(
+            cut_small.chars().count(),
+            super::super::output_budget::chars_for_context(8_192) + super::MARKER.chars().count()
+        );
+        drop(_small);
+
+        let _large = super::super::output_budget::bind(131_072);
+        let cut_large = super::cap_output(&big, None);
+        assert_eq!(
+            cut_large.chars().count(),
+            super::super::output_budget::MAX_CHARS + super::MARKER.chars().count()
+        );
+        drop(_large);
+
+        let root = crate::harness::test_dir("shell-budget-spill");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let _budget = super::super::output_budget::bind(8_192);
+        let keep = super::super::spool::Keep {
+            workspace: &ws,
+            session: Some("budget-spill"),
+            outside: false,
+        };
+        let with_spill = super::cap_output(&big, Some(&keep));
+        assert!(
+            with_spill.chars().count() < super::super::output_budget::MAX_CHARS
+                || with_spill.contains("tool-output"),
+            "spill cut still under or naming the file"
+        );
+        assert!(
+            with_spill.contains("The whole output is in `")
+                && with_spill.contains("tool-output")
+                && with_spill.contains("read_file it with offset"),
+            "spill path must be named in the cut message: {with_spill}"
+        );
     }
 
     #[test]
