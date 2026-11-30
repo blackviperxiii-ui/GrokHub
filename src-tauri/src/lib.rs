@@ -116,6 +116,7 @@ pub mod model_library;
 pub mod model_wait;
 pub mod mods;
 pub mod mods_agent;
+pub mod mods_art;
 pub mod mods_install;
 #[cfg(desktop)]
 mod net_watch;
@@ -10886,6 +10887,7 @@ pub fn run() {
             mods_for_you,
             mods_not_for_me,
             mods_hide_game,
+            mods_art::mods_icon,
             mods_install::mods_files,
             mods_install::mods_requested,
             mods_install::mods_drop_request,

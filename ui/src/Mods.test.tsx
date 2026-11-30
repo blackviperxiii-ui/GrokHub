@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   modsForYou: vi.fn<() => Promise<ModSuggestion[]>>(),
   modsNotForMe: vi.fn<(source: string, id: string) => Promise<void>>(),
   modsHideGame: vi.fn<(game: string, hidden: boolean) => Promise<void>>(),
+  modsIcon: vi.fn<(url: string) => Promise<string | null>>(),
   openUrl: vi.fn<(url: string) => Promise<void>>(),
 }));
 
@@ -96,6 +97,7 @@ beforeEach(() => {
   api.modsForYou.mockResolvedValue([]);
   api.modsNotForMe.mockResolvedValue();
   api.modsHideGame.mockResolvedValue();
+  api.modsIcon.mockResolvedValue(null);
   api.openUrl.mockResolvedValue();
 });
 
@@ -203,5 +205,42 @@ describe("Mods", () => {
     render(<Mods />);
     expect(await screen.findByText(NO_GAMES)).toBeInTheDocument();
     expect(api.modsBrowse).not.toHaveBeenCalled();
+  });
+
+  it("fetches and renders CSP-safe data thumbnails, keeps blanks as placeholders, and falls back on error", async () => {
+    const thumbUrl = "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg";
+    const failUrl = "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/99999/broken.jpg";
+    const dataImg =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    api.modsBrowse.mockResolvedValue(
+      page([
+        mod({ id: "12604", name: "SkyUI", iconUrl: thumbUrl }),
+        mod({ id: "2", name: "No Art", iconUrl: null }),
+        mod({ id: "3", name: "Blank Art", iconUrl: "   " }),
+        mod({ id: "4", name: "Broken Art", iconUrl: failUrl }),
+      ]),
+    );
+    api.modsIcon.mockImplementation(async (u) => (u === thumbUrl ? dataImg : u === failUrl ? dataImg : null));
+
+    const { container } = render(<Mods />);
+    const list = await screen.findByRole("list", { name: "Mods" });
+    await waitFor(() => {
+      const imgs = list.querySelectorAll("img.mods-icon");
+      expect(imgs).toHaveLength(2);
+      expect(imgs[0]).toHaveAttribute("src", dataImg);
+      expect(imgs[0]).toBeVisible();
+    });
+    expect(api.modsIcon).toHaveBeenCalledWith(thumbUrl);
+    expect(api.modsIcon).not.toHaveBeenCalledWith("");
+    expect(api.modsIcon).not.toHaveBeenCalledWith("   ");
+    expect(container.querySelectorAll("div.mods-icon.placeholder")).toHaveLength(2);
+
+    // Firing an image load error replaces the broken image cleanly with the placeholder.
+    const imgs = list.querySelectorAll("img.mods-icon");
+    imgs[1].dispatchEvent(new Event("error", { bubbles: true }));
+    await waitFor(() => {
+      expect(list.querySelectorAll("img.mods-icon")).toHaveLength(1);
+      expect(list.querySelectorAll("div.mods-icon.placeholder")).toHaveLength(3);
+    });
   });
 });
