@@ -1,0 +1,3 @@
+- The Import Claude session picker reads only the newest sessions from this workspace's folders instead of every transcript on disk.
+- A Windows container command that itself exits with 0xC0000142 keeps its output and exit code; only a PowerShell that never started turns the container off.
+- Removed unused code: the nested submenu primitive, the unused code-review parser and a few dead helpers.

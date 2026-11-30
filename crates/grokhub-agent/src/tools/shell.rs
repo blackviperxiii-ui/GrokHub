@@ -1115,6 +1115,74 @@ fn take_buf(buf: &Mutex<CapBuf>) -> Vec<u8> {
     .bytes()
 }
 
+/// A process whose DLLs failed to initialize exits with this NTSTATUS.
+#[cfg(any(windows, test))]
+const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+
+/// How a process container's command ended.
+#[cfg(any(windows, test))]
+enum ContainerEnd {
+    Ran(ToolOutput),
+    /// PowerShell died starting up inside the container (some Windows builds
+    /// refuse its DLLs there) before it printed anything, so the command
+    /// never ran.
+    DidNotStart,
+}
+
+/// Run a container's command to its end, a stop or the timeout. Exit code
+/// 0xC0000142 with no output at all is PowerShell failing to start; with
+/// output, it is the command's own exit code.
+#[cfg(any(windows, test))]
+fn wait_container(mut bg: BgProc, timeout_ms: u64, stop: &dyn Fn() -> bool) -> ContainerEnd {
+    enum End {
+        Exited(u32),
+        TimedOut,
+        Killed,
+    }
+    let out_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let err_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let readers = [
+        spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
+        spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
+    ];
+    let started = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    let end = loop {
+        if stop() {
+            bg.kill_tree();
+            break End::Killed;
+        }
+        if started.elapsed() >= limit {
+            bg.kill_tree();
+            break End::TimedOut;
+        }
+        match bg.poll() {
+            WaitPoll::Running => std::thread::sleep(POLL),
+            WaitPoll::Exited(code) => {
+                bg.disarm();
+                break End::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
+            }
+            WaitPoll::Failed(err) => {
+                bg.kill_tree();
+                return ContainerEnd::Ran(finish(&format!("wait failed: {err}"), &[], true));
+            }
+        }
+    };
+    let drained = drain_readers(&readers, stop, DRAIN_GRACE);
+    let mut raw = merge_output(take_buf(&out_buf), take_buf(&err_buf));
+    if drained && raw.is_empty() && matches!(end, End::Exited(STATUS_DLL_INIT_FAILED)) {
+        return ContainerEnd::DidNotStart;
+    }
+    if !drained {
+        raw.extend_from_slice(HELD_OPEN.as_bytes());
+    }
+    ContainerEnd::Ran(match end {
+        End::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
+        End::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
+        End::Killed => finish("killed", &raw, true),
+    })
+}
+
 #[cfg(unix)]
 struct Group {
     pgid: i32,
@@ -1614,6 +1682,49 @@ mod tests {
         assert!(out.text.contains("container-check"), "{}", out.text);
     }
 
+    fn exited_container(code: u32, stdout: &'static [u8]) -> super::BgProc {
+        use super::{BgProc, WaitPoll};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let code = i32::from_ne_bytes(code.to_ne_bytes());
+        BgProc {
+            stdout: Some(Box::new(std::io::Cursor::new(stdout))),
+            stderr: Some(Box::new(std::io::empty())),
+            armed: Arc::new(AtomicBool::new(true)),
+            kill: Arc::new(|| {}),
+            wait: Mutex::new(Box::new(move || WaitPoll::Exited(code))),
+        }
+    }
+
+    #[test]
+    fn a_command_exiting_0xc0000142_with_output_keeps_its_output_and_exit_code() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"child dll init failed\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("a command that printed output was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 3221225794\nchild dll init failed");
+        assert!(out.failed);
+    }
+
+    #[test]
+    fn powershell_exiting_0xc0000142_with_no_output_is_a_container_that_did_not_start() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"");
+        assert!(matches!(
+            super::wait_container(bg, 5_000, &|| false),
+            super::ContainerEnd::DidNotStart
+        ));
+    }
+
+    #[test]
+    fn a_container_command_that_exits_0_returns_its_output() {
+        let bg = exited_container(0, b"container-check\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("exit 0 was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 0\ncontainer-check");
+        assert!(!out.failed);
+    }
+
     #[cfg(unix)]
     #[test]
     fn shell_echo_timeout_cap_and_tree_kill() {
@@ -1976,8 +2087,6 @@ mod win {
 
     /// After the job is ended, how long its pipes get to close.
     const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
-    /// A process whose DLLs failed to initialize exits with this NTSTATUS.
-    const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
     pub(super) fn run_hook(
         cwd: &Path,
@@ -2060,7 +2169,12 @@ mod win {
     ) -> Result<super::ToolOutput, String> {
         if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
             let bg = container(cwd, command, plan)?;
-            return wait_container(bg, timeout_ms, stop);
+            return match super::wait_container(bg, timeout_ms, stop) {
+                super::ContainerEnd::Ran(out) => Ok(out),
+                super::ContainerEnd::DidNotStart => Err(container_off(
+                    "the Windows process container could not start PowerShell (0xC0000142)",
+                )),
+            };
         }
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
@@ -2171,61 +2285,6 @@ mod win {
     fn container_off(err: impl std::fmt::Display) -> String {
         crate::sandbox::mxc::mark_broken();
         format!("{err}. Commands from now on run with the restricted token; run it again.")
-    }
-
-    /// Run a container's command to its end, a stop or the timeout. A
-    /// PowerShell that dies starting up (some Windows builds refuse its DLLs
-    /// inside the container) never ran the command, so that is a container
-    /// that did not start.
-    fn wait_container(
-        mut bg: super::BgProc,
-        timeout_ms: u64,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<super::ToolOutput, String> {
-        let out_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let err_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let readers = [
-            super::spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
-            super::spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
-        ];
-        let started = Instant::now();
-        let limit = Duration::from_millis(timeout_ms);
-        let kind = loop {
-            if stop() {
-                bg.kill_tree();
-                break Kind::Killed;
-            }
-            if started.elapsed() >= limit {
-                bg.kill_tree();
-                break Kind::TimedOut;
-            }
-            match bg.poll() {
-                super::WaitPoll::Running => thread::sleep(POLL),
-                super::WaitPoll::Exited(code) => {
-                    bg.disarm();
-                    break Kind::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
-                }
-                super::WaitPoll::Failed(err) => {
-                    bg.kill_tree();
-                    return Ok(finish(&format!("wait failed: {err}"), &[], true));
-                }
-            }
-        };
-        if matches!(kind, Kind::Exited(STATUS_DLL_INIT_FAILED)) {
-            return Err(container_off(
-                "the Windows process container could not start PowerShell (0xC0000142)",
-            ));
-        }
-        let drained = super::drain_readers(&readers, stop, super::DRAIN_GRACE);
-        let mut raw = super::merge_output(super::take_buf(&out_buf), super::take_buf(&err_buf));
-        if !drained {
-            raw.extend_from_slice(super::HELD_OPEN.as_bytes());
-        }
-        Ok(match kind {
-            Kind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
-            Kind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
-            Kind::Killed => finish("killed", &raw, true),
-        })
     }
 
     /// `CreateProcessW`, or `CreateProcessAsUserW` with the sandbox's
