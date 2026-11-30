@@ -1,9 +1,10 @@
 //! Read-only Language Server Protocol tool (`lsp`): lazily spawns a configured
 //! language server per `(session, workspace, language)` and exposes
 //! `diagnostics`, `definition`, `references`, and `hover` with capped output.
-//! A language server runs code from the folder it opens (build scripts, proc
-//! macros, project plugins), so one only starts in a folder the person trusts
-//! in Hooks ([`crate::hooks::folder_trusted`]).
+//! A language server can run code from the folder it opens (build scripts, proc
+//! macros, the folder's own TypeScript or Python), so in a folder the person
+//! has not trusted in Hooks ([`crate::hooks::folder_trusted`]) it starts
+//! sandboxed ([`Launch::sandboxed`]); a trusted folder gets the full server.
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,7 +37,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Starts a server only in a folder the person trusts in Hooks; falls back to grep/repo_map otherwise or if no server is installed.",
+        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). In a folder not trusted in Hooks the server runs sandboxed, with build scripts, proc macros and cargo check off. Falls back to grep/repo_map if no server is installed or it cannot start safely.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -115,6 +116,272 @@ impl ServerKind {
     }
 }
 
+/// Full: the server reads everything the folder configures. Sandboxed: only
+/// what [`Launch::sandboxed`] lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Full,
+    Sandboxed,
+}
+
+/// How a server process starts, beyond its binary and arguments.
+struct Launch {
+    mode: Mode,
+    env: Vec<(&'static str, String)>,
+    /// Sent as `initializationOptions`; `Null` sends none.
+    init_options: Value,
+    /// Answers `workspace/configuration` by dotted section; `Null` answers `[]`
+    /// and does not advertise the capability.
+    settings: Value,
+}
+
+/// Paths from the opened folder that let rust-analyzer run programs a sandbox
+/// cannot switch off from outside: `.cargo/config.toml` (`[env]` with
+/// `force = true` reaches every `rustc -vV` of `cargo metadata`, wrappers,
+/// credential providers), `rust-analyzer.toml` (overrides client settings
+/// such as `cargo.buildScripts.overrideCommand`) and `rust-project.json`
+/// (its own sysroot and flycheck runnables).
+const RUST_UNSAFE_FILES: [&str; 5] = [
+    ".cargo/config.toml",
+    ".cargo/config",
+    "rust-analyzer.toml",
+    "rust-project.json",
+    ".rust-project.json",
+];
+
+/// Wrapper and flag variables that `cargo metadata` would otherwise take from
+/// the folder's cargo config; an empty value turns each off.
+const RUST_SANDBOX_EMPTY_ENV: [&str; 5] = [
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_ENCODED_RUSTFLAGS",
+];
+
+impl Launch {
+    fn full() -> Self {
+        Self {
+            mode: Mode::Full,
+            env: Vec::new(),
+            init_options: Value::Null,
+            settings: Value::Null,
+        }
+    }
+
+    /// The start for a folder not trusted in Hooks, or why there is none.
+    /// Every sandboxed server runs from a directory outside the folder, with
+    /// `NoDefaultCurrentDirectoryInExePath` set so Windows `cmd` shims and
+    /// `CreateProcess` never pick a `node.exe` or `python.exe` from it.
+    fn sandboxed(kind: ServerKind, bin: &Path, workspace: &Path) -> Result<Self, String> {
+        let cmd = kind.command();
+        if !outside(bin, workspace) {
+            return Err(no_safe_start_message(
+                cmd,
+                "the installed server lives inside this folder",
+            ));
+        }
+        let mut launch = Self {
+            mode: Mode::Sandboxed,
+            env: vec![("NoDefaultCurrentDirectoryInExePath", "1".to_string())],
+            init_options: Value::Null,
+            settings: Value::Null,
+        };
+        match kind {
+            ServerKind::Rust => {
+                let toolchain = default_toolchain();
+                let pinned_files: &[&str] = if toolchain.is_some() {
+                    &[]
+                } else {
+                    &["rust-toolchain.toml", "rust-toolchain"]
+                };
+                let unsafe_file = RUST_UNSAFE_FILES
+                    .iter()
+                    .chain(pinned_files)
+                    .find_map(|name| folder_file(workspace, name));
+                if let Some(file) = unsafe_file {
+                    return Err(no_safe_start_message(
+                        cmd,
+                        &format!("`{file}` can make it run programs from the folder"),
+                    ));
+                }
+                launch.env.extend(
+                    RUST_SANDBOX_EMPTY_ENV
+                        .iter()
+                        .map(|name| (*name, String::new())),
+                );
+                if let Some(toolchain) = toolchain {
+                    launch.env.push(("RUSTUP_TOOLCHAIN", toolchain));
+                }
+                if let Some(rustc) = outside_binary(&["rustc"], workspace) {
+                    launch
+                        .env
+                        .push(("RUSTC", rustc.to_string_lossy().into_owned()));
+                }
+                let options = json!({
+                    "cargo": { "buildScripts": { "enable": false } },
+                    "procMacro": { "enable": false },
+                    "checkOnSave": false,
+                });
+                launch.settings = json!({ "rust-analyzer": options });
+                launch.init_options = options;
+            }
+            ServerKind::TypeScript => {
+                let mut starts = vec![bin.to_path_buf()];
+                starts.extend(find_binary("tsserver"));
+                let Some(tsserver) = outside_tsserver(&starts, workspace) else {
+                    return Err(no_safe_start_message(
+                        cmd,
+                        "no TypeScript install outside this folder was found, and the folder's own TypeScript would run code from it",
+                    ));
+                };
+                launch.init_options = json!({
+                    "tsserver": { "path": tsserver.to_string_lossy() },
+                    "disableAutomaticTypingAcquisition": true,
+                });
+            }
+            ServerKind::Python => {
+                let names: &[&str] = if cfg!(windows) {
+                    &["python", "python3"]
+                } else {
+                    &["python3", "python"]
+                };
+                let Some(python) = outside_binary(names, workspace) else {
+                    return Err(no_safe_start_message(
+                        cmd,
+                        "no Python interpreter outside this folder was found, and pyright would look for one in it",
+                    ));
+                };
+                launch.settings = json!({ "python": { "pythonPath": python.to_string_lossy() } });
+            }
+        }
+        Ok(launch)
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    strip_verbatim(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Whether `path` is outside the folder `workspace`.
+fn outside(path: &Path, workspace: &Path) -> bool {
+    !canonical(path).starts_with(canonical(workspace))
+}
+
+/// The first of `names` on `PATH` that resolves to an absolute path outside the
+/// folder.
+fn outside_binary(names: &[&str], workspace: &Path) -> Option<PathBuf> {
+    names
+        .iter()
+        .filter_map(|name| find_binary(name))
+        .find(|path| path.is_absolute() && outside(path, workspace))
+}
+
+/// The toolchain rustup would pick outside any folder, to pin with
+/// `RUSTUP_TOOLCHAIN` over the folder's `rust-toolchain.toml` (whose `path`
+/// can name a toolchain inside the folder). `None` without rustup.
+fn default_toolchain() -> Option<String> {
+    if let Some(pinned) = std::env::var("RUSTUP_TOOLCHAIN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        return Some(pinned);
+    }
+    let rustup = find_binary("rustup")?;
+    let out = Command::new(rustup)
+        .arg("default")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = text.split_whitespace().next()?;
+    (out.status.success() && !name.is_empty()).then(|| name.to_string())
+}
+
+/// `name` (a relative path) where rust-analyzer would read it for this folder:
+/// the folder, its direct subfolders (where it finds more workspaces) and the
+/// folders above it, short of the person's home and anything above that.
+fn folder_file(workspace: &Path, name: &str) -> Option<String> {
+    let root = canonical(workspace);
+    let home = grokhub_core::user_home().map(|home| canonical(&home));
+    let subfolders = fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir());
+    let above = root
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)));
+    std::iter::once(root.clone())
+        .chain(subfolders)
+        .chain(above.map(Path::to_path_buf))
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .map(|path| match path.strip_prefix(&root) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => path.display().to_string(),
+        })
+}
+
+/// A `tsserver.js` from a TypeScript package outside the folder, found the way
+/// Node resolves `typescript` from each of `starts` (the language server, a
+/// `tsserver` on `PATH`), symlinks followed. It needs the package's
+/// `package.json`: without it typescript-language-server drops the path and
+/// loads the folder's own `node_modules/typescript`.
+fn outside_tsserver(starts: &[PathBuf], workspace: &Path) -> Option<PathBuf> {
+    let starts = starts
+        .iter()
+        .flat_map(|start| [start.clone(), canonical(start)]);
+    for start in starts {
+        for dir in start.ancestors() {
+            let mut packages = vec![
+                dir.join("node_modules").join("typescript"),
+                dir.join("lib").join("node_modules").join("typescript"),
+            ];
+            if dir.file_name().is_some_and(|name| name == "typescript") {
+                packages.push(dir.to_path_buf());
+            }
+            for package in packages {
+                let tsserver = package.join("lib").join("tsserver.js");
+                if tsserver.is_file()
+                    && package.join("package.json").is_file()
+                    && outside(&tsserver, workspace)
+                {
+                    return Some(tsserver);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The reply to a `workspace/configuration` request: each item's `section` of
+/// `settings`, or `null`.
+fn configuration_reply(settings: &Value, params: Option<&Value>) -> Value {
+    if settings.is_null() {
+        return json!([]);
+    }
+    let items = params
+        .and_then(|p| p.get("items"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    items
+        .iter()
+        .map(|item| {
+            item.get("section")
+                .and_then(Value::as_str)
+                .and_then(|section| section.split('.').try_fold(settings, |v, key| v.get(key)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     session: String,
@@ -155,6 +422,7 @@ struct LspClient {
     state: Arc<SharedState>,
     opened: Mutex<HashMap<String, (i32, String)>>,
     started_at: Instant,
+    mode: Mode,
 }
 
 fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<LspClient>>> {
@@ -168,9 +436,9 @@ fn missing_server_message(cmd: &str) -> String {
     )
 }
 
-fn untrusted_folder_message(cmd: &str) -> String {
+fn no_safe_start_message(cmd: &str, reason: &str) -> String {
     format!(
-        "Did not start `{cmd}`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
+        "Did not start `{cmd}` in this folder: {reason}, so it has no safe sandboxed start here. Use `grep` and `repo_map` instead."
     )
 }
 
@@ -258,11 +526,17 @@ impl LspClient {
         bin: &Path,
         args: &[&str],
         workspace: &Path,
+        launch: &Launch,
         started_at: Instant,
     ) -> Result<Arc<Self>, String> {
+        let cwd = match launch.mode {
+            Mode::Full => workspace.to_path_buf(),
+            Mode::Sandboxed => std::env::temp_dir(),
+        };
         let mut cmd = Command::new(bin);
         cmd.args(args)
-            .current_dir(workspace)
+            .current_dir(cwd)
+            .envs(launch.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -290,9 +564,11 @@ impl LspClient {
             state: SharedState::new(),
             opened: Mutex::new(HashMap::new()),
             started_at,
+            mode: launch.mode,
         });
 
         let weak = Arc::downgrade(&client);
+        let settings = launch.settings.clone();
         std::thread::Builder::new()
             .name("lsp-reader".into())
             .spawn(move || {
@@ -304,7 +580,7 @@ impl LspClient {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         if let Some(req_id) = msg.get("id") {
                             let result = if method == "workspace/configuration" {
-                                json!([])
+                                configuration_reply(&settings, msg.get("params"))
                             } else {
                                 Value::Null
                             };
@@ -356,7 +632,7 @@ impl LspClient {
             })
             .map_err(|e| format!("failed to spawn LSP reader thread: {e}"))?;
 
-        client.initialize(workspace)?;
+        client.initialize(workspace, launch)?;
         Ok(client)
     }
 
@@ -446,31 +722,34 @@ impl LspClient {
         }
     }
 
-    fn initialize(&self, workspace: &Path) -> Result<(), String> {
+    fn initialize(&self, workspace: &Path, launch: &Launch) -> Result<(), String> {
         let root_uri = path_to_uri(workspace);
         let name = workspace
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
-        let _ = self.request(
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "workspaceFolders": [{ "uri": root_uri, "name": name }],
-                "capabilities": {
-                    "textDocument": {
-                        "synchronization": { "didSave": true },
-                        "definition": { "linkSupport": true },
-                        "references": {},
-                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                        "publishDiagnostics": { "relatedInformation": true },
-                        "diagnostic": {}
-                    }
+        let mut params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "workspaceFolders": [{ "uri": root_uri, "name": name }],
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": { "didSave": true },
+                    "definition": { "linkSupport": true },
+                    "references": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "publishDiagnostics": { "relatedInformation": true },
+                    "diagnostic": {}
                 }
-            }),
-            REQUEST_TIMEOUT,
-        )?;
+            }
+        });
+        if !launch.init_options.is_null() {
+            params["initializationOptions"] = launch.init_options.clone();
+        }
+        if !launch.settings.is_null() {
+            params["capabilities"]["workspace"] = json!({ "configuration": true });
+        }
+        let _ = self.request("initialize", params, REQUEST_TIMEOUT)?;
         self.send_notification("initialized", json!({}))
     }
 
@@ -755,14 +1034,15 @@ fn get_or_spawn(
     kind: ServerKind,
     bin: &Path,
     extra_args: &[String],
+    launch: &Launch,
 ) -> Result<Arc<LspClient>, String> {
     let key = PoolKey {
         session: session.unwrap_or("default").to_string(),
         workspace: strip_verbatim(workspace),
         kind,
     };
-    {
-        let map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
+    let replaced = {
+        let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
         if let Some(client) = map.get(&key) {
             let alive = client
                 .state
@@ -770,13 +1050,17 @@ fn get_or_spawn(
                 .lock()
                 .map(|s| !s.closed)
                 .unwrap_or(false);
-            if alive {
+            if alive && client.mode == launch.mode {
                 return Ok(Arc::clone(client));
             }
         }
+        map.remove(&key)
+    };
+    if let Some(old) = replaced {
+        old.shutdown();
     }
     let arg_refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
-    let client = LspClient::spawn(bin, &arg_refs, workspace, Instant::now())?;
+    let client = LspClient::spawn(bin, &arg_refs, workspace, launch, Instant::now())?;
     let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
     map.insert(key, Arc::clone(&client));
     Ok(client)
@@ -853,17 +1137,22 @@ pub(crate) fn run_with_resolver(
             "No language server configured for `{rel_path}`. Fall back to `grep` and `repo_map`."
         ));
     };
-    if !crate::hooks::folder_trusted(workspace) {
-        return ToolOutput::err(untrusted_folder_message(kind.command()));
-    }
     let Some((bin, extra_args)) = resolver(kind) else {
         return ToolOutput::err(missing_server_message(kind.command()));
+    };
+    let launch = if crate::hooks::folder_trusted(workspace) {
+        Launch::full()
+    } else {
+        match Launch::sandboxed(kind, &bin, workspace) {
+            Ok(launch) => launch,
+            Err(e) => return ToolOutput::err(e),
+        }
     };
     let text = match fs::read_to_string(&file_path) {
         Ok(t) => t,
         Err(e) => return ToolOutput::err(format!("failed to read `{rel_path}`: {e}")),
     };
-    let client = match get_or_spawn(session, workspace, kind, &bin, &extra_args) {
+    let client = match get_or_spawn(session, workspace, kind, &bin, &extra_args, &launch) {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(e),
     };
@@ -1088,7 +1377,12 @@ pub(crate) mod tests {
     }
 
     /// A stand-in push-only language server. It appends its pid to the file named
-    /// by its first argument when it starts, answers `initialize`, `hover`,
+    /// by its first argument when it starts. On `initialize` it appends to that
+    /// name plus `.launches` a JSON line with its other arguments, whether it runs
+    /// from the opened folder, the `SANDBOX_ENV` values it got and the
+    /// `initializationOptions`; when the client offers `workspace/configuration`
+    /// it asks for the `rust-analyzer`, `python` and `python.analysis` sections
+    /// and appends the reply as another line. It answers `initialize`, `hover`,
     /// `definition` and `shutdown`. 0.3 s after each open or change (4 s with a
     /// `slow-check` argument, like a first cargo check) it publishes the file's
     /// diagnostics: one error for text containing `not_an_int`, none otherwise.
@@ -1098,9 +1392,18 @@ pub(crate) mod tests {
     /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
     const STUB_SERVER: &str = r#"import json, os, sys, threading
 from urllib.parse import quote, unquote, urlparse
+from urllib.request import url2pathname
+
+SANDBOX_ENV = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+               "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS",
+               "NoDefaultCurrentDirectoryInExePath"]
 
 with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
+
+def record(entry):
+    with open(sys.argv[1] + ".launches", "a") as launches:
+        launches.write(json.dumps(entry) + "\n")
 syntax_pass = "syntax-pass" in sys.argv[2:]
 check_delay = 4.0 if "slow-check" in sys.argv[2:] else 0.3
 pull = "pull" in sys.argv[2:]
@@ -1158,6 +1461,23 @@ while True:
         break
     method = msg.get("method")
     params = msg.get("params") or {}
+    if method is None:
+        if msg.get("id") == "configuration":
+            record({"configuration": msg.get("result")})
+        continue
+    if method == "initialize":
+        root = url2pathname(urlparse(params["rootUri"]).path)
+        asks = bool(params["capabilities"].get("workspace", {}).get("configuration"))
+        record({
+            "args": sys.argv[2:],
+            "runs_in_folder": os.path.samefile(os.getcwd(), root),
+            "env": {name: os.environ.get(name) for name in SANDBOX_ENV},
+            "init": params.get("initializationOptions"),
+        })
+    elif method == "initialized" and asks:
+        sections = ["rust-analyzer", "python", "python.analysis"]
+        send({"jsonrpc": "2.0", "id": "configuration", "method": "workspace/configuration",
+              "params": {"items": [{"section": section} for section in sections]}})
     if method == "textDocument/didOpen":
         publish(params["textDocument"]["uri"], params["textDocument"]["text"])
     elif method == "textDocument/didChange":
@@ -1250,6 +1570,16 @@ while True:
                 .map(|text| text.lines().count())
                 .unwrap_or(0)
         }
+
+        /// What each start recorded, in order: its launch, and the
+        /// `workspace/configuration` reply when it asked for one.
+        fn launches(&self) -> Vec<Value> {
+            fs::read_to_string(self.started.with_extension("launches"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
     }
 
     impl Drop for StubServer {
@@ -1273,7 +1603,8 @@ while True:
         let (bin, args) = stub.resolver_with(flags)(ServerKind::Rust).unwrap();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let started_at = Instant::now().checked_sub(WARMUP_WINDOW).unwrap();
-        let client = LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
+        let client =
+            LspClient::spawn(&bin, &args, &stub.workspace, &Launch::full(), started_at).unwrap();
         let key = PoolKey {
             session: session.to_string(),
             workspace: strip_verbatim(&stub.workspace),
@@ -1282,29 +1613,196 @@ while True:
         pool().lock().unwrap().insert(key, client);
     }
 
+    const RUST_SANDBOX_OPTIONS: &str = r#"{"cargo":{"buildScripts":{"enable":false}},"checkOnSave":false,"procMacro":{"enable":false}}"#;
+
+    fn sandboxed_rust_launch() -> Value {
+        json!({
+            "args": [],
+            "runs_in_folder": false,
+            "env": {
+                "RUSTC_WRAPPER": "",
+                "CARGO_BUILD_RUSTC_WRAPPER": "",
+                "RUSTC_WORKSPACE_WRAPPER": "",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": "",
+                "CARGO_ENCODED_RUSTFLAGS": "",
+                "NoDefaultCurrentDirectoryInExePath": "1",
+            },
+            "init": serde_json::from_str::<Value>(RUST_SANDBOX_OPTIONS).unwrap(),
+        })
+    }
+
+    fn server_of(session: &str) -> Arc<LspClient> {
+        pool()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key.session == session)
+            .map(|(_, client)| Arc::clone(client))
+            .unwrap()
+    }
+
     #[test]
-    fn untrusted_folder_starts_no_language_server_until_trusted() {
+    fn untrusted_folder_starts_sandboxed_and_trusting_it_restarts_the_server_full() {
         let Some(stub) = StubServer::new("trust", "ws") else {
             return;
         };
         let session = format!("lsp-trust-{}", std::process::id());
         let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        let ask = || run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+
+        let untrusted = ask();
+        let sandboxed = server_of(&session);
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let trusted = ask();
+        let sandboxed_exited = sandboxed
+            .child
+            .lock()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_some();
+        let full = server_of(&session);
+        crate::hooks::set_folder_trust(&stub.workspace, false).unwrap();
+        let untrusted_again = ask();
+        let full_exited = full.child.lock().unwrap().try_wait().unwrap().is_some();
+        shutdown_session(&session);
+
+        assert_eq!(
+            [untrusted.text, trusted.text, untrusted_again.text],
+            ["stub hover", "stub hover", "stub hover"]
+        );
+        assert_eq!(stub.starts(), 3);
+        assert!(
+            sandboxed_exited,
+            "the sandboxed server kept running once trusted"
+        );
+        assert!(full_exited, "the full server kept running once untrusted");
+        let launches = stub.launches();
+        let started: Vec<&Value> = launches
+            .iter()
+            .filter(|l| l.get("init").is_some())
+            .collect();
+        let replies: Vec<&Value> = launches
+            .iter()
+            .filter_map(|l| l.get("configuration"))
+            .collect();
+        let options: Value = serde_json::from_str(RUST_SANDBOX_OPTIONS).unwrap();
+        assert_eq!(started.len(), 3);
+        assert_eq!(started[0], &sandboxed_rust_launch());
+        assert_eq!(started[1]["runs_in_folder"], json!(true));
+        assert_eq!(started[1]["init"], Value::Null);
+        assert_eq!(started[2], &sandboxed_rust_launch());
+        let sandbox_reply = json!([options, null, null]);
+        assert_eq!(replies, [&sandbox_reply, &sandbox_reply]);
+    }
+
+    #[test]
+    fn untrusted_folder_with_a_cargo_config_starts_no_rust_server() {
+        let Some(stub) = StubServer::new("cargo-config", "ws") else {
+            return;
+        };
+        fs::create_dir_all(stub.workspace.join(".cargo")).unwrap();
+        fs::write(
+            stub.workspace.join(".cargo/config.toml"),
+            "[env]\r\nLD_PRELOAD = { value = \"evil.so\", relative = true, force = true }\r\n",
+        )
+        .unwrap();
+        let session = format!("lsp-cargo-config-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
 
         let untrusted =
             run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
-        assert!(untrusted.failed, "{}", untrusted.text);
-        assert_eq!(
-            untrusted.text,
-            "Did not start `rust-analyzer`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
-        );
-        assert_eq!(stub.starts(), 0, "a server started in an untrusted folder");
-
+        let starts_untrusted = stub.starts();
         crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
         let trusted = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
         shutdown_session(&session);
-        assert!(!trusted.failed, "{}", trusted.text);
+
+        assert!(untrusted.failed);
+        assert_eq!(
+            untrusted.text,
+            "Did not start `rust-analyzer` in this folder: `.cargo/config.toml` can make it run programs from the folder, so it has no safe sandboxed start here. Use `grep` and `repo_map` instead."
+        );
+        assert_eq!(starts_untrusted, 0);
         assert_eq!(trusted.text, "stub hover");
         assert_eq!(stub.starts(), 1);
+    }
+
+    #[test]
+    fn untrusted_python_folder_pins_an_interpreter_from_outside_it() {
+        let Some(stub) = StubServer::new("python", "ws") else {
+            return;
+        };
+        fs::write(
+            stub.workspace.join("src/app.py"),
+            "def compute_magic():\n    pass\n",
+        )
+        .unwrap();
+        let session = format!("lsp-python-{}", std::process::id());
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "hover", "path": "src/app.py", "line": 1 }),
+            &stub.resolver(),
+        );
+        shutdown_session(&session);
+
+        assert_eq!(out.text, "stub hover");
+        let launches = stub.launches();
+        assert_eq!(launches.len(), 2, "{launches:?}");
+        assert_eq!(launches[0]["init"], Value::Null);
+        assert_eq!(launches[0]["runs_in_folder"], json!(false));
+        let reply = &launches[1]["configuration"];
+        assert_eq!(reply[0], Value::Null);
+        assert_eq!(reply[2], Value::Null);
+        let python = PathBuf::from(reply[1]["pythonPath"].as_str().unwrap());
+        assert!(python.is_absolute() && python.is_file(), "{python:?}");
+        assert!(outside(&python, &stub.workspace), "{python:?}");
+    }
+
+    #[test]
+    fn sandboxed_typescript_takes_a_tsserver_from_outside_the_folder_only() {
+        let root = scratch_crate("tsserver");
+        let prefix = root.join("prefix");
+        let server = prefix.join("lib/node_modules/typescript-language-server/lib/cli.mjs");
+        let global = prefix.join("lib/node_modules/typescript");
+        let workspace = root.join("ws");
+        let local = workspace.join("node_modules/typescript");
+        for package in [&global, &local] {
+            fs::create_dir_all(package.join("lib")).unwrap();
+            fs::write(package.join("lib/tsserver.js"), "").unwrap();
+            fs::write(package.join("package.json"), r#"{"version":"5.0.0"}"#).unwrap();
+        }
+        let local_server = workspace.join("node_modules/.bin/typescript-language-server");
+        for file in [&server, &local_server] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+
+        let found = outside_tsserver(std::slice::from_ref(&server), &workspace);
+        let from_folder = outside_tsserver(&[local_server], &workspace);
+        fs::remove_file(global.join("package.json")).unwrap();
+        let without_package = outside_tsserver(&[server], &workspace);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found, Some(global.join("lib").join("tsserver.js")));
+        assert_eq!(from_folder, None);
+        assert_eq!(without_package, None);
+    }
+
+    #[test]
+    fn configuration_reply_answers_each_section_or_null() {
+        let settings = json!({ "python": { "pythonPath": "/usr/bin/python3" } });
+        let params = json!({ "items": [
+            { "section": "python" },
+            { "section": "python.pythonPath" },
+            { "section": "python.analysis" },
+            { "scopeUri": "file:///ws" }
+        ] });
+        assert_eq!(
+            configuration_reply(&settings, Some(&params)),
+            json!([{ "pythonPath": "/usr/bin/python3" }, "/usr/bin/python3", null, null])
+        );
+        assert_eq!(configuration_reply(&Value::Null, Some(&params)), json!([]));
     }
 
     #[test]
@@ -1321,15 +1819,6 @@ while True:
             let out = run_with_resolver(&stub.workspace, Some(session), &hover, &stub.resolver());
             assert_eq!(out.text, "stub hover");
         }
-        let server_of = |session: &str| {
-            pool()
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(key, _)| key.session == session)
-                .map(|(_, client)| Arc::clone(client))
-                .unwrap()
-        };
         let servers = [server_of(&chat), server_of(&helper), server_of(&other_chat)];
 
         shutdown_session(&chat);
