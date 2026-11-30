@@ -240,8 +240,6 @@ fn failed_at(step: Step) -> String {
     format!("Failed at: {}", step.label())
 }
 
-/// The row error for how `m`'s download ended; `None` when it finished or
-/// the user paused or cancelled it.
 /// True when a download failure is a missing / forbidden Hugging Face file
 /// (401, 403, or 404), not a transient cut that resume can finish.
 pub fn download_file_unavailable(why: &str) -> bool {
@@ -250,6 +248,8 @@ pub fn download_file_unavailable(why: &str) -> bool {
         || why.contains("status code 404")
 }
 
+/// The row error for how `m`'s download ended; `None` when it finished or
+/// the user paused or cancelled it.
 pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
     let (step, message) = match out {
         Outcome::Failed {

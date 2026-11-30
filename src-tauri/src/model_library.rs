@@ -87,6 +87,106 @@ pub struct LibraryView {
     pub lineup: Option<QueueOffer>,
     pub everything: Option<QueueOffer>,
     pub status: LibraryStatus,
+    /// Files an older catalog downloaded that no catalog row lists now.
+    pub retired: Vec<RetiredFile>,
+}
+
+/// A download from before a catalog row moved to another file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetiredFile {
+    pub file: String,
+    /// The catalog row that now downloads another file.
+    pub replaced_by: String,
+    pub mb: u64,
+}
+
+/// Files catalog rows used before they moved to public mirrors, with the
+/// row that took each one's place. An old file is a different build, so it
+/// is listed for removal and never run as the new row.
+const RETIRED: &[(&str, &str)] = &[
+    (
+        "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf",
+        "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m",
+    ),
+    (
+        "granite-4.2-8b-heretic-Q4_K_M.gguf",
+        "ibm-granite4.2-8b-heretic-q4_k_m",
+    ),
+    (
+        "Phi-4-mini-instruct-heretic-Q4_K_M.gguf",
+        "microsoft-phi4-mini-3.8b-heretic-q4_k_m",
+    ),
+    (
+        "granite-4.2-3b-heretic-Q4_K_M.gguf",
+        "ibm-granite4.2-3b-heretic-q4_k_m",
+    ),
+    (
+        "granite-4.2-3b-heretic-Q4_K_M.gguf",
+        "ibm-granite4.2-3b-heretic-drafter-q4_k_m",
+    ),
+];
+
+/// Each retired file on disk, with its path. `dir_of` is the folder a
+/// catalog row downloads into.
+fn retired_on_disk(dir_of: impl Fn(&LocalModel) -> PathBuf) -> Vec<(RetiredFile, PathBuf)> {
+    RETIRED
+        .iter()
+        .filter_map(|(file, id)| {
+            let m = ls::model_by_id(id)?;
+            let path = dir_of(m).join(file);
+            let bytes = std::fs::metadata(&path)
+                .ok()
+                .filter(|md| md.is_file())?
+                .len();
+            let row = RetiredFile {
+                file: (*file).to_string(),
+                replaced_by: m.name.to_string(),
+                mb: bytes.div_ceil(1024 * 1024),
+            };
+            Some((row, path))
+        })
+        .collect()
+}
+
+/// Retired files on disk to list, once each, leaving out the one in use.
+fn retired_rows(dir_of: impl Fn(&LocalModel) -> PathBuf, in_use: Option<&str>) -> Vec<RetiredFile> {
+    let mut rows: Vec<RetiredFile> = Vec::new();
+    for (row, _) in retired_on_disk(dir_of) {
+        if in_use != Some(row.file.as_str()) && !rows.iter().any(|r| r.file == row.file) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// Delete a retired download. The file the local engine runs stays.
+pub fn remove_retired(config_dir: &Path, file: &str) -> Result<LibraryView, String> {
+    let in_use = in_use_file(config_dir);
+    delete_retired(|m| dir_for(config_dir, m), in_use.as_deref(), file)?;
+    Ok(view(config_dir))
+}
+
+fn delete_retired(
+    dir_of: impl Fn(&LocalModel) -> PathBuf,
+    in_use: Option<&str>,
+    file: &str,
+) -> Result<(), String> {
+    if in_use == Some(file) {
+        return Err(format!("{file} is the model in use, so it stays."));
+    }
+    let found: Vec<PathBuf> = retired_on_disk(dir_of)
+        .into_iter()
+        .filter(|(row, _)| row.file == file)
+        .map(|(_, path)| path)
+        .collect();
+    if found.is_empty() {
+        return Err(format!("{file} isn't an older download."));
+    }
+    for path in found {
+        std::fs::remove_file(&path).map_err(|e| format!("Couldn't remove {file}: {e}"))?;
+    }
+    Ok(())
 }
 
 struct Run {
@@ -313,6 +413,7 @@ fn build(
         }),
         everything: offer(lib::queue(rows, None, free_mb)),
         status,
+        retired: Vec::new(),
     }
 }
 
@@ -336,7 +437,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),
         Err(_) => (status_of(&State::default()), Vec::new()),
     };
-    build(
+    let mut page = build(
         &rows,
         &p,
         free_mb(config_dir),
@@ -344,7 +445,9 @@ pub fn view(config_dir: &Path) -> LibraryView {
         |m| md::partial_bytes(&dir_for(config_dir, m), m).is_some(),
         status,
         &queued,
-    )
+    );
+    page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
+    page
 }
 
 /// The next queued model not on disk yet, taken off the queue.
@@ -917,6 +1020,48 @@ mod tests {
             "{}",
             l.line
         );
+    }
+
+    #[test]
+    fn a_download_from_before_the_mirror_swap_is_listed_once_and_removed() {
+        let root = std::env::temp_dir().join(format!("retired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (chat, drafts) = (root.join("models"), root.join("drafters"));
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&drafts).unwrap();
+        let dir_of = |m: &LocalModel| {
+            if m.kind == ModelKind::Drafter {
+                drafts.clone()
+            } else {
+                chat.clone()
+            }
+        };
+        let old_3b = "granite-4.2-3b-heretic-Q4_K_M.gguf";
+        let old_8b = "granite-4.2-8b-heretic-Q4_K_M.gguf";
+        std::fs::write(chat.join(old_3b), vec![0u8; 3 * 1024 * 1024]).unwrap();
+        std::fs::write(drafts.join(old_3b), b"x").unwrap();
+        std::fs::write(chat.join(old_8b), b"x").unwrap();
+        std::fs::write(chat.join("my-own.gguf"), b"x").unwrap();
+
+        let listed: Vec<(String, u64)> = retired_rows(dir_of, Some(old_8b))
+            .into_iter()
+            .map(|r| (r.file, r.mb))
+            .collect();
+        assert_eq!(listed, [(old_3b.to_string(), 3)]);
+
+        assert_eq!(
+            delete_retired(dir_of, Some(old_8b), old_8b).unwrap_err(),
+            format!("{old_8b} is the model in use, so it stays.")
+        );
+        assert_eq!(
+            delete_retired(dir_of, None, "my-own.gguf").unwrap_err(),
+            "my-own.gguf isn't an older download."
+        );
+        delete_retired(dir_of, Some(old_8b), old_3b).unwrap();
+        assert!(!chat.join(old_3b).exists() && !drafts.join(old_3b).exists());
+        assert!(chat.join(old_8b).exists() && chat.join("my-own.gguf").exists());
+        assert!(retired_rows(dir_of, Some(old_8b)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
