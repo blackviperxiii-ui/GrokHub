@@ -699,7 +699,6 @@ pub fn migrate_local_only_scope(config_dir: &Path) -> LocalOnlyMigration {
             log: format!("migration failed: {err}"),
         };
     }
-    eprintln!("code local-only scope: {log}");
     LocalOnlyMigration {
         moved: toggle_wrote || !copied.is_empty(),
         log,
