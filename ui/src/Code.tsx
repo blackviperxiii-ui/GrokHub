@@ -1024,11 +1024,6 @@ function CodeWorkspace({
           onJump={onJump}
         />
       )}
-      {jump && (
-        <p className="note" role="status">
-          Opened {jump.path} at line {jump.line}.
-        </p>
-      )}
       {repo !== null &&
         (inShell() ? (
           <Suspense fallback={<p className="note">Loading the editor and terminal…</p>}>
