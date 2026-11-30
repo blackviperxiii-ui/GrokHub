@@ -15,3 +15,20 @@ serial = { max-threads = 1 }
 # Run everything and list every failure, not just the first.
 fail-fast = false
 failure-output = "immediate-final"
+
+# The stub and real language servers the lsp tests start (Python, or
+# rust-analyzer) get 15 s to answer `initialize`. When two or three of these
+# tests start at once on a 4-core Windows runner, every one of them misses
+# it (beta 15177917 and 309cb4db); one at a time they answer in time. The
+# helper test in subagent.rs starts the same stub.
+[[profile.default.overrides]]
+filter = 'package(grokhub-agent) & (test(/^tools::lsp::tests::/) | test(=subagent::tests::a_helpers_language_server_stops_when_the_helper_ends))'
+test-group = 'serial'
+
+# A latency budget: it times route decide/choose and harness decide at p95.
+# Next to other tests on a loaded Windows runner the p95 measured the
+# neighbours, not the code (route:choose 10.4 ms against 10 ms, beta
+# d488c85c), so it runs with the whole runner to itself.
+[[profile.default.overrides]]
+filter = 'package(grokhub-agent) & test(=route::speed_bench_tests::decide_and_harness_decide_stay_inside_their_budgets)'
+threads-required = 'num-cpus'
