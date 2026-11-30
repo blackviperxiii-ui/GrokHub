@@ -2623,8 +2623,7 @@ mod tests {
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 16384];
-                let _ = stream.read(&mut buf);
+                let _ = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
                 let _ = stream.write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
