@@ -1077,4 +1077,50 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn the_same_block_id_on_two_boards_starts_both_cards() {
+        let (root, board_a) = vault("same-id");
+        let board_b = root.join("other").join("Code.md");
+        fs::create_dir_all(board_b.parent().unwrap()).unwrap();
+        fs::write(&board_b, FIXTURE).unwrap();
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        grokhub_core::board_watch::save_config(
+            &config,
+            &grokhub_core::board_watch::WatchConfig {
+                enabled: true,
+                poll_ms: 60_000,
+                projects: vec![
+                    ProjectBoard::obsidian("proj-a", board_a.to_string_lossy().as_ref(), "Code"),
+                    ProjectBoard::obsidian("proj-b", board_b.to_string_lossy().as_ref(), "Code"),
+                ],
+            },
+        )
+        .unwrap();
+        let mut registry = grokhub_core::board_watch::Registry::new();
+        registry.insert(Arc::new(ObsidianBoard::live()));
+        let mut started = Vec::new();
+        for n in 0..2 {
+            let now = grokhub_core::now_ms() + n * 120_000;
+            grokhub_core::board_watch::tick(&config, &registry, now, 7, &mut |order| {
+                started.push(format!("{} {}", order.project_id, order.card_id));
+                Ok(format!("session-{}", order.project_id))
+            });
+        }
+        assert_eq!(
+            started,
+            vec![
+                "proj-a card-mine".to_string(),
+                "proj-b card-mine".to_string()
+            ]
+        );
+        for board in [&board_a, &board_b] {
+            assert_eq!(
+                cards_in(&fs::read_to_string(board).unwrap(), "Ready"),
+                vec!["- [ ] Other card #Cursor ^card-other".to_string()]
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }
