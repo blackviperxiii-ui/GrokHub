@@ -32,6 +32,11 @@ const APP_UPDATE: WorkflowDef = {
 
 const LIBRARY: WorkflowLibrary = { rows: [{ template: APP_UPDATE, source: "shipped" }], problems: [] };
 
+async function fill(field: HTMLElement, text: string) {
+  await userEvent.click(field);
+  await userEvent.paste(text);
+}
+
 function card(name: string) {
   const list = within(screen.getByRole("list", { name: "All workflows" }));
   return within(list.getByRole("listitem", { name }));
@@ -64,21 +69,21 @@ describe("Workflows", () => {
     await screen.findByRole("list", { name: "All workflows" });
     await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
     const form = within(screen.getByRole("form", { name: "New workflow" }));
-    await userEvent.type(form.getByLabelText("Id"), "shader-check");
-    await userEvent.type(form.getByLabelText("Name"), "Shader check");
-    await userEvent.type(form.getByLabelText("Summary"), "Clear the cache, then check the frame rate.");
+    await fill(form.getByLabelText("Id"), "shader-check");
+    await fill(form.getByLabelText("Name"), "Shader check");
+    await fill(form.getByLabelText("Summary"), "Clear the cache, then check the frame rate.");
 
     const first = within(form.getByRole("listitem", { name: "Step 1" }));
-    await userEvent.type(first.getByLabelText("Step name"), "Looks right");
-    await userEvent.type(first.getByLabelText("Done when"), "It plays smoothly.");
-    await userEvent.type(first.getByLabelText("What you are asked"), "Does it look right?");
+    await fill(first.getByLabelText("Step name"), "Looks right");
+    await fill(first.getByLabelText("Done when"), "It plays smoothly.");
+    await fill(first.getByLabelText("What you are asked"), "Does it look right?");
 
     await userEvent.click(form.getByRole("button", { name: "Add step" }));
     const second = within(form.getByRole("listitem", { name: "Step 2" }));
-    await userEvent.type(second.getByLabelText("Step name"), "Clear");
-    await userEvent.type(second.getByLabelText("Done when"), "The cache is empty.");
+    await fill(second.getByLabelText("Step name"), "Clear");
+    await fill(second.getByLabelText("Done when"), "The cache is empty.");
     await userEvent.selectOptions(second.getByLabelText("Check"), "command");
-    await userEvent.type(second.getByLabelText("Command"), "{{clear}");
+    await fill(second.getByLabelText("Command"), "{clear}");
     await userEvent.click(second.getByLabelText("Risky: ask me every time before it runs"));
     await userEvent.click(second.getByRole("button", { name: "Move up" }));
 
