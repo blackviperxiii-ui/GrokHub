@@ -1568,7 +1568,8 @@ span.profile-avatar {
 }
 
 .log:focus-visible {
-  outline: none;
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
 }
 
 /* Wide windows: the conversation is a centered lane, and a message tops out at 70ch. */
@@ -8184,6 +8185,7 @@ button.primary:not(.quick-chip) {
 /* Code tab: changed files on the left, the open diff on the right. */
 .code-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
@@ -9216,7 +9218,11 @@ fieldset.channel label {
 .code-split-handle:hover,
 .code-split-handle:focus-visible {
   background: var(--red);
-  outline: none;
+}
+
+.code-split-handle:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .code-tab > .code-side {
