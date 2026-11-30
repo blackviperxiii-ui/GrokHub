@@ -1,0 +1,371 @@
+//! Tauri commands for a card's gated workflow ([`grokhub_core::workflow`]):
+//! the shipped workflows, putting one on a card, moving it on, running the
+//! current step's check, and reading the steps with their proof and the
+//! card's log. A check runs off the board lock (a command or a review can take
+//! minutes), and its result is recorded only if the step is still the one the
+//! workflow is on.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use grokhub_agent::board_github::LiveGithub;
+use grokhub_agent::harness::GateOutcome;
+use grokhub_agent::web_origin;
+use grokhub_agent::workflow_gate::{self as wg, GateCtx, GateRun, Who};
+use grokhub_core::work_file::read_board;
+use grokhub_core::work_item::append_work_log;
+use grokhub_core::work_run::work_dir;
+use grokhub_core::workflow::{self as wf, CardWorkflow, Gate, Outcome, Proof, Template};
+use grokhub_core::{BoardCard, WorkLogEvent, WorkStep};
+use serde::Serialize;
+
+use crate::workboard;
+
+/// A shipped workflow, as the picker shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateView {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub vars: Vec<String>,
+    pub steps: Vec<String>,
+}
+
+/// A card's workflow: its steps with their checks and proof, the step it is
+/// on, and the newest lines of the card's log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pipeline {
+    pub id: String,
+    pub workflow: Option<CardWorkflow>,
+    pub steps: Vec<WorkStep>,
+    pub current: Option<usize>,
+    pub log: Vec<WorkLogEvent>,
+}
+
+/// What running a check came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckEnd {
+    Advanced,
+    Finished,
+    Retry,
+    Blocked,
+    /// Waits for your yes.
+    Parked,
+    /// Not checked yet (CI still running); no attempt counted.
+    Waiting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckView {
+    pub end: CheckEnd,
+    pub message: String,
+    pub pipeline: Pipeline,
+}
+
+/// The shipped workflows that pass the hard-class lock (all of them; a test
+/// holds that).
+pub fn templates() -> Vec<Template> {
+    wf::builtins()
+        .into_iter()
+        .filter(|t| wg::lock_check(t).is_ok())
+        .collect()
+}
+
+fn template(id: &str) -> Result<Template, String> {
+    templates()
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| format!("There is no workflow called {id}."))
+}
+
+fn cards(config_dir: &Path) -> Result<Vec<BoardCard>, String> {
+    read_board(&workboard::path(config_dir))
+}
+
+fn card<'a>(cards: &'a [BoardCard], id: &str) -> Result<&'a BoardCard, String> {
+    cards
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| "That card is gone.".to_string())
+}
+
+pub fn pipeline(config_dir: &Path, id: &str) -> Result<Pipeline, String> {
+    let cards = cards(config_dir)?;
+    let c = card(&cards, id)?;
+    Ok(Pipeline {
+        id: c.id.clone(),
+        workflow: c.workflow.clone(),
+        steps: c.steps.clone(),
+        current: c.workflow.as_ref().and(wf::current(c)),
+        log: workboard::log_tail(config_dir, id),
+    })
+}
+
+fn log(config_dir: &Path, id: &str, now: u64, kind: &str, text: &str) {
+    let _ = append_work_log(&work_dir(config_dir), id, now, kind, text);
+}
+
+pub fn attach(
+    config_dir: &Path,
+    id: &str,
+    template_id: &str,
+    vars: &BTreeMap<String, String>,
+    now: u64,
+) -> Result<Pipeline, String> {
+    let t = template(template_id)?;
+    workboard::change(config_dir, |cards| wf::attach(cards, id, &t, vars, now))?;
+    log(
+        config_dir,
+        id,
+        now,
+        "workflow",
+        &format!("Started the {} workflow", t.name),
+    );
+    pipeline(config_dir, id)
+}
+
+pub fn advance(config_dir: &Path, id: &str, now: u64) -> Result<Pipeline, String> {
+    let (n, _) = workboard::change(config_dir, |cards| wf::advance(cards, id, now))?;
+    let step = pipeline(config_dir, id)?
+        .steps
+        .get(n)
+        .map(|s| s.text.clone());
+    log(
+        config_dir,
+        id,
+        now,
+        "workflow",
+        &format!("On {}", step.unwrap_or_default()),
+    );
+    pipeline(config_dir, id)
+}
+
+/// The step a check runs for, read once from the board.
+struct Job {
+    title: String,
+    step: usize,
+    name: String,
+    done_when: String,
+    gate: Gate,
+    parked_ms: u64,
+    doer: Who,
+    work: String,
+}
+
+fn job(config_dir: &Path, id: &str, now: u64) -> Result<Job, String> {
+    let cards = cards(config_dir)?;
+    let c = card(&cards, id)?;
+    let step = wf::current(c).ok_or_else(|| "Every step is done.".to_string())?;
+    let gate = wf::ready(c, step, now)?;
+    let vars = c
+        .workflow
+        .as_ref()
+        .map(|w| w.vars.clone())
+        .unwrap_or_default();
+    let s = &c.steps[step];
+    let cp = c.checkpoint.clone().unwrap_or_default();
+    let work = [c.result.trim(), c.report.trim(), cp.next.trim()]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or("(nothing written on the card yet)")
+        .chars()
+        .take(4000)
+        .collect();
+    Ok(Job {
+        title: c.title.clone(),
+        step,
+        name: s.text.clone(),
+        done_when: s.done_when.clone(),
+        gate: gate.with_vars(&vars)?,
+        parked_ms: s.parked_ms,
+        doer: Who {
+            session: cp.session,
+            model: cp.model,
+        },
+        work,
+    })
+}
+
+/// The proof a check came to, or how it stopped short of one.
+enum Ran {
+    Proof(Proof),
+    Park(String),
+    Wait(String),
+}
+
+/// A second model reads the step in its own fresh session: never the doer's
+/// session or model.
+fn review(
+    state: &crate::ShellState,
+    id: &str,
+    j: &Job,
+    ask: &str,
+    wanted: &str,
+    now: u64,
+) -> Result<Ran, String> {
+    let settings = crate::current(state);
+    let route = crate::route(
+        &settings,
+        crate::agent::SessionMode::Chat,
+        &state.config_dir,
+    )?;
+    let reviewer = Who {
+        session: grokhub_agent::scratch::shell_id(true, &format!("review-{id}-{now}")),
+        model: wg::reviewer_model(&j.doer.model, wanted)?,
+    };
+    wg::reviewer_check(&j.doer, &reviewer)?;
+    let _config = grokhub_agent::perm::ConfigGuard::set(&state.config_dir);
+    let done = crate::bg_runs::ask_once(
+        route.client,
+        &reviewer.model,
+        route.workspace,
+        reviewer.session.clone(),
+        wg::review_prompt(&j.title, &j.name, &j.done_when, ask, &j.work),
+        grokhub_agent::CancelToken::new(),
+        web_origin::card_origin(&state.config_dir, id),
+    );
+    let _ = grokhub_agent::delete_session(&done.session_id);
+    if done.text.trim().is_empty() {
+        return Ok(Ran::Wait(if done.error.is_empty() {
+            "the reviewer sent nothing back".into()
+        } else {
+            done.error
+        }));
+    }
+    Ok(Ran::Proof(wg::parse_review(&done.text, &reviewer.model)))
+}
+
+/// A reviewer for a step: its ask and the model the gate names.
+type Review<'a> = &'a dyn Fn(&Job, &str, &str) -> Result<Ran, String>;
+
+/// Run card `id`'s current check, commands and paths in `workspace`. `answer`
+/// is your yes or no to a person's check, or your yes to a risky command;
+/// with none, those park.
+fn run_check(
+    config_dir: &Path,
+    workspace: &Path,
+    id: &str,
+    answer: Option<bool>,
+    now: u64,
+    review: Review,
+) -> Result<CheckView, String> {
+    let j = job(config_dir, id, now)?;
+    let ran = match &j.gate {
+        Gate::Human { ask } => {
+            let parked = if j.parked_ms == 0 { now } else { j.parked_ms };
+            let out = wg::resolve_human(ask, parked, now, answer);
+            match (wg::human_proof(&out), out) {
+                (Some(p), _) => Ran::Proof(p),
+                (None, GateOutcome::Park { reason, .. }) => Ran::Park(reason),
+                (None, _) => Ran::Park(ask.clone()),
+            }
+        }
+        Gate::Reviewer { ask, model } => review(&j, ask, model)?,
+        gate => {
+            let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+            let ctx = GateCtx {
+                cwd: workspace,
+                github: &LiveGithub,
+                approved: answer == Some(true),
+            };
+            match wg::run_gate(&j.name, gate, &ctx) {
+                GateRun::Done(p) => Ran::Proof(p),
+                GateRun::Park { reason } => Ran::Park(reason),
+                GateRun::Wait { reason } => Ran::Wait(reason),
+                GateRun::Refused(e) => return Err(e),
+            }
+        }
+    };
+    let (end, message) = match ran {
+        Ran::Park(reason) => {
+            workboard::change(config_dir, |cards| wf::park(cards, id, j.step, now))?;
+            (CheckEnd::Parked, reason)
+        }
+        Ran::Wait(reason) => (CheckEnd::Waiting, reason),
+        Ran::Proof(p) => {
+            let line = wf::log_text(&j.name, &p.clone().clean());
+            let (out, _) =
+                workboard::change(config_dir, |cards| wf::record(cards, id, j.step, p, now))?;
+            log(config_dir, id, now, wf::LOG_KIND, &line);
+            let end = match out {
+                Outcome::Advanced { .. } => CheckEnd::Advanced,
+                Outcome::Finished => CheckEnd::Finished,
+                Outcome::Retry { .. } => CheckEnd::Retry,
+                Outcome::Blocked => CheckEnd::Blocked,
+            };
+            (end, line)
+        }
+    };
+    Ok(CheckView {
+        end,
+        message,
+        pipeline: pipeline(config_dir, id)?,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_templates() -> Result<Vec<TemplateView>, String> {
+    Ok(templates()
+        .into_iter()
+        .map(|t| TemplateView {
+            steps: t.steps.iter().map(|s| s.name.clone()).collect(),
+            id: t.id,
+            name: t.name,
+            summary: t.summary,
+            vars: t.vars,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_attach(
+    state: tauri::State<'_, crate::ShellState>,
+    id: String,
+    template: String,
+    vars: BTreeMap<String, String>,
+) -> Result<Pipeline, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || attach(&dir, &id, &template, &vars, grokhub_core::now_ms())).await?
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_advance(
+    state: tauri::State<'_, crate::ShellState>,
+    id: String,
+) -> Result<Pipeline, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || advance(&dir, &id, grokhub_core::now_ms())).await?
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_run_gate(
+    app: tauri::AppHandle,
+    id: String,
+    answer: Option<bool>,
+) -> Result<CheckView, String> {
+    crate::off_main(move || {
+        use tauri::Manager;
+        let state = app.state::<crate::ShellState>();
+        let now = grokhub_core::now_ms();
+        let workspace = crate::agent::workspace_for(&crate::current(&state).workspace);
+        let review = |j: &Job, ask: &str, model: &str| review(&state, &id, j, ask, model, now);
+        run_check(&state.config_dir, &workspace, &id, answer, now, &review)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_pipeline(
+    state: tauri::State<'_, crate::ShellState>,
+    id: String,
+) -> Result<Pipeline, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || pipeline(&dir, &id)).await?
+}
+
+#[cfg(test)]
+mod tests;

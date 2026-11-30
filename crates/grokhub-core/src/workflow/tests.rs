@@ -1,0 +1,574 @@
+use super::*;
+use crate::work_item::Checkpoint;
+
+const NOW: u64 = 1_000_000;
+
+fn three_step() -> Template {
+    parse(
+        r#"
+id = "three"
+name = "Three steps"
+summary = "Plan it, test it, ship it."
+vars = ["test_command"]
+
+[[step]]
+name = "Plan"
+done_when = "There is a plan."
+gate = { kind = "reviewer", ask = "Is the plan complete?" }
+
+[[step]]
+name = "Test"
+done_when = "The test passes."
+gate = { kind = "command", run = "{test_command}" }
+
+[[step]]
+name = "Ship"
+done_when = "You said it shipped."
+gate = { kind = "human", ask = "Did it ship?" }
+"#,
+    )
+    .unwrap()
+}
+
+fn board(t: &Template) -> Vec<BoardCard> {
+    let mut c = BoardCard::new("Fix the tray", "", "");
+    c.id = "w1".into();
+    c.status = BoardStatus::InProgress;
+    let mut cards = vec![c];
+    let vars = BTreeMap::from([("test_command".to_string(), "cargo test".to_string())]);
+    attach(&mut cards, "w1", t, &vars, NOW).unwrap();
+    cards
+}
+
+fn pass(kind: GateKind) -> Proof {
+    Proof::new(kind, Verdict::Pass, "looks right", "test")
+}
+
+fn fail(kind: GateKind, reason: &str) -> Proof {
+    Proof::new(kind, Verdict::Fail, reason, "shell")
+}
+
+#[test]
+fn every_builtin_parses() {
+    let ids: Vec<String> = builtins().into_iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "default",
+            "code-change",
+            "pc-driver-update",
+            "game-mod-install"
+        ]
+    );
+    for text in BUILTIN {
+        parse(text).unwrap();
+    }
+}
+
+#[test]
+fn default_runs_plan_build_test_verify_done() {
+    let t = parse(BUILTIN[0]).unwrap();
+    let names: Vec<&str> = t.steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Plan", "Build", "Test", "Verify", "Done"]);
+    assert_eq!(
+        t.retry,
+        Retry {
+            max: 3,
+            backoff_s: 30
+        }
+    );
+}
+
+#[test]
+fn driver_update_asks_before_the_update_runs() {
+    let t = parse(BUILTIN[2]).unwrap();
+    let update = &t.steps[2].gate;
+    assert!(update.needs_you());
+    assert_eq!(
+        update,
+        &Gate::Command {
+            run: "{update}".into(),
+            expect: String::new(),
+            risky: true,
+            stays_up_s: 0
+        }
+    );
+}
+
+#[test]
+fn mod_install_checks_the_game_stays_up() {
+    let t = parse(BUILTIN[3]).unwrap();
+    assert_eq!(
+        t.steps[2].gate,
+        Gate::Command {
+            run: "{launch}".into(),
+            expect: String::new(),
+            risky: false,
+            stays_up_s: 60
+        }
+    );
+}
+
+#[test]
+fn attach_starts_the_first_step_and_fixes_the_plan() {
+    let cards = board(&three_step());
+    let c = &cards[0];
+    let status: Vec<StepStatus> = c.steps.iter().map(|s| s.status).collect();
+    assert_eq!(
+        status,
+        [StepStatus::Doing, StepStatus::Planned, StepStatus::Planned]
+    );
+    assert!(c.user_steps);
+    assert_eq!(c.workflow.as_ref().unwrap().retry_max, 3);
+    assert_eq!(c.steps[1].done_when, "The test passes.");
+    assert_eq!(c.checkpoint.as_ref().unwrap().next, "Plan");
+    assert_eq!(current(c), Some(0));
+}
+
+#[test]
+fn attach_refuses_a_second_workflow_and_unknown_values() {
+    let t = three_step();
+    let mut cards = board(&t);
+    assert_eq!(
+        attach(&mut cards, "w1", &t, &BTreeMap::new(), NOW),
+        Err("This card already runs the Three steps workflow.".into())
+    );
+    let mut fresh = vec![BoardCard::new("Other", "", "")];
+    let id = fresh[0].id.clone();
+    let vars = BTreeMap::from([("nope".to_string(), "x".to_string())]);
+    assert_eq!(
+        attach(&mut fresh, &id, &t, &vars, NOW),
+        Err("This workflow has no value named `nope`.".into())
+    );
+}
+
+#[test]
+fn a_failing_command_gate_retries_then_blocks_the_card() {
+    let mut cards = board(&three_step());
+    assert_eq!(
+        record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap(),
+        Outcome::Advanced { next: 1 }
+    );
+    assert_eq!(cards[0].steps[0].status, StepStatus::Done);
+    assert_eq!(cards[0].steps[1].status, StepStatus::Doing);
+
+    let first = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "2 tests failed"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        first,
+        Outcome::Retry {
+            attempt: 1,
+            at_ms: NOW + 30_000
+        }
+    );
+    let step = &cards[0].steps[1];
+    assert_eq!(step.status, StepStatus::Doing);
+    assert_eq!(step.attempts, 1);
+    assert_eq!(
+        cards[0].checkpoint.as_ref().unwrap().next,
+        "Fix Test, then check again: 2 tests failed"
+    );
+    assert_eq!(
+        ready(&cards[0], 1, NOW + 29_999),
+        Err("\"Test\" can be checked again in 1s.".into())
+    );
+
+    let t2 = NOW + 30_000;
+    let second = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "1 test failed"),
+        t2,
+    )
+    .unwrap();
+    assert_eq!(
+        second,
+        Outcome::Retry {
+            attempt: 2,
+            at_ms: t2 + 60_000
+        }
+    );
+
+    let t3 = t2 + 60_000;
+    let third = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "1 test failed"),
+        t3,
+    )
+    .unwrap();
+    assert_eq!(third, Outcome::Blocked);
+    let c = &cards[0];
+    assert_eq!(c.steps[1].status, StepStatus::Failed);
+    assert_eq!(c.steps[1].attempts, 3);
+    assert_eq!(c.status, BoardStatus::Blocked);
+    assert_eq!(
+        c.checkpoint.as_ref().unwrap().blocker,
+        "Test failed its check: 1 test failed"
+    );
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            1,
+            fail(GateKind::Command, "again"),
+            t3 + 1
+        ),
+        Err("\"Test\" is not in Doing.".into())
+    );
+}
+
+#[test]
+fn advance_restarts_a_failed_step_with_no_attempts() {
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    for n in 0..3 {
+        let at = NOW + n * 10_000_000;
+        record(&mut cards, "w1", 1, fail(GateKind::Command, "red"), at).unwrap();
+    }
+    assert_eq!(cards[0].status, BoardStatus::Blocked);
+    assert_eq!(advance(&mut cards, "w1", NOW + 50_000_000), Ok(1));
+    let c = &cards[0];
+    assert_eq!(c.steps[1].status, StepStatus::Doing);
+    assert_eq!(c.steps[1].attempts, 0);
+    assert_eq!(c.status, BoardStatus::InProgress);
+    assert_eq!(c.checkpoint.as_ref().unwrap().blocker, "");
+}
+
+#[test]
+fn a_per_template_cap_overrides_the_default() {
+    let t = parse(BUILTIN[2]).unwrap();
+    let mut c = BoardCard::new("GPU driver", "", "");
+    c.id = "w2".into();
+    let mut cards = vec![c];
+    attach(&mut cards, "w2", &t, &BTreeMap::new(), NOW).unwrap();
+    record(
+        &mut cards,
+        "w2",
+        0,
+        fail(GateKind::Command, "no score"),
+        NOW,
+    )
+    .unwrap();
+    let out = record(
+        &mut cards,
+        "w2",
+        0,
+        fail(GateKind::Command, "no score"),
+        NOW + 60_000,
+    )
+    .unwrap();
+    assert_eq!(out, Outcome::Blocked);
+    assert_eq!(cards[0].steps[0].attempts, 2);
+}
+
+#[test]
+fn backoff_doubles_and_stops_at_the_cap() {
+    assert_eq!(backoff_ms(30, 1), 30_000);
+    assert_eq!(backoff_ms(30, 2), 60_000);
+    assert_eq!(backoff_ms(30, 3), 120_000);
+    assert_eq!(backoff_ms(30, 9), 900_000);
+    assert_eq!(backoff_ms(30, 200), 900_000);
+}
+
+#[test]
+fn the_last_pass_moves_the_card_to_done() {
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    record(&mut cards, "w1", 1, pass(GateKind::Command), NOW).unwrap();
+    assert_eq!(
+        record(&mut cards, "w1", 2, pass(GateKind::Human), NOW).unwrap(),
+        Outcome::Finished
+    );
+    assert_eq!(cards[0].status, BoardStatus::Done);
+    assert_eq!(current(&cards[0]), None);
+    assert_eq!(
+        advance(&mut cards, "w1", NOW),
+        Err("Every step is done.".into())
+    );
+}
+
+#[test]
+fn done_is_refused_with_no_proof() {
+    let mut cards = board(&three_step());
+    assert_eq!(
+        mark_done(&mut cards, "w1", 0, NOW),
+        Err("\"Plan\" needs a passing check before it is Done.".into())
+    );
+    assert_eq!(cards[0].steps[0].status, StepStatus::Doing);
+    assert!(!done_allowed(&cards[0].steps[0]));
+    cards[0].steps[0]
+        .proof
+        .push(fail(GateKind::Reviewer, "missing tests"));
+    assert!(!done_allowed(&cards[0].steps[0]));
+    cards[0].steps[0].proof.push(pass(GateKind::Reviewer));
+    assert_eq!(mark_done(&mut cards, "w1", 0, NOW), Ok(()));
+    assert_eq!(cards[0].steps[0].status, StepStatus::Done);
+    assert!(done_allowed(&WorkStep::new(
+        "A plain step",
+        StepStatus::Planned
+    )));
+}
+
+#[test]
+fn a_result_needs_a_reason_and_the_right_gate() {
+    let mut cards = board(&three_step());
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            0,
+            Proof::new(GateKind::Reviewer, Verdict::Pass, "  ", "x"),
+            NOW
+        ),
+        Err("A check result needs a reason.".into())
+    );
+    assert_eq!(
+        record(&mut cards, "w1", 0, pass(GateKind::Command), NOW),
+        Err("That is a command result; this step's check is review.".into())
+    );
+    assert_eq!(
+        record(&mut cards, "w1", 1, pass(GateKind::Command), NOW),
+        Err("Check the step the workflow is on.".into())
+    );
+    assert_eq!(cards[0].steps[0].attempts, 0);
+    assert!(cards[0].steps[0].proof.is_empty());
+}
+
+#[test]
+fn proof_is_capped() {
+    let long = "x".repeat(500);
+    let p = Proof::new(GateKind::Command, Verdict::Fail, &long, &long)
+        .with_evidence(vec![
+            format!("head {long} tail"),
+            "b".into(),
+            " ".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+        ])
+        .clean();
+    assert_eq!(p.reason.chars().count(), REASON_MAX);
+    assert_eq!(p.by.chars().count(), BY_MAX);
+    assert_eq!(p.evidence.len(), EVIDENCE_ITEMS_MAX);
+    assert_eq!(p.evidence[0].len(), EVIDENCE_ITEM_MAX);
+    assert!(p.evidence[0].ends_with("x tail"));
+    assert_eq!(p.evidence[1..], ["b", "c", "d"]);
+
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    for n in 0..2 {
+        record(
+            &mut cards,
+            "w1",
+            1,
+            fail(GateKind::Command, &format!("fail {n}")),
+            NOW + n * 10_000_000,
+        )
+        .unwrap();
+    }
+    assert_eq!(cards[0].steps[1].proof.len(), 2);
+    let kept: Vec<&str> = cards[0].steps[1]
+        .proof
+        .iter()
+        .map(|p| p.reason.as_str())
+        .collect();
+    assert_eq!(kept, ["fail 0", "fail 1"]);
+    assert_eq!(cards[0].steps[1].proof[1].at_ms, NOW + 10_000_000);
+}
+
+#[test]
+fn gates_fill_in_the_cards_values() {
+    let g = Gate::CiGreen {
+        target: "{pr}".into(),
+    };
+    let vars = BTreeMap::from([("pr".to_string(), "acme/app#12".to_string())]);
+    assert_eq!(
+        g.with_vars(&vars),
+        Ok(Gate::CiGreen {
+            target: "acme/app#12".into()
+        })
+    );
+    assert_eq!(
+        g.with_vars(&BTreeMap::new()),
+        Err("This check needs a value for `pr` first.".into())
+    );
+    assert_eq!(
+        placeholders(r"\d{3} {a1} {_x} {Bad} {ok_2}"),
+        ["a1", "ok_2"]
+    );
+}
+
+#[test]
+fn a_human_gate_parks_and_keeps_its_first_time() {
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    record(&mut cards, "w1", 1, pass(GateKind::Command), NOW).unwrap();
+    assert_eq!(park(&mut cards, "w1", 2, NOW + 5), Ok(NOW + 5));
+    assert_eq!(park(&mut cards, "w1", 2, NOW + 9), Ok(NOW + 5));
+    assert_eq!(cards[0].steps[2].status, StepStatus::Doing);
+    assert!(cards[0].steps[2].gate.as_ref().unwrap().needs_you());
+}
+
+#[test]
+fn shape_checks_refuse_bad_templates() {
+    let base = |extra: &str, gate: &str| {
+        format!(
+            "id = \"t\"\nname = \"T\"\nsummary = \"S\"\n{extra}\n[[step]]\nname = \"A\"\ndone_when = \"B\"\ngate = {gate}\n"
+        )
+    };
+    let human = r#"{ kind = "human", ask = "OK?" }"#;
+    assert_eq!(
+        parse(&base("[retry]\nmax = 0", human)),
+        Err("retry.max must be 1 to 10".into())
+    );
+    assert_eq!(
+        parse(&base("", r#"{ kind = "command", run = "{x}" }"#)),
+        Err("step \"A\" names `{x}`, which is not in vars".into())
+    );
+    assert_eq!(
+        parse(&base("vars = [\"x\"]", human)),
+        Err("var `x` is never used by a gate".into())
+    );
+    assert_eq!(
+        parse(&base(
+            "",
+            r#"{ kind = "human", ask = "Bypass the check?" }"#
+        )),
+        Err("a gate's ask says \"bypass\"; a gate can't drop an approval".into())
+    );
+    assert_eq!(
+        parse(&base(
+            "",
+            r#"{ kind = "screenshot_diff", shot = "a.png", reference = "b.png", max_diff_pct = 101 }"#
+        )),
+        Err("step \"A\": max_diff_pct must be 0 to 100".into())
+    );
+    assert!(parse(&base(
+        "",
+        r#"{ kind = "command", run = "ls", expect = "(" }"#
+    ))
+    .unwrap_err()
+    .starts_with("step \"A\": expect is not a valid regex"));
+    assert!(parse(&base("", r#"{ kind = "teleport" }"#)).is_err());
+}
+
+#[test]
+fn an_old_board_loads_with_no_gates() {
+    let old = r#"[{
+        "id": "w9",
+        "title": "Tidy the tray",
+        "detail": "",
+        "status": "in_progress",
+        "steps": [
+            {"text": "Read the tray code", "status": "done"},
+            {"text": "Patch it", "status": "doing"}
+        ],
+        "checkpoint": {"next": "Patch it", "session": "s1", "model": "grok-4.3"},
+        "userSteps": true
+    }]"#;
+    let cards: Vec<BoardCard> = serde_json::from_str(old).unwrap();
+    let c = &cards[0];
+    assert_eq!(c.workflow, None);
+    assert_eq!(c.steps.len(), 2);
+    assert!(c.steps.iter().all(|s| s.gate.is_none()
+        && s.proof.is_empty()
+        && s.attempts == 0
+        && s.done_when.is_empty()));
+    assert_eq!(c.steps[1].status, StepStatus::Doing);
+    assert_eq!(
+        c.checkpoint,
+        Some(Checkpoint {
+            next: "Patch it".into(),
+            session: "s1".into(),
+            model: "grok-4.3".into(),
+            ..Checkpoint::default()
+        })
+    );
+    let back = serde_json::to_string(&c.steps).unwrap();
+    assert_eq!(
+        back,
+        r#"[{"text":"Read the tray code","status":"done"},{"text":"Patch it","status":"doing"}]"#
+    );
+}
+
+#[test]
+fn a_workflow_card_round_trips() {
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    let json = serde_json::to_string(&cards).unwrap();
+    let back: Vec<BoardCard> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back[0].workflow, cards[0].workflow);
+    assert_eq!(back[0].steps, cards[0].steps);
+    assert!(json.contains(r#""gate":{"kind":"reviewer","ask":"Is the plan complete?"}"#));
+}
+
+#[test]
+fn run_todos_and_step_edits_leave_a_workflow_alone() {
+    let mut cards = board(&three_step());
+    let before = cards[0].steps.clone();
+    let todos = vec![("Plan".to_string(), "completed".to_string())];
+    assert!(!crate::work_run::mirror_todos(&mut cards[0], &todos, NOW));
+    assert!(!crate::work_triage::edit_steps(
+        &mut cards[0],
+        "[x] Plan\n[x] Test\n[x] Ship",
+        NOW
+    ));
+    assert_eq!(cards[0].steps, before);
+}
+
+#[test]
+fn the_log_line_says_what_was_checked() {
+    let p = Proof::new(GateKind::Command, Verdict::Fail, "exit 101", "shell");
+    assert_eq!(
+        log_text("Test", &p),
+        "Test: command check failed (shell): exit 101"
+    );
+    assert_eq!(
+        log_text(
+            "Ship",
+            &Proof::new(GateKind::Human, Verdict::Pass, "you said yes", "")
+        ),
+        "Ship: your OK check passed: you said yes"
+    );
+}
+
+#[test]
+fn a_step_keeps_its_last_three_results() {
+    let mut cards = board(&three_step());
+    record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
+    for n in 0..3 {
+        record(
+            &mut cards,
+            "w1",
+            1,
+            fail(GateKind::Command, &format!("fail {n}")),
+            NOW + n * 10_000_000,
+        )
+        .unwrap();
+    }
+    advance(&mut cards, "w1", NOW + 40_000_000).unwrap();
+    record(
+        &mut cards,
+        "w1",
+        1,
+        pass(GateKind::Command),
+        NOW + 40_000_000,
+    )
+    .unwrap();
+    let kept: Vec<&str> = cards[0].steps[1]
+        .proof
+        .iter()
+        .map(|p| p.reason.as_str())
+        .collect();
+    assert_eq!(kept, ["fail 1", "fail 2", "looks right"]);
+    assert_eq!(cards[0].steps[1].status, StepStatus::Done);
+}

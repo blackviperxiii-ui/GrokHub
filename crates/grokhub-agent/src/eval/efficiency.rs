@@ -373,6 +373,7 @@ fn seed_board(cfg: &Path) {
     let step = |text: &str, status| WorkStep {
         text: text.to_string(),
         status,
+        ..Default::default()
     };
     let mut cards = Vec::new();
     for (i, (title, status)) in [
