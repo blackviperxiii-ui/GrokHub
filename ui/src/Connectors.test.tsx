@@ -37,6 +37,7 @@ function row(over: Partial<ConnectorRow>): ConnectorRow {
     detail: "node fake-mcp.mjs",
     account: "",
     needsSignIn: false,
+    keyHint: null,
     canDisconnect: true,
     enabled: true,
     toolRows: [],
@@ -157,6 +158,38 @@ describe("Connectors", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Disconnected box");
     expect(screen.queryByRole("listitem", { name: "box" })).not.toBeInTheDocument();
     expect(screen.getByRole("listitem", { name: "linear" })).toBeInTheDocument();
+  });
+
+  it("gives a token server a token box and its card instead of a dead Sign in", async () => {
+    const hint = "Create a fine-grained personal access token.";
+    api.listConnectors.mockResolvedValue([row({ name: "github", detail: "https://mcp.example.com/gh", keyHint: hint })]);
+    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-github-1", name: "github", action: "Save its API key (github)" });
+    api.answerConnectorKey.mockResolvedValue({
+      status: "Saved github's key",
+      rows: [row({ name: "github", detail: "https://mcp.example.com/gh" })],
+    });
+    render(<Connectors />);
+
+    const github = await screen.findByRole("listitem", { name: "github" });
+    expect(github).toHaveTextContent("Needs a token.");
+    expect(within(github).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    const field = within(github).getByLabelText("github token");
+    expect(field).toHaveAttribute("type", "password");
+    expect(field).toHaveAttribute("placeholder", hint);
+    const save = within(github).getByRole("button", { name: "Save token" });
+    expect(save).toBeDisabled();
+
+    await userEvent.type(field, "ghp_fake_token_for_tests");
+    await userEvent.click(save);
+    expect(api.saveConnectorKey).toHaveBeenCalledWith("github", "ghp_fake_token_for_tests");
+    const card = await within(github).findByRole("group", { name: "Save the github key?" });
+    expect(api.answerConnectorKey).not.toHaveBeenCalled();
+    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
+    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-github-1", true);
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved github's key");
+    const saved = screen.getByRole("listitem", { name: "github" });
+    expect(saved).not.toHaveTextContent("Needs a token.");
+    expect(within(saved).queryByLabelText("github token")).not.toBeInTheDocument();
   });
 
   it("offers sign out when signed in and Sign in when it needs one", async () => {

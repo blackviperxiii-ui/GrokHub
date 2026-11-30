@@ -37,8 +37,11 @@ pub struct Row {
     pub detail: String,
     /// "Signed in to Linear as ada@example.com" when signed in.
     pub account: String,
-    /// An HTTP server with no sign-in yet; the cabin signs it in for now.
+    /// An HTTP server with no sign-in yet that signs in through the browser.
     pub needs_sign_in: bool,
+    /// Set when the server takes a pasted token or key instead of a browser
+    /// sign-in and none is saved yet: where to get one, for the token box.
+    pub key_hint: Option<String>,
     /// Computer-use servers belong to the desktop and are not disconnected here.
     pub can_disconnect: bool,
     /// False once the switch turned it off; it is listed but never started.
@@ -54,10 +57,47 @@ pub struct Changed {
     pub rows: Vec<Row>,
 }
 
-fn row(r: DoctorRow) -> Row {
+impl Row {
+    /// Why a scheduled job or automation can't use this server, or `None`
+    /// when it can.
+    pub fn blocked(&self) -> Option<String> {
+        let off = !self.enabled || self.status == "disabled";
+        if self.key_hint.is_some() {
+            Some("needs its token".into())
+        } else if self.needs_sign_in {
+            Some("needs sign-in".into())
+        } else if !off && self.status != "error" {
+            None
+        } else if !self.error.is_empty() {
+            Some(self.error.clone())
+        } else if off {
+            Some("disabled".into())
+        } else {
+            Some(self.status.clone())
+        }
+    }
+}
+
+/// The catalog entry a signed-out HTTP server came from when that entry
+/// takes a key: matched by the id it was added under or by its URL.
+fn key_entry<'a>(catalog: &'a Catalog, r: &DoctorRow) -> Option<&'a CatalogEntry> {
+    if r.sign_in != SignIn::SignedOut {
+        return None;
+    }
+    let url = r.detail.trim_end_matches('/');
+    catalog.entries.iter().find(|e| {
+        e.auth == CatalogAuth::Key
+            && e.transport == "http"
+            && (e.id == r.name || e.url.trim_end_matches('/') == url)
+    })
+}
+
+fn row(catalog: &Catalog, r: DoctorRow) -> Row {
+    let key_hint = key_entry(catalog, &r).map(|e| e.key_hint.clone());
     Row {
         can_disconnect: !mcp::is_desktop_server(&r.name),
-        needs_sign_in: r.sign_in == SignIn::SignedOut,
+        needs_sign_in: key_hint.is_none() && r.sign_in == SignIn::SignedOut,
+        key_hint,
         enabled: r.status != "disabled",
         account: match r.sign_in {
             SignIn::SignedIn(line) => line,
@@ -80,7 +120,8 @@ fn row(r: DoctorRow) -> Row {
 }
 
 fn rows(list: Vec<DoctorRow>) -> Vec<Row> {
-    list.into_iter().map(row).collect()
+    let catalog = current_catalog();
+    list.into_iter().map(|r| row(&catalog, r)).collect()
 }
 
 /// The entries as configured, without starting any of them.
@@ -625,6 +666,42 @@ mod tests {
             add_config(&d.workspace, "  "),
             Err("Paste an mcpServers config first.".to_string())
         );
+    }
+
+    #[test]
+    fn a_token_server_offers_its_token_box_instead_of_sign_in() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "token",
+            serde_json::json!({
+                "gh": { "url": format!("{}/", github.url.trim_end_matches('/')) },
+                "gh-saved": { "url": github.url, "tokenRef": "mcp-gh-saved" },
+                "other": { "url": "https://mcp.example.com/mcp" },
+            }),
+        );
+        let added = add_catalog(&d.workspace, "github", None).expect("add");
+        assert_eq!(added.status, "Added GitHub. Paste its key to finish");
+        let rows = list(&d.workspace);
+        let by = |name: &str| rows.iter().find(|r| r.name == name).expect(name);
+        for name in ["github", "gh"] {
+            let row = by(name);
+            assert_eq!(
+                row.key_hint.as_deref(),
+                Some(github.key_hint.as_str()),
+                "{row:?}"
+            );
+            assert!(!row.needs_sign_in, "{row:?}");
+            assert_eq!(row.blocked().as_deref(), Some("needs its token"));
+        }
+        let saved = by("gh-saved");
+        assert_eq!((saved.key_hint.clone(), saved.needs_sign_in), (None, false));
+        assert_eq!(saved.blocked(), None);
+        let other = by("other");
+        assert_eq!((other.key_hint.clone(), other.needs_sign_in), (None, true));
+        assert_eq!(other.blocked().as_deref(), Some("needs sign-in"));
     }
 
     #[test]

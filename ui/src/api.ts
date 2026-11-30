@@ -1669,7 +1669,11 @@ export interface ConnectorRow {
   detail: string;
   /** "Signed in to … as …", empty when not signed in. */
   account: string;
+  /** A server that signs in through the browser and isn't signed in yet. */
   needsSignIn: boolean;
+  /** Set when the server takes a pasted token and none is saved: where to
+   * get one. Such a row has no browser sign-in. */
+  keyHint: string | null;
   canDisconnect: boolean;
   /** False once its switch turned it off. */
   enabled: boolean;
