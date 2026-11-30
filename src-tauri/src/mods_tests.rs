@@ -257,3 +257,27 @@ fn tests_never_build_a_dialing_client() {
         .unwrap_err();
     assert!(matches!(err, SourceError::Net(_)), "{err:?}");
 }
+
+#[test]
+fn mod_row_serializes_nexus_skyui_icon_url_and_drops_blank_urls() {
+    let page = grokhub_core::mods::nexus::parse_search(
+        grokhub_core::mods::GameKey::Nexus {
+            domain: "skyrimspecialedition",
+            game_id: 1704,
+        },
+        include_bytes!("../../crates/grokhub-core/tests/fixtures/mods/nexus_search.json"),
+    )
+    .expect("parse fixture");
+    let row = mod_row(&page.mods[0]);
+    let json = serde_json::to_value(&row).expect("serialize ModRow");
+    assert_eq!(json["id"], "12604");
+    assert_eq!(
+        json["iconUrl"],
+        "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg"
+    );
+
+    let mut blank = page.mods[0].clone();
+    blank.icon_url = Some("   ".into());
+    let blank_json = serde_json::to_value(mod_row(&blank)).expect("serialize blank ModRow");
+    assert_eq!(blank_json["iconUrl"], serde_json::Value::Null);
+}

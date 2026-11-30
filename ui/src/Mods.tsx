@@ -4,6 +4,7 @@ import {
   modsForYou,
   modsGames,
   modsHideGame,
+  modsIcon,
   modsNewFinds,
   modsNotForMe,
   modsSearch,
@@ -50,16 +51,66 @@ export function shortCount(n: number): string {
   return String(n);
 }
 
+const ICON_CACHE = new Map<string, string>();
+const ICON_CACHE_MAX = 256;
+
+function ModIcon({ iconUrl }: { iconUrl: string | null }) {
+  const raw = iconUrl?.trim() ?? "";
+  const isData = raw.startsWith("data:image/");
+  const cached = isData ? raw : ICON_CACHE.get(raw) ?? null;
+  const [resolved, setResolved] = useState<{ url: string; src: string | null } | null>(null);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!raw || isData || ICON_CACHE.has(raw)) return;
+    let live = true;
+    modsIcon(raw).then(
+      (src) => {
+        if (!live) return;
+        const ok = src && src.startsWith("data:image/") ? src : null;
+        if (ok) {
+          if (ICON_CACHE.size >= ICON_CACHE_MAX) {
+            const first = ICON_CACHE.keys().next().value;
+            if (first !== undefined) ICON_CACHE.delete(first);
+          }
+          ICON_CACHE.set(raw, ok);
+        }
+        setResolved({ url: raw, src: ok });
+      },
+      () => {
+        if (live) setResolved({ url: raw, src: null });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [raw, isData]);
+
+  const src = isData
+    ? raw
+    : cached ?? (resolved?.url === raw ? resolved.src : null);
+  const failed = !raw || brokenUrl === raw || !src || !src.startsWith("data:image/");
+
+  if (failed) {
+    return <div className="mods-icon placeholder" aria-hidden="true" />;
+  }
+  return (
+    <img
+      className="mods-icon"
+      src={src}
+      alt=""
+      draggable={false}
+      onError={() => setBrokenUrl(raw)}
+    />
+  );
+}
+
 /** One mod row: name, author, summary, counts, Open page, and View, which
  * opens its drawer with the files to install. */
 function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: () => void }) {
   return (
     <li className="mods-row card" aria-current={open || undefined}>
-      {mod.iconUrl ? (
-        <img className="mods-icon" src={mod.iconUrl} alt="" draggable={false} />
-      ) : (
-        <div className="mods-icon placeholder" aria-hidden="true" />
-      )}
+      <ModIcon iconUrl={mod.iconUrl} />
       <div className="mods-row-body">
         <h3>{mod.name}</h3>
         {mod.author && <p className="card-status">by {mod.author}</p>}
@@ -100,6 +151,7 @@ function ForYou({
       <ul>
         {cards.map((s) => (
           <li key={`${s.source}:${s.mod.id}`} className="card">
+            <ModIcon iconUrl={s.mod.iconUrl} />
             <p className="card-status">{s.gameName}</p>
             <h3>{s.mod.name}</h3>
             <p className="card-status">{s.why}</p>

@@ -1202,6 +1202,10 @@ export function initScript(theme = "ops-dark") {
         case "chat_picture":
         case "chat_media":
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        case "mods_icon":
+          return args?.url?.trim()
+            ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            : null;
         case "save_chat_media_to_library":
           return {
             id: "saved-1",

@@ -6736,6 +6736,11 @@ export function modsHideGame(game: string, hidden: boolean): Promise<void> {
   return invoke<void>("mods_hide_game", { game, hidden });
 }
 
+/** Resolve a mod thumbnail URL to a cached CSP-safe `data:image/...` URL. */
+export function modsIcon(url: string): Promise<string | null> {
+  return invoke<string | null>("mods_icon", { url });
+}
+
 /** grokhub_core::panel_spec: what show_panel draws. Plain text only; a
  * button names an action id, never a link or a command. */
 export interface PanelSpec {
