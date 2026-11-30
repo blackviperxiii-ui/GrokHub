@@ -352,8 +352,8 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
               <p className="note">{ACTIVITY_EMPTY}</p>
             ) : (
               <ul className="board-watch-log">
-                {log.map((row) => (
-                  <ActivityRow key={`${row.atMs}-${row.kind}-${row.cardId}`} row={row} />
+                {log.map((row, i) => (
+                  <ActivityRow key={`${log.length - 1 - i}-${row.atMs}-${row.kind}-${row.cardId}`} row={row} />
                 ))}
               </ul>
             )}
