@@ -983,7 +983,7 @@ pub(crate) fn run_with_resolver(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch_crate(tag: &str) -> PathBuf {
@@ -1160,9 +1160,9 @@ while True:
     /// A workspace with `src/lib.rs`, its own config folder (pinned for this
     /// thread, nothing trusted yet) and [`STUB_SERVER`] standing in for the
     /// installed language server.
-    struct StubServer {
+    pub(crate) struct StubServer {
         root: PathBuf,
-        workspace: PathBuf,
+        pub(crate) workspace: PathBuf,
         python: PathBuf,
         script: PathBuf,
         started: PathBuf,
@@ -1171,7 +1171,7 @@ while True:
 
     impl StubServer {
         /// `None` when no runnable Python is on PATH.
-        fn new(tag: &str, workspace_name: &str) -> Option<Self> {
+        pub(crate) fn new(tag: &str, workspace_name: &str) -> Option<Self> {
             let python = runnable_python()?;
             let root = std::env::temp_dir().join(format!(
                 "grokhub-lsp-{tag}-{}-{}",
@@ -1197,7 +1197,9 @@ while True:
             })
         }
 
-        fn resolver(&self) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + '_ {
+        pub(crate) fn resolver(
+            &self,
+        ) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + '_ {
             self.resolver_with(&[])
         }
 
@@ -1228,6 +1230,15 @@ while True:
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// Whether a language server is running for exactly `session`.
+    pub(crate) fn has_server(session: &str) -> bool {
+        pool()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.session == session)
     }
 
     #[test]
