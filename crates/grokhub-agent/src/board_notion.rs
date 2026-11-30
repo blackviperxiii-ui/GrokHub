@@ -388,8 +388,10 @@ fn text_prop(props: &serde_json::Map<String, Value>, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::board_watch::exercise_contract;
-    use std::sync::Mutex;
+    use grokhub_core::board_watch::{
+        exercise_contract, save_config, tick, Registry, WatchConfig, DEFAULT_POLL_MS,
+    };
+    use std::sync::{Arc, Mutex};
 
     struct Tape {
         calls: Mutex<Vec<(String, Value)>>,
@@ -423,6 +425,78 @@ mod tests {
                 .pop()
                 .unwrap_or(Err("no scripted notion answer".into()))
         }
+    }
+
+    /// A data source that keeps its rows: a query lists them, an update writes
+    /// a page's properties, and a fetch reads them back.
+    struct Database {
+        rows: Mutex<Vec<Value>>,
+    }
+
+    impl Database {
+        fn new(rows: Vec<Value>) -> Self {
+            Self {
+                rows: Mutex::new(rows),
+            }
+        }
+
+        fn status(&self, id: &str) -> Value {
+            self.rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|row| row["url"].as_str().map(page_id).as_deref() == Some(id))
+                .map(|row| row["Status"].clone())
+                .unwrap_or(Value::Null)
+        }
+    }
+
+    impl NotionCall for Database {
+        fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
+            let mut rows = self.rows.lock().unwrap();
+            if tool == QUERY {
+                return Ok(json!({ "results": rows.clone() }));
+            }
+            let id = args
+                .get("page_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let row = rows
+                .iter_mut()
+                .find(|row| row["url"].as_str().map(page_id).as_deref() == Some(id))
+                .ok_or_else(|| format!("no page {id}"))?;
+            match tool {
+                UPDATE => {
+                    for (key, value) in args["properties"].as_object().into_iter().flatten() {
+                        row[key] = value.clone();
+                    }
+                    Ok(json!({}))
+                }
+                FETCH => Ok(json!({ "properties": row.clone() })),
+                _ => Err(format!("unexpected {tool}")),
+            }
+        }
+    }
+
+    fn watch_dir(name: &str, board: ProjectBoard) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-board-notion-{name}-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_config(
+            &dir,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: DEFAULT_POLL_MS,
+                projects: vec![board],
+            },
+        )
+        .unwrap();
+        dir
     }
 
     fn command_center() -> ProjectBoard {
@@ -501,6 +575,38 @@ mod tests {
         assert_eq!(cards[0].assignee, "Code");
         assert_eq!(cards[0].title, "Mine card");
         assert_eq!(cards[0].status, "Ready for work");
+    }
+
+    #[test]
+    fn a_poll_starts_the_ready_page_and_leaves_done_and_blocked_pages_alone() {
+        let board = ProjectBoard::notion("proj-1", "collection://board", "Code");
+        let dir = watch_dir("lanes", board);
+        let row = |id: &str, status: &str| {
+            json!({
+                "Name": format!("Card {id}"),
+                "Assigned": "Code",
+                "Status": status,
+                "url": format!("https://app.notion.com/p/{id}")
+            })
+        };
+        let database = Arc::new(NotionBoard::new(Database::new(vec![
+            row("card-ready", "Ready"),
+            row("card-done", "Done"),
+            row("card-blocked", "Blocked"),
+        ])));
+        let mut registry = Registry::new();
+        registry.insert(database.clone());
+        let mut opened = Vec::new();
+        let seen = tick(&dir, &registry, 1_800_000_000_000, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(database.call.status("card-ready"), "In Progress");
+        assert_eq!(database.call.status("card-done"), "Done");
+        assert_eq!(database.call.status("card-blocked"), "Blocked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

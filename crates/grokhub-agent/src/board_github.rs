@@ -839,7 +839,9 @@ fn scrub(text: &str, secret: &str) -> String {
 mod tests {
     use super::*;
     use crate::route::providers::{set_named_key, use_vault_for, MemoryVault};
-    use grokhub_core::board_watch::exercise_contract;
+    use grokhub_core::board_watch::{
+        exercise_contract, save_config, tick, Registry, WatchConfig, DEFAULT_POLL_MS,
+    };
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -881,7 +883,11 @@ mod tests {
             if req.path.ends_with("/comments") {
                 return Ok(json!({ "id": 1 }));
             }
-            if req.path.ends_with("/labels") {
+            if let Some(issue_path) = req.path.strip_suffix("/labels") {
+                let number = issue_path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|part| part.parse::<u64>().ok());
                 let labels = req
                     .body
                     .as_ref()
@@ -892,8 +898,8 @@ mod tests {
                 let mut issues = self.issues.lock().unwrap();
                 let issue = issues
                     .iter_mut()
-                    .find(|issue| issue.get("number").and_then(Value::as_u64) == Some(7))
-                    .ok_or("missing issue 7")?;
+                    .find(|issue| issue.get("number").and_then(Value::as_u64) == number)
+                    .ok_or_else(|| format!("missing issue {issue_path}"))?;
                 if self.apply.load(std::sync::atomic::Ordering::SeqCst) {
                     issue["labels"] = Value::Array(
                         labels
@@ -1026,6 +1032,50 @@ mod tests {
         assert_eq!(cards[0].assignee, "Code");
         assert_eq!(cards[0].status, "Ready");
         assert_eq!(cards[0].url, "https://github.com/acme/widgets/issues/7");
+    }
+
+    #[test]
+    fn a_poll_starts_the_ready_issue_and_leaves_done_and_blocked_labels_alone() {
+        let dir = temp_dir("lanes");
+        save_config(
+            &dir,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: DEFAULT_POLL_MS,
+                projects: vec![repo_board()],
+            },
+        )
+        .unwrap();
+        let provider = Arc::new(GithubBoard::new(IssueHub::new(vec![
+            issue("card-ready", 7, "Code", &["Ready"], false),
+            issue("card-done", 8, "Code", &["Done"], false),
+            issue("card-blocked", 9, "", &["Code", "Blocked"], false),
+        ])));
+        let mut registry = Registry::new();
+        registry.insert(provider.clone());
+        let mut opened = Vec::new();
+        let seen = tick(&dir, &registry, 1_800_000_000_000, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        let labels_of = |number: u64| {
+            label_names(
+                provider
+                    .call
+                    .issues
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["number"] == number)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(labels_of(7), vec!["Ready", "In Progress"]);
+        assert_eq!(labels_of(8), vec!["Done"]);
+        assert_eq!(labels_of(9), vec!["Code", "Blocked"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

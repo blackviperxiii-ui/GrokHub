@@ -526,8 +526,16 @@ pub fn watcher_id(pid: u32, project_id: &str) -> String {
     format!("{pid}:{project_id}")
 }
 
+/// A board status names a lane when they match after trimming, ignoring ASCII
+/// case. An empty lane matches nothing.
+fn same_lane(status: &str, lane: &str) -> bool {
+    let lane = lane.trim();
+    !lane.is_empty() && status.trim().eq_ignore_ascii_case(lane)
+}
+
 /// One poll. Toggle off does not call a provider. A provider error is logged
-/// and retried on a later tick.
+/// and retried on a later tick. Cards in the done or blocked lane are left as
+/// they are.
 pub fn tick(
     config_dir: &Path,
     registry: &Registry,
@@ -627,6 +635,9 @@ pub fn tick(
             if state.started.iter().any(|id| id == &card.id) {
                 continue;
             }
+            if same_lane(&card.status, &project.done) || same_lane(&card.status, &project.blocked) {
+                continue;
+            }
             let watcher = watcher_id(pid, &project.project_id);
             let held = match try_acquire(config_dir, &card.id, &watcher, pid, now_ms) {
                 Ok(held) => held,
@@ -640,7 +651,7 @@ pub fn tick(
                 note(&mut state, now_ms, "skipped", &card.id, "lease held");
                 continue;
             }
-            if card.status == project.in_progress {
+            if same_lane(&card.status, &project.in_progress) {
                 release_lease(config_dir, &card.id, &watcher);
                 note(
                     &mut state,
@@ -1006,6 +1017,81 @@ mod tests {
         }
     }
 
+    /// Keeps each card's status the way a real board does: a claim writes In
+    /// Progress and a release puts the listed status back.
+    struct Board {
+        cards: Mutex<Vec<BoardCard>>,
+    }
+
+    impl Board {
+        fn new(cards: Vec<BoardCard>) -> Self {
+            Self {
+                cards: Mutex::new(cards),
+            }
+        }
+
+        fn status(&self, id: &str) -> String {
+            self.cards
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|card| card.id == id)
+                .map(|card| card.status.clone())
+                .unwrap_or_default()
+        }
+
+        fn set(&self, id: &str, status: &str) {
+            for card in self.cards.lock().unwrap().iter_mut() {
+                if card.id == id {
+                    card.status = status.to_string();
+                }
+            }
+        }
+    }
+
+    impl BoardProvider for Board {
+        fn id(&self) -> &str {
+            "notion"
+        }
+        fn list_mine(&self, _config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            Ok(self.cards.lock().unwrap().clone())
+        }
+        fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
+            self.set(&card.id, &config.in_progress);
+            Ok(ClaimProof { confirmed: true })
+        }
+        fn write_status(
+            &self,
+            config: &ProjectBoard,
+            card: &BoardCard,
+            state: &BoardState,
+            _pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            match state {
+                BoardState::InProgress => self.set(&card.id, &config.in_progress),
+                BoardState::Pr => {}
+                BoardState::Done { .. } => self.set(&card.id, &config.done),
+                BoardState::Blocked { .. } => self.set(&card.id, &config.blocked),
+            }
+            Ok(())
+        }
+        fn release(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<(), String> {
+            self.set(&card.id, &card.status);
+            Ok(())
+        }
+    }
+
+    fn log_lines(d: &Path) -> Vec<(String, String, String)> {
+        activities(d)
+            .into_iter()
+            .map(|row| (row.kind, row.card_id, row.detail))
+            .collect()
+    }
+
+    fn line(kind: &str, card_id: &str, detail: &str) -> (String, String, String) {
+        (kind.into(), card_id.into(), detail.into())
+    }
+
     fn project() -> ProjectBoard {
         ProjectBoard::notion("proj-1", "collection://board", "Code")
     }
@@ -1075,6 +1161,50 @@ mod tests {
             ]
         );
         assert!(calls.iter().all(|c| !c.contains("card-other")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn done_and_blocked_cards_keep_their_lane_and_only_the_ready_card_starts() {
+        let d = dir("lanes");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-ready", "Code", "Ready"),
+            card("card-done", "Code", "Done"),
+            card("card-blocked", "Code", "Blocked"),
+            card("card-done-spaced", "Code", " done "),
+            card("card-blocked-caps", "Code", "BLOCKED"),
+            card("card-working", "Code", "in progress"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok(format!("shell-{}", order.card_id))
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert_eq!(seen.started.len(), 1);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(board.status("card-ready"), "In Progress");
+        assert_eq!(board.status("card-done"), "Done");
+        assert_eq!(board.status("card-blocked"), "Blocked");
+        assert_eq!(board.status("card-done-spaced"), " done ");
+        assert_eq!(board.status("card-blocked-caps"), "BLOCKED");
+        assert_eq!(board.status("card-working"), "in progress");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-ready", "Card card-ready"),
+                line("started", "card-ready", "session shell-card-ready"),
+                line("write_back", "card-ready", "in progress"),
+                line(
+                    "skipped",
+                    "card-working",
+                    "already in progress on the board"
+                ),
+            ]
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
