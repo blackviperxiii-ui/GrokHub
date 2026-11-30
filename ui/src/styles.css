@@ -10512,6 +10512,176 @@ fieldset.channel label {
   }
 }
 
+/* Elevate: Core views hierarchy & surface subtraction (calmer chrome, clearer primary focus). */
+.topbar {
+  border-bottom-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
+}
+
+.rail {
+  border-right-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
+}
+
+.rail-advanced .rail-section-toggle {
+  color: var(--muted);
+}
+
+.rail-advanced .rail-section-toggle:hover,
+.rail-advanced .rail-section-toggle:focus-visible {
+  color: var(--text);
+}
+
+/* Home: 3-tier hierarchy — objective hero leads, secondary bento tiles & footer strip recede. */
+.home.page-shell .home-tile:not(.objective-tile) {
+  border-width: 1px;
+  border-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
+  box-shadow: none;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+.home.page-shell .home-tile:not(.objective-tile):is(:hover, :focus-within) {
+  border-color: var(--red-dim);
+}
+
+.home.page-shell .home-tile.objective-tile {
+  border-width: 1px;
+  border-color: var(--red);
+  box-shadow: var(--elev-1);
+}
+
+.home.page-shell .home-foot button,
+.home.page-shell .home-foot a {
+  border-color: color-mix(in srgb, var(--red-dim) 45%, transparent);
+}
+
+/* Chat & Code: conversation lane leads; side cards and quiet composer controls recede. */
+.chat-frame.page-shell > .chat-side > .card,
+.chat-frame.page-shell > .chat-left > .card,
+.chat-frame.page-shell > .chat-snapshot > .card {
+  border-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
+  box-shadow: none;
+  transition: border-color var(--t-fast) var(--ease-out);
+}
+
+.chat-frame.page-shell > .chat-side > .card:is(:hover, :focus-within),
+.chat-frame.page-shell > .chat-left > .card:is(:hover, :focus-within),
+.chat-frame.page-shell > .chat-snapshot > .card:is(:hover, :focus-within) {
+  border-color: var(--red-dim);
+}
+
+.chat-frame.page-shell .composer button.quiet,
+.code-tab.page-shell .composer button.quiet {
+  border-color: color-mix(in srgb, var(--red-dim) 50%, transparent);
+}
+
+.chat-frame.page-shell .composer button.quiet:is(:hover:not(:disabled), :focus-visible),
+.code-tab.page-shell .composer button.quiet:is(:hover:not(:disabled), :focus-visible) {
+  border-color: var(--red);
+}
+
+/* Code: replace loud 6px divider bar with centered 1px hairline; de-box inactive side tabs. */
+.code-tab.page-shell > .code-split-handle {
+  background: linear-gradient(
+    to right,
+    transparent 2px,
+    color-mix(in srgb, var(--red-dim) 55%, transparent) 2px,
+    color-mix(in srgb, var(--red-dim) 55%, transparent) 3px,
+    transparent 3px
+  );
+  transition: background var(--t-fast) var(--ease-out);
+}
+
+.code-tab.page-shell > .code-split-handle:is(:hover, :focus-visible) {
+  background: linear-gradient(
+    to right,
+    transparent 2px,
+    var(--red) 2px,
+    var(--red) 3px,
+    transparent 3px
+  );
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"]:not([aria-selected="true"]) {
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"]:not([aria-selected="true"]):is(:hover, :focus-visible) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* Library: covers dominate; calm filter bar, quiet detail shell, prominent Play action. */
+.library.page-shell .library-head .switch button:not([aria-pressed="true"]) {
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.library.page-shell .library-head .switch button:not([aria-pressed="true"]):is(:hover, :focus-visible) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.library.page-shell .library-detail {
+  border-color: color-mix(in srgb, var(--red-dim) 60%, transparent);
+}
+
+.library.page-shell .library-detail > button:not(.quiet),
+.library.page-shell .library-detail-actions > button:first-child {
+  align-self: flex-start;
+  border-color: var(--red);
+  background: var(--red);
+  color: var(--on-red);
+  font-weight: 600;
+}
+
+.library.page-shell .game-companion > button {
+  align-self: flex-start;
+  border-color: color-mix(in srgb, var(--red-dim) 50%, transparent);
+}
+
+.library.page-shell .library-tile {
+  transition:
+    transform var(--t-stroke) var(--ease-out),
+    border-color var(--t-stroke) var(--ease-out),
+    background-color var(--t-stroke) var(--ease-out);
+}
+
+.library.page-shell .library-tile:hover:not(:disabled) {
+  transform: translateY(-2px);
+}
+
+.library.page-shell .library-tile:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home.page-shell .home-tile,
+  .chat-frame.page-shell .card,
+  .code-tab.page-shell > .code-split-handle,
+  .library.page-shell .library-tile {
+    transition: none;
+  }
+
+  .library.page-shell .library-tile:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .home.page-shell .home-tile,
+:root[data-reduce-motion="true"] .chat-frame.page-shell .card,
+:root[data-reduce-motion="true"] .code-tab.page-shell > .code-split-handle,
+:root[data-reduce-motion="true"] .library.page-shell .library-tile {
+  transition: none;
+}
+
+:root[data-reduce-motion="true"] .library.page-shell .library-tile:hover:not(:disabled) {
+  transform: none;
+}
+
+
 
 
 
