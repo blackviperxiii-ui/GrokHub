@@ -302,6 +302,10 @@ describe("Chat media generation and Library Creations", () => {
       });
     });
 
+    // Tools fold into one collapsed "Used N tools" row; expand to see media.
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+
     const img = await screen.findByRole("img", { name: "The picture this made" });
     expect(img).toHaveAttribute("src", "data:image/png;base64,IMGDATA");
     const vid = await screen.findByLabelText("The video this made");
