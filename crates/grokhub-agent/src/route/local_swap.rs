@@ -137,9 +137,9 @@ impl StandIn {
         )
     }
 
-    /// Why this model runs, as a clause both the running-model row in
-    /// Settings and the line under a reply use (`Running {reason}.` and
-    /// `Answered by …, {reason}.`), so the two never drift apart.
+    /// Why this model runs, as a clause the running-model row in Settings
+    /// uses (`Running {reason}.`). The chat badge (Order 0.104) shows only
+    /// the model name; this reason stays on the Settings row.
     pub fn reason(self) -> String {
         let why = match self {
             StandIn::LowBattery => "a smaller model while the battery is low",

@@ -1957,17 +1957,20 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "findings", items: [], fixes: [], doAll: null });
     items = applyEvent(items, {
       kind: "modelLine",
-      text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+      text: "Gemma 4 E2B",
+      underBar: false,
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
       { kind: "assistant", text: "It maps names to addresses.", streaming: true },
       {
         kind: "modelLine",
-        text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+        text: "Gemma 4 E2B",
+        underBar: false,
       },
       { kind: "findings", items: [], fixes: [], doAll: null },
     ]);
+    expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
   });
 
   it("joins text, starts a new bubble after a tool, and updates a tool card in place", () => {

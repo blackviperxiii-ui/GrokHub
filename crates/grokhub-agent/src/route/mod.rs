@@ -385,6 +385,12 @@ pub fn call_model(
                 must_stay,
             );
             local_live::note_route_reason(&call.conversation_id, r);
+            let under_bar = active_decision.route.rule_ids.iter().any(|rule| {
+                rule == "code:local_only:heavy_under_bar"
+                    || rule == "code:local_only:heavy_weak"
+                    || rule == "code:local_only:heavy_stand_in"
+            });
+            local_live::note_under_bar(&call.conversation_id, under_bar);
             local::serve(&call.class, &text, cancel)
         } else if on_provider {
             let span_id = format!("{session_key}:{now}:{attempt}");
@@ -1683,33 +1689,52 @@ impl Router {
             local_paused(&mut rules)
         } else if input.code_local_only {
             // Code tab "Local models only and nonstop coding": coding-tagged
-            // local models only (never Hermes / general chat). No frontier.
+            // local models first (never cloud / silent Hermes). No frontier.
+            let any_local_candidates: Vec<&str> = if input.heavy_skill {
+                let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
+                reg.models
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| {
+                        elig_ok
+                            && !input.user_bench.matches_model(id)
+                            && local::is_local_model(reg, id)
+                            && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let picked = if input.heavy_skill {
+                // Order 0.104: run the strongest installed local that fits
+                // memory (coding-tagged first), even under the 30B bar or as
+                // a capacity stand-in. Never block for heavy_weak / stand_in.
                 local::best_local_for_heavy(&heavy_local_candidates, profiles, reg)
                     .or_else(|| {
                         local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
                     })
                     .or(code_local_id)
+                    .or_else(|| local::best_local_for_heavy(&any_local_candidates, profiles, reg))
             } else {
                 local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
                     .or(code_local_id)
             };
             match picked {
                 Some(id) => {
-                    // Order 0.099: never emit a confirm card. Local-only fails
-                    // clearly in-thread (no silent Hermes / cloud leak).
+                    // Order 0.099 / 0.104: never emit a confirm card. Local-only
+                    // fails clearly in-thread (no silent Hermes / cloud leak).
                     let mut blocked = false;
                     if input.heavy_skill {
                         let profile = profiles.get(id);
                         let meta = reg.get(id).map(|r| &r.meta);
-                        if let Some(_stand_in) = local::heavy_skill_active_downgrade() {
-                            rules.push("code:local_only:heavy_stand_in".into());
-                            blocked = true;
-                        } else if local::meets_heavy_skill_bar(id, profile, meta) {
-                            rules.push("code:local_only:heavy".into());
+                        let under_bar = local::heavy_skill_active_downgrade().is_some()
+                            || !local::meets_heavy_skill_bar(id, profile, meta)
+                            || (!local::is_coding_local_id(id) && !local::TIERS.contains(&id));
+                        if under_bar {
+                            // Note only — do not block. Badge shows the marker.
+                            rules.push("code:local_only:heavy_under_bar".into());
                         } else {
-                            rules.push("code:local_only:heavy_weak".into());
-                            blocked = true;
+                            rules.push("code:local_only:heavy".into());
                         }
                     } else if !local::is_coding_local_id(id) && !local::TIERS.contains(&id) {
                         rules.push("code:local_only:no_coding".into());
@@ -1724,9 +1749,9 @@ impl Router {
                     }
                 }
                 None => {
-                    // No coding local fits. Pause with code:no_local when
-                    // nothing is ready; when a non-coding local is ready,
-                    // pause as no_coding (never silent Hermes / cloud).
+                    // Heavy already tried every local; non-heavy with only a
+                    // non-coding local ready pauses as no_coding. Block with
+                    // code:no_local only when nothing local is ready.
                     let any_local_ready =
                         local::eligible(&code_local_gate, input.class, input.ctx_tokens)
                             && reg.models.keys().any(|id| {
@@ -1739,7 +1764,7 @@ impl Router {
                                         input.ctx_tokens,
                                     )
                             });
-                    if any_local_ready {
+                    if !input.heavy_skill && any_local_ready {
                         rules.push("code:local_only:no_coding".into());
                         let fallback_local = reg
                             .models

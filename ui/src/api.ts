@@ -232,9 +232,9 @@ export type ChatEvent =
       undo: string[];
       steps: { title: string; failed: boolean }[];
     }
-  /** The line under an on-device reply: which model answered, with its
-   * draft or not, and why. It comes before Done and is never saved. */
-  | { kind: "modelLine"; text: string }
+  /** Model badge under an on-device reply (Order 0.104): display name, optional
+   * under-bar marker, optional non-routing warning. Before Done; never saved. */
+  | { kind: "modelLine"; text: string; underBar?: boolean; warning?: string }
   /** The evidence receipt for the turn that just ended. */
   | {
       kind: "evidence";

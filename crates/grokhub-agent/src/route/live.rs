@@ -657,11 +657,8 @@ impl Decision {
         if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
             return super::local::no_coding_local_fail_reason();
         }
-        if self.budget_pause.is_none()
-            && (rule("code:local_only:heavy_weak") || rule("code:local_only:heavy_stand_in"))
-        {
-            return "Local models only is on, and no installed coding model meets the heavy-skill bar. Install a stronger coding model (about 30B+) or free memory and try again.".to_string();
-        }
+        // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
+        // no longer pause — the turn runs with a badge marker instead.
         self.pause_msg().to_string()
     }
 
@@ -1253,8 +1250,6 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
                 || r == "voice:no_local"
                 || r == "code:no_local"
                 || r == "code:local_only:no_coding"
-                || r == "code:local_only:heavy_weak"
-                || r == "code:local_only:heavy_stand_in"
         })
     {
         let failed = reg
@@ -2233,6 +2228,13 @@ pub fn stream_routed(
                 must_stay,
             );
             super::local_live::note_route_reason(&req.conversation_id, reason);
+            // Order 0.104: under-bar marker on the model badge, not a thread note.
+            let under_bar = active_decision.route.rule_ids.iter().any(|r| {
+                r == "code:local_only:heavy_under_bar"
+                    || r == "code:local_only:heavy_weak"
+                    || r == "code:local_only:heavy_stand_in"
+            });
+            super::local_live::note_under_bar(&req.conversation_id, under_bar);
             if !emitted_fallback_msg
                 && !class.trim().starts_with("background:")
                 && super::local::fallback_active()

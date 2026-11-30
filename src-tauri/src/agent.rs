@@ -277,11 +277,15 @@ pub enum UiEvent {
         recovery: String,
         tool_ran_not_verified: bool,
     },
-    /// The line under an on-device reply: which model answered, with its
-    /// draft or not, and why (`route::local_live::chat_line`). Not saved;
-    /// a reopened chat shows none.
+    /// Model badge under an on-device reply (Order 0.104 Spec v2): display
+    /// name only, optional under-bar marker, optional non-routing warning.
+    /// Not saved; a reopened chat shows none.
     ModelLine {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        under_bar: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     /// A report something on this computer wrote into the chat after its
     /// reply ended, such as a screen recording's diagnosis. It is saved as
@@ -1381,12 +1385,22 @@ fn turn_ends(chat: &str) {
     }
 }
 
-/// The line under `conversation_id`'s on-device reply, taken so it never
-/// outlives its turn, as the event to send: none for a side answer, whose
-/// reply has no bubble of its own to sit under.
+/// The model badge for `conversation_id`'s on-device reply, taken so it never
+/// outlives its turn: none for a side answer, whose reply has no bubble of
+/// its own to sit under.
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
     let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
-    (session != SessionMode::Btw).then_some(UiEvent::ModelLine { text })
+    let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
+    let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
+    // Empty badge text is only kept so a warning-only turn still emits.
+    if text.is_empty() && warning.is_none() {
+        return None;
+    }
+    (session != SessionMode::Btw).then_some(UiEvent::ModelLine {
+        text,
+        under_bar,
+        warning,
+    })
 }
 
 /// The card offering a download that would do `kind` better than every
@@ -2857,10 +2871,25 @@ mod tests {
     fn the_model_line_goes_out_as_its_own_event_once() {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
-                text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.".into()
+                text: "Gemma 4 E2B".into(),
+                under_bar: false,
+                warning: None,
             })
             .expect("json"),
-            serde_json::json!({"kind": "modelLine", "text": "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer."})
+            serde_json::json!({"kind": "modelLine", "text": "Gemma 4 E2B"})
+        );
+        assert_eq!(
+            serde_json::to_value(UiEvent::ModelLine {
+                text: "Qwen3-Coder 14B".into(),
+                under_bar: true,
+                warning: None,
+            })
+            .expect("json"),
+            serde_json::json!({
+                "kind": "modelLine",
+                "text": "Qwen3-Coder 14B",
+                "underBar": true
+            })
         );
         let id = "shell-model-line-test";
         assert_eq!(
@@ -2868,11 +2897,15 @@ mod tests {
             None,
             "no on-device reply, no line"
         );
-        let line = "Answered by Gemma 4 E2B with its draft, your pick.";
+        let line = "Gemma 4 E2B";
         grokhub_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
-            Some(UiEvent::ModelLine { text: line.into() })
+            Some(UiEvent::ModelLine {
+                text: line.into(),
+                under_bar: false,
+                warning: None,
+            })
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
         // A side answer's line is taken and dropped: it never shows later.

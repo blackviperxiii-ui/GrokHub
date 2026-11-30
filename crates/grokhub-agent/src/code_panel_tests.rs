@@ -865,8 +865,24 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
     assert!(!strong_route.no_route);
     assert_eq!(strong_route.model, "local:qwen3-coder:30b");
     assert_eq!(strong_route.needs_confirm, None);
+    assert!(
+        strong_route
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:heavy"),
+        "{:?}",
+        strong_route.rule_ids
+    );
+    assert!(
+        !strong_route
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:heavy_under_bar"),
+        "at/above bar → no under-bar note: {:?}",
+        strong_route.rule_ids
+    );
 
-    // With only gpt-oss:20b installed, route asks to confirm and NEVER leaks any cloud model id.
+    // Order 0.104: under the bar runs (no_route false), never cloud.
     let reg_weak_only = {
         let mut reg = Registry::default();
         reg.entitlement.credential = Credential::ApiKey;
@@ -893,14 +909,13 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
         reg
     };
     let weak_route = Router::choose(&input, &reg_weak_only, &profiles, &table, 1_000);
-    // Order 0.099: no confirm card; pause clearly and never leak cloud.
     assert_eq!(weak_route.needs_confirm, None);
-    assert!(weak_route.no_route);
+    assert!(!weak_route.no_route);
     assert!(
         weak_route
             .rule_ids
             .iter()
-            .any(|r| r == "code:local_only:no_coding" || r == "code:local_only:heavy_weak"),
+            .any(|r| r == "code:local_only:heavy_under_bar"),
         "{:?}",
         weak_route.rule_ids
     );
@@ -935,6 +950,161 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
     assert!(call_code_local_only(chat, ""));
     assert!(session_local_only(chat));
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Order 0.104: local-only heavy skill ACs with literal values.
+#[test]
+fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
+    let profiles = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = LocalGate {
+        enabled: true,
+        tier: "local:qwen3-coder:14b".into(),
+        capacity: LocalCapacity {
+            ready: true,
+            level: grokhub_core::local_governor::Level::Normal,
+        },
+        ..LocalGate::default()
+    };
+    let input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.9,
+        needs_tools: true,
+        local: gate.clone(),
+        code_local_only: true,
+        heavy_skill: true,
+        text: "/qa-walkthrough",
+        ..RouteInput::default()
+    };
+
+    // 14b under the bar runs.
+    let reg_14b = {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        reg.apply_refresh(
+            &[
+                Listing::new(
+                    SourceKind::XaiApi,
+                    vec![ModelMeta {
+                        id: "grok-4.7".into(),
+                        context_length: Some(500_000),
+                        tool_calling: Some(true),
+                        ..ModelMeta::default()
+                    }],
+                ),
+                Listing::new(
+                    SourceKind::Local,
+                    vec![ModelMeta {
+                        id: "local:qwen3-coder:14b".into(),
+                        context_length: Some(32_768),
+                        tool_calling: Some(true),
+                        ..ModelMeta::default()
+                    }],
+                ),
+            ],
+            &[],
+            1_000,
+        );
+        reg
+    };
+    let under = Router::choose(&input, &reg_14b, &profiles, &table, 1_000);
+    assert!(!under.no_route);
+    assert_eq!(under.model, "local:qwen3-coder:14b");
+    assert!(
+        under
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:heavy_under_bar"),
+        "{:?}",
+        under.rule_ids
+    );
+    assert!(!under.model.contains("grok-4.7"));
+
+    // Non-coding-only local runs (Hermes), never cloud.
+    let reg_hermes = {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        reg.apply_refresh(
+            &[
+                Listing::new(
+                    SourceKind::XaiApi,
+                    vec![ModelMeta {
+                        id: "grok-4.7".into(),
+                        ..ModelMeta::default()
+                    }],
+                ),
+                Listing::new(
+                    SourceKind::Local,
+                    vec![ModelMeta {
+                        id: "local:hermes:14b".into(),
+                        context_length: Some(32_768),
+                        tool_calling: Some(true),
+                        ..ModelMeta::default()
+                    }],
+                ),
+            ],
+            &[],
+            1_000,
+        );
+        reg
+    };
+    let hermes = Router::choose(&input, &reg_hermes, &profiles, &table, 1_000);
+    assert!(!hermes.no_route);
+    assert_eq!(hermes.model, "local:hermes:14b");
+    assert!(
+        hermes
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:heavy_under_bar"),
+        "{:?}",
+        hermes.rule_ids
+    );
+    assert!(!hermes.model.contains("grok-4.7"));
+
+    // Stand-in path: under_bar rule when capacity downgrade would apply uses
+    // the same no_route=false path as under-bar (heavy_skill_active_downgrade
+    // is empty in unit tests without a sidecar; assert the rule helper).
+    assert!(!crate::route::local::meets_heavy_skill_bar(
+        "local:qwen3-coder:14b",
+        None,
+        None
+    ));
+    assert!(crate::route::local::meets_heavy_skill_bar(
+        "local:qwen3-coder:30b",
+        None,
+        Some(&ModelMeta {
+            id: "local:qwen3-coder:30b".into(),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        })
+    ));
+
+    // No local at all → code:no_local.
+    let reg_cloud = {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::XaiApi,
+                vec![ModelMeta {
+                    id: "grok-4.7".into(),
+                    ..ModelMeta::default()
+                }],
+            )],
+            &[],
+            1_000,
+        );
+        reg
+    };
+    let none = Router::choose(&input, &reg_cloud, &profiles, &table, 1_000);
+    assert!(none.no_route);
+    assert!(
+        none.rule_ids.iter().any(|r| r == "code:no_local"),
+        "{:?}",
+        none.rule_ids
+    );
 }
 
 #[test]
