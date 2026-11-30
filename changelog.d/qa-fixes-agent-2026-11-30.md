@@ -2,3 +2,8 @@
 - A helper chat's language server now stops when its parent chat ends instead of running until the app quits.
 - `lsp` works in folders whose path has spaces or non-ASCII characters: diagnostics are no longer lost and locations show as project-relative paths.
 - `lsp` diagnostics on a clean file answer in about a second instead of always waiting 12 seconds.
+- After an xAI outage, a recovery request that ends in an error reply, a Stop, or a cut-off no longer leaves every later xAI request refused until the app restarts.
+- A hosted model that only shows a file in its reply (for example a `file:` code block) no longer has that text written to disk; edit blocks in reply text apply only for models that use the text tool adapter.
+- A steer sent while the agent runs lint and tests after an edit now reaches the model in the same turn instead of being dropped.
+- A project with a ruff config but no ruff installed now skips auto-lint and still runs its tests, instead of spending every fix attempt on "command not found".
+- When a heavy-skill report is replaced for citing files the run never read, the message now lists those files as not read in this run instead of saying they don't exist.
