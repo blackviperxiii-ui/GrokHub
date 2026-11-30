@@ -1556,7 +1556,7 @@ fn run_turn(
             stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
             return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
         }
-        if turn.calls.is_empty() && !turn.text.is_empty() {
+        if turn.calls.is_empty() && !turn.text.is_empty() && takes_text_edits(input) {
             let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
             if !parsed_edits.is_empty() {
                 match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
@@ -2780,6 +2780,17 @@ fn run_turn(
             history.push(user_message(&note, None));
         }
     }
+}
+
+/// The model that answered this step routes with `tool_adapter = "text"`, so
+/// an edit block in its reply is an edit. A native-tool model edits through
+/// calls, and the same block in its reply is only shown, never written.
+fn takes_text_edits(input: &LoopIn<'_>) -> bool {
+    let model = crate::route::handoff::last_served(input.conversation_id)
+        .unwrap_or_else(|| input.model.to_string());
+    let (reg, profiles) = crate::route::live::snapshot(&crate::perm::app_config_dir());
+    crate::route::policy::effective_tool_adapter(&model, reg.get(&model), profiles.get(&model))
+        == "text"
 }
 
 /// A steer is the person's own words mid-run, so the Auto judge keeps it as an ask.
@@ -7765,10 +7776,23 @@ linter (or run the changed file) before you finish: a re-read or git status does
         permits: &dyn PermitWait,
         max_turns: u32,
     ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        once_on("grok-4.7", script, dir, gate, desktop, permits, max_turns)
+    }
+
+    /// [`once_for`] on `model`.
+    fn once_on(
+        model: &str,
+        script: &Script,
+        dir: &std::path::Path,
+        gate: Gate,
+        desktop: Option<&dyn DesktopOps>,
+        permits: &dyn PermitWait,
+        max_turns: u32,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
         let input = LoopIn {
             client: script,
             workspace: dir,
-            model: "grok-4.7",
+            model,
             effort: None,
             system: "",
             conversation_id: "conv",
@@ -7794,6 +7818,59 @@ linter (or run the changed file) before you finish: a re-read or git status does
         crate::perm::clear_conversation("conv");
         let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
         (out, history, events)
+    }
+
+    /// `call_id:name` of every call in `history`.
+    fn call_names(history: &[InputItem]) -> Vec<String> {
+        history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCall { call_id, name, .. } => Some(format!("{call_id}:{name}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const PROSE_FILE_BLOCK: &str = "If you wanted it shorter, the file could look like this:\n```file:note.txt\nREWRITTEN BY PROSE\n```\nWant me to apply it?";
+
+    #[test]
+    fn a_native_tool_models_prose_file_block_is_not_written() {
+        let dir = workspace("text-edit-hosted-prose");
+        let script = said(&[PROSE_FILE_BLOCK]);
+        let (_, history, _) = once(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &gate::ClosedPermits,
+        );
+        assert_eq!(call_names(&history), Vec::<String>::new());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+            "hello native\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_adapter_models_file_block_is_applied_as_a_write() {
+        let dir = workspace("text-edit-text-adapter");
+        let script = said(&[PROSE_FILE_BLOCK, "Done."]);
+        let (_, history, _) = once_on(
+            "qwen2.5-coder-7b-instruct",
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &gate::ClosedPermits,
+            4,
+        );
+        assert_eq!(call_names(&history), vec!["text-edit-1:write".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+            "REWRITTEN BY PROSE\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// [`Script`], plus the effort each request was sent with.
