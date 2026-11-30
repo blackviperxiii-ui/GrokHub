@@ -1441,13 +1441,14 @@ mod tests {
             ws,
             Some(&policy(Vec::new())),
         );
-        assert_eq!(base, Decision::Ask);
+        // Attended Auto runs soft fetches with no card (and no judge).
+        assert_eq!(base, Decision::Run);
         assert_eq!(judge(&auto, url, &policy(Vec::new()), base), Decision::Run);
 
         let explicit = policy(vec![ask]);
         let base = decide_with(&auto, "web_fetch", url, false, None, ws, Some(&explicit));
-        assert_eq!(base, Decision::Ask);
-        assert_eq!(judge(&auto, url, &explicit, base), Decision::Ask);
+        assert_eq!(base, Decision::Run);
+        assert_eq!(judge(&auto, url, &explicit, base), Decision::Run);
 
         let away_auto = chat(false, PermMode::Auto, false);
         let base = decide_with(

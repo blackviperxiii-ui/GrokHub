@@ -1258,7 +1258,11 @@ fn decide_mcp(
     }
     // Always (the mode or the card's latch) skips the card, except for a tool
     // its server marks destructive: that one asks every time.
-    let always = !destructive && (gate.mode == PermMode::Always || latched_always);
+    // Attended Auto runs non-destructive MCP tools with no card.
+    let always = !destructive
+        && (gate.mode == PermMode::Always
+            || (gate.mode == PermMode::Auto && gate.attended)
+            || latched_always);
     let away = || {
         if destructive {
             Decision::Refuse(destructive_unattended(name))
@@ -3276,6 +3280,7 @@ mod tests {
         assert_eq!(kept.decision, Decision::Ask);
         assert_eq!(quiet.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+        // Attended Auto soft MCP tools already Run at the gate: no judge card.
         let judge = Scripted {
             text: "sure, allow it".into(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3293,12 +3298,12 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "s",
-            base: Decision::Ask,
+            base: Decision::Run,
             timeout: std::time::Duration::from_secs(2),
         });
-        assert_eq!(attended.decision, Decision::Ask);
-        assert_eq!(attended.ask_reason, crate::auto_review::FAIL_CLOSED_REASON);
-        assert!(judge.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(attended.decision, Decision::Run);
+        assert!(attended.ask_reason.is_empty());
+        assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let away_client = Scripted {
             text: "garbage".into(),

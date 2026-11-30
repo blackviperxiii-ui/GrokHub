@@ -8543,7 +8543,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             cancel_on_text: false,
             steer: None,
         };
-        let (out, history, events) = once(
+        let (out, _history, events) = once(
             &auto_script,
             &dir,
             chat(gate::PermMode::Auto, true, false),
@@ -8551,15 +8551,15 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &auto,
         );
         assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(auto.asks.load(Ordering::SeqCst), 1);
-        assert!(events
+        // Attended Auto runs soft writes with no card.
+        assert_eq!(auto.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
             .iter()
             .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
-        assert!(history.iter().any(|item| matches!(
-            item,
-            InputItem::FunctionCallOutput { output, .. } if output.contains("User rejected the execution for tool `write`")
-        )));
-        assert!(!dir.join("auto.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("auto.txt")).unwrap(),
+            "yes"
+        );
 
         let quiet = Answer {
             answer: PermAnswer::Deny,
@@ -8638,7 +8638,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(auto_away.asks.load(Ordering::SeqCst), 0);
         assert!(
             !dir.join("autogo.txt").exists(),
-            "unattended Auto denies until Phase 5"
+            "unattended Auto denies soft tools until Phase 5 allows"
         );
 
         let escape = Script {

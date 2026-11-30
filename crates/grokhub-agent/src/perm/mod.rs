@@ -430,9 +430,9 @@ fn url_arg(arguments: &str) -> String {
         .to_string()
 }
 
-/// A soft ask: it runs under an attended Always Allow, else prompts (or refuses unattended).
+/// A soft ask: it runs under attended Auto or Always Allow, else prompts (or refuses unattended).
 fn ask(gate: &Gate, name: &str, always: bool) -> Decision {
-    if always {
+    if always || (gate.mode == PermMode::Auto && gate.attended) {
         Decision::Run
     } else if gate.attended {
         Decision::Ask

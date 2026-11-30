@@ -893,24 +893,20 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
         reg
     };
     let weak_route = Router::choose(&input, &reg_weak_only, &profiles, &table, 1_000);
-    assert!(weak_route.needs_confirm.is_some());
+    // Order 0.099: no confirm card; pause clearly and never leak cloud.
+    assert_eq!(weak_route.needs_confirm, None);
+    assert!(weak_route.no_route);
     assert!(
         weak_route
-            .needs_confirm
-            .as_deref()
-            .unwrap_or("")
-            .contains("No coding local model"),
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:no_coding" || r == "code:local_only:heavy_weak"),
         "{:?}",
-        weak_route.needs_confirm
+        weak_route.rule_ids
     );
     assert_eq!(weak_route.model, "local:gpt-oss:20b");
     assert!(!weak_route.model.contains("grok-4.7"));
     assert!(!weak_route.reason.contains("grok-4.7"));
-    assert!(!weak_route
-        .needs_confirm
-        .as_deref()
-        .unwrap_or("")
-        .contains("grok-4.7"));
 
     // Confirming "Use <cloud> for this run" routes that one run to cloud and keeps code_local_only == true.
     let root = scratch_dir("heavy-cloud-once");
@@ -938,6 +934,42 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
     let _ = take_heavy_override(chat);
     assert!(call_code_local_only(chat, ""));
     assert!(session_local_only(chat));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_no_coding_local_only_turn_emits_no_confirm_card() {
+    use crate::route::live::heavy_skill_preflight;
+    use crate::route::local::is_coding_local_id;
+
+    let root = scratch_dir("no-confirm-card");
+    let cfg = root.join("config");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".claude/skills/qa-walkthrough")).unwrap();
+    fs::write(
+        repo.join(".claude/skills/qa-walkthrough/SKILL.md"),
+        "---\nname: qa-walkthrough\ndescription: QA\nneeds: deep-tools\n---\nCheck.\n",
+    )
+    .unwrap();
+    save_settings(
+        &cfg,
+        &repo,
+        PanelSettings {
+            code_local_only: true,
+            ..PanelSettings::default()
+        },
+    )
+    .unwrap();
+    let chat = "shell-no-confirm-1";
+    bind_session(chat, &cfg, Some(&repo));
+    assert!(session_local_only(chat));
+    assert!(!is_coding_local_id("local:hermes:14b"));
+    assert_eq!(
+        heavy_skill_preflight(&cfg, chat, &repo, "/qa-walkthrough check ui"),
+        None,
+        "Order 0.099: no HeavySkillConfirm event"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1037,11 +1069,21 @@ fn code_local_only_picks_coding_tagged_models_never_hermes() {
     );
     let stuck = Router::choose(&input, &hermes_only, &profiles, &table, 1_000);
     assert!(stuck.no_route);
+    assert_eq!(stuck.needs_confirm, None);
+    assert!(
+        stuck
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:no_coding"),
+        "{:?}",
+        stuck.rule_ids
+    );
     assert_eq!(
-        stuck.needs_confirm.as_deref(),
-        Some(no_coding_local_confirm_reason().as_str())
+        no_coding_local_confirm_reason(),
+        crate::route::local::no_coding_local_fail_reason()
     );
     assert!(!stuck.model.contains("grok-4.7"));
+    assert!(!stuck.model.contains("hermes") || stuck.no_route);
 }
 
 #[test]

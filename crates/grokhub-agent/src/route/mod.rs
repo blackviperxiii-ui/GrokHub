@@ -651,8 +651,8 @@ pub struct Route {
     pub base: Option<String>,
     /// A premium route this call wanted but you haven't approved: the cabin asks once.
     pub premium_ask: Option<String>,
-    /// When set, a heavy skill under local-only matched a weak local model and
-    /// needs user confirmation before making the first model call.
+    /// Legacy field: Order 0.099 never parks a confirm card. Failures use
+    /// `no_route` plus a clear pause reason instead.
     pub needs_confirm: Option<String>,
 }
 
@@ -1669,7 +1669,6 @@ impl Router {
         } else {
             None
         };
-        let mut needs_confirm: Option<String> = None;
         let chosen = if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
@@ -1697,39 +1696,37 @@ impl Router {
             };
             match picked {
                 Some(id) => {
+                    // Order 0.099: never emit a confirm card. Local-only fails
+                    // clearly in-thread (no silent Hermes / cloud leak).
+                    let mut blocked = false;
                     if input.heavy_skill {
                         let profile = profiles.get(id);
                         let meta = reg.get(id).map(|r| &r.meta);
-                        if let Some(stand_in) = local::heavy_skill_active_downgrade() {
-                            // Never silently run a heavy skill on a memory /
-                            // power / battery / game stand-in (Order 0.063).
-                            rules.push("code:local_only:heavy_confirm_stand_in".into());
-                            needs_confirm = Some(local::heavy_skill_stand_in_reason(id, stand_in));
+                        if let Some(_stand_in) = local::heavy_skill_active_downgrade() {
+                            rules.push("code:local_only:heavy_stand_in".into());
+                            blocked = true;
                         } else if local::meets_heavy_skill_bar(id, profile, meta) {
                             rules.push("code:local_only:heavy".into());
                         } else {
-                            rules.push("code:local_only:heavy_confirm".into());
-                            needs_confirm =
-                                Some(local::heavy_skill_confirm_reason(id, profile, meta));
+                            rules.push("code:local_only:heavy_weak".into());
+                            blocked = true;
                         }
                     } else if !local::is_coding_local_id(id) && !local::TIERS.contains(&id) {
-                        // Non-coding specific id slipped through: confirm.
                         rules.push("code:local_only:no_coding".into());
-                        needs_confirm = Some(local::no_coding_local_confirm_reason());
+                        blocked = true;
                     } else {
                         rules.push("code:local_only".into());
                     }
                     ModelPick {
                         model: id.to_string(),
-                        no_route: false,
+                        no_route: blocked,
                         replaced: None,
                     }
                 }
                 None => {
-                    // No coding local fits. Keep AC1's `code:no_local` pause
-                    // when nothing on the device is ready; when a non-coding
-                    // local is ready, confirm instead of silent Hermes /
-                    // cloud leak.
+                    // No coding local fits. Pause with code:no_local when
+                    // nothing is ready; when a non-coding local is ready,
+                    // pause as no_coding (never silent Hermes / cloud).
                     let any_local_ready =
                         local::eligible(&code_local_gate, input.class, input.ctx_tokens)
                             && reg.models.keys().any(|id| {
@@ -1744,7 +1741,6 @@ impl Router {
                             });
                     if any_local_ready {
                         rules.push("code:local_only:no_coding".into());
-                        needs_confirm = Some(local::no_coding_local_confirm_reason());
                         let fallback_local = reg
                             .models
                             .keys()
@@ -2225,7 +2221,7 @@ impl Router {
             cost_class,
             base,
             premium_ask,
-            needs_confirm,
+            needs_confirm: None,
         }
     }
 }
