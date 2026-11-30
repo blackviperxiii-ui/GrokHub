@@ -38,6 +38,14 @@ pub const EVIDENCE_ROWS_MAX: usize = 80;
 pub const EDGES_MAX: usize = 120;
 /// Recent chats observe() reads outside the one-shot seed.
 pub const OBSERVE_CHATS: usize = 20;
+/// Periodic re-sync cadence across USER.md, MEMORY.md, chats, and local PC tags.
+pub const SYNC_EVERY_MS: u64 = 12 * 3_600_000;
+/// Minimum interval between stale-interest weight decay passes.
+pub const DECAY_EVERY_MS: u64 = 7 * 86_400_000;
+/// Idle age before an unpinned, non-explicit topic gently decays.
+pub const DECAY_GRACE_MS: u64 = 14 * 86_400_000;
+/// Points subtracted per stale decay pass, floored at [`WEIGHT_MIN`].
+pub const DECAY_STEP: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +193,12 @@ pub struct InterestProfile {
     /// Lowercased topics the person removed. Seeding never brings them back.
     #[serde(default)]
     pub removed: Vec<String>,
+    /// Last periodic re-sync timestamp in epoch milliseconds.
+    #[serde(default)]
+    pub last_sync_ms: u64,
+    /// Last stale-weight decay pass timestamp in epoch milliseconds.
+    #[serde(default)]
+    pub last_decay_ms: u64,
     /// Cross-chat evidence and connection edges.
     #[serde(default)]
     pub graph: InterestGraph,
@@ -741,6 +755,61 @@ impl InterestProfile {
             return 0;
         }
         self.seeded = true;
+        self.last_sync_ms = now_ms;
+        self.apply_seed_sources(from, now_ms)
+    }
+
+    /// Re-sync topics from memory, saved cards, and chats when never seeded or
+    /// when [`SYNC_EVERY_MS`] has elapsed since the previous sync.
+    pub fn sync_from(&mut self, from: &SeedFrom<'_>, now_ms: u64) -> usize {
+        if self.seeded && now_ms.saturating_sub(self.last_sync_ms) < SYNC_EVERY_MS {
+            return 0;
+        }
+        self.seeded = true;
+        self.last_sync_ms = now_ms;
+        self.apply_seed_sources(from, now_ms)
+    }
+
+    /// Sync KnowMe tags (such as active Steam games or local tools) into the
+    /// profile while honoring previously removed topics.
+    pub fn sync_know_me(&mut self, tags: &[String], now_ms: u64) -> usize {
+        let mut added = 0;
+        for raw in tags {
+            if added >= SEED_MAX {
+                break;
+            }
+            if topic_searchable(raw) && self.add(raw, InterestSource::KnowMe, now_ms) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Gently decay stale unpinned, non-explicit topic weights once per
+    /// [`DECAY_EVERY_MS`] after [`DECAY_GRACE_MS`] of inactivity.
+    pub fn decay_stale(&mut self, now_ms: u64) -> usize {
+        if self.last_decay_ms > 0 && now_ms.saturating_sub(self.last_decay_ms) < DECAY_EVERY_MS {
+            return 0;
+        }
+        self.last_decay_ms = now_ms;
+        let mut decayed = 0;
+        for t in &mut self.topics {
+            if t.pinned
+                || t.muted
+                || t.source == InterestSource::Explicit
+                || t.last_seen_ms == 0
+                || now_ms.saturating_sub(t.last_seen_ms) < DECAY_GRACE_MS
+                || t.weight <= WEIGHT_MIN
+            {
+                continue;
+            }
+            t.weight = t.weight.saturating_sub(DECAY_STEP).max(WEIGHT_MIN);
+            decayed += 1;
+        }
+        decayed
+    }
+
+    fn apply_seed_sources(&mut self, from: &SeedFrom<'_>, now_ms: u64) -> usize {
         let mut added = 0;
         let mut offer = |p: &mut Self, topic: &str, source: InterestSource| {
             if !topic_searchable(topic) {
@@ -938,11 +1007,14 @@ fn searchable_interest(t: &Interest) -> bool {
     if !topic_searchable(&t.topic) {
         return false;
     }
-    // Prefer sealed / strong sources. Chat titles only when multi-word.
+    // Prefer sealed / strong sources (including local KnowMe tags). Chat titles only when multi-word.
     if t.pinned
         || matches!(
             t.source,
-            InterestSource::Explicit | InterestSource::Memory | InterestSource::Saved
+            InterestSource::Explicit
+                | InterestSource::Memory
+                | InterestSource::Saved
+                | InterestSource::KnowMe
         )
     {
         return true;
@@ -1728,5 +1800,82 @@ mod tests {
         std::fs::write(&path, "not json").expect("write");
         assert_eq!(load(&path), InterestProfile::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn know_me_single_word_tags_are_searchable() {
+        let mut p = InterestProfile::default();
+        assert!(p.add("Blender", InterestSource::KnowMe, 1));
+        assert!(p.add("Rust", InterestSource::KnowMe, 1));
+        assert!(p.add("refine", InterestSource::KnowMe, 1));
+        assert_eq!(
+            p.search_topics(),
+            vec!["Blender".to_string(), "Rust".to_string()]
+        );
+    }
+
+    #[test]
+    fn sync_from_know_me_and_decay_stale_update_profile_over_time() {
+        let mut p = InterestProfile::default();
+        let t0 = 1_000_000_000;
+        let first = p.sync_from(
+            &SeedFrom {
+                user_md: "Interests: Rust",
+                memory_md: "",
+                chats: &[],
+                saved_titles: &[],
+            },
+            t0,
+        );
+        assert_eq!(first, 1);
+        // Before SYNC_EVERY_MS elapses, sync_from is a no-op.
+        let skipped = p.sync_from(
+            &SeedFrom {
+                user_md: "Interests: Rust, NixOS",
+                memory_md: "",
+                chats: &[],
+                saved_titles: &[],
+            },
+            t0 + SYNC_EVERY_MS - 1,
+        );
+        assert_eq!(skipped, 0);
+        // After SYNC_EVERY_MS, new memory entries are picked up and KnowMe tags sync cleanly.
+        let resynced = p.sync_from(
+            &SeedFrom {
+                user_md: "Interests: Rust, NixOS",
+                memory_md: "",
+                chats: &[],
+                saved_titles: &[],
+            },
+            t0 + SYNC_EVERY_MS,
+        );
+        assert_eq!(resynced, 1);
+        assert_eq!(p.sync_know_me(&["Blender".into()], t0 + SYNC_EVERY_MS), 1);
+
+        // Removed topics do not return.
+        assert!(p.remove("NixOS"));
+        assert_eq!(
+            p.sync_from(
+                &SeedFrom {
+                    user_md: "Interests: Rust, NixOS",
+                    memory_md: "",
+                    chats: &[],
+                    saved_titles: &[],
+                },
+                t0 + 2 * SYNC_EVERY_MS,
+            ),
+            0
+        );
+        assert!(p.find("NixOS").is_none());
+
+        // Explicit & pinned topics never decay; stale unpinned Memory topics do.
+        assert!(p.add("Espresso", InterestSource::Explicit, t0));
+        let stale_at = t0 + DECAY_GRACE_MS + 1;
+        let rust_before = p.find("Rust").unwrap().weight;
+        let esp_before = p.find("Espresso").unwrap().weight;
+        let decayed = p.decay_stale(stale_at);
+        assert!(decayed >= 1);
+        assert_eq!(p.find("Rust").unwrap().weight, rust_before - DECAY_STEP);
+        assert_eq!(p.find("Espresso").unwrap().weight, esp_before);
     }
 }

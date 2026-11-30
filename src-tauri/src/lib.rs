@@ -1457,8 +1457,8 @@ async fn chat_turn(
     // repeated-ask offers, no task outcomes.
     let scratch = grokhub_agent::scratch::is_scratch(&conversation_id);
     if capabilities::current().pulse && !scratch {
-        // What the person says in chat steers the Feed writer's taste note.
-        pulse_feed::note_chat(&config_dir, &text, grokhub_core::now_ms());
+        // What the person says in chat steers the Feed writer's taste note and interest graph.
+        pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, grokhub_core::now_ms());
         // Typed asks also feed the repeated-ask automate offers.
         pulse_digests::note_ask(&config_dir, &text, grokhub_core::now_ms());
     }

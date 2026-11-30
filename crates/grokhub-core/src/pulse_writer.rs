@@ -48,6 +48,8 @@ pub const CADENCE_BASE_MINS: u32 = 120;
 pub const CADENCE_ENGAGED_MINS: u32 = 90;
 /// After three days without any of that.
 pub const CADENCE_IDLE_MINS: u32 = 240;
+/// Minimum cooldown before a feedback/interest refresh wake fires early.
+pub const REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const IDLE_DAYS: u64 = 3;
 
@@ -74,14 +76,19 @@ pub fn cadence_mins(last_engaged_ms: u64, now_ms: u64) -> u32 {
 }
 
 /// Should the writer run now? A queued post (the prompt was just saved) runs
-/// at once; otherwise never in quiet hours, and on the cadence clock with the
-/// open debounce.
+/// at once; otherwise never in quiet hours, early after a refresh request once
+/// [`REFRESH_COOLDOWN_MS`] has passed, or on the normal cadence clock.
 pub fn writer_due(state: &WriterState, now_ms: u64, just_opened: bool, quiet: bool) -> bool {
     if state.queued {
         return true;
     }
     if quiet {
         return false;
+    }
+    if state.refresh_requested_ms.is_some()
+        && now_ms.saturating_sub(state.last_run_ms) >= REFRESH_COOLDOWN_MS
+    {
+        return true;
     }
     let every = u64::from(cadence_mins(state.last_engaged_ms, now_ms)) * 60 * 1000;
     check_due(state.last_run_ms, now_ms, every, just_opened)
@@ -159,6 +166,9 @@ pub struct WriterState {
     /// What the last run did, for the page.
     #[serde(default)]
     pub note: String,
+    /// When an interest change or Love requested an early refresh.
+    #[serde(default)]
+    pub refresh_requested_ms: Option<u64>,
 }
 
 impl WriterState {
@@ -172,8 +182,14 @@ impl WriterState {
         self.queued = true;
     }
 
+    /// Record an interest or Love change requesting a cooldown-gated refresh.
+    pub fn request_refresh(&mut self, now_ms: u64) {
+        self.refresh_requested_ms = Some(now_ms);
+    }
+
     /// The owed post, once.
     pub fn take_queued(&mut self) -> bool {
+        self.refresh_requested_ms = None;
         std::mem::replace(&mut self.queued, false)
     }
 
@@ -1354,5 +1370,19 @@ mod tests {
             WriterState::default()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_request_respects_cooldown_and_quiet_hours() {
+        let mut s = WriterState {
+            last_run_ms: NOW,
+            ..Default::default()
+        };
+        s.request_refresh(NOW + MIN);
+        assert!(!writer_due(&s, NOW + REFRESH_COOLDOWN_MS - 1, false, false));
+        assert!(!writer_due(&s, NOW + REFRESH_COOLDOWN_MS, false, true));
+        assert!(writer_due(&s, NOW + REFRESH_COOLDOWN_MS, false, false));
+        assert!(!s.take_queued());
+        assert_eq!(s.refresh_requested_ms, None);
     }
 }

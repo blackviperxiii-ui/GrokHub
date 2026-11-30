@@ -63,8 +63,11 @@ static STATE: Mutex<()> = Mutex::new(());
 static IDEAS: Mutex<()> = Mutex::new(());
 /// One run at a time.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Wakes the clock early (a saved prompt owes a post now).
+/// Wakes the clock early (a saved prompt or explicit feedback owes a check).
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Last debounced wake timestamp (ms) so bursts collapse into one wake.
+static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+const WAKE_DEBOUNCE_MS: u64 = 5_000;
 /// When this process last cleaned the image cache (0: not yet).
 static LAST_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
 /// Makes each image temp file name unique within this process.
@@ -249,6 +252,12 @@ pub fn note_clock(config_dir: &Path, hour: u32, minute: u32, now_ms: u64) -> Res
     with_state(config_dir, |s| s.utc_offset_min = Some(offset))
 }
 
+/// Something the person said in a chat: taste summary + interest evidence.
+pub fn note_chat_in(config_dir: &Path, chat_id: &str, text: &str, now_ms: u64) {
+    let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
+    let _ = crate::interests::observe_chat(config_dir, chat_id, text, now_ms);
+}
+
 /// Something the person said in the main chat: taste, never engagement.
 pub fn note_chat(config_dir: &Path, text: &str, now_ms: u64) {
     let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
@@ -259,6 +268,17 @@ pub fn wake() {
     let (flag, cv) = &WAKE;
     *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cv.notify_all();
+}
+
+/// Request a cooldown-gated refresh on explicit interest edits or Likes,
+/// debouncing back-to-back wake signals within [`WAKE_DEBOUNCE_MS`].
+pub fn wake_debounced(config_dir: &Path, now_ms: u64) {
+    let _ = with_state(config_dir, |s| s.request_refresh(now_ms));
+    let prev = LAST_WAKE_MS.load(Ordering::Relaxed);
+    if prev == 0 || now_ms.saturating_sub(prev) >= WAKE_DEBOUNCE_MS {
+        LAST_WAKE_MS.store(now_ms, Ordering::Relaxed);
+        wake();
+    }
 }
 
 /// Download the remote images of recent cards that don't have them cached
@@ -382,12 +402,23 @@ pub fn run_once(
     net: &dyn Net,
     now_ms: u64,
 ) -> Result<Outcome, String> {
+    run_once_with_games(config_dir, model, client, net, &[], now_ms)
+}
+
+fn run_once_with_games(
+    config_dir: &Path,
+    model: &str,
+    client: &dyn ModelClient,
+    net: &dyn Net,
+    games: &[String],
+    now_ms: u64,
+) -> Result<Outcome, String> {
     let state = with_state(config_dir, |s| {
         s.take_queued();
         s.last_run_ms = now_ms;
         s.clone()
     })?;
-    let outcome = write_post(config_dir, model, client, net, &state, now_ms);
+    let outcome = write_post(config_dir, model, client, net, &state, games, now_ms);
     let note = match &outcome {
         Ok(Outcome::Posted(_)) => "Posted a new story.".to_string(),
         Ok(Outcome::Nothing(why)) => why.clone(),
@@ -516,9 +547,10 @@ fn write_post(
     client: &dyn ModelClient,
     net: &dyn Net,
     state: &WriterState,
+    games: &[String],
     now_ms: u64,
 ) -> Result<Outcome, String> {
-    crate::interests::seed_once(config_dir, now_ms)?;
+    crate::interests::sync_periodic(config_dir, games, now_ms)?;
     let profile =
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
     let topics = profile.search_topics();
@@ -526,6 +558,10 @@ fn write_post(
     let mut cache = ps::load_cache(&cache_path);
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
+    let probes = profile.probe_queries(grokhub_core::interests::PROBE_MAX);
+    if !probes.is_empty() {
+        reqs.extend(ps::related_requests(&settings, &probes, now_ms));
+    }
     // Drain More like this / Like related searches when a search kind is on.
     if !cache.related.is_empty() {
         let related_reqs = ps::related_requests(&settings, &cache.related, now_ms);
@@ -804,7 +840,15 @@ fn tick(
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = run_once(config_dir, &model, client.as_ref(), net().as_ref(), now);
+    let games = played_games(config_dir, grokhub_core::steam::detect_root().as_deref());
+    let _ = run_once_with_games(
+        config_dir,
+        &model,
+        client.as_ref(),
+        net().as_ref(),
+        &games,
+        now,
+    );
     let _ = run_ideas(config_dir, &model, client.as_ref(), now);
     let _ = crate::pulse_digests::run_due(config_dir, now);
     RUNNING.store(false, Ordering::SeqCst);
@@ -2253,5 +2297,74 @@ mod tests {
             LiveNet.image("http://192.168.1.20/webcam/?action=snapshot"),
             Err(FetchErr::Gone("not a public address".into()))
         );
+    }
+
+    #[test]
+    fn note_chat_in_promotes_repeated_topics_and_probes_run() {
+        let d = dirs("chat-promote-probes");
+        let mut profile = grokhub_core::interests::InterestProfile {
+            seeded: true,
+            last_sync_ms: NOW,
+            ..Default::default()
+        };
+        profile.add(
+            "Rust",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile
+            .graph
+            .edges
+            .push(grokhub_core::interests::InterestEdge {
+                from: "Rust".into(),
+                to: "async closures".into(),
+                kind: grokhub_core::interests::EdgeKind::Related,
+                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                chat_ids: vec!["seed-1".into(), "seed-2".into()],
+                closed: false,
+                last_seen_ms: NOW,
+            });
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("interests");
+
+        note_chat_in(&d.config, "chat-1", "Home espresso", NOW);
+        note_chat_in(&d.config, "chat-2", "Home espresso", NOW + 1);
+        let promoted =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(
+            promoted.find("Home espresso").is_some(),
+            "repeated chats promote into interests.json"
+        );
+
+        let rec = Recording::default();
+        let client = Script::new(&["Interested in home espresso.", POST]);
+        assert!(matches!(
+            run_once(&d.config, "grok-test", &client, &rec, NOW),
+            Ok(Outcome::Posted(_))
+        ));
+        let asked = rec.0.lock().unwrap();
+        assert!(
+            asked
+                .iter()
+                .any(|u| u.contains("async") && u.contains("closures")),
+            "expected probe query URL in {asked:?}"
+        );
+
+        wake_debounced(&d.config, NOW + 10);
+        let st = state(&d.config);
+        assert_eq!(st.refresh_requested_ms, Some(NOW + 10));
+        assert!(!pw::writer_due(&st, NOW + 10, false, false));
+        assert!(!pw::writer_due(
+            &st,
+            NOW + pw::REFRESH_COOLDOWN_MS,
+            false,
+            true
+        ));
+        assert!(pw::writer_due(
+            &st,
+            NOW + pw::REFRESH_COOLDOWN_MS,
+            false,
+            false
+        ));
     }
 }
