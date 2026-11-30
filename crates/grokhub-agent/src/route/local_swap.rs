@@ -13,6 +13,7 @@
 //! their speed.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use grokhub_core::local_setup::{self, LocalModel};
 use grokhub_core::local_skills::{self, TaskKind};
@@ -20,6 +21,71 @@ use grokhub_core::local_skills::{self, TaskKind};
 use super::local_autoconfig::{FreeNow, GovState, PairRefusal, Pool};
 use super::local_scale::{self, ChatTier, Need, Room, Scale, Source, SpeedQuality};
 use super::local_task::Marks;
+
+/// When set, a `needs: deep-tools` heavy skill is running without a
+/// LocalAnyway override: never silently stand in a weaker model.
+static HEAVY_NO_DOWNGRADE: AtomicBool = AtomicBool::new(false);
+
+/// When set (Code tab local-only), only `use_case = coding` models may run
+/// or stand in — never Hermes / general chat.
+static CODING_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Pin or clear the heavy-skill no-silent-downgrade latch for this process.
+pub fn set_heavy_no_downgrade(on: bool) {
+    HEAVY_NO_DOWNGRADE.store(on, Ordering::SeqCst);
+}
+
+/// True while a heavy skill must not fall back to a capacity stand-in.
+pub fn heavy_no_downgrade() -> bool {
+    HEAVY_NO_DOWNGRADE.load(Ordering::SeqCst)
+}
+
+/// Clears [`set_heavy_no_downgrade`] when dropped.
+pub struct HeavyNoDowngradeGuard;
+
+impl HeavyNoDowngradeGuard {
+    pub fn arm(on: bool) -> Self {
+        set_heavy_no_downgrade(on);
+        Self
+    }
+}
+
+impl Drop for HeavyNoDowngradeGuard {
+    fn drop(&mut self) {
+        set_heavy_no_downgrade(false);
+    }
+}
+
+/// Pin or clear the Code-tab coding-only latch for this process.
+pub fn set_coding_only(on: bool) {
+    CODING_ONLY.store(on, Ordering::SeqCst);
+}
+
+/// True while Code local-only must stay on coding-tagged models.
+pub fn coding_only() -> bool {
+    CODING_ONLY.load(Ordering::SeqCst)
+}
+
+/// Clears [`set_coding_only`] when dropped.
+pub struct CodingOnlyGuard;
+
+impl CodingOnlyGuard {
+    pub fn arm(on: bool) -> Self {
+        set_coding_only(on);
+        Self
+    }
+}
+
+impl Drop for CodingOnlyGuard {
+    fn drop(&mut self) {
+        set_coding_only(false);
+    }
+}
+
+/// True when this catalog row may run under the current coding-only latch.
+fn coding_ok(m: &LocalModel) -> bool {
+    !coding_only() || local_setup::use_case(m.id) == local_setup::UseCase::Coding
+}
 
 /// Why a model other than the Settings pick runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +123,20 @@ pub fn tier_word(tier: SpeedQuality) -> &'static str {
 }
 
 impl StandIn {
+    /// True when this stand-in is a weaker model than the Settings pick
+    /// (memory, power, battery, or a game), so a `needs: deep-tools` heavy
+    /// skill must confirm instead of running on it silently.
+    pub fn is_capacity_downgrade(self) -> bool {
+        matches!(
+            self,
+            StandIn::Tight
+                | StandIn::OutOfMemory
+                | StandIn::Lighter
+                | StandIn::LowBattery
+                | StandIn::Gaming
+        )
+    }
+
     /// Why this model runs, as a clause both the running-model row in
     /// Settings and the line under a reply use (`Running {reason}.` and
     /// `Answered by …, {reason}.`), so the two never drift apart.
@@ -389,7 +469,7 @@ fn smallest_below(
 ) -> Option<PathBuf> {
     on_disk
         .iter()
-        .filter(|(m, _)| m.run_mb < home.run_mb)
+        .filter(|(m, _)| m.run_mb < home.run_mb && coding_ok(m))
         .min_by_key(|(m, _)| m.run_mb)
         .map(|(_, p)| p.clone())
 }
@@ -399,7 +479,7 @@ fn smallest_below(
 fn gaming_below(home: &LocalModel, on_disk: &[(&'static LocalModel, PathBuf)]) -> Option<PathBuf> {
     on_disk
         .iter()
-        .filter(|(m, _)| m.run_mb < home.run_mb && m.profile.gaming_safe)
+        .filter(|(m, _)| m.run_mb < home.run_mb && m.profile.gaming_safe && coding_ok(m))
         .min_by_key(|(m, _)| m.run_mb)
         .map(|(_, p)| p.clone())
         .or_else(|| smallest_below(home, on_disk))
@@ -419,6 +499,20 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     let Some(home) = catalog_for(n.home) else {
         return (home_path, None);
     };
+    // Code local-only: if Settings pick is not coding, step to the best
+    // coding model on disk that fits; never stay on Hermes silently.
+    if coding_only() && !coding_ok(home) {
+        if let Some((_, p)) = n
+            .on_disk
+            .iter()
+            .filter(|(m, _)| coding_ok(m))
+            .max_by_key(|(m, _)| m.run_mb)
+        {
+            return (p.clone(), Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        // No coding model on disk: keep home but mark Tight so the route pauses.
+        return (home_path, Some(StandIn::Tight));
+    }
     let smallest = || smallest_below(home, n.on_disk);
     if n.low_battery {
         if let Some(p) = smallest() {
@@ -458,7 +552,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             let bigger = n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb > home.run_mb)
+                .filter(|(m, _)| m.run_mb > home.run_mb && coding_ok(m))
                 .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| {
                     speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
@@ -470,15 +564,23 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         }
         // A pick that doesn't fit with its drafter gives way to the largest
         // smaller model that fits with its own (or alone, without one).
+        // A heavy skill without LocalAnyway never takes that silent step-down.
+        // Code local-only only steps to another coding-tagged model.
         if !fits(n, home, &room, resident, 0) {
+            if heavy_no_downgrade() {
+                return (home_path, Some(StandIn::Tight));
+            }
             let fitting = n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb < home.run_mb)
+                .filter(|(m, _)| m.run_mb < home.run_mb && coding_ok(m))
                 .filter(|(m, _)| fits(n, m, &room, resident, 0))
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
+            }
+            if coding_only() {
+                return (home_path, Some(StandIn::Tight));
             }
         }
     }
@@ -489,7 +591,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             Need::Normal => n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb * 2 <= home.run_mb)
+                .filter(|(m, _)| m.run_mb * 2 <= home.run_mb && coding_ok(m))
                 .max_by_key(|(m, _)| m.run_mb)
                 .map(|(_, p)| p.clone()),
         };
@@ -724,7 +826,7 @@ fn best_for(
     let (best, best_path) = n
         .on_disk
         .iter()
-        .filter(|(m, _)| m.id != home.id)
+        .filter(|(m, _)| m.id != home.id && coding_ok(m))
         .filter(|(m, _)| may_run(n, home, m, room, resident))
         .max_by(|(a, _), (b, _)| {
             task_score(n, a, kind)
@@ -758,7 +860,7 @@ pub fn out_of_memory_stand_in(
     let failed = catalog_for(failed)?;
     on_disk
         .iter()
-        .filter(|(m, _)| m.run_mb < failed.run_mb)
+        .filter(|(m, _)| m.run_mb < failed.run_mb && coding_ok(m))
         .max_by_key(|(m, _)| m.run_mb)
         .map(|(_, p)| p.clone())
 }

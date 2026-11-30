@@ -1669,7 +1669,11 @@ export interface ConnectorRow {
   detail: string;
   /** "Signed in to … as …", empty when not signed in. */
   account: string;
+  /** A server that signs in through the browser and isn't signed in yet. */
   needsSignIn: boolean;
+  /** Set when the server takes a pasted token and none is saved: where to
+   * get one. Such a row has no browser sign-in. */
+  keyHint: string | null;
   canDisconnect: boolean;
   /** False once its switch turned it off. */
   enabled: boolean;
@@ -2454,9 +2458,26 @@ export function sessionsBoardReshape(
 /** The workboard (src-tauri/src/workboard.rs), from the cabin's workboard.json. */
 export type BoardLane = "followUp" | "todo" | "doing" | "blocked" | "done";
 
+export type WorkStepStatus = "planned" | "doing" | "done" | "skipped" | "failed";
+export type GateKind = "command" | "file_exists" | "ci_green" | "screenshot_diff" | "reviewer" | "human";
+export type Verdict = "pass" | "fail";
+
+/** A workflow step's check as the board shows it. */
+export interface StepCheck {
+  kind: GateKind;
+  /** The check waits for your yes before it counts. */
+  needsYou: boolean;
+  /** How many times the check ran. */
+  attempts: number;
+  /** The newest check's verdict; null before the first run. */
+  verdict: Verdict | null;
+}
+
 export interface WorkStepView {
   text: string;
-  status: "planned" | "doing" | "done" | "skipped" | "failed";
+  status: WorkStepStatus;
+  /** A workflow step's check; a plain step has none. */
+  check?: StepCheck;
 }
 
 export interface BoardCard {
@@ -2507,6 +2528,8 @@ export interface BoardCard {
   stepsText: string;
   /** When this card is due, as unix ms. Missing when it has no due time. */
   dueAt?: number | null;
+  /** The workflow attached to it; a plain card has none. */
+  workflow?: { name: string; retryMax: number };
 }
 
 export interface BoardColumn {
@@ -2613,6 +2636,79 @@ export function workboardAdd(
 
 export function workboardAct(id: string, act: BoardAct): Promise<BoardPage> {
   return invoke<BoardPage>("workboard_act", { id, act });
+}
+
+/** One check of a workflow step (src-tauri/src/workflow.rs). */
+export interface WorkflowProof {
+  kind: GateKind;
+  verdict: Verdict;
+  reason: string;
+  /** Log tail, CI target and failed checks, screenshot path, reviewer text. */
+  evidence?: string[];
+  /** Who or what checked: "shell", "GitHub", "pixels", a reviewer. */
+  by?: string;
+  atMs: number;
+}
+
+export interface PipelineStep {
+  text: string;
+  status: WorkStepStatus;
+  doneWhen?: string;
+  attempts?: number;
+  /** Oldest first. */
+  proof?: WorkflowProof[];
+}
+
+export interface WorkflowPipeline {
+  id: string;
+  workflow: { id: string; name: string; retryMax: number; backoffS: number } | null;
+  steps: PipelineStep[];
+  current: number | null;
+}
+
+export interface WorkflowCheck {
+  end: "advanced" | "finished" | "retry" | "blocked" | "parked" | "waiting";
+  message: string;
+  pipeline: WorkflowPipeline;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  summary: string;
+  vars: string[];
+  steps: string[];
+}
+
+export function workflowTemplates(): Promise<WorkflowTemplate[]> {
+  return invoke<WorkflowTemplate[]>("workflow_templates");
+}
+
+export function workflowAttach(
+  id: string,
+  template: string,
+  vars: Record<string, string>,
+): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_attach", { id, template, vars });
+}
+
+/** Retry a blocked card: its failed step starts over at try 0. */
+export function workflowAdvance(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_advance", { id });
+}
+
+/** Run the current step's check; `answer` is your yes or no to a waiting one. */
+export function workflowRunGate(id: string, answer?: boolean): Promise<WorkflowCheck> {
+  return invoke<WorkflowCheck>("workflow_run_gate", answer === undefined ? { id } : { id, answer });
+}
+
+export function workflowPipeline(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_pipeline", { id });
+}
+
+/** A screenshot listed as proof on card `id`, as a data URL. */
+export function workflowEvidenceImage(id: string, path: string): Promise<string> {
+  return invoke<string>("workflow_evidence_image", { id, path });
 }
 
 /** Say on a card: the chat it works in and the message to send there. */
@@ -3841,6 +3937,83 @@ export function duplicatePlaybook(id: string): Promise<[string, PlaybookPage]> {
 
 export function resetPlaybook(id: string): Promise<PlaybookPage> {
   return invoke<PlaybookPage>("reset_playbook", { id });
+}
+
+/** A workflow's gate (grokhub_core::workflow::Gate). `{name}` in a text is a
+ * value the card fills in. */
+export type WorkflowGate =
+  | { kind: "command"; run: string; expect?: string; risky?: boolean; stays_up_s?: number }
+  | { kind: "file_exists"; path: string }
+  | { kind: "ci_green"; target: string }
+  | { kind: "screenshot_diff"; shot: string; reference: string; max_diff_pct: number }
+  | { kind: "reviewer"; ask: string; model?: string }
+  | { kind: "human"; ask: string };
+
+export interface WorkflowDefStep {
+  name: string;
+  done_when: string;
+  gate: WorkflowGate;
+}
+
+/** A workflow template, the same shape as its TOML file. */
+export interface WorkflowDef {
+  id: string;
+  name: string;
+  summary: string;
+  retry: { max: number; backoff_s: number };
+  /** Filled from the gates on save. */
+  vars: string[];
+  step: WorkflowDefStep[];
+}
+
+/** Settings → Playbooks → Workflows (src-tauri/src/workflow_library.rs). */
+export interface WorkflowLibraryRow {
+  template: WorkflowDef;
+  /** "edited": Reset puts the shipped one back. */
+  source: "shipped" | "edited" | "yours";
+}
+
+export interface WorkflowLibrary {
+  rows: WorkflowLibraryRow[];
+  /** Files of yours that could not be used. */
+  problems: string[];
+}
+
+export interface WorkflowGateCommand {
+  step: string;
+  run: string;
+  risky: boolean;
+}
+
+export interface WorkflowImportPreview {
+  template: WorkflowDef;
+  /** Every command a gate would run, shown before the yes. */
+  commands: WorkflowGateCommand[];
+}
+
+export function getWorkflowLibrary(): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_library");
+}
+
+export function saveWorkflow(template: WorkflowDef): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_save", { template });
+}
+
+export function resetWorkflow(id: string): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_reset", { id });
+}
+
+/** The path of the file saved in Downloads. */
+export function exportWorkflow(id: string): Promise<string> {
+  return invoke<string>("workflow_export", { id });
+}
+
+export function previewWorkflowImport(text: string): Promise<WorkflowImportPreview> {
+  return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
+}
+
+export function importWorkflow(text: string, approved: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text, approved });
 }
 
 /** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */

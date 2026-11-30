@@ -1802,14 +1802,26 @@ impl ModelClient for XaiClient {
             .check(&cb_key)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let out = stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink);
+        // Every outcome reports, or a half-open probe never ends and the
+        // circuit refuses each later call until the app restarts.
         match &out {
-            Ok(_) => crate::circuit_breaker::global().record_success(&cb_key),
+            Ok(_)
+            | Err(
+                ClientError::KeyOffer { .. }
+                | ClientError::Auth { .. }
+                | ClientError::RateLimited { .. }
+                | ClientError::PaymentRequired { .. }
+                | ClientError::Refused { .. }
+                | ClientError::Protocol(_),
+            ) => crate::circuit_breaker::global().record_success(&cb_key),
             Err(
                 ClientError::Transport(_) | ClientError::Server { .. } | ClientError::IdleTimeout,
             ) => {
                 crate::circuit_breaker::global().record_failure(&cb_key);
             }
-            Err(_) => {}
+            Err(ClientError::Cancelled | ClientError::CutOff(_) | ClientError::Disconnect) => {
+                crate::circuit_breaker::global().release_probe(&cb_key);
+            }
         }
         out
     }
@@ -2594,6 +2606,80 @@ mod tests {
             );
         }
         assert!(!format!("{:?}", mk()).contains("test-access-token"));
+    }
+
+    /// A loopback `/v1/responses` that answers every request with a 400, and
+    /// a client pointed at it whose circuit tripped 31 s ago, so its 30 s
+    /// cooldown is over and the next call is the half-open probe.
+    fn tripped_client_answered_400() -> (XaiClient, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/v1/responses",
+            listener.local_addr().unwrap().port()
+        );
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let client = XaiClient::new("test-bearer", AuthKind::ApiKey, Duration::from_secs(5))
+            .with_loopback_url(&url)
+            .unwrap();
+        let key = format!("xai:{url}");
+        let long_ago = std::time::Instant::now() - Duration::from_secs(31);
+        for _ in 0..3 {
+            crate::circuit_breaker::global().record_failure_at(&key, long_ago);
+        }
+        (client, key, hits)
+    }
+
+    #[test]
+    fn a_half_open_probe_the_server_refuses_closes_the_xai_circuit() {
+        let (client, key, hits) = tripped_client_answered_400();
+        let req = grok_req("grok-test", None);
+        let probe = ModelClient::stream(&client, &req, &CancelToken::new(), &mut |_| {});
+        assert_eq!(
+            probe.unwrap_err(),
+            ClientError::Protocol("HTTP 400: HTTP 400".into())
+        );
+        assert_eq!(
+            crate::circuit_breaker::global().state(&key),
+            crate::circuit_breaker::CircuitState::Closed
+        );
+        let next = ModelClient::stream(&client, &req, &CancelToken::new(), &mut |_| {});
+        assert_eq!(
+            next.unwrap_err(),
+            ClientError::Protocol("HTTP 400: HTTP 400".into())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_stopped_half_open_probe_lets_the_next_call_probe_again() {
+        let (client, key, hits) = tripped_client_answered_400();
+        let req = grok_req("grok-test", None);
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        let probe = ModelClient::stream(&client, &req, &stopped, &mut |_| {});
+        assert_eq!(probe.unwrap_err(), ClientError::Cancelled);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::circuit_breaker::global().state(&key),
+            crate::circuit_breaker::CircuitState::HalfOpen
+        );
+        let next = ModelClient::stream(&client, &req, &CancelToken::new(), &mut |_| {});
+        assert_eq!(
+            next.unwrap_err(),
+            ClientError::Protocol("HTTP 400: HTTP 400".into())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

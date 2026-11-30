@@ -602,6 +602,19 @@ fn facts_block(workspace: &Path) -> String {
     grokhub_core::env_facts::prompt_block(&facts)
 }
 
+/// The system section a Code tab session's always-on skills ride in. It is
+/// guidance, so an on-device window too small to hold it drops it like the
+/// other guidance sections (`route::local_fit`); bigger windows keep it.
+pub const CODE_SKILLS_SECTION: &str = "code_skills";
+
+/// `block` as the [`CODE_SKILLS_SECTION`] section.
+pub fn code_skills_section(block: &str) -> String {
+    format!(
+        "<{CODE_SKILLS_SECTION}>\n{}\n</{CODE_SKILLS_SECTION}>",
+        block.trim()
+    )
+}
+
 /// Real OS home and workspace paths so the model never guesses a username or
 /// user folder path. Stripped of Windows verbatim `\\?\` prefixes.
 pub fn paths_block(workspace: &Path, home: Option<&Path>) -> String {

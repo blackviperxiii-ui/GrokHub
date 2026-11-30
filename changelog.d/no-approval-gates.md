@@ -1,0 +1,1 @@
+- Auto mode runs tools without approval cards; Code local-only weak/no-coding turns fail clearly in-thread instead of confirm cards (never silent Hermes).

@@ -18,8 +18,9 @@ export interface ReviewFinding {
   title: string;
   body: string;
   file: string;
-  lineStart: number;
-  lineEnd: number;
+  /** Absent when the finding names no line, such as a note on the whole change. */
+  lineStart?: number;
+  lineEnd?: number;
   confidence: number;
   recommendation: string;
   nextSteps: string[];
@@ -49,9 +50,21 @@ export function filterFindings(
   return review.findings.filter((item) => item.severity === want);
 }
 
+/** The first JSON object in the reply that is a review: the whole reply, one
+ * in a fence, or one with prose (and its own braces) around it. */
 function parseStructured(text: string): StructuredReview | undefined {
-  const value = extractObject(text);
-  if (!value) return undefined;
+  let start = text.indexOf("{");
+  while (start >= 0) {
+    const end = closingBrace(text, start);
+    const value = end < 0 ? undefined : readObject(text.slice(start, end + 1));
+    const review = value ? reviewOf(value) : undefined;
+    if (review) return review;
+    start = text.indexOf("{", value ? end + 1 : start + 1);
+  }
+  return undefined;
+}
+
+function reviewOf(value: Record<string, unknown>): StructuredReview | undefined {
   const verdict = parseVerdict(value.verdict);
   if (!verdict || typeof value.summary !== "string") return undefined;
   if (value.findings === undefined) {
@@ -104,10 +117,8 @@ function parseFinding(value: unknown): ReviewFinding | undefined {
   ) {
     return undefined;
   }
-  const rawLine = intField(value.line_start);
-  if (rawLine === undefined) return undefined;
-  const lineStart = Math.max(1, rawLine);
-  const lineEnd = Math.max(lineStart, intField(value.line_end) ?? lineStart);
+  const lineStart = lineField(value.line_start);
+  const lineEnd = lineStart === undefined ? undefined : Math.max(lineStart, lineField(value.line_end) ?? lineStart);
   const confidence = numberField(value.confidence);
   if (confidence === undefined) return undefined;
   let nextSteps: string[] = [];
@@ -130,20 +141,26 @@ function parseFinding(value: unknown): ReviewFinding | undefined {
   };
 }
 
-function extractObject(text: string): Record<string, unknown> | undefined {
-  const trimmed = text.trim();
-  const fenced = trimmed.startsWith("```json")
-    ? trimmed.slice(7)
-    : trimmed.startsWith("```")
-      ? trimmed.slice(3)
-      : null;
-  const body = (fenced?.endsWith("```") ? fenced.slice(0, -3) : fenced)?.trim() ?? trimmed;
-  const direct = readObject(body);
-  if (direct) return direct;
-  const start = body.indexOf("{");
-  const end = body.lastIndexOf("}");
-  if (start < 0 || end < start) return undefined;
-  return readObject(body.slice(start, end + 1));
+/** Where the object opened at `start` closes, skipping braces inside JSON
+ * strings; -1 when it never closes. */
+function closingBrace(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
 }
 
 function readObject(text: string): Record<string, unknown> | undefined {
@@ -159,8 +176,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function intField(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+/** A line number from a number or a digit string, at least 1. */
+function lineField(value: unknown): number | undefined {
+  const n = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  if (typeof n === "number" && Number.isFinite(n) && n >= 0) return Math.max(1, Math.trunc(n));
   return undefined;
 }
 

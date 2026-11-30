@@ -610,6 +610,28 @@ if openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
     "install.sh checks signatures with a LibreSSL that has Ed25519 and BLAKE2b" "$TMP/libressl-full"
 fi
 
+# ---- scripts/catalog-hf-head.sh: a gone file fails, an unreachable host warns ----
+mkdir -p "$TMP/hf-shim"
+printf '[[model]]\nrepo = "org/one"\nfile = "a.gguf"\n[[model]]\nrepo = "org/two"\nfile = "b.gguf"\n' >"$TMP/hf-catalog.toml"
+hf_case() {
+  local want="$1" name="$2" body="$3"
+  printf '#!/usr/bin/env bash\n%s\n' "$body" >"$TMP/hf-shim/curl"
+  chmod +x "$TMP/hf-shim/curl"
+  local got=pass
+  PATH="$TMP/hf-shim:$PATH" bash "$SRC/scripts/catalog-hf-head.sh" "$TMP/hf-catalog.toml" >"$TMP/out.log" 2>&1 || got=fail
+  if [[ "$got" == "$want" ]]; then
+    echo "ok   $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $name (wanted $want, got $got)"
+    sed 's/^/    | /' "$TMP/out.log"
+    failed=$((failed + 1))
+  fi
+}
+hf_case pass "catalog HF HEAD: every file answers 200" 'printf 200'
+hf_case fail "catalog HF HEAD: a 404 file fails" 'for a in "$@"; do last=$a; done; [[ $last == *org/two* ]] && printf 404 || printf 200'
+hf_case pass "catalog HF HEAD: an unreachable host warns, never fails" 'printf 000; echo "curl: (6) Could not resolve host" >&2; exit 6'
+
 # ---- scripts/pii-guard: its own fixture tests (made-up test words) ------
 if python3 "$SRC/scripts/pii-guard/test_pii_guard.py" >"$TMP/out.log" 2>&1; then
   echo "ok   pii-guard fixture tests"

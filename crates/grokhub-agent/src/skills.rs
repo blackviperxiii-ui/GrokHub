@@ -318,9 +318,11 @@ pub fn builtin_names() -> Vec<&'static str> {
     BUILTIN_SKILL_BODIES.iter().map(|(n, _)| *n).collect()
 }
 
-/// Built-in vstack skills that perform multi-file exploration and require the
-/// heavy-skill gate (upstream `assets/skills/` remains unmodified so
-/// `.github/scripts/vstack_sync.py` stays valid).
+/// Built-in vstack skills that perform multi-file exploration, board/card
+/// work, or Notion Command Center work and require the heavy-skill gate
+/// (upstream `assets/skills/` remains unmodified so
+/// `.github/scripts/vstack_sync.py` stays valid). Equivalent to
+/// `needs: deep-tools` in front matter.
 pub const BUILTIN_HEAVY_SKILLS: &[&str] = &[
     "qa-walkthrough",
     "av-qa-walkthrough",
@@ -328,6 +330,7 @@ pub const BUILTIN_HEAVY_SKILLS: &[&str] = &[
     "optimize",
     "elevate",
     "follow-through",
+    "viper-mode",
 ];
 
 fn builtin_weight(parsed: &Parsed) -> SkillWeight {
@@ -1961,6 +1964,7 @@ mod tests {
             "optimize",
             "elevate",
             "follow-through",
+            "viper-mode",
         ] {
             assert_eq!(
                 skill_weight(&repo, name),
@@ -1972,6 +1976,14 @@ mod tests {
         assert_eq!(
             heavy_skill_in_prompt(&repo, "/qa-walkthrough check ui").as_deref(),
             Some("qa-walkthrough")
+        );
+        assert_eq!(
+            heavy_skill_in_prompt(
+                &repo,
+                "/viper-mode you have a card to work in the notion command center"
+            )
+            .as_deref(),
+            Some("viper-mode")
         );
         assert_eq!(heavy_skill_in_prompt(&repo, "/tdd add test"), None);
         let _ = fs::remove_dir_all(&root);

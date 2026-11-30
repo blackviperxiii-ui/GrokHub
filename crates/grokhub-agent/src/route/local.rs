@@ -583,7 +583,7 @@ pub fn best_local_for_heavy<'a>(
     })
 }
 
-/// Plain reason shown when the strongest installed local model is below the
+/// Plain fail reason when the strongest installed local model is below the
 /// heavy-skill bar. Contains only local model info (never a cloud model id).
 pub fn heavy_skill_confirm_reason(
     best_local: &str,
@@ -594,18 +594,102 @@ pub fn heavy_skill_confirm_reason(
     let native = native_tool_support(profile, meta);
     match (model_params_b(best_local), native) {
         (Some(p), true) => format!(
-            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills."
+            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills. Install a stronger coding model or free memory and try again."
         ),
         (Some(p), false) => format!(
-            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills."
+            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills. Install a coding model with native tools or free memory and try again."
         ),
         (None, true) => format!(
-            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills."
+            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills. Install a stronger coding model or free memory and try again."
         ),
         (None, false) => format!(
-            "Best local model {display} lacks native tool calling for heavy skills."
+            "Best local model {display} lacks native tool calling for heavy skills. Install a coding model with native tools or free memory and try again."
         ),
     }
+}
+
+/// Fail reason when a heavy skill would run on a capacity stand-in
+/// (tight memory, OOM, lighter, battery, game) instead of the pick.
+pub fn heavy_skill_stand_in_reason(
+    best_local: &str,
+    stand_in: super::local_swap::StandIn,
+) -> String {
+    let display = best_local.strip_prefix(LOCAL_PREFIX).unwrap_or(best_local);
+    format!(
+        "Best local model {display} would run as {}. Free memory or wait for the stronger model to load, then try again.",
+        stand_in.reason()
+    )
+}
+
+/// Active capacity stand-in that would silently downgrade a heavy skill.
+pub fn heavy_skill_active_downgrade() -> Option<super::local_swap::StandIn> {
+    super::local_sidecar::loaded()
+        .and_then(|l| l.stand_in)
+        .filter(|s| s.is_capacity_downgrade())
+}
+
+/// Normalize a model id / name / file for coding-tag matching.
+fn coding_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when `id` names a catalog model tagged `use_case = "coding"`
+/// (Qwen3-Coder, Devstral, …). Accepts registry ids (`local:qwen3-coder:30b`),
+/// catalog ids, and GGUF filenames. Hermes and other general-chat rows are false.
+pub fn is_coding_local_id(id: &str) -> bool {
+    let raw = id.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.contains('/')
+        || raw
+            .rsplit('.')
+            .next()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return super::local_autoconfig::is_coding_model(std::path::Path::new(raw));
+    }
+    let bare = raw.strip_prefix(LOCAL_PREFIX).unwrap_or(raw);
+    if grokhub_core::local_setup::model_by_id(bare).is_some() {
+        return grokhub_core::local_setup::use_case(bare)
+            == grokhub_core::local_setup::UseCase::Coding;
+    }
+    let needle = coding_key(bare);
+    if needle.is_empty() || needle == "small" || needle == "tiny" {
+        return false;
+    }
+    grokhub_core::local_setup::local_models()
+        .iter()
+        .filter(|m| {
+            grokhub_core::local_setup::use_case(m.id) == grokhub_core::local_setup::UseCase::Coding
+        })
+        .any(|m| {
+            let cat = coding_key(m.id);
+            let name = coding_key(m.name);
+            let file = coding_key(m.file);
+            (!needle.is_empty() && (cat.contains(&needle) || name.contains(&needle)))
+                || (!cat.is_empty() && needle.contains(&cat) && cat.len() >= 10)
+                || (!file.is_empty() && (file.contains(&needle) || needle.contains(&file)))
+        })
+}
+
+/// A Code local-only candidate: a coding-tagged model, or a live tier id
+/// (`local:small` / `local:tiny`) whose sidecar load is filtered to coding.
+pub fn is_code_local_candidate(id: &str) -> bool {
+    TIERS.contains(&id) || is_coding_local_id(id)
+}
+
+/// Fail reason when Code local-only has no coding-tagged local model.
+pub fn no_coding_local_confirm_reason() -> String {
+    no_coding_local_fail_reason()
+}
+
+/// In-thread pause when Code local-only has no coding-tagged local model.
+pub fn no_coding_local_fail_reason() -> String {
+    "No coding local model fits this turn. Install a coding model (Qwen3-Coder, Devstral, …) or turn off Local models only in Code → Settings.".into()
 }
 
 /// What the downshift ladder looks at.
@@ -1297,8 +1381,10 @@ pub(super) fn serve_request_noting(
         .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
+    // Code tab sessions also keep MCP connectors (Notion Command Center).
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
-        crate::tools::coding::filter_tools(&mut req.tools);
+        let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
+        crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
         crate::tools::coding::apply_lean_prompt(&mut req.input);
     }
     // A picture ask, or a computer that can draw, keeps the picture tool

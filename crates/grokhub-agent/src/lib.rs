@@ -106,6 +106,8 @@ pub mod voice_session;
 pub mod vstack_sync;
 pub mod web_origin;
 mod work;
+pub mod workflow_gate;
+pub mod workflow_store;
 mod ws_mode;
 pub mod xai_keychain;
 
@@ -189,10 +191,10 @@ pub use plan_skills::{
     CREATE_VERIFICATION, FOLLOW_THROUGH, MAINTAIN_VERIFICATION, QA_WALKTHROUGH,
 };
 pub use prompt::{
-    apply_no_tool_prompt, assemble, chat_volatile_tail, paths_block, prompt_need_from_job,
-    system_prompt, system_prompt_from_chat, system_prompt_parts, system_prompt_with,
-    tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed, PromptProfile,
-    DYNAMIC_BOUNDARY,
+    apply_no_tool_prompt, assemble, chat_volatile_tail, code_skills_section, paths_block,
+    prompt_need_from_job, system_prompt, system_prompt_from_chat, system_prompt_parts,
+    system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
+    PromptProfile, DYNAMIC_BOUNDARY,
 };
 pub use repo_rules::{
     discover as discover_repo_rules, resolve_preferred_branch,
@@ -219,9 +221,10 @@ pub use session::{
 pub use session_tools::{plan_on, set_plan_session, todos_for, TodoItem};
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
-    discover as discover_skills, discover_all as discover_all_skills, invalidate_discover_cache,
-    set_skill_off_in, skill_is_off_in, skill_name_key, skill_quarantine_in, skills_off_in, Skill,
-    SkillSource, BUILTIN_ALWAYS_ON, BUILTIN_SKILL_BODIES,
+    discover as discover_skills, discover_all as discover_all_skills, heavy_skill_in_prompt,
+    invalidate_discover_cache, set_skill_off_in, skill_is_off_in, skill_name_key,
+    skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
+    BUILTIN_SKILL_BODIES,
 };
 pub use sse::SseParser;
 pub use subagent::{

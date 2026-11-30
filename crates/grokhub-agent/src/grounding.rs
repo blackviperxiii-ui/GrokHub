@@ -106,6 +106,9 @@ pub struct CitationReport {
     pub cited: Vec<String>,
     /// Subset of `cited` that could not be verified against repo/line bounds/ledger.
     pub unverified: Vec<String>,
+    /// Subset of `unverified` naming a file that exists, at a line it has,
+    /// that this run never read.
+    pub unread: Vec<String>,
 }
 
 fn path_ref_regex() -> &'static Regex {
@@ -210,6 +213,7 @@ pub fn verify_citations(
         if enforce_ledger {
             if let Some(l) = ledger {
                 if !l.covers(&rel_path) {
+                    report.unread.push(label.clone());
                     report.unverified.push(label);
                 }
             }
@@ -231,25 +235,46 @@ pub fn should_replace_heavy_reply(report: &CitationReport, ledger: &ReadLedger) 
 }
 
 /// Short failure replacement shown instead of an ungrounded heavy-skill report.
+/// Files missing on disk (or cited past their end) and files this run never
+/// read are named apart, so a real file isn't reported as missing.
 pub fn ungrounded_failure_message(report: &CitationReport, ledger: &ReadLedger) -> String {
-    let mut bad: Vec<String> = report.unverified.clone();
-    if bad.is_empty() {
+    let mut missing: Vec<String> = report
+        .unverified
+        .iter()
+        .filter(|label| !report.unread.contains(label))
+        .cloned()
+        .collect();
+    if report.unverified.is_empty() {
         for f in &ledger.failed_reads {
-            if !bad.contains(&f.path) {
-                bad.push(f.path.clone());
+            if !missing.contains(&f.path) {
+                missing.push(f.path.clone());
             }
         }
     }
-    let n = bad.len();
-    let noun = if n == 1 {
-        "file doesn't"
-    } else {
-        "files don't"
-    };
-    let mut out = format!("Couldn't ground this walkthrough: {n} cited {noun} exist");
-    if !bad.is_empty() {
+    let mut groups = Vec::new();
+    if !missing.is_empty() || report.unread.is_empty() {
+        groups.push(cited_group(
+            &missing,
+            "file doesn't exist",
+            "files don't exist",
+        ));
+    }
+    if !report.unread.is_empty() {
+        groups.push(cited_group(
+            &report.unread,
+            "file wasn't read in this run",
+            "files weren't read in this run",
+        ));
+    }
+    format!("Couldn't ground this walkthrough: {}", groups.join("\n"))
+}
+
+fn cited_group(items: &[String], one: &str, many: &str) -> String {
+    let n = items.len();
+    let mut out = format!("{n} cited {}", if n == 1 { one } else { many });
+    if !items.is_empty() {
         out.push(':');
-        for item in &bad {
+        for item in items {
             out.push_str("\n- ");
             out.push_str(item);
         }
@@ -377,6 +402,48 @@ mod tests {
         assert!(msg.starts_with("Couldn't ground this walkthrough:"));
         assert!(msg.contains("src/commands.rs:42"));
         assert!(msg.contains("ui/editor.rs:88"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ungrounded_message_tells_missing_files_from_files_not_read_this_run() {
+        let ws = scratch("missing-vs-unread");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(ws.join("src/b.rs"), "pub fn b() {}\npub fn b2() {}\n").unwrap();
+        let mut ledger = ReadLedger::default();
+        ledger.note_tool_result(
+            "read_file",
+            r#"{"target_file":"src/a.rs"}"#,
+            &ws,
+            false,
+            "pub fn a() {}",
+        );
+        ledger.note_tool_result("list_dir", r#"{"path":"src"}"#, &ws, false, "a.rs\nb.rs");
+
+        let report = verify_citations(
+            "Findings:\n- src/a.rs:1 fine\n- src/b.rs:2 unused fn\n- src/gone.rs:4 dead code",
+            &ws,
+            Some(&ledger),
+        );
+        assert_eq!(
+            report.unverified,
+            vec!["src/b.rs:2".to_string(), "src/gone.rs:4".to_string()]
+        );
+        assert!(should_replace_heavy_reply(&report, &ledger));
+        assert_eq!(
+            ungrounded_failure_message(&report, &ledger),
+            "Couldn't ground this walkthrough: 1 cited file doesn't exist:\n- src/gone.rs:4\n\
+             1 cited file wasn't read in this run:\n- src/b.rs:2"
+        );
+
+        let unread = verify_citations("See src/b.rs:1 and src/b.rs:2.", &ws, Some(&ledger));
+        assert!(should_replace_heavy_reply(&unread, &ledger));
+        assert_eq!(
+            ungrounded_failure_message(&unread, &ledger),
+            "Couldn't ground this walkthrough: 2 cited files weren't read in this run:\n\
+             - src/b.rs:1\n- src/b.rs:2"
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 }

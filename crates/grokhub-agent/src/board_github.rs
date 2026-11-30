@@ -248,7 +248,13 @@ impl<C: GithubCall> BoardProvider for GithubBoard<C> {
 
     fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
         self.write_status(config, card, &BoardState::InProgress, None)?;
-        let fresh = self.reread(config, card)?;
+        let fresh = match self.reread(config, card) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let _ = self.release(config, card);
+                return Err(err);
+            }
+        };
         Ok(ClaimProof {
             confirmed: fresh.status == config.in_progress && fresh.assignee == config.mine,
         })
@@ -839,7 +845,9 @@ fn scrub(text: &str, secret: &str) -> String {
 mod tests {
     use super::*;
     use crate::route::providers::{set_named_key, use_vault_for, MemoryVault};
-    use grokhub_core::board_watch::exercise_contract;
+    use grokhub_core::board_watch::{
+        exercise_contract, save_config, tick, Registry, WatchConfig, DEFAULT_POLL_MS,
+    };
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -881,7 +889,11 @@ mod tests {
             if req.path.ends_with("/comments") {
                 return Ok(json!({ "id": 1 }));
             }
-            if req.path.ends_with("/labels") {
+            if let Some(issue_path) = req.path.strip_suffix("/labels") {
+                let number = issue_path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|part| part.parse::<u64>().ok());
                 let labels = req
                     .body
                     .as_ref()
@@ -892,8 +904,8 @@ mod tests {
                 let mut issues = self.issues.lock().unwrap();
                 let issue = issues
                     .iter_mut()
-                    .find(|issue| issue.get("number").and_then(Value::as_u64) == Some(7))
-                    .ok_or("missing issue 7")?;
+                    .find(|issue| issue.get("number").and_then(Value::as_u64) == number)
+                    .ok_or_else(|| format!("missing issue {issue_path}"))?;
                 if self.apply.load(std::sync::atomic::Ordering::SeqCst) {
                     issue["labels"] = Value::Array(
                         labels
@@ -1029,6 +1041,50 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_starts_the_ready_issue_and_leaves_done_and_blocked_labels_alone() {
+        let dir = temp_dir("lanes");
+        save_config(
+            &dir,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: DEFAULT_POLL_MS,
+                projects: vec![repo_board()],
+            },
+        )
+        .unwrap();
+        let provider = Arc::new(GithubBoard::new(IssueHub::new(vec![
+            issue("card-ready", 7, "Code", &["Ready"], false),
+            issue("card-done", 8, "Code", &["Done"], false),
+            issue("card-blocked", 9, "", &["Code", "Blocked"], false),
+        ])));
+        let mut registry = Registry::new();
+        registry.insert(provider.clone());
+        let mut opened = Vec::new();
+        let seen = tick(&dir, &registry, 1_800_000_000_000, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        let labels_of = |number: u64| {
+            label_names(
+                provider
+                    .call
+                    .issues
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["number"] == number)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(labels_of(7), vec!["Ready", "In Progress"]);
+        assert_eq!(labels_of(8), vec!["Done"]);
+        assert_eq!(labels_of(9), vec!["Code", "Blocked"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_claim_that_does_not_stick_is_not_confirmed() {
         let hub = IssueHub::new(vec![issue("card-mine", 7, "Code", &["Ready"], false)]);
         hub.apply.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1038,6 +1094,55 @@ mod tests {
         assert!(!proof.confirmed);
         let labels = label_names(&provider.call.issues.lock().unwrap()[0]);
         assert_eq!(labels, vec!["Ready".to_string()]);
+    }
+
+    #[test]
+    fn a_claim_whose_read_back_fails_puts_the_labels_back() {
+        /// Issues whose open-issue list fails, so a claim cannot read back.
+        struct NoList(IssueHub);
+        impl GithubCall for NoList {
+            fn call(&self, req: &GhCall) -> Result<Value, String> {
+                if req.path.contains('?') {
+                    self.0.note(req);
+                    return Err("GitHub answered 502.".into());
+                }
+                self.0.call(req)
+            }
+        }
+        let provider = GithubBoard::new(NoList(IssueHub::new(vec![issue(
+            "card-mine",
+            7,
+            "Code",
+            &["Ready"],
+            false,
+        )])));
+        let card = BoardCard {
+            id: "card-mine".into(),
+            title: "Card card-mine".into(),
+            url: "https://github.com/acme/widgets/issues/7".into(),
+            assignee: "Code".into(),
+            status: "Ready".into(),
+        };
+        let err = provider.claim(&repo_board(), &card).unwrap_err();
+        assert_eq!(err, "GitHub answered 502.");
+        let labels = label_names(&provider.call.0.issues.lock().unwrap()[0]);
+        assert_eq!(labels, vec!["Ready".to_string()]);
+        assert_eq!(
+            provider.call.0.calls.lock().unwrap().clone(),
+            vec![
+                "GET /repos/acme/widgets/issues/7".to_string(),
+                format!(
+                    "PUT /repos/acme/widgets/issues/7/labels {}",
+                    json!({ "labels": ["Ready", "In Progress"] })
+                ),
+                "GET /repos/acme/widgets/issues?state=open&per_page=50".to_string(),
+                "GET /repos/acme/widgets/issues/7".to_string(),
+                format!(
+                    "PUT /repos/acme/widgets/issues/7/labels {}",
+                    json!({ "labels": ["Ready"] })
+                ),
+            ]
+        );
     }
 
     #[test]

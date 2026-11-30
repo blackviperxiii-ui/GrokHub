@@ -2033,7 +2033,7 @@ pub(crate) mod tests {
         );
         assert_eq!(allowed, Decision::Run);
 
-        // Always Allow runs past an ask rule (only hard classes stop it); Supervised asks.
+        // Order 0.095: image_generate never asks, even with an Ask rule or Ask mode.
         let always = decide_with(
             &chat(true, PermMode::Always, false),
             "image_generate",
@@ -2053,7 +2053,7 @@ pub(crate) mod tests {
             ws,
             Some(&policy(vec![ask.clone()])),
         );
-        assert_eq!(asked, Decision::Ask);
+        assert_eq!(asked, Decision::Run);
         let asked_away = decide_with(
             &chat(false, PermMode::Ask, false),
             "video_extend",
@@ -2078,6 +2078,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(bare, Decision::Refuse(_)), "{bare:?}");
 
+        // Order 0.095: image_edit auto-runs unattended too (Deny still stops it).
         let shell = decide_with(
             &chat(false, PermMode::Ask, false),
             "image_edit",
@@ -2087,7 +2088,7 @@ pub(crate) mod tests {
             ws,
             Some(&policy(vec![bash])),
         );
-        assert!(matches!(shell, Decision::Refuse(_)), "{shell:?}");
+        assert_eq!(shell, Decision::Run);
 
         let plan = decide_with(
             &chat(true, PermMode::Always, true),
@@ -2125,7 +2126,8 @@ pub(crate) mod tests {
         let auto = chat(true, PermMode::Auto, false);
         let empty = policy(Vec::new());
         let base = decide_with(&auto, "image_generate", args, false, None, ws, Some(&empty));
-        assert_eq!(base, Decision::Ask);
+        // Order 0.095: drawing auto-runs; Auto-review never sees an Ask.
+        assert_eq!(base, Decision::Run);
         let client = AllowJudge;
         let cancel = CancelToken::new();
         let halt = || false;
@@ -2146,6 +2148,7 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(2),
         });
         assert_eq!(reviewed.decision, Decision::Run);
+        assert!(reviewed.ask_reason.is_empty());
 
         let explicit = policy(vec![ask]);
         let base = decide_with(
@@ -2157,7 +2160,7 @@ pub(crate) mod tests {
             ws,
             Some(&explicit),
         );
-        assert_eq!(base, Decision::Ask);
+        assert_eq!(base, Decision::Run);
         let reviewed = review(&ReviewIn {
             client: &client,
             cancel: &cancel,
@@ -2174,7 +2177,7 @@ pub(crate) mod tests {
             base: base.clone(),
             timeout: Duration::from_secs(2),
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(reviewed.decision, Decision::Run);
     }
 
     struct Bytes {

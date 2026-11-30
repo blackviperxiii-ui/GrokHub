@@ -22,7 +22,7 @@ export const RECORD_HINT =
 
 export const REDACT_PII_TITLE = "Redact PII in transcripts";
 export const REDACT_PII_HINT =
-  "Off by default. When on, xAI speech-to-text replaces personal data in the transcript it returns.";
+  "Off by default. When on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved, and xAI speech-to-text replaces personal data in the transcript it returns.";
 
 /** Allow counts only from the pointer: Enter or Space on a focused Allow does nothing. */
 function pointer(e: MouseEvent) {

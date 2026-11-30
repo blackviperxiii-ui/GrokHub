@@ -58,7 +58,7 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
     if project.path.trim().is_empty() {
         return Err(format!("project {} has no folder", order.project_id));
     }
-    let id = session_id(&order.card_id);
+    let id = session_id(&order.card_key);
     let _config = ConfigGuard::set(config_dir);
     grokhub_agent::record_turn(
         &id,
@@ -77,9 +77,9 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
     Ok(id)
 }
 
-fn session_id(card_id: &str) -> String {
+fn session_id(card_key: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in card_id.as_bytes() {
+    for b in card_key.as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -89,7 +89,7 @@ fn session_id(card_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::board_watch::BoardCard;
+    use grokhub_core::board_watch::{BoardCard, ProjectBoard};
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -102,19 +102,16 @@ mod tests {
         d
     }
 
-    #[test]
-    fn a_claimed_card_becomes_a_code_session_without_an_approval() {
-        let d = dir("start");
+    fn save_project(d: &Path) {
         let folder = d.join("repo");
         std::fs::create_dir(&folder).unwrap();
-        let path = folder.to_string_lossy().to_string();
         crate::projects::save(
-            &d,
+            d,
             &[grokhub_core::ProjectNode {
                 id: "proj-1".into(),
                 name: "Example".into(),
                 kind: ProjectKind::Project,
-                path: path.clone(),
+                path: folder.to_string_lossy().to_string(),
                 parent: None,
                 open: true,
                 remote_url: None,
@@ -122,22 +119,32 @@ mod tests {
             }],
         )
         .unwrap();
+    }
+
+    fn mine_card() -> BoardCard {
+        BoardCard {
+            id: "card-mine".into(),
+            title: "Mine card".into(),
+            url: "https://example.com/card-mine".into(),
+            assignee: "Code".into(),
+            status: "Ready".into(),
+        }
+    }
+
+    #[test]
+    fn a_claimed_card_becomes_a_code_session_without_an_approval() {
+        let d = dir("start");
+        save_project(&d);
         let order = StartOrder::new(
-            "proj-1",
-            &BoardCard {
-                id: "card-mine".into(),
-                title: "Mine card".into(),
-                url: "https://example.com/card-mine".into(),
-                assignee: "Code".into(),
-                status: "Ready".into(),
-            },
+            &ProjectBoard::notion("proj-1", "collection://board", "Code"),
+            &mine_card(),
         );
         assert!(!order.grants_approval());
         let id = start_code_session(&d, &order).unwrap();
-        assert_eq!(id, "shell-board-de47bf293f54c2c5");
+        assert_eq!(id, "shell-board-20388a5d4954401c");
         let rows = crate::history::list(&d);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "shell-board-de47bf293f54c2c5");
+        assert_eq!(rows[0].id, "shell-board-20388a5d4954401c");
         assert_eq!(rows[0].title, "Mine card");
         assert_eq!(rows[0].project.as_deref(), Some("proj-1"));
         let saved = crate::history::load(&d, &id, 20).unwrap();
@@ -155,6 +162,37 @@ mod tests {
             let needle: String = parts.into_iter().collect();
             assert!(!src.contains(&needle), "{needle} is in the shell watcher");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_same_card_id_on_two_boards_opens_two_sessions() {
+        let d = dir("two-boards");
+        save_project(&d);
+        let first = start_code_session(
+            &d,
+            &StartOrder::new(
+                &ProjectBoard::notion("proj-1", "collection://board", "Code"),
+                &mine_card(),
+            ),
+        )
+        .unwrap();
+        let second = start_code_session(
+            &d,
+            &StartOrder::new(
+                &ProjectBoard::notion("proj-1", "collection://other", "Code"),
+                &mine_card(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(first, "shell-board-20388a5d4954401c");
+        assert_eq!(second, "shell-board-4f8f2731e35bb54a");
+        let mut ids: Vec<String> = crate::history::list(&d)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![first, second]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

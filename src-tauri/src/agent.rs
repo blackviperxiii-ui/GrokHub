@@ -80,10 +80,14 @@ pub fn system_prompt_for(
         rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
     }
     // A Code tab session (its push guard is on) codes with the bundled
-    // skills always loaded.
-    if grokhub_agent::code_guard::is_set(conversation_id) {
+    // skills always loaded, and never carries the chat personality. They
+    // ride in their own section so a small on-device window can drop them.
+    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
+    if code_session {
         rules.push_str("\n\n");
-        rules.push_str(&crate::code_agent::skills_block());
+        rules.push_str(&grokhub_agent::code_skills_section(
+            &crate::code_agent::skills_block(),
+        ));
     }
     // Real OS paths before personality (voice rides after the paths block).
     let home = grokhub_core::user_home();
@@ -92,7 +96,7 @@ pub fn system_prompt_for(
         rules.push_str("\n\n");
         rules.push_str(&paths);
     }
-    if !voice.trim().is_empty() {
+    if !code_session && !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
@@ -1498,16 +1502,21 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
-        let chips_on =
-            crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
+        // Code tab sessions never ask for reply chips (and strip any that leak).
+        let code_session = grokhub_agent::code_guard::is_set(&conversation_id);
+        let chips_on = !code_session
+            && crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
-        if let Some(voice) = route.voice_session {
-            grokhub_agent::voice_session::register(&conversation_id, voice);
+        // Code tab sessions stay personality-free.
+        if !code_session {
+            if let Some(voice) = route.voice_session {
+                grokhub_agent::voice_session::register(&conversation_id, voice);
+            }
         }
         let system = system_prompt_for(
             &route.workspace,
             route.desktop,
-            &route.voice,
+            if code_session { "" } else { &route.voice },
             &conversation_id,
             chips_on,
         );
@@ -1635,6 +1644,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
         let mut trailer = grokhub_core::ChipTrailerFilter::default();
+        // Thought stream also strips `<chips>` so markup never reaches the UI.
+        let mut thought_trailer = grokhub_core::ChipTrailerFilter::default();
         // Game goal lines are read at the end and never shown.
         let mut markers = grokhub_core::objectives::MarkerFilter::default();
         // A tool call the model wrote as text never shows (LO-51).
@@ -1700,8 +1711,14 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     reply.push_str(text);
                 }
                 // Thinking goes to the page only: the reply, the recap and
-                // the saved chat never see it.
-                UiEvent::Thought { text } if text.is_empty() => return,
+                // the saved chat never see it. Strip chip trailers so raw
+                // `<chips>` markup never lands in the thought process.
+                UiEvent::Thought { text } => {
+                    *text = thought_trailer.feed(text);
+                    if text.is_empty() {
+                        return;
+                    }
+                }
                 UiEvent::Tool {
                     id,
                     title,
@@ -1721,6 +1738,10 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 }
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
+                    let (thought_tail, _) = thought_trailer.finish();
+                    if !thought_tail.is_empty() {
+                        emit(UiEvent::Thought { text: thought_tail });
+                    }
                     let (tail, block) = trailer.finish();
                     raw.push_str(&tail);
                     let mut tail = markers.feed(&tail);

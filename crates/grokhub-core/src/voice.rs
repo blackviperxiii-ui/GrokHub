@@ -467,38 +467,34 @@ pub fn tts_request_body(text: &str, voice: &str) -> Value {
     })
 }
 
-/// Optional PII redaction on `/v1/stt`. Empty `redact` and `show_redacted_text`
-/// false send nothing extra (the default).
+/// Optional PII redaction on `/v1/stt`. An empty `redact` sends nothing extra
+/// (the default). With redaction on, the returned `text` already carries the
+/// tags in place of the personal data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SttRedact {
     pub redact: Vec<String>,
-    pub show_redacted_text: bool,
 }
 
 impl SttRedact {
-    /// Meetings / voice toggle: group `pii` plus the redacted string in the body.
+    /// Meetings / voice toggle: group `pii`.
     pub fn pii() -> Self {
         Self {
             redact: vec!["pii".into()],
-            show_redacted_text: true,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.redact.is_empty() && !self.show_redacted_text
+        self.redact.is_empty()
     }
 }
 
-/// Prefer `redacted_text` when the server returned one, else `text`.
+/// The reply's `text`, trimmed; `None` when it is missing or blank.
 pub fn parse_stt_text(body: &Value) -> Option<String> {
-    let trimmed = |key: &str| {
-        body.get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-    };
-    trimmed("redacted_text").or_else(|| trimmed("text"))
+    body.get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
 }
 
 pub fn transcribe_route(has_key: bool, has_local: bool) -> TranscribeRoute {
@@ -551,9 +547,6 @@ pub fn stt_multipart(
             if !group.is_empty() {
                 stt_field(&mut out, boundary, "redact", group);
             }
-        }
-        if opts.show_redacted_text {
-            stt_field(&mut out, boundary, "show_redacted_text", "true");
         }
     }
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -690,11 +683,11 @@ mod tests {
         );
         assert_eq!(
             parse_stt_text(&serde_json::json!({
-                "text": "ssn 123-45-6789",
-                "redacted_text": "ssn [REDACTED]"
+                "text": "ssn [SSN_1]",
+                "redacted_text": "ssn 123-45-6789"
             }))
             .as_deref(),
-            Some("ssn [REDACTED]")
+            Some("ssn [SSN_1]")
         );
         assert_eq!(transcribe_route(true, false), TranscribeRoute::Xai);
         assert_eq!(transcribe_route(false, true), TranscribeRoute::Local);
@@ -748,15 +741,32 @@ mod tests {
             "{pii}"
         );
         assert!(pii.contains("name=\"redact\"\r\n\r\npii\r\n"));
-        assert!(pii.contains("name=\"show_redacted_text\"\r\n\r\ntrue\r\n"));
+        assert!(!pii.contains("show_redacted_text"), "{pii}");
         let pci = SttRedact {
             redact: vec!["pii".into(), "pci".into()],
-            show_redacted_text: false,
         };
         let both_bytes = stt_multipart(b"x", "a.wav", "z", Some(&pci));
         let both = String::from_utf8_lossy(&both_bytes);
         assert_eq!(both.matches("name=\"redact\"").count(), 2, "{both}");
         assert!(!both.contains("show_redacted_text"));
+    }
+
+    #[test]
+    fn pii_redaction_asks_for_the_tagged_text_only_and_reads_it() {
+        let batch = stt_multipart(b"RIFF", "voice.wav", "b", Some(&SttRedact::pii()));
+        let batch = String::from_utf8_lossy(&batch);
+        assert_eq!(batch.matches("name=\"redact\"\r\n\r\npii\r\n").count(), 1);
+        assert!(!batch.contains("show_redacted_text"), "{batch}");
+        let stream = crate::stt_stream::stt_stream_url_with(&[], Some(&SttRedact::pii()));
+        assert!(stream.ends_with("&format=true&redact=pii"), "{stream}");
+        let reply = serde_json::json!({
+            "text": "my name is [NAME_1]",
+            "redacted_text": "my name is Jane Doe"
+        });
+        assert_eq!(
+            parse_stt_text(&reply).as_deref(),
+            Some("my name is [NAME_1]")
+        );
     }
 
     #[test]

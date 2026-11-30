@@ -1,6 +1,9 @@
 //! Read-only Language Server Protocol tool (`lsp`): lazily spawns a configured
 //! language server per `(session, workspace, language)` and exposes
 //! `diagnostics`, `definition`, `references`, and `hover` with capped output.
+//! A language server runs code from the folder it opens (build scripts, proc
+//! macros, project plugins), so one only starts in a folder the person trusts
+//! in Hooks ([`crate::hooks::folder_trusted`]).
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,12 +24,19 @@ pub const OUTPUT_BYTES: usize = 40_000;
 const MAX_LOCATIONS: usize = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WARMUP_WINDOW: Duration = Duration::from_secs(20);
+/// How long an empty `publishDiagnostics` must stand, with no newer publish for
+/// the file, before a warm server's empty list counts as the answer: some
+/// servers publish a quick syntax pass before the type check
+/// (typescript-language-server does). Inside the [`WARMUP_WINDOW`] only a
+/// non-empty publish ends the wait early, since a cold server's first check
+/// (cargo check, tsserver's first pass) can land seconds after its empty pass.
+const EMPTY_PUBLISH_SETTLE: Duration = Duration::from_secs(1);
 
 pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Falls back to grep/repo_map if no server is installed.",
+        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Starts a server only in a folder the person trusts in Hooks; falls back to grep/repo_map otherwise or if no server is installed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -115,7 +125,8 @@ struct PoolKey {
 struct PendingMap {
     next_id: i64,
     responses: HashMap<i64, Value>,
-    diagnostics: HashMap<String, Vec<Value>>,
+    /// The latest `publishDiagnostics` per [`canonical_uri_key`], with when it came.
+    diagnostics: HashMap<String, (Instant, Vec<Value>)>,
     closed: bool,
 }
 
@@ -154,6 +165,12 @@ fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<LspClient>>> {
 fn missing_server_message(cmd: &str) -> String {
     format!(
         "No language server (`{cmd}`) is installed on PATH. Do not auto-install; fall back to `grep` and `repo_map`."
+    )
+}
+
+fn untrusted_folder_message(cmd: &str) -> String {
+    format!(
+        "Did not start `{cmd}`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
     )
 }
 
@@ -236,7 +253,13 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String>
 }
 
 impl LspClient {
-    fn spawn(bin: &Path, args: &[&str], workspace: &Path) -> Result<Arc<Self>, String> {
+    /// `started_at` is when the server counts as started for the [`WARMUP_WINDOW`].
+    fn spawn(
+        bin: &Path,
+        args: &[&str],
+        workspace: &Path,
+        started_at: Instant,
+    ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .current_dir(workspace)
@@ -266,7 +289,7 @@ impl LspClient {
             stdin: Mutex::new(stdin),
             state: SharedState::new(),
             opened: Mutex::new(HashMap::new()),
-            started_at: Instant::now(),
+            started_at,
         });
 
         let weak = Arc::downgrade(&client);
@@ -311,7 +334,9 @@ impl LspClient {
                                     .cloned()
                                     .unwrap_or_default();
                                 let mut inner = strong.state.inner.lock().unwrap();
-                                inner.diagnostics.insert(canonical_uri_key(uri), diags);
+                                inner
+                                    .diagnostics
+                                    .insert(canonical_uri_key(uri), (Instant::now(), diags));
                                 strong.state.cv.notify_all();
                             }
                         }
@@ -460,6 +485,12 @@ impl LspClient {
                 *prev = text.to_string();
                 let next_ver = *ver;
                 drop(opened);
+                self.state
+                    .inner
+                    .lock()
+                    .map_err(|_| "lsp state mutex poisoned".to_string())?
+                    .diagnostics
+                    .remove(&canonical_uri_key(uri));
                 self.send_notification(
                     "textDocument/didChange",
                     json!({
@@ -514,11 +545,45 @@ pub fn path_to_uri(path: &Path) -> String {
     if !s.starts_with('/') {
         s = format!("/{s}");
     }
-    format!("file://{s}")
+    format!("file://{}", percent_encode_path(&s))
+}
+
+/// Percent-encodes a `/`-separated path for a `file://` URI, keeping RFC 3986
+/// unreserved characters, `/` and `:` (as in a `C:` drive).
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes; a `%` without two hex digits after it stays as is.
+fn percent_decode(text: &str) -> String {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn canonical_uri_key(uri: &str) -> String {
-    let decoded = uri.replace("%3A", ":").replace("%3a", ":");
+    let decoded = percent_decode(uri);
     if cfg!(windows) {
         decoded.to_ascii_lowercase()
     } else {
@@ -527,12 +592,11 @@ fn canonical_uri_key(uri: &str) -> String {
 }
 
 fn uri_to_display(workspace: &Path, uri: &str) -> String {
-    let trimmed = uri
-        .strip_prefix("file:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri)
-        .replace("%3A", ":")
-        .replace("%3a", ":");
+    let trimmed = percent_decode(
+        uri.strip_prefix("file:///")
+            .or_else(|| uri.strip_prefix("file://"))
+            .unwrap_or(uri),
+    );
     let path = if (cfg!(windows) && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
         || !uri.starts_with("file:///")
     {
@@ -712,13 +776,14 @@ fn get_or_spawn(
         }
     }
     let arg_refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
-    let client = LspClient::spawn(bin, &arg_refs, workspace)?;
+    let client = LspClient::spawn(bin, &arg_refs, workspace, Instant::now())?;
     let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
     map.insert(key, Arc::clone(&client));
     Ok(client)
 }
 
-/// Shut down any language servers spawned for `session`.
+/// Shut down any language servers spawned for `session` and for its helper
+/// chats, whose sessions are `{session}/...`.
 pub fn shutdown_session(session: &str) {
     let removed: Vec<Arc<LspClient>> = {
         let Ok(mut map) = pool().lock() else {
@@ -726,7 +791,11 @@ pub fn shutdown_session(session: &str) {
         };
         let keys: Vec<PoolKey> = map
             .keys()
-            .filter(|k| k.session == session)
+            .filter(|k| {
+                k.session
+                    .strip_prefix(session)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
             .cloned()
             .collect();
         keys.into_iter().filter_map(|k| map.remove(&k)).collect()
@@ -784,6 +853,9 @@ pub(crate) fn run_with_resolver(
             "No language server configured for `{rel_path}`. Fall back to `grep` and `repo_map`."
         ));
     };
+    if !crate::hooks::folder_trusted(workspace) {
+        return ToolOutput::err(untrusted_folder_message(kind.command()));
+    }
     let Some((bin, extra_args)) = resolver(kind) else {
         return ToolOutput::err(missing_server_message(kind.command()));
     };
@@ -871,23 +943,34 @@ pub(crate) fn run_with_resolver(
             }
         }
         "diagnostics" => {
-            let pull_res = client.request(
-                "textDocument/diagnostic",
-                json!({ "textDocument": { "uri": uri } }),
-                Duration::from_secs(5),
-            );
-            let mut items = pull_res
+            let pulled = client
+                .request(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": uri } }),
+                    Duration::from_secs(5),
+                )
                 .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned());
+            let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
+            // A warm server that answered the pull gets no wait for a push,
+            // only a look at one it already sent. A cold server can answer an
+            // empty pull before its workspace has loaded.
+            let wait = if warm && pulled.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(12)
+            };
+            let mut items = pulled.unwrap_or_default();
             if items.is_empty() {
-                let deadline = Instant::now() + Duration::from_secs(12);
+                let deadline = Instant::now() + wait;
                 loop {
                     {
                         let inner = client.state.inner.lock().unwrap();
-                        if let Some(cached) = inner.diagnostics.get(&uri_key) {
-                            if !cached.is_empty() {
-                                items = cached.clone();
+                        if let Some((published_at, published)) = inner.diagnostics.get(&uri_key) {
+                            if !published.is_empty()
+                                || (warm && published_at.elapsed() >= EMPTY_PUBLISH_SETTLE)
+                            {
+                                items = published.clone();
                                 break;
                             }
                         }
@@ -912,7 +995,7 @@ pub(crate) fn run_with_resolver(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch_crate(tag: &str) -> PathBuf {
@@ -939,10 +1022,19 @@ mod tests {
         dir
     }
 
+    /// Pins this thread's config folder inside `workspace` and trusts `workspace`
+    /// there, as the person does in Hooks.
+    fn trust(workspace: &Path) -> crate::perm::ConfigGuard {
+        let config = crate::perm::ConfigGuard::set(workspace.join(".grokhub-config"));
+        crate::hooks::set_folder_trust(workspace, true).unwrap();
+        config
+    }
+
     #[test]
     fn missing_server_returns_fallback_message_and_lsp_is_readonly() {
         assert!(crate::gate::is_readonly(NAME));
         let dir = scratch_crate("missing");
+        let _config = trust(&dir);
         let out = run_with_resolver(
             &dir,
             Some("lsp-missing-test"),
@@ -995,12 +1087,412 @@ mod tests {
         })
     }
 
+    /// A stand-in push-only language server. It appends its pid to the file named
+    /// by its first argument when it starts, answers `initialize`, `hover`,
+    /// `definition` and `shutdown`. 0.3 s after each open or change (4 s with a
+    /// `slow-check` argument, like a first cargo check) it publishes the file's
+    /// diagnostics: one error for text containing `not_an_int`, none otherwise.
+    /// It refuses pull diagnostics; with a `pull` argument it answers them with
+    /// the same list instead and never publishes. With a `syntax-pass` argument it also
+    /// publishes an empty syntax pass at once, as typescript-language-server
+    /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
+    const STUB_SERVER: &str = r#"import json, os, sys, threading
+from urllib.parse import quote, unquote, urlparse
+
+with open(sys.argv[1], "a") as started:
+    started.write(f"{os.getpid()}\n")
+syntax_pass = "syntax-pass" in sys.argv[2:]
+check_delay = 4.0 if "slow-check" in sys.argv[2:] else 0.3
+pull = "pull" in sys.argv[2:]
+texts = {}
+out_lock = threading.Lock()
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        key, _, value = line.decode().partition(":")
+        if key.strip().lower() == "content-length":
+            length = int(value.strip())
+    return json.loads(sys.stdin.buffer.read(length))
+
+def send(obj):
+    data = json.dumps(obj).encode()
+    with out_lock:
+        sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+        sys.stdout.buffer.flush()
+
+def server_uri(uri):
+    return "file://" + quote(unquote(urlparse(uri).path))
+
+def publication(uri, diagnostics):
+    return {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {"uri": server_uri(uri), "diagnostics": diagnostics}}
+
+def diagnostics_for(text):
+    if "not_an_int" not in text:
+        return []
+    return [{
+        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
+        "severity": 1,
+        "message": "mismatched types: expected `i32`, found `&str`",
+    }]
+
+def publish(uri, text):
+    texts[uri] = text
+    if pull:
+        return
+    if syntax_pass:
+        send(publication(uri, []))
+    later = publication(uri, diagnostics_for(text))
+    threading.Timer(check_delay, send, args=(later,)).start()
+
+while True:
+    msg = read_msg()
+    if msg is None or msg.get("method") == "exit":
+        break
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "textDocument/didOpen":
+        publish(params["textDocument"]["uri"], params["textDocument"]["text"])
+    elif method == "textDocument/didChange":
+        publish(params["textDocument"]["uri"], params["contentChanges"][-1]["text"])
+    if "id" not in msg:
+        continue
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": None}
+    if method == "initialize":
+        reply["result"] = {"capabilities": {"hoverProvider": True, "definitionProvider": True}}
+    elif method == "textDocument/hover":
+        reply["result"] = {"contents": "stub hover"}
+    elif method == "textDocument/definition":
+        reply["result"] = [{
+            "uri": server_uri(params["textDocument"]["uri"]),
+            "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 20}},
+        }]
+    elif method == "textDocument/diagnostic" and pull:
+        text = texts.get(params["textDocument"]["uri"], "")
+        reply["result"] = {"kind": "full", "items": diagnostics_for(text)}
+    elif method == "textDocument/diagnostic":
+        del reply["result"]
+        reply["error"] = {"code": -32601, "message": "unhandled method"}
+    send(reply)
+"#;
+
+    /// A workspace with `src/lib.rs`, its own config folder (pinned for this
+    /// thread, nothing trusted yet) and [`STUB_SERVER`] standing in for the
+    /// installed language server.
+    pub(crate) struct StubServer {
+        root: PathBuf,
+        pub(crate) workspace: PathBuf,
+        python: PathBuf,
+        script: PathBuf,
+        started: PathBuf,
+        _config: crate::perm::ConfigGuard,
+    }
+
+    impl StubServer {
+        /// `None` when no runnable Python is on PATH.
+        pub(crate) fn new(tag: &str, workspace_name: &str) -> Option<Self> {
+            let python = runnable_python()?;
+            let root = std::env::temp_dir().join(format!(
+                "grokhub-lsp-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let workspace = root.join(workspace_name);
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src/lib.rs"), "pub fn compute_magic() {}\n").unwrap();
+            let script = root.join("stub_server.py");
+            fs::write(&script, STUB_SERVER).unwrap();
+            let _config = crate::perm::ConfigGuard::set(root.join("config"));
+            Some(Self {
+                started: root.join("started"),
+                root,
+                workspace,
+                python,
+                script,
+                _config,
+            })
+        }
+
+        pub(crate) fn resolver(
+            &self,
+        ) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + '_ {
+            self.resolver_with(&[])
+        }
+
+        fn resolver_with<'a>(
+            &'a self,
+            flags: &'a [&str],
+        ) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + 'a {
+            move |_| {
+                let mut args = vec![
+                    "-u".to_string(),
+                    self.script.to_string_lossy().into_owned(),
+                    self.started.to_string_lossy().into_owned(),
+                ];
+                args.extend(flags.iter().map(|flag| flag.to_string()));
+                Some((self.python.clone(), args))
+            }
+        }
+
+        /// How many times the server process has started.
+        fn starts(&self) -> usize {
+            fs::read_to_string(&self.started)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Whether a language server is running for exactly `session`.
+    pub(crate) fn has_server(session: &str) -> bool {
+        pool()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.session == session)
+    }
+
+    /// Starts the stub for `session` as a server that has run past the
+    /// [`WARMUP_WINDOW`].
+    fn start_warm(stub: &StubServer, session: &str, flags: &[&str]) {
+        let (bin, args) = stub.resolver_with(flags)(ServerKind::Rust).unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started_at = Instant::now().checked_sub(WARMUP_WINDOW).unwrap();
+        let client = LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
+        let key = PoolKey {
+            session: session.to_string(),
+            workspace: strip_verbatim(&stub.workspace),
+            kind: ServerKind::Rust,
+        };
+        pool().lock().unwrap().insert(key, client);
+    }
+
+    #[test]
+    fn untrusted_folder_starts_no_language_server_until_trusted() {
+        let Some(stub) = StubServer::new("trust", "ws") else {
+            return;
+        };
+        let session = format!("lsp-trust-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+
+        let untrusted =
+            run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        assert!(untrusted.failed, "{}", untrusted.text);
+        assert_eq!(
+            untrusted.text,
+            "Did not start `rust-analyzer`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
+        );
+        assert_eq!(stub.starts(), 0, "a server started in an untrusted folder");
+
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let trusted = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        shutdown_session(&session);
+        assert!(!trusted.failed, "{}", trusted.text);
+        assert_eq!(trusted.text, "stub hover");
+        assert_eq!(stub.starts(), 1);
+    }
+
+    #[test]
+    fn shutting_down_a_chat_stops_its_helper_servers_and_no_other_chat() {
+        let Some(stub) = StubServer::new("helpers", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let chat = format!("lsp-chat-{}", std::process::id());
+        let helper = format!("{chat}/agent-1");
+        let other_chat = format!("{chat}2");
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        for session in [&chat, &helper, &other_chat] {
+            let out = run_with_resolver(&stub.workspace, Some(session), &hover, &stub.resolver());
+            assert_eq!(out.text, "stub hover");
+        }
+        let server_of = |session: &str| {
+            pool()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.session == session)
+                .map(|(_, client)| Arc::clone(client))
+                .unwrap()
+        };
+        let servers = [server_of(&chat), server_of(&helper), server_of(&other_chat)];
+
+        shutdown_session(&chat);
+        let exited: Vec<bool> = servers
+            .iter()
+            .map(|server| server.child.lock().unwrap().try_wait().unwrap().is_some())
+            .collect();
+        shutdown_session(&other_chat);
+        assert_eq!(stub.starts(), 3);
+        assert_eq!(exited, [true, true, false]);
+    }
+
+    #[test]
+    fn workspace_path_with_space_keeps_diagnostics_and_relative_locations() {
+        let Some(stub) = StubServer::new("uri", "lsp space é") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let session = format!("lsp-uri-{}", std::process::id());
+        let ask = |args: Value| {
+            run_with_resolver(&stub.workspace, Some(&session), &args, &stub.resolver()).text
+        };
+        let definition = ask(json!({
+            "operation": "definition", "path": "src/lib.rs", "line": 1, "column": 8
+        }));
+        let diagnostics = ask(json!({ "operation": "diagnostics", "path": "src/lib.rs" }));
+        shutdown_session(&session);
+
+        assert_eq!(definition, "src/lib.rs:1:8");
+        assert_eq!(diagnostics, BROKEN_LIB_ERROR);
+        assert!(path_to_uri(&stub.workspace.join("src/lib.rs"))
+            .ends_with("/lsp%20space%20%C3%A9/src/lib.rs"));
+    }
+
+    const BROKEN_LIB: &str = "pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n";
+    const BROKEN_LIB_ERROR: &str =
+        "src/lib.rs:2:5 [error] mismatched types: expected `i32`, found `&str`";
+
+    #[test]
+    fn clean_file_diagnostics_answer_from_an_empty_publish_without_the_full_wait() {
+        let Some(stub) = StubServer::new("clean", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let session = format!("lsp-clean-{}", std::process::id());
+        start_warm(&stub, &session, &[]);
+        let diagnostics = json!({ "operation": "diagnostics", "path": "src/lib.rs" });
+        let ask = || {
+            let started = Instant::now();
+            let out = run_with_resolver(
+                &stub.workspace,
+                Some(&session),
+                &diagnostics,
+                &stub.resolver(),
+            );
+            (out.text, started.elapsed())
+        };
+        let (clean, clean_took) = ask();
+        let (unchanged, unchanged_took) = ask();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let (broken, _) = ask();
+        shutdown_session(&session);
+
+        assert_eq!(clean, "No diagnostics for src/lib.rs.");
+        assert!(clean_took < Duration::from_secs(6), "took {clean_took:?}");
+        assert_eq!(unchanged, "No diagnostics for src/lib.rs.");
+        assert!(
+            unchanged_took < Duration::from_secs(1),
+            "took {unchanged_took:?}"
+        );
+        assert_eq!(broken, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn an_error_published_after_an_empty_syntax_pass_is_reported() {
+        let Some(stub) = StubServer::new("passes", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let session = format!("lsp-passes-{}", std::process::id());
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "diagnostics", "path": "src/lib.rs" }),
+            &stub.resolver_with(&["syntax-pass"]),
+        );
+        shutdown_session(&session);
+        assert_eq!(out.text, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn a_warm_pull_server_answers_a_clean_file_without_waiting_for_a_push() {
+        let Some(stub) = StubServer::new("pull", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let session = format!("lsp-pull-{}", std::process::id());
+        start_warm(&stub, &session, &["pull"]);
+        let diagnostics = json!({ "operation": "diagnostics", "path": "src/lib.rs" });
+        let ask = || {
+            let started = Instant::now();
+            let out = run_with_resolver(
+                &stub.workspace,
+                Some(&session),
+                &diagnostics,
+                &stub.resolver_with(&["pull"]),
+            );
+            (out.text, started.elapsed())
+        };
+        let (clean, clean_took) = ask();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let (broken, _) = ask();
+        shutdown_session(&session);
+
+        assert_eq!(clean, "No diagnostics for src/lib.rs.");
+        assert!(clean_took < Duration::from_secs(3), "took {clean_took:?}");
+        assert_eq!(broken, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn a_cold_server_reports_an_error_published_seconds_after_an_empty_pass() {
+        let Some(stub) = StubServer::new("slow", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let session = format!("lsp-slow-{}", std::process::id());
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "diagnostics", "path": "src/lib.rs" }),
+            &stub.resolver_with(&["syntax-pass", "slow-check"]),
+        );
+        shutdown_session(&session);
+        assert_eq!(out.text, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn file_uri_escapes_encode_and_decode_literally() {
+        assert_eq!(
+            percent_encode_path("/C:/Users/user/My Projects/é.rs"),
+            "/C:/Users/user/My%20Projects/%C3%A9.rs"
+        );
+        assert_eq!(
+            canonical_uri_key("file:///C%3A/Users/user/My%20Projects/%C3%A9.rs"),
+            if cfg!(windows) {
+                "file:///c:/users/user/my projects/é.rs"
+            } else {
+                "file:///C:/Users/user/My Projects/é.rs"
+            }
+        );
+        assert_eq!(percent_decode("100% %zz %+1 %2"), "100% %zz %+1 %2");
+    }
+
     #[test]
     fn fixture_crate_definition_and_diagnostics_via_stdio_lsp_process() {
         let Some(python) = runnable_python() else {
             return;
         };
         let dir = scratch_crate("stdio");
+        let _config = trust(&dir);
         let server_py = dir.join("mock_lsp.py");
         fs::write(
             &server_py,
@@ -1119,6 +1611,7 @@ while True:
             return;
         }
         let dir = scratch_crate("ra");
+        let _config = trust(&dir);
         let session = format!("lsp-ra-{}", std::process::id());
 
         let def = run(

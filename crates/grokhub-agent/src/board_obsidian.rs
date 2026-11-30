@@ -6,7 +6,7 @@
 //! implementations; this module does not speak to them.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -127,7 +127,13 @@ impl BoardProvider for ObsidianBoard {
         if !armed {
             return Ok(ClaimProof { confirmed: false });
         }
-        let doc = parse_doc(&read_text(&path)?)?;
+        let doc = match read_text(&path).and_then(|text| parse_doc(&text)) {
+            Ok(doc) => doc,
+            Err(err) => {
+                let _ = undo_claim(&path, card, &token);
+                return Err(err);
+            }
+        };
         let Some(found) = find_card(&doc, &card.id) else {
             return Ok(ClaimProof { confirmed: false });
         };
@@ -194,6 +200,21 @@ impl BoardProvider for ObsidianBoard {
     }
 }
 
+/// Take back a claim that stamped `token`: drop the lock and move the card to
+/// its listed lane. A card that holds another claim's lock is left as it is.
+fn undo_claim(path: &Path, card: &BoardCard, token: &str) -> Result<(), String> {
+    with_board(path, |doc| {
+        let ours = find_card(doc, &card.id).and_then(|found| found.lock);
+        if ours.as_deref() != Some(token) {
+            return Ok(());
+        }
+        map_card(doc, &card.id, |lines| {
+            lines[0] = strip_lock(&lines[0]);
+            Ok(Some(card.status.clone()).filter(|status| !status.is_empty()))
+        })
+    })
+}
+
 /// Absolute path of one Obsidian kanban markdown file.
 pub fn require_board(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
@@ -249,14 +270,59 @@ fn with_board<T>(
     edit: impl FnOnce(&mut Doc) -> Result<T, String>,
 ) -> Result<T, String> {
     let _guard = acquire_guard(path)?;
-    let text = read_text(path)?;
+    let raw = read_raw(path)?;
+    let text = to_lf(&raw);
     let mut doc = parse_doc(&text)?;
     let value = edit(&mut doc)?;
     let rendered = render(&doc);
     if rendered != text {
-        grokhub_core::work_file::write_private_atomic(path, rendered.as_bytes())?;
+        let rendered = if raw.contains("\r\n") {
+            rendered.replace('\n', "\r\n")
+        } else {
+            rendered
+        };
+        write_note(path, &rendered)?;
     }
     Ok(value)
+}
+
+/// Replace the note in one rename. The new file keeps the note's permissions
+/// and, on Windows, takes the folder's inherited access, as an editor's save
+/// would. It is not made private to this user.
+fn write_note(path: &Path, text: &str) -> Result<(), String> {
+    let permissions = fs::metadata(path)
+        .map_err(|err| err.to_string())?
+        .permissions();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.grokhub-{}.tmp", next_token()));
+    let written = write_then_rename(&tmp, path, text, permissions);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(|err| err.to_string())
+}
+
+fn write_then_rename(
+    tmp: &Path,
+    path: &Path,
+    text: &str,
+    permissions: fs::Permissions,
+) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::set_permissions(tmp, permissions)?;
+    // Windows refuses a replace while another reader holds the file for a moment.
+    let mut renamed = fs::rename(tmp, path);
+    for _ in 0..5 {
+        if renamed.is_ok() || !cfg!(windows) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        renamed = fs::rename(tmp, path);
+    }
+    renamed
 }
 
 fn acquire_guard(board: &Path) -> Result<Guard, String> {
@@ -299,11 +365,19 @@ fn guard_stale(path: &Path) -> bool {
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
+    Ok(to_lf(&read_raw(path)?))
+}
+
+fn read_raw(path: &Path) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
     if text.len() > READ_CAP {
         return Err("That Obsidian board is too large.".into());
     }
-    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+    Ok(text)
+}
+
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn parse_doc(text: &str) -> Result<Doc, String> {
@@ -1075,6 +1149,199 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, "Code.md");
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claim_keeps_the_note_line_endings_and_permissions() {
+        let (root, board) = vault("crlf");
+        fs::write(&board, FIXTURE.replace('\n', "\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&board, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let config = project(&board);
+        let card = ObsidianBoard.list_mine(&config).unwrap().remove(0);
+        assert!(ObsidianBoard.claim(&config, &card).unwrap().confirmed);
+        let text = fs::read_to_string(&board).unwrap();
+        assert!(text.contains("\r\n"));
+        assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
+        let lf = text.replace("\r\n", "\n");
+        assert_eq!(
+            cards_in(&lf, "Ready"),
+            vec!["- [ ] Other card #Cursor ^card-other".to_string()]
+        );
+        assert!(
+            cards_in(&lf, "In Progress")[0].starts_with("- [ ] Mine card #Code %%grokhub-lock:")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&board).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_same_block_id_on_two_boards_starts_both_cards() {
+        let (root, board_a) = vault("same-id");
+        let board_b = root.join("other").join("Code.md");
+        fs::create_dir_all(board_b.parent().unwrap()).unwrap();
+        fs::write(&board_b, FIXTURE).unwrap();
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        grokhub_core::board_watch::save_config(
+            &config,
+            &grokhub_core::board_watch::WatchConfig {
+                enabled: true,
+                poll_ms: 60_000,
+                projects: vec![
+                    ProjectBoard::obsidian("proj-a", board_a.to_string_lossy().as_ref(), "Code"),
+                    ProjectBoard::obsidian("proj-b", board_b.to_string_lossy().as_ref(), "Code"),
+                ],
+            },
+        )
+        .unwrap();
+        let mut registry = grokhub_core::board_watch::Registry::new();
+        registry.insert(Arc::new(ObsidianBoard::live()));
+        let mut started = Vec::new();
+        for n in 0..2 {
+            let now = grokhub_core::now_ms() + n * 120_000;
+            grokhub_core::board_watch::tick(&config, &registry, now, 7, &mut |order| {
+                started.push(format!("{} {}", order.project_id, order.card_id));
+                Ok(format!("session-{}", order.project_id))
+            });
+        }
+        assert_eq!(
+            started,
+            vec![
+                "proj-a card-mine".to_string(),
+                "proj-b card-mine".to_string()
+            ]
+        );
+        for board in [&board_a, &board_b] {
+            assert_eq!(
+                cards_in(&fs::read_to_string(board).unwrap(), "Ready"),
+                vec!["- [ ] Other card #Cursor ^card-other".to_string()]
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The vault as this watcher saw it on its last read, before another
+    /// watcher claimed the card. That watcher still holds the board's claim
+    /// file while this one tries to claim.
+    struct Racing {
+        listed: Vec<BoardCard>,
+        guard: PathBuf,
+    }
+
+    impl BoardProvider for Racing {
+        fn id(&self) -> &str {
+            "obsidian"
+        }
+        fn list_mine(&self, _config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            Ok(self.listed.clone())
+        }
+        fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
+            fs::write(&self.guard, b"held").unwrap();
+            let claimed = ObsidianBoard.claim(config, card);
+            fs::remove_file(&self.guard).unwrap();
+            claimed
+        }
+        fn write_status(
+            &self,
+            config: &ProjectBoard,
+            card: &BoardCard,
+            state: &BoardState,
+            pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            ObsidianBoard.write_status(config, card, state, pr_url)
+        }
+        fn release(&self, config: &ProjectBoard, card: &BoardCard) -> Result<(), String> {
+            ObsidianBoard.release(config, card)
+        }
+    }
+
+    #[test]
+    fn undoing_a_claim_moves_back_only_a_card_that_holds_its_lock() {
+        let (root, board) = vault("undo");
+        let config = project(&board);
+        let card = ObsidianBoard.list_mine(&config).unwrap().remove(0);
+        assert!(ObsidianBoard.claim(&config, &card).unwrap().confirmed);
+        let held = fs::read_to_string(&board).unwrap();
+        let token = lock_token(&cards_in(&held, "In Progress")[0]).unwrap();
+
+        undo_claim(&board, &card, "another-watcher").unwrap();
+        assert_eq!(fs::read_to_string(&board).unwrap(), held);
+
+        undo_claim(&board, &card, &token).unwrap();
+        let text = fs::read_to_string(&board).unwrap();
+        assert_eq!(
+            cards_in(&text, "Ready"),
+            vec![
+                "- [ ] Other card #Cursor ^card-other".to_string(),
+                "- [ ] Mine card #Code ^card-mine".to_string(),
+            ]
+        );
+        assert!(cards_in(&text, "In Progress").is_empty());
+        assert!(!text.contains(LOCK_MARK));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claim_that_finds_the_board_busy_keeps_the_other_watchers_lock() {
+        let (root, board) = vault("busy");
+        let config = project(&board);
+        let listed = ObsidianBoard.list_mine(&config).unwrap();
+        assert!(ObsidianBoard.claim(&config, &listed[0]).unwrap().confirmed);
+        let won = cards_in(&fs::read_to_string(&board).unwrap(), "In Progress");
+        assert_eq!(won.len(), 1);
+        assert!(won[0].starts_with("- [ ] Mine card #Code %%grokhub-lock:"));
+        let watch = root.join("config");
+        fs::create_dir_all(&watch).unwrap();
+        grokhub_core::board_watch::save_config(
+            &watch,
+            &grokhub_core::board_watch::WatchConfig {
+                enabled: true,
+                poll_ms: 60_000,
+                projects: vec![config.clone()],
+            },
+        )
+        .unwrap();
+        let mut registry = grokhub_core::board_watch::Registry::new();
+        registry.insert(Arc::new(Racing {
+            listed,
+            guard: guard_path(&board),
+        }));
+        let seen = grokhub_core::board_watch::tick(
+            &watch,
+            &registry,
+            grokhub_core::now_ms(),
+            7,
+            &mut |_| panic!("started a card another watcher holds"),
+        );
+        assert_eq!(seen.errors, vec!["Obsidian board is busy.".to_string()]);
+        let text = fs::read_to_string(&board).unwrap();
+        assert_eq!(cards_in(&text, "In Progress"), won);
+        assert_eq!(
+            cards_in(&text, "Ready"),
+            vec!["- [ ] Other card #Cursor ^card-other".to_string()]
+        );
+        let log: Vec<(String, String, String)> = grokhub_core::board_watch::activities(&watch)
+            .into_iter()
+            .map(|row| (row.kind, row.card_id, row.detail))
+            .collect();
+        assert_eq!(
+            log,
+            vec![(
+                "error".to_string(),
+                "card-mine".to_string(),
+                "Obsidian board is busy.".to_string()
+            )]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

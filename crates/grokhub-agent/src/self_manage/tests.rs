@@ -792,6 +792,7 @@ fn seed_board(root: &Path) -> (String, String, String) {
             .map(|i| WorkStep {
                 text: format!("{i} {long}"),
                 status: StepStatus::Planned,
+                ..Default::default()
             })
             .collect();
         c.checkpoint = Some(Checkpoint {

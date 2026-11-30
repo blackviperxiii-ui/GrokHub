@@ -1,0 +1,34 @@
+# Loadout workflow: clear a game's shader cache and check the frame rate after.
+#
+# A step is Done only when its check passes; the result is kept as proof.
+# Clearing the cache deletes files, so it asks you first every time. A gate
+# can never skip an approval.
+
+id = "shader-cache-clear"
+name = "Shader cache clear"
+summary = "Clear the game's shader cache, launch it so the cache rebuilds, then check the frame rate holds up."
+vars = ["clear_cache", "launch", "fps_check"]
+
+[retry]
+max = 2
+backoff_s = 60
+
+[[step]]
+name = "Clear the cache"
+done_when = "The shader cache folder is empty."
+gate = { kind = "command", run = "{clear_cache}", risky = true }
+
+[[step]]
+name = "Rebuild"
+done_when = "The game starts and is still running after 120 seconds, so the cache is rebuilt."
+gate = { kind = "command", run = "{launch}", stays_up_s = 120 }
+
+[[step]]
+name = "FPS check"
+done_when = "The frame-rate check ran and printed its average."
+gate = { kind = "command", run = "{fps_check}", expect = "(?i)fps" }
+
+[[step]]
+name = "Done"
+done_when = "The game plays without stutter."
+gate = { kind = "human", ask = "Does the game play smoothly now?" }

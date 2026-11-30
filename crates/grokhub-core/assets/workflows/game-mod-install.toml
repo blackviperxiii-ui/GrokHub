@@ -1,0 +1,34 @@
+# Loadout workflow: install a game mod and prove the game still starts.
+#
+# A step is Done only when its check passes; the result is kept as proof.
+# A failed check sends the step back with the reason, and after `retry.max`
+# failed checks the card is Blocked. A gate can never skip an approval.
+
+id = "game-mod-install"
+name = "Game mod install"
+summary = "Back up the game's mod folder, install the mod, then launch the game and check it stays up."
+vars = ["backup", "mod_file", "launch"]
+
+[retry]
+max = 3
+backoff_s = 30
+
+[[step]]
+name = "Back up"
+done_when = "A copy of the mod folder is saved."
+gate = { kind = "file_exists", path = "{backup}" }
+
+[[step]]
+name = "Install"
+done_when = "The mod's files are in the game's mod folder."
+gate = { kind = "file_exists", path = "{mod_file}" }
+
+[[step]]
+name = "Launch"
+done_when = "The game starts and is still running after 60 seconds."
+gate = { kind = "command", run = "{launch}", stays_up_s = 60 }
+
+[[step]]
+name = "Done"
+done_when = "You played long enough to see the mod working."
+gate = { kind = "human", ask = "Does the mod work in game?" }
