@@ -1820,14 +1820,9 @@ fn run_turn(
                     }
                 }
                 // A steer sent while the lint and tests ran goes to the next
-                // model call; past here the turn ends and it would be dropped.
-                let late = input.steer.drain();
-                if !late.is_empty() {
-                    for note in late {
-                        note_steer(input, &note);
-                        repeats.clear();
-                        history.push(user_message(&note, None));
-                    }
+                // model call, before the end checks below read a reply it may
+                // change.
+                if take_steers(input, history, &mut repeats) {
                     continue;
                 }
                 // Item 24: the reply's totals, test counts, claimed commits,
@@ -2012,15 +2007,12 @@ fn run_turn(
                         history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
                         continue;
                     }
-                    finalize_grounding(
-                        &last_assistant,
-                        input.workspace,
-                        heavy_skill_active,
-                        &read_ledger,
-                        history,
-                        on_event,
-                    );
-                    return finish(input, StopReason::EndTurn, usage, compacted_once, false);
+                }
+                // A steer sent during the end checks (the close check's model
+                // call, the Stop hook) also goes on: once the turn ends, a
+                // queued steer is handed back unsent.
+                if take_steers(input, history, &mut repeats) {
+                    continue;
                 }
                 finalize_grounding(
                     &last_assistant,
@@ -2030,7 +2022,13 @@ fn run_turn(
                     history,
                     on_event,
                 );
-                return finish(input, StopReason::EndTurn, usage, compacted_once, true);
+                return finish(
+                    input,
+                    StopReason::EndTurn,
+                    usage,
+                    compacted_once,
+                    stop_hook_active,
+                );
             }
             for note in notes {
                 note_steer(input, &note);
@@ -2802,6 +2800,19 @@ fn takes_text_edits(input: &LoopIn<'_>) -> bool {
     let (reg, profiles) = crate::route::live::snapshot(&crate::perm::app_config_dir());
     crate::route::policy::effective_tool_adapter(&model, reg.get(&model), profiles.get(&model))
         == "text"
+}
+
+/// Moves the queued steers into the history as the person's messages. True
+/// when there was one, so the loop goes on to a model call.
+fn take_steers(input: &LoopIn<'_>, history: &mut Vec<InputItem>, repeats: &mut Repeats) -> bool {
+    let notes = input.steer.drain();
+    for note in &notes {
+        note_steer(input, note);
+        // The person's word may change what a call finds.
+        repeats.clear();
+        history.push(user_message(note, None));
+    }
+    !notes.is_empty()
 }
 
 /// A steer is the person's own words mid-run, so the Auto judge keeps it as an ask.
@@ -13975,6 +13986,100 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let steered = InputItem::Message {
             role: "user".into(),
             content: vec![ContentPart::InputText("also rename n to answer".into())],
+        };
+        assert!(seen[2].contains(&steered), "{:?}", seen[2]);
+        assert!(steer.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steer_sent_during_the_close_check_reaches_the_next_model_call() {
+        struct SteerOnJudge<'a> {
+            inner: &'a Script,
+            steer: SteerQueue,
+        }
+        impl ModelClient for SteerOnJudge<'_> {
+            fn stream(
+                &self,
+                req: &ResponsesRequest,
+                cancel: &CancelToken,
+                sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<crate::TurnOutput, ClientError> {
+                let judge = matches!(
+                    req.input.first(),
+                    Some(InputItem::Message { content, .. })
+                        if content.first()
+                            == Some(&ContentPart::InputText(crate::close_check::CLOSE_SYSTEM.into()))
+                );
+                if judge {
+                    self.steer.push("also rename the page");
+                }
+                self.inner.stream(req, cancel, sink)
+            }
+        }
+        let dir = workspace("close-steer");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&config);
+        let conv = format!("close-steer-{}", std::process::id());
+        grokhub_core::save_intentions(
+            &config,
+            &conv,
+            &grokhub_core::Intentions {
+                items: vec![grokhub_core::Intention {
+                    id: "docs".into(),
+                    text: "outline the docs page".into(),
+                    status: grokhub_core::IntentionStatus::Open,
+                }],
+            },
+        )
+        .unwrap();
+        let script = scripted(vec![
+            turn("Here is the outline.", Vec::new()),
+            turn(
+                r#"{"need_met":true,"open":[],"next_steps":[],"status_updates":[{"id":"docs","status":"done"}]}"#,
+                Vec::new(),
+            ),
+            turn("Renamed it too.", Vec::new()),
+        ]);
+        let steer = SteerQueue::new();
+        let client = SteerOnJudge {
+            inner: &script,
+            steer: steer.clone(),
+        };
+        let cancel = CancelToken::new();
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: &conv,
+            max_turns: 0,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: Gate::phase_readonly(),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let out = run_loop(&input, &mut history, "outline the docs page", None, &mut |_| {});
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = script.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let steered = InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("also rename the page".into())],
         };
         assert!(seen[2].contains(&steered), "{:?}", seen[2]);
         assert!(steer.is_empty());
