@@ -179,6 +179,33 @@ describe("BoardWatchPanel", () => {
     expect(items[5].querySelector("time")).toHaveAttribute("dateTime", "2023-11-14T22:13:20.000Z");
   });
 
+  it("shows two watcher errors from the same poll as two lines", async () => {
+    const warnings: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    });
+    api.boardWatchView.mockResolvedValue(
+      view({
+        enabled: true,
+        boardId: BOARD,
+        mine: "Code",
+        activities: [
+          row("error", "Notion connector is not connected", AT, "", ""),
+          row("error", "Save a GitHub token first.", AT, "", ""),
+        ],
+      }),
+    );
+    render(<BoardWatchPanel />);
+    await screen.findByText("Save a GitHub token first.");
+    spy.mockRestore();
+    const items = screen.getAllByRole("listitem");
+    expect(items.map((item) => item.querySelectorAll("span")[1]?.textContent)).toEqual([
+      "Save a GitHub token first.",
+      "Notion connector is not connected",
+    ]);
+    expect(warnings.filter((line) => line.includes("same key"))).toEqual([]);
+  });
+
   it("saves a GitHub project when mine is an assignee or a label", async () => {
     api.boardWatchView.mockResolvedValue(view({ providers: ["notion", "github"] }));
     api.boardWatchBoards.mockResolvedValue([{ id: "project:acme/4", title: "Widget lane" }]);

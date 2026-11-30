@@ -201,13 +201,14 @@ fn save(config_dir: &Path, store: &MeetingsStore) -> Result<(), String> {
     std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
 }
 
-/// STT PII redaction from Meetings settings. `None` when the toggle is off.
+/// STT PII redaction from Meetings settings. `None` when the toggle is off or
+/// there is no store yet; a store that cannot be read keeps redaction on.
 pub fn redact_opts(config_dir: &Path) -> Option<SttRedact> {
     let _g = store();
-    load_unlocked(config_dir)
-        .ok()
-        .filter(|d| d.consent.redact_pii)
-        .map(|_| SttRedact::pii())
+    match load_unlocked(config_dir) {
+        Ok(data) => data.consent.redact_pii.then(SttRedact::pii),
+        Err(_) => Some(SttRedact::pii()),
+    }
 }
 
 /// Load the Meetings page. `query` is the current search box (may be blank).
@@ -348,6 +349,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Join") || err.contains("join"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redaction_stays_on_when_the_store_cannot_be_read() {
+        let root = temp_config("redact-closed");
+        assert_eq!(redact_opts(&root), None);
+
+        act(&root, Act::SetRedactPii { on: true }, "").unwrap();
+        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
+        std::fs::File::options()
+            .write(true)
+            .open(path(&root))
+            .unwrap()
+            .set_len(STORE_CAP + 1)
+            .unwrap();
+        assert_eq!(
+            load(&root, "").unwrap_err(),
+            "meetings.json is too large to be meetings."
+        );
+        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
+
+        std::fs::write(path(&root), "{\"consent\": ").unwrap();
+        assert!(load(&root, "").is_err());
+        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

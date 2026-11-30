@@ -20,7 +20,7 @@ pub const STATE_FILE: &str = "board-watch-state.json";
 pub const LEASE_DIR: &str = "board-watch-leases";
 /// Default poll. A configured `poll_ms` replaces it.
 pub const DEFAULT_POLL_MS: u64 = 5 * 60 * 1000;
-/// Backoff stops growing here.
+/// Backoff stops growing here, or at the poll when the poll is longer.
 pub const MAX_BACKOFF_MS: u64 = 30 * 60 * 1000;
 pub const LOG_CAP: usize = 200;
 
@@ -193,6 +193,8 @@ pub struct ClaimProof {
 pub struct StartOrder {
     pub project_id: String,
     pub card_id: String,
+    /// [`card_key`] of the card. The host keys the card's session on it.
+    pub card_key: String,
     pub title: String,
     pub url: String,
     pub permission: StartPermission,
@@ -206,10 +208,11 @@ pub enum StartPermission {
 }
 
 impl StartOrder {
-    pub fn new(project_id: &str, card: &BoardCard) -> Self {
+    pub fn new(project: &ProjectBoard, card: &BoardCard) -> Self {
         Self {
-            project_id: project_id.to_string(),
+            project_id: project.project_id.clone(),
             card_id: card.id.clone(),
+            card_key: card_key(project, &card.id),
             title: card.title.clone(),
             url: card.url.clone(),
             permission: StartPermission::Ask,
@@ -226,6 +229,11 @@ impl StartOrder {
 pub trait BoardProvider: Send + Sync {
     fn id(&self) -> &str;
     fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String>;
+    /// Write In Progress on the card, then read it back. An `Err` leaves no
+    /// claim of this call on the board: when the write landed and the read
+    /// back failed, the provider puts the listed status back itself. The
+    /// watcher does not release the card on the board after an `Err`, since
+    /// the error can come before the write while another watcher holds it.
     fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String>;
     fn write_status(
         &self,
@@ -367,6 +375,10 @@ fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: i
     note_url(state, at_ms, kind, card_id, "", detail);
 }
 
+/// A line that repeats an earlier line for its card (same kind and detail)
+/// moves to the end with the new time, so a skip, or a claim and its error,
+/// logged on every poll keeps one line each and does not push older events
+/// out of the log.
 fn note_url(
     state: &mut WatchState,
     at_ms: u64,
@@ -375,11 +387,19 @@ fn note_url(
     url: &str,
     detail: impl Into<String>,
 ) {
+    let detail = detail.into();
+    if let Some(index) = state
+        .log
+        .iter()
+        .rposition(|row| row.card_id == card_id && row.kind == kind && row.detail == detail)
+    {
+        state.log.remove(index);
+    }
     state.log.push(Activity {
         at_ms,
         kind: kind.to_string(),
         card_id: card_id.to_string(),
-        detail: detail.into(),
+        detail,
         url: url.to_string(),
     });
     if state.log.len() > LOG_CAP {
@@ -435,20 +455,20 @@ fn backoff_ms(poll_ms: u64, fails: u32) -> u64 {
     let shift = fails.min(8);
     poll_ms
         .saturating_mul(1u64 << shift)
-        .clamp(poll_ms, MAX_BACKOFF_MS)
+        .clamp(poll_ms, MAX_BACKOFF_MS.max(poll_ms))
 }
 
-fn lease_key(card_id: &str) -> String {
+fn lease_key(card_key: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in card_id.as_bytes() {
+    for b in card_key.as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
 }
 
-fn lease_dir(config_dir: &Path, card_id: &str) -> PathBuf {
-    config_dir.join(LEASE_DIR).join(lease_key(card_id))
+fn lease_dir(config_dir: &Path, card_key: &str) -> PathBuf {
+    config_dir.join(LEASE_DIR).join(lease_key(card_key))
 }
 
 fn read_meta(dir: &Path) -> Option<LeaseMeta> {
@@ -466,17 +486,33 @@ fn meta_fresh(meta: &LeaseMeta, now_ms: u64) -> bool {
     )
 }
 
-/// Take the local lease for `card_id`. One winner. A lease older than
+/// Whether the file at `path` was written within
+/// [`crate::scheduler_lease::LEASE_FRESH_MS`] of now by the wall clock. A file
+/// time far ahead (a clock that jumped back) is not, so it cannot hold a lease
+/// forever, and neither is a file that is gone or has no time.
+fn written_within_fresh(path: &Path) -> bool {
+    let Ok(written) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let age = match written.elapsed() {
+        Ok(age) => age,
+        Err(ahead) => ahead.duration(),
+    };
+    age.as_millis() < u128::from(crate::scheduler_lease::LEASE_FRESH_MS)
+}
+
+/// Take the local lease for a [`card_key`]. One winner. A lease older than
 /// [`crate::scheduler_lease::LEASE_FRESH_MS`] can be retaken. A meta file
-/// that is still being written is left alone.
+/// that does not parse is left alone while it may still be being written,
+/// and retaken once its file time is that old (a crash left it).
 pub fn try_acquire(
     config_dir: &Path,
-    card_id: &str,
+    card_key: &str,
     watcher: &str,
     pid: u32,
     now_ms: u64,
 ) -> Result<bool, String> {
-    let dir = lease_dir(config_dir, card_id);
+    let dir = lease_dir(config_dir, card_key);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("meta.json");
     for _ in 0..4 {
@@ -498,7 +534,11 @@ pub fn try_acquire(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let Some(held) = read_meta(&dir) else {
-                    return Ok(false);
+                    if written_within_fresh(&path) {
+                        return Ok(false);
+                    }
+                    let _ = fs::remove_file(&path);
+                    continue;
                 };
                 if held.watcher == watcher && meta_fresh(&held, now_ms) {
                     write_private_atomic(&path, raw.as_bytes())?;
@@ -515,8 +555,8 @@ pub fn try_acquire(
     Ok(false)
 }
 
-pub fn release_lease(config_dir: &Path, card_id: &str, watcher: &str) {
-    let dir = lease_dir(config_dir, card_id);
+pub fn release_lease(config_dir: &Path, card_key: &str, watcher: &str) {
+    let dir = lease_dir(config_dir, card_key);
     if read_meta(&dir).is_some_and(|meta| meta.watcher == watcher) {
         let _ = fs::remove_dir_all(dir);
     }
@@ -526,8 +566,31 @@ pub fn watcher_id(pid: u32, project_id: &str) -> String {
     format!("{pid}:{project_id}")
 }
 
+/// One card on one board: provider, board id and card id. Two projects that
+/// watch the same board share it. The same card id on another board does not.
+pub fn card_key(project: &ProjectBoard, card_id: &str) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{card_id}",
+        project.provider, project.board_id
+    )
+}
+
+/// `started` holds [`card_key`]s. A bare card id is an entry saved before
+/// keys named the board, and still counts so an upgrade restarts nothing.
+fn already_started(state: &WatchState, key: &str, card_id: &str) -> bool {
+    state.started.iter().any(|id| id == key || id == card_id)
+}
+
+/// A board status names a lane when they match after trimming, ignoring ASCII
+/// case. An empty lane matches nothing.
+fn same_lane(status: &str, lane: &str) -> bool {
+    let lane = lane.trim();
+    !lane.is_empty() && status.trim().eq_ignore_ascii_case(lane)
+}
+
 /// One poll. Toggle off does not call a provider. A provider error is logged
-/// and retried on a later tick.
+/// and retried on a later tick. Cards in the done or blocked lane are left as
+/// they are.
 pub fn tick(
     config_dir: &Path,
     registry: &Registry,
@@ -624,11 +687,15 @@ pub fn tick(
                 );
                 continue;
             }
-            if state.started.iter().any(|id| id == &card.id) {
+            let key = card_key(project, &card.id);
+            if already_started(&state, &key, &card.id) {
+                continue;
+            }
+            if same_lane(&card.status, &project.done) || same_lane(&card.status, &project.blocked) {
                 continue;
             }
             let watcher = watcher_id(pid, &project.project_id);
-            let held = match try_acquire(config_dir, &card.id, &watcher, pid, now_ms) {
+            let held = match try_acquire(config_dir, &key, &watcher, pid, now_ms) {
                 Ok(held) => held,
                 Err(err) => {
                     errors.push(err.clone());
@@ -640,8 +707,8 @@ pub fn tick(
                 note(&mut state, now_ms, "skipped", &card.id, "lease held");
                 continue;
             }
-            if card.status == project.in_progress {
-                release_lease(config_dir, &card.id, &watcher);
+            if same_lane(&card.status, &project.in_progress) {
+                release_lease(config_dir, &key, &watcher);
                 note(
                     &mut state,
                     now_ms,
@@ -663,7 +730,7 @@ pub fn tick(
                     );
                 }
                 Ok(_) => {
-                    release_lease(config_dir, &card.id, &watcher);
+                    release_lease(config_dir, &key, &watcher);
                     note(
                         &mut state,
                         now_ms,
@@ -674,13 +741,13 @@ pub fn tick(
                     continue;
                 }
                 Err(err) => {
-                    release_lease(config_dir, &card.id, &watcher);
+                    release_lease(config_dir, &key, &watcher);
                     errors.push(err.clone());
                     note_url(&mut state, now_ms, "error", &card.id, &card.url, err);
                     continue;
                 }
             }
-            let order = StartOrder::new(&project.project_id, &card);
+            let order = StartOrder::new(project, &card);
             debug_assert!(!order.grants_approval());
             match starter(&order) {
                 Ok(session) => {
@@ -693,9 +760,7 @@ pub fn tick(
                         format!("session {session}"),
                     );
                     started.push(order);
-                    if !state.started.iter().any(|id| id == &card.id) {
-                        state.started.push(card.id.clone());
-                    }
+                    state.started.push(key);
                     if let Err(err) =
                         provider.write_status(project, &card, &BoardState::InProgress, None)
                     {
@@ -724,7 +789,7 @@ pub fn tick(
                         errors.push(release_err.clone());
                         note(&mut state, now_ms, "error", &card.id, release_err);
                     }
-                    release_lease(config_dir, &card.id, &watcher);
+                    release_lease(config_dir, &key, &watcher);
                     errors.push(err.clone());
                     note(&mut state, now_ms, "error", &card.id, err);
                 }
@@ -1006,6 +1071,95 @@ mod tests {
         }
     }
 
+    /// Keeps each card's status the way a real board does: a claim writes In
+    /// Progress and then reads it back, and a release puts the listed status
+    /// back. `fail_read_back` makes the read-back fail after the write, and
+    /// the claim then puts the listed status back as a provider does.
+    /// `fail_list` makes the poll fail.
+    struct Board {
+        cards: Mutex<Vec<BoardCard>>,
+        fail_read_back: std::sync::atomic::AtomicBool,
+        fail_list: std::sync::atomic::AtomicBool,
+    }
+
+    impl Board {
+        fn new(cards: Vec<BoardCard>) -> Self {
+            Self {
+                cards: Mutex::new(cards),
+                fail_read_back: std::sync::atomic::AtomicBool::new(false),
+                fail_list: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn status(&self, id: &str) -> String {
+            self.cards
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|card| card.id == id)
+                .map(|card| card.status.clone())
+                .unwrap_or_default()
+        }
+
+        fn set(&self, id: &str, status: &str) {
+            for card in self.cards.lock().unwrap().iter_mut() {
+                if card.id == id {
+                    card.status = status.to_string();
+                }
+            }
+        }
+    }
+
+    impl BoardProvider for Board {
+        fn id(&self) -> &str {
+            "notion"
+        }
+        fn list_mine(&self, _config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err("Notion connector is not connected".into());
+            }
+            Ok(self.cards.lock().unwrap().clone())
+        }
+        fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
+            self.set(&card.id, &config.in_progress);
+            if self.fail_read_back.load(Ordering::SeqCst) {
+                self.set(&card.id, &card.status);
+                return Err("notion-fetch timed out".into());
+            }
+            Ok(ClaimProof { confirmed: true })
+        }
+        fn write_status(
+            &self,
+            config: &ProjectBoard,
+            card: &BoardCard,
+            state: &BoardState,
+            _pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            match state {
+                BoardState::InProgress => self.set(&card.id, &config.in_progress),
+                BoardState::Pr => {}
+                BoardState::Done { .. } => self.set(&card.id, &config.done),
+                BoardState::Blocked { .. } => self.set(&card.id, &config.blocked),
+            }
+            Ok(())
+        }
+        fn release(&self, _config: &ProjectBoard, card: &BoardCard) -> Result<(), String> {
+            self.set(&card.id, &card.status);
+            Ok(())
+        }
+    }
+
+    fn log_lines(d: &Path) -> Vec<(String, String, String)> {
+        activities(d)
+            .into_iter()
+            .map(|row| (row.kind, row.card_id, row.detail))
+            .collect()
+    }
+
+    fn line(kind: &str, card_id: &str, detail: &str) -> (String, String, String) {
+        (kind.into(), card_id.into(), detail.into())
+    }
+
     fn project() -> ProjectBoard {
         ProjectBoard::notion("proj-1", "collection://board", "Code")
     }
@@ -1079,6 +1233,274 @@ mod tests {
     }
 
     #[test]
+    fn done_and_blocked_cards_keep_their_lane_and_only_the_ready_card_starts() {
+        let d = dir("lanes");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-ready", "Code", "Ready"),
+            card("card-done", "Code", "Done"),
+            card("card-blocked", "Code", "Blocked"),
+            card("card-done-spaced", "Code", " done "),
+            card("card-blocked-caps", "Code", "BLOCKED"),
+            card("card-working", "Code", "in progress"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let seen = super::tick(&d, &registry, NOW, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok(format!("shell-{}", order.card_id))
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert_eq!(seen.started.len(), 1);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(board.status("card-ready"), "In Progress");
+        assert_eq!(board.status("card-done"), "Done");
+        assert_eq!(board.status("card-blocked"), "Blocked");
+        assert_eq!(board.status("card-done-spaced"), " done ");
+        assert_eq!(board.status("card-blocked-caps"), "BLOCKED");
+        assert_eq!(board.status("card-working"), "in progress");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-ready", "Card card-ready"),
+                line("started", "card-ready", "session shell-card-ready"),
+                line("write_back", "card-ready", "in progress"),
+                line(
+                    "skipped",
+                    "card-working",
+                    "already in progress on the board"
+                ),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_bare_started_id_still_counts_and_two_projects_on_one_board_start_its_card_once() {
+        let d = dir("bare-id");
+        enabled(&d, vec![project()]);
+        fs::write(d.join(STATE_FILE), r#"{"started":["card-mine"]}"#).unwrap();
+        let script = Arc::new(Script::new(vec![card("card-mine", "Code", "Ready")], true));
+        let mut registry = Registry::new();
+        registry.insert(script.clone());
+        let upgraded = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("restarted"));
+        assert!(upgraded.started.is_empty());
+        assert_eq!(script.calls.lock().unwrap().as_slice(), ["list Code"]);
+
+        let d2 = dir("shared-board");
+        enabled(
+            &d2,
+            vec![
+                project(),
+                ProjectBoard::notion("proj-2", "collection://board", "Code"),
+            ],
+        );
+        script.calls.lock().unwrap().clear();
+        let mut opened = Vec::new();
+        let seen = super::tick(&d2, &registry, NOW, 7, &mut |order| {
+            opened.push((order.project_id.clone(), order.card_key.clone()));
+            Ok("shell-board-1".into())
+        });
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(
+            opened,
+            vec![(
+                "proj-1".to_string(),
+                "notion\u{1f}collection://board\u{1f}card-mine".to_string()
+            )]
+        );
+        assert_eq!(
+            script.calls.lock().unwrap().as_slice(),
+            [
+                "list Code",
+                "claim card-mine",
+                "write card-mine in-progress ",
+                "list Code"
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn a_skip_repeated_every_poll_keeps_one_line_and_the_started_line_stays() {
+        let d = dir("repeat-skip");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-mine", "Code", "Ready"),
+            card("card-a", "Code", "In Progress"),
+            card("card-b", "Code", "In Progress"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut now = NOW;
+        for _ in 0..120 {
+            super::tick(&d, &registry, now, 7, &mut |_| Ok("shell-board-1".into()));
+            now += DEFAULT_POLL_MS;
+        }
+        let last = now - DEFAULT_POLL_MS;
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-mine", "Card card-mine"),
+                line("started", "card-mine", "session shell-board-1"),
+                line("write_back", "card-mine", "in progress"),
+                line("skipped", "card-a", "already in progress on the board"),
+                line("skipped", "card-b", "already in progress on the board"),
+            ]
+        );
+        let times: Vec<u64> = activities(&d).iter().map(|row| row.at_ms).collect();
+        assert_eq!(times, vec![NOW, NOW, NOW, last, last]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_empty_lease_file_left_by_a_crash_goes_stale_and_a_new_one_still_holds() {
+        let d = dir("empty-lease");
+        enabled(&d, vec![project()]);
+        let now = crate::now_ms();
+        let ten_days = std::time::Duration::from_secs(10 * 24 * 60 * 60);
+        for (id, age) in [
+            ("card-old", ten_days),
+            ("card-new", std::time::Duration::ZERO),
+        ] {
+            let lease = lease_dir(&d, &card_key(&project(), id));
+            fs::create_dir_all(&lease).unwrap();
+            let file = fs::File::create(lease.join("meta.json")).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        let board = Arc::new(Board::new(vec![
+            card("card-old", "Code", "Ready"),
+            card("card-new", "Code", "Ready"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let seen = super::tick(&d, &registry, now, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-old".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(board.status("card-new"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-old", "Card card-old"),
+                line("started", "card-old", "session shell-board-1"),
+                line("write_back", "card-old", "in progress"),
+                line("skipped", "card-new", "lease held"),
+            ]
+        );
+        let held = read_meta(&lease_dir(&d, &card_key(&project(), "card-old"))).unwrap();
+        assert_eq!(held.watcher, "7:proj-1");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_claim_read_back_puts_the_card_back_and_the_next_poll_starts_it() {
+        let d = dir("read-back");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-ready", "Code", "Ready")]));
+        board.fail_read_back.store(true, Ordering::SeqCst);
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("started"));
+        assert_eq!(first.errors, vec!["notion-fetch timed out".to_string()]);
+        assert_eq!(board.status("card-ready"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![line("error", "card-ready", "notion-fetch timed out")]
+        );
+
+        board.fail_read_back.store(false, Ordering::SeqCst);
+        let mut opened = Vec::new();
+        let second = super::tick(&d, &registry, NOW + DEFAULT_POLL_MS, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(board.status("card-ready"), "In Progress");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_claim_or_start_that_fails_every_poll_keeps_one_line_per_error_and_the_started_lines() {
+        let d = dir("repeat-fail");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-mine", "Code", "Ready")]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut started = 0;
+        let mut poll = |at: u64, open: &mut dyn FnMut(&StartOrder) -> Result<String, String>| {
+            started += super::tick(&d, &registry, at, 7, open).started.len();
+        };
+        poll(NOW, &mut |_| Ok("shell-board-1".into()));
+
+        board
+            .cards
+            .lock()
+            .unwrap()
+            .push(card("card-bad", "Code", "Ready"));
+        board.fail_read_back.store(true, Ordering::SeqCst);
+        for n in 1..=120 {
+            poll(NOW + n * DEFAULT_POLL_MS, &mut |_| panic!("started"));
+        }
+        board.fail_read_back.store(false, Ordering::SeqCst);
+        for n in 121..=240 {
+            poll(NOW + n * DEFAULT_POLL_MS, &mut |_| {
+                Err("the shell could not open a session".into())
+            });
+        }
+        assert_eq!(started, 1);
+        assert_eq!(board.status("card-bad"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-mine", "Card card-mine"),
+                line("started", "card-mine", "session shell-board-1"),
+                line("write_back", "card-mine", "in progress"),
+                line("error", "card-bad", "notion-fetch timed out"),
+                line("claimed", "card-bad", "Card card-bad"),
+                line("error", "card-bad", "the shell could not open a session"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_poll_longer_than_the_backoff_cap_waits_one_poll_after_a_failure() {
+        let d = dir("long-poll");
+        save_config(
+            &d,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: 3_600_000,
+                projects: vec![project()],
+            },
+        )
+        .unwrap();
+        let board = Arc::new(Board::new(vec![card("card-ready", "Code", "Ready")]));
+        board.fail_list.store(true, Ordering::SeqCst);
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("started"));
+        assert_eq!(
+            first.errors,
+            vec!["Notion connector is not connected".to_string()]
+        );
+        assert_eq!(first.next_wait_ms, 3_600_000);
+        let second = super::tick(&d, &registry, NOW + 3_600_000, 7, &mut |_| {
+            panic!("started")
+        });
+        assert_eq!(second.next_wait_ms, 3_600_000);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn an_unconfirmed_claim_does_not_start_and_a_failed_write_is_retried() {
         let d = dir("retry");
         enabled(&d, vec![project()]);
@@ -1125,7 +1547,7 @@ mod tests {
         registry.insert(script.clone());
         let seen = super::tick(&d, &registry, NOW, 7, &mut |_| Ok("shell-1".into()));
         assert_eq!(seen.started.len(), 1);
-        let lease = lease_dir(&d, "card-mine");
+        let lease = lease_dir(&d, &card_key(&project(), "card-mine"));
         assert!(lease.join("meta.json").is_file());
 
         save_config(
