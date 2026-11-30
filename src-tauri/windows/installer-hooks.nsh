@@ -10,6 +10,11 @@
 !define LOADOUT_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define LOADOUT_OLD_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_OLD_NAME}"
 
+; Before the publisher was set to Loadout, Tauri took it from the bundle
+; identifier, so installs remember their folder under this key.
+!define LOADOUT_OLD_MANUKEY "Software\grokhub"
+!define LOADOUT_OLD_PRODUCTKEY "${LOADOUT_OLD_MANUKEY}\${PRODUCTNAME}"
+
 !define LOADOUT_PINS "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
 
 ; Replace the old shortcut in `dir` with this install's, keeping where the
@@ -22,6 +27,27 @@
       CreateShortCut "${dir}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
       !insertmacro SetLnkAppUserModelId "${dir}\${PRODUCTNAME}.lnk"
     ${EndIf}
+  ${EndIf}
+!macroend
+
+; An update runs passively and reads the install folder from the new
+; publisher's key, which a pre-rename install never wrote, so it would install
+; a second copy in the default folder. Keep the folder the old key names.
+!macro NSIS_HOOK_PREINSTALL
+  StrCpy $R2 0
+  ${If} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    StrCpy $R2 1
+  ${EndIf}
+  ReadRegStr $R0 SHCTX "${MANUPRODUCTKEY}" ""
+  ReadRegStr $R1 SHCTX "${LOADOUT_OLD_PRODUCTKEY}" ""
+  ${If} $R2 = 1
+  ${AndIf} $CmdLineInstallDir == ""
+  ${AndIf} $R0 == ""
+  ${AndIf} $R1 != ""
+  ${AndIf} ${FileExists} "$R1\${MAINBINARYNAME}.exe"
+    StrCpy $INSTDIR $R1
+    SetOutPath $INSTDIR
   ${EndIf}
 !macroend
 
@@ -39,6 +65,13 @@
   ; Tauri stores InstallLocation in quotes; Apps & features and tools that
   ; read it expect a bare path.
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
+
+  ; The install folder is now remembered under the Loadout key.
+  DeleteRegKey SHCTX "${LOADOUT_OLD_PRODUCTKEY}"
+  DeleteRegKey /ifempty SHCTX "${LOADOUT_OLD_MANUKEY}"
+  DeleteRegValue HKCU "${LOADOUT_OLD_PRODUCTKEY}" "Installer Language"
+  DeleteRegKey /ifempty HKCU "${LOADOUT_OLD_PRODUCTKEY}"
+  DeleteRegKey /ifempty HKCU "${LOADOUT_OLD_MANUKEY}"
 
   ; Start at login keeps the path it was switched on from, under either name.
   ReadRegStr $R0 HKCU "${LOADOUT_RUN_KEY}" "${PRODUCTNAME}"
@@ -66,6 +99,8 @@
     RMDir "$R0"
     ${IfNot} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
       DeleteRegKey SHCTX "${LOADOUT_OLD_UNINSTALL_KEY}"
+      DeleteRegKey SHCTX "${LOADOUT_OLD_MANUKEY}\${LOADOUT_OLD_NAME}"
+      DeleteRegKey /ifempty SHCTX "${LOADOUT_OLD_MANUKEY}"
     ${EndIf}
   ${EndIf}
 !macroend
