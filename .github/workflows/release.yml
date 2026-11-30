@@ -130,7 +130,10 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       # Windows and macOS bundle grokhub-hub as a sidecar
       # (src-tauri/tauri.{windows,macos}.conf.json); it must exist before the
-      # src-tauri build. Linux ships it as a package file instead.
+      # src-tauri build. Linux ships it as a package file instead. The script
+      # builds it in src-tauri's workspace and target folder, so Bundles
+      # reuses the crates it shares with the app (still no cache: each run
+      # starts clean).
       - name: Stage the grokhub-hub sidecar
         if: runner.os != 'Linux'
         run: node scripts/stage-hub-sidecar.mjs
