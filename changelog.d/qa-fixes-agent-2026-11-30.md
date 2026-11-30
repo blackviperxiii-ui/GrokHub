@@ -1,0 +1,4 @@
+- The `lsp` tool starts a language server only in a folder you trust in Hooks, since language servers run code from the folder (build scripts, macros); in other folders it points the agent to `grep` and `repo_map`.
+- A helper chat's language server now stops when its parent chat ends instead of running until the app quits.
+- `lsp` works in folders whose path has spaces or non-ASCII characters: diagnostics are no longer lost and locations show as project-relative paths.
+- `lsp` diagnostics on a clean file answer in about a second instead of always waiting 12 seconds.

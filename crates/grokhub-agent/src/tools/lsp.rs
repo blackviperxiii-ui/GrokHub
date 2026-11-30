@@ -24,6 +24,13 @@ pub const OUTPUT_BYTES: usize = 40_000;
 const MAX_LOCATIONS: usize = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WARMUP_WINDOW: Duration = Duration::from_secs(20);
+/// How long an empty `publishDiagnostics` must stand, with no newer publish for
+/// the file, before it counts as the answer: some servers publish a quick syntax
+/// pass before the type check (typescript-language-server does).
+const EMPTY_PUBLISH_SETTLE: Duration = Duration::from_secs(1);
+/// [`EMPTY_PUBLISH_SETTLE`] inside the [`WARMUP_WINDOW`], where a cold server's
+/// first type check is the slow one.
+const EMPTY_PUBLISH_SETTLE_COLD: Duration = Duration::from_secs(3);
 
 pub fn schema() -> Value {
     json!({
@@ -118,7 +125,8 @@ struct PoolKey {
 struct PendingMap {
     next_id: i64,
     responses: HashMap<i64, Value>,
-    diagnostics: HashMap<String, Vec<Value>>,
+    /// The latest `publishDiagnostics` per [`canonical_uri_key`], with when it came.
+    diagnostics: HashMap<String, (Instant, Vec<Value>)>,
     closed: bool,
 }
 
@@ -320,7 +328,9 @@ impl LspClient {
                                     .cloned()
                                     .unwrap_or_default();
                                 let mut inner = strong.state.inner.lock().unwrap();
-                                inner.diagnostics.insert(canonical_uri_key(uri), diags);
+                                inner
+                                    .diagnostics
+                                    .insert(canonical_uri_key(uri), (Instant::now(), diags));
                                 strong.state.cv.notify_all();
                             }
                         }
@@ -469,6 +479,12 @@ impl LspClient {
                 *prev = text.to_string();
                 let next_ver = *ver;
                 drop(opened);
+                self.state
+                    .inner
+                    .lock()
+                    .map_err(|_| "lsp state mutex poisoned".to_string())?
+                    .diagnostics
+                    .remove(&canonical_uri_key(uri));
                 self.send_notification(
                     "textDocument/didChange",
                     json!({
@@ -931,13 +947,18 @@ pub(crate) fn run_with_resolver(
                 .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
             if items.is_empty() {
+                let settle = if client.started_at.elapsed() < WARMUP_WINDOW {
+                    EMPTY_PUBLISH_SETTLE_COLD
+                } else {
+                    EMPTY_PUBLISH_SETTLE
+                };
                 let deadline = Instant::now() + Duration::from_secs(12);
                 loop {
                     {
                         let inner = client.state.inner.lock().unwrap();
-                        if let Some(cached) = inner.diagnostics.get(&uri_key) {
-                            if !cached.is_empty() {
-                                items = cached.clone();
+                        if let Some((published_at, published)) = inner.diagnostics.get(&uri_key) {
+                            if !published.is_empty() || published_at.elapsed() >= settle {
+                                items = published.clone();
                                 break;
                             }
                         }
@@ -1056,14 +1077,18 @@ mod tests {
 
     /// A stand-in push-only language server. It appends its pid to the file named
     /// by its first argument when it starts, answers `initialize`, `hover`,
-    /// `definition` and `shutdown`, refuses pull diagnostics, and on open or change
-    /// publishes one error for text containing `not_an_int` (none otherwise). Like
-    /// real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
-    const STUB_SERVER: &str = r#"import json, os, sys
+    /// `definition` and `shutdown`, and refuses pull diagnostics. 0.3 s after each
+    /// open or change it publishes the file's diagnostics: one error for text
+    /// containing `not_an_int`, none otherwise. With a `syntax-pass` argument it
+    /// also publishes an empty syntax pass at once, as typescript-language-server
+    /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
+    const STUB_SERVER: &str = r#"import json, os, sys, threading
 from urllib.parse import quote, unquote, urlparse
 
 with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
+syntax_pass = "syntax-pass" in sys.argv[2:]
+out_lock = threading.Lock()
 
 def read_msg():
     length = None
@@ -1081,13 +1106,20 @@ def read_msg():
 
 def send(obj):
     data = json.dumps(obj).encode()
-    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
-    sys.stdout.buffer.flush()
+    with out_lock:
+        sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+        sys.stdout.buffer.flush()
 
 def server_uri(uri):
     return "file://" + quote(unquote(urlparse(uri).path))
 
+def publication(uri, diagnostics):
+    return {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {"uri": server_uri(uri), "diagnostics": diagnostics}}
+
 def publish(uri, text):
+    if syntax_pass:
+        send(publication(uri, []))
     diagnostics = []
     if "not_an_int" in text:
         diagnostics.append({
@@ -1095,8 +1127,7 @@ def publish(uri, text):
             "severity": 1,
             "message": "mismatched types: expected `i32`, found `&str`",
         })
-    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-          "params": {"uri": server_uri(uri), "diagnostics": diagnostics}})
+    threading.Timer(0.3, send, args=(publication(uri, diagnostics),)).start()
 
 while True:
     msg = read_msg()
@@ -1167,15 +1198,21 @@ while True:
         }
 
         fn resolver(&self) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + '_ {
+            self.resolver_with(&[])
+        }
+
+        fn resolver_with<'a>(
+            &'a self,
+            flags: &'a [&str],
+        ) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + 'a {
             move |_| {
-                Some((
-                    self.python.clone(),
-                    vec![
-                        "-u".into(),
-                        self.script.to_string_lossy().into_owned(),
-                        self.started.to_string_lossy().into_owned(),
-                    ],
-                ))
+                let mut args = vec![
+                    "-u".to_string(),
+                    self.script.to_string_lossy().into_owned(),
+                    self.started.to_string_lossy().into_owned(),
+                ];
+                args.extend(flags.iter().map(|flag| flag.to_string()));
+                Some((self.python.clone(), args))
             }
         }
 
@@ -1259,11 +1296,7 @@ while True:
             return;
         };
         crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
-        fs::write(
-            stub.workspace.join("src/lib.rs"),
-            "pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n",
-        )
-        .unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
         let session = format!("lsp-uri-{}", std::process::id());
         let ask = |args: Value| {
             run_with_resolver(&stub.workspace, Some(&session), &args, &stub.resolver()).text
@@ -1275,12 +1308,65 @@ while True:
         shutdown_session(&session);
 
         assert_eq!(definition, "src/lib.rs:1:8");
-        assert_eq!(
-            diagnostics,
-            "src/lib.rs:2:5 [error] mismatched types: expected `i32`, found `&str`"
-        );
+        assert_eq!(diagnostics, BROKEN_LIB_ERROR);
         assert!(path_to_uri(&stub.workspace.join("src/lib.rs"))
             .ends_with("/lsp%20space%20%C3%A9/src/lib.rs"));
+    }
+
+    const BROKEN_LIB: &str = "pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n";
+    const BROKEN_LIB_ERROR: &str =
+        "src/lib.rs:2:5 [error] mismatched types: expected `i32`, found `&str`";
+
+    #[test]
+    fn clean_file_diagnostics_answer_from_an_empty_publish_without_the_full_wait() {
+        let Some(stub) = StubServer::new("clean", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let session = format!("lsp-clean-{}", std::process::id());
+        let diagnostics = json!({ "operation": "diagnostics", "path": "src/lib.rs" });
+        let ask = || {
+            let started = Instant::now();
+            let out = run_with_resolver(
+                &stub.workspace,
+                Some(&session),
+                &diagnostics,
+                &stub.resolver(),
+            );
+            (out.text, started.elapsed())
+        };
+        let (clean, clean_took) = ask();
+        let (unchanged, unchanged_took) = ask();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let (broken, _) = ask();
+        shutdown_session(&session);
+
+        assert_eq!(clean, "No diagnostics for src/lib.rs.");
+        assert!(clean_took < Duration::from_secs(6), "took {clean_took:?}");
+        assert_eq!(unchanged, "No diagnostics for src/lib.rs.");
+        assert!(
+            unchanged_took < Duration::from_secs(1),
+            "took {unchanged_took:?}"
+        );
+        assert_eq!(broken, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn an_error_published_after_an_empty_syntax_pass_is_reported() {
+        let Some(stub) = StubServer::new("passes", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let session = format!("lsp-passes-{}", std::process::id());
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "diagnostics", "path": "src/lib.rs" }),
+            &stub.resolver_with(&["syntax-pass"]),
+        );
+        shutdown_session(&session);
+        assert_eq!(out.text, BROKEN_LIB_ERROR);
     }
 
     #[test]
