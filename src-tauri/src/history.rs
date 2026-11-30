@@ -159,6 +159,11 @@ fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
 
 /// Marks each row Main, pinned and with its project (from the folder `cwd`
 /// names), then sorts pins first and newest activity first.
+///
+/// Project is set only for conversations the Code agent window bound
+/// (`code_sessions::is_code_marked`). A Hangout New Chat that happens to
+/// share a project cwd stays a Hangout thread — it must not appear as a
+/// Code session.
 fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(ChatRow, T)> {
     let config_dir = grokhub_agent::perm::config_dir();
     let pins = pinned_ids(&config_dir);
@@ -168,7 +173,11 @@ fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(Cha
     for (row, item) in &mut found {
         row.main = main.as_deref() == Some(row.id.as_str());
         row.pinned = row.main || pins.contains(&row.id);
-        row.project = project_of(&nodes, cwd(item), home.as_deref());
+        row.project = if crate::code_sessions::is_code_marked(&config_dir, &row.id) {
+            project_of(&nodes, cwd(item), home.as_deref())
+        } else {
+            None
+        };
     }
     found.sort_by(|(a, _), (b, _)| {
         b.pinned
@@ -1610,6 +1619,44 @@ mod tests {
     }
 
     #[test]
+    fn a_hangout_chat_with_a_project_cwd_is_not_a_code_session() {
+        let config = temp_dir("hangout-cwd-cfg");
+        let pier = temp_dir("hangout-cwd-pier");
+        turn(
+            "shell-hangout-cwd",
+            &config,
+            &pier,
+            Model::new("Ok.", false),
+            "chat while a project is open",
+        );
+        crate::projects::save(
+            &config,
+            &[node(
+                "p1",
+                "Pier",
+                ProjectKind::Project,
+                &pier.to_string_lossy(),
+                None,
+            )],
+        )
+        .expect("save projects");
+        let row = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("row");
+        assert_eq!(
+            row.project, None,
+            "Hangout New Chat must not become a Code session from cwd alone"
+        );
+        crate::code_sessions::mark_for_test(&config, "shell-hangout-cwd");
+        let marked = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("marked");
+        assert_eq!(marked.project.as_deref(), Some("p1"));
+    }
+
+    #[test]
     fn a_project_lists_its_chats_and_pin_moves_a_chat_to_the_top() {
         let config = temp_dir("tree-cfg");
         let (ws_pier, ws_other) = (temp_dir("tree-pier"), temp_dir("tree-other"));
@@ -1620,6 +1667,9 @@ mod tests {
         ] {
             turn(id, &config, ws, Model::new("Ok.", false), text);
         }
+        // Code sessions need the durable mark; cwd alone is Hangout.
+        crate::code_sessions::mark_for_test(&config, "shell-tree-a");
+        crate::code_sessions::mark_for_test(&config, "shell-tree-b");
         crate::projects::save(
             &config,
             &[

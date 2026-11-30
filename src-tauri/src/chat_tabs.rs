@@ -895,7 +895,8 @@ mod tests {
         let pier = temp_dir("tabs-pier");
         write_session(&config, "shell-hangout", "Hangout chat", 0x81);
         write_session(&config, "shell-code", "Code session", 0x82);
-        // Bind the code session's cwd to a project so History tags it.
+        // Bind the code session's cwd to a project and stamp the Code mark
+        // so History tags it (cwd alone is not enough — Hangout stays Hangout).
         {
             let _config = grokhub_agent::perm::ConfigGuard::set(&config);
             let path = grokhub_agent::session_file("shell-code").expect("path");
@@ -913,6 +914,7 @@ mod tests {
                 .collect();
             std::fs::write(&path, out).expect("write");
         }
+        crate::code_sessions::mark_for_test(&config, "shell-code");
         crate::projects::save(
             &config,
             &[grokhub_core::ProjectNode {
@@ -965,6 +967,7 @@ mod tests {
                 .collect();
             std::fs::write(&path, out).expect("write");
         }
+        crate::code_sessions::mark_for_test(config, id);
         crate::projects::save(
             config,
             &[grokhub_core::ProjectNode {

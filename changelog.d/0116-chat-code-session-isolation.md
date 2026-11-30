@@ -1,0 +1,1 @@
+- Chat New Chat and Code New Session no longer reset each other's active thread or history; only Code-bound sessions appear in the Code session list.
