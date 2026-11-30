@@ -10,15 +10,17 @@
 !define LOADOUT_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define LOADOUT_OLD_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_OLD_NAME}"
 
-; Turn the old shortcut in `dir` into this install's, keeping where the user put it.
+!define LOADOUT_PINS "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+
+; Replace the old shortcut in `dir` with this install's, keeping where the
+; user put it. A new shortcut starts in $INSTDIR, not the deleted old folder.
 !macro LOADOUT_MOVE_SHORTCUT dir
   ${If} ${FileExists} "${dir}\${LOADOUT_OLD_NAME}.lnk"
+    Delete "${dir}\${LOADOUT_OLD_NAME}.lnk"
     ${IfNot} ${FileExists} "${dir}\${PRODUCTNAME}.lnk"
-      Rename "${dir}\${LOADOUT_OLD_NAME}.lnk" "${dir}\${PRODUCTNAME}.lnk"
-      !insertmacro SetShortcutTarget "${dir}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      SetOutPath "$INSTDIR"
+      CreateShortCut "${dir}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
       !insertmacro SetLnkAppUserModelId "${dir}\${PRODUCTNAME}.lnk"
-    ${Else}
-      Delete "${dir}\${LOADOUT_OLD_NAME}.lnk"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -26,6 +28,17 @@
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro LOADOUT_MOVE_SHORTCUT "$SMPROGRAMS"
   !insertmacro LOADOUT_MOVE_SHORTCUT "$DESKTOP"
+
+  ; A taskbar pin of the old exe keeps its file name, since renaming a pin
+  ; unpins it, and points at the new exe with this app's id so it opens it.
+  ${If} ${FileExists} "${LOADOUT_PINS}\${LOADOUT_OLD_NAME}.lnk"
+    !insertmacro SetShortcutTarget "${LOADOUT_PINS}\${LOADOUT_OLD_NAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "${LOADOUT_PINS}\${LOADOUT_OLD_NAME}.lnk"
+  ${EndIf}
+
+  ; Tauri stores InstallLocation in quotes; Apps & features and tools that
+  ; read it expect a bare path.
+  WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
 
   ; Start at login keeps the path it was switched on from, under either name.
   ReadRegStr $R0 HKCU "${LOADOUT_RUN_KEY}" "${PRODUCTNAME}"
