@@ -1392,7 +1392,6 @@ pub(crate) mod tests {
     /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
     const STUB_SERVER: &str = r#"import json, os, sys, threading
 from urllib.parse import quote, unquote, urlparse
-from urllib.request import url2pathname
 
 SANDBOX_ENV = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS",
@@ -1466,7 +1465,9 @@ while True:
             record({"configuration": msg.get("result")})
         continue
     if method == "initialize":
-        root = url2pathname(urlparse(params["rootUri"]).path)
+        root = unquote(urlparse(params["rootUri"]).path)
+        if os.name == "nt" and root[2:3] == ":":
+            root = root[1:]
         asks = bool(params["capabilities"].get("workspace", {}).get("configuration"))
         record({
             "args": sys.argv[2:],
