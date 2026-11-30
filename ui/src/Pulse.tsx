@@ -448,6 +448,7 @@ export function Pulse({
                 busy={busy}
                 onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
                 onDiscuss={() => void discuss(post.id)}
+                onDismiss={() => void act(post.id, "dismiss")}
                 // Opening the source counts as engagement for card taste; quietly.
                 onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
                 onOpenFailed={fail}
@@ -518,6 +519,7 @@ export function Pulse({
                       )
                     }
                     onNotInterested={() => void act(idea.id, "notInterested", NOT_INTERESTED_NOTE)}
+                    onDismiss={() => void act(idea.id, "dismiss")}
                     onChip={(c) => void chip(idea.id, c)}
                     onDiscuss={() => void discuss(idea.id)}
                   />
