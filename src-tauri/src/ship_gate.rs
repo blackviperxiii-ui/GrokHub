@@ -123,7 +123,10 @@ pub fn push(
         confirmed,
         command,
     );
-    let pr_opened = done.as_ref().ok().filter(|ran| action == Action::Pr && ran.exit == 0);
+    let pr_opened = done
+        .as_ref()
+        .ok()
+        .filter(|ran| action == Action::Pr && ran.exit == 0);
     if let Some(opened) = pr_opened {
         crate::board_watch::pr_opened(config_dir, conversation_id, &opened.output);
     }

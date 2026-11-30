@@ -1015,7 +1015,9 @@ mod external_url_tests {
         assert!(super::external_url_ok("obsidian://open?path=%2Fa.md"));
         assert!(!super::external_url_ok("https://"));
         assert!(!super::external_url_ok("file:///home/user/run.sh"));
-        assert!(!super::external_url_ok("obsidian://advanced-uri?commandid=x"));
+        assert!(!super::external_url_ok(
+            "obsidian://advanced-uri?commandid=x"
+        ));
         assert!(!super::external_url_ok("ms-settings:privacy"));
     }
 }
