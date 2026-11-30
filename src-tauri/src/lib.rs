@@ -203,6 +203,7 @@ mod vstack_sync;
 pub mod wake_word;
 pub mod web_chats;
 pub mod workboard;
+pub mod workflow;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10433,6 +10434,11 @@ pub fn run() {
             know_me::set_know_me_signal,
             know_me::know_me_scan,
             know_me::know_me_delete,
+            workflow::workflow_templates,
+            workflow::workflow_attach,
+            workflow::workflow_advance,
+            workflow::workflow_run_gate,
+            workflow::workflow_pipeline,
             know_me::know_me_wipe,
             get_pulse,
             pulse_act,

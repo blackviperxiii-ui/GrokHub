@@ -1,0 +1,40 @@
+# Loadout workflow: plan, build, test, verify, done.
+#
+# Each step has what done means and a check (its gate). A step is Done only
+# when its check passes, and the result is kept on the step as proof. A failed
+# check sends the step back with the reason; after `retry.max` failed checks
+# the step fails and the card is Blocked. A gate can never skip an approval.
+
+id = "default"
+name = "Plan, build, test, verify"
+summary = "Plan the work, do it, run its test, have a second model check the result, then you confirm it is done."
+vars = ["test_command"]
+
+[retry]
+max = 3
+backoff_s = 30
+
+[[step]]
+name = "Plan"
+done_when = "A short plan names every change and how it will be tested."
+gate = { kind = "reviewer", ask = "Is this plan specific enough to build from, and does it say how the result will be tested?" }
+
+[[step]]
+name = "Build"
+done_when = "Every change in the plan is made."
+gate = { kind = "reviewer", ask = "Does the work match the plan, with nothing left out?" }
+
+[[step]]
+name = "Test"
+done_when = "The test command exits 0."
+gate = { kind = "command", run = "{test_command}" }
+
+[[step]]
+name = "Verify"
+done_when = "A second model read the result and found it does what the card asked."
+gate = { kind = "reviewer", ask = "Does the result do what the card asked? Name anything missing or wrong." }
+
+[[step]]
+name = "Done"
+done_when = "You confirmed the work is finished."
+gate = { kind = "human", ask = "Is this card finished?" }

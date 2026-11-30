@@ -69,14 +69,20 @@ pub fn begin_run(card: &mut BoardCard, kind: WorkKind, session: &str, model: &st
 }
 
 /// Mirror the run's `todo_write` list (text, status) into the card's steps, and
-/// point `next` at the first open one. True when the card changed.
+/// point `next` at the first open one. A workflow card's steps move only when
+/// their checks pass, so its run's to-dos leave them alone. True when the card
+/// changed.
 pub fn mirror_todos(card: &mut BoardCard, todos: &[(String, String)], now: u64) -> bool {
+    if card.workflow.is_some() {
+        return false;
+    }
     let steps = clean_steps(
         todos
             .iter()
             .map(|(text, status)| WorkStep {
                 text: text.clone(),
                 status: step_status(status),
+                ..Default::default()
             })
             .collect(),
     );

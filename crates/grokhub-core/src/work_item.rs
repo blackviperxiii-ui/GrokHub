@@ -53,12 +53,43 @@ pub enum StepStatus {
     Failed,
 }
 
-/// One step of a card's plan.
+/// One step of a card's plan. The gate fields are a workflow's
+/// ([`crate::workflow`]); a plain step has none, and boards from before
+/// workflows load with them empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkStep {
     pub text: String,
     #[serde(default)]
     pub status: StepStatus,
+    /// The check that must pass before the step is Done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::workflow::Gate>,
+    /// What done means for this step, in plain words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_when: String,
+    /// How many times the gate ran.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub attempts: u32,
+    /// The newest gate results, oldest first, at most [`crate::workflow::PROOF_KEEP`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof: Vec<crate::workflow::Proof>,
+    /// A failed check may run again from this time on.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_at_ms: u64,
+    /// When the gate parked for your answer; 0 when it waits on nothing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub parked_ms: u64,
+}
+
+impl WorkStep {
+    pub fn new(text: impl Into<String>, status: StepStatus) -> Self {
+        Self {
+            text: text.into(),
+            status,
+            ..Self::default()
+        }
+    }
 }
 
 /// Most steps kept on a card.
@@ -138,7 +169,7 @@ pub fn clean_steps(steps: Vec<WorkStep>) -> Vec<WorkStep> {
         .into_iter()
         .map(|s| WorkStep {
             text: clip_line(&s.text, STEP_TEXT_MAX),
-            status: s.status,
+            ..s
         })
         .filter(|s| !s.text.is_empty())
         .take(STEPS_MAX)
@@ -660,6 +691,7 @@ mod tests {
             .map(|i| WorkStep {
                 text: if i == 0 { "   ".into() } else { big.clone() },
                 status: StepStatus::Doing,
+                ..Default::default()
             })
             .collect();
         let steps = clean_steps(steps);

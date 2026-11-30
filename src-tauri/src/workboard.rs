@@ -1101,14 +1101,17 @@ mod tests {
             WorkStep {
                 text: "Read the spec".into(),
                 status: StepStatus::Done,
+                ..Default::default()
             },
             WorkStep {
                 text: "Write the parser".into(),
                 status: StepStatus::Doing,
+                ..Default::default()
             },
             WorkStep {
                 text: "Test it".into(),
                 status: StepStatus::Planned,
+                ..Default::default()
             },
         ];
         c.checkpoint = Some(Checkpoint {
@@ -1682,6 +1685,7 @@ mod tests {
             .map(|n| WorkStep {
                 text: format!("step {n} {}", "x".repeat(150)),
                 status: StepStatus::Planned,
+                ..Default::default()
             })
             .collect();
         cabin_writes(
@@ -2087,6 +2091,7 @@ mod tests {
                 .map(|text| WorkStep {
                     text: text.into(),
                     status: StepStatus::Planned,
+                    ..Default::default()
                 })
                 .into();
             c.checkpoint = Some(Checkpoint {
