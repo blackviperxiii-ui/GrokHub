@@ -91,29 +91,26 @@ pub fn encode_project_dir(cwd: &str) -> String {
         .collect()
 }
 
-/// Whether a session belongs to `workspace` (encoded folder name or cwd).
+/// Whether a session belongs to `workspace`: its encoded folder name or its
+/// cwd is the workspace, or its cwd is a folder under it. A sibling such as
+/// `app-old` does not count, though its folder name starts with `app`'s.
 pub fn workspace_matches(workspace: &str, session_cwd: Option<&str>, project_dir: &str) -> bool {
     let ws = workspace.trim().trim_end_matches(['/', '\\']);
     if ws.is_empty() {
         return false;
     }
     let encoded = encode_project_dir(ws);
-    if !encoded.is_empty()
-        && (project_dir == encoded || project_dir.starts_with(&format!("{encoded}-")))
-    {
+    if project_dir == encoded {
         return true;
     }
-    if let Some(cwd) = session_cwd.map(str::trim).filter(|c| !c.is_empty()) {
-        let a = Path::new(ws);
-        let b = Path::new(cwd.trim_end_matches(['/', '\\']));
-        if a == b {
-            return true;
-        }
-        if encode_project_dir(cwd) == encoded {
-            return true;
-        }
-    }
-    false
+    let Some(cwd) = session_cwd.map(str::trim).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    let cwd = cwd.trim_end_matches(['/', '\\']);
+    encode_project_dir(cwd) == encoded
+        || cwd
+            .strip_prefix(ws)
+            .is_some_and(|rest| rest.starts_with(['/', '\\']))
 }
 
 /// Recent sessions under `claude_dir/projects`, preferring ones that match
@@ -690,6 +687,68 @@ mod tests {
             Some("/home/user/other"),
             "-home-user-other"
         ));
+    }
+
+    #[test]
+    fn a_sibling_folder_is_not_the_workspace_and_a_subfolder_is() {
+        assert!(!workspace_matches(
+            "/home/user/app",
+            None,
+            "-home-user-app-old"
+        ));
+        assert!(!workspace_matches(
+            "/home/user/app",
+            Some("/home/user/app-old"),
+            "-home-user-app-old"
+        ));
+        assert!(!workspace_matches(
+            "/home/user/my",
+            Some("/home/user/my-app"),
+            "-home-user-my-app"
+        ));
+        assert!(workspace_matches(
+            "/home/user/app",
+            Some("/home/user/app/src"),
+            "-home-user-app-src"
+        ));
+        assert!(workspace_matches(
+            "/home/user/app/",
+            Some("/home/user/app"),
+            "-home-user-app"
+        ));
+        assert!(workspace_matches(
+            "C:\\Users\\user\\app",
+            Some("C:\\Users\\user\\app\\src"),
+            "C--Users-user-app-src"
+        ));
+        assert!(!workspace_matches(
+            "C:\\Users\\user\\app",
+            Some("C:\\Users\\user\\app.old"),
+            "C--Users-user-app-old"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("claude-import-sib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (folder, id, cwd) in [
+            ("-home-user-app", "sess-app", "/home/user/app"),
+            ("-home-user-app-old", "sess-old", "/home/user/app-old"),
+        ] {
+            let project = dir.join("projects").join(folder);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                format!(
+                    "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ids: Vec<String> = list_sessions(&dir, "/home/user/app", false)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["sess-app".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
