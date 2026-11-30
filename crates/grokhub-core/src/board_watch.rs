@@ -481,9 +481,25 @@ fn meta_fresh(meta: &LeaseMeta, now_ms: u64) -> bool {
     )
 }
 
+/// Whether the file at `path` was written within
+/// [`crate::scheduler_lease::LEASE_FRESH_MS`] of now by the wall clock. A file
+/// time far ahead (a clock that jumped back) is not, so it cannot hold a lease
+/// forever, and neither is a file that is gone or has no time.
+fn written_within_fresh(path: &Path) -> bool {
+    let Ok(written) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let age = match written.elapsed() {
+        Ok(age) => age,
+        Err(ahead) => ahead.duration(),
+    };
+    age.as_millis() < u128::from(crate::scheduler_lease::LEASE_FRESH_MS)
+}
+
 /// Take the local lease for a [`card_key`]. One winner. A lease older than
 /// [`crate::scheduler_lease::LEASE_FRESH_MS`] can be retaken. A meta file
-/// that is still being written is left alone.
+/// that does not parse is left alone while it may still be being written,
+/// and retaken once its file time is that old (a crash left it).
 pub fn try_acquire(
     config_dir: &Path,
     card_key: &str,
@@ -513,7 +529,11 @@ pub fn try_acquire(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let Some(held) = read_meta(&dir) else {
-                    return Ok(false);
+                    if written_within_fresh(&path) {
+                        return Ok(false);
+                    }
+                    let _ = fs::remove_file(&path);
+                    continue;
                 };
                 if held.watcher == watcher && meta_fresh(&held, now_ms) {
                     write_private_atomic(&path, raw.as_bytes())?;
@@ -1339,6 +1359,50 @@ mod tests {
         );
         let times: Vec<u64> = activities(&d).iter().map(|row| row.at_ms).collect();
         assert_eq!(times, vec![NOW, NOW, NOW, last, last]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_empty_lease_file_left_by_a_crash_goes_stale_and_a_new_one_still_holds() {
+        let d = dir("empty-lease");
+        enabled(&d, vec![project()]);
+        let now = crate::now_ms();
+        let ten_days = std::time::Duration::from_secs(10 * 24 * 60 * 60);
+        for (id, age) in [
+            ("card-old", ten_days),
+            ("card-new", std::time::Duration::ZERO),
+        ] {
+            let lease = lease_dir(&d, &card_key(&project(), id));
+            fs::create_dir_all(&lease).unwrap();
+            let file = fs::File::create(lease.join("meta.json")).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        let board = Arc::new(Board::new(vec![
+            card("card-old", "Code", "Ready"),
+            card("card-new", "Code", "Ready"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let seen = super::tick(&d, &registry, now, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-old".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(board.status("card-new"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-old", "Card card-old"),
+                line("started", "card-old", "session shell-board-1"),
+                line("write_back", "card-old", "in progress"),
+                line("skipped", "card-new", "lease held"),
+            ]
+        );
+        let held = read_meta(&lease_dir(&d, &card_key(&project(), "card-old"))).unwrap();
+        assert_eq!(held.watcher, "7:proj-1");
         let _ = fs::remove_dir_all(&d);
     }
 
