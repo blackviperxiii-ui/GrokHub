@@ -133,6 +133,7 @@ const MINE = UNITS.map((u) => u.key).filter((key) => OWNER.get(key) === PART);
 const ran = new Set();
 /** True when this part runs `key`, and records that it did. */
 function take(key) {
+  if (!OWNER.has(key)) throw new Error(`shots unit "${key}" is missing from UNITS`);
   if (OWNER.get(key) !== PART) return false;
   ran.add(key);
   return true;

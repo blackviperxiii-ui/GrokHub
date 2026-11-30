@@ -1,0 +1,1 @@
+- CI: the Rust test pick for a pull request always includes grokhub-core, grokhub-agent and xtask, whose guard tests read other crates' files, and the embedded-file guard now reads includes that rustfmt splits over several lines.
