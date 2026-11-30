@@ -2458,7 +2458,7 @@ export function sessionsBoardReshape(
 /** The workboard (src-tauri/src/workboard.rs), from the cabin's workboard.json. */
 export type BoardLane = "followUp" | "todo" | "doing" | "blocked" | "done";
 
-export type StepStatus = "planned" | "doing" | "done" | "skipped" | "failed";
+export type WorkStepStatus = "planned" | "doing" | "done" | "skipped" | "failed";
 export type GateKind = "command" | "file_exists" | "ci_green" | "screenshot_diff" | "reviewer" | "human";
 export type Verdict = "pass" | "fail";
 
@@ -2475,7 +2475,7 @@ export interface StepCheck {
 
 export interface WorkStepView {
   text: string;
-  status: StepStatus;
+  status: WorkStepStatus;
   /** A workflow step's check; a plain step has none. */
   check?: StepCheck;
 }
@@ -2652,7 +2652,7 @@ export interface WorkflowProof {
 
 export interface PipelineStep {
   text: string;
-  status: StepStatus;
+  status: WorkStepStatus;
   doneWhen?: string;
   attempts?: number;
   /** Oldest first. */
