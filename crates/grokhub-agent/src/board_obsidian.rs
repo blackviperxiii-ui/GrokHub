@@ -6,7 +6,7 @@
 //! implementations; this module does not speak to them.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -249,14 +249,59 @@ fn with_board<T>(
     edit: impl FnOnce(&mut Doc) -> Result<T, String>,
 ) -> Result<T, String> {
     let _guard = acquire_guard(path)?;
-    let text = read_text(path)?;
+    let raw = read_raw(path)?;
+    let text = to_lf(&raw);
     let mut doc = parse_doc(&text)?;
     let value = edit(&mut doc)?;
     let rendered = render(&doc);
     if rendered != text {
-        grokhub_core::work_file::write_private_atomic(path, rendered.as_bytes())?;
+        let rendered = if raw.contains("\r\n") {
+            rendered.replace('\n', "\r\n")
+        } else {
+            rendered
+        };
+        write_note(path, &rendered)?;
     }
     Ok(value)
+}
+
+/// Replace the note in one rename. The new file keeps the note's permissions
+/// and, on Windows, takes the folder's inherited access, as an editor's save
+/// would. It is not made private to this user.
+fn write_note(path: &Path, text: &str) -> Result<(), String> {
+    let permissions = fs::metadata(path)
+        .map_err(|err| err.to_string())?
+        .permissions();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.grokhub-{}.tmp", next_token()));
+    let written = write_then_rename(&tmp, path, text, permissions);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(|err| err.to_string())
+}
+
+fn write_then_rename(
+    tmp: &Path,
+    path: &Path,
+    text: &str,
+    permissions: fs::Permissions,
+) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::set_permissions(tmp, permissions)?;
+    // Windows refuses a replace while another reader holds the file for a moment.
+    let mut renamed = fs::rename(tmp, path);
+    for _ in 0..5 {
+        if renamed.is_ok() || !cfg!(windows) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        renamed = fs::rename(tmp, path);
+    }
+    renamed
 }
 
 fn acquire_guard(board: &Path) -> Result<Guard, String> {
@@ -299,11 +344,19 @@ fn guard_stale(path: &Path) -> bool {
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
+    Ok(to_lf(&read_raw(path)?))
+}
+
+fn read_raw(path: &Path) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
     if text.len() > READ_CAP {
         return Err("That Obsidian board is too large.".into());
     }
-    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+    Ok(text)
+}
+
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn parse_doc(text: &str) -> Result<Doc, String> {
@@ -1075,6 +1128,38 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, "Code.md");
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claim_keeps_the_note_line_endings_and_permissions() {
+        let (root, board) = vault("crlf");
+        fs::write(&board, FIXTURE.replace('\n', "\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&board, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let config = project(&board);
+        let card = ObsidianBoard.list_mine(&config).unwrap().remove(0);
+        assert!(ObsidianBoard.claim(&config, &card).unwrap().confirmed);
+        let text = fs::read_to_string(&board).unwrap();
+        assert!(text.contains("\r\n"));
+        assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
+        let lf = text.replace("\r\n", "\n");
+        assert_eq!(
+            cards_in(&lf, "Ready"),
+            vec!["- [ ] Other card #Cursor ^card-other".to_string()]
+        );
+        assert!(
+            cards_in(&lf, "In Progress")[0].starts_with("- [ ] Mine card #Code %%grokhub-lock:")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&board).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
