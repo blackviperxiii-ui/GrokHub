@@ -269,6 +269,68 @@ mod tests {
         assert!(raw.contains("\"ok\""));
     }
 
+    /// A heal must never loosen approvals, permission rules, or safety guards.
+    /// Only the corrupt-settings reset may rewrite `app.json`, and a valid
+    /// file with guard values is left alone.
+    #[test]
+    fn heal_refuses_to_loosen_safety_guards_and_keeps_literal_values() {
+        let dir = std::env::temp_dir().join(format!("gh-err-safe-{}", grokhub_core::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shell_body = "{\n  \"approvals\": \"ask\",\n  \"desktopControl\": false\n}\n";
+        let rules_body =
+            "{\n  \"allow\": [],\n  \"ask\": [],\n  \"deny\": [\"Bash(rm *)\"]\n}\n";
+        let app_body =
+            "{\n  \"screen_record\": false,\n  \"priorityServiceTier\": false\n}\n";
+        let shell = dir.join("shell.json");
+        let rules = dir.join("permission-rules.json");
+        let app = dir.join("app.json");
+        std::fs::write(&shell, shell_body).unwrap();
+        std::fs::write(&rules, rules_body).unwrap();
+        std::fs::write(&app, app_body).unwrap();
+
+        assert_eq!(
+            grokhub_core::playbook(ErrorCategory::Settings),
+            &[HealAction::ResetCorruptSettings]
+        );
+
+        let mut healer = ShellHealer {
+            config_dir: dir.clone(),
+            last: Vec::new(),
+        };
+        let (attempts, outcome) =
+            grokhub_core::run_playbook(ErrorCategory::Settings, &mut healer, 1_000, None);
+        assert_eq!(outcome, HealOutcome::Healed);
+        assert_eq!(healer.last, vec![HealAction::ResetCorruptSettings]);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, HealOutcome::Healed);
+
+        // Valid settings file: reset refuses to rewrite; guard values stay.
+        assert_eq!(std::fs::read_to_string(&app).unwrap(), app_body);
+        assert_eq!(std::fs::read_to_string(&shell).unwrap(), shell_body);
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), rules_body);
+        assert!(shell_body.contains("\"approvals\": \"ask\""));
+        assert!(rules_body.contains("\"deny\": [\"Bash(rm *)\"]"));
+        assert!(app_body.contains("\"screen_record\": false"));
+
+        // Every other heal action also leaves safety files untouched.
+        for action in [
+            HealAction::RestartLocalModel,
+            HealAction::UnloadLocalModel,
+            HealAction::ResumeDownload,
+            HealAction::MarkUrlDead,
+            HealAction::ReconnectMcp,
+            HealAction::DisableMcp,
+            HealAction::FallBackModel,
+            HealAction::ReloadUiPane,
+        ] {
+            let _ = healer.run(action);
+            assert_eq!(std::fs::read_to_string(&shell).unwrap(), shell_body);
+            assert_eq!(std::fs::read_to_string(&rules).unwrap(), rules_body);
+            assert_eq!(std::fs::read_to_string(&app).unwrap(), app_body);
+        }
+    }
+
     #[test]
     fn markdown_export_has_no_chat_toggle_fields() {
         let md = grokhub_core::report_markdown(&ErrorReport {

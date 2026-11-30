@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
 import { runLayoutSweep } from "./layout-sweep.mjs";
+import { runWorkflowBoardShots } from "./workflow-board-shot.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 
@@ -330,6 +331,7 @@ async function run() {
       }
 
       await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
+      errors.push(...(await runWorkflowBoardShots({ origin: ORIGIN, outDir: OUT, browser })));
     } finally {
       await browser.close();
     }

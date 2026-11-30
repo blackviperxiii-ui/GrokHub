@@ -8,16 +8,23 @@
 //!
 //! Before a job starts, [`reserve`] checks its need against the sampler's
 //! free RAM and VRAM. If it doesn't fit, the least recently used entry that
-//! may go is unloaded first. If it still doesn't fit, the job is declined
-//! instead of overloading the computer.
+//! may go is unloaded first. If a chat model is still answering, a picture
+//! waits for that run to finish and then unloads it. If it still doesn't
+//! fit, the job is declined instead of overloading the computer.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::local_autoconfig::LaunchArgs;
 use super::local_scale::{Room, RAM_SHARE_PCT};
 use super::local_sidecar as sidecar;
+
+/// How long a picture waits for a busy chat model to finish before giving up.
+pub const PICTURE_WAIT: Duration = Duration::from_secs(120);
+/// How often a waiting picture re-checks whether the chat model is free.
+const PICTURE_WAIT_POLL: Duration = Duration::from_millis(50);
 
 /// What holds the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +294,7 @@ impl Hold {
         let id = self.id;
         // `reserve_after` finishes this record whatever it answers.
         std::mem::forget(self);
-        reserve_after(Some(id), kind, need, may_unload)
+        reserve_after(Some(id), kind, need, may_unload, &|| false)
     }
 }
 
@@ -328,15 +335,56 @@ pub fn held() -> bool {
 
 /// Room for a `kind` job that needs `need`, held until the [`Hold`] drops.
 /// With `may_unload`, the chat server unloads first when that makes room
-/// (it loads again on the next message). `Err` is the MB it needed free.
-/// With no reading it starts, as it always has.
+/// (it loads again on the next message). A picture waits when the chat
+/// model is still answering, then unloads it (including Keep loaded).
+/// `Err` is the MB it needed free. With no reading it starts, as it always has.
 pub fn reserve(kind: Kind, need: Mem, may_unload: bool) -> Result<Hold, u64> {
-    reserve_after(None, kind, need, may_unload)
+    reserve_after(None, kind, need, may_unload, &|| false)
+}
+
+/// [`reserve`] that stops waiting when `stop` says so (chat cancel).
+pub fn reserve_until(
+    kind: Kind,
+    need: Mem,
+    may_unload: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Hold, u64> {
+    reserve_after(None, kind, need, may_unload, stop)
 }
 
 /// [`reserve`], finishing job `prev` first when there is one. The new record
 /// goes in, and `prev` is marked finished, under one ledger lock.
-fn reserve_after(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> Result<Hold, u64> {
+fn reserve_after(
+    prev: Option<u64>,
+    kind: Kind,
+    need: Mem,
+    may_unload: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Hold, u64> {
+    let picture = matches!(kind, Kind::Picture | Kind::PictureGuard);
+    let until = Instant::now() + PICTURE_WAIT;
+    loop {
+        match try_reserve(prev, kind, need, may_unload) {
+            Ok(hold) => return Ok(hold),
+            Err(need_mb)
+                if !picture
+                    || !may_unload
+                    || stop()
+                    || Instant::now() >= until
+                    || sidecar::in_flight() == 0 =>
+            {
+                // Idle Keep-loaded models unload on the first try. Only a
+                // coding (or other) run still answering is worth waiting out.
+                return Err(need_mb);
+            }
+            Err(_) => {
+                std::thread::sleep(PICTURE_WAIT_POLL);
+            }
+        }
+    }
+}
+
+fn try_reserve(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> Result<Hold, u64> {
     let _one = ADMIT.lock().unwrap_or_else(|e| e.into_inner());
     let now = grokhub_core::now_ms();
     let swap = |prev: Option<u64>| {
@@ -365,17 +413,25 @@ fn reserve_after(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> 
     };
     let resident = sidecar::resident();
     // A model still starting is in no reading yet and can't go: count only
-    // what is free now.
+    // what is free now. For a picture, treat Keep loaded as unloadable so
+    // admit sees the room freeing.
+    let picture = matches!(kind, Kind::Picture | Kind::PictureGuard);
     let chat = match (&resident.chat, resident.starting) {
-        (Some(r), false) if may_unload => vec![chat_entry(r, room.unified)],
+        (Some(r), false) if may_unload => {
+            let mut entry = chat_entry(r, room.unified);
+            if picture && sidecar::keep_loaded() && sidecar::in_flight() == 0 {
+                entry.pinned = false;
+            }
+            vec![entry]
+        }
         _ => Vec::new(),
     };
     match admit(need, free, &chat, room.unified) {
         Admit::Fits => Ok(swap(prev)),
         // Only the chat server can be on the list. It unloads only if it is
-        // still that model and still free to go.
+        // still that model and free to go (pictures may drop Keep loaded).
         Admit::Evict(_) => match &resident.chat {
-            Some(r) if sidecar::unload_for(reason(kind), &r.model) => Ok(swap(prev)),
+            Some(r) if sidecar::unload_for_opts(reason(kind), &r.model, picture) => Ok(swap(prev)),
             _ => decline(prev, need.total()),
         },
         Admit::Decline { need_mb } => decline(prev, need_mb),
@@ -743,5 +799,60 @@ mod tests {
         assert!(held());
         drop(next);
         assert!(!held());
+    }
+
+    #[test]
+    fn a_picture_waits_on_a_busy_fake_memory_probe_then_stops_when_told() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+        super::super::local_scale::clear_room();
+        // Fake short free memory: without an unloadable chat model the
+        // picture cannot start. A busy (in-flight) probe makes it wait.
+        super::super::local_scale::set_room(
+            Room {
+                free_vram_mb: None,
+                free_ram_mb: 4_096,
+                cpu_busy_pct: None,
+                on_battery: false,
+                unified: false,
+            },
+            grokhub_core::now_ms(),
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let busy = sidecar::busy();
+        assert!(sidecar::in_flight() > 0);
+        let flag = stop.clone();
+        let waiter = thread::spawn(move || {
+            reserve_until(Kind::Picture, Mem::ram(7_680), true, &|| {
+                flag.load(Ordering::SeqCst)
+            })
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert!(!waiter.is_finished(), "still waiting on the busy probe");
+        stop.store(true, Ordering::SeqCst);
+        let err = waiter.join().expect("waiter");
+        drop(busy);
+        super::super::local_scale::clear_room();
+        assert!(
+            err.is_err(),
+            "stop ends the wait with the short-memory refusal"
+        );
+    }
+
+    #[test]
+    fn a_picture_admits_once_an_idle_keep_loaded_chat_model_is_treated_as_free() {
+        // Same numbers as the pinned Decline case above: with the chat
+        // model counted as unloadable (idle Keep loaded), admit Evicts.
+        let picture = Mem::ram(7_680);
+        let free = budget(&room(Some(2_048), 5_120), 0, &[]);
+        assert_eq!(
+            admit(picture, free, &[chat(5_000, 0, 9, true)], false),
+            Admit::Decline { need_mb: 7_680 }
+        );
+        assert_eq!(
+            admit(picture, free, &[chat(5_000, 0, 9, false)], false),
+            Admit::Evict(vec![Kind::Chat])
+        );
     }
 }

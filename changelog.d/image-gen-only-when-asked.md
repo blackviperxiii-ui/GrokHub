@@ -1,0 +1,1 @@
+- Image tools run only when the user asks for a picture, never show an approval card, and wait for a busy local model to free memory instead of failing with an 8 GB message.

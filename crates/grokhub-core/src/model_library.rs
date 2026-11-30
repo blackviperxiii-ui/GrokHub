@@ -242,6 +242,14 @@ fn failed_at(step: Step) -> String {
 
 /// The row error for how `m`'s download ended; `None` when it finished or
 /// the user paused or cancelled it.
+/// True when a download failure is a missing / forbidden Hugging Face file
+/// (401, 403, or 404), not a transient cut that resume can finish.
+pub fn download_file_unavailable(why: &str) -> bool {
+    why.contains("status code 401")
+        || why.contains("status code 403")
+        || why.contains("status code 404")
+}
+
 pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
     let (step, message) = match out {
         Outcome::Failed {
@@ -249,7 +257,13 @@ pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
             why,
         } => (
             *step,
-            format!("{why} Download it again to pick up where it stopped."),
+            if download_file_unavailable(why) {
+                format!(
+                    "{why} The file isn't available on Hugging Face (removed, private, or gated)."
+                )
+            } else {
+                format!("{why} Download it again to pick up where it stopped.")
+            },
         ),
         Outcome::Failed { step, why } => (*step, why.clone()),
         Outcome::BadChecksum => (
@@ -468,6 +482,29 @@ mod tests {
             cut.message,
             "The download of Gemma 4 31B stopped: reset Download it again to pick up where it stopped."
         );
+        let gone = row_error(
+            m,
+            &Outcome::Failed {
+                step: Step::Download,
+                why: "Couldn't download Gemma 4 31B: https://huggingface.co/acme/x/resolve/main/x.gguf: status code 401".into(),
+            },
+        )
+        .unwrap();
+        assert!(gone.message.contains("isn't available"), "{}", gone.message);
+        assert!(
+            !gone.message.contains("pick up where it stopped"),
+            "{}",
+            gone.message
+        );
+        assert!(download_file_unavailable(
+            "Couldn't download X: https://huggingface.co/a/b/resolve/main/c.gguf: status code 403"
+        ));
+        assert!(download_file_unavailable(
+            "Couldn't download X: https://huggingface.co/a/b/resolve/main/c.gguf: status code 404"
+        ));
+        assert!(!download_file_unavailable(
+            "The download of Gemma 4 31B stopped: reset"
+        ));
         let bad = row_error(m, &Outcome::BadChecksum).unwrap();
         assert_eq!(
             (bad.step, bad.detail.as_str()),

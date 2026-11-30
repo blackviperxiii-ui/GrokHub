@@ -1266,11 +1266,17 @@ describe("Code tab", () => {
   });
 
   it("renders a verdict badge, filters findings, and jumps to file:line_start", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
     api.codeRepo.mockResolvedValue(repo());
+    api.codeFileRead.mockReset();
+    api.codeFileRead.mockResolvedValue({ path: "src/review.rs", text: "one\ntwo\nthree\n", root: "/work/demo" });
     api.loadChat.mockResolvedValue({
       id: "shell-new-1",
       title: "Code",
-      lines: [{ role: "assistant", text: REVIEW_JSON }],
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
       earlier: 0,
     });
     render(<Code shown onOpenSettings={() => {}} />);
@@ -1286,6 +1292,7 @@ describe("Code tab", () => {
     expect(screen.queryByRole("button", { name: "src/lib.rs:3" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "src/review.rs:12" }));
     expect(await screen.findByText("Opened src/review.rs at line 12.")).toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledWith("src/review.rs");
   });
 
   it("shows the markdown fallback when the review reply is not JSON", async () => {
@@ -1293,7 +1300,10 @@ describe("Code tab", () => {
     api.loadChat.mockResolvedValue({
       id: "shell-new-1",
       title: "Code",
-      lines: [{ role: "assistant", text: "Looks good overall." }],
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: "Looks good overall." },
+      ],
       earlier: 0,
     });
     render(<Code shown onOpenSettings={() => {}} />);
@@ -1303,5 +1313,99 @@ describe("Code tab", () => {
     expect(await screen.findByText(CODE_REVIEW_FALLBACK)).toBeInTheDocument();
     expect(screen.getByLabelText("Review as markdown")).toHaveTextContent("Looks good overall.");
     expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
+  });
+
+  it("a project switch drops the old project's review and does not reopen its finding", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeFileRead.mockReset();
+    api.codeFileRead.mockResolvedValue({ path: "src/review.rs", text: "one\ntwo\nthree\n", root: "/work/demo" });
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(await screen.findByRole("button", { name: "src/review.rs:12" }));
+    expect(await screen.findByText("Opened src/review.rs at line 12.")).toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(barButton("stub switch"));
+    await settle();
+    expect(await screen.findByRole("button", { name: "Ask the agent to review" })).toBeInTheDocument();
+    expect(screen.queryByText("One risky unwrap in the new parser.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Opened src/review.rs at line 12.")).not.toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a finding the editor cannot open shows the refusal, not that it opened", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeFileRead.mockReset();
+    api.codeFileRead.mockRejectedValue("That path is outside the project.");
+    const reply = JSON.stringify({
+      verdict: "needs-attention",
+      summary: "One finding outside the project.",
+      findings: [
+        {
+          severity: "high",
+          title: "Key file",
+          body: "b",
+          file: "../../.ssh/id_rsa",
+          line_start: 1,
+          line_end: 1,
+          confidence: 0.9,
+          recommendation: "r",
+          next_steps: [],
+        },
+      ],
+    });
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: reply },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(await screen.findByRole("button", { name: "../../.ssh/id_rsa:1" }));
+    expect(await screen.findByText("That path is outside the project.")).toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledWith("../../.ssh/id_rsa");
+    await settle();
+    expect(screen.queryByText("Opened ../../.ssh/id_rsa at line 1.")).not.toBeInTheDocument();
+  });
+
+  it("a reply to another message is not read as the review the box was offering", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: "Rename the helper to parse_reply." },
+        { role: "assistant", text: "Renamed the helper." },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
+    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`box [${CODE_REVIEW_PROMPT}]`);
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(screen.queryByText(CODE_REVIEW_FALLBACK)).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Code review" })).not.toBeInTheDocument();
   });
 });

@@ -65,7 +65,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 7
+version = 8
 
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"
@@ -478,16 +478,16 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m"
 name = "DeepSeek R1-0528 Qwen3 8B"
-repo = "richardyoung/DeepSeek-R1-0528-Qwen3-8B-heretic-GGUF"
-file = "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf"
-sha256 = "f8f40f6c770a70cc30a41385a4c45f85120ec937cf7ab11e06cb1c2090055531"
+repo = "mradermacher/DeepSeek-R1-0528-Qwen3-8B-heretic-GGUF"
+file = "DeepSeek-R1-0528-Qwen3-8B-heretic.Q4_K_M.gguf"
+sha256 = "2b191a001a218370eaa25dacbf044cad127a97fb49c0c32c07c428ccf92d3b28"
 download_mb = 4795
 quant = "Q4_K_M"
 license = "MIT"
 kind = "chat"
 use_case = "reasoning"
 optional = true
-abliterated = { by = "richardyoung", method = "heretic" }
+abliterated = { by = "mradermacher", method = "heretic" }
 badges = ["tools", "reasoning"]
 skills = { quality = 58, chat = 52, code = 60, reason = 72, write = 45, long = 58, adult = 44 }
 tier = "T2"
@@ -506,16 +506,16 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "ibm-granite4.2-8b-heretic-q4_k_m"
 name = "IBM Granite 4.2 8B"
-repo = "richardyoung/granite-4.2-8b-heretic-GGUF"
-file = "granite-4.2-8b-heretic-Q4_K_M.gguf"
-sha256 = "a1bb043db13950708af1216079ef584bc938528a05244962f3505b1b814b12e1"
+repo = "mradermacher/granite-4.2-8b-abliterated-GGUF"
+file = "granite-4.2-8b-abliterated.Q4_K_M.gguf"
+sha256 = "067611d7acef090b21ff72cf3e38559e03d3df7b9d3f921c43c05f284aa6a1d3"
 download_mb = 5100
 quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "chat"
 use_case = "general-chat"
 optional = true
-abliterated = { by = "richardyoung", method = "heretic" }
+abliterated = { by = "mradermacher", method = "abliteration" }
 badges = ["tools", "reasoning"]
 skills = { quality = 54, chat = 55, code = 56, reason = 56, write = 50, long = 56, adult = 46 }
 tier = "T2"
@@ -651,16 +651,16 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "microsoft-phi4-mini-3.8b-heretic-q4_k_m"
 name = "Microsoft Phi-4-mini 3.8B"
-repo = "richardyoung/Phi-4-mini-instruct-heretic-GGUF"
-file = "Phi-4-mini-instruct-heretic-Q4_K_M.gguf"
-sha256 = "15b925dec5237c100597068357360d22750c6eee6fa02ba6bdb81fd564f0cbcf"
+repo = "mradermacher/Phi-4-mini-instruct-heretic-GGUF"
+file = "Phi-4-mini-instruct-heretic.Q4_K_M.gguf"
+sha256 = "bcab8b877bfe32f7dc5df11ac36b733d37c91f5855d51ed2c96afa37bd30c49a"
 download_mb = 2378
 quant = "Q4_K_M"
 license = "MIT"
 kind = "chat"
 use_case = "general-chat"
 optional = true
-abliterated = { by = "richardyoung", method = "heretic" }
+abliterated = { by = "mradermacher", method = "heretic" }
 badges = ["tools"]
 skills = { quality = 44, chat = 44, code = 46, reason = 52, write = 40, long = 36, adult = 40 }
 tier = "T1"
@@ -798,16 +798,16 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "ibm-granite4.2-3b-heretic-q4_k_m"
 name = "IBM Granite 4.2 3B"
-repo = "richardyoung/granite-4.2-3b-heretic-GGUF"
-file = "granite-4.2-3b-heretic-Q4_K_M.gguf"
-sha256 = "198acf45f90e07463b8eeba1b6083bb675bfb83a0d9fd3cda5ccd850e4cbb23b"
+repo = "mradermacher/granite-4.2-3b-Heretic-GGUF"
+file = "granite-4.2-3b-Heretic.Q4_K_M.gguf"
+sha256 = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be"
 download_mb = 2140
 quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "chat"
 use_case = "general-chat"
 optional = true
-abliterated = { by = "richardyoung", method = "heretic" }
+abliterated = { by = "mradermacher", method = "heretic" }
 badges = ["tools", "reasoning"]
 skills = { quality = 38, chat = 40, code = 38, reason = 40, write = 36, long = 34, adult = 26 }
 tier = "T1"
@@ -1145,16 +1145,16 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "ibm-granite4.2-3b-heretic-drafter-q4_k_m"
 name = "IBM Granite 4.2 3B (drafter)"
-repo = "richardyoung/granite-4.2-3b-heretic-GGUF"
-file = "granite-4.2-3b-heretic-Q4_K_M.gguf"
-sha256 = "198acf45f90e07463b8eeba1b6083bb675bfb83a0d9fd3cda5ccd850e4cbb23b"
+repo = "mradermacher/granite-4.2-3b-Heretic-GGUF"
+file = "granite-4.2-3b-Heretic.Q4_K_M.gguf"
+sha256 = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be"
 download_mb = 2140
 quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "drafter"
 use_case = "general-chat"
 pairs_with = "ibm-granite4.2-8b-heretic-q4_k_m"
-abliterated = { by = "richardyoung", method = "heretic" }
+abliterated = { by = "mradermacher", method = "heretic" }
 badges = []
 tier = "T2"
 route = "local:small"
@@ -1163,7 +1163,7 @@ run_mb = 2590   # 2140 weights + ~150 KV + 300 overhead (shares the target's con
 needs_avx2 = true
 min_budget = {}
 tok_s = { gpu = 0, unified = 0, cpu = 0 }
-# source: https://huggingface.co/richardyoung/granite-4.2-3b-heretic-GGUF/tree/main ; Same file as the 3B chat row; same Granite 4.2 family tokenizer (not byte-compared).
+# source: https://huggingface.co/mradermacher/granite-4.2-3b-Heretic-GGUF/tree/main ; Same file as the 3B chat row; same Granite 4.2 family tokenizer (not byte-compared).
 
 # Speech to text: NVIDIA's Parakeet TDT 0.6B v3 (25 European languages), the
 # sherpa-onnx int8 export. It runs in the speech engine (`voice_engine.rs`)

@@ -151,10 +151,21 @@ pub fn tool_set_for_kind(kind: &str) -> ToolSet {
 /// Filter [`schemas_for`] by `set`. Order is preserved (stable prefix stays stable).
 pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
     if set.strict {
-        return super::defs::all_defs()
+        let mut tools: Vec<Value> = super::defs::all_defs()
             .filter(|def| (def.visible)(gate) && set.allows(def.name))
             .map(|def| (def.schema)())
             .collect();
+        // Strict coding sets omit MCP from `all_defs`; when `with_mcp` is on
+        // (Code tab), append connector tools from the full schema list.
+        if set.mcp {
+            for tool in schemas_for(gate) {
+                let name = tool["name"].as_str().unwrap_or("");
+                if set.allows(name) && !tools.iter().any(|t| t["name"].as_str() == Some(name)) {
+                    tools.push(tool);
+                }
+            }
+        }
+        return tools;
     }
     let all = schemas_for(gate);
     if set.is_full() {

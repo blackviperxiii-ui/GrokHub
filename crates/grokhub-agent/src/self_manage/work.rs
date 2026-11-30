@@ -276,6 +276,7 @@ pub fn run(ctx: &SelfCtx<'_>, tool: &str, args: &Value) -> Result<String, String
                         .map(|t| WorkStep {
                             text: t.to_string(),
                             status: StepStatus::Planned,
+                            ..Default::default()
                         })
                         .collect()
                 })

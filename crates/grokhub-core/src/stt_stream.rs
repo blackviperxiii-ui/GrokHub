@@ -36,9 +36,6 @@ pub fn stt_stream_url_with(keyterms: &[&str], redact: Option<&crate::voice::SttR
                 url.push_str(&query_escape(group));
             }
         }
-        if opts.show_redacted_text {
-            url.push_str("&show_redacted_text=true");
-        }
     }
     for term in keyterms {
         let term: String = term.chars().take(50).collect();
@@ -255,7 +252,7 @@ mod tests {
         assert!(!url.contains("redact="));
         let pii = stt_stream_url_with(&["Grok"], Some(&crate::voice::SttRedact::pii()));
         assert!(pii.contains("&redact=pii"), "{pii}");
-        assert!(pii.contains("&show_redacted_text=true"), "{pii}");
+        assert!(!pii.contains("show_redacted_text"), "{pii}");
     }
 
     #[test]
@@ -272,9 +269,9 @@ mod tests {
         );
         assert_eq!(
             parse_stt_event(
-                r#"{"type":"transcript.done","text":"ssn 111-11-1111","redacted_text":"ssn [REDACTED]"}"#
+                r#"{"type":"transcript.done","text":"ssn [SSN_1]","redacted_text":"ssn 111-11-1111"}"#
             ),
-            SttEvent::Done("ssn [REDACTED]".into()),
+            SttEvent::Done("ssn [SSN_1]".into()),
         );
         assert_eq!(
             parse_stt_event(r#"{"type":"transcript.done","text":" all of it ","duration":2.1}"#),

@@ -4260,6 +4260,178 @@ textarea.code {
   white-space: nowrap;
 }
 
+/* A workflow card's face: one segment a step, then the step it is on. */
+.wf-rail {
+  display: flex;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wf-seg {
+  flex: 1 1 0;
+  height: 4px;
+  border-radius: var(--radius-xs);
+  background: var(--border);
+}
+
+.wf-seg.doing,
+.wf-seg.checking {
+  background: var(--accent);
+}
+
+.wf-seg.checking {
+  animation: wf-checking 1.2s ease-in-out infinite;
+}
+
+.wf-seg.passed {
+  background: var(--ok);
+}
+
+.wf-seg.failed {
+  background: var(--amber);
+}
+
+.wf-seg.blocked {
+  background: var(--danger-text);
+}
+
+.wf-seg.skipped {
+  background: var(--muted);
+}
+
+@keyframes wf-checking {
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-seg.checking {
+    animation: none;
+  }
+}
+
+.wf-now,
+.wf-step-head,
+.wf-blocked,
+.wf-timeline li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 0;
+}
+
+.wf-state,
+.wf-tries {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.wf-state.failed {
+  color: var(--amber);
+}
+
+.wf-state.blocked {
+  color: var(--danger-text);
+}
+
+.wf-state.passed {
+  color: var(--ok);
+}
+
+.wf-blocked {
+  color: var(--danger-text);
+}
+
+/* A check's verdict; Needs you opens the approval card. */
+.wf-pill {
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  font-size: var(--font-caption);
+}
+
+.wf-pill.pass {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.wf-pill.fail {
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+
+.wf-pill.needs-you {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.wf-detail h4,
+.wf-timeline h4 {
+  margin: 12px 0 4px;
+  font-size: var(--font-body);
+  font-weight: 600;
+}
+
+.wf-steps,
+.wf-evidence,
+.wf-timeline ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wf-step + .wf-step {
+  margin-top: 8px;
+}
+
+.wf-step.passed .wf-step-text,
+.wf-step.skipped .wf-step-text {
+  color: var(--muted);
+}
+
+.wf-step .card.permission {
+  margin-top: 8px;
+}
+
+.wf-proof {
+  margin-top: 4px;
+}
+
+.wf-proof summary {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.wf-reason {
+  margin: 4px 0;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--border);
+}
+
+.wf-evidence pre {
+  margin: 4px 0;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.wf-shot {
+  display: block;
+  max-width: 240px;
+  max-height: 160px;
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+}
+
+.wf-picker {
+  display: contents;
+}
+
 .work-checkpoint {
   display: grid;
   grid-template-columns: max-content 1fr;

@@ -280,6 +280,7 @@ pub mod work_resume;
 pub mod work_run;
 pub mod work_triage;
 pub mod workboard;
+pub mod workflow;
 pub mod wow_addon;
 pub mod wow_saved;
 pub mod xai_signin;

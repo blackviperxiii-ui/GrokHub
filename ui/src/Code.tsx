@@ -31,6 +31,7 @@ import {
   type CodeRepo,
 } from "./api";
 import {
+  CODE_REVIEW_JSON_SCHEMA,
   CODE_REVIEW_PROMPT,
   parseCodeReview,
   type ReviewOutput,
@@ -236,12 +237,19 @@ export function Code({
     codeSessionBind(id).then(show, show);
   }, []);
 
-  const startReview = useCallback(() => {
-    awaitingReview.current = true;
+  /** The review on screen, its filter and its jump belong to one project. */
+  const dropReview = useCallback(() => {
+    awaitingReview.current = false;
     setReview(null);
     setReviewFilter("all");
+    setJump(null);
+  }, []);
+
+  const startReview = useCallback(() => {
+    dropReview();
+    awaitingReview.current = true;
     startSession(CODE_REVIEW_PROMPT);
-  }, [startSession]);
+  }, [dropReview, startSession]);
 
   /** A message to the lead, sent in the session the agent window shows. */
   const askLead = useCallback((text: string) => {
@@ -318,6 +326,10 @@ export function Code({
     awaitingReview.current = false;
     loadChat(id).then(
       (transcript) => {
+        // Review only puts its prompt in the box: a turn the person sent
+        // without it is not the review.
+        const asked = [...transcript.lines].reverse().find((line) => line.role === "user");
+        if (!asked?.text.includes(CODE_REVIEW_JSON_SCHEMA)) return;
         const last = [...transcript.lines].reverse().find((line) => line.role === "assistant");
         if (!last) {
           setReview({ kind: "markdown", text: "No review reply yet." });
@@ -363,8 +375,9 @@ export function Code({
   }, [ended, session]);
 
   // The app works in another folder than when this tab last looked (a switch
-  // here, or a project bound in chat): the agent window starts a session
-  // there. A reply still running keeps its session and its folder.
+  // here, or a project bound in chat): the old project's review goes, and the
+  // agent window starts a session there. A reply still running keeps its
+  // session and its folder.
   // With no open project, the window stays on Projects (restart default),
   // not a mid-session Editor/Helpers/Tests/Skills pick from last time.
   const onFolder = useCallback(
@@ -378,9 +391,11 @@ export function Code({
           return "projects";
         });
       }
-      if (before !== undefined && before !== next && !busyNow.current) startSession("");
+      if (before === undefined || before === next) return;
+      dropReview();
+      if (!busyNow.current) startSession("");
     },
-    [startSession],
+    [dropReview, startSession],
   );
 
   function onSplitDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -526,7 +541,10 @@ export function Code({
                 while another side tab is open. */}
             <div className="code-projects-host" hidden={sideTab !== "projects"}>
               <CodeProjects
-                onSwitched={() => setSwitches((n) => n + 1)}
+                onSwitched={() => {
+                  dropReview();
+                  setSwitches((n) => n + 1);
+                }}
                 onNewSession={() => startSession("")}
                 onOpenSession={openSession}
                 onImportClaude={(context) => {
@@ -1010,11 +1028,6 @@ function CodeWorkspace({
           onFilter={onReviewFilter}
           onJump={onJump}
         />
-      )}
-      {jump && (
-        <p className="note" role="status">
-          Opened {jump.path} at line {jump.line}.
-        </p>
       )}
       {repo !== null &&
         (inShell() ? (

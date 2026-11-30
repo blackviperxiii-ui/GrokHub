@@ -443,8 +443,13 @@ fn parse_step_line(line: &str) -> (Option<StepStatus>, String) {
 /// of the step with the same text, else it is planned. The plan becomes
 /// yours (the agent may only move a step forward), and the checkpoint's next
 /// step follows it, so the next resume works from your version. Clearing every
-/// step hands planning back to the agent. True when anything changed.
+/// step hands planning back to the agent. A workflow card's steps come from
+/// its workflow and move only when their checks pass, so they can't be edited
+/// here. True when anything changed.
 pub fn edit_steps(c: &mut BoardCard, text: &str, now: u64) -> bool {
+    if c.workflow.is_some() {
+        return false;
+    }
     let steps: Vec<WorkStep> = text
         .lines()
         .map(parse_step_line)
@@ -459,6 +464,7 @@ pub fn edit_steps(c: &mut BoardCard, text: &str, now: u64) -> bool {
             WorkStep {
                 status: mark.or(kept).unwrap_or_default(),
                 text,
+                ..Default::default()
             }
         })
         .collect();
@@ -586,6 +592,7 @@ mod tests {
             .map(|(t, s)| WorkStep {
                 text: (*t).into(),
                 status: *s,
+                ..Default::default()
             })
             .collect()
     }

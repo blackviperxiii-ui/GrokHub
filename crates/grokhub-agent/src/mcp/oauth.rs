@@ -212,7 +212,7 @@ pub(super) fn sign_in_until(
     let (auth, scope) = discover(server, url)?;
     let register = auth.registration_endpoint.as_deref().ok_or_else(|| {
         format!(
-            "{server} needs a client id that {product} can't register on its own",
+            "{server} can't sign in through the browser: it needs a client id that {product} can't register on its own",
             product = grokhub_core::brand::product_name()
         )
     })?;

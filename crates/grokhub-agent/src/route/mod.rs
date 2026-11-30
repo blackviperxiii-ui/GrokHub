@@ -651,8 +651,8 @@ pub struct Route {
     pub base: Option<String>,
     /// A premium route this call wanted but you haven't approved: the cabin asks once.
     pub premium_ask: Option<String>,
-    /// When set, a heavy skill under local-only matched a weak local model and
-    /// needs user confirmation before making the first model call.
+    /// Legacy field: Order 0.099 never parks a confirm card. Failures use
+    /// `no_route` plus a clear pause reason instead.
     pub needs_confirm: Option<String>,
 }
 
@@ -1596,6 +1596,7 @@ impl Router {
         };
         let code_local_id = reg.models.keys().map(String::as_str).find(|id| {
             !input.user_bench.matches_model(id)
+                && local::is_code_local_candidate(id)
                 && local::admits(&code_local_gate, id, input.class, input.ctx_tokens)
                 && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
@@ -1608,6 +1609,25 @@ impl Router {
                     elig_ok
                         && !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
+                        && local::is_code_local_candidate(id)
+                        && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Code local-only also lists every coding-tagged local model for the
+        // non-heavy pick (not only the live tier), so Hermes never wins.
+        let coding_local_candidates: Vec<&str> = if input.code_local_only {
+            let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
+            reg.models
+                .keys()
+                .map(String::as_str)
+                .filter(|id| {
+                    elig_ok
+                        && !input.user_bench.matches_model(id)
+                        && local::is_local_model(reg, id)
+                        && local::is_coding_local_id(id)
                         && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                 })
                 .collect()
@@ -1649,7 +1669,6 @@ impl Router {
         } else {
             None
         };
-        let mut needs_confirm: Option<String> = None;
         let chosen = if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
@@ -1663,41 +1682,84 @@ impl Router {
             // keep on the paused device.
             local_paused(&mut rules)
         } else if input.code_local_only {
-            // Code tab "Local models only and nonstop coding": route strictly to
-            // local models and never escalate to a frontier model.
+            // Code tab "Local models only and nonstop coding": coding-tagged
+            // local models only (never Hermes / general chat). No frontier.
             let picked = if input.heavy_skill {
                 local::best_local_for_heavy(&heavy_local_candidates, profiles, reg)
+                    .or_else(|| {
+                        local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
+                    })
                     .or(code_local_id)
             } else {
-                code_local_id
+                local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
+                    .or(code_local_id)
             };
             match picked {
                 Some(id) => {
+                    // Order 0.099: never emit a confirm card. Local-only fails
+                    // clearly in-thread (no silent Hermes / cloud leak).
+                    let mut blocked = false;
                     if input.heavy_skill {
                         let profile = profiles.get(id);
                         let meta = reg.get(id).map(|r| &r.meta);
-                        if local::meets_heavy_skill_bar(id, profile, meta) {
+                        if let Some(_stand_in) = local::heavy_skill_active_downgrade() {
+                            rules.push("code:local_only:heavy_stand_in".into());
+                            blocked = true;
+                        } else if local::meets_heavy_skill_bar(id, profile, meta) {
                             rules.push("code:local_only:heavy".into());
                         } else {
-                            rules.push("code:local_only:heavy_confirm".into());
-                            needs_confirm =
-                                Some(local::heavy_skill_confirm_reason(id, profile, meta));
+                            rules.push("code:local_only:heavy_weak".into());
+                            blocked = true;
                         }
+                    } else if !local::is_coding_local_id(id) && !local::TIERS.contains(&id) {
+                        rules.push("code:local_only:no_coding".into());
+                        blocked = true;
                     } else {
                         rules.push("code:local_only".into());
                     }
                     ModelPick {
                         model: id.to_string(),
-                        no_route: false,
+                        no_route: blocked,
                         replaced: None,
                     }
                 }
                 None => {
-                    rules.push("code:no_local".into());
-                    ModelPick {
-                        model: input.current_model.trim().to_string(),
-                        no_route: true,
-                        replaced: None,
+                    // No coding local fits. Pause with code:no_local when
+                    // nothing is ready; when a non-coding local is ready,
+                    // pause as no_coding (never silent Hermes / cloud).
+                    let any_local_ready =
+                        local::eligible(&code_local_gate, input.class, input.ctx_tokens)
+                            && reg.models.keys().any(|id| {
+                                !input.user_bench.matches_model(id)
+                                    && local::is_local_model(reg, id)
+                                    && local::admits(
+                                        &code_local_gate,
+                                        id,
+                                        input.class,
+                                        input.ctx_tokens,
+                                    )
+                            });
+                    if any_local_ready {
+                        rules.push("code:local_only:no_coding".into());
+                        let fallback_local = reg
+                            .models
+                            .keys()
+                            .map(String::as_str)
+                            .find(|id| local::is_local_model(reg, id))
+                            .unwrap_or("")
+                            .to_string();
+                        ModelPick {
+                            model: fallback_local,
+                            no_route: true,
+                            replaced: None,
+                        }
+                    } else {
+                        rules.push("code:no_local".into());
+                        ModelPick {
+                            model: input.current_model.trim().to_string(),
+                            no_route: true,
+                            replaced: None,
+                        }
                     }
                 }
             }
@@ -2159,7 +2221,7 @@ impl Router {
             cost_class,
             base,
             premium_ask,
-            needs_confirm,
+            needs_confirm: None,
         }
     }
 }

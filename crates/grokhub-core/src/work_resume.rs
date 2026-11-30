@@ -482,6 +482,7 @@ mod tests {
                 } else {
                     StepStatus::Planned
                 },
+                ..Default::default()
             })
             .collect();
         c.checkpoint = Some(Checkpoint {
@@ -509,10 +510,12 @@ mod tests {
             WorkStep {
                 text: "Read the tray code".into(),
                 status: StepStatus::Done,
+                ..Default::default()
             },
             WorkStep {
                 text: "Patch the DPI scaling".into(),
                 status: StepStatus::Doing,
+                ..Default::default()
             },
         ];
         let shell = doing(HOST_SHELL);
@@ -599,10 +602,12 @@ mod tests {
             WorkStep {
                 text: "Read the tray code".into(),
                 status: StepStatus::Done,
+                ..Default::default()
             },
             WorkStep {
                 text: "Re-run the app tests".into(),
                 status: StepStatus::Planned,
+                ..Default::default()
             },
         ];
         c.checkpoint.as_mut().unwrap().refs = vec!["src/tray.rs".into()];

@@ -42,6 +42,7 @@ function row(name: string): ConnectorRow {
     detail: "",
     account: "",
     needsSignIn: false,
+    keyHint: null,
     canDisconnect: true,
     enabled: true,
     toolRows: [],

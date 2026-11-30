@@ -1,0 +1,39 @@
+# Loadout workflow: a code change from plan to green CI.
+#
+# A step is Done only when its check passes; the result is kept as proof.
+# A failed check sends the step back with the reason, and after `retry.max`
+# failed checks the card is Blocked. A gate can never skip an approval.
+
+id = "code-change"
+name = "Code change"
+summary = "Plan the change, build it, run its tests, wait for CI to pass on the pull request, then you confirm it."
+vars = ["build_command", "test_command", "pr"]
+
+[retry]
+max = 3
+backoff_s = 60
+
+[[step]]
+name = "Plan"
+done_when = "The plan names the files to change and the tests that prove it."
+gate = { kind = "reviewer", ask = "Does this plan name the files to change and the tests that prove the change works?" }
+
+[[step]]
+name = "Build"
+done_when = "The project builds with no errors."
+gate = { kind = "command", run = "{build_command}" }
+
+[[step]]
+name = "Test"
+done_when = "The tests pass."
+gate = { kind = "command", run = "{test_command}" }
+
+[[step]]
+name = "Verify"
+done_when = "Every check on the pull request passed."
+gate = { kind = "ci_green", target = "{pr}" }
+
+[[step]]
+name = "Done"
+done_when = "You confirmed the change is finished."
+gate = { kind = "human", ask = "Is this change finished?" }

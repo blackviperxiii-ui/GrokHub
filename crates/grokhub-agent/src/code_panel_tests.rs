@@ -893,15 +893,20 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
         reg
     };
     let weak_route = Router::choose(&input, &reg_weak_only, &profiles, &table, 1_000);
-    assert!(weak_route.needs_confirm.is_some());
+    // Order 0.099: no confirm card; pause clearly and never leak cloud.
+    assert_eq!(weak_route.needs_confirm, None);
+    assert!(weak_route.no_route);
+    assert!(
+        weak_route
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:no_coding" || r == "code:local_only:heavy_weak"),
+        "{:?}",
+        weak_route.rule_ids
+    );
     assert_eq!(weak_route.model, "local:gpt-oss:20b");
     assert!(!weak_route.model.contains("grok-4.7"));
     assert!(!weak_route.reason.contains("grok-4.7"));
-    assert!(!weak_route
-        .needs_confirm
-        .as_deref()
-        .unwrap_or("")
-        .contains("grok-4.7"));
 
     // Confirming "Use <cloud> for this run" routes that one run to cloud and keeps code_local_only == true.
     let root = scratch_dir("heavy-cloud-once");
@@ -930,4 +935,181 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
     assert!(call_code_local_only(chat, ""));
     assert!(session_local_only(chat));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_no_coding_local_only_turn_emits_no_confirm_card() {
+    use crate::route::live::heavy_skill_preflight;
+    use crate::route::local::is_coding_local_id;
+
+    let root = scratch_dir("no-confirm-card");
+    let cfg = root.join("config");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".claude/skills/qa-walkthrough")).unwrap();
+    fs::write(
+        repo.join(".claude/skills/qa-walkthrough/SKILL.md"),
+        "---\nname: qa-walkthrough\ndescription: QA\nneeds: deep-tools\n---\nCheck.\n",
+    )
+    .unwrap();
+    save_settings(
+        &cfg,
+        &repo,
+        PanelSettings {
+            code_local_only: true,
+            ..PanelSettings::default()
+        },
+    )
+    .unwrap();
+    let chat = "shell-no-confirm-1";
+    bind_session(chat, &cfg, Some(&repo));
+    assert!(session_local_only(chat));
+    assert!(!is_coding_local_id("local:hermes:14b"));
+    assert_eq!(
+        heavy_skill_preflight(&cfg, chat, &repo, "/qa-walkthrough check ui"),
+        None,
+        "Order 0.099: no HeavySkillConfirm event"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn code_local_only_picks_coding_tagged_models_never_hermes() {
+    use crate::route::local::{is_coding_local_id, no_coding_local_confirm_reason};
+
+    assert!(is_coding_local_id("local:qwen3-coder:30b"));
+    assert!(is_coding_local_id("local:devstral-small2:24b"));
+    assert!(is_coding_local_id("qwen3-coder-30b-a3b-heretic-q4_k_m"));
+    assert!(!is_coding_local_id("local:hermes:14b"));
+    assert!(!is_coding_local_id("nous-hermes4-14b-abliterated-q4_k_m"));
+    assert!(!is_coding_local_id("local:gpt-oss:20b"));
+
+    let mut reg = Registry::default();
+    reg.entitlement.credential = Credential::ApiKey;
+    let cloud = ModelMeta {
+        id: "grok-4.7".into(),
+        context_length: Some(500_000),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    let hermes = ModelMeta {
+        id: "local:hermes:14b".into(),
+        context_length: Some(32_768),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    let coder = ModelMeta {
+        id: "local:qwen3-coder:30b".into(),
+        context_length: Some(65_536),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    let devstral = ModelMeta {
+        id: "local:devstral-small2:24b".into(),
+        context_length: Some(65_536),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    reg.apply_refresh(
+        &[
+            Listing::new(SourceKind::XaiApi, vec![cloud]),
+            Listing::new(SourceKind::Local, vec![hermes.clone(), coder, devstral]),
+        ],
+        &[],
+        1_000,
+    );
+    let profiles = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = LocalGate {
+        enabled: true,
+        tier: "local:hermes:14b".into(),
+        capacity: LocalCapacity {
+            ready: true,
+            level: grokhub_core::local_governor::Level::Normal,
+        },
+        ..LocalGate::default()
+    };
+    let input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.5,
+        needs_tools: true,
+        local: gate,
+        code_local_only: true,
+        text: "fix the login test",
+        ..RouteInput::default()
+    };
+    let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
+    assert!(!route.no_route);
+    assert!(
+        route.model == "local:qwen3-coder:30b" || route.model == "local:devstral-small2:24b",
+        "got {}",
+        route.model
+    );
+    assert!(!route.model.contains("hermes"));
+    assert!(!route.model.contains("grok-4.7"));
+
+    // Hermes alone: confirm, never silent general-chat fallback.
+    let mut hermes_only = Registry::default();
+    hermes_only.entitlement.credential = Credential::ApiKey;
+    hermes_only.apply_refresh(
+        &[
+            Listing::new(
+                SourceKind::XaiApi,
+                vec![ModelMeta {
+                    id: "grok-4.7".into(),
+                    ..ModelMeta::default()
+                }],
+            ),
+            Listing::new(SourceKind::Local, vec![hermes]),
+        ],
+        &[],
+        1_000,
+    );
+    let stuck = Router::choose(&input, &hermes_only, &profiles, &table, 1_000);
+    assert!(stuck.no_route);
+    assert_eq!(stuck.needs_confirm, None);
+    assert!(
+        stuck
+            .rule_ids
+            .iter()
+            .any(|r| r == "code:local_only:no_coding"),
+        "{:?}",
+        stuck.rule_ids
+    );
+    assert_eq!(
+        no_coding_local_confirm_reason(),
+        crate::route::local::no_coding_local_fail_reason()
+    );
+    assert!(!stuck.model.contains("grok-4.7"));
+    assert!(!stuck.model.contains("hermes") || stuck.no_route);
+}
+
+#[test]
+fn every_catalog_coding_model_is_abliterated() {
+    use grokhub_core::local_setup::{local_models, use_case, UseCase};
+    let coding: Vec<_> = local_models()
+        .iter()
+        .filter(|m| use_case(m.id) == UseCase::Coding)
+        .collect();
+    assert!(
+        !coding.is_empty(),
+        "catalog must list at least one coding model"
+    );
+    let mut missing = Vec::new();
+    for m in &coding {
+        if m.abliterated.is_none() {
+            missing.push(m.id);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "coding models without abliterated/heretic: {missing:?}"
+    );
+    // Literal ids the Code pool names (Order 0.096).
+    let ids: Vec<_> = coding.iter().map(|m| m.id).collect();
+    assert!(ids.iter().any(|id| id.contains("qwen3-coder")));
+    assert!(ids.iter().any(|id| id.contains("devstral")));
+    assert!(!ids.iter().any(|id| id.contains("hermes")));
 }

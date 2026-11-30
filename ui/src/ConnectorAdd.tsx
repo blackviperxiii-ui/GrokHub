@@ -2,17 +2,12 @@ import { useEffect, useState } from "react";
 import {
   addCatalogConnector,
   addConnectorConfig,
-  answerConnectorKey,
   connectorCatalog,
-  saveConnectorKey,
   type CatalogRow,
   type ConnectorsChanged,
-  type KeyCard,
 } from "./api";
+import { ConnectorKey } from "./ConnectorKey";
 import { StatusLine, useNote } from "./ui";
-
-export const KEY_CARD_DETAIL =
-  "It's sealed on this computer and only this connector gets it. Nothing is saved until you choose Save.";
 
 export const PASTE_HINT = '{"mcpServers": {"name": {"command": "npx", "args": ["…"]}}}';
 
@@ -48,8 +43,6 @@ export function ConnectorAdd({
   const [rows, setRows] = useState<CatalogRow[] | null>(null);
   const [query, setQuery] = useState("");
   const [paste, setPaste] = useState("");
-  const [keys, setKeys] = useState<Record<string, string>>({});
-  const [card, setCard] = useState<KeyCard | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [picking, setPicking] = useState<CatalogRow | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
@@ -86,14 +79,17 @@ export function ConnectorAdd({
     };
   }, [ok, fail]);
 
+  function applied(changed: ConnectorsChanged) {
+    onChanged(changed);
+    ok(changed.status);
+    const names = new Set(changed.rows.map((r) => r.name));
+    setRows((list) => list?.map((r) => ({ ...r, installed: names.has(r.id) })) ?? list);
+  }
+
   async function run(label: string, step: () => Promise<ConnectorsChanged>) {
     setBusy(label);
     try {
-      const changed = await step();
-      onChanged(changed);
-      ok(changed.status);
-      const names = new Set(changed.rows.map((r) => r.name));
-      setRows((list) => list?.map((r) => ({ ...r, installed: names.has(r.id) })) ?? list);
+      applied(await step());
       return true;
     } catch (err) {
       fail(err);
@@ -119,26 +115,6 @@ export function ConnectorAdd({
         : row.tools.filter((tool) => picked[tool]);
     setPicking(null);
     await run(row.id, () => addCatalogConnector(row.id, include));
-  }
-
-  async function startKey(row: CatalogRow) {
-    const key = keys[row.id] ?? "";
-    setKeys((all) => ({ ...all, [row.id]: "" }));
-    setBusy(row.id);
-    try {
-      setCard(await saveConnectorKey(row.id, key));
-    } catch (err) {
-      fail(err);
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function answer(approve: boolean) {
-    if (!card) return;
-    const id = card.id;
-    setCard(null);
-    await run(card.name, () => answerConnectorKey(id, approve));
   }
 
   const needle = query.trim().toLowerCase();
@@ -176,19 +152,6 @@ export function ConnectorAdd({
         </button>
       </div>
       <StatusLine note={note} />
-      {card && (
-        <div className="card-buttons confirm-row" role="group" aria-label={`Save the ${card.name} key?`}>
-          <span>
-            Save the {card.name} key? {KEY_CARD_DETAIL}
-          </span>
-          <button type="button" onClick={() => void answer(true)}>
-            Save
-          </button>
-          <button type="button" className="quiet" onClick={() => void answer(false)}>
-            Deny
-          </button>
-        </div>
-      )}
       {picking && (
         <div className="card connector-tool-picker" role="dialog" aria-label={`Pick tools for ${picking.name}`}>
           <div className="card-title">Pick tools for {picking.name}</div>
@@ -265,8 +228,8 @@ export function ConnectorAdd({
                 <div className="card-detail-line">{row.description}</div>
                 <div className="card-status">{authLine(row)}</div>
                 <div className="card-status">{row.permissions}</div>
-                <div className="card-buttons">
-                  {!row.installed && (
+                {!row.installed && (
+                  <div className="card-buttons">
                     <button
                       type="button"
                       disabled={busy !== null || picking !== null}
@@ -274,27 +237,19 @@ export function ConnectorAdd({
                     >
                       {busy === row.id ? "Adding…" : "Add"}
                     </button>
-                  )}
-                  {row.installed && row.auth === "key" && (
-                    <>
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        aria-label={`${row.name} API key`}
-                        placeholder={row.keyHint || "API key"}
-                        value={keys[row.id] ?? ""}
-                        onChange={(e) => setKeys((all) => ({ ...all, [row.id]: e.target.value }))}
-                      />
-                      <button
-                        type="button"
-                        disabled={busy !== null || card !== null || !(keys[row.id] ?? "").trim()}
-                        onClick={() => void startKey(row)}
-                      >
-                        Save key
-                      </button>
-                    </>
-                  )}
-                </div>
+                  </div>
+                )}
+                {row.installed && row.auth === "key" && (
+                  <ConnectorKey
+                    server={row.id}
+                    label={`${row.name} API key`}
+                    hint={row.keyHint || "API key"}
+                    saveLabel="Save key"
+                    disabled={busy !== null}
+                    onChanged={applied}
+                    onError={fail}
+                  />
+                )}
               </li>
             ))}
             {rows !== null && shown.length === 0 && <li className="note">No connector matches.</li>}

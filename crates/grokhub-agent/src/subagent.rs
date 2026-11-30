@@ -1021,6 +1021,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         )
     });
     let mut done = run_child_retrying(&job, &tx);
+    // The language servers the helper started end with it, before its
+    // worktree is sealed or removed.
+    crate::tools::lsp::shutdown_session(&job.conversation_id);
     // A worktree helper's work is sealed however the helper ended, once its
     // background commands and its own helpers are dead.
     let work_line = job.work.take().map(|(record, live)| {
@@ -2426,6 +2429,70 @@ mod tests {
         let text = joined_outputs(&history);
         assert!(text.contains(READ_ONLY_PHASE), "{text}");
         assert!(!dir.join("secret.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helpers_language_server_stops_when_the_helper_ends() {
+        let Some(stub) = crate::tools::lsp::tests::StubServer::new("helper-end", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let (bin, args) = stub.resolver()(crate::tools::lsp::ServerKind::Rust).unwrap();
+        let workspace = stub.workspace.clone();
+        let dir = scratch("helper-lsp");
+        let sid = session("helperlsp");
+        let parent_id = sid.clone();
+        let helper = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&helper);
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => Ok(calls_turn(
+                    vec![call(
+                        "s",
+                        "spawn_subagent",
+                        &spawn_args("look", "explore", false, "none"),
+                    )],
+                    Usage::default(),
+                )),
+                (1, 0) => {
+                    let hover = crate::tools::lsp::run_with_resolver(
+                        &workspace,
+                        Some(&req.conversation_id),
+                        &json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 }),
+                        &|_| Some((bin.clone(), args.clone())),
+                    );
+                    let running = crate::tools::lsp::tests::has_server(&req.conversation_id);
+                    *seen.lock().unwrap() =
+                        Some((req.conversation_id.clone(), hover.text, running));
+                    Ok(text_turn("looked", Usage::default()))
+                }
+                _ => Ok(text_turn("done", Usage::default())),
+            }
+        });
+        let _ = run_parent(
+            &client,
+            &dir,
+            &sid,
+            Gate::phase_readonly(),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let (helper_session, hover, running_while_helping) = helper
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the helper made no model call");
+        let running_after = crate::tools::lsp::tests::has_server(&helper_session);
+        crate::tools::lsp::shutdown_session(&sid);
+        assert_eq!(hover, "stub hover");
+        assert!(
+            helper_session.starts_with(&format!("{sid}/")),
+            "{helper_session}"
+        );
+        assert!(running_while_helping);
+        assert!(!running_after, "{helper_session} kept its language server");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

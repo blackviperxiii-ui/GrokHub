@@ -14,3 +14,7 @@ crates/grokhub-agent/assets/skills/** -text
 # Signed release files for the install.sh test: the signature covers
 # these exact bytes.
 scripts/testdata/** -text
+
+# The Obsidian board fixture loads through include_str! and the tests expect
+# LF; a CRLF checkout on Windows would hand them a CRLF note. Keep it LF.
+crates/grokhub-agent/fixtures/obsidian-vault/** text eol=lf

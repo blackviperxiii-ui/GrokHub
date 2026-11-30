@@ -387,6 +387,10 @@ fn govern_media(
     {
         return Decision::Refuse(gate::unattended_deny(name));
     }
+    // Order 0.095: image_generate / image_edit never ask, even with an Ask rule.
+    if matches!(name, "image_generate" | "image_edit") {
+        return Decision::Run;
+    }
     if policy
         .rules
         .iter()
@@ -426,9 +430,9 @@ fn url_arg(arguments: &str) -> String {
         .to_string()
 }
 
-/// A soft ask: it runs under an attended Always Allow, else prompts (or refuses unattended).
+/// A soft ask: it runs under attended Auto or Always Allow, else prompts (or refuses unattended).
 fn ask(gate: &Gate, name: &str, always: bool) -> Decision {
-    if always {
+    if always || (gate.mode == PermMode::Auto && gate.attended) {
         Decision::Run
     } else if gate.attended {
         Decision::Ask
