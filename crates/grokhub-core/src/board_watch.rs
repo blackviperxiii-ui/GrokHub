@@ -287,6 +287,17 @@ pub struct Activity {
     pub url: String,
 }
 
+/// A card this watcher started, and the session the start opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartedCard {
+    /// [`card_key`] of the card.
+    key: String,
+    project_id: String,
+    card: BoardCard,
+    session: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct WatchState {
@@ -296,6 +307,10 @@ struct WatchState {
     was_enabled: bool,
     #[serde(default)]
     started: Vec<String>,
+    /// Starts saved before cards kept their session have a key in `started`
+    /// and no row here.
+    #[serde(default)]
+    cards: Vec<StartedCard>,
     #[serde(default)]
     pending: Vec<PendingWrite>,
     #[serde(default)]
@@ -690,6 +705,18 @@ pub fn tick(
             }
             let key = card_key(project, &card.id);
             if already_started(&state, &key, &card.id) {
+                let back_in_queue = !same_lane(&card.status, &project.in_progress)
+                    && !same_lane(&card.status, &project.done)
+                    && !same_lane(&card.status, &project.blocked);
+                if back_in_queue {
+                    let detail = match state.cards.iter().find(|row| row.key == key) {
+                        Some(row) => {
+                            format!("already started in session {}; not restarted", row.session)
+                        }
+                        None => "already started in an earlier session; not restarted".into(),
+                    };
+                    note_url(&mut state, now_ms, "skipped", &card.id, &card.url, detail);
+                }
                 continue;
             }
             if same_lane(&card.status, &project.done) || same_lane(&card.status, &project.blocked) {
@@ -761,6 +788,12 @@ pub fn tick(
                         format!("session {session}"),
                     );
                     started.push(order);
+                    state.cards.push(StartedCard {
+                        key: key.clone(),
+                        project_id: project.project_id.clone(),
+                        card: card.clone(),
+                        session,
+                    });
                     state.started.push(key);
                     if let Err(err) =
                         provider.write_status(project, &card, &BoardState::InProgress, None)
@@ -1322,6 +1355,43 @@ mod tests {
                 ["In Progress", "In Progress", "In Progress"].map(String::from),
             ]
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_started_card_moved_back_to_ready_logs_its_session_once_and_is_not_restarted() {
+        let d = dir("requeued");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-1", "Code", "Ready")]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| Ok("shell-board-1".into()));
+        assert_eq!(first.started.len(), 1);
+        board.set("card-1", "Ready");
+        for n in 1..=3 {
+            let again = super::tick(&d, &registry, NOW + n * DEFAULT_POLL_MS, 7, &mut |_| {
+                panic!("restarted")
+            });
+            assert!(again.started.is_empty());
+            assert!(again.errors.is_empty(), "{:?}", again.errors);
+        }
+        assert_eq!(board.status("card-1"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-1", "Card card-1"),
+                line("started", "card-1", "session shell-board-1"),
+                line("write_back", "card-1", "in progress"),
+                line(
+                    "skipped",
+                    "card-1",
+                    "already started in session shell-board-1; not restarted"
+                ),
+            ]
+        );
+        let requeued = activities(&d).pop().unwrap();
+        assert_eq!(requeued.url, "https://example.com/card-1");
+        assert_eq!(requeued.at_ms, NOW + 3 * DEFAULT_POLL_MS);
         let _ = fs::remove_dir_all(&d);
     }
 
