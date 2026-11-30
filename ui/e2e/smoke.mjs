@@ -746,10 +746,10 @@ async function connectors(s, config) {
 // For You. Like on the post writes the ledger line to memory/pulse-ledger.md.
 // Saving the feed instructions makes the writer post at once: it reads the
 // mocked sources, asks the mocked model, and caches the story's image, which
-// opens in the lightbox. Not interested takes the first post away at once.
-// After the post the idea writer adds one idea; its one row reads Like,
-// Let's do it, Not interested, with no menu, and Like is kept for the next
-// run. A click on the seeded idea's row puts its action in the chat box,
+// opens in the lightbox. Not interested, in the post's corner menu, takes the
+// first post away at once. After the post the idea writer adds one idea; its
+// row reads Like, Let's do it, its corner has the menu and Dismiss, and Like
+// is kept for the next run. A click on the seeded idea's row puts its action in the chat box,
 // unsent.
 async function pulse(s, config) {
   const now = Date.now();
@@ -833,12 +833,17 @@ async function pulse(s, config) {
   });
   await wd("POST", `${s}/element/${close[ELEMENT]}/click`, {});
 
-  // No menu: Not interested, last in the row, drops the post immediately.
-  const notInterested = await wd("POST", `${s}/element`, {
-    using: "xpath",
-    value: `${post}//div[contains(@class,'card-row')]/button[last()][normalize-space()='Not interested']`,
+  // Not interested sits in the corner menu and drops the post immediately.
+  const more = await wd("POST", `${s}/element`, { using: "xpath", value: `${post}//button[@aria-label='More']` });
+  await wd("POST", `${s}/element/${more[ELEMENT]}/click`, {});
+  const notInterested = await waitFor("the Not interested item", async () => {
+    const el = await wd("POST", `${s}/elements`, {
+      using: "xpath",
+      value: `${post}//*[@role='menuitem'][normalize-space()='Not interested']`,
+    });
+    return el[0]?.[ELEMENT] ?? null;
   });
-  await wd("POST", `${s}/element/${notInterested[ELEMENT]}/click`, {});
+  await wd("POST", `${s}/element/${notInterested}/click`, {});
   await waitFor("the dropped post", async () => {
     const left = await wd("POST", `${s}/elements`, { using: "xpath", value: post });
     return left.length === 0;
@@ -865,7 +870,12 @@ async function pulse(s, config) {
     using: "xpath",
     value: `${written}//button[@aria-label='More']`,
   });
-  if (menus.length !== 0) throw new Error("the idea still has a menu");
+  if (menus.length !== 1) throw new Error(`the idea has ${menus.length} corner menus`);
+  const dismiss = await wd("POST", `${s}/elements`, {
+    using: "xpath",
+    value: `${written}//button[@aria-label='Dismiss']`,
+  });
+  if (dismiss.length !== 1) throw new Error(`the idea has ${dismiss.length} Dismiss buttons`);
   const rowButtons = await wd("POST", `${s}/elements`, {
     using: "xpath",
     value: `${written}//div[contains(@class,'card-row')]/button`,
@@ -875,7 +885,7 @@ async function pulse(s, config) {
     const t = await wd("GET", `${s}/element/${b[ELEMENT]}/text`);
     labels.push(t.replace(/[\u2661\u2665]/g, "").trim());
   }
-  if (labels.join("|") !== "Like|Let's do it|Not interested") {
+  if (labels.join("|") !== "Like|Let's do it") {
     throw new Error(`the idea buttons say ${JSON.stringify(labels)}`);
   }
   await shot(s, "pulse-ideas");

@@ -34,7 +34,7 @@ Columns, left to right:
 4. Only when `Cargo.lock` or `deny.toml` changes.
 5. Only when shell paths change: `ui/`, `src-tauri/`, `brand/`, the crates the shell builds, the root `Cargo.toml`, the root Rust config (`clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`), `ci.yml`, `release.yml` and the two scripts the shell tests read. The Windows WebView2 smoke test runs on every event that runs the Windows shell job.
 6. Only when `ui/`, `src-tauri/` or `ci.yml` changes.
-7. The lint half of `shell` on ubuntu: ui eslint, vitest and the UI build, then `cargo fmt --check` and `cargo clippy --all-targets -D warnings` for `src-tauri`. It restores the `shell-ubuntu-latest` cache that a push to `beta` saves, and never saves one. It is not a required check of its own: `linux` fails unless `shell-lint` passed, or was skipped because no shell path changed.
+7. The lint and test half of `shell` on ubuntu: ui eslint, vitest, the UI build and the web smoke (`ui/e2e/web.mjs`), then `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and, unless the PR is UI-only (`rust` false), `cargo nextest` for `src-tauri`. The desktop smoke and bundles still run only on push to `beta`. It restores the `shell-ubuntu-latest` cache that a push to `beta` saves, and never saves one. It is not a required check of its own: `linux` fails unless `shell-lint` passed, or was skipped because no shell path changed.
 
 Every gate is a job-level `if:`, never a workflow-level path filter. A skipped job still reports, so a required check (`fmt`, `guards`, `linux`, `windows`, `pii-guard`) never sits waiting.
 
