@@ -1080,6 +1080,29 @@ fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
             ..ModelMeta::default()
         })
     ));
+    // Order 0.109: catalog tools badge → native profile → meets heavy bar.
+    {
+        use grokhub_core::model_registry::profile::{
+            is_native_tool_allowlisted, ModelProfile, ProbeResult, RuntimeSettings,
+        };
+        let id = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        let meta = ModelMeta {
+            id: id.into(),
+            tool_calling: None,
+            ..ModelMeta::default()
+        };
+        let prof = ModelProfile::build(&meta, ProbeResult::status("ok"), 1);
+        assert!(is_native_tool_allowlisted(id, &prof.metadata, &prof.probe));
+        assert_eq!(
+            RuntimeSettings::from_profile(&prof, "chat:coding").tool_adapter,
+            "native"
+        );
+        assert!(crate::route::local::meets_heavy_skill_bar(
+            id,
+            Some(&prof),
+            Some(&meta)
+        ));
+    }
 
     // No local at all → code:no_local.
     let reg_cloud = {

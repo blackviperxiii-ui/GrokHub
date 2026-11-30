@@ -1382,9 +1382,13 @@ pub(super) fn serve_request_noting(
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
     // Code tab sessions also keep MCP connectors (Notion Command Center).
+    // Order 0.109: a Command Center ask puts Notion MCP tools first.
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
         let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
         crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
+        if keep_mcp {
+            crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
+        }
         crate::tools::coding::apply_lean_prompt(&mut req.input);
     }
     // A picture ask, or a computer that can draw, keeps the picture tool

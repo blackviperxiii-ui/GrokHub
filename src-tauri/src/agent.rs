@@ -82,8 +82,12 @@ pub fn system_prompt_for(
     // A Code tab session (its push guard is on) codes with the bundled
     // skills always loaded, and never carries the chat personality. They
     // ride in their own section so a small on-device window can drop them.
+    // Identity still names the companion so board cards assigned to them
+    // are treated as theirs (Order 0.109).
     let code_session = grokhub_agent::code_guard::is_set(conversation_id);
     if code_session {
+        rules.push_str("\n\n");
+        rules.push_str(&crate::code_agent::code_identity_block());
         rules.push_str("\n\n");
         rules.push_str(&grokhub_agent::code_skills_section(
             &crate::code_agent::skills_block(),

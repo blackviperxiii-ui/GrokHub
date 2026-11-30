@@ -1,9 +1,10 @@
 //! Where a Code tab session left off, so a restart can resume it.
 //!
 //! The file sits next to the session's plan (`<config>/sessions/<id>/checkpoint.json`).
-//! The goal is the plan's first line. Next is the first open to-do, else the
-//! first open checkbox, else the first numbered step. A turn that errors
-//! records the error as the blocker; a clean turn clears it.
+//! Ask is the first user message (clipped). The goal is the plan's first line.
+//! Next is the first open to-do, else the first open checkbox, else the first
+//! numbered step. A turn that errors records the error as the blocker; a clean
+//! turn clears it. A blocker never stands in for the ask or the goal.
 
 use std::path::Path;
 
@@ -18,10 +19,16 @@ use crate::lead;
 /// Shown when a turn ends with the agent's error stop and no message of its own.
 pub const TURN_ERROR: &str = "The last turn ended in an error.";
 
+/// Ask line in a resume prompt (same clip as the goal).
+pub const CHECKPOINT_ASK_MAX: usize = CHECKPOINT_GOAL_MAX;
+
 /// Goal, next step and blocker, clipped the same way a work card's checkpoint is.
+/// `ask` is the original user ask so a blocked first turn still resumes with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeftOff {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ask: String,
     pub goal: String,
     pub next: String,
     pub blocker: String,
@@ -29,13 +36,20 @@ pub struct LeftOff {
 
 impl LeftOff {
     fn is_empty(&self) -> bool {
-        self.goal.is_empty() && self.next.is_empty() && self.blocker.is_empty()
+        self.ask.is_empty()
+            && self.goal.is_empty()
+            && self.next.is_empty()
+            && self.blocker.is_empty()
     }
 }
 
-/// The prompt Resume sends. The three lines are fixed so a test can match them.
+/// The prompt Resume sends. Ask is always first when known so the model keeps
+/// the original goal; a blocker never stands in for it.
 pub fn resume_prompt(left: &LeftOff) -> String {
     let mut lines = vec!["Continue this Code tab session where it left off.".to_string()];
+    if !left.ask.is_empty() {
+        lines.push(format!("Ask: {}", left.ask));
+    }
     if !left.goal.is_empty() {
         lines.push(format!("Goal: {}", left.goal));
     }
@@ -93,7 +107,9 @@ fn plan_next(plan: &str, goal: &str) -> String {
 }
 
 /// `todos` is `(status, content)` in list order. Open rows come before the plan.
-pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str) -> Option<LeftOff> {
+/// `ask` is the first user message (clipped); empty when the session has none.
+pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str, ask: &str) -> Option<LeftOff> {
+    let ask = clip_line(ask, CHECKPOINT_ASK_MAX);
     let goal = plan
         .lines()
         .find_map(|line| {
@@ -108,6 +124,7 @@ pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str) -> Option<Lef
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| plan_next(plan, &goal));
     let left = LeftOff {
+        ask,
         goal,
         next,
         blocker: clip_line(
@@ -116,6 +133,23 @@ pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str) -> Option<Lef
         ),
     };
     (!left.is_empty()).then_some(left)
+}
+
+/// First user ask text from a saved Code tab session, or empty.
+pub fn first_ask(config_dir: &Path, conversation_id: &str) -> String {
+    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let Ok(info) = grokhub_agent::load_session(conversation_id) else {
+        return String::new();
+    };
+    for (role, text) in grokhub_agent::shown_pairs(&info) {
+        if role == "user" {
+            let text = text.trim();
+            if !text.is_empty() {
+                return clip_line(text, CHECKPOINT_ASK_MAX);
+            }
+        }
+    }
+    String::new()
 }
 
 /// Reads the saved checkpoint. A missing or unreadable file is `None`.
@@ -134,12 +168,13 @@ pub fn record(config_dir: &Path, conversation_id: &str, blocker: Option<&str>) {
         return;
     };
     let plan = lead::read_plan(config_dir, conversation_id).unwrap_or_default();
+    let ask = first_ask(config_dir, conversation_id);
     let todos = grokhub_agent::todos_for(conversation_id);
     let pairs: Vec<(&str, &str)> = todos
         .iter()
         .map(|todo| (todo.status.as_str(), todo.content.as_str()))
         .collect();
-    let Some(left) = left_off(&plan, &pairs, blocker.unwrap_or("")) else {
+    let Some(left) = left_off(&plan, &pairs, blocker.unwrap_or(""), &ask) else {
         let _ = std::fs::remove_file(dir.join(CHECKPOINT_FILE));
         return;
     };
@@ -169,13 +204,14 @@ mod tests {
     #[test]
     fn an_open_checkbox_is_the_next_step_and_a_done_one_is_not() {
         let plan = "Ship the note\n- [x] Read the file\n- [ ] Write the note";
-        let left = left_off(plan, &[], "").expect("checkpoint");
+        let left = left_off(plan, &[], "", "Ship the note please").expect("checkpoint");
+        assert_eq!(left.ask, "Ship the note please");
         assert_eq!(left.goal, "Ship the note");
         assert_eq!(left.next, "Write the note");
         assert_eq!(left.blocker, "");
         assert_eq!(
             resume_prompt(&left),
-            "Continue this Code tab session where it left off.\nGoal: Ship the note\nNext: Write the note"
+            "Continue this Code tab session where it left off.\nAsk: Ship the note please\nGoal: Ship the note\nNext: Write the note"
         );
     }
 
@@ -189,6 +225,7 @@ mod tests {
                 ("in_progress", "Write the parser"),
             ],
             "",
+            "",
         )
         .expect("checkpoint");
         assert_eq!(left.goal, "Ship the note");
@@ -201,6 +238,7 @@ mod tests {
             "Ship the note\n1. Read the file\n2. Write the note",
             &[],
             "",
+            "",
         )
         .expect("checkpoint");
         assert_eq!(left.next, "Read the file");
@@ -212,6 +250,7 @@ mod tests {
             "Ship the note",
             &[],
             "push failed ghp_abcdefghijklmnopqrstuvwxyz012345",
+            "",
         )
         .expect("checkpoint");
         assert_eq!(left.goal, "Ship the note");
@@ -234,6 +273,7 @@ mod tests {
         assert_eq!(
             after_error,
             Some(LeftOff {
+                ask: String::new(),
                 goal: String::new(),
                 next: String::new(),
                 blocker: "disk full".into(),
@@ -244,7 +284,33 @@ mod tests {
 
     #[test]
     fn an_empty_plan_and_no_todos_has_no_checkpoint() {
-        assert_eq!(left_off("  \n", &[], ""), None);
+        assert_eq!(left_off("  \n", &[], "", ""), None);
+    }
+
+    /// Order 0.109 / lost-ask repeat class: a blocked first turn (no plan) still
+    /// carries the original ask; the prompt is never only a Blocker line.
+    #[test]
+    fn a_blocked_first_turn_resume_keeps_the_ask_and_never_only_a_blocker() {
+        let ask = "you have a card to work in the notion command center";
+        let blocker = "Best local model is under the 30B bar for heavy skills.";
+        let left = left_off("", &[], blocker, ask).expect("checkpoint");
+        assert_eq!(left.ask, ask);
+        assert!(left.goal.is_empty());
+        assert_eq!(left.blocker, blocker);
+        let prompt = resume_prompt(&left);
+        assert!(
+            prompt.contains(&format!("Ask: {ask}")),
+            "lost ask: {prompt}"
+        );
+        assert!(prompt.contains(&format!("Blocker: {blocker}")));
+        assert!(
+            prompt.starts_with("Continue this Code tab session where it left off.\nAsk: "),
+            "{prompt}"
+        );
+        // Never only a Blocker (Ask must precede it).
+        let ask_at = prompt.find("Ask: ").expect("Ask");
+        let blocker_at = prompt.find("Blocker: ").expect("Blocker");
+        assert!(ask_at < blocker_at, "{prompt}");
     }
 
     #[test]
