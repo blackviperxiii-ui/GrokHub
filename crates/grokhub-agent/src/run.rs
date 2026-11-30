@@ -1819,6 +1819,17 @@ fn run_turn(
                         }
                     }
                 }
+                // A steer sent while the lint and tests ran goes to the next
+                // model call; past here the turn ends and it would be dropped.
+                let late = input.steer.drain();
+                if !late.is_empty() {
+                    for note in late {
+                        note_steer(input, &note);
+                        repeats.clear();
+                        history.push(user_message(&note, None));
+                    }
+                    continue;
+                }
                 // Item 24: the reply's totals, test counts, claimed commits,
                 // pushes and edits, and what it says the checks found meet
                 // this run's results. Again after more calls ran, so a reply
@@ -13879,6 +13890,94 @@ linter (or run the changed file) before you finish: a re-read or git status does
             })
             .collect();
         assert_eq!(tool_names, vec!["edit_lint", "edit_verify"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steer_sent_while_the_edit_check_runs_reaches_the_next_model_call() {
+        let dir = workspace("edit-verify-steer");
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/alpha/src/lib.rs"),
+            "pub fn n() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let steer = SteerQueue::new();
+        let pressed = steer.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            if cmd.kind == "cargo-crate" {
+                pressed.push("also rename n to answer");
+            }
+            ToolOutput::ok(format!("{} ok", cmd.kind))
+        });
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"crates/alpha/src/lib.rs","content":"pub fn n() -> i32 { 2 }\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+                ScriptTurn::text("Renamed it too."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let cancel = CancelToken::new();
+        let input = LoopIn {
+            client: &script,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: None,
+            system: "",
+            conversation_id: "conv",
+            max_turns: 10,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        crate::perm::clear_conversation("conv");
+        let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = script.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        let steered = InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("also rename n to answer".into())],
+        };
+        assert!(seen[2].contains(&steered), "{:?}", seen[2]);
+        assert!(steer.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
