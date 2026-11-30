@@ -727,7 +727,8 @@ fn get_or_spawn(
     Ok(client)
 }
 
-/// Shut down any language servers spawned for `session`.
+/// Shut down any language servers spawned for `session` and for its helper
+/// chats, whose sessions are `{session}/...`.
 pub fn shutdown_session(session: &str) {
     let removed: Vec<Arc<LspClient>> = {
         let Ok(mut map) = pool().lock() else {
@@ -735,7 +736,11 @@ pub fn shutdown_session(session: &str) {
         };
         let keys: Vec<PoolKey> = map
             .keys()
-            .filter(|k| k.session == session)
+            .filter(|k| {
+                k.session
+                    .strip_prefix(session)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
             .cloned()
             .collect();
         keys.into_iter().filter_map(|k| map.remove(&k)).collect()
@@ -1148,6 +1153,41 @@ while True:
         assert!(!trusted.failed, "{}", trusted.text);
         assert_eq!(trusted.text, "stub hover");
         assert_eq!(stub.starts(), 1);
+    }
+
+    #[test]
+    fn shutting_down_a_chat_stops_its_helper_servers_and_no_other_chat() {
+        let Some(stub) = StubServer::new("helpers", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let chat = format!("lsp-chat-{}", std::process::id());
+        let helper = format!("{chat}/agent-1");
+        let other_chat = format!("{chat}2");
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        for session in [&chat, &helper, &other_chat] {
+            let out = run_with_resolver(&stub.workspace, Some(session), &hover, &stub.resolver());
+            assert_eq!(out.text, "stub hover");
+        }
+        let server_of = |session: &str| {
+            pool()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.session == session)
+                .map(|(_, client)| Arc::clone(client))
+                .unwrap()
+        };
+        let servers = [server_of(&chat), server_of(&helper), server_of(&other_chat)];
+
+        shutdown_session(&chat);
+        let exited: Vec<bool> = servers
+            .iter()
+            .map(|server| server.child.lock().unwrap().try_wait().unwrap().is_some())
+            .collect();
+        shutdown_session(&other_chat);
+        assert_eq!(stub.starts(), 3);
+        assert_eq!(exited, [true, true, false]);
     }
 
     #[test]
