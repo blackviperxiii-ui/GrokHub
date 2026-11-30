@@ -2302,9 +2302,11 @@ mod tests {
     #[test]
     fn note_chat_in_promotes_repeated_topics_and_probes_run() {
         let d = dirs("chat-promote-probes");
-        let mut profile = grokhub_core::interests::InterestProfile::default();
-        profile.seeded = true;
-        profile.last_sync_ms = NOW;
+        let mut profile = grokhub_core::interests::InterestProfile {
+            seeded: true,
+            last_sync_ms: NOW,
+            ..Default::default()
+        };
         profile.add(
             "Rust",
             grokhub_core::interests::InterestSource::Explicit,
