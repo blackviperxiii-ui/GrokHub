@@ -58,6 +58,7 @@ jobs:
   changes:
     outputs:
       code: \${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true' }}
+      rust: \${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true' }}
       windows: \${{ github.event_name != 'pull_request' || steps.filter.outputs.windows == 'true' || steps.paths.outputs.embedded == 'true' }}
     steps:
       - id: paths
@@ -516,6 +517,29 @@ fresh_pr
 sed -i "/^      windows: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
 commit_pr
 run_guard fail "a windows output that ignores the embedded filter is rejected"
+
+fresh_pr
+sed -i "/^      rust: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
+commit_pr
+run_guard fail "a rust output that ignores the embedded filter is rejected"
+
+# The Rust jobs and the test picker skip ui/ and changelog.d/, so crates may
+# not embed from there; the shell (src-tauri/) may.
+fresh_pr
+printf 'const A: &str = include_str!("../../../../ui/src/paletteSynonyms.json");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding a file under ui/ fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../changelog.d/x.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding from changelog.d/ through a computed path fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf 'const A: &str = include_str!("../../ui/src/paletteSynonyms.json");\n' >"$W/src-tauri/src/frame.rs"
+commit_pr
+run_guard pass "the shell embedding a file under ui/ passes"
 
 REL_YML="$W/.github/workflows/release.yml"
 

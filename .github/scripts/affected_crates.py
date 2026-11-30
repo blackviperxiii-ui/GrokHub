@@ -6,9 +6,12 @@ Prints cargo package args for nextest and doctests: `--workspace`, or one
 changed, and so is every workspace package that depends on it (directly or
 through others, dev-dependencies included). Anything the script can't place
 in one package runs the whole workspace: Cargo files, CI, scripts, assets,
-data, packaging, ui, src-tauri, and any path it doesn't know. Only docs,
-screenshots, research and top-level Markdown (except PRIVACY.md) are
-ignored; the `changes` job already skips the build for those PRs.
+data, packaging, src-tauri, and any path it doesn't know. Docs, screenshots,
+research, top-level Markdown (except PRIVACY.md), changelog fragments and
+ui/ are ignored: no workspace crate compiles in or reads them (ci-guards
+90-embedded-markdown.sh fails on an include_str! of ui/ or changelog.d/
+under crates/ or xtask/). The `changes` job skips the Rust jobs when a PR
+touches nothing else.
 
 Usage: affected_crates.py METADATA_JSON < changed-paths
 """
@@ -18,7 +21,9 @@ import sys
 WORKSPACE = "--workspace"
 # Read from disk or compiled in by tests (see ci.yml `embedded`).
 FULL_DOCS = ("docs/compass/", "docs/eval/")
-IGNORED_PREFIXES = ("docs/", "screenshots/", "research/")
+# The Tauri shell's frontend and the changelog fragments; shell-lint and
+# guards check those.
+IGNORED_PREFIXES = ("docs/", "screenshots/", "research/", "ui/", "changelog.d/")
 
 
 def packages(metadata):
