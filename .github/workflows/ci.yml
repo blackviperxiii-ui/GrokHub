@@ -802,7 +802,9 @@ jobs:
       - name: Shots
         run: npm run shots --prefix ui
       # Amber-accent UI fails share until LO-UI-2; keep the table as an artifact.
+      # The part that runs only the layout sweep writes no PNGs.
       - name: Color-share
+        if: hashFiles('ui/e2e/shots/*.png') != ''
         continue-on-error: true
         run: npm run colorshare --prefix ui
       - name: Upload shots
