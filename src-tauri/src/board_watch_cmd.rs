@@ -509,7 +509,13 @@ mod tests {
         let rows: Vec<(&str, &str, &str)> = shown
             .cards
             .iter()
-            .map(|row| (row.card.title.as_str(), row.session.as_str(), row.pr_url.as_str()))
+            .map(|row| {
+                (
+                    row.card.title.as_str(),
+                    row.session.as_str(),
+                    row.pr_url.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             rows,
@@ -535,7 +541,10 @@ mod tests {
         let after = press("card-mine", "done").unwrap();
         assert!(after.cards.is_empty());
         let done = after.activities.last().unwrap();
-        assert_eq!((done.kind.as_str(), done.detail.as_str()), ("done", "Fix login"));
+        assert_eq!(
+            (done.kind.as_str(), done.detail.as_str()),
+            ("done", "Fix login")
+        );
         assert_eq!(press("card-mine", "blocked").unwrap_err(), not_started);
         assert_eq!(
             recorder.0.lock().unwrap().as_slice(),
