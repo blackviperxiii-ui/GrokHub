@@ -33,7 +33,8 @@ pub struct MeetingConsent {
     /// May keep a transcript and accept Talk / speech lines.
     #[serde(default)]
     pub record: bool,
-    /// Send xAI STT `redact=pii` and surface `redacted_text` in transcripts.
+    /// Mask personal data in notes, Talk and speech lines before they are
+    /// stored, and send xAI STT `redact=pii`.
     #[serde(default)]
     pub redact_pii: bool,
 }
@@ -209,6 +210,16 @@ pub fn start_meeting<'a>(
     store.meetings.iter().find(|m| m.id == id).ok_or(MISSING)
 }
 
+/// The text as it is stored: masked by [`crate::redact_pii`] when the
+/// person turned Redact PII on.
+fn stored_text(store: &MeetingsStore, text: &str) -> String {
+    if store.consent.redact_pii {
+        crate::redact_pii(text).0
+    } else {
+        text.to_string()
+    }
+}
+
 fn live_mut(store: &mut MeetingsStore) -> Result<&mut Meeting, &'static str> {
     let id = store.live_id.as_deref().ok_or(NO_LIVE)?;
     store
@@ -229,17 +240,17 @@ pub fn follow_notes<'a>(
         return Err(RECORD_OFF);
     }
     let at = now.unwrap_or_else(now_ms);
-    let notes = notes.trim();
+    let notes = stored_text(store, notes.trim());
     let meeting = live_mut(store)?;
     if notes == meeting.live_notes {
         return Ok(meeting);
     }
-    meeting.live_notes = notes.to_string();
     if !notes.is_empty() {
         meeting
             .transcript
-            .push(TranscriptLine::new(LineKind::Note, notes, "", at));
+            .push(TranscriptLine::new(LineKind::Note, &notes, "", at));
     }
+    meeting.live_notes = notes;
     Ok(meeting)
 }
 
@@ -260,10 +271,11 @@ pub fn talk<'a>(
         return Err(EMPTY_WORDS);
     }
     let at = now.unwrap_or_else(now_ms);
+    let text = stored_text(store, text);
     let meeting = live_mut(store)?;
     meeting
         .transcript
-        .push(TranscriptLine::new(LineKind::Talk, text, "", at));
+        .push(TranscriptLine::new(LineKind::Talk, &text, "", at));
     Ok(meeting)
 }
 
@@ -282,10 +294,11 @@ pub fn append_speech<'a>(
         return Err(EMPTY_WORDS);
     }
     let at = now.unwrap_or_else(now_ms);
+    let text = stored_text(store, text);
     let meeting = live_mut(store)?;
     meeting
         .transcript
-        .push(TranscriptLine::new(LineKind::Speech, text, speaker, at));
+        .push(TranscriptLine::new(LineKind::Speech, &text, speaker, at));
     Ok(meeting)
 }
 
@@ -590,6 +603,44 @@ mod tests {
         assert!(store.consent.redact_pii);
         set_redact_pii(&mut store, false);
         assert!(!store.consent.redact_pii);
+    }
+
+    #[test]
+    fn redact_pii_on_masks_notes_talk_and_speech_before_they_are_stored() {
+        let mut store = ready();
+        set_redact_pii(&mut store, true);
+        start_meeting(&mut store, "Standup", Some(1)).unwrap();
+        follow_notes(&mut store, "Call Sam on 312-555-0142", Some(2)).unwrap();
+        follow_notes(&mut store, "Call Sam on 312-555-0142", Some(3)).unwrap();
+        talk(
+            &mut store,
+            "Email the deck to jane.doe@example.com",
+            Some(4),
+        )
+        .unwrap();
+        append_speech(
+            &mut store,
+            "Sam",
+            "mail jane.doe@example.com, card 4111 1111 1111 1111",
+            Some(5),
+        )
+        .unwrap();
+        let m = &store.meetings[0];
+        assert_eq!(m.live_notes, "Call Sam on [phone]");
+        let texts: Vec<&str> = m.transcript.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Call Sam on [phone]",
+                "Email the deck to [email]",
+                "mail [email], card [card]",
+            ]
+        );
+
+        set_redact_pii(&mut store, false);
+        append_speech(&mut store, "Sam", "mail jane.doe@example.com", Some(6)).unwrap();
+        let last = store.meetings[0].transcript.last().unwrap();
+        assert_eq!(last.text, "mail jane.doe@example.com");
     }
 
     #[test]
