@@ -100,7 +100,8 @@ pub fn push_plan(
 }
 
 /// Push or Open PR: after the person's yes to the exact command the confirm
-/// showed. Every check runs again first.
+/// showed. Every check runs again first. An opened PR's link goes to the
+/// board card the session was started for, if any.
 pub fn push(
     config_dir: &Path,
     folder: &Path,
@@ -122,6 +123,13 @@ pub fn push(
         confirmed,
         command,
     );
+    let pr_opened = done
+        .as_ref()
+        .ok()
+        .filter(|ran| action == Action::Pr && ran.exit == 0);
+    if let Some(opened) = pr_opened {
+        crate::board_watch::pr_opened(config_dir, conversation_id, &opened.output);
+    }
     crate::task_feed::touch(conversation_id);
     done
 }

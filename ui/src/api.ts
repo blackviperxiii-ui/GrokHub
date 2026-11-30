@@ -6329,6 +6329,18 @@ export interface BoardActivity {
   url: string;
 }
 
+/** A card the board watcher started and nobody marked Done or Blocked yet. */
+export interface BoardStartedCard {
+  key: string;
+  projectId: string;
+  card: { id: string; title: string; url: string; assignee: string; status: string };
+  /** The Code session the start opened. */
+  session: string;
+  /** The PR link written to the card, once its session opened one. */
+  prUrl: string;
+  closed: boolean;
+}
+
 /** Code tab board watcher for the open project. `enabled` defaults off. */
 export interface BoardWatchView {
   enabled: boolean;
@@ -6341,6 +6353,7 @@ export interface BoardWatchView {
   assigneeKind: string;
   providers: string[];
   activities: BoardActivity[];
+  cards: BoardStartedCard[];
 }
 
 export interface BoardWatchSave {
@@ -6358,6 +6371,17 @@ export function boardWatchView(): Promise<BoardWatchView> {
 
 export function boardWatchSave(input: BoardWatchSave): Promise<BoardWatchView> {
   return invoke<BoardWatchView>("board_watch_save", { input });
+}
+
+export interface BoardWatchMark {
+  projectId: string;
+  cardId: string;
+  state: "done" | "blocked";
+}
+
+/** Writes Done or Blocked on a card the watcher started. */
+export function boardWatchMark(input: BoardWatchMark): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_mark", { input });
 }
 
 export function boardWatchBoards(provider: string, query: string): Promise<BoardPick[]> {

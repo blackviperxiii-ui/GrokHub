@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -287,6 +287,25 @@ pub struct Activity {
     pub url: String,
 }
 
+/// A card this watcher started, the session the start opened, and what was
+/// written back to it since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedCard {
+    /// [`card_key`] of the card.
+    pub key: String,
+    pub project_id: String,
+    /// The card as the poll that started it listed it.
+    pub card: BoardCard,
+    pub session: String,
+    /// The PR link written to the card, once its session opened one.
+    #[serde(default)]
+    pub pr_url: String,
+    /// Done or Blocked was written or queued for the card.
+    #[serde(default)]
+    pub closed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct WatchState {
@@ -296,6 +315,10 @@ struct WatchState {
     was_enabled: bool,
     #[serde(default)]
     started: Vec<String>,
+    /// Starts saved before cards kept their session have a key in `started`
+    /// and no row here.
+    #[serde(default)]
+    cards: Vec<StartedCard>,
     #[serde(default)]
     pending: Vec<PendingWrite>,
     #[serde(default)]
@@ -358,6 +381,16 @@ pub fn set_enabled(config_dir: &Path, enabled: bool) -> Result<WatchConfig, Stri
     Ok(config)
 }
 
+/// A poll and a write-back from the Code tab load, change and save the same
+/// state file. One runs at a time, so neither drops the other's change.
+static STATE_WRITER: Mutex<()> = Mutex::new(());
+
+fn hold_state() -> std::sync::MutexGuard<'static, ()> {
+    STATE_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn load_state(config_dir: &Path) -> WatchState {
     fs::read_to_string(config_dir.join(STATE_FILE))
         .ok()
@@ -412,6 +445,25 @@ pub fn activities(config_dir: &Path) -> Vec<Activity> {
     load_state(config_dir).log
 }
 
+/// Cards of `project_id` this watcher started and nobody marked Done or
+/// Blocked yet, oldest first.
+pub fn open_cards(config_dir: &Path, project_id: &str) -> Vec<StartedCard> {
+    load_state(config_dir)
+        .cards
+        .into_iter()
+        .filter(|row| row.project_id == project_id && !row.closed)
+        .collect()
+}
+
+/// The started card whose start opened `session`.
+pub fn card_of_session(config_dir: &Path, session: &str) -> Option<StartedCard> {
+    load_state(config_dir)
+        .cards
+        .into_iter()
+        .rev()
+        .find(|row| row.session == session)
+}
+
 fn remembered_url(state: &WatchState, card_id: &str) -> String {
     state
         .log
@@ -423,7 +475,8 @@ fn remembered_url(state: &WatchState, card_id: &str) -> String {
 }
 
 /// A successful status write. In Progress stays `write_back`. A PR, Done, or
-/// Blocked line uses its own kind so the Code tab can show it.
+/// Blocked line uses its own kind so the Code tab can show it, with the
+/// reason, or the card title when there is none.
 fn log_write(
     state: &mut WatchState,
     at_ms: u64,
@@ -432,6 +485,13 @@ fn log_write(
     pr_url: Option<&str>,
     retry: bool,
 ) {
+    let reason_or_title = |reason: &String| {
+        if reason.is_empty() {
+            card.title.clone()
+        } else {
+            reason.clone()
+        }
+    };
     let (kind, detail) = match written {
         BoardState::InProgress => (
             "write_back",
@@ -442,8 +502,8 @@ fn log_write(
             },
         ),
         BoardState::Pr => ("pr", pr_url.unwrap_or("").to_string()),
-        BoardState::Done { reason } => ("done", reason.clone()),
-        BoardState::Blocked { reason } => ("blocked", reason.clone()),
+        BoardState::Done { reason } => ("done", reason_or_title(reason)),
+        BoardState::Blocked { reason } => ("blocked", reason_or_title(reason)),
     };
     note_url(state, at_ms, kind, &card.id, &card.url, detail);
 }
@@ -590,7 +650,8 @@ fn same_lane(status: &str, lane: &str) -> bool {
 
 /// One poll. Toggle off does not call a provider. A provider error is logged
 /// and retried on a later tick. Cards in the done or blocked lane are left as
-/// they are.
+/// they are. A poll starts at most one card, the first that starts in board
+/// order; the rest wait for later polls.
 pub fn tick(
     config_dir: &Path,
     registry: &Registry,
@@ -598,6 +659,7 @@ pub fn tick(
     pid: u32,
     starter: &mut dyn FnMut(&StartOrder) -> Result<String, String>,
 ) -> Tick {
+    let _writer = hold_state();
     let config = match load_config(config_dir) {
         Ok(config) => config,
         Err(err) => {
@@ -661,7 +723,7 @@ pub fn tick(
         &mut errors,
     );
 
-    for project in &config.projects {
+    'poll: for project in &config.projects {
         let Some(provider) = registry.get(&project.provider) else {
             let err = format!("no board provider {}", project.provider);
             errors.push(err.clone());
@@ -689,6 +751,18 @@ pub fn tick(
             }
             let key = card_key(project, &card.id);
             if already_started(&state, &key, &card.id) {
+                let back_in_queue = !same_lane(&card.status, &project.in_progress)
+                    && !same_lane(&card.status, &project.done)
+                    && !same_lane(&card.status, &project.blocked);
+                if back_in_queue {
+                    let detail = match state.cards.iter().find(|row| row.key == key) {
+                        Some(row) => {
+                            format!("already started in session {}; not restarted", row.session)
+                        }
+                        None => "already started in an earlier session; not restarted".into(),
+                    };
+                    note_url(&mut state, now_ms, "skipped", &card.id, &card.url, detail);
+                }
                 continue;
             }
             if same_lane(&card.status, &project.done) || same_lane(&card.status, &project.blocked) {
@@ -760,6 +834,14 @@ pub fn tick(
                         format!("session {session}"),
                     );
                     started.push(order);
+                    state.cards.push(StartedCard {
+                        key: key.clone(),
+                        project_id: project.project_id.clone(),
+                        card: card.clone(),
+                        session,
+                        pr_url: String::new(),
+                        closed: false,
+                    });
                     state.started.push(key);
                     if let Err(err) =
                         provider.write_status(project, &card, &BoardState::InProgress, None)
@@ -783,6 +865,7 @@ pub fn tick(
                             false,
                         );
                     }
+                    break 'poll;
                 }
                 Err(err) => {
                     if let Err(release_err) = provider.release(project, &card) {
@@ -860,6 +943,8 @@ fn retry_pending(
 }
 
 /// Record a later PR link or a Done / Blocked line. A failed write is queued.
+/// A card this watcher started is written as its poll listed it, and Done or
+/// Blocked takes it off [`open_cards`].
 pub fn queue_write(
     config_dir: &Path,
     registry: &Registry,
@@ -875,12 +960,28 @@ pub fn queue_write(
         .iter()
         .find(|p| p.project_id == project_id)
         .ok_or_else(|| format!("no board config for project {project_id}"))?;
+    let _writer = hold_state();
     let mut saved = load_state(config_dir);
-    let card = saved
-        .pending
+    let started = saved
+        .cards
         .iter()
-        .find(|p| p.card.id == card_id)
-        .map(|p| p.card.clone())
+        .rposition(|row| row.project_id == project_id && row.card.id == card_id);
+    if let Some(row) = started.map(|at| &mut saved.cards[at]) {
+        match &state_to_write {
+            BoardState::Pr => row.pr_url = pr_url.unwrap_or_default().to_string(),
+            BoardState::Done { .. } | BoardState::Blocked { .. } => row.closed = true,
+            BoardState::InProgress => {}
+        }
+    }
+    let card = started
+        .map(|at| saved.cards[at].card.clone())
+        .or_else(|| {
+            saved
+                .pending
+                .iter()
+                .find(|p| p.card.id == card_id)
+                .map(|p| p.card.clone())
+        })
         .unwrap_or_else(|| BoardCard {
             id: card_id.to_string(),
             title: String::new(),
@@ -1075,11 +1176,13 @@ mod tests {
     /// Progress and then reads it back, and a release puts the listed status
     /// back. `fail_read_back` makes the read-back fail after the write, and
     /// the claim then puts the listed status back as a provider does.
-    /// `fail_list` makes the poll fail.
+    /// `fail_list` makes the poll fail. `writes` keeps each status write with
+    /// the card it was given.
     struct Board {
         cards: Mutex<Vec<BoardCard>>,
         fail_read_back: std::sync::atomic::AtomicBool,
         fail_list: std::sync::atomic::AtomicBool,
+        writes: Mutex<Vec<(BoardCard, BoardState, Option<String>)>>,
     }
 
     impl Board {
@@ -1088,6 +1191,7 @@ mod tests {
                 cards: Mutex::new(cards),
                 fail_read_back: std::sync::atomic::AtomicBool::new(false),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
+                writes: Mutex::new(Vec::new()),
             }
         }
 
@@ -1133,8 +1237,13 @@ mod tests {
             config: &ProjectBoard,
             card: &BoardCard,
             state: &BoardState,
-            _pr_url: Option<&str>,
+            pr_url: Option<&str>,
         ) -> Result<(), String> {
+            self.writes.lock().unwrap().push((
+                card.clone(),
+                state.clone(),
+                pr_url.map(str::to_string),
+            ));
             match state {
                 BoardState::InProgress => self.set(&card.id, &config.in_progress),
                 BoardState::Pr => {}
@@ -1237,12 +1346,12 @@ mod tests {
         let d = dir("lanes");
         enabled(&d, vec![project()]);
         let board = Arc::new(Board::new(vec![
-            card("card-ready", "Code", "Ready"),
             card("card-done", "Code", "Done"),
             card("card-blocked", "Code", "Blocked"),
             card("card-done-spaced", "Code", " done "),
             card("card-blocked-caps", "Code", "BLOCKED"),
             card("card-working", "Code", "in progress"),
+            card("card-ready", "Code", "Ready"),
         ]));
         let mut registry = Registry::new();
         registry.insert(board.clone());
@@ -1263,14 +1372,174 @@ mod tests {
         assert_eq!(
             log_lines(&d),
             vec![
-                line("claimed", "card-ready", "Card card-ready"),
-                line("started", "card-ready", "session shell-card-ready"),
-                line("write_back", "card-ready", "in progress"),
                 line(
                     "skipped",
                     "card-working",
                     "already in progress on the board"
                 ),
+                line("claimed", "card-ready", "Card card-ready"),
+                line("started", "card-ready", "session shell-card-ready"),
+                line("write_back", "card-ready", "in progress"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_poll_starts_one_ready_card_and_the_next_polls_start_the_rest_in_board_order() {
+        let d = dir("one-per-poll");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-1", "Code", "Ready"),
+            card("card-2", "Code", "Ready"),
+            card("card-3", "Code", "Ready"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let mut lanes = Vec::new();
+        for n in 0..4 {
+            let seen = super::tick(&d, &registry, NOW + n * DEFAULT_POLL_MS, 7, &mut |order| {
+                Ok(format!("shell-{}", order.card_id))
+            });
+            assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+            opened.push(
+                seen.started
+                    .iter()
+                    .map(|order| order.card_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            lanes.push(["card-1", "card-2", "card-3"].map(|id| board.status(id)));
+        }
+        assert_eq!(
+            opened,
+            vec![
+                vec!["card-1".to_string()],
+                vec!["card-2".to_string()],
+                vec!["card-3".to_string()],
+                vec![],
+            ]
+        );
+        assert_eq!(
+            lanes,
+            vec![
+                ["In Progress", "Ready", "Ready"].map(String::from),
+                ["In Progress", "In Progress", "Ready"].map(String::from),
+                ["In Progress", "In Progress", "In Progress"].map(String::from),
+                ["In Progress", "In Progress", "In Progress"].map(String::from),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_started_card_moved_back_to_ready_logs_its_session_once_and_is_not_restarted() {
+        let d = dir("requeued");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-1", "Code", "Ready")]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| Ok("shell-board-1".into()));
+        assert_eq!(first.started.len(), 1);
+        board.set("card-1", "Ready");
+        for n in 1..=3 {
+            let again = super::tick(&d, &registry, NOW + n * DEFAULT_POLL_MS, 7, &mut |_| {
+                panic!("restarted")
+            });
+            assert!(again.started.is_empty());
+            assert!(again.errors.is_empty(), "{:?}", again.errors);
+        }
+        assert_eq!(board.status("card-1"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-1", "Card card-1"),
+                line("started", "card-1", "session shell-board-1"),
+                line("write_back", "card-1", "in progress"),
+                line(
+                    "skipped",
+                    "card-1",
+                    "already started in session shell-board-1; not restarted"
+                ),
+            ]
+        );
+        let requeued = activities(&d).pop().unwrap();
+        assert_eq!(requeued.url, "https://example.com/card-1");
+        assert_eq!(requeued.at_ms, NOW + 3 * DEFAULT_POLL_MS);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_started_card_takes_its_pr_link_then_done_or_blocked_and_leaves_the_open_list() {
+        let d = dir("write-back");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-1", "Code", "Ready"),
+            card("card-2", "Code", "Ready"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        for n in 0..2 {
+            super::tick(&d, &registry, NOW + n, 7, &mut |order| {
+                Ok(format!("shell-{}", order.card_id))
+            });
+        }
+        let opened: Vec<(String, String, String, String)> = open_cards(&d, "proj-1")
+            .into_iter()
+            .map(|row| (row.project_id, row.card.id, row.session, row.pr_url))
+            .collect();
+        let open = |id: &str| {
+            (
+                "proj-1".to_string(),
+                format!("card-{id}"),
+                format!("shell-card-{id}"),
+                String::new(),
+            )
+        };
+        assert_eq!(opened, vec![open("1"), open("2")]);
+        assert!(open_cards(&d, "proj-2").is_empty());
+        let started = card_of_session(&d, "shell-card-1").unwrap();
+        assert_eq!(started.card, card("card-1", "Code", "Ready"));
+        assert_eq!(card_of_session(&d, "shell-elsewhere"), None);
+
+        let write = |id: &str, state: BoardState, pr: Option<&str>, at: u64| {
+            queue_write(&d, &registry, "proj-1", id, state, pr, at).unwrap()
+        };
+        let pr = "https://github.com/acme/widgets/pull/7";
+        write("card-1", BoardState::Pr, Some(pr), NOW + 10);
+        assert_eq!(open_cards(&d, "proj-1")[0].pr_url, pr);
+        let done = BoardState::Done {
+            reason: String::new(),
+        };
+        write("card-1", done.clone(), None, NOW + 11);
+        let blocked = BoardState::Blocked {
+            reason: String::new(),
+        };
+        write("card-2", blocked.clone(), None, NOW + 12);
+
+        assert_eq!(board.status("card-1"), "Done");
+        assert_eq!(board.status("card-2"), "Blocked");
+        assert!(open_cards(&d, "proj-1").is_empty());
+        let writes = board.writes.lock().unwrap().clone();
+        assert_eq!(
+            writes[2..],
+            [
+                (
+                    card("card-1", "Code", "Ready"),
+                    BoardState::Pr,
+                    Some(pr.to_string())
+                ),
+                (card("card-1", "Code", "Ready"), done, None),
+                (card("card-2", "Code", "Ready"), blocked, None),
+            ]
+        );
+        let log = log_lines(&d);
+        assert_eq!(
+            log[log.len() - 3..],
+            [
+                line("pr", "card-1", pr),
+                line("done", "card-1", "Card card-1"),
+                line("blocked", "card-2", "Card card-2"),
             ]
         );
         let _ = fs::remove_dir_all(&d);
@@ -1315,7 +1584,20 @@ mod tests {
             [
                 "list Code",
                 "claim card-mine",
+                "write card-mine in-progress "
+            ]
+        );
+        let next = super::tick(&d2, &registry, NOW + DEFAULT_POLL_MS, 7, &mut |_| {
+            panic!("started twice")
+        });
+        assert!(next.started.is_empty());
+        assert_eq!(
+            script.calls.lock().unwrap().as_slice(),
+            [
+                "list Code",
+                "claim card-mine",
                 "write card-mine in-progress ",
+                "list Code",
                 "list Code"
             ]
         );
@@ -1372,8 +1654,8 @@ mod tests {
                 .unwrap();
         }
         let board = Arc::new(Board::new(vec![
-            card("card-old", "Code", "Ready"),
             card("card-new", "Code", "Ready"),
+            card("card-old", "Code", "Ready"),
         ]));
         let mut registry = Registry::new();
         registry.insert(board.clone());
@@ -1388,10 +1670,10 @@ mod tests {
         assert_eq!(
             log_lines(&d),
             vec![
+                line("skipped", "card-new", "lease held"),
                 line("claimed", "card-old", "Card card-old"),
                 line("started", "card-old", "session shell-board-1"),
                 line("write_back", "card-old", "in progress"),
-                line("skipped", "card-new", "lease held"),
             ]
         );
         let held = read_meta(&lease_dir(&d, &card_key(&project(), "card-old"))).unwrap();

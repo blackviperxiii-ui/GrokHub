@@ -289,6 +289,7 @@ describe("Code tab", () => {
       assigneeKind: "select",
       providers: ["notion"],
       activities: [],
+      cards: [],
     });
     api.boardWatchSave.mockReset();
     api.boardWatchBoards.mockReset();

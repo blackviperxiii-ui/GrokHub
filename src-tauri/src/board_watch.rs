@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use grokhub_agent::perm::ConfigGuard;
 use grokhub_agent::{ContentPart, InputItem, Usage};
-use grokhub_core::board_watch::{tick as tick_board_watch, Registry as BoardRegistry, StartOrder};
+use grokhub_core::board_watch::{
+    card_of_session, queue_write, tick as tick_board_watch, BoardState, Registry as BoardRegistry,
+    StartOrder,
+};
 use grokhub_core::ProjectKind;
 
 /// Background poll. Does nothing until a saved config turns the watcher on.
@@ -22,7 +25,7 @@ pub fn start(config_dir: PathBuf) {
         });
 }
 
-fn registry() -> BoardRegistry {
+pub(crate) fn registry() -> BoardRegistry {
     let mut registry = BoardRegistry::new();
     registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
     registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
@@ -75,6 +78,58 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
     grokhub_agent::rename_session(&id, &order.title)?;
     crate::code_sessions::Folders::open(config_dir).bind(&id, Path::new(&project.path));
     Ok(id)
+}
+
+/// `session` opened its PR and gh printed `gh_output`. When the board watcher
+/// started that session, the PR link is written to its card, on another
+/// thread so a slow board does not hold the Tasks panel.
+pub fn pr_opened(config_dir: &Path, session: &str, gh_output: &str) {
+    let config_dir = config_dir.to_path_buf();
+    let session = session.to_string();
+    let gh_output = gh_output.to_string();
+    let _ = std::thread::Builder::new()
+        .name("board-pr-link".into())
+        .spawn(move || {
+            let _pin = ConfigGuard::set(&config_dir);
+            let _ = write_pr(
+                &config_dir,
+                &registry(),
+                &session,
+                &gh_output,
+                grokhub_core::now_ms(),
+            );
+        });
+}
+
+/// Writes the first pull request link in `gh_output` to the card `session`
+/// was started for. False when the session is not a board start or gh
+/// printed no link.
+pub(crate) fn write_pr(
+    config_dir: &Path,
+    registry: &BoardRegistry,
+    session: &str,
+    gh_output: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let Some(started) = card_of_session(config_dir, session) else {
+        return Ok(false);
+    };
+    let Some(pr) = crate::sessions_board::extract_prs(gh_output)
+        .into_iter()
+        .next()
+    else {
+        return Ok(false);
+    };
+    queue_write(
+        config_dir,
+        registry,
+        &started.project_id,
+        &started.card.id,
+        BoardState::Pr,
+        Some(&pr.url),
+        now_ms,
+    )?;
+    Ok(true)
 }
 
 fn session_id(card_key: &str) -> String {
