@@ -11,17 +11,20 @@
 //
 //   node scripts/stage-hub-sidecar.mjs [--force] [--profile dev|release]
 //
-// release (the default) is the optimized binary installers ship. It names
-// the host triple, so cargo writes to target/hub/<host>/release whatever
-// CARGO_BUILD_TARGET or build.target in a cargo config says. Left to those,
-// cargo writes to their triple's folder, and a copy from target/hub/release
-// would stage a binary from an earlier run.
+// release (the default) is the optimized binary installers ship. It is built
+// in the shell's own workspace (src-tauri/Cargo.toml, which already depends
+// on grokhub-hub) into src-tauri/target, so the shell's release build right
+// after reuses every crate the two share instead of compiling them again
+// (in the root workspace almost none matched: other lockfile, other feature
+// set). The old binary is deleted first, so a CARGO_BUILD_TARGET or
+// build.target that sends cargo to another folder fails the copy instead of
+// staging a binary from an earlier run.
 //
 // dev writes target/debug, the same folder the workspace Windows job caches.
 // A beta push can restore that cache and skip a cold optimized build. The
 // smoke test only needs a binary that runs; bundles stay on the release profile.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, chmodSync } from "node:fs";
+import { copyFileSync, chmodSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -48,20 +51,24 @@ if (!host) {
 }
 
 const dev = profile === "dev";
-const targetDir = dev ? path.join(root, "target") : path.join(root, "target", "hub");
+const exe = host.includes("windows") ? ".exe" : "";
+const targetDir = dev ? path.join(root, "target") : path.join(root, "src-tauri", "target");
+const from = dev
+  ? path.join(targetDir, "debug", `grokhub-hub${exe}`)
+  : path.join(targetDir, "release", `grokhub-hub${exe}`);
 const cargoArgs = dev
   ? ["build", "--locked", "-p", "grokhub-hub", "--target-dir", targetDir]
   : [
-      "build", "--release", "--locked", "-p", "grokhub-hub",
-      "--target", host,
+      "build", "--release", "--locked",
+      "--manifest-path", path.join(root, "src-tauri", "Cargo.toml"),
+      "-p", "grokhub-hub", "--bin", "grokhub-hub",
       "--target-dir", targetDir,
     ];
+if (!dev) {
+  rmSync(from, { force: true });
+}
 execFileSync("cargo", cargoArgs, { cwd: root, stdio: "inherit" });
 
-const exe = host.includes("windows") ? ".exe" : "";
-const from = dev
-  ? path.join(targetDir, "debug", `grokhub-hub${exe}`)
-  : path.join(targetDir, host, "release", `grokhub-hub${exe}`);
 const to = path.join(root, "src-tauri", `grokhub-hub-${host}${exe}`);
 copyFileSync(from, to);
 if (!exe) {

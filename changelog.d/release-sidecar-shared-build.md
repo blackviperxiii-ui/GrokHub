@@ -1,0 +1,1 @@
+- Release: the Windows and macOS installers build the hub sidecar inside the app's own build, so the app reuses every crate the two share instead of compiling them a second time.
