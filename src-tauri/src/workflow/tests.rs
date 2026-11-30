@@ -78,7 +78,7 @@ fn attaching_starts_the_first_step_and_logs_it() {
 
 #[test]
 fn a_failed_command_check_is_logged_and_retried() {
-    let (dir, id) = started("retry", "echo 2 tests failed; exit 3");
+    let (dir, id) = started("retry", "echo '2 tests failed'; exit 3");
     assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
     assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
     let v = check(&dir, &id, None, NOW);
