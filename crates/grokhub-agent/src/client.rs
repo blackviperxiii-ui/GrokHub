@@ -390,53 +390,6 @@ pub fn apply_service_tier(body: &mut Value, tier: ServiceTier) {
     }
 }
 
-/// Action mode for xAI's hosted server-side `image_generation` tool.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ServerImageAction {
-    #[default]
-    Auto,
-    Generate,
-    Edit,
-}
-
-impl ServerImageAction {
-    pub fn as_wire(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Generate => "generate",
-            Self::Edit => "edit",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "generate" => Some(Self::Generate),
-            "edit" => Some(Self::Edit),
-            _ => None,
-        }
-    }
-}
-
-/// Hosted server-side `image_generation` tool declaration for `/v1/responses`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ServerImageGenerationTool {
-    pub action: ServerImageAction,
-}
-
-impl ServerImageGenerationTool {
-    pub fn wire(&self) -> Value {
-        json!({
-            "type": "image_generation",
-            "action": self.action.as_wire(),
-        })
-    }
-}
-
-pub fn is_server_image_generation_tool(tool: &Value) -> bool {
-    tool.get("type").and_then(Value::as_str) == Some("image_generation")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -452,16 +405,6 @@ pub struct ResponsesRequest {
     pub call_timeout: Option<Duration>,
     /// A strict JSON schema for the reply ([`TextFormat`]). `None` for free text.
     pub text_format: Option<TextFormat>,
-}
-
-impl ResponsesRequest {
-    /// Configure xAI's hosted server-side `image_generation` tool (`auto`,
-    /// `generate`, or `edit`), replacing any existing declaration.
-    pub fn with_server_image_generation(mut self, action: ServerImageAction) -> Self {
-        self.tools.retain(|t| !is_server_image_generation_tool(t));
-        self.tools.push(ServerImageGenerationTool { action }.wire());
-        self
-    }
 }
 
 /// One call to xAI's server-side compaction.
@@ -3414,23 +3357,10 @@ mod tests {
     }
 
     #[test]
-    fn server_image_generation_tool_serializes_every_action_and_replays_tool_call_id() {
-        for (raw_action, expected) in [("auto", "auto"), ("generate", "generate"), ("edit", "edit")]
-        {
-            let parsed = ServerImageAction::parse(raw_action).expect("valid action");
-            let req = grok_req("grok-4.7", Some("low")).with_server_image_generation(parsed);
-            let body = responses_body(&req);
-            assert_eq!(
-                body["tools"],
-                json!([{ "type": "image_generation", "action": expected }])
-            );
-        }
-        assert!(ServerImageAction::parse("invalid").is_none());
-
+    fn a_server_image_call_and_its_tool_output_replay_with_the_call_id() {
         let call_item = r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/out.png"}"#;
         let tool_output = r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"generated image"}]}"#;
-        let mut req =
-            grok_req("grok-4.7", Some("low")).with_server_image_generation(ServerImageAction::Edit);
+        let mut req = grok_req("grok-4.7", Some("low"));
         req.input
             .push(InputItem::reasoning(call_item, "grok-4.7").unwrap());
         req.input

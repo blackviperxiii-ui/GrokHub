@@ -7832,6 +7832,16 @@ async fn remove_library_model(
 }
 
 #[tauri::command]
+async fn remove_retired_model(
+    state: State<'_, ShellState>,
+    file: String,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::remove_retired(&dir, &file)).await?
+}
+
+#[tauri::command]
 async fn search_hf_gguf(
     query: String,
     limit: Option<usize>,
@@ -10596,6 +10606,7 @@ pub fn run() {
             download_models,
             pause_model_downloads,
             remove_library_model,
+            remove_retired_model,
             search_hf_gguf,
             list_hf_gguf_files,
             download_hf_gguf,

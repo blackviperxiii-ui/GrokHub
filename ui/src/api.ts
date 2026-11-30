@@ -3327,6 +3327,16 @@ export interface LibraryView {
   lineup: LibraryQueueOffer | null;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
+  /** Files an older catalog downloaded that no row lists now. */
+  retired: RetiredModelFile[];
+}
+
+/** A download from before a catalog row moved to another file. */
+export interface RetiredModelFile {
+  file: string;
+  /** The catalog row that now downloads another file. */
+  replacedBy: string;
+  mb: number;
 }
 
 /** Reads the hardware, so it can take a moment. */
@@ -3344,6 +3354,11 @@ export function pauseModelDownloads(): Promise<void> {
 
 export function removeLibraryModel(id: string): Promise<LibraryView> {
   return invoke<LibraryView>("remove_library_model", { id });
+}
+
+/** Deletes a download an older catalog made. */
+export function removeRetiredModel(file: string): Promise<LibraryView> {
+  return invoke<LibraryView>("remove_retired_model", { file });
 }
 
 export function onModelLibraryEvent(
