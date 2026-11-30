@@ -278,10 +278,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let shell_body = "{\n  \"approvals\": \"ask\",\n  \"desktopControl\": false\n}\n";
-        let rules_body =
-            "{\n  \"allow\": [],\n  \"ask\": [],\n  \"deny\": [\"Bash(rm *)\"]\n}\n";
-        let app_body =
-            "{\n  \"screen_record\": false,\n  \"priorityServiceTier\": false\n}\n";
+        let rules_body = "{\n  \"allow\": [],\n  \"ask\": [],\n  \"deny\": [\"Bash(rm *)\"]\n}\n";
+        let app_body = "{\n  \"screen_record\": false,\n  \"priorityServiceTier\": false\n}\n";
         let shell = dir.join("shell.json");
         let rules = dir.join("permission-rules.json");
         let app = dir.join("app.json");
