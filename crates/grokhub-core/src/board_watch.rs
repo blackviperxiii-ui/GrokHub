@@ -370,6 +370,9 @@ fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: i
     note_url(state, at_ms, kind, card_id, "", detail);
 }
 
+/// A line that repeats the newest line for its card (same kind and detail)
+/// moves to the end with the new time, so a skip logged on every poll keeps
+/// one line and does not push older events out of the log.
 fn note_url(
     state: &mut WatchState,
     at_ms: u64,
@@ -378,11 +381,20 @@ fn note_url(
     url: &str,
     detail: impl Into<String>,
 ) {
+    let detail = detail.into();
+    if let Some(index) = state
+        .log
+        .iter()
+        .rposition(|row| row.card_id == card_id)
+        .filter(|&index| state.log[index].kind == kind && state.log[index].detail == detail)
+    {
+        state.log.remove(index);
+    }
     state.log.push(Activity {
         at_ms,
         kind: kind.to_string(),
         card_id: card_id.to_string(),
-        detail: detail.into(),
+        detail,
         url: url.to_string(),
     });
     if state.log.len() > LOG_CAP {
@@ -1296,6 +1308,38 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn a_skip_repeated_every_poll_keeps_one_line_and_the_started_line_stays() {
+        let d = dir("repeat-skip");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-mine", "Code", "Ready"),
+            card("card-a", "Code", "In Progress"),
+            card("card-b", "Code", "In Progress"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut now = NOW;
+        for _ in 0..120 {
+            super::tick(&d, &registry, now, 7, &mut |_| Ok("shell-board-1".into()));
+            now += DEFAULT_POLL_MS;
+        }
+        let last = now - DEFAULT_POLL_MS;
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-mine", "Card card-mine"),
+                line("started", "card-mine", "session shell-board-1"),
+                line("write_back", "card-mine", "in progress"),
+                line("skipped", "card-a", "already in progress on the board"),
+                line("skipped", "card-b", "already in progress on the board"),
+            ]
+        );
+        let times: Vec<u64> = activities(&d).iter().map(|row| row.at_ms).collect();
+        assert_eq!(times, vec![NOW, NOW, NOW, last, last]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
