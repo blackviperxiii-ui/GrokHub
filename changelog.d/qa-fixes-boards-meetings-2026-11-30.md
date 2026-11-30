@@ -1,0 +1,4 @@
+- Code tab board watcher: cards in Done or Blocked stay where they are; the watcher no longer moves them back to In Progress or opens a session for them.
+- Code tab board watcher: a Notion board with a Person assignee and Mine set to "me" now finds and claims your cards.
+- Code tab board watcher: when the watcher cannot read a card back after claiming it, the card goes back to its lane and the next poll picks it up again, instead of sitting in In Progress.
+- Code tab board watcher: a poll interval over 30 minutes no longer stops the watcher after a failed poll.

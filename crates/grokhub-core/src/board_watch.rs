@@ -20,7 +20,7 @@ pub const STATE_FILE: &str = "board-watch-state.json";
 pub const LEASE_DIR: &str = "board-watch-leases";
 /// Default poll. A configured `poll_ms` replaces it.
 pub const DEFAULT_POLL_MS: u64 = 5 * 60 * 1000;
-/// Backoff stops growing here.
+/// Backoff stops growing here, or at the poll when the poll is longer.
 pub const MAX_BACKOFF_MS: u64 = 30 * 60 * 1000;
 pub const LOG_CAP: usize = 200;
 
@@ -435,7 +435,7 @@ fn backoff_ms(poll_ms: u64, fails: u32) -> u64 {
     let shift = fails.min(8);
     poll_ms
         .saturating_mul(1u64 << shift)
-        .clamp(poll_ms, MAX_BACKOFF_MS)
+        .clamp(poll_ms, MAX_BACKOFF_MS.max(poll_ms))
 }
 
 fn lease_key(card_id: &str) -> String {
@@ -1033,10 +1033,12 @@ mod tests {
 
     /// Keeps each card's status the way a real board does: a claim writes In
     /// Progress and then reads it back, and a release puts the listed status
-    /// back. `fail_read_back` makes the read-back fail after the write.
+    /// back. `fail_read_back` makes the read-back fail after the write, and
+    /// `fail_list` makes the poll fail.
     struct Board {
         cards: Mutex<Vec<BoardCard>>,
         fail_read_back: std::sync::atomic::AtomicBool,
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     impl Board {
@@ -1044,6 +1046,7 @@ mod tests {
             Self {
                 cards: Mutex::new(cards),
                 fail_read_back: std::sync::atomic::AtomicBool::new(false),
+                fail_list: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -1071,6 +1074,9 @@ mod tests {
             "notion"
         }
         fn list_mine(&self, _config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err("Notion connector is not connected".into());
+            }
             Ok(self.cards.lock().unwrap().clone())
         }
         fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
@@ -1256,6 +1262,35 @@ mod tests {
         assert_eq!(opened, vec!["card-ready".to_string()]);
         assert!(second.errors.is_empty(), "{:?}", second.errors);
         assert_eq!(board.status("card-ready"), "In Progress");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_poll_longer_than_the_backoff_cap_waits_one_poll_after_a_failure() {
+        let d = dir("long-poll");
+        save_config(
+            &d,
+            &WatchConfig {
+                enabled: true,
+                poll_ms: 3_600_000,
+                projects: vec![project()],
+            },
+        )
+        .unwrap();
+        let board = Arc::new(Board::new(vec![card("card-ready", "Code", "Ready")]));
+        board.fail_list.store(true, Ordering::SeqCst);
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("started"));
+        assert_eq!(
+            first.errors,
+            vec!["Notion connector is not connected".to_string()]
+        );
+        assert_eq!(first.next_wait_ms, 3_600_000);
+        let second = super::tick(&d, &registry, NOW + 3_600_000, 7, &mut |_| {
+            panic!("started")
+        });
+        assert_eq!(second.next_wait_ms, 3_600_000);
         let _ = fs::remove_dir_all(&d);
     }
 
