@@ -5,14 +5,14 @@ Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout"
 You don't need Notion access: the issue is your copy of the card.
 
 ## Finding your work
-1. Open issues with your label: claude, copilot or jules.
+1. Open issues with your label: nyx, cursor or antigravity.
 2. Do High priority first, then lowest Order (both are shown on the card, linked from the issue).
 3. Each issue links its Notion card and copies its Evidence / Fix / Acceptance.
 4. Don't start a new issue while you already have 2 open PRs.
 
 ## Board terms used in issues
 - Status: Idea, Ready, Doing, Waiting, Needs you, Done, Notes.
-- Assigned: Claude, Copilot or Jules (matches your label).
+- Assigned: Nyx, Cursor or Antigravity (matches your label).
 - Priority: High, Medium, Low, Eh... Whenever.
 - Order: pickup sequence. Lower goes first.
 - Result: the card's outcome line. Picked up / Done at: start and finish dates.
