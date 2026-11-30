@@ -84,7 +84,13 @@ fn key_entry<'a>(catalog: &'a Catalog, r: &DoctorRow) -> Option<&'a CatalogEntry
     if r.sign_in != SignIn::SignedOut {
         return None;
     }
-    let url = r.detail.trim_end_matches('/');
+    // A signed-out row is HTTP, so its detail is "http <url>" or "sse <url>".
+    let url = r
+        .detail
+        .rsplit(' ')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
     catalog.entries.iter().find(|e| {
         e.auth == CatalogAuth::Key
             && e.transport == "http"
