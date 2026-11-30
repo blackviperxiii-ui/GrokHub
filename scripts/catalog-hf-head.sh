@@ -96,6 +96,7 @@ fi
 
 fail=0
 ok=0
+unsure=0
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
@@ -104,7 +105,7 @@ for url in "${urls[@]}"; do
   (
     code=$(curl -sS -o /dev/null -w "%{http_code}" \
       --connect-timeout 10 --max-time 30 \
-      -L --max-redirs 5 -I "$url" 2>"$tmpdir/$i.err" || echo "000")
+      -L --max-redirs 5 -I "$url" 2>"$tmpdir/$i.err") || code=000
     echo "$code $url" >"$tmpdir/$i.out"
   ) &
   i=$((i + 1))
@@ -129,12 +130,12 @@ for out in "$tmpdir"/*.out; do
       ;;
     000)
       err=${out%.out}.err
-      echo "catalog-hf-head: FAIL network  $url ($(tr '\n' ' ' <"$err" 2>/dev/null))" >&2
-      fail=1
+      echo "catalog-hf-head: warn network  $url ($(tr '\n' ' ' <"$err" 2>/dev/null))" >&2
+      unsure=$((unsure + 1))
       ;;
     *)
-      echo "catalog-hf-head: FAIL HTTP $code  $url" >&2
-      fail=1
+      echo "catalog-hf-head: warn HTTP $code  $url" >&2
+      unsure=$((unsure + 1))
       ;;
   esac
 done
@@ -143,4 +144,4 @@ if (( fail != 0 )); then
   echo "catalog-hf-head: failed (${ok} ok of ${#urls[@]})" >&2
   exit 1
 fi
-echo "catalog-hf-head: ok (${ok} URLs)"
+echo "catalog-hf-head: ok (${ok} of ${#urls[@]} URLs; ${unsure} could not be checked)"

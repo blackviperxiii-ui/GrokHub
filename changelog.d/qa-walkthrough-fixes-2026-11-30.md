@@ -1,0 +1,2 @@
+- Windows: Updates & Drivers and repair checks no longer pop a PowerShell window over the app while they read.
+- CI: the catalog Hugging Face check fails only when a file is gated or gone (401/403/404); an unreachable host now warns instead of failing every PR.
