@@ -138,6 +138,16 @@ import {
   THOUGHT_ROW_LABEL,
   type Fold,
 } from "./thoughts";
+import {
+  groupToolRows,
+  TOOLS_MARKER_FAILED,
+  TOOLS_MARKER_RUNNING,
+  toolsFoldOf,
+  toolsFromNames,
+  toolsMarker,
+  usedToolsLabel,
+  type ToolRow,
+} from "./toolsUsed";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -228,10 +238,11 @@ export interface QueueAct {
 
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
- * `data-row` marker. */
+ * `data-row` marker. A tools group shares one card after several markers. */
 function findRow(log: HTMLElement, i: number): Element | null {
-  const next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling;
-  return next && !next.hasAttribute("data-row") ? next : null;
+  let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
+  while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
+  return next;
 }
 
 function withQueued(draft: string, texts: readonly string[]): string {
@@ -686,6 +697,72 @@ const ThoughtCard = memo(function ThoughtCard({
       </div>
       <div className="thought-body">
         <Markdown text={displayText(text)} />
+      </div>
+    </div>
+  );
+});
+
+/** Consecutive tool calls: one "Used N tools" row, same deck fold as Thought. */
+const ToolsUsedCard = memo(function ToolsUsedCard({
+  tools,
+  fold,
+  onFold,
+}: {
+  tools: readonly ToolRow[];
+  fold: Fold;
+  onFold: (fold: Fold) => void;
+}) {
+  const label = usedToolsLabel(tools.length);
+  const marker = toolsMarker(tools);
+  if (fold === "minimized") {
+    return (
+      <div className="thought tools-used minimized" data-role="tools">
+        <span className="thought-label">{label}</span>
+        {marker === "running" && (
+          <span className="tools-used-marker" data-marker="running">
+            {TOOLS_MARKER_RUNNING}
+          </span>
+        )}
+        {marker === "failed" && (
+          <span className="tools-used-marker" data-marker="failed">
+            {TOOLS_MARKER_FAILED}
+          </span>
+        )}
+        <button type="button" className="link thought-fold" aria-expanded={false} onClick={() => onFold("expanded")}>
+          {EXPAND}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="thought tools-used" data-role="tools">
+      <div className="thought-head">
+        <span className="thought-label">{label}</span>
+        {marker === "running" && (
+          <span className="tools-used-marker" data-marker="running">
+            {TOOLS_MARKER_RUNNING}
+          </span>
+        )}
+        {marker === "failed" && (
+          <span className="tools-used-marker" data-marker="failed">
+            {TOOLS_MARKER_FAILED}
+          </span>
+        )}
+        <button type="button" className="link thought-fold" aria-expanded={true} onClick={() => onFold("minimized")}>
+          {COLLAPSE}
+        </button>
+      </div>
+      <div className="tools-used-body">
+        {tools.map((tool) => (
+          <ToolCard
+            key={tool.id}
+            title={tool.title}
+            status={tool.status}
+            detail={tool.detail}
+            picture={tool.picture}
+            video={tool.video}
+          />
+        ))}
       </div>
     </div>
   );
@@ -1186,10 +1263,10 @@ function LogItem({
         </p>
       );
     case "tools":
+      // Live groups render via ToolsUsedCard in the log map; a saved summary
+      // line still lands here when mapped one-to-one.
       return (
-        <p className="tools-ran" data-role="tools">
-          Tools ran: {item.text}
-        </p>
+        <ToolsUsedCard tools={toolsFromNames(item.text)} fold="minimized" onFold={() => {}} />
       );
   }
 }
@@ -1297,6 +1374,9 @@ export function Chat({
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
+  /** Fold for each "Used N tools" group, keyed by the first tool id (or a
+   * saved summary key). Default collapsed; a hand choice wins until remount. */
+  const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
   const [draft, setDraft] = useState("");
   /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
   const [hangoutMode, setHangout] = useState<HangoutMode>("type");
@@ -2725,7 +2805,12 @@ export function Chat({
     }
   }
 
-  const thoughtsFolded = startsCollapsed(Boolean(settings?.alwaysCollapseThoughts), foldedChat === conversationId);
+  // Code's agent window (embedded) starts thoughts collapsed so a finished
+  // run shows the Thought row, not thought text as a chat message.
+  const thoughtsFolded = startsCollapsed(
+    Boolean(settings?.alwaysCollapseThoughts) || embedded,
+    foldedChat === conversationId,
+  );
   /** Collapse folds every thought in this chat and keeps new ones folded;
    * Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
@@ -2735,6 +2820,9 @@ export function Chat({
     } else {
       setItems((now) => expandOne(now, at));
     }
+  }
+  function foldTools(key: string, fold: Fold) {
+    setToolFolds((now) => ({ ...now, [key]: fold }));
   }
 
   // The "…" bubble shows only while nothing else in the log is moving.
@@ -2860,40 +2948,77 @@ export function Chat({
             Show earlier messages ({earlier})
           </button>
         )}
-        {items.map((item, i) => (
-          <Fragment key={i}>
-            {/* Find's marker for row i (display: none takes no gap). */}
-            <span hidden data-row={i} />
-            <LogItem
-              item={item}
-              busy={busy}
-              thoughtsFolded={thoughtsFolded}
-              onFold={(fold) => foldThought(i, fold)}
-              onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
-              nyxUrl={nyx?.url}
-              onAnswer={answer}
-              onAnswerCard={answerCard}
-              editable={embedded && lead}
-              onConfirm={settleConfirm}
-              onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
-              onFix={(text) => {
-                // A model wrote the fix's prompt: in the box, it isn't typed.
-                boxUntyped.current = [text];
-                setDraft(text);
-              }}
-              onPanelAction={panelAction}
-              onPanelDismiss={() => dismissPanel(i)}
-              onChipPick={(key) => {
-                void Promise.resolve()
-                  .then(() => replyPick(key))
-                  .catch(() => {});
-              }}
-              onAnswerHeavySkill={(it, choice) => {
-                void answerHeavySkill(it, choice);
-              }}
-            />
-          </Fragment>
-        ))}
+        {groupToolRows(items).map((row) => {
+          if (row.type === "tools") {
+            const tools: ToolRow[] = [];
+            for (let i = row.start; i <= row.end; i++) {
+              const item = items[i];
+              if (item.kind === "tool") tools.push(item);
+            }
+            const key = tools[0]?.id ?? `tools-${row.start}`;
+            return (
+              <Fragment key={`tools-${key}`}>
+                {Array.from({ length: row.end - row.start + 1 }, (_, k) => (
+                  <span key={row.start + k} hidden data-row={row.start + k} />
+                ))}
+                <ToolsUsedCard
+                  tools={tools}
+                  fold={toolsFoldOf(toolFolds[key])}
+                  onFold={(fold) => foldTools(key, fold)}
+                />
+              </Fragment>
+            );
+          }
+          const i = row.index;
+          const item = items[i];
+          if (item.kind === "tools") {
+            const key = `saved-${i}-${item.text}`;
+            return (
+              <Fragment key={i}>
+                <span hidden data-row={i} />
+                <ToolsUsedCard
+                  tools={toolsFromNames(item.text)}
+                  fold={toolsFoldOf(toolFolds[key])}
+                  onFold={(fold) => foldTools(key, fold)}
+                />
+              </Fragment>
+            );
+          }
+          return (
+            <Fragment key={i}>
+              {/* Find's marker for row i (display: none takes no gap). */}
+              <span hidden data-row={i} />
+              <LogItem
+                item={item}
+                busy={busy}
+                thoughtsFolded={thoughtsFolded}
+                onFold={(fold) => foldThought(i, fold)}
+                onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
+                nyxUrl={nyx?.url}
+                onAnswer={answer}
+                onAnswerCard={answerCard}
+                editable={embedded && lead}
+                onConfirm={settleConfirm}
+                onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
+                onFix={(text) => {
+                  // A model wrote the fix's prompt: in the box, it isn't typed.
+                  boxUntyped.current = [text];
+                  setDraft(text);
+                }}
+                onPanelAction={panelAction}
+                onPanelDismiss={() => dismissPanel(i)}
+                onChipPick={(key) => {
+                  void Promise.resolve()
+                    .then(() => replyPick(key))
+                    .catch(() => {});
+                }}
+                onAnswerHeavySkill={(it, choice) => {
+                  void answerHeavySkill(it, choice);
+                }}
+              />
+            </Fragment>
+          );
+        })}
         {busy && waiting && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />

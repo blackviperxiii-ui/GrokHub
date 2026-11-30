@@ -6184,11 +6184,20 @@ button.primary:not(.quick-chip) {
   color: var(--text);
 }
 
-/* A reopened chat's tool steps: one quiet line instead of cards. */
-.tools-ran {
-  margin: 0;
+/* Used N tools: same deck row as Thought; expanded lists each ToolCard. */
+.tools-used-body {
+  display: grid;
+  gap: 8px;
+}
+
+.tools-used-marker {
   color: var(--muted);
-  font-size: var(--font-body);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.tools-used-marker[data-marker="failed"] {
+  color: var(--danger, var(--muted));
 }
 
 .log .earlier {

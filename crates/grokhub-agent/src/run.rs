@@ -11908,7 +11908,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 vec![call(
                     "e1",
                     "run_terminal_command",
-                    r#"{"command":"echo test ok"}"#,
+                    r#"{"command":"echo 'test ok'"}"#,
                 )],
             ),
             turn("The tests are ok.", Vec::new()),
