@@ -712,10 +712,21 @@ fn build(
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
     let (today, older) = pc::feed_day(cards, &inputs);
-    // Trait beliefs from the learning engine: liked rise, disliked sink.
+    let profile =
+        grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
+    let taste = card_taste::load(config_dir);
+    let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
+    let signals = card_taste::PulseSignals::from_stores(
+        &profile,
+        &taste,
+        &source_cache.source_bias,
+        learned,
+        now_ms,
+    );
+    // Unified taste, interest weights/mutes, source bias, and trait beliefs.
     let (today, older) = (
-        card_taste::rank_live(today, now_ms),
-        card_taste::rank_live(older, now_ms),
+        card_taste::rank_live_with_signals(today, &signals, now_ms),
+        card_taste::rank_live_with_signals(older, &signals, now_ms),
     );
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
     // Only marks which posts are saved; a damaged file shows on the Saved page.
@@ -2594,5 +2605,94 @@ mod tests {
         act(&d.config, "post-2", Act::NotThis, &day(), NOW + 2).expect("not this");
         let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
         assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(-1));
+    }
+
+    #[test]
+    fn build_ranks_feed_from_unified_signals_and_dismiss_remains_zero_penalty() {
+        let mut plain = grokhub_core::update_feed::digest_card(
+            "pulse:writer:plain",
+            "Routine update",
+            "Daily summary",
+            NOW - 10_000,
+        );
+        plain.id = "plain".into();
+
+        let mut preferred = grokhub_core::update_feed::digest_card(
+            "pulse:writer:pref",
+            "Deep dive into woodshop joinery",
+            "Mortise and tenon guide",
+            NOW - 120_000,
+        );
+        preferred.id = "preferred".into();
+        preferred.pulse.source_name = Some("Woodshop".into());
+        preferred.pulse.traits = vec!["topic:woodworking".into()];
+
+        let mut muted = grokhub_core::update_feed::digest_card(
+            "pulse:writer:muted",
+            "Crypto pump alert",
+            "Token rally",
+            NOW - 5_000,
+        );
+        muted.id = "muted".into();
+
+        let d = dirs(
+            "unified-rank",
+            &[plain.clone(), preferred.clone(), muted.clone()],
+        );
+
+        let mut profile = grokhub_core::interests::InterestProfile::default();
+        profile.add(
+            "woodworking",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.set_pinned("woodworking", true);
+        profile.add(
+            "crypto",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.set_muted("crypto", true);
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("save profile");
+
+        let mut taste = card_taste::Taste::default();
+        for i in 0..3 {
+            taste.record(
+                &format!("l{i}"),
+                vec!["topic:woodworking".into()],
+                Reaction::Like,
+                NOW,
+            );
+        }
+        card_taste::save(&d.config, &taste).expect("save taste");
+
+        let mut cache = ps::SourceCache::default();
+        cache.nudge_source("Woodshop", 2);
+        ps::save_cache(&d.config.join(ps::CACHE_FILE), &cache).expect("save cache");
+
+        let p = peek(&d.config, NOW).expect("peek");
+        let ids: Vec<&str> = p.feed.iter().map(|c| c.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"muted"),
+            "muted topic card should hide: {ids:?}"
+        );
+        assert_eq!(ids.first().copied(), Some("preferred"), "{ids:?}");
+
+        // Dismissing remains strictly zero-penalty across all signal stores.
+        let before_taste = card_taste::load(&d.config);
+        let before_interests =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        let before_cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        act(&d.config, "plain", Act::Dismiss, &day(), NOW + 1).expect("dismiss");
+        assert_eq!(card_taste::load(&d.config), before_taste);
+        assert_eq!(
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME)),
+            before_interests
+        );
+        assert_eq!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE)).source_bias,
+            before_cache.source_bias
+        );
     }
 }

@@ -553,9 +553,19 @@ fn write_post(
     crate::interests::sync_periodic(config_dir, games, now_ms)?;
     let profile =
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
-    let topics = profile.search_topics();
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
+    let taste_store = grokhub_core::card_taste::load(config_dir);
+    let reactions_store =
+        grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME));
+    let signals = grokhub_core::card_taste::PulseSignals::from_stores(
+        &profile,
+        &taste_store,
+        &cache.source_bias,
+        &reactions_store,
+        now_ms,
+    );
+    let topics = signals.search_topics(&profile.search_topics());
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
     let taste_hint = std::fs::read_to_string(config_dir.join(pw::TASTE_FILE)).unwrap_or_default();
@@ -613,9 +623,7 @@ fn write_post(
         ));
     }
     let mut taste = taste_summary(config_dir, model, client, state, &mut cache, day, now_ms);
-    let liked = grokhub_core::card_taste::writer_line(
-        &grokhub_core::card_taste::load(config_dir).preferences(),
-    );
+    let liked = signals.writer_line();
     if !liked.is_empty() {
         taste = format!("{}\n{liked}", taste.trim()).trim().to_string();
     }
@@ -1655,7 +1663,7 @@ mod tests {
         };
         assert_eq!(
             net.pages.lock().unwrap().len(),
-            2,
+            pw::PAGE_READS,
             "a failed page is not asked again"
         );
         let seen = client.seen.lock().unwrap();
