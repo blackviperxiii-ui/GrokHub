@@ -181,8 +181,7 @@ fn mark_code(config_dir: &Path, conversation_id: &str) -> std::io::Result<()> {
 /// True when the agent window bound this conversation as a Code session.
 /// Hangout chats that only share a project cwd are false.
 pub fn is_code_marked(config_dir: &Path, conversation_id: &str) -> bool {
-    session_dir(config_dir, conversation_id)
-        .is_some_and(|dir| dir.join(CODE_MARK).is_file())
+    session_dir(config_dir, conversation_id).is_some_and(|dir| dir.join(CODE_MARK).is_file())
 }
 
 /// Test helper: stamp the durable Code mark without binding a folder.
