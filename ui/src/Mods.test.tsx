@@ -210,8 +210,9 @@ describe("Mods", () => {
   it("fetches and renders CSP-safe data thumbnails, keeps blanks as placeholders, and falls back on error", async () => {
     const thumbUrl = "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg";
     const failUrl = "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/99999/broken.jpg";
+    // Literal JPEG data URL (not a letter-tile canvas) that modsIcon returns for SkyUI.
     const dataImg =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAn/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAX/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGcP//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAQUCf//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQIBAT8Bf//Z";
     api.modsBrowse.mockResolvedValue(
       page([
         mod({ id: "12604", name: "SkyUI", iconUrl: thumbUrl }),
@@ -228,12 +229,23 @@ describe("Mods", () => {
       const imgs = list.querySelectorAll("img.mods-icon");
       expect(imgs).toHaveLength(2);
       expect(imgs[0]).toHaveAttribute("src", dataImg);
+      expect(imgs[0].getAttribute("src")).toMatch(/^data:image\/jpeg;base64,/);
+      expect(imgs[0].getAttribute("src")).not.toBe(thumbUrl);
       expect(imgs[0]).toBeVisible();
     });
+    // Guard: the literal Nexus thumbnail URL was resolved (not left as https / not skipped).
     expect(api.modsIcon).toHaveBeenCalledWith(thumbUrl);
+    expect(api.modsIcon).toHaveBeenCalledTimes(2);
     expect(api.modsIcon).not.toHaveBeenCalledWith("");
     expect(api.modsIcon).not.toHaveBeenCalledWith("   ");
     expect(container.querySelectorAll("div.mods-icon.placeholder")).toHaveLength(2);
+    // Rows stay full-width classed cards (CSS keeps them equal and stretched).
+    const rows = list.querySelectorAll("li.mods-row.card");
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      expect(row.className).toContain("mods-row");
+      expect(row.className).toContain("card");
+    }
 
     // Firing an image load error replaces the broken image cleanly with the placeholder.
     const imgs = list.querySelectorAll("img.mods-icon");
