@@ -685,9 +685,23 @@ pub fn tick(
                     continue;
                 }
                 Err(err) => {
-                    release_lease(config_dir, &card.id, &watcher);
                     errors.push(err.clone());
                     note_url(&mut state, now_ms, "error", &card.id, &card.url, err);
+                    match provider.release(project, &card) {
+                        Ok(()) => note_url(
+                            &mut state,
+                            now_ms,
+                            "write_back",
+                            &card.id,
+                            &card.url,
+                            "claim undone",
+                        ),
+                        Err(release_err) => {
+                            errors.push(release_err.clone());
+                            note(&mut state, now_ms, "error", &card.id, release_err);
+                        }
+                    }
+                    release_lease(config_dir, &card.id, &watcher);
                     continue;
                 }
             }
@@ -1018,15 +1032,18 @@ mod tests {
     }
 
     /// Keeps each card's status the way a real board does: a claim writes In
-    /// Progress and a release puts the listed status back.
+    /// Progress and then reads it back, and a release puts the listed status
+    /// back. `fail_read_back` makes the read-back fail after the write.
     struct Board {
         cards: Mutex<Vec<BoardCard>>,
+        fail_read_back: std::sync::atomic::AtomicBool,
     }
 
     impl Board {
         fn new(cards: Vec<BoardCard>) -> Self {
             Self {
                 cards: Mutex::new(cards),
+                fail_read_back: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -1058,6 +1075,9 @@ mod tests {
         }
         fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
             self.set(&card.id, &config.in_progress);
+            if self.fail_read_back.load(Ordering::SeqCst) {
+                return Err("notion-fetch timed out".into());
+            }
             Ok(ClaimProof { confirmed: true })
         }
         fn write_status(
@@ -1205,6 +1225,37 @@ mod tests {
                 ),
             ]
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_claim_read_back_puts_the_card_back_and_the_next_poll_starts_it() {
+        let d = dir("read-back");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-ready", "Code", "Ready")]));
+        board.fail_read_back.store(true, Ordering::SeqCst);
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let first = super::tick(&d, &registry, NOW, 7, &mut |_| panic!("started"));
+        assert_eq!(first.errors, vec!["notion-fetch timed out".to_string()]);
+        assert_eq!(board.status("card-ready"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("error", "card-ready", "notion-fetch timed out"),
+                line("write_back", "card-ready", "claim undone"),
+            ]
+        );
+
+        board.fail_read_back.store(false, Ordering::SeqCst);
+        let mut opened = Vec::new();
+        let second = super::tick(&d, &registry, NOW + DEFAULT_POLL_MS, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-ready".to_string()]);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(board.status("card-ready"), "In Progress");
         let _ = fs::remove_dir_all(&d);
     }
 
