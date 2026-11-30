@@ -21,8 +21,10 @@ failure-output = "immediate-final"
 # tests start at once on a 4-core Windows runner, every one of them misses
 # it (beta 15177917 and 309cb4db); one at a time they answer in time. The
 # helper test in subagent.rs starts the same stub.
+# No package() in these filters: src-tauri, its own workspace, reads this
+# file too and has no grokhub-agent member, so nextest would refuse it there.
 [[profile.default.overrides]]
-filter = 'package(grokhub-agent) & (test(/^tools::lsp::tests::/) | test(=subagent::tests::a_helpers_language_server_stops_when_the_helper_ends))'
+filter = 'test(/^tools::lsp::tests::/) | test(=subagent::tests::a_helpers_language_server_stops_when_the_helper_ends)'
 test-group = 'serial'
 
 # A latency budget: it times route decide/choose and harness decide at p95.
@@ -30,5 +32,5 @@ test-group = 'serial'
 # neighbours, not the code (route:choose 10.4 ms against 10 ms, beta
 # d488c85c), so it runs with the whole runner to itself.
 [[profile.default.overrides]]
-filter = 'package(grokhub-agent) & test(=route::speed_bench_tests::decide_and_harness_decide_stay_inside_their_budgets)'
+filter = 'test(=route::speed_bench_tests::decide_and_harness_decide_stay_inside_their_budgets)'
 threads-required = 'num-cpus'
