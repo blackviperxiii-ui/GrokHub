@@ -362,53 +362,60 @@ pub struct ActionItem {
     pub source_quote: String,
 }
 
-const OWNER_SKIP: &[&str] = &[
-    "a", "an", "the", "this", "that", "we", "they", "it", "yes", "no", "ok",
-];
-
-/// Pull `{owner, action, due, source_quote}` items from a finished transcript.
-/// No lines matching the patterns yields an empty list, not a placeholder.
+/// Pull `{owner, action, due, source_quote}` items from a finished transcript,
+/// one per text line. Note lines are snapshots of the live notes, so only the
+/// latest one is read. An "<owner> will / to …" line needs `user` or one of
+/// the transcript's speakers as its owner. No lines matching the patterns
+/// yields an empty list, not a placeholder.
 pub fn extract_action_items(lines: &[TranscriptLine]) -> Vec<ActionItem> {
+    let latest_note = lines.iter().rposition(|l| l.kind == LineKind::Note);
+    let speakers: Vec<&str> = lines
+        .iter()
+        .map(|l| l.speaker.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut items = Vec::new();
-    for line in lines {
-        if let Some(item) = parse_action_line(line) {
-            items.push(item);
+    for (i, line) in lines.iter().enumerate() {
+        if line.kind == LineKind::Note && Some(i) != latest_note {
+            continue;
+        }
+        for quote in line.text.lines() {
+            if let Some(item) = parse_action_line(quote, line.speaker.trim(), &speakers) {
+                items.push(item);
+            }
         }
     }
     items
 }
 
-fn parse_action_line(line: &TranscriptLine) -> Option<ActionItem> {
-    let quote = line.text.trim();
+fn parse_action_line(quote: &str, speaker: &str, speakers: &[&str]) -> Option<ActionItem> {
+    let quote = quote.trim();
     if quote.is_empty() || quote.ends_with('?') {
         return None;
     }
     if let Some(rest) = strip_prefix_ci(quote, "action:") {
-        return labeled_action(rest, quote, line);
+        return labeled_action(rest, quote, speaker);
     }
     if let Some(rest) = strip_prefix_ci(quote, "action item:") {
-        return labeled_action(rest, quote, line);
+        return labeled_action(rest, quote, speaker);
     }
-    if let Some(rest) = strip_prefix_ci(quote, "i'll ") {
-        let owner = if line.speaker.trim().is_empty() {
-            "user".to_string()
-        } else {
-            line.speaker.trim().to_string()
-        };
-        return split_due(rest, owner, quote);
+    if let Some(rest) =
+        strip_prefix_ci(quote, "i'll ").or_else(|| strip_prefix_ci(quote, "i will "))
+    {
+        return split_due(rest, speaker_or_user(speaker), quote);
     }
-    if let Some(rest) = strip_prefix_ci(quote, "i will ") {
-        let owner = if line.speaker.trim().is_empty() {
-            "user".to_string()
-        } else {
-            line.speaker.trim().to_string()
-        };
-        return split_due(rest, owner, quote);
-    }
-    will_or_to(quote)
+    will_or_to(quote, speakers)
 }
 
-fn labeled_action(rest: &str, quote: &str, line: &TranscriptLine) -> Option<ActionItem> {
+fn speaker_or_user(speaker: &str) -> String {
+    if speaker.is_empty() {
+        "user".to_string()
+    } else {
+        speaker.to_string()
+    }
+}
+
+fn labeled_action(rest: &str, quote: &str, speaker: &str) -> Option<ActionItem> {
     let rest = rest.trim().trim_end_matches('.');
     if rest.is_empty() {
         return None;
@@ -418,12 +425,7 @@ fn labeled_action(rest: &str, quote: &str, line: &TranscriptLine) -> Option<Acti
     if action.is_empty() {
         return None;
     }
-    let owner = owner_paren
-        .or_else(|| {
-            let s = line.speaker.trim();
-            (!s.is_empty()).then(|| s.to_string())
-        })
-        .unwrap_or_else(|| "user".to_string());
+    let owner = owner_paren.unwrap_or_else(|| speaker_or_user(speaker));
     Some(ActionItem {
         owner,
         action: action.to_string(),
@@ -460,7 +462,7 @@ fn split_owner_due_paren(rest: &str) -> (String, Option<String>, Option<String>)
     (body, owner, due)
 }
 
-fn will_or_to(quote: &str) -> Option<ActionItem> {
+fn will_or_to(quote: &str, speakers: &[&str]) -> Option<ActionItem> {
     let lower = quote.to_ascii_lowercase();
     let (owner_end, rest) = if let Some(i) = lower.find(" will ") {
         (i, &quote[i + 6..])
@@ -469,23 +471,12 @@ fn will_or_to(quote: &str) -> Option<ActionItem> {
         (i, &quote[i + 4..])
     };
     let owner = quote[..owner_end].trim();
-    if !owner_ok(owner) {
+    let known = owner.eq_ignore_ascii_case("user")
+        || speakers.iter().any(|s| s.eq_ignore_ascii_case(owner));
+    if !known {
         return None;
     }
     split_due(rest, owner.to_string(), quote)
-}
-
-fn owner_ok(owner: &str) -> bool {
-    let owner = owner.trim();
-    if owner.is_empty() || owner.contains(' ') || owner.len() > 32 {
-        return false;
-    }
-    let first = owner.chars().next().unwrap_or(' ');
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    let low = owner.to_ascii_lowercase();
-    !OWNER_SKIP.contains(&low.as_str())
 }
 
 fn split_due(rest: &str, owner: String, quote: &str) -> Option<ActionItem> {
@@ -707,6 +698,57 @@ mod tests {
         ];
         assert!(extract_action_items(&lines).is_empty());
         assert!(extract_action_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn will_or_to_owner_must_be_user_or_a_speaker() {
+        let lines = [
+            speech("host", "Welcome to the standup"),
+            speech("Sam", "Nice to meet you"),
+            speech("Alex", "Happy to help"),
+            speech("host", "Revenue will grow by 10%"),
+            speech("host", "sam will send the deck by Monday"),
+        ];
+        assert_eq!(
+            extract_action_items(&lines),
+            vec![ActionItem {
+                owner: "sam".into(),
+                action: "send the deck".into(),
+                due: "Monday".into(),
+                source_quote: "sam will send the deck by Monday".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn updated_notes_give_each_action_item_once() {
+        let mut store = ready();
+        start_meeting(&mut store, "Standup", Some(1)).unwrap();
+        follow_notes(&mut store, "Action: ship the beta", Some(2)).unwrap();
+        follow_notes(
+            &mut store,
+            "Action: ship the beta\nAction: write the docs",
+            Some(3),
+        )
+        .unwrap();
+        let items = extract_action_items(&store.meetings[0].transcript);
+        assert_eq!(
+            items,
+            vec![
+                ActionItem {
+                    owner: "user".into(),
+                    action: "ship the beta".into(),
+                    due: "".into(),
+                    source_quote: "Action: ship the beta".into(),
+                },
+                ActionItem {
+                    owner: "user".into(),
+                    action: "write the docs".into(),
+                    due: "".into(),
+                    source_quote: "Action: write the docs".into(),
+                },
+            ]
+        );
     }
 
     #[test]
