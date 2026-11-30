@@ -510,7 +510,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         {
             return (p.clone(), Some(StandIn::BestFor(TaskKind::Code)));
         }
-        // No coding model on disk: keep home but mark Tight so confirm fires.
+        // No coding model on disk: keep home but mark Tight so the route pauses.
         return (home_path, Some(StandIn::Tight));
     }
     let smallest = || smallest_below(home, n.on_disk);

@@ -654,6 +654,14 @@ impl Decision {
         if self.budget_pause.is_none() && rule("code:no_local") {
             return "Local models only is on for this project, and no on-device model is ready. Enable Local AI in Settings → Local AI or turn off Local models only in Code → Settings.".to_string();
         }
+        if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
+            return super::local::no_coding_local_fail_reason();
+        }
+        if self.budget_pause.is_none()
+            && (rule("code:local_only:heavy_weak") || rule("code:local_only:heavy_stand_in"))
+        {
+            return "Local models only is on, and no installed coding model meets the heavy-skill bar. Install a stronger coding model (about 30B+) or free memory and try again.".to_string();
+        }
         self.pause_msg().to_string()
     }
 
@@ -1244,6 +1252,9 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
                 || r == "offline:switch"
                 || r == "voice:no_local"
                 || r == "code:no_local"
+                || r == "code:local_only:no_coding"
+                || r == "code:local_only:heavy_weak"
+                || r == "code:local_only:heavy_stand_in"
         })
     {
         let failed = reg
@@ -1286,80 +1297,15 @@ pub struct HeavySkillPreflight {
     pub cloud_model: Option<String>,
 }
 
-/// Check whether `prompt` invokes a heavy skill in `conversation_id` while Code
-/// local-only is active and the strongest installed local model is below the bar.
+/// Order 0.099: never emit a confirm card. Weak / no-coding local-only turns
+/// pause in-thread via `no_route` instead. Kept so callers compile; always `None`.
 pub fn heavy_skill_preflight(
-    config_dir: &Path,
-    conversation_id: &str,
-    workspace: &Path,
-    prompt: &str,
+    _config_dir: &Path,
+    _conversation_id: &str,
+    _workspace: &Path,
+    _prompt: &str,
 ) -> Option<HeavySkillPreflight> {
-    if !crate::code_panel::session_local_only(conversation_id)
-        || crate::code_panel::peek_heavy_override(conversation_id).is_some()
-    {
-        return None;
-    }
-    let skill = crate::skills::heavy_skill_in_prompt(workspace, prompt)?;
-    let now_ms = grokhub_core::now_ms();
-    let (reg, profiles) = snapshot(config_dir);
-    let reg = paced(config_dir, reg, now_ms);
-    let settings = spend::spend_settings();
-    let table = table_snapshot(config_dir);
-    let mut local_gate = LocalGate::now(false, false, false);
-    if crate::code_panel::app_wide_local_only(config_dir) {
-        local_gate.offline_switch = true;
-    }
-    let spend = Spend {
-        settings,
-        latency: Latency::of(current_origin(), true, 1, None, now_ms),
-        background: false,
-        budget_tight: false,
-        grants: spend::premium_grants(config_dir),
-        providers: super::providers::usable(config_dir, super::providers::call_data(false)),
-    };
-    let input = RouteInput {
-        provider: super::PROVIDER_XAI,
-        class: "chat:default",
-        current_model: crate::client::DEFAULT_MODEL,
-        d: 0.9,
-        needs_tools: true,
-        local: local_gate,
-        text: prompt,
-        code_local_only: true,
-        heavy_skill: true,
-        spend: spend.clone(),
-        user_bench: super::user_bench::load(config_dir),
-        ..RouteInput::default()
-    };
-    let route = Router::choose(&input, &reg, &profiles, &table, now_ms);
-    let reason = route.needs_confirm?;
-    // Only offer a one-run cloud override when a cloud model is actually configured and usable.
-    let cloud_probe = Router::choose(
-        &RouteInput {
-            code_local_only: false,
-            heavy_skill: false,
-            local: LocalGate::default(),
-            ..input
-        },
-        &reg,
-        &profiles,
-        &table,
-        now_ms,
-    );
-    let cloud_model = (!cloud_probe.no_route
-        && !super::local::is_local_model(&reg, &cloud_probe.model))
-    .then_some(cloud_probe.model);
-    let best_local = route
-        .model
-        .strip_prefix(super::local::LOCAL_PREFIX)
-        .unwrap_or(&route.model)
-        .to_string();
-    Some(HeavySkillPreflight {
-        skill,
-        best_local,
-        reason,
-        cloud_model,
-    })
+    None
 }
 
 /// A shadow candidate computed next to the live pick, logged only:

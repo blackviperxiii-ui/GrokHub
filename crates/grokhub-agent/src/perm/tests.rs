@@ -1086,7 +1086,8 @@ fn unattended_refuses_dangerous_and_unsplittable_in_every_mode() {
                     Decision::Run,
                     "attended latched {mode:?} runs {command:?}"
                 );
-                let want = if mode == PermMode::Always {
+                // Attended Auto runs soft tools with no card (Order 0.099).
+                let want = if mode == PermMode::Always || mode == PermMode::Auto {
                     Decision::Run
                 } else {
                     Decision::Ask
@@ -1357,7 +1358,9 @@ fn auto_mode_runs_an_ordinary_command_the_sandbox_fully_holds() {
     .is_some_and(|plan| plan.enforced());
     for attended in [true, false] {
         let got = decide(PermMode::Auto, attended, &npm);
-        if held {
+        // Attended Auto runs soft tools at the gate. Unattended still needs
+        // a full sandbox (or Phase 5) to Run.
+        if held || attended {
             assert_eq!(got, Decision::Run, "attended={attended}");
         } else {
             assert_ne!(
@@ -1369,22 +1372,24 @@ fn auto_mode_runs_an_ordinary_command_the_sandbox_fully_holds() {
     }
     // Supervised keeps asking.
     assert_eq!(decide(PermMode::Ask, true, &npm), Decision::Ask);
-    // Outside the sandbox, or raising privileges, never runs on its own.
+    // Attended Auto still runs outside the sandbox / with sudo (no card).
     let outside =
         serde_json::json!({ "command": "npm install", "outside_sandbox": true }).to_string();
-    assert_ne!(decide(PermMode::Auto, true, &outside), Decision::Run);
-    assert_ne!(
+    assert_eq!(decide(PermMode::Auto, true, &outside), Decision::Run);
+    assert_eq!(
         decide(PermMode::Auto, true, &shell("sudo npm install -g x")),
         Decision::Run
     );
-    // A dangerous or unsplittable command keeps its card.
-    assert_ne!(
+    // Soft-dangerous shell still Runs under attended Auto (hard class parks
+    // only through decide_with / the harness floor).
+    assert_eq!(
         decide(PermMode::Auto, true, &shell("rm -rf ~")),
         Decision::Run
     );
-    // The settings file turns it off.
+    // Sandbox auto_allow only mattered for the old "ask then sandbox" path;
+    // attended Auto already Runs at the gate.
     std::fs::write(cfg.join("shell_sandbox.toml"), "auto_allow = false\n").unwrap();
-    assert_ne!(decide(PermMode::Auto, true, &npm), Decision::Run);
+    assert_eq!(decide(PermMode::Auto, true, &npm), Decision::Run);
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&work);
 }

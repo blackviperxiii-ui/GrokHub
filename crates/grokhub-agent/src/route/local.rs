@@ -583,7 +583,7 @@ pub fn best_local_for_heavy<'a>(
     })
 }
 
-/// Plain reason shown when the strongest installed local model is below the
+/// Plain fail reason when the strongest installed local model is below the
 /// heavy-skill bar. Contains only local model info (never a cloud model id).
 pub fn heavy_skill_confirm_reason(
     best_local: &str,
@@ -594,21 +594,21 @@ pub fn heavy_skill_confirm_reason(
     let native = native_tool_support(profile, meta);
     match (model_params_b(best_local), native) {
         (Some(p), true) => format!(
-            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills."
+            "Best local model {display} ({p:.0}B) is under the {HEAVY_SKILL_MIN_PARAMS_B:.0}B bar for heavy skills. Install a stronger coding model or free memory and try again."
         ),
         (Some(p), false) => format!(
-            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills."
+            "Best local model {display} ({p:.0}B) lacks native tool calling for heavy skills. Install a coding model with native tools or free memory and try again."
         ),
         (None, true) => format!(
-            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills."
+            "Best local model {display} is below the {HEAVY_SKILL_MIN_PARAMS_B:.0}B native-tools bar for heavy skills. Install a stronger coding model or free memory and try again."
         ),
         (None, false) => format!(
-            "Best local model {display} lacks native tool calling for heavy skills."
+            "Best local model {display} lacks native tool calling for heavy skills. Install a coding model with native tools or free memory and try again."
         ),
     }
 }
 
-/// Confirm reason when a heavy skill would run on a capacity stand-in
+/// Fail reason when a heavy skill would run on a capacity stand-in
 /// (tight memory, OOM, lighter, battery, game) instead of the pick.
 pub fn heavy_skill_stand_in_reason(
     best_local: &str,
@@ -616,7 +616,7 @@ pub fn heavy_skill_stand_in_reason(
 ) -> String {
     let display = best_local.strip_prefix(LOCAL_PREFIX).unwrap_or(best_local);
     format!(
-        "Best local model {display} would run as {}, so this heavy skill needs confirmation.",
+        "Best local model {display} would run as {}. Free memory or wait for the stronger model to load, then try again.",
         stand_in.reason()
     )
 }
@@ -682,10 +682,14 @@ pub fn is_code_local_candidate(id: &str) -> bool {
     TIERS.contains(&id) || is_coding_local_id(id)
 }
 
-/// Confirm reason when Code local-only has no coding-tagged local model.
+/// Fail reason when Code local-only has no coding-tagged local model.
 pub fn no_coding_local_confirm_reason() -> String {
-    "No coding local model fits this turn. Install a coding model (Qwen3-Coder, Devstral, …) or confirm another route."
-        .into()
+    no_coding_local_fail_reason()
+}
+
+/// In-thread pause when Code local-only has no coding-tagged local model.
+pub fn no_coding_local_fail_reason() -> String {
+    "No coding local model fits this turn. Install a coding model (Qwen3-Coder, Devstral, …) or turn off Local models only in Code → Settings.".into()
 }
 
 /// What the downshift ladder looks at.

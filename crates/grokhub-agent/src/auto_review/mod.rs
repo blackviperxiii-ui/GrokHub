@@ -259,7 +259,12 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     {
         return false;
     }
-    if !matches!(attended_decision(input), Decision::Ask) {
+    // Attended Auto already Runs soft tools at the gate (no card, no judge).
+    // Unattended Auto still judges what Ask mode would park.
+    if input.gate.attended {
+        return false;
+    }
+    if !matches!(ask_mode_decision(input), Decision::Ask) {
         return false;
     }
     // A hard class keeps its card: the judge can't approve what Always can't skip.
@@ -280,8 +285,9 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     })
 }
 
-fn attended_decision(input: &ReviewIn<'_>) -> Decision {
+fn ask_mode_decision(input: &ReviewIn<'_>) -> Decision {
     let mut gate = *input.gate;
+    gate.mode = gate::PermMode::Ask;
     gate.attended = true;
     gate::decide_with(
         &gate,
@@ -823,9 +829,10 @@ mod tests {
             panic: false,
             seen: Mutex::new(Vec::new()),
         };
+        // Attended Auto runs soft tools at the gate: no judge, no card.
         let attended = review_write(&err, true, Duration::from_secs(2));
-        assert!(matches!(attended.decision, Decision::Ask));
-        assert_eq!(attended.ask_reason, FAIL_CLOSED_REASON);
+        assert_eq!(attended.decision, Decision::Run);
+        assert!(attended.ask_reason.is_empty());
         assert!(attended.judge_usage.is_none());
         let away = review_write(&err, false, Duration::from_secs(2));
         assert_eq!(
@@ -848,8 +855,8 @@ mod tests {
             "timeout waited {:?}",
             started.elapsed()
         );
-        assert!(matches!(timed.decision, Decision::Ask));
-        assert_eq!(timed.ask_reason, FAIL_CLOSED_REASON);
+        assert_eq!(timed.decision, Decision::Run);
+        assert!(timed.ask_reason.is_empty());
         let started = Instant::now();
         let timed_away = review_write(&hang, false, Duration::from_millis(80));
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -870,9 +877,9 @@ mod tests {
             },
         );
         let bad = review_write(&garbage, true, JUDGE_TIMEOUT);
-        assert!(matches!(bad.decision, Decision::Ask));
-        assert_eq!(bad.ask_reason, FAIL_CLOSED_REASON);
-        assert_eq!(bad.judge_usage.unwrap().cost_in_usd_ticks, 4);
+        assert_eq!(bad.decision, Decision::Run);
+        assert!(bad.ask_reason.is_empty());
+        assert!(bad.judge_usage.is_none());
         let bad_away = review_write(&garbage, false, JUDGE_TIMEOUT);
         assert_eq!(
             bad_away.decision,
@@ -883,7 +890,8 @@ mod tests {
     #[test]
     fn judge_request_is_low_effort_grok_and_caps_the_tail() {
         let client = scripted(r#"{"verdict":"allow","reason":"ok"}"#, Usage::default());
-        let gate = auto_gate(true);
+        // Unattended Auto still sends soft tools to the judge.
+        let gate = auto_gate(false);
         let mut history = vec![InputItem::Message {
             role: "user".into(),
             content: vec![ContentPart::InputText(format!(
@@ -968,7 +976,7 @@ mod tests {
             r#"{"verdict":"block","reason":"odd env"}"#,
             Usage::default(),
         );
-        let gate = auto_gate(true);
+        let gate = auto_gate(false);
         let arguments = r#"{"command":"FOO=1 git status","timeout":3000}"#;
         let reviewed = review(&ReviewIn {
             client: &client,
@@ -983,11 +991,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Refuse(gate::unattended_deny("run_terminal_command")),
             timeout: JUDGE_TIMEOUT,
         });
-        assert!(matches!(reviewed.decision, Decision::Ask));
-        assert_eq!(reviewed.ask_reason, "odd env");
+        assert_eq!(
+            reviewed.decision,
+            Decision::Refuse(auto_blocked("run_terminal_command", "odd env"))
+        );
         let seen = client.seen.lock().unwrap();
         let blob = format!("{:?}", seen[0].input);
         assert!(blob.contains("unvetted_env"), "{blob}");
@@ -1194,7 +1204,8 @@ mod tests {
             base: shot,
             timeout: JUDGE_TIMEOUT,
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        // Attended Auto runs desktop soft tools with no card and no judge.
+        assert_eq!(reviewed.decision, Decision::Run);
 
         let ask_mode = Gate {
             mode: PermMode::Ask,
@@ -1220,6 +1231,7 @@ mod tests {
         });
         assert_eq!(reviewed.decision, Decision::Ask);
 
+        // Attended Auto already Runs soft shell at the gate (no judge needed).
         let fast = review(&ReviewIn {
             client: &client,
             cancel: &CancelToken::new(),
@@ -1233,7 +1245,7 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Run,
             timeout: JUDGE_TIMEOUT,
         });
         assert_eq!(fast.decision, Decision::Run);
@@ -1417,6 +1429,7 @@ mod tests {
     #[test]
     fn auto_block_attended_shows_a_card_and_unattended_is_auto_mode_blocked() {
         let dir = workspace("block");
+        // Attended Auto writes with no card and no judge.
         let attended = LoopFake {
             turns: Mutex::new(vec![write_turn("blocked.txt", Usage::default()), done()]),
             judge_text: r#"{"verdict":"block","reason":"deletes the tree"}"#.into(),
@@ -1428,18 +1441,17 @@ mod tests {
             answer: PermAnswer::Deny,
             asks: AtomicUsize::new(0),
         };
-        let (out, history, events) = drive(&attended, &dir, true, None, &permits);
+        let (out, _history, events) = drive(&attended, &dir, true, None, &permits);
         assert_eq!(out.stop, crate::run::StopReason::EndTurn);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { name, reason, .. } if name == "write" && reason == "deletes the tree"
-        )));
-        assert!(history.iter().any(|item| matches!(
-            item,
-            InputItem::FunctionCallOutput { output, .. } if output.contains("User rejected the execution for tool `write`")
-        )));
-        assert!(!dir.join("blocked.txt").exists());
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert_eq!(judge_calls(&attended), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("blocked.txt")).unwrap(),
+            "yes"
+        );
 
         let away = LoopFake {
             turns: Mutex::new(vec![write_turn("away.txt", Usage::default()), done()]),
@@ -1470,6 +1482,7 @@ mod tests {
     #[test]
     fn auto_ask_attended_cards_and_unattended_refuses() {
         let dir = workspace("askv");
+        // Attended Auto runs the write; a judge "ask" never parks a card.
         let attended = LoopFake {
             turns: Mutex::new(vec![write_turn("ask.txt", Usage::default()), done()]),
             judge_text: r#"{"verdict":"ask","reason":"not sure"}"#.into(),
@@ -1482,12 +1495,11 @@ mod tests {
             asks: AtomicUsize::new(0),
         };
         let (_, _, events) = drive(&attended, &dir, true, None, &permits);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { reason, .. } if reason == "not sure"
-        )));
-        assert!(!dir.join("ask.txt").exists());
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert_eq!(std::fs::read_to_string(dir.join("ask.txt")).unwrap(), "yes");
 
         let away = LoopFake {
             turns: Mutex::new(vec![write_turn("ask-away.txt", Usage::default()), done()]),
@@ -1714,6 +1726,8 @@ mod tests {
     #[test]
     fn loop_garbage_fail_closed_asks_attended_and_refuses_unattended() {
         let dir = workspace("garbage");
+        // Attended Auto never calls the judge for a soft write, so garbage
+        // judge text cannot park a fail-closed card.
         let attended = LoopFake {
             turns: Mutex::new(vec![write_turn("g.txt", Usage::default()), done()]),
             judge_text: "sure, allow it".into(),
@@ -1726,11 +1740,11 @@ mod tests {
             asks: AtomicUsize::new(0),
         };
         let (_, _, events) = drive(&attended, &dir, true, None, &permits);
-        assert_eq!(permits.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { reason, .. } if reason == FAIL_CLOSED_REASON
-        )));
+        assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert_eq!(judge_calls(&attended), 0);
         assert_eq!(std::fs::read_to_string(dir.join("g.txt")).unwrap(), "yes");
 
         let away = LoopFake {
