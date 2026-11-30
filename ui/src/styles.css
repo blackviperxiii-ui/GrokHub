@@ -9066,6 +9066,30 @@ fieldset.channel label {
   overflow-wrap: anywhere;
 }
 
+.board-watch-cards {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.board-watch-cards li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.board-watch-cards li > span {
+  flex: 1 1 12ch;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .board-watch-log time {
   color: var(--muted);
   font-variant-numeric: tabular-nums;

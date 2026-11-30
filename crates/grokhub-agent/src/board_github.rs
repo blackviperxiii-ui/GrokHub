@@ -24,8 +24,11 @@ const BAD_BOARD: &str = "A GitHub board is owner/repo or project:owner/number.";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ANSWER_CAP: u64 = 2 * 1024 * 1024;
 const PAGE: &str = "50";
+/// Open issues read per page, and the most pages a poll reads.
+const ISSUE_PAGE: usize = 100;
+const ISSUE_PAGES: usize = 10;
 
-const PROJECT_QUERY: &str = "query($login:String!,$number:Int!){repositoryOwner(login:$login){... on ProjectV2Owner{projectV2(number:$number){id items(first:50){nodes{id content{__typename ... on Issue{number title url assignees(first:10){nodes{login}} labels(first:20){nodes{name}}} ... on PullRequest{number title url assignees(first:10){nodes{login}} labels(first:20){nodes{name}}}}} fieldValues(first:20){nodes{... on ProjectV2ItemFieldSingleSelectValue{name field{... on ProjectV2SingleSelectField{name}}} ... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2Field{name}}}}}} fields(first:30){nodes{... on ProjectV2SingleSelectField{id name options{id name}} ... on ProjectV2Field{id name}}}}}}}";
+const PROJECT_QUERY: &str = "query($login:String!,$number:Int!){repositoryOwner(login:$login){... on ProjectV2Owner{projectV2(number:$number){id items(first:100){nodes{id content{__typename ... on Issue{number title url assignees(first:10){nodes{login}} labels(first:20){nodes{name}}} ... on PullRequest{number title url assignees(first:10){nodes{login}} labels(first:20){nodes{name}}}}} fieldValues(first:20){nodes{... on ProjectV2ItemFieldSingleSelectValue{name field{... on ProjectV2SingleSelectField{name}}} ... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2Field{name}}}}}} fields(first:30){nodes{... on ProjectV2SingleSelectField{id name options{id name}} ... on ProjectV2Field{id name}}}}}}}";
 
 const PROJECT_MUTATION: &str = "mutation($input:UpdateProjectV2ItemFieldValueInput!){updateProjectV2ItemFieldValue(input:$input){projectV2Item{id}}}";
 
@@ -232,12 +235,23 @@ impl<C: GithubCall> BoardProvider for GithubBoard<C> {
     fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
         match parse_board(&config.board_id)? {
             BoardRef::Issues { owner, repo } => {
-                let raw = self.call.call(&GhCall {
-                    method: "GET",
-                    path: format!("/repos/{owner}/{repo}/issues?state=open&per_page={PAGE}"),
-                    body: None,
-                })?;
-                Ok(cards_from_issues(&as_list(raw)?, &owner, &repo, config))
+                let mut issues = Vec::new();
+                for page in 1..=ISSUE_PAGES {
+                    let raw = self.call.call(&GhCall {
+                        method: "GET",
+                        path: format!(
+                            "/repos/{owner}/{repo}/issues?state=open&per_page={ISSUE_PAGE}&page={page}"
+                        ),
+                        body: None,
+                    })?;
+                    let rows = as_list(raw)?;
+                    let last = rows.len() < ISSUE_PAGE;
+                    issues.extend(rows);
+                    if last {
+                        break;
+                    }
+                }
+                Ok(cards_from_issues(&issues, &owner, &repo, config))
             }
             BoardRef::Project { owner, number } => {
                 let loaded = self.load_project(&owner, number, config)?;
@@ -883,8 +897,20 @@ mod tests {
     impl GithubCall for IssueHub {
         fn call(&self, req: &GhCall) -> Result<Value, String> {
             self.note(req);
-            if req.path.contains('?') {
-                return Ok(Value::Array(self.issues.lock().unwrap().clone()));
+            if let Some((_, query)) = req.path.split_once('?') {
+                let param = |key: &str| {
+                    query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix(key))
+                        .and_then(|v| v.parse::<usize>().ok())
+                };
+                let (per, page) = (
+                    param("per_page=").unwrap_or(30),
+                    param("page=").unwrap_or(1),
+                );
+                let issues = self.issues.lock().unwrap();
+                let rows = issues.iter().skip(per * (page - 1)).take(per).cloned();
+                return Ok(Value::Array(rows.collect()));
             }
             if req.path.ends_with("/comments") {
                 return Ok(json!({ "id": 1 }));
@@ -956,6 +982,29 @@ mod tests {
     }
 
     #[test]
+    fn a_card_past_the_first_hundred_open_issues_is_listed() {
+        let mut rows: Vec<Value> = (1..=140)
+            .map(|n| issue(&format!("card-{n}"), n, "someone", &["bug"], false))
+            .collect();
+        rows.push(issue("card-mine", 141, "Code", &["Ready"], false));
+        let provider = GithubBoard::new(IssueHub::new(rows));
+        let mine: Vec<String> = provider
+            .list_mine(&repo_board())
+            .unwrap()
+            .into_iter()
+            .map(|card| card.id)
+            .collect();
+        assert_eq!(mine, ["card-mine"]);
+        assert_eq!(
+            *provider.call.calls.lock().unwrap(),
+            [
+                "GET /repos/acme/widgets/issues?state=open&per_page=100&page=1",
+                "GET /repos/acme/widgets/issues?state=open&per_page=100&page=2",
+            ]
+        );
+    }
+
+    #[test]
     fn issues_pass_the_shared_contract_and_leave_other_cards_alone() {
         let hub = IssueHub::new(vec![
             issue("card-mine", 7, "Code", &["Ready"], false),
@@ -968,13 +1017,13 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                "GET /repos/acme/widgets/issues?state=open&per_page=50".to_string(),
+                "GET /repos/acme/widgets/issues?state=open&per_page=100&page=1".to_string(),
                 "GET /repos/acme/widgets/issues/7".to_string(),
                 format!(
                     "PUT /repos/acme/widgets/issues/7/labels {}",
                     json!({ "labels": ["Ready", "In Progress"] })
                 ),
-                "GET /repos/acme/widgets/issues?state=open&per_page=50".to_string(),
+                "GET /repos/acme/widgets/issues?state=open&per_page=100&page=1".to_string(),
                 "GET /repos/acme/widgets/issues/7".to_string(),
                 format!(
                     "PUT /repos/acme/widgets/issues/7/labels {}",
@@ -1135,7 +1184,7 @@ mod tests {
                     "PUT /repos/acme/widgets/issues/7/labels {}",
                     json!({ "labels": ["Ready", "In Progress"] })
                 ),
-                "GET /repos/acme/widgets/issues?state=open&per_page=50".to_string(),
+                "GET /repos/acme/widgets/issues?state=open&per_page=100&page=1".to_string(),
                 "GET /repos/acme/widgets/issues/7".to_string(),
                 format!(
                     "PUT /repos/acme/widgets/issues/7/labels {}",
