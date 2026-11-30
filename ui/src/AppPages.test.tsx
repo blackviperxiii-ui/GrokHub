@@ -115,6 +115,20 @@ async function openPage(name: string) {
   await userEvent.click(tab(name));
 }
 
+/** Caps start as WEB (remote) when `shell` is false; the mock then loads
+ * CORE_ONLY. Full Settings (category tabs / section menu) only mounts after
+ * that — opening Settings too early lands on RemoteSettings with neither.
+ * Also warms the lazy Settings chunk so a busy Windows CI worker does not
+ * burn the findByRole budget on the dynamic import. */
+async function desktopCapsReady() {
+  await import("./Settings");
+  const views = await screen.findByRole("navigation", { name: "Views" });
+  // WEB shows Pulse; CORE_ONLY does not.
+  await waitFor(() => {
+    expect(within(views).queryByRole("button", { name: "Pulse" })).not.toBeInTheDocument();
+  });
+}
+
 describe("App pages with dockable panels", () => {
   beforeEach(() => {
     api.chatHandlers.length = 0;
@@ -190,6 +204,7 @@ describe("App pages", () => {
 
   it("Settings keeps an unsaved edit after Chat, and an untouched field takes the fresh value", async () => {
     render(<App />);
+    await desktopCapsReady();
     await userEvent.click(tab("Settings"));
     const tabs = await screen.findByRole("navigation", { name: "Settings categories" });
     await userEvent.click(within(tabs).getByRole("button", { name: "AI & chat" }));
@@ -212,6 +227,7 @@ describe("App pages", () => {
 
   it("Settings opens again on the section that was open", async () => {
     render(<App />);
+    await desktopCapsReady();
     await userEvent.click(tab("Settings"));
     const tabs = await screen.findByRole("navigation", { name: "Settings categories" });
     await userEvent.click(within(tabs).getByRole("button", { name: "Account" }));
@@ -228,6 +244,7 @@ describe("App pages", () => {
 
   it("a reply that streams in while Settings shows is in the chat log", async () => {
     render(<App />);
+    await desktopCapsReady();
     await userEvent.type(screen.getByLabelText("Message"), "hello{Enter}");
     await waitFor(() => expect(api.sentTo).toHaveLength(1));
     await userEvent.click(tab("Settings"));
