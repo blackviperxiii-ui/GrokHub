@@ -13982,6 +13982,71 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
+    fn a_ruff_config_without_ruff_installed_skips_lint_and_still_runs_the_tests() {
+        let dir = workspace("edit-verify-ruff-missing");
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname=\"demo\"\n\n[tool.ruff]\nline-length = 100\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app.py"), "def n():\n    return 1\n").unwrap();
+        let no_tools = dir.join("empty-path");
+        std::fs::create_dir_all(&no_tools).unwrap();
+        let _path = crate::edit_verify::PathGuard::set(&no_tools);
+        let kinds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let kinds_ref = kinds.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+            kinds_ref.lock().unwrap().push(cmd.kind.to_string());
+            if cmd.kind == "ruff" {
+                ToolOutput::err("exit 127\nbash: line 1: ruff: command not found")
+            } else {
+                ToolOutput::ok("exit 0\n1 passed")
+            }
+        });
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        r#"{"path":"app.py","content":"def n():\n    return 2\n"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+                ScriptTurn::text("done"),
+                ScriptTurn::text("done"),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = once_for(
+            &script,
+            &dir,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &permits,
+            10,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(*kinds.lock().unwrap(), vec!["pytest".to_string()]);
+        let skip_notes = events
+            .iter()
+            .filter(
+                |ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE),
+            )
+            .count();
+        assert_eq!(skip_notes, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn edit_verify_lint_failure_produces_one_retry_message() {
         let dir = workspace("edit-verify-lint-fail");
         std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();

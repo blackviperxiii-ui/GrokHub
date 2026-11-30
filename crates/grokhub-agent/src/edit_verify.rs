@@ -256,8 +256,9 @@ pub fn is_verify_command(command: &str) -> bool {
 
 /// Detects a sandboxed lint command for `workspace` given the files modified
 /// in the current turn (clippy, eslint, or ruff). Returns `None` when no
-/// linter config or toolchain match is found — callers should skip with
-/// [`LINT_SKIP_NOTE`], not treat it as a failure.
+/// linter config or toolchain match is found, or ruff is configured but not
+/// on `PATH` — callers should skip with [`LINT_SKIP_NOTE`], not treat it as a
+/// failure.
 pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
     if !modified_paths.iter().any(|p| is_code_path(p)) {
         return None;
@@ -309,13 +310,15 @@ pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<Verify
         });
     }
 
-    // 3. Ruff scoped to changed Python files when a ruff config is present.
+    // 3. Ruff scoped to changed Python files when a ruff config is present
+    // and ruff is installed. A config alone is no linter: a missing binary
+    // would fail every attempt and the tests would never run.
     let py_paths: Vec<&str> = modified_paths
         .iter()
         .map(String::as_str)
         .filter(|p| has_ext(p, "py"))
         .collect();
-    if !py_paths.is_empty() && has_ruff_config(workspace) {
+    if !py_paths.is_empty() && has_ruff_config(workspace) && crate::repair::on_path("ruff") {
         let mut command = String::from("ruff check");
         for p in &py_paths {
             command.push(' ');
@@ -625,6 +628,30 @@ impl Drop for TestRunnerGuard {
     }
 }
 
+/// `PATH` set to one folder for a test that depends on which tools are
+/// installed. The old value comes back on drop, even when an assert fails.
+#[cfg(test)]
+pub(crate) struct PathGuard(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl PathGuard {
+    pub(crate) fn set(dir: &Path) -> Self {
+        let prev = std::env::var_os("PATH");
+        unsafe { std::env::set_var("PATH", dir) };
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(v) => unsafe { std::env::set_var("PATH", v) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,17 +770,43 @@ mod tests {
 
         let py = temp_ws("lint-ruff");
         std::fs::write(py.join("ruff.toml"), "line-length = 100\n").unwrap();
+        let bin = py.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ruff = if cfg!(windows) { "ruff.exe" } else { "ruff" };
+        std::fs::write(bin.join(ruff), b"").unwrap();
+        let path = PathGuard::set(&bin);
         let lint = detect_lint(&py, &["app.py".to_string(), "pkg/mod.py".to_string()]).unwrap();
         assert_eq!(lint.kind, "ruff");
         assert!(lint.command.starts_with("ruff check"));
         assert!(lint.command.contains("app.py"));
         assert!(lint.command.contains("pkg/mod.py"));
+        drop(path);
         let _ = std::fs::remove_dir_all(&py);
 
         let plain = temp_ws("lint-plain-py");
         std::fs::write(plain.join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
         assert!(detect_lint(&plain, &["app.py".to_string()]).is_none());
         let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn detect_lint_skips_ruff_when_it_is_not_installed() {
+        let py = temp_ws("lint-ruff-missing");
+        std::fs::write(
+            py.join("pyproject.toml"),
+            "[project]\nname=\"demo\"\n\n[tool.ruff]\nline-length = 100\n",
+        )
+        .unwrap();
+        let empty = py.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let path = PathGuard::set(&empty);
+        assert_eq!(detect_lint(&py, &["app.py".to_string()]), None);
+        assert_eq!(
+            detect_command(&py, &["app.py".to_string()]).map(|c| c.command),
+            Some("pytest -q".to_string())
+        );
+        drop(path);
+        let _ = std::fs::remove_dir_all(&py);
     }
 
     #[test]
