@@ -1304,4 +1304,34 @@ describe("Code tab", () => {
     expect(screen.getByLabelText("Review as markdown")).toHaveTextContent("Looks good overall.");
     expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
   });
+
+  it("a project switch drops the old project's review and does not reopen its finding", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeFileRead.mockReset();
+    api.codeFileRead.mockResolvedValue({ path: "src/review.rs", text: "one\ntwo\nthree\n", root: "/work/demo" });
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(await screen.findByRole("button", { name: "src/review.rs:12" }));
+    expect(await screen.findByText("Opened src/review.rs at line 12.")).toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(barButton("stub switch"));
+    await settle();
+    expect(await screen.findByRole("button", { name: "Ask the agent to review" })).toBeInTheDocument();
+    expect(screen.queryByText("One risky unwrap in the new parser.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Opened src/review.rs at line 12.")).not.toBeInTheDocument();
+    expect(api.codeFileRead).toHaveBeenCalledTimes(1);
+  });
 });
