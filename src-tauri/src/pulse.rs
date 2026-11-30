@@ -816,6 +816,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         return Err("That card is gone. The page now shows what is left.".into());
     };
     let source = ps::is_source_post(&card);
+    let feed_post = is_feed_post(&card);
     // Helper offers (posted by pulse_digests) answer through the helper's
     // own switch: Accept turns it on, Dismiss remembers the no.
     if let Some(offer) = crate::pulse_digests::HelperOffer::from_source(&card.source_id) {
@@ -884,12 +885,18 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         Act::Dislike => {
             if card.kind != UpdateKind::Idea {
                 learn_taste(config_dir, &card, Some(Reaction::Dislike), None, now_ms)?;
+                if feed_post {
+                    source_less_like(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
+                }
             }
             note_less(config_dir, &card, now_ms)?;
             remove(&mut cards)
         }
         Act::NotThis => {
             note(&card.title, LedgerReason::NotThis, &day.date)?;
+            if card.kind != UpdateKind::Idea && feed_post {
+                source_less_like(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
+            }
             note_less(config_dir, &card, now_ms)?;
             remove(&mut cards)
         }
@@ -906,9 +913,12 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 if let Some(saved) = cards.iter_mut().find(|c| c.id == id) {
                     saved.reaction = Some(CardReaction::Up);
                 }
-                // Like absorbs More like this on source posts.
-                if source && act == Act::Love {
+                // Like and Save steer interest weights, source bias, and related searches on feed posts.
+                if feed_post {
                     source_more_like(config_dir, &card, now_ms)?;
+                    if act == Act::Love {
+                        pulse_feed::wake_debounced(config_dir, now_ms);
+                    }
                 }
                 true
             }
@@ -931,7 +941,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                             s.forget_more_like(&card.title)
                         })?;
                         retract_idea_like_learned(config_dir, &card);
-                    } else if source {
+                    } else if feed_post {
                         source_unlike_more(config_dir, &card, now_ms)?;
                     }
                     true
@@ -1059,15 +1069,26 @@ fn skill_to_add(
     }
 }
 
-/// More like this on a source post: topic weight, source nudge, related search, place.
+fn is_feed_post(card: &UpdateCard) -> bool {
+    ps::is_source_post(card) || card.source_id.starts_with("pulse:writer:")
+}
+
+/// More like this on a source or written Pulse post: topic weight, anchor edge,
+/// source nudge, related search, and place follow.
 fn source_more_like(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Result<(), String> {
     let text = format!(
         "{} {}",
         card.title,
         card.pulse.because.as_deref().unwrap_or("")
     );
-    crate::interests::feedback(config_dir, &text, InterestSignal::MoreLikeThis, now_ms)
-        .map(|_| ())?;
+    crate::interests::feedback_anchored(
+        config_dir,
+        &text,
+        card.pulse.because.as_deref(),
+        InterestSignal::MoreLikeThis,
+        now_ms,
+    )
+    .map(|_| ())?;
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
     cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), 1);
@@ -1084,6 +1105,34 @@ fn source_more_like(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Result
     } else {
         ps::save_cache(&cache_path, &cache)?;
     }
+    Ok(())
+}
+
+/// Not interested or Not this on a source or written Pulse post: lower topic
+/// weight, close anchor edge, and nudge source bias down.
+fn source_less_like(
+    config_dir: &Path,
+    card: &UpdateCard,
+    signal: InterestSignal,
+    now_ms: u64,
+) -> Result<(), String> {
+    let text = format!(
+        "{} {}",
+        card.title,
+        card.pulse.because.as_deref().unwrap_or("")
+    );
+    crate::interests::feedback_anchored(
+        config_dir,
+        &text,
+        card.pulse.because.as_deref(),
+        signal,
+        now_ms,
+    )
+    .map(|_| ())?;
+    let cache_path = config_dir.join(ps::CACHE_FILE);
+    let mut cache = ps::load_cache(&cache_path);
+    cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
+    ps::save_cache(&cache_path, &cache)?;
     Ok(())
 }
 
@@ -2475,5 +2524,75 @@ mod tests {
         other.source_id = "release-radar:gemma".into();
         other.action = up.action.clone();
         assert_eq!(post(&d.config, &other, &[], &[], NOW).model, "");
+    }
+
+    #[test]
+    fn writer_posts_feed_interests_source_bias_related_queue_and_wake() {
+        let mut cards = sample();
+        cards[1].source_id = "pulse:writer:1".into();
+        cards[1].title = "Async closures in Rust".into();
+        cards[1].pulse.because = Some("Rust".into());
+        cards[1].pulse.source_name = Some("Rust Blog".into());
+        cards[1].citations = vec!["https://blog.rust-lang.org/1.99.html".into()];
+
+        let mut second = cards[1].clone();
+        second.id = "post-2".into();
+        second.source_id = "pulse:writer:2".into();
+        cards.push(second);
+
+        let d = dirs("writer-feedback", &cards);
+        let mut profile = grokhub_core::interests::InterestProfile::default();
+        profile.add(
+            "Rust",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.add(
+            "async",
+            grokhub_core::interests::InterestSource::Memory,
+            NOW,
+        );
+        profile
+            .graph
+            .edges
+            .push(grokhub_core::interests::InterestEdge {
+                from: "Rust".into(),
+                to: "async".into(),
+                kind: grokhub_core::interests::EdgeKind::Related,
+                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                chat_ids: vec!["c1".into(), "c2".into()],
+                closed: false,
+                last_seen_ms: NOW,
+            });
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("interests");
+
+        let before =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME))
+                .find("Rust")
+                .unwrap()
+                .weight;
+
+        act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
+        let after_love =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(after_love.find("Rust").unwrap().weight > before);
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(1));
+        assert!(!cache.related.is_empty());
+        assert_eq!(pulse_feed::state(&d.config).refresh_requested_ms, Some(NOW));
+
+        act(&d.config, "post-1", Act::Dislike, &day(), NOW + 1).expect("dislike");
+        let after_dislike =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(
+            after_dislike.find("Rust").unwrap().weight < after_love.find("Rust").unwrap().weight
+        );
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), None);
+
+        act(&d.config, "post-2", Act::NotThis, &day(), NOW + 2).expect("not this");
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(-1));
     }
 }
