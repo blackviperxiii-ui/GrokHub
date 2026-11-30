@@ -190,6 +190,19 @@ impl CircuitBreakerRegistry {
         entry.probe_in_flight = false;
     }
 
+    /// End a half-open probe that said nothing about the endpoint's health
+    /// (stopped, or cut off mid-reply), so the next call probes again
+    /// instead of waiting on a probe that will never report. A no-op in any
+    /// other state.
+    pub fn release_probe(&self, endpoint: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get_mut(endpoint) {
+            if entry.state == CircuitState::HalfOpen {
+                entry.probe_in_flight = false;
+            }
+        }
+    }
+
     /// Record a transport or 5xx failure for `endpoint`.
     pub fn record_failure(&self, endpoint: &str) {
         self.record_failure_at(endpoint, Instant::now());
@@ -326,6 +339,32 @@ mod tests {
         reg.record_success_at(ep);
         assert_eq!(reg.state_at(ep, t_recover), CircuitState::Closed);
         assert_eq!(reg.check_at(ep, t_recover), Ok(()));
+    }
+
+    #[test]
+    fn a_released_probe_lets_one_more_probe_through_and_keeps_the_count() {
+        let reg = CircuitBreakerRegistry::new(CircuitConfig {
+            failure_threshold: 2,
+            cooldown: Duration::from_secs(10),
+            max_endpoints: 8,
+        });
+        let ep = "xai:http://127.0.0.1:4711/v1/responses";
+        let t0 = Instant::now();
+        reg.release_probe(ep);
+        assert_eq!(reg.state_at(ep, t0), CircuitState::Closed);
+
+        reg.record_failure_at(ep, t0);
+        reg.record_failure_at(ep, t0);
+        let t_probe = t0 + Duration::from_secs(10);
+        assert_eq!(reg.check_at(ep, t_probe), Ok(()));
+        reg.release_probe(ep);
+        assert_eq!(reg.state_at(ep, t_probe), CircuitState::HalfOpen);
+        assert_eq!(reg.check_at(ep, t_probe), Ok(()));
+        let err = reg.check_at(ep, t_probe).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "circuit open for xai:http://127.0.0.1:4711/v1/responses after 2 consecutive failures; retry in 1s"
+        );
     }
 
     #[test]
