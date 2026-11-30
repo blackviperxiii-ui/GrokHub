@@ -31,6 +31,7 @@ import {
   type CodeRepo,
 } from "./api";
 import {
+  CODE_REVIEW_JSON_SCHEMA,
   CODE_REVIEW_PROMPT,
   parseCodeReview,
   type ReviewOutput,
@@ -325,6 +326,10 @@ export function Code({
     awaitingReview.current = false;
     loadChat(id).then(
       (transcript) => {
+        // Review only puts its prompt in the box: a turn the person sent
+        // without it is not the review.
+        const asked = [...transcript.lines].reverse().find((line) => line.role === "user");
+        if (!asked?.text.includes(CODE_REVIEW_JSON_SCHEMA)) return;
         const last = [...transcript.lines].reverse().find((line) => line.role === "assistant");
         if (!last) {
           setReview({ kind: "markdown", text: "No review reply yet." });

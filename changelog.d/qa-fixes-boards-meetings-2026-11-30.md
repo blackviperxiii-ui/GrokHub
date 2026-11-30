@@ -9,3 +9,11 @@
 - Code tab board watcher: two errors from the same poll show as two activity lines.
 - Import Claude session: a session over 8 MB imports its most recent turns instead of failing as too large.
 - Import Claude session: the picker no longer lists sessions from a sibling folder, such as `app-old` for `app`.
+- Meetings: with Redact PII in transcripts on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved.
+- Speech to text: when the Meetings settings file cannot be read, dictation is sent with PII redaction on instead of silently without it.
+- Speech to text: PII redaction no longer asks xAI to send the original words back alongside the redacted transcript.
+- Meetings: action items no longer turn lines such as "Welcome to the standup" or "Revenue will grow by 10%" into items with a made-up owner, and updating the live notes no longer repeats or merges items.
+- Code tab review: a finding with no line number, line numbers sent as text, or braces in the reply's closing words no longer turn the whole review into plain text.
+- Code tab review: switching projects clears the old project's review, so its findings no longer open files in the new project.
+- Code tab review: "Opened <file> at line N." shows only when the editor opened the file; otherwise you see why it could not.
+- Code tab review: after Ask the agent to review, a reply to a different message you sent is no longer shown as the review.

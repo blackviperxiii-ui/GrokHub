@@ -1273,7 +1273,10 @@ describe("Code tab", () => {
     api.loadChat.mockResolvedValue({
       id: "shell-new-1",
       title: "Code",
-      lines: [{ role: "assistant", text: REVIEW_JSON }],
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
       earlier: 0,
     });
     render(<Code shown onOpenSettings={() => {}} />);
@@ -1297,7 +1300,10 @@ describe("Code tab", () => {
     api.loadChat.mockResolvedValue({
       id: "shell-new-1",
       title: "Code",
-      lines: [{ role: "assistant", text: "Looks good overall." }],
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: "Looks good overall." },
+      ],
       earlier: 0,
     });
     render(<Code shown onOpenSettings={() => {}} />);
@@ -1379,5 +1385,27 @@ describe("Code tab", () => {
     expect(api.codeFileRead).toHaveBeenCalledWith("../../.ssh/id_rsa");
     await settle();
     expect(screen.queryByText("Opened ../../.ssh/id_rsa at line 1.")).not.toBeInTheDocument();
+  });
+
+  it("a reply to another message is not read as the review the box was offering", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: "Rename the helper to parse_reply." },
+        { role: "assistant", text: "Renamed the helper." },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
+    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`box [${CODE_REVIEW_PROMPT}]`);
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(screen.queryByText(CODE_REVIEW_FALLBACK)).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Code review" })).not.toBeInTheDocument();
   });
 });
