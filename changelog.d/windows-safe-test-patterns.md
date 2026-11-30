@@ -1,0 +1,1 @@
+- Tests: portable `echo_line` / `fail_with` / tmp helpers, with a CI ratchet against unquoted multi-word `echo`, `/tmp/`, and hand-joined `/` path asserts.

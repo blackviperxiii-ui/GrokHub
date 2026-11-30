@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use grokhub_agent::harness::APPROVAL_TTL;
+use grokhub_core::test_support::shell::fail_with;
 use grokhub_core::workflow::{GateKind, Verdict};
 use grokhub_core::{BoardStatus, StepStatus};
 
@@ -83,7 +84,7 @@ fn attaching_starts_the_first_step_and_logs_it() {
 
 #[test]
 fn a_failed_command_check_is_logged_and_retried() {
-    let (dir, id) = started("retry", "echo '2 tests failed'; exit 3");
+    let (dir, id) = started("retry", &fail_with("2 tests failed", 3));
     assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
     assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
     let v = check(&dir, &id, None, NOW);

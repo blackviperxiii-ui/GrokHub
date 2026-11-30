@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use grokhub_core::test_support::shell::{echo_line, fail_with};
 use grokhub_core::workflow::{builtins, parse, Template};
 use serde_json::json;
 
@@ -147,7 +148,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
         }
     };
     assert_eq!(
-        run("echo '2 tests failed'; exit 3", ""),
+        run(&fail_with("2 tests failed", 3), ""),
         (
             Verdict::Fail,
             "exit 3".into(),
@@ -155,7 +156,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
         )
     );
     assert_eq!(
-        run("echo 'score 4180'", r"score \d+"),
+        run(&echo_line("score 4180"), r"score \d+"),
         (
             Verdict::Pass,
             "exit 0".into(),
@@ -163,7 +164,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
         )
     );
     assert_eq!(
-        run("echo crashed", r"score \d+"),
+        run(&echo_line("crashed"), r"score \d+"),
         (
             Verdict::Fail,
             r"exit 0, but the output has no match for `score \d+`".into(),
