@@ -590,7 +590,8 @@ fn same_lane(status: &str, lane: &str) -> bool {
 
 /// One poll. Toggle off does not call a provider. A provider error is logged
 /// and retried on a later tick. Cards in the done or blocked lane are left as
-/// they are.
+/// they are. A poll starts at most one card, the first that starts in board
+/// order; the rest wait for later polls.
 pub fn tick(
     config_dir: &Path,
     registry: &Registry,
@@ -661,7 +662,7 @@ pub fn tick(
         &mut errors,
     );
 
-    for project in &config.projects {
+    'poll: for project in &config.projects {
         let Some(provider) = registry.get(&project.provider) else {
             let err = format!("no board provider {}", project.provider);
             errors.push(err.clone());
@@ -783,6 +784,7 @@ pub fn tick(
                             false,
                         );
                     }
+                    break 'poll;
                 }
                 Err(err) => {
                     if let Err(release_err) = provider.release(project, &card) {
@@ -1237,12 +1239,12 @@ mod tests {
         let d = dir("lanes");
         enabled(&d, vec![project()]);
         let board = Arc::new(Board::new(vec![
-            card("card-ready", "Code", "Ready"),
             card("card-done", "Code", "Done"),
             card("card-blocked", "Code", "Blocked"),
             card("card-done-spaced", "Code", " done "),
             card("card-blocked-caps", "Code", "BLOCKED"),
             card("card-working", "Code", "in progress"),
+            card("card-ready", "Code", "Ready"),
         ]));
         let mut registry = Registry::new();
         registry.insert(board.clone());
@@ -1263,14 +1265,61 @@ mod tests {
         assert_eq!(
             log_lines(&d),
             vec![
-                line("claimed", "card-ready", "Card card-ready"),
-                line("started", "card-ready", "session shell-card-ready"),
-                line("write_back", "card-ready", "in progress"),
                 line(
                     "skipped",
                     "card-working",
                     "already in progress on the board"
                 ),
+                line("claimed", "card-ready", "Card card-ready"),
+                line("started", "card-ready", "session shell-card-ready"),
+                line("write_back", "card-ready", "in progress"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_poll_starts_one_ready_card_and_the_next_polls_start_the_rest_in_board_order() {
+        let d = dir("one-per-poll");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![
+            card("card-1", "Code", "Ready"),
+            card("card-2", "Code", "Ready"),
+            card("card-3", "Code", "Ready"),
+        ]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut opened = Vec::new();
+        let mut lanes = Vec::new();
+        for n in 0..4 {
+            let seen = super::tick(&d, &registry, NOW + n * DEFAULT_POLL_MS, 7, &mut |order| {
+                Ok(format!("shell-{}", order.card_id))
+            });
+            assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+            opened.push(
+                seen.started
+                    .iter()
+                    .map(|order| order.card_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            lanes.push(["card-1", "card-2", "card-3"].map(|id| board.status(id)));
+        }
+        assert_eq!(
+            opened,
+            vec![
+                vec!["card-1".to_string()],
+                vec!["card-2".to_string()],
+                vec!["card-3".to_string()],
+                vec![],
+            ]
+        );
+        assert_eq!(
+            lanes,
+            vec![
+                ["In Progress", "Ready", "Ready"].map(String::from),
+                ["In Progress", "In Progress", "Ready"].map(String::from),
+                ["In Progress", "In Progress", "In Progress"].map(String::from),
+                ["In Progress", "In Progress", "In Progress"].map(String::from),
             ]
         );
         let _ = fs::remove_dir_all(&d);
@@ -1315,7 +1364,20 @@ mod tests {
             [
                 "list Code",
                 "claim card-mine",
+                "write card-mine in-progress "
+            ]
+        );
+        let next = super::tick(&d2, &registry, NOW + DEFAULT_POLL_MS, 7, &mut |_| {
+            panic!("started twice")
+        });
+        assert!(next.started.is_empty());
+        assert_eq!(
+            script.calls.lock().unwrap().as_slice(),
+            [
+                "list Code",
+                "claim card-mine",
                 "write card-mine in-progress ",
+                "list Code",
                 "list Code"
             ]
         );
@@ -1372,8 +1434,8 @@ mod tests {
                 .unwrap();
         }
         let board = Arc::new(Board::new(vec![
-            card("card-old", "Code", "Ready"),
             card("card-new", "Code", "Ready"),
+            card("card-old", "Code", "Ready"),
         ]));
         let mut registry = Registry::new();
         registry.insert(board.clone());
@@ -1388,10 +1450,10 @@ mod tests {
         assert_eq!(
             log_lines(&d),
             vec![
+                line("skipped", "card-new", "lease held"),
                 line("claimed", "card-old", "Card card-old"),
                 line("started", "card-old", "session shell-board-1"),
                 line("write_back", "card-old", "in progress"),
-                line("skipped", "card-new", "lease held"),
             ]
         );
         let held = read_meta(&lease_dir(&d, &card_key(&project(), "card-old"))).unwrap();
