@@ -10,7 +10,7 @@ use grokhub_core::redact::redact_for_share;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// How many recent conversational turns land in the import.
@@ -27,7 +27,8 @@ pub const MAX_SESSIONS: usize = 40;
 const LIST_LINE_CAP: usize = 64 * 1024;
 /// Base64-looking runs at or above this length are replaced.
 pub const BASE64_BLOB_MIN: usize = 200;
-/// Bytes read from a session file when importing (hard ceiling).
+/// Most bytes read from a session file when importing. A longer file imports
+/// the whole lines in its last this many bytes.
 const IMPORT_FILE_CAP: u64 = 8 * 1024 * 1024;
 
 const MISSING: &str = "That Claude session file wasn't found.";
@@ -201,7 +202,9 @@ pub fn list_sessions(
 }
 
 /// Import one session file. Path must be a `.jsonl` under the Claude projects
-/// tree (or, in tests, any readable `.jsonl` when `allow_any` is true).
+/// tree. A file over [`IMPORT_FILE_CAP`] imports the turns in its last
+/// [`IMPORT_FILE_CAP`] bytes, with the title and cwd the picker read from the
+/// whole file.
 pub fn import_session(path: &Path, claude_dir: &Path) -> Result<ClaudeImport, String> {
     if path.extension().is_none_or(|e| e != "jsonl") {
         return Err(NOT_JSONL.into());
@@ -217,14 +220,38 @@ pub fn import_session(path: &Path, claude_dir: &Path) -> Result<ClaudeImport, St
     if !path_under(&projects, path) {
         return Err(OUTSIDE_PROJECTS.into());
     }
-    if meta.len() > IMPORT_FILE_CAP {
-        return Err(format!(
-            "That Claude session is too large to import (limit {} MB).",
-            IMPORT_FILE_CAP / (1024 * 1024)
-        ));
+    if meta.len() <= IMPORT_FILE_CAP {
+        let text = std::fs::read_to_string(path).map_err(|_| CORRUPT.to_string())?;
+        return parse_session_jsonl(&text);
     }
-    let text = std::fs::read_to_string(path).map_err(|_| CORRUPT.to_string())?;
-    parse_session_jsonl(&text)
+    let mut imported = parse_session_jsonl(&read_tail(path, meta.len(), IMPORT_FILE_CAP)?)?;
+    let skim = skim_session(path);
+    imported.title = sanitize_text(&skim.title);
+    imported.cwd = skim.cwd.or(imported.cwd);
+    imported.context = format_context(&imported);
+    Ok(imported)
+}
+
+/// The whole lines in the last `cap` bytes of a `len`-byte file. A line cut
+/// at the start of that window is dropped.
+fn read_tail(path: &Path, len: u64, cap: u64) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|_| CORRUPT.to_string())?;
+    file.seek(SeekFrom::Start(len.saturating_sub(cap.saturating_add(1))))
+        .map_err(|_| CORRUPT.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| CORRUPT.to_string())?;
+    let start = if len <= cap {
+        0
+    } else {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    };
+    bytes.drain(..start);
+    String::from_utf8(bytes).map_err(|_| CORRUPT.to_string())
 }
 
 /// Parse session JSONL text into a sanitized import payload.
@@ -749,6 +776,71 @@ mod tests {
         let outside = import_session(Path::new("/tmp/not-under-projects.jsonl"), &dir);
         assert!(outside.is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_over_the_import_cap_imports_its_recent_turns() {
+        let dir = std::env::temp_dir().join(format!("claude-import-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("projects/-home-user-app");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("long.jsonl");
+        let mut text = String::from(
+            r#"{"type":"summary","summary":"Ship the login fix"}
+{"type":"user","cwd":"/home/user/app","message":{"role":"user","content":"start the login work"}}
+"#,
+        );
+        let tool = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":\"{}\"}}]}}}}\n",
+            "x".repeat(30 * 1024)
+        );
+        while (text.len() as u64) < IMPORT_FILE_CAP + 1024 * 1024 {
+            text.push_str(&tool);
+        }
+        text.push_str(
+            r#"{"type":"user","message":{"role":"user","content":"push the login fix"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Pushed."}]}}
+"#,
+        );
+        std::fs::write(&path, &text).unwrap();
+
+        let rows = list_sessions(&dir, "/home/user/app", false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Ship the login fix");
+        assert_eq!(rows[0].turn_count, 3);
+        let imported = import_session(&path, &dir).expect("import");
+        assert_eq!(imported.title, "Ship the login fix");
+        assert_eq!(imported.cwd.as_deref(), Some("/home/user/app"));
+        assert_eq!(
+            imported.turns,
+            vec![
+                ClaudeImportTurn {
+                    role: "user".into(),
+                    text: "push the login fix".into(),
+                },
+                ClaudeImportTurn {
+                    role: "assistant".into(),
+                    text: "Pushed.".into(),
+                },
+            ]
+        );
+        assert!(imported.context.starts_with(
+            "## Imported Claude Code session\n\nTitle: Ship the login fix\nCwd: /home/user/app\n"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tail_drops_a_cut_first_line_and_keeps_a_whole_one() {
+        let dir = std::env::temp_dir().join(format!("claude-import-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "aaa\nbbb\nccc\n").unwrap();
+        assert_eq!(read_tail(&path, 12, 8).unwrap(), "bbb\nccc\n");
+        assert_eq!(read_tail(&path, 12, 6).unwrap(), "ccc\n");
+        assert_eq!(read_tail(&path, 12, 12).unwrap(), "aaa\nbbb\nccc\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
