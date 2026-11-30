@@ -12,7 +12,7 @@ import {
 } from "./routinesApi";
 import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
-import { ago } from "./Workboard";
+import { ago } from "./ago";
 
 export const ROUTINES_NOTE =
   "Routines are fixed steps saved from a chat turn. They run with no model unless a step needs one, so they're fast and cheap.";

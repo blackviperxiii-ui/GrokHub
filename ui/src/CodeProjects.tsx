@@ -24,7 +24,7 @@ import {
   sessionActionsLabel,
   type ProjectSession,
 } from "./codeSessionArchive";
-import { whenLabel } from "./History";
+import { whenLabel } from "./when";
 import { Menu, MenuItem } from "./Menu";
 import { useDismiss, useModalFocus } from "./ui";
 

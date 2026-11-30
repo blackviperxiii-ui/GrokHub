@@ -1,0 +1,5 @@
+- Home's Updates tile and the Updates & Drivers page count what's waiting the same way, and a checked GPU driver shows its version on its own row instead of beside the count.
+- Right-click on empty space no longer opens the webview's browser menu; text fields and selected text keep it.
+- The Code tab's message list and its agent/editor divider show a focus ring, and the project buttons wrap at large text sizes.
+- Home, History and Workboard load as their own chunks again.
+- pii-guard also fails a PR whose body or commit messages link a private task-board page.

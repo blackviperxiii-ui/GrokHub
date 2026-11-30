@@ -36,6 +36,7 @@ import { PageHead } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
+import { ago } from "./ago";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -59,15 +60,6 @@ const STEP_MARK: Record<BoardCard["steps"][number]["status"], string> = {
 function clip(text: string, max: number): string {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
-}
-
-/** "just now", "5m ago", "3h ago", "2d ago". */
-export function ago(at: number, now: number): string {
-  const s = Math.max(0, Math.round((now - at) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }
 
 type Lanes = { lane: BoardLane; label: string }[];

@@ -27,7 +27,8 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Home, NO_STEPS, grouped, pollSecs, staleLabel } from "./Home";
+import { Home, pollSecs, staleLabel } from "./Home";
+import { NO_STEPS, grouped } from "./xp";
 
 const XP: Xp = {
   level: 3,
