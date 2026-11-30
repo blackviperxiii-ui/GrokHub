@@ -205,6 +205,7 @@ pub mod web_chats;
 pub mod workboard;
 pub mod workflow;
 pub mod workflow_library;
+pub mod workflow_proof;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10446,6 +10447,7 @@ pub fn run() {
             workflow_library::workflow_export,
             workflow_library::workflow_import_preview,
             workflow_library::workflow_import,
+            workflow_proof::workflow_evidence_image,
             know_me::know_me_wipe,
             get_pulse,
             pulse_act,

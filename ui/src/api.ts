@@ -2458,9 +2458,26 @@ export function sessionsBoardReshape(
 /** The workboard (src-tauri/src/workboard.rs), from the cabin's workboard.json. */
 export type BoardLane = "followUp" | "todo" | "doing" | "blocked" | "done";
 
+export type WorkStepStatus = "planned" | "doing" | "done" | "skipped" | "failed";
+export type GateKind = "command" | "file_exists" | "ci_green" | "screenshot_diff" | "reviewer" | "human";
+export type Verdict = "pass" | "fail";
+
+/** A workflow step's check as the board shows it. */
+export interface StepCheck {
+  kind: GateKind;
+  /** The check waits for your yes before it counts. */
+  needsYou: boolean;
+  /** How many times the check ran. */
+  attempts: number;
+  /** The newest check's verdict; null before the first run. */
+  verdict: Verdict | null;
+}
+
 export interface WorkStepView {
   text: string;
-  status: "planned" | "doing" | "done" | "skipped" | "failed";
+  status: WorkStepStatus;
+  /** A workflow step's check; a plain step has none. */
+  check?: StepCheck;
 }
 
 export interface BoardCard {
@@ -2511,6 +2528,8 @@ export interface BoardCard {
   stepsText: string;
   /** When this card is due, as unix ms. Missing when it has no due time. */
   dueAt?: number | null;
+  /** The workflow attached to it; a plain card has none. */
+  workflow?: { name: string; retryMax: number };
 }
 
 export interface BoardColumn {
@@ -2617,6 +2636,79 @@ export function workboardAdd(
 
 export function workboardAct(id: string, act: BoardAct): Promise<BoardPage> {
   return invoke<BoardPage>("workboard_act", { id, act });
+}
+
+/** One check of a workflow step (src-tauri/src/workflow.rs). */
+export interface WorkflowProof {
+  kind: GateKind;
+  verdict: Verdict;
+  reason: string;
+  /** Log tail, CI target and failed checks, screenshot path, reviewer text. */
+  evidence?: string[];
+  /** Who or what checked: "shell", "GitHub", "pixels", a reviewer. */
+  by?: string;
+  atMs: number;
+}
+
+export interface PipelineStep {
+  text: string;
+  status: WorkStepStatus;
+  doneWhen?: string;
+  attempts?: number;
+  /** Oldest first. */
+  proof?: WorkflowProof[];
+}
+
+export interface WorkflowPipeline {
+  id: string;
+  workflow: { id: string; name: string; retryMax: number; backoffS: number } | null;
+  steps: PipelineStep[];
+  current: number | null;
+}
+
+export interface WorkflowCheck {
+  end: "advanced" | "finished" | "retry" | "blocked" | "parked" | "waiting";
+  message: string;
+  pipeline: WorkflowPipeline;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  summary: string;
+  vars: string[];
+  steps: string[];
+}
+
+export function workflowTemplates(): Promise<WorkflowTemplate[]> {
+  return invoke<WorkflowTemplate[]>("workflow_templates");
+}
+
+export function workflowAttach(
+  id: string,
+  template: string,
+  vars: Record<string, string>,
+): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_attach", { id, template, vars });
+}
+
+/** Retry a blocked card: its failed step starts over at try 0. */
+export function workflowAdvance(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_advance", { id });
+}
+
+/** Run the current step's check; `answer` is your yes or no to a waiting one. */
+export function workflowRunGate(id: string, answer?: boolean): Promise<WorkflowCheck> {
+  return invoke<WorkflowCheck>("workflow_run_gate", answer === undefined ? { id } : { id, answer });
+}
+
+export function workflowPipeline(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_pipeline", { id });
+}
+
+/** A screenshot listed as proof on card `id`, as a data URL. */
+export function workflowEvidenceImage(id: string, path: string): Promise<string> {
+  return invoke<string>("workflow_evidence_image", { id, path });
 }
 
 /** Say on a card: the chat it works in and the message to send there. */
