@@ -1,6 +1,9 @@
 //! Read-only Language Server Protocol tool (`lsp`): lazily spawns a configured
 //! language server per `(session, workspace, language)` and exposes
 //! `diagnostics`, `definition`, `references`, and `hover` with capped output.
+//! A language server runs code from the folder it opens (build scripts, proc
+//! macros, project plugins), so one only starts in a folder the person trusts
+//! in Hooks ([`crate::hooks::folder_trusted`]).
 
 use std::collections::HashMap;
 use std::fs;
@@ -26,7 +29,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Falls back to grep/repo_map if no server is installed.",
+        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Starts a server only in a folder the person trusts in Hooks; falls back to grep/repo_map otherwise or if no server is installed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -154,6 +157,12 @@ fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<LspClient>>> {
 fn missing_server_message(cmd: &str) -> String {
     format!(
         "No language server (`{cmd}`) is installed on PATH. Do not auto-install; fall back to `grep` and `repo_map`."
+    )
+}
+
+fn untrusted_folder_message(cmd: &str) -> String {
+    format!(
+        "Did not start `{cmd}`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
     )
 }
 
@@ -784,6 +793,9 @@ pub(crate) fn run_with_resolver(
             "No language server configured for `{rel_path}`. Fall back to `grep` and `repo_map`."
         ));
     };
+    if !crate::hooks::folder_trusted(workspace) {
+        return ToolOutput::err(untrusted_folder_message(kind.command()));
+    }
     let Some((bin, extra_args)) = resolver(kind) else {
         return ToolOutput::err(missing_server_message(kind.command()));
     };
@@ -939,10 +951,19 @@ mod tests {
         dir
     }
 
+    /// Pins this thread's config folder inside `workspace` and trusts `workspace`
+    /// there, as the person does in Hooks.
+    fn trust(workspace: &Path) -> crate::perm::ConfigGuard {
+        let config = crate::perm::ConfigGuard::set(workspace.join(".grokhub-config"));
+        crate::hooks::set_folder_trust(workspace, true).unwrap();
+        config
+    }
+
     #[test]
     fn missing_server_returns_fallback_message_and_lsp_is_readonly() {
         assert!(crate::gate::is_readonly(NAME));
         let dir = scratch_crate("missing");
+        let _config = trust(&dir);
         let out = run_with_resolver(
             &dir,
             Some("lsp-missing-test"),
@@ -995,12 +1016,147 @@ mod tests {
         })
     }
 
+    /// A stand-in language server: appends its pid to the file named by its first
+    /// argument when it starts, and answers `initialize`, `hover` and `shutdown`.
+    const STUB_SERVER: &str = r#"import json, os, sys
+
+with open(sys.argv[1], "a") as started:
+    started.write(f"{os.getpid()}\n")
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        key, _, value = line.decode().partition(":")
+        if key.strip().lower() == "content-length":
+            length = int(value.strip())
+    return json.loads(sys.stdin.buffer.read(length))
+
+def send(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None or msg.get("method") == "exit":
+        break
+    method = msg.get("method")
+    if "id" not in msg:
+        continue
+    if method == "initialize":
+        result = {"capabilities": {"hoverProvider": True}}
+    elif method == "textDocument/hover":
+        result = {"contents": "stub hover"}
+    else:
+        result = None
+    send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+"#;
+
+    /// A workspace with `src/lib.rs`, its own config folder (pinned for this
+    /// thread, nothing trusted yet) and [`STUB_SERVER`] standing in for the
+    /// installed language server.
+    struct StubServer {
+        root: PathBuf,
+        workspace: PathBuf,
+        python: PathBuf,
+        script: PathBuf,
+        started: PathBuf,
+        _config: crate::perm::ConfigGuard,
+    }
+
+    impl StubServer {
+        /// `None` when no runnable Python is on PATH.
+        fn new(tag: &str, workspace_name: &str) -> Option<Self> {
+            let python = runnable_python()?;
+            let root = std::env::temp_dir().join(format!(
+                "grokhub-lsp-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let workspace = root.join(workspace_name);
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src/lib.rs"), "pub fn compute_magic() {}\n").unwrap();
+            let script = root.join("stub_server.py");
+            fs::write(&script, STUB_SERVER).unwrap();
+            let _config = crate::perm::ConfigGuard::set(root.join("config"));
+            Some(Self {
+                started: root.join("started"),
+                root,
+                workspace,
+                python,
+                script,
+                _config,
+            })
+        }
+
+        fn resolver(&self) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + '_ {
+            move |_| {
+                Some((
+                    self.python.clone(),
+                    vec![
+                        "-u".into(),
+                        self.script.to_string_lossy().into_owned(),
+                        self.started.to_string_lossy().into_owned(),
+                    ],
+                ))
+            }
+        }
+
+        /// How many times the server process has started.
+        fn starts(&self) -> usize {
+            fs::read_to_string(&self.started)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn untrusted_folder_starts_no_language_server_until_trusted() {
+        let Some(stub) = StubServer::new("trust", "ws") else {
+            return;
+        };
+        let session = format!("lsp-trust-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+
+        let untrusted =
+            run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        assert!(untrusted.failed, "{}", untrusted.text);
+        assert_eq!(
+            untrusted.text,
+            "Did not start `rust-analyzer`: language servers run code from the folder they open, so `lsp` only starts one in a folder the person trusts in Hooks. Use `grep` and `repo_map` meanwhile."
+        );
+        assert_eq!(stub.starts(), 0, "a server started in an untrusted folder");
+
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let trusted = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        shutdown_session(&session);
+        assert!(!trusted.failed, "{}", trusted.text);
+        assert_eq!(trusted.text, "stub hover");
+        assert_eq!(stub.starts(), 1);
+    }
+
     #[test]
     fn fixture_crate_definition_and_diagnostics_via_stdio_lsp_process() {
         let Some(python) = runnable_python() else {
             return;
         };
         let dir = scratch_crate("stdio");
+        let _config = trust(&dir);
         let server_py = dir.join("mock_lsp.py");
         fs::write(
             &server_py,
@@ -1119,6 +1275,7 @@ while True:
             return;
         }
         let dir = scratch_crate("ra");
+        let _config = trust(&dir);
         let session = format!("lsp-ra-{}", std::process::id());
 
         let def = run(
