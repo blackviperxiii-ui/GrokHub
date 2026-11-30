@@ -943,18 +943,26 @@ pub(crate) fn run_with_resolver(
             }
         }
         "diagnostics" => {
-            let pull_res = client.request(
-                "textDocument/diagnostic",
-                json!({ "textDocument": { "uri": uri } }),
-                Duration::from_secs(5),
-            );
-            let mut items = pull_res
+            let pulled = client
+                .request(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": uri } }),
+                    Duration::from_secs(5),
+                )
                 .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned());
+            let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
+            // A warm server that answered the pull gets no wait for a push,
+            // only a look at one it already sent. A cold server can answer an
+            // empty pull before its workspace has loaded.
+            let wait = if warm && pulled.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(12)
+            };
+            let mut items = pulled.unwrap_or_default();
             if items.is_empty() {
-                let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
-                let deadline = Instant::now() + Duration::from_secs(12);
+                let deadline = Instant::now() + wait;
                 loop {
                     {
                         let inner = client.state.inner.lock().unwrap();
@@ -1081,10 +1089,11 @@ pub(crate) mod tests {
 
     /// A stand-in push-only language server. It appends its pid to the file named
     /// by its first argument when it starts, answers `initialize`, `hover`,
-    /// `definition` and `shutdown`, and refuses pull diagnostics. 0.3 s after each
-    /// open or change (4 s with a `slow-check` argument, like a first cargo check)
-    /// it publishes the file's diagnostics: one error for text containing
-    /// `not_an_int`, none otherwise. With a `syntax-pass` argument it also
+    /// `definition` and `shutdown`. 0.3 s after each open or change (4 s with a
+    /// `slow-check` argument, like a first cargo check) it publishes the file's
+    /// diagnostics: one error for text containing `not_an_int`, none otherwise.
+    /// It refuses pull diagnostics; with a `pull` argument it answers them with
+    /// the same list instead and never publishes. With a `syntax-pass` argument it also
     /// publishes an empty syntax pass at once, as typescript-language-server
     /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
     const STUB_SERVER: &str = r#"import json, os, sys, threading
@@ -1094,6 +1103,8 @@ with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
 syntax_pass = "syntax-pass" in sys.argv[2:]
 check_delay = 4.0 if "slow-check" in sys.argv[2:] else 0.3
+pull = "pull" in sys.argv[2:]
+texts = {}
 out_lock = threading.Lock()
 
 def read_msg():
@@ -1123,17 +1134,23 @@ def publication(uri, diagnostics):
     return {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
             "params": {"uri": server_uri(uri), "diagnostics": diagnostics}}
 
+def diagnostics_for(text):
+    if "not_an_int" not in text:
+        return []
+    return [{
+        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
+        "severity": 1,
+        "message": "mismatched types: expected `i32`, found `&str`",
+    }]
+
 def publish(uri, text):
+    texts[uri] = text
+    if pull:
+        return
     if syntax_pass:
         send(publication(uri, []))
-    diagnostics = []
-    if "not_an_int" in text:
-        diagnostics.append({
-            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
-            "severity": 1,
-            "message": "mismatched types: expected `i32`, found `&str`",
-        })
-    threading.Timer(check_delay, send, args=(publication(uri, diagnostics),)).start()
+    later = publication(uri, diagnostics_for(text))
+    threading.Timer(check_delay, send, args=(later,)).start()
 
 while True:
     msg = read_msg()
@@ -1157,6 +1174,9 @@ while True:
             "uri": server_uri(params["textDocument"]["uri"]),
             "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 20}},
         }]
+    elif method == "textDocument/diagnostic" and pull:
+        text = texts.get(params["textDocument"]["uri"], "")
+        reply["result"] = {"kind": "full", "items": diagnostics_for(text)}
     elif method == "textDocument/diagnostic":
         del reply["result"]
         reply["error"] = {"code": -32601, "message": "unhandled method"}
@@ -1400,6 +1420,35 @@ while True:
         );
         shutdown_session(&session);
         assert_eq!(out.text, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn a_warm_pull_server_answers_a_clean_file_without_waiting_for_a_push() {
+        let Some(stub) = StubServer::new("pull", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let session = format!("lsp-pull-{}", std::process::id());
+        start_warm(&stub, &session, &["pull"]);
+        let diagnostics = json!({ "operation": "diagnostics", "path": "src/lib.rs" });
+        let ask = || {
+            let started = Instant::now();
+            let out = run_with_resolver(
+                &stub.workspace,
+                Some(&session),
+                &diagnostics,
+                &stub.resolver_with(&["pull"]),
+            );
+            (out.text, started.elapsed())
+        };
+        let (clean, clean_took) = ask();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let (broken, _) = ask();
+        shutdown_session(&session);
+
+        assert_eq!(clean, "No diagnostics for src/lib.rs.");
+        assert!(clean_took < Duration::from_secs(3), "took {clean_took:?}");
+        assert_eq!(broken, BROKEN_LIB_ERROR);
     }
 
     #[test]
