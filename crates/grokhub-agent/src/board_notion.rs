@@ -174,12 +174,7 @@ impl<C: NotionCall> BoardProvider for NotionBoard<C> {
 
     fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
         let raw = self.call.call(QUERY, &mine_query(config))?;
-        Ok(cards_from_query(
-            &payload(&raw),
-            &config.assignee_property,
-            &config.mine,
-            &config.status_property,
-        ))
+        Ok(cards_from_query(&payload(&raw), config))
     }
 
     fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
@@ -193,9 +188,13 @@ impl<C: NotionCall> BoardProvider for NotionBoard<C> {
         let fetched = self.call.call(FETCH, &json!({ "id": card.id }))?;
         let props = properties_of(&payload(&fetched)).ok_or("notion claim: no properties")?;
         let status = text_prop(&props, &config.status_property);
-        let assignee = text_prop(&props, &config.assignee_property);
+        let mine = if config.assignee_kind == "person" {
+            has_person(props.get(&config.assignee_property))
+        } else {
+            text_prop(&props, &config.assignee_property) == config.mine
+        };
         Ok(ClaimProof {
-            confirmed: status == config.in_progress && assignee == config.mine,
+            confirmed: status == config.in_progress && mine,
         })
     }
 
@@ -319,14 +318,21 @@ fn payload(raw: &Value) -> Value {
     raw.clone()
 }
 
-fn cards_from_query(value: &Value, assignee: &str, mine: &str, status: &str) -> Vec<BoardCard> {
+/// Cards from a rows-mode query. A select board keeps the rows whose assignee
+/// is `mine`. A person board trusts the query's `person_contains` filter, so
+/// every row with a page url is mine.
+fn cards_from_query(value: &Value, config: &ProjectBoard) -> Vec<BoardCard> {
     let Some(rows) = value.get("results").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let person = config.assignee_kind == "person";
     rows.iter()
         .filter_map(|row| {
-            let who = row.get(assignee).and_then(Value::as_str).unwrap_or("");
-            if who != mine {
+            let who = row
+                .get(&config.assignee_property)
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !person && who != config.mine {
                 return None;
             }
             let url = row
@@ -348,9 +354,9 @@ fn cards_from_query(value: &Value, assignee: &str, mine: &str, status: &str) -> 
                 id,
                 title,
                 url,
-                assignee: who.to_string(),
+                assignee: config.mine.clone(),
                 status: row
-                    .get(status)
+                    .get(&config.status_property)
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
@@ -375,6 +381,18 @@ fn properties_of(value: &Value) -> Option<serde_json::Map<String, Value>> {
     let start = text.find("<properties>")? + "<properties>".len();
     let end = text[start..].find("</properties>")? + start;
     serde_json::from_str(&text[start..end]).ok()
+}
+
+/// A person cell holds user ids, as an array or as a JSON array in a string.
+fn has_person(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Array(ids)) => !ids.is_empty(),
+        Some(Value::String(text)) => match serde_json::from_str::<Vec<Value>>(text) {
+            Ok(ids) => !ids.is_empty(),
+            Err(_) => !text.trim().is_empty(),
+        },
+        _ => false,
+    }
 }
 
 fn text_prop(props: &serde_json::Map<String, Value>, name: &str) -> String {
@@ -569,7 +587,10 @@ mod tests {
             ],
             "has_more": false
         });
-        let cards = cards_from_query(&raw, "Assigned", "Code", "Status");
+        let cards = cards_from_query(
+            &raw,
+            &ProjectBoard::notion("proj", "collection://board", "Code"),
+        );
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].id, "card-mine");
         assert_eq!(cards[0].assignee, "Code");
@@ -607,6 +628,66 @@ mod tests {
         assert_eq!(database.call.status("card-done"), "Done");
         assert_eq!(database.call.status("card-blocked"), "Blocked");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn person_board() -> ProjectBoard {
+        let mut board = ProjectBoard::notion("proj-1", "collection://board", "me");
+        board.assignee_kind = "person".into();
+        board.assignee_property = "Owner".into();
+        board
+    }
+
+    fn person_row(id: &str, owner: Value) -> Value {
+        json!({
+            "Name": format!("Card {id}"),
+            "Owner": owner,
+            "Status": "Ready",
+            "url": format!("https://app.notion.com/p/{id}")
+        })
+    }
+
+    const OWNER: &str = "user://11111111-1111-1111-1111-111111111111";
+
+    #[test]
+    fn a_person_board_lists_every_row_the_me_filter_returned() {
+        let provider = NotionBoard::new(Database::new(vec![
+            person_row("card-a", json!(format!("[\"{OWNER}\"]"))),
+            person_row("card-b", json!([OWNER])),
+        ]));
+        let cards = provider.list_mine(&person_board()).unwrap();
+        let card = |id: &str| BoardCard {
+            id: id.into(),
+            title: format!("Card {id}"),
+            url: format!("https://app.notion.com/p/{id}"),
+            assignee: "me".into(),
+            status: "Ready".into(),
+        };
+        assert_eq!(cards, vec![card("card-a"), card("card-b")]);
+    }
+
+    #[test]
+    fn a_person_board_claims_and_starts_its_card() {
+        let dir = watch_dir("person", person_board());
+        let database = Arc::new(NotionBoard::new(Database::new(vec![person_row(
+            "card-a",
+            json!([OWNER]),
+        )])));
+        let mut registry = Registry::new();
+        registry.insert(database.clone());
+        let mut opened = Vec::new();
+        let seen = tick(&dir, &registry, 1_800_000_000_000, 7, &mut |order| {
+            opened.push(order.card_id.clone());
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(opened, vec!["card-a".to_string()]);
+        assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+        assert_eq!(database.call.status("card-a"), "In Progress");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let unowned = NotionBoard::new(Database::new(vec![person_row("card-c", json!([]))]));
+        let card = unowned.list_mine(&person_board()).unwrap().remove(0);
+        let proof = unowned.claim(&person_board(), &card).unwrap();
+        assert!(!proof.confirmed);
     }
 
     #[test]
