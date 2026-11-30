@@ -83,12 +83,16 @@ fn runs_cargo_or_tauri(line: &str) -> bool {
 fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
     let script = include_str!("../../scripts/stage-hub-sidecar.mjs");
     assert!(script.contains(r#"path.join(root, "src-tauri", `grokhub-hub-${host}${exe}`)"#));
-    // The release build names the host triple and the copy reads that triple's
-    // folder, so CARGO_BUILD_TARGET or build.target cannot leave an older host
-    // binary in the path the script copies from. The dev profile writes
-    // target/debug, which is the folder the workspace Windows cache holds.
-    assert!(script.contains(r#""--target", host,"#));
-    assert!(script.contains(r#"path.join(targetDir, host, "release", `grokhub-hub${exe}`)"#));
+    // The release build runs in src-tauri's own workspace and target folder,
+    // so the shell build after it reuses the crates they share. The binary it
+    // copies is deleted first, so CARGO_BUILD_TARGET or build.target sending
+    // cargo elsewhere fails the copy instead of staging an older binary. The
+    // dev profile writes target/debug, the folder the workspace Windows cache
+    // holds.
+    assert!(script.contains(r#""--manifest-path", path.join(root, "src-tauri", "Cargo.toml"),"#));
+    assert!(script.contains(r#"path.join(root, "src-tauri", "target")"#));
+    assert!(script.contains(r#"path.join(targetDir, "release", `grokhub-hub${exe}`)"#));
+    assert!(script.contains("rmSync(from, { force: true });"));
     assert!(script.contains(r#"path.join(targetDir, "debug", `grokhub-hub${exe}`)"#));
     for (name, workflow, job, first_cargo) in [
         (

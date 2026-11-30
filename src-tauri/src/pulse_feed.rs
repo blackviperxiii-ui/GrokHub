@@ -1655,7 +1655,7 @@ mod tests {
         };
         assert_eq!(
             net.pages.lock().unwrap().len(),
-            2,
+            pw::PAGE_READS,
             "a failed page is not asked again"
         );
         let seen = client.seen.lock().unwrap();
