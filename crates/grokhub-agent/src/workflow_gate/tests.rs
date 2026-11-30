@@ -147,7 +147,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
         }
     };
     assert_eq!(
-        run("echo 2 tests failed; exit 3", ""),
+        run("echo '2 tests failed'; exit 3", ""),
         (
             Verdict::Fail,
             "exit 3".into(),
@@ -155,7 +155,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
         )
     );
     assert_eq!(
-        run("echo score 4180", r"score \d+"),
+        run("echo 'score 4180'", r"score \d+"),
         (
             Verdict::Pass,
             "exit 0".into(),
