@@ -73,7 +73,7 @@ class Select(unittest.TestCase):
 
     def test_paths_outside_crates_run_everything(self):
         for p in ("assets/skills/x/SKILL.md", "data/model_profiles.toml", ".github/workflows/ci.yml",
-                  "scripts/install.sh", "src-tauri/src/main.rs", "ui/src/App.tsx", ".config/nextest.toml",
+                  "scripts/install.sh", "src-tauri/src/main.rs", ".config/nextest.toml", "brand/brand.json",
                   "PRIVACY.md", "docs/compass/a.md", "docs/eval/b.json"):
             with self.subTest(p=p):
                 self.assertEqual(select(META, [p]), [WORKSPACE])
@@ -87,6 +87,19 @@ class Select(unittest.TestCase):
             select(META, ["crates/code/src/a.rs", "docs/guide.md", "README.md", "screenshots/a.png", "research/n.md"]),
             ["-p", "code"],
         )
+
+    def test_ui_and_changelog_do_not_widen_a_crate_pick(self):
+        # No workspace crate reads ui/ or changelog.d/; src-tauri still does.
+        self.assertEqual(
+            select(META, ["crates/code/src/a.rs", "ui/src/App.tsx", "changelog.d/x.md"]),
+            ["-p", "code"],
+        )
+        self.assertEqual(select(META, ["ui/src/App.tsx", "src-tauri/src/lib.rs"]), [WORKSPACE])
+
+    def test_ui_or_changelog_alone_falls_back_to_everything(self):
+        # The changes job skips the Rust jobs for these PRs; if they run anyway,
+        # run them all.
+        self.assertEqual(select(META, ["ui/src/App.tsx", "changelog.d/x.md"]), [WORKSPACE])
 
     def test_empty_diff_runs_everything(self):
         self.assertEqual(select(META, []), [WORKSPACE])

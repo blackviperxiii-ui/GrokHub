@@ -3,7 +3,9 @@ name: CI
 on:
   # PRs into beta run the lean gate (changes, fmt, guards, linux; pii-guard
   # lives in pii-guard.yml), with shell-lint and ui-shots only when the shell
-  # or the UI changes. Push to beta adds windows and, by paths, phone-android
+  # or the UI changes, and linux's clippy and tests only when something the
+  # Rust workspace builds or reads changes (not for ui/ or changelog.d/
+  # alone). Push to beta adds windows and, by paths, phone-android
   # and shell (ubuntu + windows). PRs into main and push to main add windows,
   # shell and deny as before; macOS jobs run on v* tags,
   # the nightly (a dispatched run on beta) and manual runs;
@@ -53,11 +55,12 @@ env:
   CARGO_TERM_COLOR: always
 
 # PRs into beta run the lean gate: fmt, guards, changes and linux (clippy
-# and tests in two parallel jobs; tests cover only the crates the PR can
-# reach, see .github/scripts/affected_crates.py), plus ui-shots when ui/ or
-# src-tauri/ changes and shell-lint when the shell or a crate it builds
-# changes (ui lint, tests and build, shell fmt and clippy; no shell build,
-# tests or smoke).
+# and tests in two parallel jobs, skipped when the PR touches only ui/,
+# changelog.d/ and docs; tests cover only the crates the PR can reach, see
+# .github/scripts/affected_crates.py), plus ui-shots (three parallel parts)
+# when ui/ or src-tauri/ changes and shell-lint when the shell or a crate it
+# builds changes (ui lint, tests and build, shell fmt and clippy; no shell
+# build, tests or smoke).
 # Windows, phone-android and shell moved to push to beta (windows always,
 # the other two by paths), so they still run before a promotion. PRs into
 # main keep windows and path-filtered shell and phone-android. Push to main
@@ -86,6 +89,12 @@ jobs:
     outputs:
       # A nightly on a beta SHA that already had a green nightly builds nothing.
       code: ${{ steps.dedup.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true') }}
+      # linux-clippy and linux-tests: off for PRs that touch only ui/,
+      # changelog.d/ and the paths `code` skips. No workspace crate compiles
+      # in or reads ui/ or changelog.d/ (ci-guards 90-embedded-markdown.sh);
+      # shell-lint and guards check those. The linux check passes their skip
+      # only when this says false.
+      rust: ${{ steps.dedup.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true') }}
       skip: ${{ steps.dedup.outputs.cache-hit == 'true' }}
       sha: ${{ steps.sha.outputs.sha }}
       # deny and the macOS jobs are off on push to beta; nightly covers them.
@@ -146,12 +155,20 @@ jobs:
               - '!research/**'
               - '!ui/**'
               - '!.github/**'
+            rust:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+              - '!screenshots/**'
+              - '!research/**'
+              - '!ui/**'
+              - '!changelog.d/**'
       # `embedded` is the Markdown that include_str! compiles into the binaries
       # (the agent prompt and built-in skills, and PRIVACY.md in a test), plus
       # the docs that tests read from disk when they run: docs/compass/
       # (compass_paths.rs) and docs/eval/ (eval_r6.rs). The filter above drops
       # every *.md and all of docs/ and can't take one back, so this one
-      # turns `code` and `windows` on again.
+      # turns `code`, `rust` and `windows` on again.
       # scripts/ci-guards.d/90-embedded-markdown.sh fails when a new embedded
       # file falls outside it. It cannot see a file a test opens when it
       # runs, so add that path here and in the guard by hand.
@@ -316,7 +333,7 @@ jobs:
   # succeed it still runs and fails in its first step.
   linux-clippy:
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -344,7 +361,7 @@ jobs:
 
   linux-tests:
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -409,13 +426,16 @@ jobs:
       - name: changes job must succeed
         if: needs.changes.result != 'success'
         run: exit 1
-      - name: clippy and tests both passed
+      # Skipped passes only when `changes` found no Rust to check.
+      - name: clippy and tests both passed or were not needed
         env:
+          WANTED: ${{ needs.changes.outputs.rust }}
           CLIPPY: ${{ needs.linux-clippy.result }}
           TESTS: ${{ needs.linux-tests.result }}
         run: |
-          echo "linux-clippy=$CLIPPY linux-tests=$TESTS"
-          test "$CLIPPY" = success && test "$TESTS" = success
+          echo "rust wanted=$WANTED linux-clippy=$CLIPPY linux-tests=$TESTS"
+          if [ "$WANTED" = true ]; then want=success; else want=skipped; fi
+          test "$CLIPPY" = "$want" && test "$TESTS" = "$want"
       # GitHub auto-merge waits only on required checks, so shell-lint
       # counts here. Skipped passes only when `changes` asked for none.
       - name: shell-lint passed or was not needed
@@ -756,10 +776,19 @@ jobs:
     # Skip on push to beta: not a required check; nightly and PRs cover it.
     # On PRs, only when ui/ or src-tauri/ changes.
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.ui_shots == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/beta')
-    name: ui-shots
+    # Three parts on three runners: e2e/shots.mjs splits its screens by
+    # SHOTS_PART, every screen in exactly one part (a part that skips one of
+    # its own fails), so the job takes about a third of the time.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    name: ui-shots (${{ matrix.part }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true
+    env:
+      SHOTS_PART: ${{ matrix.part }}/3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -773,14 +802,16 @@ jobs:
       - name: Shots
         run: npm run shots --prefix ui
       # Amber-accent UI fails share until LO-UI-2; keep the table as an artifact.
+      # The part that runs only the layout sweep writes no PNGs.
       - name: Color-share
+        if: hashFiles('ui/e2e/shots/*.png') != ''
         continue-on-error: true
         run: npm run colorshare --prefix ui
       - name: Upload shots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ui-shots
+          name: ui-shots-${{ matrix.part }}
           path: ui/e2e/shots/
           if-no-files-found: ignore
           retention-days: 3
