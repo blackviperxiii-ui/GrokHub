@@ -862,22 +862,24 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             ps::save_saved(&path, &list)?;
         }
     }
+    let drop_card = |cards: &mut Vec<UpdateCard>| {
+        if card.kind == UpdateKind::Idea {
+            grokhub_core::dismiss_idea(cards, id)
+        } else {
+            let before = cards.len();
+            cards.retain(|c| c.id != id);
+            cards.len() != before
+        }
+    };
     let changed = match act {
-        Act::Dismiss | Act::Delete => {
-            // Dismiss absorbs Delete: Delete taste when shell Delete would have,
-            // then drop the row the way Delete did (retain — no leftover live row).
+        Act::Dismiss => drop_card(&mut cards),
+        Act::Delete => {
             let housekeeping = grokhub_core::card_offers::stale(&card, now_ms)
                 || grokhub_core::card_offers::one_off(&card);
             if card.kind != UpdateKind::Idea && !housekeeping {
                 learn_taste(config_dir, &card, Some(Reaction::Delete), None, now_ms)?;
             }
-            if card.kind == UpdateKind::Idea {
-                grokhub_core::dismiss_idea(&mut cards, id)
-            } else {
-                let before = cards.len();
-                cards.retain(|c| c.id != id);
-                cards.len() != before
-            }
+            drop_card(&mut cards)
         }
         Act::Dislike => {
             if card.kind != UpdateKind::Idea {
@@ -1010,7 +1012,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     // come back on the next look. Only once the click's own work is saved: a
     // click that failed left the card up, and its retry must not count twice.
     let feedback = match act {
-        Act::Dismiss | Act::Delete | Act::Ignore => Some(crate::proactive::Feedback::Dismiss),
+        Act::Delete | Act::Ignore => Some(crate::proactive::Feedback::Dismiss),
         Act::NotThis | Act::Dislike | Act::NotInterested => {
             Some(crate::proactive::Feedback::NotThis)
         }
@@ -1018,7 +1020,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             now_ms, day.hour, day.minute,
         ))),
         Act::Accept | Act::AddSkill | Act::Love => Some(crate::proactive::Feedback::Used),
-        Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
+        Act::Dismiss | Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
     };
     if let Some(feedback) = feedback {
         crate::proactive::card_acted(config_dir, &card, feedback, now_ms);
@@ -2021,13 +2023,25 @@ mod tests {
             .map(|e| e.reaction)
             .collect();
         assert_eq!(kinds, [Reaction::Engage, Reaction::Snooze]);
-        // A fresh card dismissed (Delete folded in) is a small "less of this".
+        // Dismiss is zero-penalty: removes fresh cards and ideas without taste or negative learning.
         let d = dirs("signals-dismiss", &cards);
-        act(&d.config, "post-1", Act::Dismiss, &day(), NOW).expect("dismiss");
-        let taste = card_taste::load(&d.config);
-        assert_eq!(taste.events.len(), 1);
-        assert_eq!(taste.events[0].reaction, Reaction::Delete);
-        // Alias still works.
+        let page = act(&d.config, "post-1", Act::Dismiss, &day(), NOW).expect("dismiss");
+        assert!(page.feed.is_empty(), "{page:?}");
+        assert!(
+            card_taste::load(&d.config).events.is_empty(),
+            "Dismiss must not record negative card taste"
+        );
+        let page = act(&d.config, "idea-1", Act::Dismiss, &day(), NOW).expect("dismiss idea");
+        assert!(page.ideas.is_empty(), "{page:?}");
+        assert!(
+            card_taste::load(&d.config).events.is_empty(),
+            "Idea Dismiss must not record negative card taste"
+        );
+        assert!(
+            !d.config.join("proactive-budget.json").exists(),
+            "Dismiss must not alter proactive budget"
+        );
+        // Delete still records Reaction::Delete on fresh cards.
         let d = dirs("signals-delete", &cards);
         act(&d.config, "post-1", Act::Delete, &day(), NOW).expect("delete");
         assert_eq!(

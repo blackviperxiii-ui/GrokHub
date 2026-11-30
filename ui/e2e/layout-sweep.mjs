@@ -275,6 +275,37 @@ function measureInPage() {
     }
   }
 
+  // Pulse cards: primary action rows must never horizontally scroll or overflow their card.
+  for (const row of document.querySelectorAll(".feed-card .card-buttons, .idea-row .card-buttons")) {
+    const cs = getComputedStyle(row);
+    if (cs.display === "none" || cs.visibility === "hidden") continue;
+    const card = row.closest(".feed-card, .idea-row");
+    if (!card) continue;
+    const cardRect = card.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    if (cardRect.width < 2 || rowRect.width < 2) continue;
+    if (row.scrollWidth > row.clientWidth + 1) {
+      issues.push({
+        rule: "pulse-action-row-overflow",
+        element: card.getAttribute("aria-label") || card.className,
+        detail: `scrollWidth ${row.scrollWidth} > clientWidth ${row.clientWidth}`,
+      });
+    }
+    for (const btn of row.querySelectorAll("button")) {
+      const bcs = getComputedStyle(btn);
+      if (bcs.display === "none" || bcs.visibility === "hidden") continue;
+      const br = btn.getBoundingClientRect();
+      if (br.width < 2 || br.height < 2) continue;
+      if (br.left < cardRect.left - 1 || br.right > cardRect.right + 1) {
+        issues.push({
+          rule: "pulse-action-button-overflow",
+          element: btn.getAttribute("aria-label") || btn.textContent?.trim() || "button",
+          detail: `button (${br.left.toFixed(1)}..${br.right.toFixed(1)}) outside card (${cardRect.left.toFixed(1)}..${cardRect.right.toFixed(1)})`,
+        });
+      }
+    }
+  }
+
   return issues;
 }
 

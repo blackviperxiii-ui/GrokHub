@@ -301,7 +301,7 @@ describe("Pulse", () => {
     );
   });
 
-  it("the menu holds only Why I created this", async () => {
+  it("the menu holds Why I created this and Not interested", async () => {
     api.getPulse.mockResolvedValue(PAGE);
     api.pulseWhy.mockResolvedValue("You follow Rust.");
     render(<Pulse onRun={() => {}} />);
@@ -309,33 +309,41 @@ describe("Pulse", () => {
     const card = await screen.findByRole("listitem", { name: TITLE });
     await userEvent.click(within(card).getByRole("button", { name: "More" }));
     const items = within(card).getAllByRole("menuitem").map((b) => b.textContent);
-    expect(items).toEqual(["Why I created this"]);
+    expect(items).toEqual(["Why I created this", "Not interested"]);
     await userEvent.click(within(card).getByRole("menuitem", { name: "Why I created this" }));
     expect(api.pulseWhy).toHaveBeenCalledWith("post-1");
     expect(await within(card).findByRole("note")).toHaveTextContent("You follow Rust.");
     expect(within(card).queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("Snooze sits before Not interested; Delete and Dismiss are gone", async () => {
-    const both = { ...PAGE, feed: [post({ snooze: true, delete: true })] };
+  it("Snooze sits in the corner menu; Delete is gone and Dismiss removes with zero negative status", async () => {
+    const both = { ...PAGE, feed: [post({ snooze: true, delete: true, images: ["a111111111111111.jpg"] })] };
     api.getPulse.mockResolvedValue(both);
     api.pulseAct.mockResolvedValue(both);
     render(<Pulse onRun={() => {}} />);
 
     const card = await screen.findByRole("listitem", { name: TITLE });
+    expect(card).toHaveClass("has-media");
     const row = within(card).getByRole("group", { name: "Card actions" });
     const labels = within(row)
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label") ?? b.textContent);
-    expect(labels).toEqual(["Like", "Discuss", "Read it", "Snooze", "Not interested"]);
+    expect(labels).toEqual(["Like", "Discuss", "Read it"]);
     expect(labels).not.toContain("Delete");
-    expect(labels).not.toContain("Dismiss");
     expect(within(card).queryByRole("group", { name: "Dismiss this post?" })).not.toBeInTheDocument();
-    await userEvent.click(within(row).getByRole("button", { name: "Snooze" }));
+
+    const dismiss = within(card).getByRole("button", { name: "Dismiss" });
+    expect(dismiss).toHaveTextContent("×");
+    await userEvent.click(dismiss);
+    expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "dismiss");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Snooze" }));
     expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "snooze");
   });
 
-  it("every card has one row: Like first, its own buttons, Not interested last with no confirm", async () => {
+  it("every card has a compact primary row (Like first), visible Dismiss ×, and Not interested in ⋯", async () => {
     api.getPulse.mockResolvedValue(PAGE);
     api.pulseAct.mockResolvedValue(PAGE);
     render(<Pulse onRun={() => {}} />);
@@ -346,17 +354,37 @@ describe("Pulse", () => {
     const labels = within(row)
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label") ?? b.textContent);
-    expect(labels[0]).toBe("Like");
-    // One dislike button only, last in the row; no Dismiss.
-    expect(labels.filter((l) => l === "Not interested" || l === "I don't like")).toHaveLength(1);
-    expect(labels[labels.length - 1]).toBe("Not interested");
-    expect(labels).not.toContain("Dismiss");
-    expect(labels).toContain("Discuss");
+    expect(labels).toEqual(["Like", "Discuss", "Read it"]);
+    expect(within(card).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
 
-    await userEvent.click(within(row).getByRole("button", { name: "Not interested" }));
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    const notInterested = within(card).getByRole("menuitem", { name: "Not interested" });
+    await userEvent.click(notInterested);
     expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "dislike");
     expect(within(card).queryByRole("group", { name: "Dismiss this post?" })).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Got it. A few less like that.");
+  });
+
+  it("a plain digest card keeps minimal actions (Like only in the row)", async () => {
+    const digest = post({
+      id: "digest-1",
+      source: "Morning digest",
+      title: "Morning digest",
+      link: "",
+      summary: "",
+      items: [{ cardId: "c1", found: "Rust 1.99", summary: "Async closures shipped." }],
+    });
+    api.getPulse.mockResolvedValue({ ...PAGE, feed: [digest] });
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Morning digest" });
+    expect(card).not.toHaveClass("has-media");
+    const row = within(card).getByRole("group", { name: "Card actions" });
+    expect(
+      within(row)
+        .getAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    ).toEqual(["Like"]);
+    expect(within(card).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
   });
 
   it("an error reads as an error, not as a result", async () => {
@@ -365,7 +393,8 @@ describe("Pulse", () => {
     render(<Pulse onRun={() => {}} />);
 
     const card = await screen.findByRole("listitem", { name: TITLE });
-    await userEvent.click(within(card).getByRole("button", { name: "Not interested" }));
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Not interested" }));
     expect(within(card).queryByRole("group", { name: "Dismiss this post?" })).not.toBeInTheDocument();
     const status = await screen.findByRole("status");
     expect(status).toHaveTextContent("That card is gone.");
@@ -458,20 +487,23 @@ describe("Pulse", () => {
     });
     expect(report).toHaveTextContent("It stopped with a segfault each time.");
     expect(report).toHaveTextContent("4 crash reports since 9 AM");
-    // Every button in the row looks the same.
+    // Primary actions stay in the row; Ignore/Remind move into ⋯.
     const fix = within(card).getByRole("button", { name: "Restart bluetooth" });
     expect(fix).toHaveClass("quiet");
-    expect(within(card).getByRole("button", { name: "Ignore for now" })).toHaveClass("quiet");
+    expect(within(card).queryByRole("button", { name: "Ignore for now" })).not.toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: "Remind me later" })).not.toBeInTheDocument();
 
     await userEvent.click(fix);
     expect(api.pulseOffer).toHaveBeenCalledWith("crash-1", 1);
     expect(onRun).toHaveBeenCalledWith("Restart the bluetooth service.", "pulse-crash-1");
 
-    await userEvent.click(within(card).getByRole("button", { name: "Ignore for now" }));
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Ignore for now" }));
     expect(api.pulseAct).toHaveBeenLastCalledWith("crash-1", "ignore");
     expect(await screen.findByRole("status")).toHaveTextContent(IGNORED_NOTE);
 
-    await userEvent.click(within(card).getByRole("button", { name: "Remind me later" }));
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Remind me later" }));
     expect(api.pulseRemind).toHaveBeenCalledWith("crash-1");
     await vi.waitFor(() =>
       expect(screen.getByRole("status")).toHaveTextContent(
@@ -762,7 +794,7 @@ describe("Pulse", () => {
     expect(within(row).getByRole("button", { name: "Let's do it" })).toBeInTheDocument();
   });
 
-  it("an idea shows the same row as every card: Like, Let's do it, Not interested", async () => {
+  it("an idea keeps Like and Let's do it in the row, Dismiss × visible, and Not interested in ⋯", async () => {
     const written = { ...IDEA, id: "idea-2", title: "Rust 1.99 upgrade plan", icon: "🦀" };
     const page: PulsePage = {
       ...PAGE,
@@ -791,9 +823,9 @@ describe("Pulse", () => {
     const buttons = within(within(row).getByRole("group", { name: "Card actions" }))
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label") ?? b.textContent);
-    expect(buttons).toEqual(["Like", "Let's do it", "Not interested"]);
-    expect(within(row).queryByRole("button", { name: "Dismiss" })).toBeNull();
-    expect(within(row).queryByRole("button", { name: "More" })).toBeNull();
+    expect(buttons).toEqual(["Like", "Let's do it"]);
+    expect(within(row).getByRole("button", { name: "Dismiss" })).toHaveTextContent("×");
+    expect(within(row).getByRole("button", { name: "More" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Snooze" })).toBeNull();
     const main = within(row).getByRole("button", { name: "Let's do it" });
 
@@ -820,7 +852,11 @@ describe("Pulse", () => {
     expect(api.pulseAct).toHaveBeenLastCalledWith("idea-2", "moreLike");
     expect(within(row).getByRole("button", { name: "Like" })).toHaveAttribute("aria-pressed", "true");
 
-    await userEvent.click(within(row).getByRole("button", { name: "Not interested" }));
+    await userEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("idea-2", "dismiss");
+
+    await userEvent.click(within(row).getByRole("button", { name: "More" }));
+    await userEvent.click(within(row).getByRole("menuitem", { name: "Not interested" }));
     expect(api.pulseAct).toHaveBeenLastCalledWith("idea-2", "notInterested");
     expect(within(row).queryByRole("group", { name: "Dismiss this post?" })).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent(NOT_INTERESTED_NOTE);
@@ -900,8 +936,11 @@ describe("Pulse", () => {
 
     const row = screen.getByRole("listitem", { name: "bluetoothd crashed 4 times today" });
     expect(within(row).queryByRole("button", { name: "Let's do it" })).not.toBeInTheDocument();
-    // Not interested is the row's one dislike button.
-    expect(within(row).getAllByRole("button", { name: "Not interested" })).toHaveLength(1);
+    // Not interested lives inside the ⋯ menu rather than inline in the action row.
+    await userEvent.click(within(row).getByRole("button", { name: "More" }));
+    expect(within(row).getAllByRole("menuitem", { name: "Not interested" })).toHaveLength(1);
+    expect(within(row).getByRole("menuitem", { name: "Ignore for now" })).toBeInTheDocument();
+    expect(within(row).getByRole("menuitem", { name: "Remind me later" })).toBeInTheDocument();
     expect(row).toHaveTextContent("It stopped with a segfault each time.");
 
     await userEvent.click(within(row).getByRole("button", { name: "Discuss" }));
@@ -909,8 +948,6 @@ describe("Pulse", () => {
     await userEvent.click(within(row).getByRole("button", { name: "Find out why" }));
     expect(api.pulseOffer).toHaveBeenCalledWith("crash-1", 0);
     expect(onRun).toHaveBeenLastCalledWith("Read bluetoothd's crash history.", "pulse-crash-1");
-
-    expect(within(row).getByRole("button", { name: "Not interested" })).toBeInTheDocument();
   });
 
   it("a Live offer chip opens the checklist dialog, not chat", async () => {
@@ -1169,14 +1206,12 @@ describe("Pulse", () => {
     const rowNames = within(row)
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label") ?? b.textContent);
-    // Like far left, Save among the card's own actions, Not interested far right.
-    expect(rowNames[0]).toBe("Like");
-    expect(rowNames.at(-1)).toBe("Not interested");
-    expect(rowNames).not.toContain("Dismiss");
-    expect(rowNames.indexOf("Save")).toBeLessThan(rowNames.indexOf("Not interested"));
-    await userEvent.click(within(row).getByRole("button", { name: "Save" }));
+    expect(rowNames).toEqual(["Like", "Discuss", "Read it"]);
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Save" }));
     expect(api.pulseAct).toHaveBeenCalledWith("post-1", "save");
-    expect(await within(card).findByRole("button", { name: "Saved" })).toBeDisabled();
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    expect(await within(card).findByRole("menuitem", { name: "Saved" })).toBeDisabled();
 
     await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
     const saved = await screen.findByRole("listitem", { name: TITLE });
