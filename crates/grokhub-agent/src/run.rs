@@ -10671,6 +10671,83 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Order 0.109 / ignored-steer repeat class (guards Tasks/Chat steer fixes
+    /// #2294, #2298, #2328): after the first tool step of a resume-shaped turn,
+    /// a steer is the last user item the model sees on the next request.
+    #[test]
+    fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
+        let dir = workspace("resume-steer-last");
+        let steer = SteerQueue::new();
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn {
+                    text: String::new(),
+                    calls: vec![call("r", "read_file", r#"{"target_file":"note.txt"}"#)],
+                    usage: Usage::default(),
+                    truncated: false,
+                },
+                ScriptTurn {
+                    text: "working the card".into(),
+                    calls: Vec::new(),
+                    usage: Usage::default(),
+                    truncated: false,
+                },
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: Some(steer.clone()),
+        };
+        // Resume-shaped ask: Continue + Ask + Blocker (Order 0.109).
+        let resume = "Continue this Code tab session where it left off.\nAsk: check Notion\nBlocker: under the bar.";
+        let input = LoopIn {
+            client: &script,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: "resume-steer-last",
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: Gate::phase_readonly(),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        crate::perm::clear_conversation("resume-steer-last");
+        let out = run_loop(&input, &mut history, resume, None, &mut |_| {});
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = script.seen.lock().unwrap();
+        assert!(seen.len() >= 2, "turns {}", seen.len());
+        let second = &seen[1];
+        let user_texts: Vec<String> = second
+            .iter()
+            .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+            .map(crate::compact::message_text)
+            .collect();
+        assert!(
+            user_texts.iter().any(|t| t.contains("Ask: check Notion")),
+            "resume ask must still be in history: {user_texts:?}"
+        );
+        assert!(
+            user_texts
+                .last()
+                .is_some_and(|t| t.contains("please look again")),
+            "steer must be last user item after resume: {user_texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mid_turn_interjection_queue_delivers_in_order_without_aborting_turn() {
         let dir = workspace("mid-turn-interject");

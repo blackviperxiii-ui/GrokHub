@@ -100,6 +100,43 @@ pub fn filter_tools_keeping_mcp(tools: &mut Vec<serde_json::Value>, keep_mcp: bo
     });
 }
 
+/// True when the ask is about the Notion Command Center / a board card.
+pub fn asks_notion_board(ask: &str) -> bool {
+    let low = ask.to_ascii_lowercase();
+    (low.contains("notion") && (low.contains("command center") || low.contains("card")))
+        || (low.contains("command center") && low.contains("card"))
+}
+
+fn is_notion_mcp_tool(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("notion__")
+        || low.contains("notion-search")
+        || low.contains("notion-query")
+        || low.contains("notion_search")
+        || low.contains("notion_query")
+}
+
+/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
+/// ahead of repo file tools so the model's first call is a board lookup.
+pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
+    if !asks_notion_board(ask) || tools.is_empty() {
+        return;
+    }
+    let mut notion = Vec::new();
+    let mut search = Vec::new();
+    let mut rest = Vec::new();
+    for tool in tools.drain(..) {
+        match tool["name"].as_str() {
+            Some(n) if is_notion_mcp_tool(n) => notion.push(tool),
+            Some("search_tool") | Some("use_tool") => search.push(tool),
+            _ => rest.push(tool),
+        }
+    }
+    tools.extend(notion);
+    tools.extend(search);
+    tools.extend(rest);
+}
+
 /// True when this on-device request is a coding turn (Code tab or Task/Repair).
 pub fn wants_on_device(session: &str) -> bool {
     if crate::code_guard::is_set(session) {
@@ -359,6 +396,36 @@ mod tests {
         filter_tools_keeping_mcp(&mut tools, false);
         let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(names, vec!["read_file"]);
+    }
+
+    /// Order 0.109: "you have a card to work in the notion command center"
+    /// → first tool is a Notion search/query, not a repo file read.
+    #[test]
+    fn notion_command_center_ask_puts_notion_search_before_repo_reads() {
+        let ask = "you have a card to work in the notion command center";
+        assert!(asks_notion_board(ask));
+        let mut tools = vec![
+            json!({"name": "read_file"}),
+            json!({"name": "list_dir"}),
+            json!({"name": "grep"}),
+            json!({"name": "search_tool"}),
+            json!({"name": "notion__notion-search"}),
+            json!({"name": "notion__notion-query-data-sources"}),
+        ];
+        filter_tools_keeping_mcp(&mut tools, true);
+        prefer_notion_mcp_first(&mut tools, ask);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names.first().copied(),
+            Some("notion__notion-search"),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .first()
+                .is_some_and(|n| { matches!(*n, "read_file" | "list_dir" | "grep" | "glob") }),
+            "first tool must not be a repo read: {names:?}"
+        );
     }
 
     #[test]

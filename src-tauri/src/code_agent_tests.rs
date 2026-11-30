@@ -182,3 +182,34 @@ fn a_code_session_prompt_drops_chat_personality() {
     assert!(plain.contains(voice), "{plain}");
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// Order 0.109: Code tab knows it is Nyx; Assigned-to-Nyx cards are yours.
+#[test]
+fn a_code_session_prompt_names_nyx_as_identity() {
+    let cfg = std::env::temp_dir().join(format!("code-agent-nyx-cfg-{}", std::process::id()));
+    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let dir = std::env::temp_dir();
+    let name = grokhub_core::brand::companion_name();
+    bind(&dir, "code-agent-nyx", true);
+    let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-nyx", false);
+    assert!(
+        coding.contains(&format!("You are {name}.")),
+        "missing identity: {coding}"
+    );
+    assert!(
+        coding.contains(&format!("assigned to {name} are yours")),
+        "{coding}"
+    );
+    assert!(
+        coding.contains(crate::code_agent::BOARD_MCP_NOTE),
+        "{coding}"
+    );
+    assert!(!coding.contains("Personality:"), "{coding}");
+    bind(&dir, "code-agent-nyx", false);
+    let plain = crate::agent::system_prompt_for(&dir, false, "", "code-agent-nyx", false);
+    assert!(
+        !plain.contains(&format!("You are {name}.")),
+        "plain chat must not get the Code identity block: {plain}"
+    );
+    let _ = std::fs::remove_dir_all(&cfg);
+}

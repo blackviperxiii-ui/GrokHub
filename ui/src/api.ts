@@ -5848,6 +5848,8 @@ export function codeSessionPlan(conversationId: string): Promise<string | null> 
 
 /** Where a Code tab session left off. Null when it has no checkpoint. */
 export interface CodeLeftOff {
+  /** First user ask (Order 0.109); omitted on older checkpoints. */
+  ask?: string;
   goal: string;
   next: string;
   blocker: string;
