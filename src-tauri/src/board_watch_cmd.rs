@@ -3,11 +3,13 @@
 //! not approve anything.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use grokhub_agent::board_github::GithubBoard;
 use grokhub_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
 use grokhub_agent::board_obsidian::ObsidianBoard;
-use grokhub_core::board_watch::{open_cards, Registry, StartedCard};
+use grokhub_agent::perm::ConfigGuard;
+use grokhub_core::board_watch::{card_of_session, open_cards, queue_write, Registry, StartedCard};
 use grokhub_core::{
     load_board_watch, queue_board_write, set_board_watch_enabled, upsert_board_project,
     BoardActivity, BoardState, ProjectBoard,
@@ -256,6 +258,68 @@ pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String
     NotionBoard::new(PickerCall).list_boards(query)
 }
 
+pub(crate) fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
+    registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
+    registry.insert(Arc::new(
+        grokhub_agent::board_obsidian::ObsidianBoard::live(),
+    ));
+    registry
+}
+
+/// `session` opened its PR and gh printed `gh_output`. When the board watcher
+/// started that session, the PR link is written to its card, on another
+/// thread so a slow board does not hold the Tasks panel.
+pub fn pr_opened(config_dir: &Path, session: &str, gh_output: &str) {
+    let config_dir = config_dir.to_path_buf();
+    let session = session.to_string();
+    let gh_output = gh_output.to_string();
+    let _ = std::thread::Builder::new()
+        .name("board-pr-link".into())
+        .spawn(move || {
+            let _pin = ConfigGuard::set(&config_dir);
+            let _ = write_pr(
+                &config_dir,
+                &registry(),
+                &session,
+                &gh_output,
+                grokhub_core::now_ms(),
+            );
+        });
+}
+
+/// Writes the first pull request link in `gh_output` to the card `session`
+/// was started for. False when the session is not a board start or gh
+/// printed no link.
+pub(crate) fn write_pr(
+    config_dir: &Path,
+    registry: &Registry,
+    session: &str,
+    gh_output: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let Some(started) = card_of_session(config_dir, session) else {
+        return Ok(false);
+    };
+    let Some(pr) = crate::sessions_board::extract_prs(gh_output)
+        .into_iter()
+        .next()
+    else {
+        return Ok(false);
+    };
+    queue_write(
+        config_dir,
+        registry,
+        &started.project_id,
+        &started.card.id,
+        BoardState::Pr,
+        Some(&pr.url),
+        now_ms,
+    )?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn board_watch_view(state: State<'_, ShellState>) -> Result<BoardWatchView, String> {
     let dir = workspace(&state);
@@ -282,7 +346,7 @@ pub async fn board_watch_mark(
     let config = state.config_dir.clone();
     off_main(move || {
         let _pin = grokhub_agent::perm::ConfigGuard::set(&config);
-        mark(&config, &dir, &crate::board_watch::registry(), input)
+        mark(&config, &dir, &registry(), input)
     })
     .await?
 }
@@ -499,9 +563,8 @@ mod tests {
 
         let gh = "Creating pull request for fix-login into beta in acme/widgets\n\n\
                   https://github.com/acme/widgets/pull/7\n";
-        let write_pr = |session: &str, output: &str| {
-            crate::board_watch::write_pr(&config, &registry, session, output, now)
-        };
+        let write_pr =
+            |session: &str, output: &str| write_pr(&config, &registry, session, output, now);
         assert_eq!(write_pr("shell-other", gh), Ok(false));
         assert_eq!(write_pr("shell-board-1", "no link"), Ok(false));
         assert_eq!(write_pr("shell-board-1", gh), Ok(true));

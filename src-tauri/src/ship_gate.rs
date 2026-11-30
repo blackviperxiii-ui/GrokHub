@@ -128,7 +128,7 @@ pub fn push(
         .ok()
         .filter(|ran| action == Action::Pr && ran.exit == 0);
     if let Some(opened) = pr_opened {
-        crate::board_watch::pr_opened(config_dir, conversation_id, &opened.output);
+        crate::board_watch_cmd::pr_opened(config_dir, conversation_id, &opened.output);
     }
     crate::task_feed::touch(conversation_id);
     done

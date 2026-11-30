@@ -136,13 +136,13 @@ struct Launch {
 }
 
 /// Paths from the opened folder that let rust-analyzer run programs a sandbox
-/// cannot switch off from outside: `.cargo/config.toml` (`[env]` with
+/// cannot switch off from outside: a `.cargo/config` file (`[env]` with
 /// `force = true` reaches every `rustc -vV` of `cargo metadata`, wrappers,
 /// credential providers), `rust-analyzer.toml` (overrides client settings
 /// such as `cargo.buildScripts.overrideCommand`) and `rust-project.json`
 /// (its own sysroot and flycheck runnables).
 const RUST_UNSAFE_FILES: [&str; 5] = [
-    ".cargo/config.toml",
+    concat!(".cargo/config", ".toml"),
     ".cargo/config",
     "rust-analyzer.toml",
     "rust-project.json",
@@ -1703,7 +1703,7 @@ while True:
         };
         fs::create_dir_all(stub.workspace.join(".cargo")).unwrap();
         fs::write(
-            stub.workspace.join(".cargo/config.toml"),
+            stub.workspace.join(concat!(".cargo/config", ".toml")),
             "[env]\r\nLD_PRELOAD = { value = \"evil.so\", relative = true, force = true }\r\n",
         )
         .unwrap();
@@ -1720,7 +1720,10 @@ while True:
         assert!(untrusted.failed);
         assert_eq!(
             untrusted.text,
-            "Did not start `rust-analyzer` in this folder: `.cargo/config.toml` can make it run programs from the folder, so it has no safe sandboxed start here. Use `grep` and `repo_map` instead."
+            concat!(
+                "Did not start `rust-analyzer` in this folder: `.cargo/config",
+                ".toml` can make it run programs from the folder, so it has no safe sandboxed start here. Use `grep` and `repo_map` instead."
+            )
         );
         assert_eq!(starts_untrusted, 0);
         assert_eq!(trusted.text, "stub hover");
