@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 use grokhub_core::{
     append_speech, end_meeting, extract_action_items, follow_notes, search_transcripts,
     set_join_consent, set_record_consent, set_redact_pii, start_meeting, talk, Meeting,
-    MeetingStatus, MeetingsStore, SttRedact, TranscriptHit,
+    MeetingStatus, MeetingsStore, TranscriptHit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -201,14 +201,11 @@ fn save(config_dir: &Path, store: &MeetingsStore) -> Result<(), String> {
     std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
 }
 
-/// STT PII redaction from Meetings settings. `None` when the toggle is off or
-/// there is no store yet; a store that cannot be read keeps redaction on.
-pub fn redact_opts(config_dir: &Path) -> Option<SttRedact> {
+/// The Meetings switch Redact PII in transcripts. Off when there is no store
+/// yet; a store that cannot be read counts as on.
+pub fn redact_on(config_dir: &Path) -> bool {
     let _g = store();
-    match load_unlocked(config_dir) {
-        Ok(data) => data.consent.redact_pii.then(SttRedact::pii),
-        Err(_) => Some(SttRedact::pii()),
-    }
+    load_unlocked(config_dir).map_or(true, |data| data.consent.redact_pii)
 }
 
 /// Load the Meetings page. `query` is the current search box (may be blank).
@@ -279,9 +276,9 @@ mod tests {
 
         let page = act(&root, Act::SetRedactPii { on: true }, "").unwrap();
         assert!(page.consent.redact_pii);
-        assert!(redact_opts(&root).is_some());
+        assert!(redact_on(&root));
         act(&root, Act::SetRedactPii { on: false }, "").unwrap();
-        assert!(redact_opts(&root).is_none());
+        assert!(!redact_on(&root));
 
         act(&root, Act::SetJoin { on: true }, "").unwrap();
         act(&root, Act::SetRecord { on: true }, "").unwrap();
@@ -355,10 +352,10 @@ mod tests {
     #[test]
     fn redaction_stays_on_when_the_store_cannot_be_read() {
         let root = temp_config("redact-closed");
-        assert_eq!(redact_opts(&root), None);
+        assert!(!redact_on(&root));
 
         act(&root, Act::SetRedactPii { on: true }, "").unwrap();
-        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
+        assert!(redact_on(&root));
         std::fs::File::options()
             .write(true)
             .open(path(&root))
@@ -369,11 +366,11 @@ mod tests {
             load(&root, "").unwrap_err(),
             "meetings.json is too large to be meetings."
         );
-        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
+        assert!(redact_on(&root));
 
         std::fs::write(path(&root), "{\"consent\": ").unwrap();
         assert!(load(&root, "").is_err());
-        assert_eq!(redact_opts(&root), Some(SttRedact::pii()));
+        assert!(redact_on(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { getVoiceRoute, setVoiceRoute, type VoiceRouteConfig, type VoiceRouteMode } from "./api";
+import { Toggle } from "./Toggle";
+
+export const REDACT_DICTATION_TITLE = "Redact PII in dictation";
+export const REDACT_DICTATION_HINT =
+  "Off until you turn it on. Push to talk and voice mode ask xAI speech to text to replace names, contact details, card numbers and bank numbers with tags such as [NAME_1]. Speech heard on this computer is not masked.";
 
 // No per-stage source picker: Auto picks speech to text, the reply model and
 // the voice. Local only is the privacy setting that keeps all three here.
@@ -67,6 +72,10 @@ export function VoiceRouteSettings() {
           </button>
         ))}
       </div>
+      <Toggle checked={config.redactPii} onChange={(on) => void save({ ...config, redactPii: on })}>
+        {REDACT_DICTATION_TITLE}
+      </Toggle>
+      <p className="note">{REDACT_DICTATION_HINT}</p>
       {error && (
         <p className="note error" role="status">
           {error}

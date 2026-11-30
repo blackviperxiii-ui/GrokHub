@@ -692,6 +692,8 @@ export type VoiceRouteMode = "auto" | "local_only";
 
 export interface VoiceRouteConfig {
   mode: VoiceRouteMode;
+  /** Push to talk and voice mode ask xAI speech to text to mask personal data. */
+  redactPii: boolean;
 }
 
 /** Shared voice routing preference across STT, reply model and TTS. */

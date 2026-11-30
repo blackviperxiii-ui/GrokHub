@@ -912,6 +912,7 @@ fn local_only_and_offline_modes_fail_over_cleanly_in_tts() {
     // completely and attempts on-device Kokoro instead ("didn't start").
     let cfg = VoiceRouteConfig {
         mode: voice_route::VoiceRouteMode::LocalOnly,
+        ..VoiceRouteConfig::default()
     };
     let env = VoiceEnv {
         has_xai_auth: true,
