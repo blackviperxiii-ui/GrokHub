@@ -141,6 +141,22 @@ printf '// harmless\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "baseline harmless PR passes"
 
+# ---- 22-test-portability: unquoted multi-word echo vs quoted --------------
+# The fixture copies the real baseline; only *new* hits fail the ratchet.
+fresh_pr
+mkdir -p "$W/crates/grokhub-core/src"
+printf '#[test]\nfn bad() {\n    let _ = "echo 2 tests failed";\n}\n' \
+  >"$W/crates/grokhub-core/src/port_tests.rs"
+commit_pr
+run_guard fail "unquoted multi-word echo in a test file fails"
+
+fresh_pr
+mkdir -p "$W/crates/grokhub-core/src"
+printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
+  >"$W/crates/grokhub-core/src/port_tests.rs"
+commit_pr
+run_guard pass "quoted multi-word echo in a test file passes"
+
 run_guard fail "git grep error fails" grep
 run_guard fail "git diff error fails" diff
 # Only the case-clash guard runs exactly `git ls-files -z`.

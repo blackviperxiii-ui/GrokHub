@@ -9727,11 +9727,12 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let conv = "shell-img-cap-ac4";
         crate::perm::clear_conversation(conv);
         let _cfg = crate::perm::ConfigGuard::set(&dir);
-        // Quoted: PowerShell's echo prints each bare word on its own line.
-        let cmd_json = r#"{"command":"echo 'IMAGINE: out.png'"}"#;
+        // Portable echo: PowerShell prints each bare word on its own line.
+        let cmd = grokhub_core::test_support::shell::echo_line("IMAGINE: out.png");
+        let cmd_json = format!(r#"{{"command":"{cmd}"}}"#);
         let script = script_calls(vec![vec![
-            call("sh-img-1", "run_terminal_command", cmd_json),
-            call("sh-img-2", "run_terminal_command", cmd_json),
+            call("sh-img-1", "run_terminal_command", &cmd_json),
+            call("sh-img-2", "run_terminal_command", &cmd_json),
         ]]);
         let permits = Answer {
             answer: PermAnswer::Always,
@@ -9756,8 +9757,8 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(outputs[1].1, REQUEST_DONE);
 
         let repeat_script = script_calls(vec![vec![
-            call("sh-repeat-1", "run_terminal_command", cmd_json),
-            call("sh-repeat-2", "run_terminal_command", cmd_json),
+            call("sh-repeat-1", "run_terminal_command", &cmd_json),
+            call("sh-repeat-2", "run_terminal_command", &cmd_json),
         ]]);
         let (rep_out, rep_history, _) = drive(
             &repeat_script,
