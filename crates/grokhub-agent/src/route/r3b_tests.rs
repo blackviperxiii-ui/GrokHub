@@ -4408,14 +4408,19 @@ fn a_chat_picture_goes_online_with_the_picture_when_the_cloud_answers() {
 }
 
 /// The online call fails before it shows anything and the device answers
-/// without the picture: the line under the reply says it wasn't read.
+/// without the picture: the warning beside the badge says it wasn't read.
 #[test]
 fn a_chat_picture_that_lands_on_the_device_says_it_wasnt_read() {
     let (out, thought, _, _) = picture_turn("vision-back-1", &XaiSignedOut);
     assert_eq!(out.unwrap().text, "local here");
     assert_eq!(thought, super::local::LOCAL_FALLBACK_MSG);
+    // Spec v2: empty badge placeholder when no sidecar name; warning beside it.
     assert_eq!(
         super::local_live::take_line("vision-back-1").as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        super::local_live::take_warning("vision-back-1").as_deref(),
         Some(super::local_live::BLIND_LINE)
     );
 }

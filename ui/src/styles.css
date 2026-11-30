@@ -2796,7 +2796,7 @@ button.md-copy {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   margin: 2px 0 8px;
 }
 

@@ -1066,22 +1066,20 @@ fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
     // Stand-in path: under_bar rule when capacity downgrade would apply uses
     // the same no_route=false path as under-bar (heavy_skill_active_downgrade
     // is empty in unit tests without a sidecar; assert the rule helper).
-    assert_eq!(
-        crate::route::local::meets_heavy_skill_bar("local:qwen3-coder:14b", None, None),
-        false
-    );
-    assert_eq!(
-        crate::route::local::meets_heavy_skill_bar(
-            "local:qwen3-coder:30b",
-            None,
-            Some(&ModelMeta {
-                id: "local:qwen3-coder:30b".into(),
-                tool_calling: Some(true),
-                ..ModelMeta::default()
-            })
-        ),
-        true
-    );
+    assert!(!crate::route::local::meets_heavy_skill_bar(
+        "local:qwen3-coder:14b",
+        None,
+        None
+    ));
+    assert!(crate::route::local::meets_heavy_skill_bar(
+        "local:qwen3-coder:30b",
+        None,
+        Some(&ModelMeta {
+            id: "local:qwen3-coder:30b".into(),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        })
+    ));
 
     // No local at all → code:no_local.
     let reg_cloud = {

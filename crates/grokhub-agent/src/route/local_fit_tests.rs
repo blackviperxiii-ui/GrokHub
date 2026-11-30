@@ -630,8 +630,8 @@ fn with_nothing_to_draw_with_only_a_picture_ask_says_what_to_download() {
 }
 
 /// Local router step 7: one on-device turn whose history is `history`;
-/// what the device was sent and the line kept under the reply.
-fn blind_turn(history: Vec<InputItem>) -> (ResponsesRequest, Option<String>) {
+/// badge text and non-routing warning kept for the reply.
+fn blind_turn(history: Vec<InputItem>) -> (ResponsesRequest, Option<String>, Option<String>) {
     let rt = std::sync::Arc::new(SmallWindow {
         n_ctx: Some(32_768),
         sent: Default::default(),
@@ -644,6 +644,7 @@ fn blind_turn(history: Vec<InputItem>) -> (ResponsesRequest, Option<String>) {
     (
         sent,
         crate::route::local_live::take_line(&req.conversation_id),
+        crate::route::local_live::take_warning(&req.conversation_id),
     )
 }
 
@@ -662,7 +663,7 @@ fn with_picture(body: &str) -> InputItem {
 #[test]
 fn a_device_with_no_picture_reader_answers_without_the_picture_and_says_so() {
     use crate::route::local_vision::BLIND_NOTE;
-    let (sent, line) = blind_turn(vec![
+    let (sent, line, warn) = blind_turn(vec![
         with_picture("what is this?"),
         text("assistant", "A fox."),
         with_picture("and this one?"),
@@ -670,13 +671,15 @@ fn a_device_with_no_picture_reader_answers_without_the_picture_and_says_so() {
     let body = crate::route::providers::openai_body("local", None, &sent).to_string();
     assert!(!body.contains("image_url"), "{body}");
     assert_eq!(body.matches(BLIND_NOTE).count(), 2, "{body}");
-    assert_eq!(line.as_deref(), Some(crate::route::local_live::BLIND_LINE));
+    // Spec v2: empty badge placeholder when no sidecar name; warning beside it.
+    assert_eq!(line.as_deref(), Some(""));
+    assert_eq!(warn.as_deref(), Some(crate::route::local_live::BLIND_LINE));
 }
 
 #[test]
 fn an_older_picture_alone_adds_no_line_under_the_reply() {
     use crate::route::local_vision::BLIND_NOTE;
-    let (sent, line) = blind_turn(vec![
+    let (sent, line, warn) = blind_turn(vec![
         with_picture("what is this?"),
         text("assistant", "A fox."),
         text("user", "thanks"),
@@ -685,6 +688,7 @@ fn an_older_picture_alone_adds_no_line_under_the_reply() {
     assert!(!body.contains("image_url"), "{body}");
     assert_eq!(body.matches(BLIND_NOTE).count(), 1, "{body}");
     assert_eq!(line, None);
+    assert_eq!(warn, None);
 }
 
 /// A device whose launch carries its vision projector; it keeps what it was
