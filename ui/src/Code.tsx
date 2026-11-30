@@ -258,7 +258,7 @@ export function Code({
   }, []);
 
   /** A saved project session: always opens in the agent window. Hangout Chat
-   * no longer lists these; App vacates Chat when the agent takes the same id. */
+   * no longer lists these; Chat and Code keep independent session ids. */
   function openSession(id: string) {
     const show = () => setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
     codeSessionBind(id).then(show, show);
