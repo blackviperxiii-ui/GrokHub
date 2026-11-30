@@ -368,3 +368,184 @@ fn interest_and_automation_signals_are_hashed_traits() {
     assert!(interest_topic("  ", true, 1).is_empty());
     assert!(automation_toggle("", true, 1).is_empty());
 }
+
+#[test]
+fn recency_decay_weights_recent_reactions_more_than_stale_ones() {
+    let mut t = Taste::default();
+    let old_ms = 1_000_000_000u64;
+    let now_ms = old_ms + 90 * 86_400_000;
+    t.record(
+        "old-dislike",
+        vec!["topic:rust".into()],
+        Reaction::Dislike,
+        old_ms,
+    );
+    t.record(
+        "recent-like",
+        vec!["topic:rust".into()],
+        Reaction::Like,
+        now_ms,
+    );
+    let w_at_now = t
+        .weights_at(now_ms)
+        .get("topic:rust")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        w_at_now > 0.0,
+        "recent like should outweigh 90-day-old dislike: {w_at_now}"
+    );
+}
+
+#[test]
+fn unified_signals_search_topics_promotes_liked_and_suppresses_avoided_and_muted() {
+    use crate::interests::{InterestProfile, InterestSource};
+    use std::collections::BTreeMap;
+
+    let now = 10_000_000_000u64;
+    let mut profile = InterestProfile::default();
+    profile.add("Rust", InterestSource::Explicit, now);
+    profile.add("crypto", InterestSource::Explicit, now);
+    profile.set_muted("crypto", true);
+    profile.add("spammy", InterestSource::Memory, now);
+
+    let mut taste = Taste::default();
+    for i in 0..4 {
+        taste.record(
+            &format!("l{i}"),
+            vec!["topic:local models".into()],
+            Reaction::Like,
+            now,
+        );
+        taste.record(
+            &format!("d{i}"),
+            vec!["topic:spammy".into()],
+            Reaction::Dislike,
+            now,
+        );
+    }
+
+    let signals = PulseSignals::from_stores(
+        &profile,
+        &taste,
+        &BTreeMap::new(),
+        &crate::reactions::Reactions::default(),
+        now,
+    );
+    let base = profile.search_topics();
+    let merged = signals.search_topics(&base);
+    assert!(merged.iter().any(|t| t == "Rust"), "{merged:?}");
+    assert!(merged.iter().any(|t| t == "local models"), "{merged:?}");
+    assert!(!merged.iter().any(|t| t == "crypto"), "{merged:?}");
+    assert!(!merged.iter().any(|t| t == "spammy"), "{merged:?}");
+    assert!(signals.writer_line().contains("topic:local models"));
+}
+
+#[test]
+fn rank_from_signals_combines_interests_source_bias_and_taste_without_hub() {
+    use crate::interests::{InterestProfile, InterestSource};
+    use std::collections::BTreeMap;
+
+    let now = 50_000_000u64;
+    let mut profile = InterestProfile::default();
+    profile.add("espresso", InterestSource::Explicit, now);
+    profile.set_pinned("espresso", true);
+    profile.add("crypto", InterestSource::Explicit, now);
+    profile.set_muted("crypto", true);
+
+    let mut taste = Taste::default();
+    for i in 0..3 {
+        taste.record(
+            &format!("l{i}"),
+            vec!["topic:compilers".into()],
+            Reaction::Like,
+            now,
+        );
+    }
+
+    let mut bias = BTreeMap::new();
+    bias.insert("Good Blog".into(), 3);
+    bias.insert("Noisy Feed".into(), -3);
+
+    let signals = PulseSignals::from_stores(
+        &profile,
+        &taste,
+        &bias,
+        &crate::reactions::Reactions::default(),
+        now,
+    );
+
+    let mut plain = tagged("plain", 1_000_000, &[]);
+    plain.title = "General roundup".into();
+    plain.pulse.source_name = Some("Noisy Feed".into());
+
+    let mut pinned = tagged("pinned", 900_000, &[]);
+    pinned.title = "Dialing in espresso pressure".into();
+    pinned.pulse.source_name = Some("Good Blog".into());
+
+    let mut liked_taste = tagged("liked-taste", 950_000, &["topic:compilers"]);
+    liked_taste.title = "SSA notes".into();
+
+    let mut muted = tagged("muted", 2_000_000, &[]);
+    muted.title = "Latest crypto prices".into();
+
+    let order: Vec<String> =
+        rank_from_signals(vec![plain, muted, pinned, liked_taste], None, &signals, now)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+    assert!(!order.contains(&"muted".to_string()), "{order:?}");
+    assert_eq!(order.last().map(String::as_str), Some("plain"), "{order:?}");
+}
+
+#[test]
+fn legacy_stores_load_cleanly_into_unified_signals() {
+    let dir = std::env::temp_dir().join(format!("grokhub-signals-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // Empty dir loads without error and produces empty signals.
+    let empty = PulseSignals::load(&dir, 1_000_000);
+    assert!(empty.taste_weights.is_empty());
+    assert!(empty.interest_weights.is_empty());
+
+    // Partial / legacy JSON files across all four stores.
+    std::fs::write(
+        dir.join(FILE_NAME),
+        r#"{"events":[{"cardId":"c1","traits":["topic:rust"],"reaction":"like","atMs":1000},{"cardId":"c2","traits":["topic:rust"],"reaction":"like","atMs":2000}]}"#,
+    )
+    .expect("write card-taste");
+    std::fs::write(
+        dir.join(crate::interests::FILE_NAME),
+        r#"{"topics":[{"topic":"rust","weight":85,"source":"explicit","pinned":true}]}"#,
+    )
+    .expect("write interests");
+    std::fs::write(
+        dir.join(crate::pulse_sources::CACHE_FILE),
+        r#"{"source_bias":{"Rust Blog":2}}"#,
+    )
+    .expect("write cache");
+    std::fs::write(
+        dir.join(crate::reactions::FILE_NAME),
+        r#"{"categories":{"game news":{"score":-4,"quiet":true}}}"#,
+    )
+    .expect("write reactions");
+
+    let loaded = PulseSignals::load(&dir, 3_000);
+    assert!(
+        loaded
+            .taste_weights
+            .get("topic:rust")
+            .copied()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+    assert!(loaded
+        .interest_weights
+        .iter()
+        .any(|(t, w)| t == "rust" && *w > 0.5));
+    assert_eq!(loaded.source_bias.get("rust blog").copied(), Some(2));
+    assert_eq!(loaded.quiet_categories, vec!["game news".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
