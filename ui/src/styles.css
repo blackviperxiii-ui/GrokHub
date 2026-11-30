@@ -9499,6 +9499,8 @@ fieldset.channel label {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  align-items: stretch;
+  width: 100%;
 }
 
 .mods-row {
@@ -9506,6 +9508,11 @@ fieldset.channel label {
   grid-template-columns: 48px minmax(0, 1fr) auto;
   gap: 12px;
   align-items: start;
+  /* Override .card's shrink-to-content (align-self:flex-start; max-width:80%). */
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .mods-icon {
@@ -10393,6 +10400,13 @@ fieldset.channel label {
   min-width: 0;
 }
 
+.mods.page-shell .mods-list > .mods-row.card {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .skills.page-shell pre,
 .connectors.page-shell pre,
 .marketplace.page-shell pre,
@@ -10432,11 +10446,13 @@ fieldset.channel label {
 }
 
 @container page (min-width: 1400px) {
+  /* Keep a single full-width column so Popular rows stay equal and aligned. */
   .mods.page-shell .mods-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    display: flex;
+    flex-direction: column;
     gap: var(--page-gap);
-    align-items: start;
+    align-items: stretch;
+    width: 100%;
   }
 }
 

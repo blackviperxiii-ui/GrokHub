@@ -1,0 +1,1 @@
+- Mods list rows stretch to full column width, and thumbnails keep real Nexus pictures (letter tiles only as fallback).
