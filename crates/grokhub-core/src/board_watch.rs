@@ -229,6 +229,11 @@ impl StartOrder {
 pub trait BoardProvider: Send + Sync {
     fn id(&self) -> &str;
     fn list_mine(&self, config: &ProjectBoard) -> Result<Vec<BoardCard>, String>;
+    /// Write In Progress on the card, then read it back. An `Err` leaves no
+    /// claim of this call on the board: when the write landed and the read
+    /// back failed, the provider puts the listed status back itself. The
+    /// watcher does not release the card on the board after an `Err`, since
+    /// the error can come before the write while another watcher holds it.
     fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String>;
     fn write_status(
         &self,
@@ -736,23 +741,9 @@ pub fn tick(
                     continue;
                 }
                 Err(err) => {
+                    release_lease(config_dir, &key, &watcher);
                     errors.push(err.clone());
                     note_url(&mut state, now_ms, "error", &card.id, &card.url, err);
-                    match provider.release(project, &card) {
-                        Ok(()) => note_url(
-                            &mut state,
-                            now_ms,
-                            "write_back",
-                            &card.id,
-                            &card.url,
-                            "claim undone",
-                        ),
-                        Err(release_err) => {
-                            errors.push(release_err.clone());
-                            note(&mut state, now_ms, "error", &card.id, release_err);
-                        }
-                    }
-                    release_lease(config_dir, &key, &watcher);
                     continue;
                 }
             }
@@ -1083,6 +1074,7 @@ mod tests {
     /// Keeps each card's status the way a real board does: a claim writes In
     /// Progress and then reads it back, and a release puts the listed status
     /// back. `fail_read_back` makes the read-back fail after the write, and
+    /// the claim then puts the listed status back as a provider does.
     /// `fail_list` makes the poll fail.
     struct Board {
         cards: Mutex<Vec<BoardCard>>,
@@ -1131,6 +1123,7 @@ mod tests {
         fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
             self.set(&card.id, &config.in_progress);
             if self.fail_read_back.load(Ordering::SeqCst) {
+                self.set(&card.id, &card.status);
                 return Err("notion-fetch timed out".into());
             }
             Ok(ClaimProof { confirmed: true })
@@ -1419,10 +1412,7 @@ mod tests {
         assert_eq!(board.status("card-ready"), "Ready");
         assert_eq!(
             log_lines(&d),
-            vec![
-                line("error", "card-ready", "notion-fetch timed out"),
-                line("write_back", "card-ready", "claim undone"),
-            ]
+            vec![line("error", "card-ready", "notion-fetch timed out")]
         );
 
         board.fail_read_back.store(false, Ordering::SeqCst);

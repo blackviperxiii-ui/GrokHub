@@ -248,7 +248,13 @@ impl<C: GithubCall> BoardProvider for GithubBoard<C> {
 
     fn claim(&self, config: &ProjectBoard, card: &BoardCard) -> Result<ClaimProof, String> {
         self.write_status(config, card, &BoardState::InProgress, None)?;
-        let fresh = self.reread(config, card)?;
+        let fresh = match self.reread(config, card) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let _ = self.release(config, card);
+                return Err(err);
+            }
+        };
         Ok(ClaimProof {
             confirmed: fresh.status == config.in_progress && fresh.assignee == config.mine,
         })
@@ -1088,6 +1094,55 @@ mod tests {
         assert!(!proof.confirmed);
         let labels = label_names(&provider.call.issues.lock().unwrap()[0]);
         assert_eq!(labels, vec!["Ready".to_string()]);
+    }
+
+    #[test]
+    fn a_claim_whose_read_back_fails_puts_the_labels_back() {
+        /// Issues whose open-issue list fails, so a claim cannot read back.
+        struct NoList(IssueHub);
+        impl GithubCall for NoList {
+            fn call(&self, req: &GhCall) -> Result<Value, String> {
+                if req.path.contains('?') {
+                    self.0.note(req);
+                    return Err("GitHub answered 502.".into());
+                }
+                self.0.call(req)
+            }
+        }
+        let provider = GithubBoard::new(NoList(IssueHub::new(vec![issue(
+            "card-mine",
+            7,
+            "Code",
+            &["Ready"],
+            false,
+        )])));
+        let card = BoardCard {
+            id: "card-mine".into(),
+            title: "Card card-mine".into(),
+            url: "https://github.com/acme/widgets/issues/7".into(),
+            assignee: "Code".into(),
+            status: "Ready".into(),
+        };
+        let err = provider.claim(&repo_board(), &card).unwrap_err();
+        assert_eq!(err, "GitHub answered 502.");
+        let labels = label_names(&provider.call.0.issues.lock().unwrap()[0]);
+        assert_eq!(labels, vec!["Ready".to_string()]);
+        assert_eq!(
+            provider.call.0.calls.lock().unwrap().clone(),
+            vec![
+                "GET /repos/acme/widgets/issues/7".to_string(),
+                format!(
+                    "PUT /repos/acme/widgets/issues/7/labels {}",
+                    json!({ "labels": ["Ready", "In Progress"] })
+                ),
+                "GET /repos/acme/widgets/issues?state=open&per_page=50".to_string(),
+                "GET /repos/acme/widgets/issues/7".to_string(),
+                format!(
+                    "PUT /repos/acme/widgets/issues/7/labels {}",
+                    json!({ "labels": ["Ready"] })
+                ),
+            ]
+        );
     }
 
     #[test]

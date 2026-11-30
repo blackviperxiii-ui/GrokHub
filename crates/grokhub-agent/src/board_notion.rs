@@ -49,6 +49,11 @@ impl<C> NotionBoard<C> {
 }
 
 impl<C: NotionCall> NotionBoard<C> {
+    fn fetch_properties(&self, card: &BoardCard) -> Result<serde_json::Map<String, Value>, String> {
+        let fetched = self.call.call(FETCH, &json!({ "id": card.id }))?;
+        properties_of(&payload(&fetched)).ok_or_else(|| "notion claim: no properties".to_string())
+    }
+
     /// Databases from a Notion search. An empty query does not call Notion.
     pub fn list_boards(&self, query: &str) -> Result<Vec<BoardPick>, String> {
         let query = query.trim();
@@ -185,8 +190,13 @@ impl<C: NotionCall> BoardProvider for NotionBoard<C> {
                 &one_prop(&config.status_property, &config.in_progress),
             ),
         )?;
-        let fetched = self.call.call(FETCH, &json!({ "id": card.id }))?;
-        let props = properties_of(&payload(&fetched)).ok_or("notion claim: no properties")?;
+        let props = match self.fetch_properties(card) {
+            Ok(props) => props,
+            Err(err) => {
+                let _ = self.release(config, card);
+                return Err(err);
+            }
+        };
         let status = text_prop(&props, &config.status_property);
         let mine = if config.assignee_kind == "person" {
             has_person(props.get(&config.assignee_property))
@@ -753,6 +763,63 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, "notion write failed");
+    }
+
+    #[test]
+    fn a_claim_whose_read_back_fails_puts_the_status_back_and_a_failed_write_writes_nothing() {
+        /// A database whose fetch answers `fetch` instead of the page.
+        struct BadFetch {
+            database: Database,
+            fetch: Result<Value, String>,
+        }
+        impl NotionCall for BadFetch {
+            fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
+                if tool == FETCH {
+                    return self.fetch.clone();
+                }
+                self.database.call(tool, args)
+            }
+        }
+        let board = ProjectBoard::notion("proj-1", "collection://board", "Code");
+        for (fetch, error) in [
+            (
+                Err("notion-fetch timed out".to_string()),
+                "notion-fetch timed out",
+            ),
+            (Ok(json!({ "content": [] })), "notion claim: no properties"),
+        ] {
+            let provider = NotionBoard::new(BadFetch {
+                database: Database::new(vec![json!({
+                    "Name": "Mine",
+                    "Assigned": "Code",
+                    "Status": "Ready",
+                    "url": "https://app.notion.com/p/card-mine"
+                })]),
+                fetch,
+            });
+            let card = provider.list_mine(&board).unwrap().remove(0);
+            assert_eq!(provider.claim(&board, &card).unwrap_err(), error);
+            assert_eq!(provider.call.database.status("card-mine"), "Ready");
+        }
+
+        let failing = Tape::new(vec![Err("notion write failed".into())]);
+        let card = BoardCard {
+            id: "card-mine".into(),
+            title: "Mine".into(),
+            url: "https://app.notion.com/p/card-mine".into(),
+            assignee: "Code".into(),
+            status: "Ready".into(),
+        };
+        let err = NotionBoard::new(&failing).claim(&board, &card).unwrap_err();
+        assert_eq!(err, "notion write failed");
+        let tools: Vec<String> = failing
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(tool, _)| tool.clone())
+            .collect();
+        assert_eq!(tools, vec![UPDATE.to_string()]);
     }
 
     #[test]
