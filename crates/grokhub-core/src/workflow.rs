@@ -23,6 +23,8 @@ pub const BUILTIN: &[&str] = &[
     include_str!("../assets/workflows/code-change.toml"),
     include_str!("../assets/workflows/pc-driver-update.toml"),
     include_str!("../assets/workflows/game-mod-install.toml"),
+    include_str!("../assets/workflows/shader-cache-clear.toml"),
+    include_str!("../assets/workflows/app-update.toml"),
 ];
 
 pub const ID_MAX: usize = 48;
@@ -795,6 +797,9 @@ pub fn log_text(step: &str, proof: &Proof) -> String {
         proof.reason
     )
 }
+
+pub mod checkin;
+pub mod share;
 
 #[cfg(test)]
 mod tests;

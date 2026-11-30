@@ -12,9 +12,11 @@ use grokhub_agent::board_github::LiveGithub;
 use grokhub_agent::harness::GateOutcome;
 use grokhub_agent::web_origin;
 use grokhub_agent::workflow_gate::{self as wg, GateCtx, GateRun, Who};
+use grokhub_agent::workflow_store;
 use grokhub_core::work_file::read_board;
 use grokhub_core::work_item::append_work_log;
 use grokhub_core::work_run::work_dir;
+use grokhub_core::workflow::checkin::{self, CheckIn};
 use grokhub_core::workflow::{self as wf, CardWorkflow, Gate, Outcome, Proof, Template};
 use grokhub_core::{BoardCard, WorkLogEvent, WorkStep};
 use serde::Serialize;
@@ -63,23 +65,51 @@ pub enum CheckEnd {
 pub struct CheckView {
     pub end: CheckEnd,
     pub message: String,
+    /// What the workflow says about a pass, a fail or a block, in the active
+    /// personality's voice. None when the check parked or is still waiting.
+    pub check_in: Option<String>,
     pub pipeline: Pipeline,
 }
 
 /// The shipped workflows that pass the hard-class lock (all of them; a test
-/// holds that).
-pub fn templates() -> Vec<Template> {
-    wf::builtins()
+/// holds that), with your saved ones on top.
+pub fn templates(config_dir: &Path) -> Vec<Template> {
+    workflow_store::load(config_dir)
+        .0
         .into_iter()
-        .filter(|t| wg::lock_check(t).is_ok())
+        .map(|l| l.template)
         .collect()
 }
 
-fn template(id: &str) -> Result<Template, String> {
-    templates()
-        .into_iter()
-        .find(|t| t.id == id)
-        .ok_or_else(|| format!("There is no workflow called {id}."))
+fn template(config_dir: &Path, id: &str) -> Result<Template, String> {
+    workflow_store::find(config_dir, id).ok_or_else(|| format!("There is no workflow called {id}."))
+}
+
+/// The voice check-ins speak in: the active personality, as chat uses it.
+fn voice(config_dir: &Path) -> grokhub_core::personality::Personality {
+    let settings = crate::settings::load(config_dir);
+    grokhub_core::personality::gated(
+        grokhub_core::personality::lookup(
+            &crate::personality::dir(config_dir),
+            &settings.personality,
+        ),
+        settings.explicit_personalities,
+    )
+}
+
+/// A Blocked workflow goes to Pulse's needs-you list, through the feed every
+/// failed run already uses.
+fn post_blocked(config_dir: &Path, id: &str, title: &str, text: &str, now: u64) {
+    let mut card = grokhub_core::update_feed::automation_failed_card(
+        &format!("workflow:{id}"),
+        title,
+        text,
+        now,
+    );
+    card.action = Some(grokhub_core::update_feed::UpdateAction::OpenWorkboard);
+    let _ = crate::pulse::edit_cards(config_dir, &mut |cards| {
+        usize::from(grokhub_core::post_update(cards, card.clone()))
+    });
 }
 
 fn cards(config_dir: &Path) -> Result<Vec<BoardCard>, String> {
@@ -116,7 +146,7 @@ pub fn attach(
     vars: &BTreeMap<String, String>,
     now: u64,
 ) -> Result<Pipeline, String> {
-    let t = template(template_id)?;
+    let t = template(config_dir, template_id)?;
     workboard::change(config_dir, |cards| wf::attach(cards, id, &t, vars, now))?;
     log(
         config_dir,
@@ -280,14 +310,16 @@ fn run_check(
             }
         }
     };
-    let (end, message) = match ran {
+    let (end, message, said) = match ran {
         Ran::Park(reason) => {
             workboard::change(config_dir, |cards| wf::park(cards, id, j.step, now))?;
-            (CheckEnd::Parked, reason)
+            (CheckEnd::Parked, reason, None)
         }
-        Ran::Wait(reason) => (CheckEnd::Waiting, reason),
+        Ran::Wait(reason) => (CheckEnd::Waiting, reason, None),
         Ran::Proof(p) => {
-            let line = wf::log_text(&j.name, &p.clone().clean());
+            let shown = p.clone().clean();
+            let line = wf::log_text(&j.name, &shown);
+            let reason = shown.reason;
             let (out, _) =
                 workboard::change(config_dir, |cards| wf::record(cards, id, j.step, p, now))?;
             log(config_dir, id, now, wf::LOG_KIND, &line);
@@ -297,19 +329,45 @@ fn run_check(
                 Outcome::Retry { .. } => CheckEnd::Retry,
                 Outcome::Blocked => CheckEnd::Blocked,
             };
-            (end, line)
+            (end, line, Some((out, reason)))
         }
     };
+    let pipeline = pipeline(config_dir, id)?;
+    let check_in = said.map(|(out, reason)| {
+        let step = j.name.clone();
+        let c = match out {
+            Outcome::Advanced { next } => CheckIn::Passed {
+                step,
+                next: pipeline.steps.get(next).map(|s| s.text.clone()),
+            },
+            Outcome::Finished => CheckIn::Passed { step, next: None },
+            Outcome::Retry { attempt, .. } => CheckIn::Failed {
+                step,
+                reason,
+                attempt,
+                max: pipeline.workflow.as_ref().map_or(0, |w| w.retry_max),
+            },
+            Outcome::Blocked => CheckIn::Blocked { step, reason },
+        };
+        let text = checkin::voiced(&c, Some(&voice(config_dir)));
+        if out == Outcome::Blocked {
+            post_blocked(config_dir, id, &j.title, &text, now);
+        }
+        text
+    });
     Ok(CheckView {
         end,
         message,
-        pipeline: pipeline(config_dir, id)?,
+        check_in,
+        pipeline,
     })
 }
 
 #[tauri::command]
-pub(crate) async fn workflow_templates() -> Result<Vec<TemplateView>, String> {
-    Ok(templates()
+pub(crate) async fn workflow_templates(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<Vec<TemplateView>, String> {
+    Ok(templates(&state.config_dir)
         .into_iter()
         .map(|t| TemplateView {
             steps: t.steps.iter().map(|s| s.name.clone()).collect(),

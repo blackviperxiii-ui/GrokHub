@@ -1435,6 +1435,8 @@ mod tests {
             "save_playbook",
             "duplicate_playbook",
             "reset_playbook",
+            "workflow_save",
+            "workflow_import",
             "get_plugins",
             "plugin_act",
             "install_plugin",

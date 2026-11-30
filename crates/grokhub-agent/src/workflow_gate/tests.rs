@@ -70,7 +70,7 @@ fn ctx<'a>(cwd: &'a Path, github: &'a dyn GithubCall, approved: bool) -> GateCtx
 #[test]
 fn every_builtin_passes_the_hard_class_lock() {
     let all = builtins();
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 6);
     for t in &all {
         assert_eq!(lock_check(t), Ok(()), "{}", t.id);
     }

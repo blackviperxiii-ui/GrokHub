@@ -751,6 +751,11 @@ export function initScript(theme = "ops-dark") {
         case "reset_playbook":
         case "delete_playbook":
           return fix.playbooks;
+        case "workflow_library":
+        case "workflow_save":
+        case "workflow_reset":
+        case "workflow_import":
+          return { rows: [], problems: [] };
         case "get_permissions":
         case "add_permission_rule":
         case "remove_permission_rule":

@@ -107,6 +107,7 @@ pub mod vstack_sync;
 pub mod web_origin;
 mod work;
 pub mod workflow_gate;
+pub mod workflow_store;
 mod ws_mode;
 pub mod xai_keychain;
 

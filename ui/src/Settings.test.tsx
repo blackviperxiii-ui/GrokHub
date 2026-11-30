@@ -46,6 +46,7 @@ vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
 vi.mock("./Personality", () => ({ Personality: () => <p>Personality panel</p> }));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
+vi.mock("./Workflows", () => ({ Workflows: () => <p>Workflows panel</p> }));
 vi.mock("./Interests", () => ({ Interests: () => <p>Interests panel</p> }));
 vi.mock("./PulseSources", () => ({ PulseSources: () => <p>Pulse sources panel</p> }));
 vi.mock("./PulseAuto", () => ({ PulseAuto: () => <p>Pulse fixes panel</p> }));
@@ -515,6 +516,7 @@ describe("Settings", () => {
 
     await openSection("Playbooks");
     expect(screen.getByText("Playbooks panel")).toBeInTheDocument();
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
     expect(screen.queryByText("Personality panel")).toBeNull();
 
     await openSection("Permissions");

@@ -57,7 +57,9 @@ fn every_builtin_parses() {
             "default",
             "code-change",
             "pc-driver-update",
-            "game-mod-install"
+            "game-mod-install",
+            "shader-cache-clear",
+            "app-update"
         ]
     );
     for text in BUILTIN {

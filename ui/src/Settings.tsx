@@ -45,6 +45,7 @@ import { SteamPulseSources } from "./SteamPulseSources";
 import { LocalModelsSource } from "./LocalModelsSource";
 import { Personality } from "./Personality";
 import { Playbooks } from "./Playbooks";
+import { Workflows } from "./Workflows";
 import { Learned } from "./Learned";
 import { Privacy } from "./Privacy";
 import {
@@ -311,7 +312,12 @@ export function Settings({
               />
             )}
             {section === "personality" && <Personality />}
-            {section === "playbooks" && <Playbooks />}
+            {section === "playbooks" && (
+              <>
+                <Playbooks />
+                <Workflows />
+              </>
+            )}
             {section === "permissions" && <Permissions />}
             {section === "privacy" && <Privacy />}
             {section === "privacy" && <Learned />}
