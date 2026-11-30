@@ -14073,7 +14073,13 @@ linter (or run the changed file) before you finish: a re-read or git status does
             shared_desktop: None,
         };
         let mut history = Vec::new();
-        let out = run_loop(&input, &mut history, "outline the docs page", None, &mut |_| {});
+        let out = run_loop(
+            &input,
+            &mut history,
+            "outline the docs page",
+            None,
+            &mut |_| {},
+        );
         assert_eq!(out.stop, StopReason::EndTurn);
         let seen = script.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
