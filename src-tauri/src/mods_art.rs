@@ -157,8 +157,12 @@ mod tests {
         let jpg = b"\xff\xd8\xff\xe0";
         let webp = b"RIFF\x00\x00\x00\x00WEBPVP8 ";
         assert!(data_url(png).unwrap().starts_with("data:image/png;base64,"));
-        assert!(data_url(jpg).unwrap().starts_with("data:image/jpeg;base64,"));
-        assert!(data_url(webp).unwrap().starts_with("data:image/webp;base64,"));
+        assert!(data_url(jpg)
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert!(data_url(webp)
+            .unwrap()
+            .starts_with("data:image/webp;base64,"));
         assert_eq!(data_url(b"<html>nope</html>"), None);
         assert_eq!(data_url(b""), None);
     }
@@ -174,7 +178,10 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(b"\xff\xd8\xff\xe0thumb".to_vec())
         });
-        assert!(first.as_deref().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(first
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Second lookup hits cache without invoking fetch again.
@@ -187,7 +194,9 @@ mod tests {
 
         // Fetch errors return None cleanly.
         assert_eq!(
-            icon_data_url(&dir, "https://cdn.modrinth.com/data/missing.png", |_| Err("404".into())),
+            icon_data_url(&dir, "https://cdn.modrinth.com/data/missing.png", |_| Err(
+                "404".into()
+            )),
             None
         );
     }
