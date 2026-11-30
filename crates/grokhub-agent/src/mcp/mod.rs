@@ -1892,7 +1892,9 @@ fn open_def(name: &str, def: &ServerDef, workspace: &Path) -> Result<(Conn, Vec<
             let (conn, tools) = match open(&headers) {
                 Err(err) if signed && http::is_unauthorized(&err) => {
                     if !has_auth_header(&headers) {
-                        return Err(format!("{err}. Sign in on its row under Native MCP"));
+                        return Err(format!(
+                            "{err}. Sign in or paste its token on its row under MCPs & Connectors"
+                        ));
                     }
                     // The token was refused: refresh once and try again.
                     let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
@@ -3388,7 +3390,8 @@ mod tests {
         );
         let err = restart("linear").unwrap_err();
         assert!(
-            err.contains("HTTP 401") && err.ends_with("Sign in on its row under Native MCP"),
+            err.contains("HTTP 401")
+                && err.ends_with("Sign in or paste its token on its row under MCPs & Connectors"),
             "{err}"
         );
 
@@ -3414,7 +3417,7 @@ mod tests {
         assert_eq!(state("linear"), Some(SignIn::SignedOut));
         assert!(restart("linear")
             .unwrap_err()
-            .ends_with("Sign in on its row under Native MCP"));
+            .ends_with("Sign in or paste its token on its row under MCPs & Connectors"));
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);
     }

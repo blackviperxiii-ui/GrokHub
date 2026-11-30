@@ -14,6 +14,7 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
+import { ConnectorKey } from "./ConnectorKey";
 import { Github } from "./Github";
 import { Hooks } from "./Hooks";
 import { PageShell } from "./LayoutPrimitives";
@@ -27,6 +28,8 @@ export const CONNECTORS_EMPTY = "No connectors yet. Add one from the catalog or 
 export const REMOTE_EMPTY = `No connectors yet. Add them in ${PRODUCT_NAME} on your computer.`;
 
 export const SIGN_IN_NOTE = "Needs a sign-in.";
+
+export const TOKEN_NOTE = "Needs a token. This server takes a pasted token, not a browser sign-in.";
 
 export const REMOTE_NOTE = `Add, sign in and switch connectors in ${PRODUCT_NAME} on your computer.`;
 
@@ -165,6 +168,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
             <div className="card-detail-line">{row.detail}</div>
             {row.account && <div className="card-status">{row.account}</div>}
             {row.needsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
+            {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
             {row.error && <div className="card-health">{row.error}</div>}
             {!remote && row.toolRows.length > 0 && (
               <ul className="connector-tools" aria-label={`${row.name} tools`}>
@@ -187,6 +191,20 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                   </li>
                 ))}
               </ul>
+            )}
+            {!remote && row.keyHint !== null && asking !== row.name && (
+              <ConnectorKey
+                server={row.name}
+                label={`${row.name} token`}
+                hint={row.keyHint || "Token"}
+                saveLabel="Save token"
+                disabled={busy !== null}
+                onChanged={(changed) => {
+                  setRows(changed.rows);
+                  ok(changed.status);
+                }}
+                onError={fail}
+              />
             )}
             {asking === row.name ? (
               <ConfirmRow
