@@ -541,6 +541,21 @@ printf 'const A: &str = include_str!("../../ui/src/paletteSynonyms.json");\n' >"
 commit_pr
 run_guard pass "the shell embedding a file under ui/ passes"
 
+fresh_pr
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../ui/src/paletteSynonyms.json"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding from ui/ through a computed path rustfmt split over lines fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../README.md"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "embedding Markdown through a computed path rustfmt split over lines fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(env!("OUT_DIR"), "/gui/strings.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard pass "a computed path with gui/ in it is not taken for ui/"
+
 REL_YML="$W/.github/workflows/release.yml"
 
 fresh_pr

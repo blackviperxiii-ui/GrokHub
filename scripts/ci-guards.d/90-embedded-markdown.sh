@@ -77,19 +77,36 @@ embedded_scan=$(git ls-files -z -- '*.rs' | xargs -0 awk '
       if (path !~ /\.md$/ && path !~ /^(docs|screenshots|research)\//) return
       if (path == "PRIVACY.md" || path ~ /^(crates|src-tauri)\/.*\.md$/ || path ~ /^docs\/(compass|eval)\//) print "ok " path
       else printf "bad %s:%d: %s\n", FILENAME, FNR, path
-    } else if (arg ~ /\.md"|(docs|screenshots|research)\// || (FILENAME ~ /^(crates|xtask)\// && arg ~ /(ui|changelog\.d)\//)) {
+    } else if (arg ~ /\.md"|(docs|screenshots|research)\// || (FILENAME ~ /^(crates|xtask)\// && arg ~ /[\/"](ui|changelog\.d)\//)) {
       printf "bad %s:%d: a computed path, write it as one plain string\n", FILENAME, FNR
     }
   }
+  # Open minus close parens. The text after `include_str!(` is whole once
+  # this goes below zero (the macro'"'"'s own closing paren).
+  function depth(s,    i, c, d) {
+    d = 0
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "(") d++
+      else if (c == ")") d--
+    }
+    return d
+  }
   FNR == 1 { pending = 0 }
   /^[[:space:]]*\/\// { next }
+  # rustfmt splits a long include over lines; gather it (at most 8) first.
+  pending {
+    buf = buf " " $0
+    if (depth(buf) < 0 || ++held >= 8) { pending = 0; check(buf) }
+    next
+  }
   {
     line = $0
-    if (pending) { pending = 0; check(line) }
     while (match(line, /include_(str|bytes)!\(/)) {
       line = substr(line, RSTART + RLENGTH)
-      if (line ~ /^[[:space:]]*$/) pending = 1
-      else check(line)
+      if (depth(line) < 0) { check(line); continue }
+      pending = 1; held = 0; buf = line
+      break
     }
   }
 ') || embedded_rc=$?
