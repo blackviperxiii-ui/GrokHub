@@ -3847,6 +3847,83 @@ export function resetPlaybook(id: string): Promise<PlaybookPage> {
   return invoke<PlaybookPage>("reset_playbook", { id });
 }
 
+/** A workflow's gate (grokhub_core::workflow::Gate). `{name}` in a text is a
+ * value the card fills in. */
+export type WorkflowGate =
+  | { kind: "command"; run: string; expect?: string; risky?: boolean; stays_up_s?: number }
+  | { kind: "file_exists"; path: string }
+  | { kind: "ci_green"; target: string }
+  | { kind: "screenshot_diff"; shot: string; reference: string; max_diff_pct: number }
+  | { kind: "reviewer"; ask: string; model?: string }
+  | { kind: "human"; ask: string };
+
+export interface WorkflowDefStep {
+  name: string;
+  done_when: string;
+  gate: WorkflowGate;
+}
+
+/** A workflow template, the same shape as its TOML file. */
+export interface WorkflowDef {
+  id: string;
+  name: string;
+  summary: string;
+  retry: { max: number; backoff_s: number };
+  /** Filled from the gates on save. */
+  vars: string[];
+  step: WorkflowDefStep[];
+}
+
+/** Settings → Playbooks → Workflows (src-tauri/src/workflow_library.rs). */
+export interface WorkflowLibraryRow {
+  template: WorkflowDef;
+  /** "edited": Reset puts the shipped one back. */
+  source: "shipped" | "edited" | "yours";
+}
+
+export interface WorkflowLibrary {
+  rows: WorkflowLibraryRow[];
+  /** Files of yours that could not be used. */
+  problems: string[];
+}
+
+export interface WorkflowGateCommand {
+  step: string;
+  run: string;
+  risky: boolean;
+}
+
+export interface WorkflowImportPreview {
+  template: WorkflowDef;
+  /** Every command a gate would run, shown before the yes. */
+  commands: WorkflowGateCommand[];
+}
+
+export function getWorkflowLibrary(): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_library");
+}
+
+export function saveWorkflow(template: WorkflowDef): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_save", { template });
+}
+
+export function resetWorkflow(id: string): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_reset", { id });
+}
+
+/** The path of the file saved in Downloads. */
+export function exportWorkflow(id: string): Promise<string> {
+  return invoke<string>("workflow_export", { id });
+}
+
+export function previewWorkflowImport(text: string): Promise<WorkflowImportPreview> {
+  return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
+}
+
+export function importWorkflow(text: string, approved: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text, approved });
+}
+
 /** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */
 export type LearnedStage =
   "watching" | "suggesting" | "acting" | "measuring" | "wrong" | "pinned";

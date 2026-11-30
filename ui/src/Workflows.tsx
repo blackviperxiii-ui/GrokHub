@@ -1,0 +1,503 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  exportWorkflow,
+  getWorkflowLibrary,
+  importWorkflow,
+  previewWorkflowImport,
+  resetWorkflow,
+  saveWorkflow,
+  type WorkflowDef,
+  type WorkflowDefStep,
+  type WorkflowGate,
+  type WorkflowImportPreview,
+  type WorkflowLibrary,
+  type WorkflowLibraryRow,
+} from "./api";
+import { PRODUCT_NAME } from "./brand";
+
+export const WORKFLOWS_NOTE =
+  "Workflows put checked steps on a Workboard card: a step is done only when its check passes. Build your own, edit a copy of a built-in one, or share one as a file.";
+export const WORKFLOW_EDITOR_NOTE =
+  `Saved as workflows/<id>.toml in ${PRODUCT_NAME}'s settings folder. Write {name} for a value you fill in when the workflow goes on a card. A command that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and a risky one asks you every run.`;
+export const IMPORT_YES = "I read every command this workflow runs and want to import it.";
+
+const SOURCE_LABEL: Record<WorkflowLibraryRow["source"], string> = {
+  shipped: "Built in",
+  edited: "Edited",
+  yours: "Yours",
+};
+
+type GateKind = WorkflowGate["kind"];
+
+const KIND_LABEL: Record<GateKind, string> = {
+  command: "Command passes",
+  file_exists: "File exists",
+  ci_green: "CI is green",
+  screenshot_diff: "Screenshot matches",
+  reviewer: "Second model reviews",
+  human: "You say OK",
+};
+
+const KINDS = Object.keys(KIND_LABEL) as GateKind[];
+
+function blankGate(kind: GateKind): WorkflowGate {
+  switch (kind) {
+    case "command":
+      return { kind, run: "", expect: "", risky: false, stays_up_s: 0 };
+    case "file_exists":
+      return { kind, path: "" };
+    case "ci_green":
+      return { kind, target: "" };
+    case "screenshot_diff":
+      return { kind, shot: "", reference: "", max_diff_pct: 2 };
+    case "reviewer":
+      return { kind, ask: "", model: "" };
+    case "human":
+      return { kind, ask: "" };
+  }
+}
+
+function blankStep(): WorkflowDefStep {
+  return { name: "", done_when: "", gate: blankGate("human") };
+}
+
+function blankWorkflow(): WorkflowDef {
+  return {
+    id: "",
+    name: "",
+    summary: "",
+    retry: { max: 3, backoff_s: 30 },
+    vars: [],
+    step: [blankStep()],
+  };
+}
+
+function move<T>(list: T[], from: number, to: number): T[] {
+  const next = [...list];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+function Field(props: { label: string; value: string; onChange: (v: string) => void; disabled?: boolean }) {
+  return (
+    <label className="field">
+      <span>{props.label}</span>
+      <input
+        type="text"
+        value={props.value}
+        disabled={props.disabled}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/** The fields one gate kind takes. */
+function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: WorkflowGate) => void }) {
+  switch (gate.kind) {
+    case "command":
+      return (
+        <>
+          <Field label="Command" value={gate.run} onChange={(run) => onChange({ ...gate, run })} />
+          <Field
+            label="Output must match (regex, optional)"
+            value={gate.expect ?? ""}
+            onChange={(expect) => onChange({ ...gate, expect })}
+          />
+          <label className="field">
+            <span>Still running after (seconds, 0 to wait for it to finish)</span>
+            <input
+              type="number"
+              min={0}
+              max={600}
+              value={gate.stays_up_s ?? 0}
+              onChange={(e) => onChange({ ...gate, stays_up_s: Number(e.target.value) })}
+            />
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={gate.risky ?? false}
+              onChange={(e) => onChange({ ...gate, risky: e.target.checked })}
+            />
+            Risky: ask me every time before it runs
+          </label>
+        </>
+      );
+    case "file_exists":
+      return <Field label="File path" value={gate.path} onChange={(path) => onChange({ ...gate, path })} />;
+    case "ci_green":
+      return (
+        <Field
+          label="Pull request or ref (owner/repo#123)"
+          value={gate.target}
+          onChange={(target) => onChange({ ...gate, target })}
+        />
+      );
+    case "screenshot_diff":
+      return (
+        <>
+          <Field label="Screenshot" value={gate.shot} onChange={(shot) => onChange({ ...gate, shot })} />
+          <Field label="Reference" value={gate.reference} onChange={(reference) => onChange({ ...gate, reference })} />
+          <label className="field">
+            <span>Most pixels that may differ (%)</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={gate.max_diff_pct}
+              onChange={(e) => onChange({ ...gate, max_diff_pct: Number(e.target.value) })}
+            />
+          </label>
+        </>
+      );
+    case "reviewer":
+      return (
+        <>
+          <Field label="What the reviewer checks" value={gate.ask} onChange={(ask) => onChange({ ...gate, ask })} />
+          <Field label="Model (optional)" value={gate.model ?? ""} onChange={(model) => onChange({ ...gate, model })} />
+        </>
+      );
+    case "human":
+      return <Field label="What you are asked" value={gate.ask} onChange={(ask) => onChange({ ...gate, ask })} />;
+  }
+}
+
+function Editor(props: {
+  draft: WorkflowDef;
+  isNew: boolean;
+  busy: boolean;
+  error: string | null;
+  onChange: (d: WorkflowDef) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  const { draft, onChange } = props;
+  const steps = draft.step;
+  const setStep = (i: number, s: WorkflowDefStep) => onChange({ ...draft, step: steps.map((x, j) => (j === i ? s : x)) });
+  const title = props.isNew ? "New workflow" : `Edit ${draft.name}`;
+  return (
+    <form
+      className="card workflow-editor"
+      aria-label={title}
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        props.onSave();
+      }}
+    >
+      <div className="card-title">{title}</div>
+      <p className="note">{WORKFLOW_EDITOR_NOTE}</p>
+      <Field label="Id" value={draft.id} disabled={!props.isNew} onChange={(id) => onChange({ ...draft, id })} />
+      <Field label="Name" value={draft.name} onChange={(name) => onChange({ ...draft, name })} />
+      <Field label="Summary" value={draft.summary} onChange={(summary) => onChange({ ...draft, summary })} />
+      <label className="field">
+        <span>Failed checks before the card is Blocked</span>
+        <input
+          type="number"
+          min={1}
+          max={10}
+          value={draft.retry.max}
+          onChange={(e) => onChange({ ...draft, retry: { ...draft.retry, max: Number(e.target.value) } })}
+        />
+      </label>
+      <ol className="workflow-steps" aria-label="Steps">
+        {steps.map((s, i) => (
+          <li key={i} aria-label={`Step ${i + 1}`}>
+            <Field label="Step name" value={s.name} onChange={(name) => setStep(i, { ...s, name })} />
+            <Field label="Done when" value={s.done_when} onChange={(done_when) => setStep(i, { ...s, done_when })} />
+            <label className="field">
+              <span>Check</span>
+              <select
+                value={s.gate.kind}
+                onChange={(e) => setStep(i, { ...s, gate: blankGate(e.target.value as GateKind) })}
+              >
+                {KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {KIND_LABEL[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <GateFields gate={s.gate} onChange={(gate) => setStep(i, { ...s, gate })} />
+            <div className="card-buttons">
+              <button
+                type="button"
+                className="quiet"
+                disabled={i === 0}
+                onClick={() => onChange({ ...draft, step: move(steps, i, i - 1) })}
+              >
+                Move up
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={i === steps.length - 1}
+                onClick={() => onChange({ ...draft, step: move(steps, i, i + 1) })}
+              >
+                Move down
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={steps.length === 1}
+                onClick={() => onChange({ ...draft, step: steps.filter((_, j) => j !== i) })}
+              >
+                Remove step
+              </button>
+            </div>
+          </li>
+        ))}
+      </ol>
+      <button type="button" className="quiet" onClick={() => onChange({ ...draft, step: [...steps, blankStep()] })}>
+        Add step
+      </button>
+      {props.error && <p className="note warn">{props.error}</p>}
+      <div className="card-buttons">
+        <button type="submit" disabled={props.busy}>
+          Save
+        </button>
+        <button type="button" className="quiet" onClick={props.onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, name: string) => void }) {
+  const [text, setText] = useState("");
+  const [preview, setPreview] = useState<WorkflowImportPreview | null>(null);
+  const [yes, setYes] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function check() {
+    setError(null);
+    setYes(false);
+    try {
+      setPreview(await previewWorkflowImport(text));
+    } catch (err) {
+      setPreview(null);
+      setError(String(err));
+    }
+  }
+
+  async function bring() {
+    if (!preview) return;
+    try {
+      const page = await importWorkflow(text, yes);
+      props.onImported(page, preview.template.name);
+      setText("");
+      setPreview(null);
+      setYes(false);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  const needsYes = (preview?.commands.length ?? 0) > 0;
+  return (
+    <section className="card workflow-import" aria-label="Import a workflow">
+      <div className="card-title">Import a workflow</div>
+      <textarea
+        aria-label="Shared workflow file"
+        className="code"
+        rows={6}
+        spellCheck={false}
+        placeholder="Paste a .workflow.toml file here"
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+          setPreview(null);
+          setYes(false);
+        }}
+      />
+      <input
+        type="file"
+        accept=".toml"
+        aria-label="Open a workflow file"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          void file.text().then((t) => {
+            setText(t);
+            setPreview(null);
+            setYes(false);
+          });
+        }}
+      />
+      <div className="card-buttons">
+        <button type="button" className="quiet" disabled={!text.trim() || props.busy} onClick={() => void check()}>
+          Check file
+        </button>
+      </div>
+      {preview && (
+        <div aria-label="What it runs">
+          <p className="card-detail-line">
+            {preview.template.name}: {preview.template.summary} ({preview.template.step.length} steps)
+          </p>
+          {needsYes ? (
+            <ul className="rows" aria-label="Commands it runs">
+              {preview.commands.map((c, i) => (
+                <li key={i}>
+                  <strong>{c.step}</strong>: <code>{c.run}</code>
+                  {c.risky && " (risky: asks you every run)"}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="note">It runs no commands.</p>
+          )}
+          {needsYes && (
+            <label className="check">
+              <input type="checkbox" checked={yes} onChange={(e) => setYes(e.target.checked)} />
+              {IMPORT_YES}
+            </label>
+          )}
+          <div className="card-buttons">
+            <button type="button" disabled={props.busy || (needsYes && !yes)} onClick={() => void bring()}>
+              Import
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p className="note warn">{error}</p>}
+    </section>
+  );
+}
+
+/** Settings → Playbooks → Workflows: the built-in ones with yours on top,
+ * a step editor, and sharing as one file. */
+export function Workflows() {
+  const [page, setPage] = useState<WorkflowLibrary | null>(null);
+  const [draft, setDraft] = useState<{ def: WorkflowDef; isNew: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    getWorkflowLibrary().then(setPage, (err) => setNote(String(err)));
+  }, []);
+
+  async function act(run: () => Promise<void>) {
+    setBusy(true);
+    try {
+      await run();
+    } catch (err) {
+      setNote(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function save() {
+    if (!draft || busy) return;
+    setBusy(true);
+    try {
+      setPage(await saveWorkflow(draft.def));
+      setNote(`Saved workflow ${draft.def.name}.`);
+      setDraft(null);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="workflows" role="group" aria-label="Workflows">
+      <p className="note">{WORKFLOWS_NOTE}</p>
+      {note && (
+        <p className="note" role="status">
+          {note}
+        </p>
+      )}
+      {draft ? (
+        <Editor
+          draft={draft.def}
+          isNew={draft.isNew}
+          busy={busy}
+          error={error}
+          onChange={(def) => setDraft({ ...draft, def })}
+          onSave={() => void save()}
+          onCancel={() => setDraft(null)}
+        />
+      ) : (
+        <div className="card-buttons">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setDraft({ def: blankWorkflow(), isNew: true });
+            }}
+          >
+            New workflow
+          </button>
+        </div>
+      )}
+      {page?.problems.map((problem) => (
+        <p key={problem} className="note warn">
+          Skipped {problem}
+        </p>
+      ))}
+      {page === null && !note && <p className="empty">Loading workflows…</p>}
+      {page && (
+        <ul className="rows" aria-label="All workflows">
+          {page.rows.map(({ template: t, source }) => (
+            <li key={t.id} className="card" aria-label={t.name}>
+              <div className="card-status">{SOURCE_LABEL[source]}</div>
+              <div className="card-title">{t.name}</div>
+              <p className="card-detail-line">{t.summary}</p>
+              <p className="card-detail-line">
+                {t.step.length} steps · Blocked after {t.retry.max} failed checks
+              </p>
+              <div className="card-buttons">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => {
+                    setError(null);
+                    setDraft({ def: JSON.parse(JSON.stringify(t)) as WorkflowDef, isNew: false });
+                  }}
+                >
+                  {source === "shipped" ? "View / Edit" : "Edit"}
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => void act(async () => setNote(`Saved ${await exportWorkflow(t.id)}.`))}
+                >
+                  Export
+                </button>
+                {source !== "shipped" && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() =>
+                      void act(async () => {
+                        setPage(await resetWorkflow(t.id));
+                        setNote(source === "yours" ? `Removed ${t.name}.` : `${t.name} is back to the built-in one.`);
+                      })
+                    }
+                  >
+                    {source === "yours" ? "Remove" : "Reset"}
+                  </button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Importer
+        busy={busy}
+        onImported={(next, name) => {
+          setPage(next);
+          setNote(`Imported workflow ${name}.`);
+        }}
+      />
+    </div>
+  );
+}

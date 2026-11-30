@@ -204,6 +204,7 @@ pub mod wake_word;
 pub mod web_chats;
 pub mod workboard;
 pub mod workflow;
+pub mod workflow_library;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10439,6 +10440,12 @@ pub fn run() {
             workflow::workflow_advance,
             workflow::workflow_run_gate,
             workflow::workflow_pipeline,
+            workflow_library::workflow_library,
+            workflow_library::workflow_save,
+            workflow_library::workflow_reset,
+            workflow_library::workflow_export,
+            workflow_library::workflow_import_preview,
+            workflow_library::workflow_import,
             know_me::know_me_wipe,
             get_pulse,
             pulse_act,
