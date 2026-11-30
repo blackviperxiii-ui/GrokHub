@@ -16,7 +16,7 @@ import { VoiceRouteSettings } from "./VoiceRouteSettings";
 describe("VoiceRouteSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    api.getVoiceRoute.mockResolvedValue({ mode: "auto" });
+    api.getVoiceRoute.mockResolvedValue({ mode: "auto", redactPii: false });
     api.setVoiceRoute.mockImplementation(async (cfg) => cfg);
   });
 
@@ -26,11 +26,30 @@ describe("VoiceRouteSettings", () => {
     expect(within(group).getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
 
     await userEvent.click(within(group).getByRole("button", { name: "Local only" }));
-    expect(api.setVoiceRoute).toHaveBeenCalledWith({ mode: "local_only" });
+    expect(api.setVoiceRoute).toHaveBeenCalledWith({ mode: "local_only", redactPii: false });
     expect(within(group).getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "true");
     expect(
       screen.getByText("Local only keeps speech to text, replies, and spoken voice on this computer."),
     ).toBeInTheDocument();
+  });
+
+  it("shows the saved Redact PII in dictation switch and saves a flip with the mode kept", async () => {
+    api.getVoiceRoute.mockResolvedValue({ mode: "local_only", redactPii: true });
+    render(<VoiceRouteSettings />);
+    const sw = await screen.findByRole("switch", { name: "Redact PII in dictation" });
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    expect(
+      screen.getByText(
+        "Off until you turn it on. Push to talk and voice mode ask xAI speech to text to replace names, contact details, card numbers and bank numbers with tags such as [NAME_1]. Speech heard on this computer is not masked.",
+      ),
+    ).toBeVisible();
+
+    await userEvent.click(sw);
+    expect(api.setVoiceRoute).toHaveBeenCalledWith({ mode: "local_only", redactPii: false });
+    expect(screen.getByRole("switch", { name: "Redact PII in dictation" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
   });
 
   it("offers no per-stage source or model picker", async () => {

@@ -196,6 +196,18 @@ describe("Meetings", () => {
     expect(screen.getByText("No action items.")).toBeInTheDocument();
   });
 
+  it("says the transcript switch masks meeting lines only, not speech to text", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage());
+    render(<Meetings />);
+    expect(await screen.findByRole("switch", { name: "Redact PII in transcripts" })).toBeVisible();
+    expect(
+      screen.getByText(
+        "Off by default. When on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/speech-to-text|speech to text/i)).toBeNull();
+  });
+
   it("sends setRedactPii when the transcript toggle is flipped", async () => {
     api.getMeetings.mockResolvedValue(emptyPage());
     api.meetingsAct.mockResolvedValueOnce(
