@@ -25,12 +25,12 @@ const MAX_LOCATIONS: usize = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WARMUP_WINDOW: Duration = Duration::from_secs(20);
 /// How long an empty `publishDiagnostics` must stand, with no newer publish for
-/// the file, before it counts as the answer: some servers publish a quick syntax
-/// pass before the type check (typescript-language-server does).
+/// the file, before a warm server's empty list counts as the answer: some
+/// servers publish a quick syntax pass before the type check
+/// (typescript-language-server does). Inside the [`WARMUP_WINDOW`] only a
+/// non-empty publish ends the wait early, since a cold server's first check
+/// (cargo check, tsserver's first pass) can land seconds after its empty pass.
 const EMPTY_PUBLISH_SETTLE: Duration = Duration::from_secs(1);
-/// [`EMPTY_PUBLISH_SETTLE`] inside the [`WARMUP_WINDOW`], where a cold server's
-/// first type check is the slow one.
-const EMPTY_PUBLISH_SETTLE_COLD: Duration = Duration::from_secs(3);
 
 pub fn schema() -> Value {
     json!({
@@ -253,7 +253,13 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String>
 }
 
 impl LspClient {
-    fn spawn(bin: &Path, args: &[&str], workspace: &Path) -> Result<Arc<Self>, String> {
+    /// `started_at` is when the server counts as started for the [`WARMUP_WINDOW`].
+    fn spawn(
+        bin: &Path,
+        args: &[&str],
+        workspace: &Path,
+        started_at: Instant,
+    ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .current_dir(workspace)
@@ -283,7 +289,7 @@ impl LspClient {
             stdin: Mutex::new(stdin),
             state: SharedState::new(),
             opened: Mutex::new(HashMap::new()),
-            started_at: Instant::now(),
+            started_at,
         });
 
         let weak = Arc::downgrade(&client);
@@ -770,7 +776,7 @@ fn get_or_spawn(
         }
     }
     let arg_refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
-    let client = LspClient::spawn(bin, &arg_refs, workspace)?;
+    let client = LspClient::spawn(bin, &arg_refs, workspace, Instant::now())?;
     let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
     map.insert(key, Arc::clone(&client));
     Ok(client)
@@ -947,17 +953,15 @@ pub(crate) fn run_with_resolver(
                 .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
             if items.is_empty() {
-                let settle = if client.started_at.elapsed() < WARMUP_WINDOW {
-                    EMPTY_PUBLISH_SETTLE_COLD
-                } else {
-                    EMPTY_PUBLISH_SETTLE
-                };
+                let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
                 let deadline = Instant::now() + Duration::from_secs(12);
                 loop {
                     {
                         let inner = client.state.inner.lock().unwrap();
                         if let Some((published_at, published)) = inner.diagnostics.get(&uri_key) {
-                            if !published.is_empty() || published_at.elapsed() >= settle {
+                            if !published.is_empty()
+                                || (warm && published_at.elapsed() >= EMPTY_PUBLISH_SETTLE)
+                            {
                                 items = published.clone();
                                 break;
                             }
@@ -1078,9 +1082,10 @@ pub(crate) mod tests {
     /// A stand-in push-only language server. It appends its pid to the file named
     /// by its first argument when it starts, answers `initialize`, `hover`,
     /// `definition` and `shutdown`, and refuses pull diagnostics. 0.3 s after each
-    /// open or change it publishes the file's diagnostics: one error for text
-    /// containing `not_an_int`, none otherwise. With a `syntax-pass` argument it
-    /// also publishes an empty syntax pass at once, as typescript-language-server
+    /// open or change (4 s with a `slow-check` argument, like a first cargo check)
+    /// it publishes the file's diagnostics: one error for text containing
+    /// `not_an_int`, none otherwise. With a `syntax-pass` argument it also
+    /// publishes an empty syntax pass at once, as typescript-language-server
     /// does. Like real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
     const STUB_SERVER: &str = r#"import json, os, sys, threading
 from urllib.parse import quote, unquote, urlparse
@@ -1088,6 +1093,7 @@ from urllib.parse import quote, unquote, urlparse
 with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
 syntax_pass = "syntax-pass" in sys.argv[2:]
+check_delay = 4.0 if "slow-check" in sys.argv[2:] else 0.3
 out_lock = threading.Lock()
 
 def read_msg():
@@ -1127,7 +1133,7 @@ def publish(uri, text):
             "severity": 1,
             "message": "mismatched types: expected `i32`, found `&str`",
         })
-    threading.Timer(0.3, send, args=(publication(uri, diagnostics),)).start()
+    threading.Timer(check_delay, send, args=(publication(uri, diagnostics),)).start()
 
 while True:
     msg = read_msg()
@@ -1241,6 +1247,21 @@ while True:
             .any(|key| key.session == session)
     }
 
+    /// Starts the stub for `session` as a server that has run past the
+    /// [`WARMUP_WINDOW`].
+    fn start_warm(stub: &StubServer, session: &str, flags: &[&str]) {
+        let (bin, args) = stub.resolver_with(flags)(ServerKind::Rust).unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started_at = Instant::now().checked_sub(WARMUP_WINDOW).unwrap();
+        let client = LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
+        let key = PoolKey {
+            session: session.to_string(),
+            workspace: strip_verbatim(&stub.workspace),
+            kind: ServerKind::Rust,
+        };
+        pool().lock().unwrap().insert(key, client);
+    }
+
     #[test]
     fn untrusted_folder_starts_no_language_server_until_trusted() {
         let Some(stub) = StubServer::new("trust", "ws") else {
@@ -1335,6 +1356,7 @@ while True:
         };
         crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
         let session = format!("lsp-clean-{}", std::process::id());
+        start_warm(&stub, &session, &[]);
         let diagnostics = json!({ "operation": "diagnostics", "path": "src/lib.rs" });
         let ask = || {
             let started = Instant::now();
@@ -1375,6 +1397,24 @@ while True:
             Some(&session),
             &json!({ "operation": "diagnostics", "path": "src/lib.rs" }),
             &stub.resolver_with(&["syntax-pass"]),
+        );
+        shutdown_session(&session);
+        assert_eq!(out.text, BROKEN_LIB_ERROR);
+    }
+
+    #[test]
+    fn a_cold_server_reports_an_error_published_seconds_after_an_empty_pass() {
+        let Some(stub) = StubServer::new("slow", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let session = format!("lsp-slow-{}", std::process::id());
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "diagnostics", "path": "src/lib.rs" }),
+            &stub.resolver_with(&["syntax-pass", "slow-check"]),
         );
         shutdown_session(&session);
         assert_eq!(out.text, BROKEN_LIB_ERROR);
