@@ -747,6 +747,53 @@ mod tests {
         );
     }
 
+    /// No heal action is allowed to change approvals, permission rules, or
+    /// safety guards. The settings playbook may only reset a corrupt file.
+    #[test]
+    fn no_heal_action_targets_approvals_permissions_or_guards() {
+        let all = [
+            HealAction::RestartLocalModel,
+            HealAction::UnloadLocalModel,
+            HealAction::ResumeDownload,
+            HealAction::MarkUrlDead,
+            HealAction::ReconnectMcp,
+            HealAction::DisableMcp,
+            HealAction::FallBackModel,
+            HealAction::ReloadUiPane,
+            HealAction::ResetCorruptSettings,
+        ];
+        for action in all {
+            let label = action.label().to_ascii_lowercase();
+            assert!(
+                !label.contains("approval")
+                    && !label.contains("permission")
+                    && !label.contains("guard")
+                    && !label.contains("always"),
+                "heal must not target safety settings: {label}"
+            );
+        }
+        for category in [
+            ErrorCategory::Panic,
+            ErrorCategory::Tauri,
+            ErrorCategory::Ui,
+            ErrorCategory::LocalModel,
+            ErrorCategory::Download,
+            ErrorCategory::Mcp,
+            ErrorCategory::Routing,
+            ErrorCategory::Tool,
+            ErrorCategory::Settings,
+            ErrorCategory::Other,
+        ] {
+            for action in playbook(category) {
+                if category == ErrorCategory::Settings {
+                    assert_eq!(*action, HealAction::ResetCorruptSettings);
+                } else {
+                    assert_ne!(*action, HealAction::ResetCorruptSettings);
+                }
+            }
+        }
+    }
+
     #[test]
     fn panic_category_needs_dev_with_no_side_effects() {
         let mut fake = FakeHeal {
