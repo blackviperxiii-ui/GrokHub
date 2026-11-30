@@ -523,11 +523,45 @@ pub fn path_to_uri(path: &Path) -> String {
     if !s.starts_with('/') {
         s = format!("/{s}");
     }
-    format!("file://{s}")
+    format!("file://{}", percent_encode_path(&s))
+}
+
+/// Percent-encodes a `/`-separated path for a `file://` URI, keeping RFC 3986
+/// unreserved characters, `/` and `:` (as in a `C:` drive).
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes; a `%` without two hex digits after it stays as is.
+fn percent_decode(text: &str) -> String {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn canonical_uri_key(uri: &str) -> String {
-    let decoded = uri.replace("%3A", ":").replace("%3a", ":");
+    let decoded = percent_decode(uri);
     if cfg!(windows) {
         decoded.to_ascii_lowercase()
     } else {
@@ -536,12 +570,11 @@ fn canonical_uri_key(uri: &str) -> String {
 }
 
 fn uri_to_display(workspace: &Path, uri: &str) -> String {
-    let trimmed = uri
-        .strip_prefix("file:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri)
-        .replace("%3A", ":")
-        .replace("%3a", ":");
+    let trimmed = percent_decode(
+        uri.strip_prefix("file:///")
+            .or_else(|| uri.strip_prefix("file://"))
+            .unwrap_or(uri),
+    );
     let path = if (cfg!(windows) && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
         || !uri.starts_with("file:///")
     {
@@ -1021,9 +1054,13 @@ mod tests {
         })
     }
 
-    /// A stand-in language server: appends its pid to the file named by its first
-    /// argument when it starts, and answers `initialize`, `hover` and `shutdown`.
+    /// A stand-in push-only language server. It appends its pid to the file named
+    /// by its first argument when it starts, answers `initialize`, `hover`,
+    /// `definition` and `shutdown`, refuses pull diagnostics, and on open or change
+    /// publishes one error for text containing `not_an_int` (none otherwise). Like
+    /// real servers it sends file URIs back re-encoded (`%20`, `C%3A`).
     const STUB_SERVER: &str = r#"import json, os, sys
+from urllib.parse import quote, unquote, urlparse
 
 with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
@@ -1047,20 +1084,46 @@ def send(obj):
     sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
     sys.stdout.buffer.flush()
 
+def server_uri(uri):
+    return "file://" + quote(unquote(urlparse(uri).path))
+
+def publish(uri, text):
+    diagnostics = []
+    if "not_an_int" in text:
+        diagnostics.append({
+            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
+            "severity": 1,
+            "message": "mismatched types: expected `i32`, found `&str`",
+        })
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": {"uri": server_uri(uri), "diagnostics": diagnostics}})
+
 while True:
     msg = read_msg()
     if msg is None or msg.get("method") == "exit":
         break
     method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "textDocument/didOpen":
+        publish(params["textDocument"]["uri"], params["textDocument"]["text"])
+    elif method == "textDocument/didChange":
+        publish(params["textDocument"]["uri"], params["contentChanges"][-1]["text"])
     if "id" not in msg:
         continue
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": None}
     if method == "initialize":
-        result = {"capabilities": {"hoverProvider": True}}
+        reply["result"] = {"capabilities": {"hoverProvider": True, "definitionProvider": True}}
     elif method == "textDocument/hover":
-        result = {"contents": "stub hover"}
-    else:
-        result = None
-    send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        reply["result"] = {"contents": "stub hover"}
+    elif method == "textDocument/definition":
+        reply["result"] = [{
+            "uri": server_uri(params["textDocument"]["uri"]),
+            "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 20}},
+        }]
+    elif method == "textDocument/diagnostic":
+        del reply["result"]
+        reply["error"] = {"code": -32601, "message": "unhandled method"}
+    send(reply)
 "#;
 
     /// A workspace with `src/lib.rs`, its own config folder (pinned for this
@@ -1188,6 +1251,53 @@ while True:
         shutdown_session(&other_chat);
         assert_eq!(stub.starts(), 3);
         assert_eq!(exited, [true, true, false]);
+    }
+
+    #[test]
+    fn workspace_path_with_space_keeps_diagnostics_and_relative_locations() {
+        let Some(stub) = StubServer::new("uri", "lsp space é") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        fs::write(
+            stub.workspace.join("src/lib.rs"),
+            "pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n",
+        )
+        .unwrap();
+        let session = format!("lsp-uri-{}", std::process::id());
+        let ask = |args: Value| {
+            run_with_resolver(&stub.workspace, Some(&session), &args, &stub.resolver()).text
+        };
+        let definition = ask(json!({
+            "operation": "definition", "path": "src/lib.rs", "line": 1, "column": 8
+        }));
+        let diagnostics = ask(json!({ "operation": "diagnostics", "path": "src/lib.rs" }));
+        shutdown_session(&session);
+
+        assert_eq!(definition, "src/lib.rs:1:8");
+        assert_eq!(
+            diagnostics,
+            "src/lib.rs:2:5 [error] mismatched types: expected `i32`, found `&str`"
+        );
+        assert!(path_to_uri(&stub.workspace.join("src/lib.rs"))
+            .ends_with("/lsp%20space%20%C3%A9/src/lib.rs"));
+    }
+
+    #[test]
+    fn file_uri_escapes_encode_and_decode_literally() {
+        assert_eq!(
+            percent_encode_path("/C:/Users/user/My Projects/é.rs"),
+            "/C:/Users/user/My%20Projects/%C3%A9.rs"
+        );
+        assert_eq!(
+            canonical_uri_key("file:///C%3A/Users/user/My%20Projects/%C3%A9.rs"),
+            if cfg!(windows) {
+                "file:///c:/users/user/my projects/é.rs"
+            } else {
+                "file:///C:/Users/user/My Projects/é.rs"
+            }
+        );
+        assert_eq!(percent_decode("100% %zz %+1 %2"), "100% %zz %+1 %2");
     }
 
     #[test]
