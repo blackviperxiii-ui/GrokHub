@@ -84,7 +84,7 @@ export function CodeReviewPanel({
       ) : (
         <ul className="code-review-list">
           {shown.map((item, index) => (
-            <FindingCard key={`${item.file}:${item.lineStart}:${index}`} item={item} onJump={onJump} />
+            <FindingCard key={`${item.file}:${item.lineStart ?? ""}:${index}`} item={item} onJump={onJump} />
           ))}
         </ul>
       )}
@@ -115,7 +115,7 @@ function FindingCard({
   item: ReviewFinding;
   onJump: (file: string, line: number) => void;
 }) {
-  const place = `${item.file}:${item.lineStart}`;
+  const place = item.lineStart === undefined ? item.file : `${item.file}:${item.lineStart}`;
   return (
     <li className="card code-review-finding">
       <div className="code-review-finding-top">
@@ -126,13 +126,13 @@ function FindingCard({
         <button
           type="button"
           className="quiet code-review-place"
-          onClick={() => onJump(item.file, item.lineStart)}
+          onClick={() => onJump(item.file, item.lineStart ?? 1)}
         >
           {place}
         </button>
-      ) : (
+      ) : place ? (
         <span className="note">{place}</span>
-      )}
+      ) : null}
       <p>{item.body}</p>
       {item.recommendation ? <p className="note">{item.recommendation}</p> : null}
       {item.nextSteps.length > 0 ? (

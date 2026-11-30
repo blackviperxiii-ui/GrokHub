@@ -54,7 +54,8 @@ export function usesCrlf(text: string): boolean {
 }
 
 /** The Code tab's editor: a folder list of the project and one open file.
- * `refresh` is a counter: a new value lists the open folder again. */
+ * `refresh` is a counter: a new value lists the open folder again. `jump`: a
+ * new `n` opens `path` at `line` and says so, or shows why it could not. */
 export default function CodeEditor({
   refresh = 0,
   jump = null,
@@ -193,8 +194,9 @@ export default function CodeEditor({
     setDirty(false);
   }, []);
 
-  /** `discard` is true when the person chose to throw the open file's edits away. */
-  async function open(file: string, discard = false) {
+  /** `discard` is true when the person chose to throw the open file's edits
+   * away. True when the file is now on screen. */
+  async function open(file: string, discard = false): Promise<boolean> {
     setPending(null);
     setNote(null);
     const pick = ++picked.current;
@@ -202,17 +204,19 @@ export default function CodeEditor({
       const got = await codeFileRead(file);
       const language = await languageFor(got.path).catch(() => []);
       // A newer pick was made while this one was on its way.
-      if (pick !== picked.current) return;
+      if (pick !== picked.current) return false;
       // Edits typed while it was on its way are not thrown away unasked.
       const now = docText();
       if (!discard && now !== null && now !== saved.current) {
         setUnasked(true);
         setPending(file);
-        return;
+        return false;
       }
       show(got, language);
+      return true;
     } catch (err) {
       if (pick === picked.current) setNote(String(err));
+      return false;
     }
   }
 
@@ -242,8 +246,9 @@ export default function CodeEditor({
     jumped.current = jump.n;
     const target = jump;
     void (async () => {
-      if (pathRef.current !== target.path) await openRef.current(target.path);
+      if (pathRef.current !== target.path && !(await openRef.current(target.path))) return;
       revealLine(target.line);
+      setNote(`Opened ${target.path} at line ${target.line}.`);
     })();
   }, [jump]);
 
