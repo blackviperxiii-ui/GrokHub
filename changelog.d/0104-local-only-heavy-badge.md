@@ -1,0 +1,1 @@
+- Local models only runs a heavy skill on the strongest installed local that fits memory instead of blocking under the 30B bar; the model badge shows the name (with an under-bar marker when below 30B) instead of an "Answered by" routing line.

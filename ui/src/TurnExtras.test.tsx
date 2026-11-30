@@ -52,22 +52,40 @@ const EVIDENCE: EvidenceEvent = {
 };
 
 describe("ModelLine", () => {
-  it("says which model answered, with the tier a chat asked for in red", () => {
-    const { container } = render(
-      <ModelLine text="Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer." />,
+  it("renders a badge with the model name and no Answered by sentence", () => {
+    const { container } = render(<ModelLine text="Qwen3-Coder 30B" />);
+    const badge = container.querySelector('[data-role="model-badge"]');
+    expect(badge).toHaveTextContent("Qwen3-Coder 30B");
+    expect(badge).toHaveClass("badge", "model-badge");
+    expect(container.querySelector('[data-role="model-line"]')?.textContent).not.toMatch(
+      /Answered by/,
     );
-    const line = container.querySelector('[data-role="model-line"]');
-    expect(line).toHaveTextContent(
-      "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
-    );
-    expect(line).toHaveClass("note", "model-line");
-    expect(line?.querySelector(".model-tier")?.textContent).toBe("Speed");
+    expect(badge?.getAttribute("data-under-bar")).toBeNull();
   });
 
-  it("marks no tier when the line names none", () => {
-    const { container } = render(<ModelLine text="Answered by Gemma 4 E4B, your pick." />);
-    expect(container.querySelector('[data-role="model-line"]')).toHaveTextContent("Answered by Gemma 4 E4B, your pick.");
-    expect(container.querySelector(".model-tier")).toBeNull();
+  it("marks under-bar only when underBar is true", () => {
+    const { container, rerender } = render(<ModelLine text="Qwen3-Coder 14B" underBar />);
+    expect(container.querySelector('[data-role="model-badge"]')).toHaveAttribute(
+      "data-under-bar",
+      "true",
+    );
+    rerender(<ModelLine text="Qwen3-Coder 30B" underBar={false} />);
+    expect(
+      container.querySelector('[data-role="model-badge"]')?.getAttribute("data-under-bar"),
+    ).toBeNull();
+  });
+
+  it("keeps non-routing warnings beside the badge", () => {
+    const { container } = render(
+      <ModelLine
+        text="Gemma 4 E2B"
+        warning="The picture wasn't read: the model that answered on this computer can't see pictures."
+      />,
+    );
+    expect(container.querySelector('[data-role="model-badge"]')).toHaveTextContent("Gemma 4 E2B");
+    expect(container.querySelector('[data-role="model-warning"]')).toHaveTextContent(
+      "The picture wasn't read: the model that answered on this computer can't see pictures.",
+    );
   });
 });
 

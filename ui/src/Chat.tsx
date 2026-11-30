@@ -1060,7 +1060,9 @@ function LogItem({
     case "evidence":
       return <EvidenceCard event={item} />;
     case "modelLine":
-      return <ModelLine text={item.text} />;
+      return (
+        <ModelLine text={item.text} underBar={item.underBar} warning={item.warning} />
+      );
     case "slash":
       return (
         <div className="card notice slash-notice" role="status" aria-label={`${item.command} result`}>

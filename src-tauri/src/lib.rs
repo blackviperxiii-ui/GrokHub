@@ -1447,11 +1447,14 @@ async fn chat_turn(
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
         // Heavy skills without "Run locally anyway" never silently stand in a
         // weaker local model for low memory / power / battery / a game.
-        let allow_weak_local = matches!(
-            grokhub_agent::code_panel::peek_heavy_override(&conversation_id),
-            Some(grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway)
-        );
+        // Order 0.104: Local models only treats a heavy skill as LocalAnyway
+        // so the no-downgrade guard does not arm and a smaller local may run.
         let code_local = coding && grokhub_agent::code_panel::session_local_only(&conversation_id);
+        let allow_weak_local = code_local
+            || matches!(
+                grokhub_agent::code_panel::peek_heavy_override(&conversation_id),
+                Some(grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway)
+            );
         let _coding_only =
             code_local.then(|| grokhub_agent::route::local_swap::CodingOnlyGuard::arm(true));
         let _heavy_no_downgrade = (code_local

@@ -1084,7 +1084,7 @@ fn a_performance_ask_whose_pair_does_not_fit_stays_on_the_pick_and_says_so() {
     );
     assert_eq!(
         super::super::local_live::chat_line("Gemma 4 E4B", true, None, ask),
-        "Answered by Gemma 4 E4B with its draft, your pick; no bigger model fits for Performance right now."
+        "Gemma 4 E4B"
     );
     // Without its drafter on disk the 12B loads alone.
     assert_eq!(
@@ -1385,7 +1385,7 @@ fn a_performance_ask_on_a_low_battery_loads_nothing_bigger_even_with_no_smaller_
     );
     assert_eq!(
         super::super::local_live::chat_line("Gemma 4 E2B", true, None, ask),
-        "Answered by Gemma 4 E2B with its draft, your pick; the battery is low, so Performance doesn't load a bigger model."
+        "Gemma 4 E2B"
     );
     // A chat set to Performance, with the pick running: it stays.
     let pinned = Now {
@@ -1445,7 +1445,7 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
         assert_eq!(ask, AskOutcome::Got(SpeedQuality::Speed, source));
         let running = n.loaded.map(|(p, _)| p.to_path_buf());
         let met = running == Some(target_model(&n));
-        let because = match source {
+        let _because = match source {
             Source::Words => "you asked for a quick answer",
             Source::Pin => "this chat is set to it",
         };
@@ -1456,8 +1456,9 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
                 n.loaded.and_then(|(_, why)| why),
                 Some(super::super::local_live::settle(ask, met)),
             ),
-            format!("Answered by Gemma 4 E2B with its draft: Speed, because {because}.")
+            "Gemma 4 E2B"
         );
+        assert!(met, "{source:?}: ask landed on the running model");
     }
 }
 
