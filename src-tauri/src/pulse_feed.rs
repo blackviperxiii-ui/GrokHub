@@ -558,9 +558,19 @@ fn write_post(
     let mut cache = ps::load_cache(&cache_path);
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
+    let taste_hint = std::fs::read_to_string(config_dir.join(pw::TASTE_FILE)).unwrap_or_default();
+    for req in ps::fresh_requests(&settings, &topics, &taste_hint, games, now_ms) {
+        if !reqs.iter().any(|existing| existing.url == req.url) {
+            reqs.push(req);
+        }
+    }
     let probes = profile.probe_queries(grokhub_core::interests::PROBE_MAX);
     if !probes.is_empty() {
-        reqs.extend(ps::related_requests(&settings, &probes, now_ms));
+        for req in ps::related_requests(&settings, &probes, now_ms) {
+            if !reqs.iter().any(|existing| existing.url == req.url) {
+                reqs.push(req);
+            }
+        }
     }
     // Drain More like this / Like related searches when a search kind is on.
     if !cache.related.is_empty() {
@@ -633,8 +643,10 @@ fn write_post(
     let written = match pw::parse_written(&reply, &research, &recent) {
         Ok(written) => written,
         Err(why) => {
-            // Offered and passed over: these items don't come back.
-            ps::mark_seen(&mut cache, &picks);
+            if why == pw::SKIPPED {
+                // Model explicitly skipped these items: don't repeat them.
+                ps::mark_seen(&mut cache, &picks);
+            }
             ps::save_cache(&cache_path, &cache)?;
             return Ok(Outcome::Nothing(why));
         }
@@ -662,10 +674,8 @@ fn write_post(
 /// A read that failed is kept with no images, so it is not asked again.
 type PageRead = (String, Vec<String>);
 
-/// Read the top [`pw::PAGE_READS`] items' own pages before writing, so the
-/// writer has the article's text and not only the feed's line. Each page's
-/// text goes into its item; a page that fails or says nothing leaves its
-/// item as it was. Nothing is read while Offline only is on.
+/// Read the top [`pw::PAGE_READS`] items' own pages and discussion comments
+/// before writing, so the writer has full article text and community context.
 fn read_pages(net: &dyn Net, research: &mut [pw::Research]) -> Vec<PageRead> {
     if grokhub_core::offline::enabled() {
         return Vec::new();
@@ -680,6 +690,27 @@ fn read_pages(net: &dyn Net, research: &mut [pw::Research]) -> Vec<PageRead> {
             }
             Err(_) => Vec::new(),
         };
+        if let Some(comment_url) = item.discussion_url.clone() {
+            let is_hn = comment_url.starts_with("https://hn.algolia.com/");
+            let req = SourceReq {
+                kind: if is_hn {
+                    ps::SourceKind::HackerNews
+                } else {
+                    ps::SourceKind::Reddit
+                },
+                url: comment_url,
+                name: item.source.clone(),
+                topic: None,
+            };
+            if let Fetched::Body { body, .. } = net.source(&req, None) {
+                let comments = if is_hn {
+                    ps::extract_hn_comments(&body, 5)
+                } else {
+                    ps::extract_reddit_comments(&body, 5)
+                };
+                pw::add_comments(item, &comments);
+            }
+        }
         read.push((url, gallery));
     }
     read
@@ -752,13 +783,13 @@ fn cache_gallery(
     kept
 }
 
-/// One plain model call: no tools, no hosted search, background effort.
+/// Feed synthesis model call at `"medium"` effort, no tools or hosted search.
 fn ask(
     client: &dyn ModelClient,
     model: &str,
     messages: &[(String, String)],
 ) -> Result<String, String> {
-    ask_as(client, model, "pulse-writer", messages)
+    ask_with_effort(client, model, "pulse-writer", "medium", messages)
 }
 
 /// [`ask`] under another conversation id, for other background writers.
@@ -768,10 +799,26 @@ pub(crate) fn ask_as(
     conversation_id: &str,
     messages: &[(String, String)],
 ) -> Result<String, String> {
+    ask_with_effort(
+        client,
+        model,
+        conversation_id,
+        grokhub_core::BACKGROUND_EFFORT,
+        messages,
+    )
+}
+
+fn ask_with_effort(
+    client: &dyn ModelClient,
+    model: &str,
+    conversation_id: &str,
+    effort: &str,
+    messages: &[(String, String)],
+) -> Result<String, String> {
     let req = ResponsesRequest {
         text_format: None,
         model: model.to_string(),
-        effort: Some(grokhub_core::BACKGROUND_EFFORT.to_string()),
+        effort: Some(effort.to_string()),
         input: messages
             .iter()
             .map(|(role, text)| InputItem::Message {
@@ -1522,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_reads_at_most_two_pages_before_writing() {
+    fn a_run_reads_up_to_page_reads_before_writing() {
         let d = dirs("two-pages");
         let reply = citing("https://four.example/rust");
         let client = Script::new(&[&reply]);
@@ -1532,13 +1579,13 @@ mod tests {
         else {
             panic!("no post");
         };
-        assert_eq!(
-            *net.pages.lock().unwrap(),
-            vec![
-                "https://four.example/rust".to_string(),
-                "https://one.example/rust".to_string()
-            ],
-            "two pages, read before writing, and the cited one is not read again"
+        let pages = net.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), pw::PAGE_READS, "{pages:?}");
+        assert!(pages.contains(&"https://four.example/rust".to_string()));
+        assert!(pages.contains(&"https://one.example/rust".to_string()));
+        assert!(
+            !pages.contains(&"https://six.example/rust".to_string()),
+            "top PAGE_READS read before writing, outside one waits for gallery: {pages:?}"
         );
         let seen = client.seen.lock().unwrap();
         assert!(
@@ -1547,8 +1594,8 @@ mod tests {
             seen[0]
         );
         assert!(seen[0].contains("The article on one.example explains"));
-        assert!(seen[0].contains("https://eight.example/rust"));
-        assert!(!seen[0].contains("eight.example explains"));
+        assert!(seen[0].contains("https://six.example/rust"));
+        assert!(!seen[0].contains("six.example explains"));
         let cards = crate::pulse::cards(&d.config).expect("cards");
         let card = cards.iter().find(|c| c.id == id).expect("posted");
         assert_eq!(
@@ -1564,7 +1611,7 @@ mod tests {
     #[test]
     fn a_cite_outside_the_read_pages_is_read_once_for_its_gallery() {
         let d = dirs("cite-outside");
-        let reply = citing("https://eight.example/rust");
+        let reply = citing("https://six.example/rust");
         let client = Script::new(&[&reply]);
         let net = PageLog::default();
         let Outcome::Posted(id) =
@@ -1572,25 +1619,23 @@ mod tests {
         else {
             panic!("no post");
         };
+        let pages = net.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), pw::PAGE_READS + 1, "{pages:?}");
         assert_eq!(
-            *net.pages.lock().unwrap(),
-            vec![
-                "https://four.example/rust".to_string(),
-                "https://one.example/rust".to_string(),
-                "https://eight.example/rust".to_string()
-            ]
+            pages.last().map(String::as_str),
+            Some("https://six.example/rust")
         );
         let cards = crate::pulse::cards(&d.config).expect("cards");
         let card = cards.iter().find(|c| c.id == id).expect("posted");
         assert_eq!(
             card.pulse.image_urls,
-            vec!["https://eight.example/hero.jpg".to_string()]
+            vec!["https://six.example/hero.jpg".to_string()]
         );
         // Its page was read only for the gallery, after writing, so its
         // author never became a fact.
         assert_eq!(
             grokhub_core::card_report::report_more(card).as_deref(),
-            Some("- The article explains the whole story.\n\nScore 700 on r/gamedev · Published Jan 15, 2027")
+            Some("- The article explains the whole story.\n\nScore 900 on r/rust · Published Jan 15, 2027")
         );
     }
 
@@ -2366,5 +2411,51 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn comments_flow_into_research_and_unreadable_reply_preserves_picks() {
+        struct CommentNet;
+        impl Net for CommentNet {
+            fn source(&self, req: &SourceReq, _have: Option<&CacheEntry>) -> Fetched {
+                let body = if req.url.contains("/api/v1/items/") {
+                    r#"{"children":[{"author":"alice","text":"<p>Latency dropped by 35% after switching to io_uring workers.</p>"}]}"#
+                } else if req.url.contains(".json?limit=5") {
+                    r#"[{},{"data":{"children":[{"kind":"t1","data":{"author":"dev","score":42,"body":"Compile throughput scaled cleanly across 16 cores."}}]}}]"#
+                } else {
+                    ""
+                };
+                if !body.is_empty() {
+                    return Fetched::Body {
+                        body: body.into(),
+                        etag: None,
+                        last_modified: None,
+                    };
+                }
+                FakeNet.source(req, None)
+            }
+            fn page(&self, url: &str) -> Result<String, String> {
+                FakeNet.page(url)
+            }
+            fn image(&self, url: &str) -> Result<Vec<u8>, FetchErr> {
+                FakeNet.image(url)
+            }
+        }
+
+        let d = dirs("comments-unreadable");
+        let bad_client = Script::new(&["not valid json"]);
+        let res = run_once(&d.config, "grok-test", &bad_client, &CommentNet, NOW).expect("run");
+        assert_eq!(res, Outcome::Nothing(pw::UNREADABLE.into()));
+        let seen_msg = &bad_client.seen.lock().unwrap()[0];
+        assert!(
+            seen_msg.contains("Latency dropped by 35%"),
+            "HN comment should reach research prompt: {seen_msg}"
+        );
+        assert!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE))
+                .seen
+                .is_empty(),
+            "parse_written failure must not burn picks in seen cache"
+        );
     }
 }

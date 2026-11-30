@@ -1118,6 +1118,7 @@ mod tests {
             image: None,
             topic: None,
             engagement: 0,
+            discussion_url: None,
         };
         let ranked = vec![Ranked {
             item,
