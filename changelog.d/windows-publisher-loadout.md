@@ -1,0 +1,1 @@
+- Windows: Apps & features lists the publisher as Loadout instead of grokhub. Updates keep installing into the folder an earlier version used, and the old registry key is removed.
