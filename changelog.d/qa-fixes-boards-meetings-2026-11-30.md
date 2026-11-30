@@ -17,3 +17,4 @@
 - Code tab review: switching projects clears the old project's review, so its findings no longer open files in the new project.
 - Code tab review: "Opened <file> at line N." shows only when the editor opened the file; otherwise you see why it could not.
 - Code tab review: after Ask the agent to review, a reply to a different message you sent is no longer shown as the review.
+- Code tab board watcher: a card whose start fails on every poll keeps one claimed line and one error line in the activity log, so it no longer pushes other cards' claimed and started lines out.

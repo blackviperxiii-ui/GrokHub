@@ -375,9 +375,10 @@ fn note(state: &mut WatchState, at_ms: u64, kind: &str, card_id: &str, detail: i
     note_url(state, at_ms, kind, card_id, "", detail);
 }
 
-/// A line that repeats the newest line for its card (same kind and detail)
-/// moves to the end with the new time, so a skip logged on every poll keeps
-/// one line and does not push older events out of the log.
+/// A line that repeats an earlier line for its card (same kind and detail)
+/// moves to the end with the new time, so a skip, or a claim and its error,
+/// logged on every poll keeps one line each and does not push older events
+/// out of the log.
 fn note_url(
     state: &mut WatchState,
     at_ms: u64,
@@ -390,8 +391,7 @@ fn note_url(
     if let Some(index) = state
         .log
         .iter()
-        .rposition(|row| row.card_id == card_id)
-        .filter(|&index| state.log[index].kind == kind && state.log[index].detail == detail)
+        .rposition(|row| row.card_id == card_id && row.kind == kind && row.detail == detail)
     {
         state.log.remove(index);
     }
@@ -1424,6 +1424,50 @@ mod tests {
         assert_eq!(opened, vec!["card-ready".to_string()]);
         assert!(second.errors.is_empty(), "{:?}", second.errors);
         assert_eq!(board.status("card-ready"), "In Progress");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_claim_or_start_that_fails_every_poll_keeps_one_line_per_error_and_the_started_lines() {
+        let d = dir("repeat-fail");
+        enabled(&d, vec![project()]);
+        let board = Arc::new(Board::new(vec![card("card-mine", "Code", "Ready")]));
+        let mut registry = Registry::new();
+        registry.insert(board.clone());
+        let mut started = 0;
+        let mut poll = |at: u64, open: &mut dyn FnMut(&StartOrder) -> Result<String, String>| {
+            started += super::tick(&d, &registry, at, 7, open).started.len();
+        };
+        poll(NOW, &mut |_| Ok("shell-board-1".into()));
+
+        board
+            .cards
+            .lock()
+            .unwrap()
+            .push(card("card-bad", "Code", "Ready"));
+        board.fail_read_back.store(true, Ordering::SeqCst);
+        for n in 1..=120 {
+            poll(NOW + n * DEFAULT_POLL_MS, &mut |_| panic!("started"));
+        }
+        board.fail_read_back.store(false, Ordering::SeqCst);
+        for n in 121..=240 {
+            poll(NOW + n * DEFAULT_POLL_MS, &mut |_| {
+                Err("the shell could not open a session".into())
+            });
+        }
+        assert_eq!(started, 1);
+        assert_eq!(board.status("card-bad"), "Ready");
+        assert_eq!(
+            log_lines(&d),
+            vec![
+                line("claimed", "card-mine", "Card card-mine"),
+                line("started", "card-mine", "session shell-board-1"),
+                line("write_back", "card-mine", "in progress"),
+                line("error", "card-bad", "notion-fetch timed out"),
+                line("claimed", "card-bad", "Card card-bad"),
+                line("error", "card-bad", "the shell could not open a session"),
+            ]
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
