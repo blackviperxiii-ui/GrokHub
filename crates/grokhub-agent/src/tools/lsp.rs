@@ -37,7 +37,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Starts a server only in a folder the person trusts in Hooks; falls back to grep/repo_map otherwise or if no server is installed.",
+        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). In a folder not trusted in Hooks the server runs sandboxed, with build scripts, proc macros and cargo check off. Falls back to grep/repo_map if no server is installed or it cannot start safely.",
         "parameters": {
             "type": "object",
             "properties": {
