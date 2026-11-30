@@ -476,10 +476,13 @@ pub struct SttRedact {
 }
 
 impl SttRedact {
-    /// Meetings / voice toggle: group `pii`.
+    /// The Redact PII switch: personal data (`pii`), card details (`pci`),
+    /// and the bank account and routing numbers that neither group covers.
     pub fn pii() -> Self {
         Self {
-            redact: vec!["pii".into()],
+            redact: ["pii", "pci", "bank_account", "routing_number"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 
@@ -758,7 +761,12 @@ mod tests {
         assert_eq!(batch.matches("name=\"redact\"\r\n\r\npii\r\n").count(), 1);
         assert!(!batch.contains("show_redacted_text"), "{batch}");
         let stream = crate::stt_stream::stt_stream_url_with(&[], Some(&SttRedact::pii()));
-        assert!(stream.ends_with("&format=true&redact=pii"), "{stream}");
+        assert!(
+            stream.ends_with(
+                "&format=true&redact=pii&redact=pci&redact=bank_account&redact=routing_number"
+            ),
+            "{stream}"
+        );
         let reply = serde_json::json!({
             "text": "my name is [NAME_1]",
             "redacted_text": "my name is Jane Doe"
@@ -766,6 +774,25 @@ mod tests {
         assert_eq!(
             parse_stt_text(&reply).as_deref(),
             Some("my name is [NAME_1]")
+        );
+    }
+
+    #[test]
+    fn redact_pii_asks_xai_to_mask_card_bank_and_routing_numbers_too() {
+        let batch = stt_multipart(b"RIFF", "voice.wav", "b", Some(&SttRedact::pii()));
+        let batch = String::from_utf8_lossy(&batch);
+        let groups: Vec<&str> = batch
+            .split("name=\"redact\"\r\n\r\n")
+            .skip(1)
+            .map(|rest| rest.split("\r\n").next().unwrap_or(""))
+            .collect();
+        assert_eq!(groups, ["pii", "pci", "bank_account", "routing_number"]);
+        let stream = crate::stt_stream::stt_stream_url_with(&[], Some(&SttRedact::pii()));
+        assert!(
+            stream.ends_with(
+                "&format=true&redact=pii&redact=pci&redact=bank_account&redact=routing_number"
+            ),
+            "{stream}"
         );
     }
 
