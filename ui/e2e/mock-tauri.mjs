@@ -2,6 +2,8 @@
 // Injected before the app boots so `inShell()` is true and every `invoke`
 // resolves from fixtures (no real desktop).
 
+import { SHOT_THUMB, WORKFLOW_PIPES, WORKFLOW_TEMPLATES, plainBoard, workflowBoard } from "./workflow-board.mjs";
+
 /** Stable fake settings the Appearance and top bar read. */
 export function settings(theme = "ops-dark") {
   return {
@@ -578,6 +580,12 @@ export function initScript(theme = "ops-dark") {
     settings: settings(theme),
     caps: capabilities(),
     board: EMPTY_BOARD,
+    // localStorage "grokhub-workflow-shot": "before" or "after" swaps in a
+    // board of workflow cards (e2e/workflow-board.mjs).
+    workflowBoard: { before: plainBoard(), after: workflowBoard() },
+    workflowPipes: WORKFLOW_PIPES,
+    workflowTemplates: WORKFLOW_TEMPLATES,
+    shotThumb: SHOT_THUMB,
     pulse: EMPTY_PULSE,
     chat: EMPTY_TRANSCRIPT,
     tab: EMPTY_TAB,
@@ -893,8 +901,19 @@ export function initScript(theme = "ops-dark") {
         case "know_me_wipe":
           return fix.knowMeAnswer;
         case "get_workboard":
-        case "list_workboard":
-          return fix.board;
+        case "list_workboard": {
+          let scene = null;
+          try {
+            scene = localStorage.getItem("grokhub-workflow-shot");
+          } catch {}
+          return fix.workflowBoard[scene] || fix.board;
+        }
+        case "workflow_templates":
+          return fix.workflowTemplates;
+        case "workflow_pipeline":
+          return fix.workflowPipes[args.id] || { id: args.id, workflow: null, steps: [], current: null };
+        case "workflow_evidence_image":
+          return fix.shotThumb;
         case "get_pulse":
         case "pulse_page":
         case "list_pulse":

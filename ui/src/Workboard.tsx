@@ -9,7 +9,6 @@ import {
 import {
   getWorkboard,
   workboardAct,
-  workboardAdd,
   workboardDeleteArchived,
   workboardLog,
   workboardPlaybook,
@@ -34,6 +33,9 @@ import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
 import { PageShell } from "./LayoutPrimitives";
 import { Menu, MenuItem } from "./Menu";
 import { PageHead } from "./ui";
+import { WorkflowDetail } from "./ProofDrawer";
+import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
+import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -128,6 +130,7 @@ export function Workboard({
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
   const [page, setPage] = useState<BoardPage | null>(null);
+  const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
   const [note, setNote] = useState<string | null>(null);
@@ -205,9 +208,11 @@ export function Workboard({
   async function add(event: FormEvent) {
     event.preventDefault();
     if (!title.trim() || busy) return;
-    if (await run(() => workboardAdd(title, detail), "Added to Todo.")) {
+    const done = pick ? "Added to Todo with its workflow." : "Added to Todo.";
+    if (await run(() => addCard(page, title, detail, pick), done)) {
       setTitle("");
       setDetail("");
+      setPick(null);
     }
   }
 
@@ -322,6 +327,7 @@ export function Workboard({
           value={detail}
           onChange={(e) => setDetail(e.target.value)}
         />
+        <WorkflowPicker value={pick} onChange={setPick} />
         <button type="submit" disabled={busy || !title.trim()}>
           Add card
         </button>
@@ -623,6 +629,8 @@ function CardDetail({
   onNow,
   onPage,
   onError,
+  checking,
+  onChecking,
 }: {
   card: BoardCard;
   lane: BoardLane;
@@ -631,6 +639,8 @@ function CardDetail({
   busy: boolean;
   now: number;
   resumable: boolean;
+  checking: number | null;
+  onChecking: (step: number | null) => void;
   onAct: OnAct;
   onWork: () => void;
   onResume: () => void;
@@ -666,7 +676,16 @@ function CardDetail({
         onError={onError}
       />
       {card.userSteps && card.steps.length > 0 && <p className="card-status">Your plan</p>}
-      {card.steps.length > 0 && (
+      {hasWorkflow(card) ? (
+        <WorkflowDetail
+          card={card}
+          busy={busy}
+          checking={checking}
+          onChecking={onChecking}
+          onPage={onPage}
+          onError={onError}
+        />
+      ) : card.steps.length > 0 && (
         <ol className="work-steps" aria-label="Steps">
           {card.steps.map((step, i) => (
             <li key={i} className={`work-step ${step.status}`}>
@@ -824,6 +843,8 @@ function BoardCardRow({
 }) {
   const [editing, setEditing] = useState<{ title: string; detail: string } | null>(null);
   const [notes, setNotes] = useState<string | null>(null);
+  const [editPick, setEditPick] = useState<WorkflowPick>(null);
+  const [checking, setChecking] = useState<number | null>(null);
   const [done, total] = card.progress;
 
   async function saveEdit(event: FormEvent) {
@@ -831,6 +852,13 @@ function BoardCardRow({
     if (!editing || !editing.title.trim()) return;
     if (await onAct({ kind: "edit", title: editing.title, detail: editing.detail }, "Saved.")) {
       setEditing(null);
+      try {
+        const page = await attachPick(card.id, editPick);
+        if (page) onPage(page);
+      } catch (err) {
+        onError(err);
+      }
+      setEditPick(null);
     }
   }
 
@@ -876,6 +904,11 @@ function BoardCardRow({
             value={editing.detail}
             onChange={(e) => setEditing({ ...editing, detail: e.target.value })}
           />
+          <WorkflowPicker
+            value={editPick}
+            onChange={setEditPick}
+            noneLabel={card.workflow ? `Keep ${card.workflow.name}` : "No workflow"}
+          />
           <div className="card-buttons">
             <button type="submit" disabled={busy || !editing.title.trim()}>
               Save
@@ -911,6 +944,16 @@ function BoardCardRow({
             )}
             {meta.length > 0 && <span className="card-status">{meta.join(" · ")}</span>}
           </div>
+          {hasWorkflow(card) && (
+            <WorkflowRail
+              card={card}
+              blocked={lane === "blocked"}
+              checking={checking}
+              busy={busy}
+              onPage={onPage}
+              onError={onError}
+            />
+          )}
           {card.detail && <div className="card-status">{card.detail}</div>}
           {card.result && (
             <details className="board-report board-result" open>
@@ -962,6 +1005,8 @@ function BoardCardRow({
           onNow={onNow}
           onPage={onPage}
           onError={onError}
+          checking={checking}
+          onChecking={setChecking}
         />
       )}
       {editing === null && notes === null && (
