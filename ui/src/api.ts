@@ -692,6 +692,8 @@ export type VoiceRouteMode = "auto" | "local_only";
 
 export interface VoiceRouteConfig {
   mode: VoiceRouteMode;
+  /** Push to talk and voice mode ask xAI speech to text to mask personal data. */
+  redactPii: boolean;
 }
 
 /** Shared voice routing preference across STT, reply model and TTS. */
@@ -3325,6 +3327,16 @@ export interface LibraryView {
   lineup: LibraryQueueOffer | null;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
+  /** Files an older catalog downloaded that no row lists now. */
+  retired: RetiredModelFile[];
+}
+
+/** A download from before a catalog row moved to another file. */
+export interface RetiredModelFile {
+  file: string;
+  /** The catalog row that now downloads another file. */
+  replacedBy: string;
+  mb: number;
 }
 
 /** Reads the hardware, so it can take a moment. */
@@ -3342,6 +3354,11 @@ export function pauseModelDownloads(): Promise<void> {
 
 export function removeLibraryModel(id: string): Promise<LibraryView> {
   return invoke<LibraryView>("remove_library_model", { id });
+}
+
+/** Deletes a download an older catalog made. */
+export function removeRetiredModel(file: string): Promise<LibraryView> {
+  return invoke<LibraryView>("remove_retired_model", { file });
 }
 
 export function onModelLibraryEvent(
@@ -6327,6 +6344,18 @@ export interface BoardActivity {
   url: string;
 }
 
+/** A card the board watcher started and nobody marked Done or Blocked yet. */
+export interface BoardStartedCard {
+  key: string;
+  projectId: string;
+  card: { id: string; title: string; url: string; assignee: string; status: string };
+  /** The Code session the start opened. */
+  session: string;
+  /** The PR link written to the card, once its session opened one. */
+  prUrl: string;
+  closed: boolean;
+}
+
 /** Code tab board watcher for the open project. `enabled` defaults off. */
 export interface BoardWatchView {
   enabled: boolean;
@@ -6339,6 +6368,7 @@ export interface BoardWatchView {
   assigneeKind: string;
   providers: string[];
   activities: BoardActivity[];
+  cards: BoardStartedCard[];
 }
 
 export interface BoardWatchSave {
@@ -6356,6 +6386,17 @@ export function boardWatchView(): Promise<BoardWatchView> {
 
 export function boardWatchSave(input: BoardWatchSave): Promise<BoardWatchView> {
   return invoke<BoardWatchView>("board_watch_save", { input });
+}
+
+export interface BoardWatchMark {
+  projectId: string;
+  cardId: string;
+  state: "done" | "blocked";
+}
+
+/** Writes Done or Blocked on a card the watcher started. */
+export function boardWatchMark(input: BoardWatchMark): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_mark", { input });
 }
 
 export function boardWatchBoards(provider: string, query: string): Promise<BoardPick[]> {

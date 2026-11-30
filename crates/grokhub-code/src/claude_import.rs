@@ -5,13 +5,12 @@
 //! `grok`. Secrets and oversized base64 blobs are stripped before the context
 //! is handed to a Loadout Code thread.
 
-use grokhub_core::claude_usage::claude_dir;
 use grokhub_core::redact::redact_for_share;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// How many recent conversational turns land in the import.
 pub const MAX_TURNS: usize = 24;
@@ -70,13 +69,6 @@ pub struct ClaudeImport {
     pub context: String,
 }
 
-/// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
-pub fn default_claude_dir() -> Option<PathBuf> {
-    let home = grokhub_core::user_home()?;
-    let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
-    Some(claude_dir(env.as_deref(), &home))
-}
-
 /// Encode a workspace path the way Claude Code names project folders:
 /// every non-alphanumeric character becomes `-` (same as
 /// `cwd.replace(/[^a-zA-Z0-9]/g, "-")`).
@@ -115,6 +107,11 @@ pub fn workspace_matches(workspace: &str, session_cwd: Option<&str>, project_dir
 
 /// Recent sessions under `claude_dir/projects`, preferring ones that match
 /// `workspace`. Unrelated sessions are omitted unless `include_unrelated`.
+///
+/// Files are read newest first, and without `include_unrelated` only in
+/// folders whose name could belong to the workspace, stopping once
+/// [`MAX_SESSIONS`] rows are found, so a large Claude folder is not read in
+/// full.
 pub fn list_sessions(
     claude_dir: &Path,
     workspace: &str,
@@ -124,7 +121,9 @@ pub fn list_sessions(
     let Ok(entries) = std::fs::read_dir(&projects) else {
         return Vec::new();
     };
-    let mut rows = Vec::new();
+    let ws = workspace.trim().trim_end_matches(['/', '\\']);
+    let encoded = (!ws.is_empty()).then(|| encode_project_dir(ws));
+    let mut candidates: Vec<(u64, String, std::path::PathBuf, String)> = Vec::new();
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
@@ -141,6 +140,13 @@ pub fn list_sessions(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
+        if !include_unrelated
+            && !encoded
+                .as_deref()
+                .is_some_and(|e| project_name.starts_with(e))
+        {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(&project) else {
             continue;
         };
@@ -172,21 +178,31 @@ pub fn list_sessions(
             if id.is_empty() {
                 continue;
             }
-            let skim = skim_session(&path);
-            let matches = workspace_matches(workspace, skim.cwd.as_deref(), &project_name);
-            if !matches && !include_unrelated {
-                continue;
-            }
-            rows.push(ClaudeSessionRow {
-                id,
-                title: skim.title,
-                cwd: skim.cwd,
-                path: path.to_string_lossy().into_owned(),
-                turn_count: skim.turn_count,
-                updated_ms,
-                matches_workspace: matches,
-            });
+            candidates.push((updated_ms, id, path, project_name.clone()));
         }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut rows = Vec::new();
+    let mut matching = 0;
+    for (updated_ms, id, path, project_name) in candidates {
+        if matching >= MAX_SESSIONS {
+            break;
+        }
+        let skim = skim_session(&path);
+        let matches = workspace_matches(workspace, skim.cwd.as_deref(), &project_name);
+        if !matches && !include_unrelated {
+            continue;
+        }
+        matching += usize::from(matches);
+        rows.push(ClaudeSessionRow {
+            id,
+            title: skim.title,
+            cwd: skim.cwd,
+            path: path.to_string_lossy().into_owned(),
+            turn_count: skim.turn_count,
+            updated_ms,
+            matches_workspace: matches,
+        });
     }
     rows.sort_by(|a, b| {
         b.matches_workspace
@@ -798,6 +814,27 @@ mod tests {
         std::fs::create_dir_all(dir.join("projects")).unwrap();
         let err = import_session(&dir.join("projects/nope.jsonl"), &dir).unwrap_err();
         assert_eq!(err, MISSING);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sessions_lists_the_newest_matching_sessions_up_to_the_cap() {
+        let dir = std::env::temp_dir().join(format!("claude-import-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mine = dir.join("projects/-home-user-my-app");
+        std::fs::create_dir_all(&mine).unwrap();
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..MAX_SESSIONS + 5 {
+            let path = mine.join(format!("sess-{i:02}.jsonl"));
+            std::fs::write(&path, fixture_jsonl()).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        let rows = list_sessions(&dir, "/home/user/my-app", false);
+        assert_eq!(rows.len(), MAX_SESSIONS);
+        assert_eq!(rows[0].id, "sess-44");
+        assert_eq!(rows[MAX_SESSIONS - 1].id, "sess-05");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,13 +4,29 @@
 // the paired desktop).
 import { call as invoke, inShell } from "./transport";
 
-/** Only plain web pages leave the app: http(s) with a host. */
+/** Only plain web pages and Obsidian notes leave the app: http(s) with a
+ * host, or `obsidian://open`. */
 export function externalUrlOk(url: string): boolean {
   try {
     const u = new URL(url);
+    if (u.protocol === "obsidian:") return u.hostname === "open" || u.pathname === "//open";
     return (u.protocol === "https:" || u.protocol === "http:") && u.hostname !== "";
   } catch {
     return false;
+  }
+}
+
+/** A `file://` link to a Markdown note, as an `obsidian://open` link that
+ * opens it in Obsidian. Any other link is returned as it is. */
+export function noteLink(url: string): string {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "file:" || !u.pathname.toLowerCase().endsWith(".md")) return url;
+    let path = decodeURIComponent(u.pathname);
+    if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+    return `obsidian://open?path=${encodeURIComponent(path)}`;
+  } catch {
+    return url;
   }
 }
 

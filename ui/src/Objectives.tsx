@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
 import { Goals } from "./Goals";
-import { NO_STEPS, Weeks, XpBar } from "./Home";
+import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */

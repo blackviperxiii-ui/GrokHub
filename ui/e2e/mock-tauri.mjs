@@ -557,6 +557,7 @@ const EMPTY_MODEL_LIBRARY = {
   lineup: null,
   everything: null,
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
+  retired: [],
 };
 
 const LIBRARY_GAMES = {
@@ -651,6 +652,7 @@ export function initScript(theme = "ops-dark") {
         assigneeKind: "select",
         providers: ["notion"],
         activities: [],
+        cards: [],
       };
       if (mode !== "after") return off;
       return {
@@ -1082,6 +1084,7 @@ export function initScript(theme = "ops-dark") {
           };
         case "board_watch_view":
         case "board_watch_save":
+        case "board_watch_mark":
           return boardWatchFixture();
         case "board_watch_boards":
           return [
@@ -1106,6 +1109,7 @@ export function initScript(theme = "ops-dark") {
         case "get_model_library":
         case "download_models":
         case "remove_library_model":
+        case "remove_retired_model":
           return fix.modelLibrary;
         case "pause_model_downloads":
           return null;

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   boardWatchBoards,
+  boardWatchMark,
   boardWatchSave,
   boardWatchView,
   type BoardActivity,
   type BoardPick,
+  type BoardStartedCard,
+  type BoardWatchMark,
   type BoardWatchSave,
   type BoardWatchView,
 } from "./api";
+import { noteLink } from "./external";
 import { ExternalLink } from "./ui";
 
 export const BOARD_WATCH_TITLE = "Board watcher";
@@ -21,6 +25,8 @@ export const BOARDS_EMPTY = "Type a board name, then load the list.";
 export const BOARD_WATCH_GITHUB_MINE = "Mine matches an assignee login or a label name.";
 export const BOARD_WATCH_OBSIDIAN_MINE =
   "Mine matches a #tag on the card. The path you load is the vault folder.";
+export const BOARD_WATCH_DONE_NOTE =
+  "A PR the card's session opens is linked on the card. The card moves to Done when you press Done: the watcher does not check whether the PR merged yet.";
 
 function providerLabel(id: string): string {
   switch (id) {
@@ -165,6 +171,19 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
     try {
       const next = await boardWatchSave(saveBody(body, enabled));
       apply(next);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function markCard(row: BoardStartedCard, state: BoardWatchMark["state"]) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      apply(await boardWatchMark({ projectId: row.projectId, cardId: row.card.id, state }));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -346,6 +365,17 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
               </button>
             </div>
           </div>
+          {view.cards.length > 0 && (
+            <section aria-label="Started cards">
+              <h4>Started cards</h4>
+              <p className="note">{BOARD_WATCH_DONE_NOTE}</p>
+              <ul className="board-watch-cards">
+                {view.cards.map((row) => (
+                  <StartedRow key={row.key} row={row} busy={busy} onMark={markCard} />
+                ))}
+              </ul>
+            </section>
+          )}
           <section aria-label="Board watcher activity">
             <h4>Activity</h4>
             {log.length === 0 ? (
@@ -364,6 +394,43 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
   );
 }
 
+function StartedRow({
+  row,
+  busy,
+  onMark,
+}: {
+  row: BoardStartedCard;
+  busy: boolean;
+  onMark: (row: BoardStartedCard, state: BoardWatchMark["state"]) => Promise<void>;
+}) {
+  const title = row.card.title || row.card.id;
+  return (
+    <li>
+      <span>{title}</span>
+      {row.card.url ? <ExternalLink href={noteLink(row.card.url)}>card</ExternalLink> : null}
+      {row.prUrl ? <ExternalLink href={row.prUrl}>PR</ExternalLink> : null}
+      <button
+        type="button"
+        className="quiet"
+        disabled={busy}
+        aria-label={`Mark ${title} done`}
+        onClick={() => void onMark(row, "done")}
+      >
+        Done
+      </button>
+      <button
+        type="button"
+        className="quiet"
+        disabled={busy}
+        aria-label={`Mark ${title} blocked`}
+        onClick={() => void onMark(row, "blocked")}
+      >
+        Blocked
+      </button>
+    </li>
+  );
+}
+
 function ActivityRow({ row }: { row: BoardActivity }) {
   const when = formatWhen(row.atMs);
   const stamp = Number.isFinite(row.atMs) ? new Date(row.atMs).toISOString() : "";
@@ -372,7 +439,7 @@ function ActivityRow({ row }: { row: BoardActivity }) {
       <time dateTime={stamp}>{when}</time>
       <span>{kindLabel(row.kind)}</span>
       <span>{row.detail}</span>
-      {row.url ? <ExternalLink href={row.url}>card</ExternalLink> : null}
+      {row.url ? <ExternalLink href={noteLink(row.url)}>card</ExternalLink> : null}
     </li>
   );
 }

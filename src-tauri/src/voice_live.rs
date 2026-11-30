@@ -1041,7 +1041,7 @@ pub(crate) async fn voice_speak(
 
 #[tauri::command]
 pub(crate) fn get_voice_route(state: tauri::State<'_, crate::ShellState>) -> VoiceRouteConfig {
-    voice_route::read(&state.config_dir)
+    crate::voice::voice_route_config(&state.config_dir)
 }
 
 #[tauri::command]

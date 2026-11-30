@@ -992,9 +992,35 @@ fn engine_op(
     }
 }
 
+/// Only web pages and Obsidian notes open outside the app.
+fn external_url_ok(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    ["https://", "http://", "obsidian://open?"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+}
+
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
+    if !external_url_ok(&url) {
+        return Err("That link can't be opened.".into());
+    }
     opener::open(&url)
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    #[test]
+    fn only_web_pages_and_obsidian_notes_open() {
+        assert!(super::external_url_ok("https://example.com/a"));
+        assert!(super::external_url_ok("obsidian://open?path=%2Fa.md"));
+        assert!(!super::external_url_ok("https://"));
+        assert!(!super::external_url_ok("file:///home/user/run.sh"));
+        assert!(!super::external_url_ok(
+            "obsidian://advanced-uri?commandid=x"
+        ));
+        assert!(!super::external_url_ok("ms-settings:privacy"));
+    }
 }
 
 #[tauri::command]
@@ -7806,6 +7832,16 @@ async fn remove_library_model(
 }
 
 #[tauri::command]
+async fn remove_retired_model(
+    state: State<'_, ShellState>,
+    file: String,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::remove_retired(&dir, &file)).await?
+}
+
+#[tauri::command]
 async fn search_hf_gguf(
     query: String,
     limit: Option<usize>,
@@ -10363,6 +10399,7 @@ pub fn run() {
             answer_heavy_skill_confirm,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
+            board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
             code_secret_list,
             code_secret_set,
@@ -10569,6 +10606,7 @@ pub fn run() {
             download_models,
             pause_model_downloads,
             remove_library_model,
+            remove_retired_model,
             search_hf_gguf,
             list_hf_gguf_files,
             download_hf_gguf,

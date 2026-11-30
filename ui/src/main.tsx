@@ -1,11 +1,13 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { hideBrowserMenu } from "./browserMenu";
 import { Root } from "./Pair";
 import "./styles.css";
 import { applyCachedTheme } from "./theme";
 
 // Paint in last time's theme; Settings corrects it once it loads.
 applyCachedTheme();
+hideBrowserMenu(document);
 
 const root = document.getElementById("root");
 if (root) {

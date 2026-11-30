@@ -18,7 +18,7 @@
         "title": "Loadout",
         "width": 900,
         "height": 700,
-        "minWidth": 420,
+        "minWidth": 640,
         "minHeight": 360,
         "dragDropEnabled": false
       }

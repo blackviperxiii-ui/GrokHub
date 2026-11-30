@@ -3,12 +3,16 @@
 //! not approve anything.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use grokhub_agent::board_github::GithubBoard;
 use grokhub_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
 use grokhub_agent::board_obsidian::ObsidianBoard;
+use grokhub_agent::perm::ConfigGuard;
+use grokhub_core::board_watch::{card_of_session, open_cards, queue_write, Registry, StartedCard};
 use grokhub_core::{
-    load_board_watch, set_board_watch_enabled, upsert_board_project, BoardActivity, ProjectBoard,
+    load_board_watch, queue_board_write, set_board_watch_enabled, upsert_board_project,
+    BoardActivity, BoardState, ProjectBoard,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +33,19 @@ pub struct BoardWatchView {
     pub assignee_kind: String,
     pub providers: Vec<String>,
     pub activities: Vec<BoardActivity>,
+    /// Cards of this project the watcher started that are not Done or
+    /// Blocked yet.
+    pub cards: Vec<StartedCard>,
+}
+
+/// The Code tab's Done or Blocked button on a started card.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardWatchMark {
+    pub project_id: String,
+    pub card_id: String,
+    /// `done` or `blocked`.
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +91,7 @@ fn view_from(
         .projects
         .iter()
         .find(|row| row.project_id == project_id);
+    let cards = open_cards(config_dir, &project_id);
     Ok(BoardWatchView {
         enabled: config.enabled,
         project_id,
@@ -91,6 +109,7 @@ fn view_from(
             .unwrap_or_else(|| "select".into()),
         providers: providers(),
         activities: grokhub_core::board_watch_activities(config_dir),
+        cards,
     })
 }
 
@@ -177,6 +196,41 @@ pub fn save(
     view_from(config_dir, project)
 }
 
+/// Writes Done or Blocked on a card the watcher started and nobody marked
+/// yet. The board is the one saved for the card's project.
+pub fn mark(
+    config_dir: &Path,
+    workspace: &Path,
+    registry: &Registry,
+    input: BoardWatchMark,
+) -> Result<BoardWatchView, String> {
+    let state = match input.state.as_str() {
+        "done" => BoardState::Done {
+            reason: String::new(),
+        },
+        "blocked" => BoardState::Blocked {
+            reason: String::new(),
+        },
+        _ => return Err("A card is marked done or blocked.".into()),
+    };
+    if !open_cards(config_dir, &input.project_id)
+        .iter()
+        .any(|row| row.card.id == input.card_id)
+    {
+        return Err("The watcher did not start that card, or it is already marked.".into());
+    }
+    queue_board_write(
+        config_dir,
+        registry,
+        &input.project_id,
+        &input.card_id,
+        state,
+        None,
+        grokhub_core::now_ms(),
+    )?;
+    view(config_dir, workspace)
+}
+
 pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String> {
     if provider == "obsidian" {
         return Ok(ObsidianBoard::live()
@@ -204,6 +258,68 @@ pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String
     NotionBoard::new(PickerCall).list_boards(query)
 }
 
+pub(crate) fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
+    registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
+    registry.insert(Arc::new(
+        grokhub_agent::board_obsidian::ObsidianBoard::live(),
+    ));
+    registry
+}
+
+/// `session` opened its PR and gh printed `gh_output`. When the board watcher
+/// started that session, the PR link is written to its card, on another
+/// thread so a slow board does not hold the Tasks panel.
+pub fn pr_opened(config_dir: &Path, session: &str, gh_output: &str) {
+    let config_dir = config_dir.to_path_buf();
+    let session = session.to_string();
+    let gh_output = gh_output.to_string();
+    let _ = std::thread::Builder::new()
+        .name("board-pr-link".into())
+        .spawn(move || {
+            let _pin = ConfigGuard::set(&config_dir);
+            let _ = write_pr(
+                &config_dir,
+                &registry(),
+                &session,
+                &gh_output,
+                grokhub_core::now_ms(),
+            );
+        });
+}
+
+/// Writes the first pull request link in `gh_output` to the card `session`
+/// was started for. False when the session is not a board start or gh
+/// printed no link.
+pub(crate) fn write_pr(
+    config_dir: &Path,
+    registry: &Registry,
+    session: &str,
+    gh_output: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let Some(started) = card_of_session(config_dir, session) else {
+        return Ok(false);
+    };
+    let Some(pr) = crate::sessions_board::extract_prs(gh_output)
+        .into_iter()
+        .next()
+    else {
+        return Ok(false);
+    };
+    queue_write(
+        config_dir,
+        registry,
+        &started.project_id,
+        &started.card.id,
+        BoardState::Pr,
+        Some(&pr.url),
+        now_ms,
+    )?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn board_watch_view(state: State<'_, ShellState>) -> Result<BoardWatchView, String> {
     let dir = workspace(&state);
@@ -222,6 +338,20 @@ pub async fn board_watch_save(
 }
 
 #[tauri::command]
+pub async fn board_watch_mark(
+    state: State<'_, ShellState>,
+    input: BoardWatchMark,
+) -> Result<BoardWatchView, String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || {
+        let _pin = grokhub_agent::perm::ConfigGuard::set(&config);
+        mark(&config, &dir, &registry(), input)
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn board_watch_boards(provider: String, query: String) -> Result<Vec<BoardPick>, String> {
     off_main(move || list_boards(&provider, &query)).await?
 }
@@ -229,6 +359,7 @@ pub async fn board_watch_boards(provider: String, query: String) -> Result<Vec<B
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grokhub_core::board_watch::{BoardCard, ClaimProof};
     use grokhub_core::ProjectKind;
 
     fn dir(name: &str) -> std::path::PathBuf {
@@ -368,6 +499,124 @@ mod tests {
             let needle: String = parts.into_iter().collect();
             assert!(!src.contains(&needle), "{needle} is in the board settings");
         }
+        let _ = std::fs::remove_dir_all(&config);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Lists one card assigned to Code and keeps each status write with the
+    /// card and the PR link it was given.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    impl grokhub_core::BoardProvider for Recorder {
+        fn id(&self) -> &str {
+            "notion"
+        }
+        fn list_mine(&self, _: &ProjectBoard) -> Result<Vec<BoardCard>, String> {
+            Ok(vec![BoardCard {
+                id: "card-mine".into(),
+                title: "Fix login".into(),
+                url: "https://example.com/card-mine".into(),
+                assignee: "Code".into(),
+                status: "Ready".into(),
+            }])
+        }
+        fn claim(&self, _: &ProjectBoard, _: &BoardCard) -> Result<ClaimProof, String> {
+            Ok(ClaimProof { confirmed: true })
+        }
+        fn write_status(
+            &self,
+            _: &ProjectBoard,
+            card: &BoardCard,
+            state: &BoardState,
+            pr_url: Option<&str>,
+        ) -> Result<(), String> {
+            let pr = pr_url.unwrap_or("-");
+            let line = format!("{} {} {state:?} {pr}", card.id, card.url);
+            self.0.lock().unwrap().push(line);
+            Ok(())
+        }
+        fn release(&self, _: &ProjectBoard, _: &BoardCard) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_started_card_takes_its_session_pr_link_and_one_done_press() {
+        let config = dir("mark");
+        let folder = dir("mark-repo");
+        project(&config, &folder);
+        upsert_board_project(
+            &config,
+            ProjectBoard::notion("proj-1", "collection://board", "Code"),
+        )
+        .unwrap();
+        set_board_watch_enabled(&config, true).unwrap();
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let mut registry = Registry::new();
+        registry.insert(recorder.clone());
+        let now = grokhub_core::now_ms();
+        let seen = grokhub_core::tick_board_watch(&config, &registry, now, 7, &mut |_| {
+            Ok("shell-board-1".into())
+        });
+        assert_eq!(seen.started.len(), 1);
+
+        let gh = "Creating pull request for fix-login into beta in acme/widgets\n\n\
+                  https://github.com/acme/widgets/pull/7\n";
+        let write_pr =
+            |session: &str, output: &str| write_pr(&config, &registry, session, output, now);
+        assert_eq!(write_pr("shell-other", gh), Ok(false));
+        assert_eq!(write_pr("shell-board-1", "no link"), Ok(false));
+        assert_eq!(write_pr("shell-board-1", gh), Ok(true));
+        let shown = view(&config, &folder).unwrap();
+        let rows: Vec<(&str, &str, &str)> = shown
+            .cards
+            .iter()
+            .map(|row| {
+                (
+                    row.card.title.as_str(),
+                    row.session.as_str(),
+                    row.pr_url.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                "Fix login",
+                "shell-board-1",
+                "https://github.com/acme/widgets/pull/7"
+            )]
+        );
+
+        let press = |card_id: &str, state: &str| {
+            let input = BoardWatchMark {
+                project_id: "proj-1".into(),
+                card_id: card_id.into(),
+                state: state.into(),
+            };
+            mark(&config, &folder, &registry, input)
+        };
+        let not_started = "The watcher did not start that card, or it is already marked.";
+        let bad_state = "A card is marked done or blocked.";
+        assert_eq!(press("card-mine", "merged").unwrap_err(), bad_state);
+        assert_eq!(press("card-other", "done").unwrap_err(), not_started);
+        let after = press("card-mine", "done").unwrap();
+        assert!(after.cards.is_empty());
+        let done = after.activities.last().unwrap();
+        assert_eq!(
+            (done.kind.as_str(), done.detail.as_str()),
+            ("done", "Fix login")
+        );
+        assert_eq!(press("card-mine", "blocked").unwrap_err(), not_started);
+        assert_eq!(
+            recorder.0.lock().unwrap().as_slice(),
+            [
+                "card-mine https://example.com/card-mine InProgress -",
+                "card-mine https://example.com/card-mine Pr https://github.com/acme/widgets/pull/7",
+                "card-mine https://example.com/card-mine Done { reason: \"\" } -",
+            ]
+        );
         let _ = std::fs::remove_dir_all(&config);
         let _ = std::fs::remove_dir_all(&folder);
     }

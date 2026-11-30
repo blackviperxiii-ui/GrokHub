@@ -4,12 +4,11 @@
 //! anything.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use grokhub_agent::perm::ConfigGuard;
 use grokhub_agent::{ContentPart, InputItem, Usage};
-use grokhub_core::board_watch::{tick as tick_board_watch, Registry as BoardRegistry, StartOrder};
+use grokhub_core::board_watch::{tick as tick_board_watch, StartOrder};
 use grokhub_core::ProjectKind;
 
 /// Background poll. Does nothing until a saved config turns the watcher on.
@@ -22,19 +21,9 @@ pub fn start(config_dir: PathBuf) {
         });
 }
 
-fn registry() -> BoardRegistry {
-    let mut registry = BoardRegistry::new();
-    registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
-    registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
-    registry.insert(Arc::new(
-        grokhub_agent::board_obsidian::ObsidianBoard::live(),
-    ));
-    registry
-}
-
 fn tick_once(config_dir: &Path) -> Duration {
     let _pin = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    let registry = registry();
+    let registry = crate::board_watch_cmd::registry();
     let tick = tick_board_watch(
         config_dir,
         &registry,

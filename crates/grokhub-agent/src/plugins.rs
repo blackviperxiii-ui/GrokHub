@@ -432,14 +432,6 @@ pub fn resolve_marketplace_url(url: &str) -> Result<String, String> {
     https_index_url(url).map(str::to_string)
 }
 
-/// True when the installed pin and the index pin are both 40-char SHAs and differ.
-pub fn sha_update_available(installed_sha: &str, index_sha: &str) -> bool {
-    match (parse_git_sha(installed_sha), parse_git_sha(index_sha)) {
-        (Some(here), Some(index)) => here != index,
-        _ => false,
-    }
-}
-
 pub fn set_marketplace_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     let _guard = state_lock();
@@ -3272,18 +3264,6 @@ mod tests {
         );
         assert_eq!(sentry.keywords, ["sentry"]);
         assert_eq!(sentry.domains, ["sentry.io"]);
-        assert!(!sha_update_available(
-            "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f",
-            "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f"
-        ));
-        assert!(sha_update_available(
-            "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f",
-            "3b4ec482aa94a964b210d004c817bdce15cda8f7"
-        ));
-        assert!(!sha_update_available(
-            "",
-            "3b4ec482aa94a964b210d004c817bdce15cda8f7"
-        ));
     }
 
     #[test]
@@ -3313,8 +3293,6 @@ mod tests {
         assert_eq!(info.version, "1.0.0");
         assert_eq!(info.installed_sha, pin);
         assert!(!info.enabled && !info.trusted);
-        assert!(sha_update_available(&info.installed_sha, &head));
-        assert!(!sha_update_available(&info.installed_sha, &pin));
         let dest = install_root().join("demo");
         assert!(!dest.join(".git").exists());
         let _ = fs::remove_dir_all(&iso.root);

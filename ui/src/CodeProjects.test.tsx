@@ -30,7 +30,7 @@ vi.mock("./codeSessionArchive", async () => {
   const actual = await vi.importActual<typeof import("./codeSessionArchive")>("./codeSessionArchive");
   return { ...actual, ...sessions };
 });
-vi.mock("./History", () => ({ whenLabel: (updated: number) => `at ${updated}` }));
+vi.mock("./when", () => ({ whenLabel: (updated: number) => `at ${updated}` }));
 
 import {
   CodeProjects,
