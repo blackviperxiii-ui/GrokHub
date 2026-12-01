@@ -390,8 +390,7 @@ fn log_end(file: &mut (impl Read + Seek), most: u64) -> std::io::Result<(String,
             .map_or(bytes.len(), |at| at + 1);
         bytes.drain(..line);
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((text, from == 0))
 }
 
@@ -593,7 +592,9 @@ pub(crate) fn redact_credential_values(input: &str) -> String {
             continue;
         }
         let mut j = i;
-        if j < b.len() && matches!(b[j], b'"' | b'\'') {
+        if j + 1 < b.len() && b[j] == b'\\' && matches!(b[j + 1], b'"' | b'\'') {
+            j += 2;
+        } else if j < b.len() && matches!(b[j], b'"' | b'\'') {
             j += 1;
         }
         while j < b.len() && matches!(b[j], b' ' | b'\t') {
@@ -606,10 +607,18 @@ pub(crate) fn redact_credential_values(input: &str) -> String {
         while j < b.len() && matches!(b[j], b' ' | b'\t') {
             j += 1;
         }
-        let quote = (j < b.len() && matches!(b[j], b'"' | b'\'')).then(|| b[j]);
-        if quote.is_some() {
-            j += 1;
-        }
+        let (quote, escaped_quote) =
+            if j + 1 < b.len() && b[j] == b'\\' && matches!(b[j + 1], b'"' | b'\'') {
+                let q = b[j + 1];
+                j += 2;
+                (Some(q), true)
+            } else if j < b.len() && matches!(b[j], b'"' | b'\'') {
+                let q = b[j];
+                j += 1;
+                (Some(q), false)
+            } else {
+                (None, false)
+            };
         let vstart = j;
         let header = quote.is_none()
             && input[start..i]
@@ -625,18 +634,23 @@ pub(crate) fn redact_credential_values(input: &str) -> String {
             j = vstart + credential;
         }
         while j < b.len()
-            && match (quote, scheme) {
-                (Some(q), _) => b[j] != q && b[j] != b'\n',
-                (None, Some((AuthReach::Line, _))) => {
+            && match (quote, escaped_quote, scheme) {
+                (Some(q), true, _) => {
+                    !(b[j] == b'\\' && j + 1 < b.len() && b[j + 1] == q) && b[j] != b'\n'
+                }
+                (Some(q), false, _) => b[j] != q && b[j] != b'\n',
+                (None, _, Some((AuthReach::Line, _))) => {
                     !matches!(b[j], b'\n' | b'\r') && Some(b[j]) != closing
                 }
-                (None, Some((AuthReach::Word, _))) => {
+                (None, _, Some((AuthReach::Word, _))) => {
                     !b[j].is_ascii_whitespace() && Some(b[j]) != closing
                 }
-                (None, None) => !b[j].is_ascii_whitespace() && !matches!(b[j], b',' | b';' | b'}'),
+                (None, _, None) => {
+                    !b[j].is_ascii_whitespace() && !matches!(b[j], b',' | b';' | b'}')
+                }
             }
         {
-            // `\"` inside a quoted value is part of it.
+            // Inside a quoted value, skip escaped characters (e.g. `\\`, `\"`).
             if quote.is_some() && b[j] == b'\\' && j + 1 < b.len() && b[j + 1] != b'\n' {
                 j += 1;
             }
@@ -972,20 +986,53 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
+fn replace_ignore_ascii_case(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle.len() > input.len() {
+        return input.to_string();
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let nb = needle_lower.as_bytes();
+    let ib = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if i + nb.len() <= ib.len()
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + nb.len())
+            && ib[i..i + nb.len()]
+                .iter()
+                .zip(nb)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            out.push_str(replacement);
+            i += nb.len();
+        } else {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn redact_home_paths(input: &str, home: &str) -> String {
     let home = home.trim_end_matches(['/', '\\']);
     if home.is_empty() {
         return input.to_string();
     }
-    let mut s = input.replace(home, "/home/user");
-    // Windows-style separators if home used backslashes.
     let home_slash = home.replace('\\', "/");
-    if home_slash != home {
-        s = s.replace(&home_slash, "/home/user");
-    }
     let home_backslash = home.replace('/', "\\");
+    let home_double_backslash = home_backslash.replace('\\', "\\\\");
+    let mut s = input.to_string();
+    if home_double_backslash != home_backslash {
+        s = replace_ignore_ascii_case(&s, &home_double_backslash, "/home/user");
+    }
     if home_backslash != home {
-        s = s.replace(&home_backslash, "/home/user");
+        s = replace_ignore_ascii_case(&s, &home_backslash, "/home/user");
+    }
+    s = replace_ignore_ascii_case(&s, home, "/home/user");
+    if home_slash != home {
+        s = replace_ignore_ascii_case(&s, &home_slash, "/home/user");
     }
     s
 }
@@ -1627,5 +1674,37 @@ mod tests {
             ),
             "Redacted: 3 keys, 1 email, 1 phone, 2 home paths, 1 other detail"
         );
+    }
+
+    #[test]
+    fn redact_masks_json_escaped_credentials_case_insensitive_windows_home_and_non_utf8_logs() {
+        let raw_cred = r#"body="{\"api_key\":\"my_super_secret_token_999\"}""#;
+        let out_cred = redact_for_diagnostics(raw_cred, None);
+        assert!(
+            !out_cred.contains("my_super_secret_token_999"),
+            "{out_cred}"
+        );
+        assert!(out_cred.contains("[redacted]"), "{out_cred}");
+
+        let home = r"C:\Users\jerem";
+        let lower = redact_for_diagnostics(r"opened c:\users\jerem\AppData\secret.txt", Some(home));
+        assert!(!lower.to_ascii_lowercase().contains("jerem"), "{lower}");
+        let escaped = redact_for_diagnostics(
+            r#"{"path":"C:\\Users\\jerem\\AppData\\secret.txt"}"#,
+            Some(home),
+        );
+        assert!(!escaped.to_ascii_lowercase().contains("jerem"), "{escaped}");
+
+        let dir = std::env::temp_dir().join(format!("gh-diag-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("bad.log");
+        let mut bytes = b"line one ok\n".to_vec();
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"\nline two sk-abcdefghijklmnopqrstuv\n");
+        std::fs::write(&log_path, &bytes).unwrap();
+        let tail = redacted_log_tail(&log_path, None, 200).expect("lossy tail");
+        assert!(tail.contains("line two [redacted]"), "{tail}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -534,6 +534,7 @@ pub fn shutdown_all() {
     held.slots.clear();
     held.loaded = false;
     tasks::clear_memory();
+    crate::circuit_breaker::global().reset_prefix("mcp:");
 }
 
 fn tool_offered(def: &ServerDef, raw: &str) -> bool {

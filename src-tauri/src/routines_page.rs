@@ -217,6 +217,15 @@ pub fn run_now(
     name: &str,
     route: &dyn Fn() -> Result<Route, String>,
 ) -> Result<RunResult, String> {
+    run_now_in(config_dir, name, None, route)
+}
+
+pub(crate) fn run_now_in(
+    config_dir: &Path,
+    name: &str,
+    fallback_workspace: Option<&Path>,
+    route: &dyn Fn() -> Result<Route, String>,
+) -> Result<RunResult, String> {
     let (dir, routine) = find(config_dir, name)?;
     let start = Start {
         name: routine.name.clone(),
@@ -225,7 +234,13 @@ pub fn run_now(
         inputs: Map::new(),
         why: "run now".into(),
     };
-    Ok(crate::routine_runs::run(config_dir, &start, None, route))
+    Ok(crate::routine_runs::run_in(
+        config_dir,
+        &start,
+        fallback_workspace,
+        None,
+        route,
+    ))
 }
 
 #[cfg(test)]

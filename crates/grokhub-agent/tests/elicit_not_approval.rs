@@ -100,7 +100,7 @@ impl ModelClient for Script {
                 calls: vec![FunctionCall {
                     call_id: "hard-1".into(),
                     name: "run_terminal_command".into(),
-                    arguments: r#"{"command":"sendmail user@example.com < report.txt"}"#.into(),
+                    arguments: r#"{"command":"shred --version"}"#.into(),
                 }],
                 usage: Usage::default(),
                 ..Default::default()

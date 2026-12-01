@@ -331,7 +331,6 @@ pub fn run_approved_once(workspace: &Path, tool: &str, arguments: &str) -> (Stri
 mod tests {
     use super::*;
     use crate::harness::mindcheck::SystemClock;
-    use crate::harness::HardClass;
     use grokhub_core::{AccessTier, AutoCandidate, CeilingCtx, PillMode, AUTO_PER_DAY};
 
     fn candidate(tool: &str, args: &str) -> AutoCandidate {

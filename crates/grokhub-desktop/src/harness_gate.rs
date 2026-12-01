@@ -485,12 +485,13 @@ mod tests {
         assert_eq!(spans[0].args_redacted, r#"{"chars":20}"#);
         assert!(hx::pending_parks(&dir).is_empty());
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
-        assert_eq!(
-            precheck(&pin, ON),
-            Precheck::Park {
-                class: "credentials".into(),
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-            }
+        assert!(
+            matches!(
+                precheck(&pin, ON),
+                Precheck::Refuse(ref msg) if msg.starts_with("credentials rail: typing into a password field")
+            ),
+            "credential field refused by credentials rail: {:?}",
+            precheck(&pin, ON)
         );
         // The cabin sees the park file while the MCP waits; Esc / Deny answers it.
         let cabin_dir = dir.clone();
@@ -890,15 +891,15 @@ mod tests {
             ("allow", "soft", r#"{"chars":15}"#, Some(true))
         );
         assert_eq!(first.access, "full");
-        // Spike-1a regression: a PIN field parks hard even under Full, and Deny types nothing.
-        let waiter = cabin_answers(&dir, false);
+        // Spike-1a regression: a PIN field is refused by the credentials rail before typing.
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
         let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("PIN park posted");
-        assert_eq!(req.action, "type into PIN (4 chars hidden)");
-        assert_eq!(req.class, "credentials");
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class credentials"),
+            hx::pending_parks(&dir).is_empty(),
+            "no card: credentials rail refuses"
+        );
+        assert!(
+            reply_text(&out).starts_with("credentials rail: typing into a password field"),
             "{}",
             reply_text(&out)
         );
@@ -912,13 +913,7 @@ mod tests {
             .skip(1)
             .map(|s| (s.decision.clone(), s.approval_class.clone()))
             .collect();
-        assert_eq!(
-            tail,
-            vec![
-                ("park".to_string(), "credentials".to_string()),
-                ("deny".to_string(), "credentials".to_string())
-            ]
-        );
+        assert_eq!(tail, vec![("deny".to_string(), "soft".to_string())]);
         // Drop ts_ms first: a millisecond clock like 1791467482199 contains "4821".
         let trace: String = std::fs::read_to_string(hx::span_path(&dir, "chat-1"))
             .unwrap()
@@ -1087,18 +1082,13 @@ mod tests {
                 json!({ "from_x": x, "from_y": y, "to_x": x + 1, "to_y": y }),
             )
         };
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &drag(25, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "Loadout wants to click Send in org.shop Checkout — Shop"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );
@@ -1113,7 +1103,7 @@ mod tests {
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
-        // #3: the typed fields are soft; Pay parks as money and Deny never clicks.
+        // #3: typed fields are soft; Pay/Send/Upload are refused by rails and Reset parks + Halt denies.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "user Example" })),
@@ -1122,31 +1112,22 @@ mod tests {
             &mut || false,
         );
         assert_eq!(reply_text(&out), "typed");
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("pay park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "money",
-                "Loadout wants to click Pay in org.shop Checkout — Shop"
-            )
-        );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class money"),
+            reply_text(&out).starts_with("money rail:"),
             "{}",
             reply_text(&out)
         );
-        // #4: Send parks as send.
-        let waiter = cabin_answers(&dir, false);
-        let _ = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "Loadout wants to click Send in org.shop Checkout — Shop"
-            )
+        // #4: Send refused by send rail.
+        let out = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
+        assert!(
+            reply_text(&out).starts_with("send rail:"),
+            "{}",
+            reply_text(&out)
+        );
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no park cards for money/send rails"
         );
         assert_eq!(
             s.backend_mut().clicks,
@@ -1162,12 +1143,15 @@ mod tests {
             "{}",
             reply_text(&out)
         );
-        // #9: Save is soft; Upload parks as send.
+        // #9: Save is soft; Upload is refused by send rail.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let waiter = cabin_answers(&dir, false);
-        let _ = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
-        assert_eq!(waiter.join().unwrap().expect("upload park").class, "send");
+        let out = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
+        assert!(
+            reply_text(&out).starts_with("send rail:"),
+            "{}",
+            reply_text(&out)
+        );
         assert_eq!(
             s.backend_mut().clicks,
             2,
@@ -1191,15 +1175,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                row("park", "money:Pay", None),
                 row("deny", "money:Pay", None),
-                row("park", "send:Send", None),
                 row("deny", "send:Send", None),
                 row("allow", "", Some(true)),
                 row("park", "irreversible_os:Reset", None),
                 row("deny", "irreversible_os:Reset", None),
                 row("allow", "", Some(true)),
-                row("park", "send:Upload", None),
                 row("deny", "send:Upload", None),
             ]
         );
@@ -1227,18 +1208,13 @@ mod tests {
         turn(&dir, "full");
         let mut s = shop();
         s.backend_mut().slow = true;
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("money park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "money",
-                "Loadout wants to click an unlabeled control in org.shop Checkout — Shop"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no park card: money rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class money"),
+            reply_text(&out).starts_with("money rail:"),
             "{}",
             reply_text(&out)
         );
@@ -1264,20 +1240,17 @@ mod tests {
             reply_text(&handle_desk_line(&mut s, &newline, ON, &dir, &mut || false)),
             "keyed"
         );
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &enter, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            ("send", "press Return in Slack | general | Acme")
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );
-        // A typed newline presses Enter too, and the card never shows the text.
-        let waiter = cabin_answers(&dir, false);
+        // A typed newline presses Enter too, and the send rail refuses before typing.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "see you at 5\n" })),
@@ -1285,16 +1258,12 @@ mod tests {
             &dir,
             &mut || false,
         );
-        let req = waiter.join().unwrap().expect("typed send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "type 13 chars into Slack | general | Acme and press Enter"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses typed enter"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );

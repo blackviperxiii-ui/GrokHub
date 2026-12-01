@@ -87,6 +87,16 @@ pub fn run(
     words: Option<&str>,
     route: &dyn Fn() -> Result<Route, String>,
 ) -> RunResult {
+    run_in(config_dir, start, None, words, route)
+}
+
+pub(crate) fn run_in(
+    config_dir: &Path,
+    start: &Start,
+    fallback_workspace: Option<&Path>,
+    words: Option<&str>,
+    route: &dyn Fn() -> Result<Route, String>,
+) -> RunResult {
     // One run of a routine at a time: a Run now and a trigger can meet.
     let Ok(_running) = crate::automations::Running::claim(&format!("{ID_PREFIX}{}", start.name))
     else {
@@ -100,7 +110,10 @@ pub fn run(
     let routed = route().ok();
     let workspace: PathBuf = match &routed {
         Some((_, _, workspace, _)) => workspace.clone(),
-        None => grokhub_core::paths::user_home().unwrap_or_else(|| config_dir.to_path_buf()),
+        None => fallback_workspace
+            .map(Path::to_path_buf)
+            .or_else(grokhub_core::paths::user_home)
+            .unwrap_or_else(|| config_dir.to_path_buf()),
     };
     let cancel = CancelToken::new();
     let brain = routed.as_ref().map(|(client, model, _, _)| ModelBrain {

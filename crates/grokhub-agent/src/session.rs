@@ -5,7 +5,7 @@
 //! A turn's lines are written and synced together. A torn last line is dropped and the file rewritten. Resume
 //! rebuilds the Responses `input` from the kept lines.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -350,10 +350,14 @@ fn safe_id(id: &str) -> Result<&str, String> {
 
 /// First line of the first user message, capped at 80 characters. No model call.
 pub fn local_title(text: &str) -> String {
-    let mut raw = text.trim();
+    let mut raw = grokhub_core::chat_meta::parse_reply_context(text.trim())
+        .1
+        .trim();
     if let Some(rest) = raw.strip_prefix("<user_query>") {
         if let Some((body, _)) = rest.split_once("</user_query>") {
-            raw = body.trim();
+            raw = grokhub_core::chat_meta::parse_reply_context(body.trim())
+                .1
+                .trim();
         }
     }
     let line = raw
@@ -875,6 +879,10 @@ pub fn append_turn_route(
 pub fn active_reactions(info: &SessionInfo) -> BTreeMap<String, Vec<ReactionEntry>> {
     let mut out: BTreeMap<String, Vec<ReactionEntry>> = BTreeMap::new();
     for record in &info.records {
+        if matches!(record, Record::Compaction { .. }) {
+            out.clear();
+            continue;
+        }
         if let Record::Reaction {
             message_id,
             emoji,
@@ -912,6 +920,10 @@ pub fn active_reactions(info: &SessionInfo) -> BTreeMap<String, Vec<ReactionEntr
 pub fn reply_links(info: &SessionInfo) -> BTreeMap<String, ReplyRef> {
     let mut out = BTreeMap::new();
     for record in &info.records {
+        if matches!(record, Record::Compaction { .. }) {
+            out.clear();
+            continue;
+        }
         if let Record::ReplyLink {
             message_id,
             reply_to_id,
@@ -936,6 +948,10 @@ pub fn reply_links(info: &SessionInfo) -> BTreeMap<String, ReplyRef> {
 pub fn turn_routes(info: &SessionInfo) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
     for record in &info.records {
+        if matches!(record, Record::Compaction { .. }) {
+            out.clear();
+            continue;
+        }
         if let Record::TurnRoute {
             message_id,
             model,
@@ -1020,12 +1036,14 @@ pub fn delete_session(id: &str) -> Result<(), String> {
         json!({"reason": "delete"}),
     );
     drop(_hooks);
+    let _lock = file_lock();
     tombstone(&id);
     crate::tools::lsp::shutdown_session(&id);
     stop_run(&id);
     if path.is_file() {
         fs::remove_file(&path).map_err(|err| err.to_string())?;
     }
+    drop(_lock);
     let media = sessions_dir().join(&id);
     if media.is_dir() {
         let _ = fs::remove_dir_all(&media);
@@ -1194,11 +1212,94 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
     if doomed.is_empty() {
         return Ok(Forgotten::NotSaved);
     }
+    let id_map = message_id_remap(&visible, &doomed);
     drop_slots(&mut info.records, &doomed);
+    remap_post_compaction_metadata(&mut info.records, &id_map);
     write_session(&info)?;
     drop(lock);
     bump_history();
     Ok(Forgotten::Removed)
+}
+
+fn message_id_remap(visible: &[(Slot, InputItem)], doomed: &[Slot]) -> HashMap<String, String> {
+    let mut id_map = HashMap::new();
+    let mut old_idx = 0usize;
+    let mut new_idx = 0usize;
+    for (slot, item) in visible {
+        if !is_shown_message(item) {
+            continue;
+        }
+        let old_id = format!("m-{old_idx}");
+        old_idx += 1;
+        if !doomed.contains(slot) {
+            id_map.insert(old_id, format!("m-{new_idx}"));
+            new_idx += 1;
+        }
+    }
+    id_map
+}
+
+fn remap_post_compaction_metadata(records: &mut Vec<Record>, id_map: &HashMap<String, String>) {
+    let start = records
+        .iter()
+        .rposition(|r| matches!(r, Record::Compaction { .. }))
+        .map_or(0, |i| i + 1);
+    let mut idx = 0usize;
+    records.retain_mut(|rec| {
+        let keep = if idx < start {
+            true
+        } else {
+            match rec {
+                Record::Reaction { message_id, .. } | Record::TurnRoute { message_id, .. } => {
+                    if let Some(next) = id_map.get(message_id) {
+                        *message_id = next.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Record::ReplyLink {
+                    message_id,
+                    reply_to_id,
+                    ..
+                } => {
+                    if let Some(next) = id_map.get(message_id) {
+                        *message_id = next.clone();
+                        if let Some(next_target) = id_map.get(reply_to_id) {
+                            *reply_to_id = next_target.clone();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Record::Item(InputItem::Message { role, content }) if role == "user" => {
+                    for part in content.iter_mut() {
+                        if let ContentPart::InputText(txt) = part {
+                            let (maybe_reply, tail) =
+                                grokhub_core::chat_meta::parse_reply_context(txt);
+                            if let Some(mut reply) = maybe_reply {
+                                if let Some(next_target) = id_map.get(&reply.id) {
+                                    if next_target != &reply.id {
+                                        reply.id = next_target.clone();
+                                        *txt = format!(
+                                            "{}{}",
+                                            grokhub_core::chat_meta::format_reply_context(&reply),
+                                            tail
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => true,
+            }
+        };
+        idx += 1;
+        keep
+    });
 }
 
 /// Where a visible item sits: a top-level record, or item `j` of the
@@ -1294,7 +1395,13 @@ fn user_text(item: &InputItem) -> Option<String> {
     match item {
         InputItem::Message { role, content } if role == "user" => {
             let text = visible_text(role, content);
-            (!text.trim().is_empty()).then_some(text)
+            let stripped = grokhub_core::chat_meta::parse_reply_context(&text).1;
+            let chosen = if stripped.trim().is_empty() {
+                text
+            } else {
+                stripped.to_string()
+            };
+            (!chosen.trim().is_empty()).then_some(chosen)
         }
         _ => None,
     }
@@ -1704,6 +1811,9 @@ fn touch(id: &str, cwd: &str, model: &str) -> Result<(), String> {
     }
     let path = session_file(id)?;
     let _lock = file_lock();
+    if tombstoned(id) {
+        return Ok(());
+    }
     // A file with no whole line yet (a header torn by a crash, or the empty
     // file its repair leaves) gets the header again: a turn appended after
     // it would otherwise read back as a chat with no header.
@@ -1772,8 +1882,10 @@ fn append_lines(id: &str, lines: &[u8]) -> Result<(), String> {
     }
     let path = session_file(id)?;
     let _lock = file_lock();
+    if tombstoned(id) || !path.is_file() {
+        return Ok(());
+    }
     let mut file = OpenOptions::new()
-        .create(true)
         .append(true)
         .open(&path)
         .map_err(|err| err.to_string())?;
@@ -4317,5 +4429,94 @@ mod tests {
         append_reaction(id, "m-1", "👍", true, 1_700_000_000_004, None, None).unwrap();
         let reloaded3 = load_session(id).unwrap();
         assert!(active_reactions(&reloaded3).is_empty());
+    }
+
+    #[test]
+    fn local_title_and_forget_strip_reply_context_and_delete_does_not_race_append() {
+        let (_dir, _guard) = isolated("reply-forget-race");
+        let reply = ReplyRef {
+            id: "m-1".into(),
+            role: "assistant".into(),
+            text: "First answer.".into(),
+        };
+        let header = grokhub_core::chat_meta::format_reply_context(&reply);
+        assert_eq!(
+            local_title(&format!("{header}follow up question")),
+            "follow up question"
+        );
+
+        let id = "shell-forget-reply-1";
+        let q_msg = InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(format!("{header}ok"))],
+        };
+        let a_msg = InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText("noted".into())],
+        };
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[q_msg, a_msg],
+            &Usage::default(),
+            "included",
+            &format!("{header}ok"),
+        )
+        .unwrap();
+        let plain_user = InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("thanks — is it ok now".into())],
+        };
+        let plain_asst = InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText("yes".into())],
+        };
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[plain_user, plain_asst],
+            &Usage::default(),
+            "included",
+            "thanks — is it ok now",
+        )
+        .unwrap();
+        assert_eq!(
+            forget_message(
+                id,
+                Forget::Ask {
+                    text: "ok",
+                    later: 0,
+                }
+            ),
+            Ok(Forgotten::Removed)
+        );
+        let after = load_session(id).unwrap();
+        let kept_texts: Vec<String> = after
+            .input()
+            .into_iter()
+            .filter_map(|it| user_text(&it))
+            .collect();
+        assert_eq!(kept_texts, vec!["thanks — is it ok now".to_string()]);
+
+        // Delete vs concurrent append_reaction race must never leave a headerless file.
+        let race_id = "shell-del-react-race";
+        record_turn(
+            race_id,
+            "",
+            "grok-4",
+            &[InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            &Usage::default(),
+            "included",
+            "hi",
+        )
+        .unwrap();
+        delete_session(race_id).unwrap();
+        append_reaction(race_id, "m-0", "🔥", false, 1, None, None).unwrap();
+        assert!(!session_file(race_id).unwrap().exists());
     }
 }

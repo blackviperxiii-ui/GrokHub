@@ -65,14 +65,17 @@ pub fn parse_reply_context(raw: &str) -> (Option<ReplyRef>, &str) {
         return (None, raw);
     };
     let after_meta = &rest[end_meta + REPLY_SUFFIX.len()..];
-    let after_newline = after_meta.strip_prefix('\n').unwrap_or(after_meta);
+    let after_newline = after_meta
+        .strip_prefix("\r\n")
+        .or_else(|| after_meta.strip_prefix('\n'))
+        .unwrap_or(after_meta);
     let expected_bracket = format!("[Replying to message {}:", reply.id);
-    if let Some(after_line) = after_newline
-        .strip_prefix(&expected_bracket)
-        .and_then(|s| s.split_once("]\n"))
-        .map(|(_, tail)| tail)
-    {
-        return (Some(reply), after_line);
+    if let Some(after_line) = after_newline.strip_prefix(&expected_bracket) {
+        if let Some((line_end, tail)) = after_line.split_once('\n') {
+            if line_end.trim_end_matches('\r').ends_with(']') {
+                return (Some(reply), tail);
+            }
+        }
     }
     (Some(reply), after_newline)
 }
@@ -94,6 +97,21 @@ mod tests {
         let (parsed, clean) = parse_reply_context(&prompt);
         assert_eq!(parsed, Some(r));
         assert_eq!(clean, "sounds good, do that");
+    }
+
+    #[test]
+    fn parse_reply_context_strips_crlf_headers() {
+        let raw = "<!--reply:{\"id\":\"m-2\",\"role\":\"assistant\",\"text\":\"hi\"}-->\r\n[Replying to message m-2: \"hi\"]\r\nfollow up";
+        let (parsed, tail) = parse_reply_context(raw);
+        assert_eq!(
+            parsed,
+            Some(ReplyRef {
+                id: "m-2".into(),
+                role: "assistant".into(),
+                text: "hi".into(),
+            })
+        );
+        assert_eq!(tail, "follow up");
     }
 
     #[test]

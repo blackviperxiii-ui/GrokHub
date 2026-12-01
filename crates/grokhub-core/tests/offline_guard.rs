@@ -139,6 +139,9 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/grokhub-core/src/companion/wardrobe.rs", 1, "tool-title mood word list"),
     ("crates/grokhub-agent/src/routine_draft.rs", 1, "saved-step tool label list (web_fetch is \"fetch\")"),
     ("crates/grokhub-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),
+    ("crates/grokhub-agent/src/drive.rs", 1, "tool label word list (\"fetch\" for fetch_page)"),
+    ("crates/grokhub-agent/src/harness/rails.rs", 1, "fetcher command word list (`\"fetch\"` in FETCHERS)"),
+    ("crates/grokhub-agent/src/route/intent.rs", 2, "intent keyword word list (`\"fetch\"` and `\"pull\"`)"),
     ("src-tauri/src/sessions_board.rs", 1, "Sessions board PR link parser: the /pull/ segment of a github.com URL in transcript text"),
 ];
 

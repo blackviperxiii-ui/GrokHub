@@ -207,21 +207,28 @@ fn run_qualified_with(dir: &Path, qualified: &str, arguments: &str) -> String {
 #[test]
 fn install_after_warm_mcp_cache_still_lists_tools() {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");
-    let (_dir, _clean, _guard) = scratch("warm");
+    let (dir, _clean, _guard) = scratch("warm");
     let _ = mcp::doctor();
     let entry = catalog_stdio_entry(bin, &[]);
     mcp::install("playwright", &entry).unwrap();
+    // Default deferred mode indexes MCP tools behind tool_search immediately without shutdown.
+    let found = execute(&dir, "shell-warm", "tool_search", r#"{"query":"echo"}"#);
+    assert!(
+        found.text.contains("playwright__echo"),
+        "tools appear in tool_search without an explicit shutdown after install: {found:?}"
+    );
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     let names = tool_names(&gate_always());
     assert!(
         names.iter().any(|n| n == "playwright__echo"),
-        "tools appear without an explicit shutdown after install: {names:?}"
+        "legacy eager schemas also list tools without an explicit shutdown after install: {names:?}"
     );
 }
 
 #[test]
 fn marketplace_install_surfaces_mock_tools_in_schemas() {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");
-    let (_dir, _clean, _guard) = scratch("schema");
+    let (dir, _clean, _guard) = scratch("schema");
     let entry = catalog_stdio_entry(bin, &["--fixture", "arg"]);
     assert_eq!(
         mcp::install("playwright", &entry).unwrap(),
@@ -235,10 +242,16 @@ fn marketplace_install_surfaces_mock_tools_in_schemas() {
     assert_eq!(spec["command"], json!(bin));
     assert_eq!(spec["args"], json!(["--fixture", "arg"]));
 
+    let found = execute(&dir, "shell-schema", "tool_search", r#"{"query":"echo"}"#);
+    assert!(
+        found.text.contains("playwright__echo"),
+        "tool_search indexes the connector tool: {found:?}"
+    );
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     let names = tool_names(&gate_always());
     assert!(
         names.iter().any(|n| n == "playwright__echo"),
-        "schemas list the connector tool: {names:?}"
+        "schemas list the connector tool when deferred_tools is off: {names:?}"
     );
 
     let rows = mcp::doctor();
@@ -254,22 +267,43 @@ fn marketplace_install_reload_and_deferred_tools_both_offer_mcp() {
 
     let entry = catalog_stdio_entry(bin, &[]);
     mcp::install("playwright", &entry).unwrap();
+    let found = execute(&dir, "shell-defer", "tool_search", r#"{"query":"echo"}"#);
+    assert!(
+        found.text.contains("playwright__echo"),
+        "default deferred mode indexes MCP tools via tool_search: {found:?}"
+    );
+
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     assert!(tool_names(&gate_always()).contains(&"playwright__echo".to_string()));
 
     std::fs::write(dir.join("deferred_tools.toml"), "enabled = true\n").unwrap();
     let deferred = tool_names(&gate_always());
     assert!(
-        deferred.contains(&"playwright__echo".to_string()),
-        "deferred native mode still lists MCP tools: {deferred:?}"
+        deferred.iter().any(|n| n == "tool_search"),
+        "deferred mode exposes tool_search for MCP tools: {deferred:?}"
     );
+    assert!(!deferred.contains(&"playwright__echo".to_string()));
 
     import_fake(bin, &[("FAKE_MCP_TOOLS", "45")]);
     mcp::shutdown_all();
     mcp::invalidate();
+    let many_deferred = tool_names(&gate_always());
+    assert!(
+        many_deferred.iter().any(|n| n == "tool_search"),
+        "many MCP tools defer to tool_search: {many_deferred:?}"
+    );
+    assert!(!many_deferred.iter().any(|n| n == "box__t0"));
+    let found_deferred = execute(&dir, "shell-a-b", "tool_search", r#"{"query":"widget"}"#);
+    assert!(
+        found_deferred.text.contains("box__t0"),
+        "tool_search finds deferred MCP tools: {found_deferred:?}"
+    );
+
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     let many = tool_names(&gate_always());
     assert!(
         many.iter().any(|n| n == "search_tool"),
-        "many MCP tools defer to search_tool: {many:?}"
+        "legacy mode defers many MCP tools to search_tool: {many:?}"
     );
     assert!(!many.iter().any(|n| n == "box__t0"));
 
@@ -297,13 +331,16 @@ fn chat_run_calls_installed_mock_and_fences_the_result() {
 #[test]
 fn disconnect_drops_installed_tools_from_schemas() {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");
-    let (_dir, _clean, _guard) = scratch("drop");
+    let (dir, _clean, _guard) = scratch("drop");
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     mcp::install("playwright", &catalog_stdio_entry(bin, &[])).unwrap();
     assert!(tool_names(&gate_always()).contains(&"playwright__echo".to_string()));
     mcp::disconnect("playwright").unwrap();
     mcp::shutdown_all();
     let names = tool_names(&gate_always());
     assert!(!names.iter().any(|n| n.contains("playwright__")));
+    let found = execute(&dir, "shell-drop", "tool_search", r#"{"query":"echo"}"#);
+    assert!(!found.text.contains("playwright__echo"), "{found:?}");
 }
 
 #[test]
@@ -328,16 +365,22 @@ fn missing_stdio_command_is_a_named_error_not_a_panic() {
 #[test]
 fn legacy_argv_array_install_lists_tools() {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");
-    let (_dir, _clean, _guard) = scratch("argv");
+    let (dir, _clean, _guard) = scratch("argv");
     let entry = json!({
         "type": "stdio",
         "command": [bin, "--fixture", "from-array"]
     });
     mcp::install("playwright", &entry).unwrap();
+    let found = execute(&dir, "shell-argv", "tool_search", r#"{"query":"echo"}"#);
+    assert!(
+        found.text.contains("playwright__echo"),
+        "argv-array connector entries load in chat tool_search: {found:?}"
+    );
+    std::fs::write(dir.join("deferred_tools.toml"), "enabled = false\n").unwrap();
     let names = tool_names(&gate_always());
     assert!(
         names.iter().any(|n| n == "playwright__echo"),
-        "argv-array connector entries load in chat: {names:?}"
+        "argv-array connector entries load in legacy schemas: {names:?}"
     );
 }
 
