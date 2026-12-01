@@ -220,6 +220,46 @@ pub fn plan_note_now() -> Option<String> {
     )
 }
 
+/// Billing team / blocked state summary shown in Settings → Account from fields xAI
+/// actually returned (never guesses a team name).
+pub fn billing_note_for(
+    quota: &grokhub_core::model_registry::quota::XaiQuota,
+    has_oauth: bool,
+    has_api_key: bool,
+) -> Option<String> {
+    let team = quota
+        .team_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            quota
+                .team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if has_oauth && quota.team_blocked == Some(true) {
+        return Some(match team {
+            Some(t) => format!("API team: {t} (spending limit $0, blocked)"),
+            None => "API team: blocked (spending limit $0)".to_string(),
+        });
+    }
+    if has_api_key {
+        return team.map(|t| format!("API key · team {t}"));
+    }
+    if has_oauth {
+        return team.map(|t| format!("API team: {t}"));
+    }
+    None
+}
+
+/// Load `quota.json` from `config_dir` and format [`billing_note_for`].
+pub fn billing_note(config_dir: &Path, has_oauth: bool, has_api_key: bool) -> Option<String> {
+    let q = grokhub_core::model_registry::store::load_quota(config_dir).xai;
+    billing_note_for(&q, has_oauth, has_api_key)
+}
+
 #[cfg(test)]
 #[path = "spend_cards_tests.rs"]
 mod tests;

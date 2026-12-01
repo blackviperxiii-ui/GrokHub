@@ -302,6 +302,12 @@ pub struct SettingsView {
     pub dock_panels: bool,
     /// The dock's pane layout, kept in `shell.json`.
     pub dock_layout: settings::DockLayout,
+    /// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
+    pub grok_cli_proxy: bool,
+    /// True while the unofficial Grok CLI proxy is auto-paused for 24h.
+    pub grok_cli_proxy_paused: bool,
+    /// Billing team / blocked status line from returned xAI metadata only.
+    pub billing_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,9 +319,15 @@ struct ChatEvent<'a> {
 
 fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
+    let has_api_key = credential::has_key();
+    let billing_note = spend_cards::billing_note(
+        &grokhub_agent::perm::app_config_dir(),
+        signed_in.is_some(),
+        has_api_key,
+    );
     SettingsView {
         close_to_tray: settings.close_to_tray,
-        has_api_key: credential::has_key(),
+        has_api_key,
         plan_note: signed_in
             .as_ref()
             .and_then(|_| spend_cards::plan_note_now()),
@@ -334,6 +346,11 @@ fn view(settings: &ShellSettings) -> SettingsView {
         chat_objectives: settings.chat_objectives,
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
+        grok_cli_proxy: settings.grok_cli_proxy,
+        grok_cli_proxy_paused: grokhub_agent::providers::grok_cli_proxy::is_paused(
+            grokhub_core::now_ms(),
+        ),
+        billing_note,
     }
 }
 
@@ -697,6 +714,19 @@ fn set_dock_panels(state: State<'_, ShellState>, on: bool) -> Result<SettingsVie
         ..current(&state)
     };
     settings::save(&state.config_dir, &next)?;
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    Ok(view(&next))
+}
+
+/// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
+#[tauri::command]
+fn set_grok_cli_proxy(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
+    let next = ShellSettings {
+        grok_cli_proxy: on,
+        ..current(&state)
+    };
+    settings::save(&state.config_dir, &next)?;
+    grokhub_agent::providers::grok_cli_proxy::set_enabled(on);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
 }
@@ -1096,7 +1126,14 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
             .with_loopback_url(&url)?;
         return Ok((client, AuthKind::ApiKey));
     }
-    signed_client(oauth::bearer(&oauth::Keychain), credential::load_key, idle)
+    let oauth_cooled =
+        grokhub_agent::credit_guard::in_credit_cooldown("xai:oauth", grokhub_core::now_ms());
+    signed_client_with_cooldown(
+        oauth_cooled,
+        || oauth::bearer(&oauth::Keychain),
+        credential::load_key,
+        idle,
+    )
 }
 
 fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
@@ -1127,6 +1164,25 @@ fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Like [`signed_client`], but when the sign-in meter is cooling after a
+/// spending-limit/credit failure and an API key exists, prefers the key with
+/// zero OAuth calls during the cooldown.
+fn signed_client_with_cooldown(
+    oauth_cooled: bool,
+    oauth: impl FnOnce() -> Result<Option<String>, String>,
+    key: impl FnOnce() -> Result<String, String>,
+    idle: Duration,
+) -> Result<(XaiClient, AuthKind), String> {
+    if oauth_cooled {
+        return signed_client(
+            Err("Your Grok account credit is cooling down and no API key is set.".into()),
+            key,
+            idle,
+        );
+    }
+    signed_client(oauth(), key, idle)
 }
 
 /// Picks the bearer: a live Grok sign-in wins over a key. A sign-in that
@@ -9861,6 +9917,19 @@ mod sign_in_tests {
             kind(signed_client(Ok(None), none, idle)),
             Err(grokhub_core::XAI_NEED_SIGNIN.to_string())
         );
+
+        let mut oauth_hits = 0usize;
+        let cooled_res = signed_client_with_cooldown(
+            true,
+            || {
+                oauth_hits += 1;
+                Ok(Some("at".into()))
+            },
+            key,
+            idle,
+        );
+        assert_eq!(kind(cooled_res), Ok(AuthKind::ApiKey));
+        assert_eq!(oauth_hits, 0);
     }
 }
 
@@ -10012,6 +10081,7 @@ pub fn run() {
             startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
+            grokhub_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
             startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
@@ -10409,6 +10479,7 @@ pub fn run() {
             save_settings,
             set_theme,
             set_dock_panels,
+            set_grok_cli_proxy,
             save_dock_layout,
             open_external,
             set_api_key,

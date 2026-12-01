@@ -64,6 +64,7 @@ mod post_check;
 mod prefix_cache;
 pub mod prefix_guard;
 mod prompt;
+pub mod providers;
 pub mod repair;
 pub mod repo_map;
 mod repo_rules;

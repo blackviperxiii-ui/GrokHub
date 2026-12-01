@@ -70,16 +70,24 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
             }
         }
     }
+    let mut xai_unblocked = false;
     update(config_dir, |ledger| {
         let changed = openrouter.is_some() || xai.is_some();
         if let Some(read) = openrouter {
             ledger.openrouter = read;
         }
         if let Some(read) = xai {
+            xai_unblocked = !read.blocked();
             ledger.xai = read;
         }
         changed
-    })
+    });
+    if xai_unblocked {
+        crate::credit_guard::clear_credit_cooldown("xai");
+        crate::credit_guard::clear_credit_cooldown("xai:oauth");
+        super::live::clear_xai_cool(config_dir);
+    }
+    load_quota(config_dir)
 }
 
 /// A provider call failed. OpenRouter account errors stamp a re-read

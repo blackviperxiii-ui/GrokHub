@@ -70,6 +70,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/grokhub-core/src/http.rs", 1, "agent factory (LU-12, ureq 3): no guard of its own; each caller below runs its guard first, and public_only dials public_only_resolve (refuses all while on)"),
     // Model providers.
     ("crates/grokhub-agent/src/client.rs", 1, "XaiClient::once: egress guard (api.x.ai); a refusal is Protocol, never retried"),
+    ("crates/grokhub-agent/src/providers/grok_cli_proxy.rs", 1, "GrokCliProxyClient::try_stream: offline::check_url + guard_egress before calling cli-chat-proxy.grok.com"),
     ("crates/grokhub-agent/src/ws_mode.rs", 2, "WsPool::turn (TCP connect, then the WebSocket upgrade): XaiClient::over_socket runs the egress guard (api.x.ai) first; a refusal is Protocol, never retried"),
     ("crates/grokhub-agent/src/route/providers.rs", 1, "providers you added: guard_provider / provider_or_park"),
     // Model registry, probes, connectivity.

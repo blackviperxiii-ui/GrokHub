@@ -144,6 +144,9 @@ pub struct ShellSettings {
     /// leniently: a value this build cannot read resets the layout alone.
     #[serde(default, deserialize_with = "lenient_dock_layout")]
     pub dock_layout: DockLayout,
+    /// Unofficial Grok CLI proxy toggle under Settings → Account. On by default.
+    #[serde(default = "on")]
+    pub grok_cli_proxy: bool,
 }
 
 /// One pane of the dock: its page tabs, the tab showing, and its share of
@@ -397,6 +400,7 @@ impl Default for ShellSettings {
             chat_objectives: false,
             dock_panels: false,
             dock_layout: DockLayout::default(),
+            grok_cli_proxy: true,
         }
     }
 }
@@ -567,6 +571,7 @@ mod tests {
                 chat_objectives: false,
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
+                grok_cli_proxy: true,
             }
         );
     }
@@ -660,6 +665,7 @@ mod tests {
                 ],
                 focused: 1,
             },
+            grok_cli_proxy: false,
         };
         save(&dir, &wanted).expect("save");
         assert_eq!(load(&dir), wanted);
@@ -746,6 +752,7 @@ mod tests {
                 chat_objectives: false,
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
+                grok_cli_proxy: true,
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -794,6 +801,7 @@ mod tests {
                 chat_objectives: false,
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
+                grok_cli_proxy: true,
             }
         );
         save(&dir, &loaded).expect("save");

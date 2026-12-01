@@ -433,6 +433,8 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     if rule == "handoff:credit" {
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
+        } else if !super::local::is_local(model) {
+            cool_until(config_dir, "xai/*", until);
         }
         let provider_key = if let Some((p, _)) = model.split_once('/') {
             p.to_ascii_lowercase()
@@ -446,6 +448,15 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
             "xai".to_string()
         };
         crate::credit_guard::record_credit_exhausted(&provider_key, now_ms);
+    }
+}
+
+/// Clear xAI's route cooldown in `config_dir` once a quota check shows credit is available again.
+pub(crate) fn clear_xai_cool(config_dir: &Path) {
+    let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = cooling.get_mut(config_dir) {
+        m.remove("xai/*");
+        m.retain(|k, _| !k.starts_with("grok-"));
     }
 }
 
@@ -476,6 +487,7 @@ pub(crate) fn cooling(config_dir: &Path, model: &str, now_ms: u64) -> bool {
     let hot = |key: &str| m.get(key).is_some_and(|until| now_ms < *until);
     hot(model)
         || (!model.ends_with(":free") && account_key(model).is_some_and(|account| hot(&account)))
+        || (!model.contains('/') && !super::local::is_local(model) && hot("xai/*"))
 }
 
 /// App-side send rate counters are disabled; server responses govern limits.
@@ -2393,12 +2405,39 @@ pub fn stream_routed(
                 },
             )
         } else {
-            client.stream(&sent, cancel, &mut |ev: StreamEvent| {
-                if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
-                    streamed = true;
+            let proxy_turn = client.oauth_bearer().and_then(|oauth_tok| {
+                if !crate::providers::grok_cli_proxy::should_try(
+                    crate::providers::grok_cli_proxy::is_enabled(),
+                    grokhub_core::now_ms(),
+                ) {
+                    return None;
                 }
-                super::adult::guard(&mut reply, &mut *sink, ev)
-            })
+                let proxy = crate::providers::grok_cli_proxy::GrokCliProxyClient::new(
+                    oauth_tok,
+                    &dir,
+                    Duration::from_secs(120),
+                );
+                let mut proxy_sink = |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev);
+                };
+                match proxy.try_stream(&sent, cancel, &mut proxy_sink) {
+                    Ok(turn) => Some(Ok(turn)),
+                    Err(e) if streamed || cancel.is_cancelled() => Some(Err(e.client_error())),
+                    Err(_) => None,
+                }
+            });
+            match proxy_turn {
+                Some(res) => res,
+                None => client.stream(&sent, cancel, &mut |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev)
+                }),
+            }
         };
         match step_out {
             Ok(turn) => {
@@ -2881,6 +2920,33 @@ mod card_964_tests {
             .expect("speed goal injected for active auto voice turn");
         assert_eq!(goal.goal, super::super::goal::Goal::Speed);
         assert_eq!(goal.reason, super::super::voice_route::VOICE_SPEED_REASON);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xai_credit_cooldown_covers_all_xai_models_and_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-xai-cool-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = grokhub_core::now_ms();
+        let err = ClientError::PaymentRequired {
+            status: 402,
+            message: "spending limit".into(),
+        };
+        cool_down_for(&dir, "grok-4.3", &err, now);
+        assert!(cooling(&dir, "grok-4.3", now + 1_000));
+        assert!(cooling(&dir, "grok-3", now + 1_000));
+        assert!(crate::credit_guard::in_credit_cooldown(
+            "xai:oauth",
+            now + 1_000
+        ));
+        clear_xai_cool(&dir);
+        crate::credit_guard::clear_credit_cooldown("xai:oauth");
+        assert!(!cooling(&dir, "grok-4.3", now + 1_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
