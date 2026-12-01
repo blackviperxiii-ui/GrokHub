@@ -76,6 +76,7 @@ pub mod post_turn;
 mod proactive;
 pub mod provenance;
 mod rails;
+pub use rails::scrub;
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
