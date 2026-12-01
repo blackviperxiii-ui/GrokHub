@@ -7,11 +7,8 @@ const shell = vi.fn(() => true);
 
 vi.mock("./transport", () => ({
   call: (...args: unknown[]) => invoke(...args),
-  inShell: () => shell(),
-}));
-
-vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string, protocol: string) => `${protocol}://localhost/${path}`,
+  inShell: () => shell(),
 }));
 
 vi.mock("./external", () => ({

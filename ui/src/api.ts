@@ -1,7 +1,13 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { call as invoke, GAP_EVENT, inShell, subscribe } from "./transport";
+import {
+  call as invoke,
+  currentWebview,
+  GAP_EVENT,
+  inShell,
+  subscribe,
+  type UnlistenFn,
+} from "./transport";
 
 /** How chat handles tools that change things (the cabin's permission mode). */
 export type Approvals = "ask" | "auto" | "always";
@@ -586,8 +592,8 @@ export async function onFileDrop(
   handler: (paths: string[]) => void,
 ): Promise<UnlistenFn> {
   if (!inShell()) return () => {};
-  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-  return getCurrentWebview().onDragDropEvent((event) => {
+  const webview = await currentWebview();
+  return webview.onDragDropEvent((event) => {
     if (event.payload.type === "drop" && event.payload.paths.length > 0)
       handler(event.payload.paths);
   });
