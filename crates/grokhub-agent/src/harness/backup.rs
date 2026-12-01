@@ -1842,14 +1842,13 @@ mod tests {
             name: "hard_money_stub",
             arguments: "{}",
         });
-        assert!(matches!(
+        assert_eq!(
             money,
-            GateOutcome::Park {
-                hard: Some(HardClass::Money),
-                needs_user: true,
-                ..
+            GateOutcome::Refuse {
+                reason: "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
+                    .into()
             }
-        ));
+        );
     }
 
     #[test]

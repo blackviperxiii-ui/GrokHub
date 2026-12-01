@@ -22,6 +22,13 @@
 //! refused; anything else runs, a command inside the sandbox with its traffic
 //! on the egress log.
 //!
+//! Money: a payment tool runs when it names its amount in US dollars and
+//! stays under [`SPEND_PER_ACTION_CENTS`] for one payment and
+//! [`SPEND_PER_DAY_CENTS`] over the last 24 hours ([`note_spend`] keeps the
+//! tally). A payment with no readable amount, or in another currency, is
+//! refused. A pay click or keystroke shows no amount, so it keeps its card.
+//! Model usage is not money here and is never capped.
+//!
 //! Credentials: a shell read of a secret store, or a tool named for secrets,
 //! runs when nothing in it would carry a secret off this computer, and its
 //! output reaches the model redacted ([`scrub`]). A secret written into the
@@ -36,7 +43,7 @@ use super::hard::{
     classify, click_rule, command_arg, holds_send, is_typing_tool, name_class, use_tool_target,
     HardClass, HardHit, SHELL_TOOLS,
 };
-use super::{provenance, send_hold};
+use super::{provenance, send_hold, spend_log};
 
 /// The step a rail reads, as the gate got it.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +66,9 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
         }
         HardClass::Credentials => {
             credentials(subject).map(|rail| rail.map_err(|why| format!("credentials rail: {why}")))
+        }
+        HardClass::Money => {
+            money(subject).map(|rail| rail.map_err(|why| format!("money rail: {why}")))
         }
         _ => None,
     }
@@ -365,6 +375,192 @@ fn uploads(words: &[String]) -> Option<String> {
         _ => false,
     };
     sends.then_some(head)
+}
+
+/// The most one payment may spend: $25.
+pub const SPEND_PER_ACTION_CENTS: u64 = 2_500;
+/// The most payments may spend over any 24 hours: $100.
+pub const SPEND_PER_DAY_CENTS: u64 = 10_000;
+
+/// `None` for a click, a keystroke, typing or a model route: no amount to
+/// read, so the gate stays as it was.
+fn money(subject: Subject<'_>) -> Option<Result<(), String>> {
+    match subject {
+        Subject::Tool { name, arguments } => {
+            let cents = payment_cents(name, arguments)?;
+            let spent = spend_log::spent_within_day(
+                &grokhub_core::paths::config_dir(),
+                grokhub_core::now_ms(),
+            );
+            Some(cents.and_then(|cents| within_caps(cents, spent)))
+        }
+        Subject::Shell { .. } => Some(Err(
+            "a payment run as a command shows no amount, so the spend cap can't be checked; use the payment's own tool".into(),
+        )),
+        Subject::Desk { .. } | Subject::Other => None,
+    }
+}
+
+/// A payment tool's amount in cents. `None` when the call is not a payment
+/// tool's own call.
+fn payment_cents(name: &str, arguments: &str) -> Option<Result<u64, String>> {
+    if name == "use_tool" {
+        if let Some((inner, args)) = use_tool_target(arguments) {
+            return payment_cents(&inner, &args);
+        }
+    }
+    let leaf = name.rsplit("__").next().unwrap_or(name);
+    if is_typing_tool(leaf) || name_class(name) != Some(HardClass::Money) {
+        return None;
+    }
+    Some(spend_cents(arguments))
+}
+
+fn within_caps(cents: u64, spent: u64) -> Result<(), String> {
+    if cents > SPEND_PER_ACTION_CENTS {
+        return Err(format!(
+            "{} is over the {} limit for one payment",
+            dollars(cents),
+            dollars(SPEND_PER_ACTION_CENTS)
+        ));
+    }
+    if spent + cents > SPEND_PER_DAY_CENTS {
+        return Err(format!(
+            "{} would bring the last 24 hours' spending to {}, over the {} daily limit",
+            dollars(cents),
+            dollars(spent + cents),
+            dollars(SPEND_PER_DAY_CENTS)
+        ));
+    }
+    Ok(())
+}
+
+fn dollars(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+/// Counts a payment that ran toward the daily limit. Call it once the tool
+/// has run without failing.
+pub fn note_spend(name: &str, arguments: &str) {
+    if let Some(Ok(cents)) = payment_cents(name, arguments) {
+        let _ = spend_log::record(
+            &grokhub_core::paths::config_dir(),
+            grokhub_core::now_ms(),
+            cents,
+        );
+    }
+}
+
+const NO_AMOUNT: &str =
+    "the step names no amount, so the spend cap can't be checked; name the amount in US dollars";
+
+/// Every amount the arguments name, summed, in cents: a key holding
+/// `amount`, `total`, `price` or `cost`, times a `quantity` beside it. A key
+/// ending in `cents` or `_minor` is cents; any other is whole dollars, the
+/// larger reading when a tool's unit is unknown. Another currency is
+/// refused, since the caps are in US dollars.
+fn spend_cents(arguments: &str) -> Result<u64, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(arguments).map_err(|_| NO_AMOUNT.to_string())?;
+    let mut total: Option<u64> = None;
+    walk_amounts(&value, 0, &mut total)?;
+    total.ok_or_else(|| NO_AMOUNT.to_string())
+}
+
+fn walk_amounts(
+    value: &serde_json::Value,
+    depth: usize,
+    total: &mut Option<u64>,
+) -> Result<(), String> {
+    if depth > 6 {
+        return Ok(());
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                walk_amounts(item, depth + 1, total)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let quantity = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("quantity") || k.eq_ignore_ascii_case("qty"))
+                .and_then(|(_, v)| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .filter(|q| *q >= 1.0)
+                .unwrap_or(1.0);
+            for (key, item) in map {
+                let key = key.to_ascii_lowercase();
+                if key.contains("currency") {
+                    if let Some(code) = item.as_str() {
+                        if !code.trim().eq_ignore_ascii_case("usd") {
+                            return Err(format!(
+                                "the spend cap is in US dollars, and this payment is in {}",
+                                code.trim()
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if is_amount_key(&key) && !(item.is_object() || item.is_array()) {
+                    if let Some(units) = amount_of(item)? {
+                        let cents = if key.ends_with("cents") || key.ends_with("_minor") {
+                            units * quantity
+                        } else {
+                            units * quantity * 100.0
+                        };
+                        let cents = cents.abs().round().min(u64::MAX as f64) as u64;
+                        *total = Some(total.unwrap_or(0).saturating_add(cents));
+                    }
+                    continue;
+                }
+                walk_amounts(item, depth + 1, total)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_amount_key(key: &str) -> bool {
+    let words: Vec<&str> = key
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    ["amount", "total", "price", "cost"]
+        .iter()
+        .any(|w| key.contains(w))
+        && !words
+            .iter()
+            .any(|w| ["count", "id", "ids", "quantity", "percent", "rate"].contains(w))
+}
+
+/// A number, or text like `$20.00` or `20 USD`. Text that is no amount (a
+/// price id) is not one; a sign of another currency is refused.
+fn amount_of(value: &serde_json::Value) -> Result<Option<f64>, String> {
+    if let Some(n) = value.as_f64() {
+        return Ok(Some(n));
+    }
+    let Some(text) = value.as_str() else {
+        return Ok(None);
+    };
+    let text = text.trim();
+    if let Some(sign) = ['€', '£', '¥', '₹', '₩', '₽', '₺', '₦', '₱', '₪', '฿']
+        .iter()
+        .find(|c| text.contains(**c))
+    {
+        return Err(format!(
+            "the spend cap is in US dollars, and this payment is in {sign}"
+        ));
+    }
+    let lower = text.to_ascii_lowercase();
+    let bare = lower
+        .trim_start_matches("us$")
+        .trim_start_matches("usd")
+        .trim_start_matches('$')
+        .trim_end_matches("usd")
+        .trim()
+        .replace(',', "");
+    Ok(bare.parse::<f64>().ok().filter(|n| n.is_finite()))
 }
 
 const SECRET_LEAVES: &str =

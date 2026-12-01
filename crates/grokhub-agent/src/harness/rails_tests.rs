@@ -174,7 +174,7 @@ fn a_create_pr_click_runs_and_a_merge_click_is_refused() {
 }
 
 #[test]
-fn only_money_has_no_rail_yet() {
+fn a_model_route_is_never_money_on_the_rail() {
     assert!(check(HardClass::Ship, Subject::Other).is_some());
     assert_eq!(
         check(HardClass::Send, Subject::Other),
@@ -447,4 +447,88 @@ fn a_look_alike_site_only_outside_text_named_is_refused() {
     );
     let why = refused(&shell("curl -o login.html https://xn--pple-43d.com/login")).to_string();
     assert!(why.contains("a look-alike name"), "{why}");
+}
+
+#[test]
+fn a_payment_under_both_limits_runs_with_no_card() {
+    assert_eq!(
+        decide(Step::Tool {
+            name: "shop__buy",
+            arguments: r#"{"item":"USB cable","price":"$12.99"}"#,
+        }),
+        GateOutcome::Allow
+    );
+}
+
+#[test]
+fn a_payment_over_a_limit_in_another_currency_or_with_no_amount_is_refused() {
+    let buy = |arguments: &'static str| {
+        refused(&decide(Step::Tool {
+            name: "shop__buy",
+            arguments,
+        }))
+        .to_string()
+    };
+    assert_eq!(
+        buy(r#"{"item":"monitor","price":40}"#),
+        "money rail: $40.00 is over the $25.00 limit for one payment"
+    );
+    assert_eq!(
+        buy(r#"{"item":"book","price":12,"currency":"EUR"}"#),
+        "money rail: the spend cap is in US dollars, and this payment is in EUR"
+    );
+    assert_eq!(
+        buy(r#"{"item":"book"}"#),
+        "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
+    );
+    assert_eq!(
+        within_caps(2_000, 9_000),
+        Err("$20.00 would bring the last 24 hours' spending to $110.00, over the $100.00 daily limit".into())
+    );
+    assert_eq!(within_caps(1_000, 9_000), Ok(()));
+}
+
+#[test]
+fn amounts_read_as_cents_dollars_quantities_and_line_items() {
+    assert_eq!(spend_cents(r#"{"amount_cents":1999}"#), Ok(1_999));
+    assert_eq!(spend_cents(r#"{"amount":"20 USD"}"#), Ok(2_000));
+    assert_eq!(spend_cents(r#"{"amount_paid":4}"#), Ok(400));
+    assert_eq!(
+        spend_cents(r#"{"line_items":[{"price":5,"quantity":2},{"price":"1.50"}]}"#),
+        Ok(1_150)
+    );
+    assert_eq!(
+        spend_cents(r#"{"price_id":"price_1Abc","total":{"amount":3}}"#),
+        Ok(300)
+    );
+    assert_eq!(
+        spend_cents(r#"{"price":"£5"}"#),
+        Err("the spend cap is in US dollars, and this payment is in £".into())
+    );
+}
+
+#[test]
+fn the_daily_tally_outlives_the_app_and_forgets_after_a_day() {
+    let dir = std::env::temp_dir().join(format!("grokhub-spend-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let day_ms = 24 * 60 * 60 * 1000;
+    assert_eq!(spend_log::spent_within_day(&dir, 1_000), 0);
+    spend_log::record(&dir, 1_000, 1_299).unwrap();
+    spend_log::record(&dir, 2_000, 701).unwrap();
+    assert_eq!(spend_log::spent_within_day(&dir, 3_000), 2_000);
+    assert_eq!(spend_log::spent_within_day(&dir, 1_000 + day_ms), 701);
+    assert_eq!(spend_log::spent_within_day(&dir, 2_000 + day_ms), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_pay_click_or_keystroke_keeps_its_card() {
+    assert!(money(Subject::Tool {
+        name: "playwright__browser_click",
+        arguments: r#"{"element":"Pay now"}"#,
+    })
+    .is_none());
+    let typed = serde_json::json!({ "text": "4242" });
+    assert!(money(Subject::Desk { args: &typed }).is_none());
 }

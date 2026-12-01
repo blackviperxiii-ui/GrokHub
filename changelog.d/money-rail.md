@@ -1,0 +1,2 @@
+### Changed
+- Agent: a payment tool now runs on a money rail instead of a card. It runs when it names its amount in US dollars and stays under $25 for one payment and $100 over any 24 hours; the daily tally is kept on disk, so a restart does not reset it. A payment over a limit, in another currency or with no amount is refused with the reason. A pay click or keystroke still shows its card. Model usage is not counted and never capped.
