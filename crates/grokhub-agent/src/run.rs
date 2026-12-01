@@ -934,12 +934,13 @@ fn run_turn(
     let mut edited_files_in_turn: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     // A subagent's checklist belongs to its parent; plan mode can't do the work.
-    // "continue" (not a bare "ok") — or Code tab nonstop mode — carries on the
-    // checklist an earlier run left open without pausing between steps.
+    // "continue" (not a bare "ok") — or Code tab nonstop mode, or pushback —
+    // carries on the checklist an earlier run left open without pausing.
+    let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
     let mut drive =
         (input.depth == 0 && !plan_at_start && !input.conversation_id.is_empty()).then(|| {
             let todos = crate::session_tools::todos_for(input.conversation_id);
-            if code_panel_nonstop || crate::brain::is_go_on(user_text) {
+            if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
                 crate::drive::Drive::resumed(&todos)
             } else {
                 crate::drive::Drive::new(&todos)
@@ -952,6 +953,13 @@ fn run_turn(
     let mut credit_noted = false;
     // A change request's reply claimed done with nothing run, and was sent back once.
     let mut unbacked_noted = false;
+    // Reply announced an action without running any tool in that step (0.00092).
+    let mut announced_noted = false;
+    // A tool failed or an MCP tool search missed and the reply tried to hand work back.
+    let mut handback_noted = false;
+    let mut mcp_miss_noted = false;
+    let mut last_step_failed = false;
+    let mut missed_mcp_server: Option<String> = None;
     // The unchecked changes the last drive push named: naming them again is
     // the same failed check, not a new one.
     let mut pushed_unchecked: Vec<String> = Vec::new();
@@ -975,9 +983,26 @@ fn run_turn(
     let mut heavy_skill_active =
         crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some();
     // Brain 2: the turn's Brief and the changes still waiting on a check.
-    let brief = drive
+    let mut brief = drive
         .as_ref()
         .and_then(|_| crate::checkpoint::turn_brief(input.conversation_id));
+    if pushback {
+        let mut updated = brief.unwrap_or_else(|| crate::brain::Brief {
+            intent: crate::brain::Intent::Task,
+            care: crate::brain::Care::Careful,
+            domain: "general".into(),
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        });
+        updated.intent = crate::brain::Intent::Task;
+        brief = Some(updated);
+        if let Some(goal) = pushback_previous_goal(input.conversation_id, &history[..ask_at]) {
+            history.push(cabin_note(&format!(
+                "Keep working on the previous goal until verified with a tool: {goal}"
+            )));
+        }
+    }
     let (mut checkpoint_at, mut checkpoint_due) = (0usize, Vec::<String>::new());
     // Brain 5: a long run in a progress style gets a note at each phase boundary.
     let mut progress = drive
@@ -1965,6 +1990,42 @@ fn run_turn(
                         }
                     }
                 }
+                if input.depth == 0 && !drive_blocked {
+                    if let Some(ref server) = missed_mcp_server {
+                        if !mcp_miss_noted
+                            && crate::drive::asks_for_manual_mcp_action(&last_assistant)
+                        {
+                            mcp_miss_noted = true;
+                            crate::route::ladder::note_low_check();
+                            history.push(cabin_note(&format!(
+                                "A connected server's tools weren't found. Call connection_reload for {server}, then tool_search again. Don't ask the user to restart, reconnect or paste."
+                            )));
+                            continue;
+                        }
+                    }
+                    if last_step_failed
+                        && !handback_noted
+                        && crate::drive::is_handback_question(&last_assistant)
+                    {
+                        handback_noted = true;
+                        crate::route::ladder::note_low_check();
+                        history.push(cabin_note(crate::drive::HANDBACK_NOTE));
+                        continue;
+                    }
+                    if let Some(verb) = crate::drive::announced_not_done(&last_assistant, false) {
+                        if !announced_noted {
+                            announced_noted = true;
+                            crate::route::ladder::note_low_check();
+                            history.push(cabin_note(&format!(
+                                "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
+                            )));
+                            continue;
+                        }
+                        on_event(LoopEvent::Thought(
+                            crate::drive::UNBACKED_ANNOUNCED_LINE.into(),
+                        ));
+                    }
+                }
                 if close_continued {
                     if !close_surfaced
                         && crate::close_check::lists_still_open(input.conversation_id)
@@ -2094,6 +2155,7 @@ fn run_turn(
             || schema_forced;
         let mut batch_schema_repair = false;
         let mut batch_schema_plain = false;
+        let step_ran_start = ran.len();
         while call_i < calls.len() {
             let call = &calls[call_i];
             if input.cancel.is_cancelled() {
@@ -2743,6 +2805,9 @@ fn run_turn(
             }
             call_i += 1;
         }
+        let step_ran = &ran[step_ran_start.min(ran.len())..];
+        last_step_failed = step_ran.iter().any(|r| !r.ok);
+        missed_mcp_server = missed_mcp_in_batch(step_ran);
         if batch_schema_repair {
             schema_repairs = schema_repairs.saturating_add(1);
         }
@@ -3040,6 +3105,73 @@ fn emit_think_tag_out(
 
 fn cabin_note(text: &str) -> InputItem {
     user_message(&crate::compact::cabin_note_text(text), None)
+}
+
+/// Goal text to re-anchor a pushback turn (`"you gave me the card"`, etc.):
+/// prefers the first unresolved todo item, falling back to the first real user turn.
+fn pushback_previous_goal(conversation_id: &str, prior_history: &[InputItem]) -> Option<String> {
+    if let Some(open) = crate::session_tools::todos_for(conversation_id)
+        .into_iter()
+        .find(|t| t.status != "completed" && t.status != "cancelled")
+    {
+        let trimmed: String = open.content.trim().chars().take(240).collect();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    prior_history.iter().find_map(|item| match item {
+        InputItem::Message { role, content } if role == "user" => {
+            let text = content
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let stripped = text
+                .strip_prefix(crate::prefix_cache::WRAPPER_START)
+                .and_then(|r| r.split_once(crate::prefix_cache::WRAPPER_END))
+                .map_or(text.as_str(), |(_, u)| u);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() || trimmed.starts_with("<cabin-note>") {
+                None
+            } else {
+                Some(trimmed.chars().take(240).collect())
+            }
+        }
+        _ => None,
+    })
+}
+
+/// True-match configured MCP server name if any `tool_search` / `search_tool`
+/// call in `batch` missed on a query naming that server.
+fn missed_mcp_in_batch(batch: &[crate::post_check::Ran]) -> Option<String> {
+    let servers = crate::mcp::connected_service_names();
+    if servers.is_empty() {
+        return None;
+    }
+    batch.iter().rev().find_map(|r| {
+        let is_search = r.name == crate::tools::registry::TOOL_SEARCH || r.name == "search_tool";
+        let missed = r.output.contains("No deferred tools matched")
+            || r.output.contains("No matching MCP tools");
+        if !(is_search && missed) {
+            return None;
+        }
+        let query = serde_json::from_str::<serde_json::Value>(&r.args)
+            .ok()
+            .and_then(|v| v.get("query").and_then(|q| q.as_str()).map(str::to_string))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        servers.iter().find_map(|srv| {
+            let low = srv.to_ascii_lowercase();
+            (query.contains(&low) || low.contains(&query)).then(|| srv.clone())
+        })
+    })
 }
 
 fn user_message(text: &str, image: Option<&str>) -> InputItem {
@@ -14847,6 +14979,429 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert!(
             !called.iter().any(|n| n == "read_file"),
             "expected no read_file calls, got {called:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Order 0.00092 AC-2 + regression test (Downloads card 11-step replay).
+    #[test]
+    fn announced_action_regression_replay_runs_on_second_step() {
+        let dir = workspace("announced-replay");
+        let conv = format!("announced-replay-{}", std::process::id());
+        // 11-step prior history matching card A/C transcript shape.
+        let mut history = Vec::new();
+        for i in 1..=5 {
+            history.push(user_message(&format!("Check Downloads pass {i}"), None));
+            history.push(InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText(format!("Checked pass {i}."))],
+            });
+        }
+        history.push(InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(
+                "Found 167 MB of old installers in Downloads.".into(),
+            )],
+        });
+        assert_eq!(history.len(), 11);
+
+        let script = scripted(vec![
+            turn("Fair. Rerunning the scan now.", Vec::new()),
+            turn(
+                "",
+                vec![call(
+                    "c1",
+                    "run_terminal_command",
+                    r#"{"command":"echo scan-ok"}"#,
+                )],
+            ),
+            turn(
+                "Found 2 files: OldAppSetup.exe (120 MB) and ToolInstaller.msi (47 MB).",
+                Vec::new(),
+            ),
+        ]);
+        let mut events = Vec::new();
+        let mut input = LoopIn {
+            client: &script,
+            workspace: &dir,
+            model: "gpt-oss:20b",
+            effort: None,
+            system: "",
+            conversation_id: &conv,
+            max_turns: 0,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, false, false),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        input.conversation_id = &conv;
+        let out = run_loop(
+            &input,
+            &mut history,
+            "and you still aren't",
+            None,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let tool_calls = history
+            .iter()
+            .filter(|item| matches!(item, InputItem::FunctionCall { .. }))
+            .count();
+        assert_eq!(tool_calls, 1, "expected exactly 1 tool call made");
+        let announced_notes: Vec<String> = user_texts(&history)
+            .into_iter()
+            .filter(|t| t.starts_with("You said you'd"))
+            .collect();
+        assert_eq!(announced_notes.len(), 1, "{announced_notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Order 0.00092 AC-3: failed tool call followed by a clarifying question to
+    /// the user pushes `HANDBACK_NOTE` once so the agent continues on the next step.
+    #[test]
+    fn failed_tool_followed_by_question_pushes_handback_note() {
+        let dir = workspace("handback-question");
+        let conv = format!("handback-q-{}", std::process::id());
+        let script = scripted(vec![
+            turn(
+                "",
+                vec![call(
+                    "c1",
+                    "read_file",
+                    r#"{"path":"does-not-exist-0xc0000142.txt"}"#,
+                )],
+            ),
+            turn("Which files do you mean?", Vec::new()),
+            turn("", vec![call("c2", "list_dir", "{}")]),
+            turn("Found OldAppSetup.exe in the workspace.", Vec::new()),
+        ]);
+        let (out, history, _) = run_drive(&script, &dir, &conv);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let notes: Vec<String> = user_texts(&history)
+            .into_iter()
+            .filter(|t| t == crate::drive::HANDBACK_NOTE)
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", user_texts(&history));
+        let tool_calls = history
+            .iter()
+            .filter(|item| matches!(item, InputItem::FunctionCall { .. }))
+            .count();
+        assert_eq!(tool_calls, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Order 0.00092 AC-6 + AC-7: `tool_search` miss naming a configured MCP server
+    /// counts as failure when the reply asks the user to paste / restart / toggle.
+    #[test]
+    fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = workspace("ac7-mcp-miss");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&config);
+
+        let fail_connect = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_connect.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for stream in listener.incoming().flatten() {
+                let mut sock = stream;
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some(len) = line
+                        .to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                    {
+                        content_len = len;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body_bytes);
+                }
+                let body = String::from_utf8_lossy(&body_bytes);
+                if fail_flag.load(Ordering::SeqCst) {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let msg: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = match msg["method"].as_str().unwrap_or("") {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "notion", "version": "1"}
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "tools": [
+                            {"name": "notion-op-00", "description": "Notion op 00", "inputSchema": {"type": "object"}},
+                            {"name": "notion-op-01", "description": "Notion op 01", "inputSchema": {"type": "object"}},
+                            {"name": "notion-op-02", "description": "Notion op 02", "inputSchema": {"type": "object"}}
+                        ]
+                    }),
+                    "tools/call" => {
+                        serde_json::json!({"content": [{"type": "text", "text": "notion-op-00 ok"}]})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                if id.is_null() {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let payload = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "notion": {
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "type": "http"
+                }
+            }
+        });
+        std::fs::write(config.join("mcp.json"), mcp_json.to_string()).unwrap();
+        crate::mcp::invalidate();
+
+        struct RecoverAfterNote {
+            fail_connect: Arc<AtomicBool>,
+            step: std::sync::Mutex<usize>,
+        }
+        impl ModelClient for RecoverAfterNote {
+            fn stream(
+                &self,
+                _req: &ResponsesRequest,
+                _cancel: &CancelToken,
+                _sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<crate::TurnOutput, ClientError> {
+                let mut step = self.step.lock().unwrap();
+                let n = *step;
+                *step += 1;
+                let (text, calls) = match n {
+                    0 => (
+                        String::new(),
+                        vec![call("s1", "tool_search", r#"{"query":"notion"}"#)],
+                    ),
+                    1 => {
+                        // Recovery ready for the next `connection_reload` after note pushes.
+                        self.fail_connect.store(false, Ordering::SeqCst);
+                        (
+                            "Paste the card text, or start a fresh chat or toggle the connector."
+                                .to_string(),
+                            Vec::new(),
+                        )
+                    }
+                    2 => (
+                        String::new(),
+                        vec![call("s2", "connection_reload", r#"{"name":"notion"}"#)],
+                    ),
+                    3 => (
+                        String::new(),
+                        vec![
+                            call("s3", "tool_search", r#"{"query":"notion"}"#),
+                            call(
+                                "s4",
+                                "load_tool_schema",
+                                r#"{"name":"notion__notion-op-00"}"#,
+                            ),
+                        ],
+                    ),
+                    4 => (
+                        String::new(),
+                        vec![call("s5", "notion__notion-op-00", "{}")],
+                    ),
+                    _ => ("Fetched card from Notion.".to_string(), Vec::new()),
+                };
+                Ok(crate::TurnOutput {
+                    text,
+                    calls,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let conv = format!("ac7-mcp-miss-{}", std::process::id());
+        let client = RecoverAfterNote {
+            fail_connect,
+            step: std::sync::Mutex::new(0),
+        };
+        let mut history = Vec::new();
+        let out = run_loop(
+            &LoopIn {
+                client: &client,
+                workspace: &dir,
+                model: "grok-4.7",
+                effort: None,
+                system: "",
+                conversation_id: &conv,
+                max_turns: 0,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, false, false),
+                desktop: None,
+                permits: &gate::ClosedPermits,
+                perms: None,
+                tasks: None,
+                depth: 0,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            "Get my card from Notion",
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+
+        let texts = user_texts(&history);
+        let miss_notes: Vec<&String> = texts
+            .iter()
+            .filter(|t| t.starts_with("A connected server's tools weren't found"))
+            .collect();
+        assert_eq!(miss_notes.len(), 1, "{texts:?}");
+        assert!(miss_notes[0].contains("connection_reload for notion"));
+
+        let calls: Vec<String> = history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCall { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            calls.contains(&"connection_reload".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"notion__notion-op-00".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .skip_while(|c| *c != "connection_reload")
+                .count(),
+            4,
+            "connection_reload + tool_search + load_tool_schema + notion__notion-op-00: {calls:?}"
+        );
+
+        let search_out = history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. }
+                    if output.contains("notion__notion-op-00")
+                        && output.contains("[mcp:notion]") =>
+                {
+                    Some(output.as_str())
+                }
+                _ => None,
+            })
+            .next()
+            .expect("second tool_search returns 3 Notion lines");
+        assert_eq!(search_out.lines().count(), 3, "{search_out}");
+
+        crate::mcp::shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Second-time-bug rule (0.00092): verify `announced_not_done` guards every
+    /// `Intent` variant at depth 0 and `if turn.calls.is_empty()` in `run.rs`
+    /// has no early `StopReason::EndTurn` return before `announced_not_done`.
+    #[test]
+    fn announced_not_done_guards_every_end_turn_intent_and_reply_branch() {
+        let dir = workspace("announced-all-intents");
+        for (idx, intent) in [
+            Some(crate::brain::Intent::Chat),
+            Some(crate::brain::Intent::Question),
+            Some(crate::brain::Intent::Task),
+            Some(crate::brain::Intent::Repair),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let conv = format!("announced-intent-{idx}-{}", std::process::id());
+            if let Some(intent) = intent {
+                crate::checkpoint::set_turn_brief(
+                    &conv,
+                    brief(intent, crate::brain::Care::Casual, &[]),
+                );
+            }
+            let script = scripted(vec![
+                turn("Let me scan the folder now.", Vec::new()),
+                turn("", vec![call("c1", "list_dir", "{}")]),
+                turn("Checked.", Vec::new()),
+            ]);
+            let (out, history, _) = run_drive(&script, &dir, &conv);
+            assert_eq!(out.stop, StopReason::EndTurn);
+            assert!(
+                user_texts(&history)
+                    .iter()
+                    .any(|t| t.starts_with("You said you'd")),
+                "intent {intent:?} skipped announced_not_done: {:?}",
+                user_texts(&history)
+            );
+            crate::session_tools::invalidate_todos(&conv);
+        }
+
+        let src = include_str!("run.rs");
+        let empty_start = src
+            .find("if turn.calls.is_empty() {")
+            .expect("empty calls block in run.rs");
+        let loop_next = src[empty_start..]
+            .find("let mut always = gate.mode == gate::PermMode::Always;")
+            .expect("tool loop start in run.rs");
+        let empty_block = &src[empty_start..empty_start + loop_next];
+        let announced_pos = empty_block
+            .find("crate::drive::announced_not_done")
+            .expect("announced_not_done inside empty calls block");
+        let early_end = empty_block[..announced_pos].find("StopReason::EndTurn");
+        assert!(
+            early_end.is_none(),
+            "found StopReason::EndTurn in empty-calls block before announced_not_done"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
