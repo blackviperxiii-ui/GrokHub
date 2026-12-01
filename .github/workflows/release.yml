@@ -32,9 +32,12 @@ permissions:
   contents: write
 
 concurrency:
-  # A newer beta pre-release run replaces one still building; tags never cancel.
+  # A beta build that has started finishes and publishes; only the newest
+  # push waits behind it (GitHub drops older waiting runs). Cancelling the
+  # running build meant a busy beta never published one (three in a row on
+  # 2026-11-30).
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: false
 
 jobs:
   # Decides whether to build. A tag builds only when it is v<VERSION> or
