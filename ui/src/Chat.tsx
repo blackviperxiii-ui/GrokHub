@@ -93,6 +93,8 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
+import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
@@ -1378,7 +1380,9 @@ export function Chat({
   const [items, setItems] = useState<Item[]>([]);
   const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
   const [boardSent, setBoardSent] = useState<string | null>(null);
+  const [pillOpen, setPillOpen] = useState(false);
   const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
+  const todoSummary = summarizeTodos(activeTodos);
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
@@ -3125,20 +3129,34 @@ export function Chat({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
-      {!remote && activeTodos.length > 0 && (
-        <div className="chat-board-action">
+      {!remote && !leftWide && todoSummary.total > 0 && (
+        <div className="todo-pill-wrap">
           <button
             type="button"
-            className="quiet"
-            onClick={() => {
-              void workboardAddFromSession(conversationId).then(
-                () => setBoardSent(conversationId),
-                (err) => setError(String(err)),
-              );
-            }}
+            className="quiet todo-plan-pill"
+            aria-expanded={pillOpen}
+            onClick={() => setPillOpen((open) => !open)}
           >
-            {boardSent === conversationId ? "On board ✓" : "Add to board"}
+            <TodoProgress done={todoSummary.done} total={todoSummary.total} label="Agent plan" />
           </button>
+          {pillOpen && (
+            <div className="card side-glance todo-pill-card">
+              <TodoPlan
+                todos={activeTodos}
+                conversationId={conversationId}
+                surface="pill"
+                linked={boardSent === conversationId}
+                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+                onAddToBoard={() => {
+                  void workboardAddFromSession(conversationId).then(
+                    () => setBoardSent(conversationId),
+                    (err) => setError(String(err)),
+                  );
+                }}
+                onError={setError}
+              />
+            </div>
+          )}
         </div>
       )}
       {!remote && <HelperStrip conversationId={conversationId} />}
@@ -3264,11 +3282,27 @@ export function Chat({
   }
   // The right column: fluid rail from 900px (compact 180px) to 320px+.
   const cards = side !== undefined && leftWide;
+  const railTodos = !remote && todoSummary.total > 0 && leftWide;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards) && (
+      {(nyx || cards || railTodos) && (
         <RailProvider className="chat-side">
+          {!remote && todoSummary.total > 0 && (
+            <RailTodoPlan
+              todos={activeTodos}
+              conversationId={conversationId}
+              linked={boardSent === conversationId}
+              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+              onAddToBoard={() => {
+                void workboardAddFromSession(conversationId).then(
+                  () => setBoardSent(conversationId),
+                  (err) => setError(String(err)),
+                );
+              }}
+              onError={setError}
+            />
+          )}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
         </RailProvider>

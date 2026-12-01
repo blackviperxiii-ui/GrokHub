@@ -8276,6 +8276,7 @@ button.primary:not(.quick-chip) {
 
 .code-session-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -10829,6 +10830,89 @@ fieldset.channel label {
 
 :root[data-reduce-motion="true"] .library.page-shell .library-tile:hover:not(:disabled) {
   transform: none;
+}
+
+.todo-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.todo-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.todo-plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.todo-plan-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.todo-plan-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.todo-plan-row.is-done .todo-plan-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.todo-plan-row.is-active .todo-plan-text {
+  font-weight: 600;
+}
+
+.todo-plan-how {
+  padding-left: 24px;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-pill-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.todo-plan-pill {
+  padding: 2px 8px;
+  font-size: var(--font-caption);
+}
+
+.todo-pill-card {
+  width: 100%;
+  max-width: none;
+}
+
+.code-session-todos {
+  flex: 1 0 100%;
+  width: 100%;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
 }
 
 

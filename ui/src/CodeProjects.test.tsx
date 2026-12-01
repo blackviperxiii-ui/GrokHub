@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
   claudeSessionsList: vi.fn<() => Promise<import("./api").ClaudeSessionRow[]>>(),
   claudeSessionImport: vi.fn<(path: string) => Promise<import("./api").ClaudeImport>>(),
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
+  getQueue: vi.fn<(conversationId: string) => Promise<import("./api").Queue>>(),
+  sessionToggleTodo: vi.fn<(conversationId: string, index: number, done: boolean) => Promise<import("./api").TodoWire[]>>(),
   workboardAddFromSession: vi.fn<(conversationId: string, title?: string) => Promise<import("./api").BoardPage>>(),
 }));
 
@@ -522,5 +524,26 @@ describe("helpers", () => {
     await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
     await userEvent.click(screen.getByRole("menuitem", { name: ADD_TO_BOARD }));
     expect(api.workboardAddFromSession).toHaveBeenCalledWith("c", "Chat c");
+  });
+
+  it("shows a compact done/total pill for Code session todos and expands TodoPlan inline", async () => {
+    api.getQueue.mockResolvedValue({
+      tasks: [],
+      todos: [
+        { id: "1", content: "Inspect logs", status: "completed", how: "tail", state: "done" },
+        { id: "2", content: "Fix bug", status: "in_progress", state: "running" },
+      ],
+    });
+    api.sessionToggleTodo.mockResolvedValue([
+      { id: "1", content: "Inspect logs", status: "completed", how: "tail" },
+      { id: "2", content: "Fix bug", status: "completed" },
+    ]);
+    show();
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    expect(pill).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(pill);
+    expect(pill).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(screen.getByRole("checkbox", { name: "Fix bug" }));
+    expect(api.sessionToggleTodo).toHaveBeenCalledWith("c", 1, true);
   });
 });
