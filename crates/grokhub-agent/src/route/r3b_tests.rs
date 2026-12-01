@@ -4534,17 +4534,22 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "explicit turn must not leak online: {b3}"
     );
 
-    // Turn 4 (casual): classified fresh as chat, served by warm local with the real reason.
+    // Turn 4 (casual): classified fresh as chat, stays online-first even with a warm local model.
     let (t4_text, t4) = send("Grabbing some coffee, what a long day");
-    assert_eq!(t4_text, "local here");
-    assert_eq!(t4.used.model, super::local::live_tier());
+    assert_eq!(t4_text, "hello from the provider");
+    assert_eq!(t4.used.model, OR_MODEL);
     assert!(
         t4.rule_ids.iter().any(|r| r == "ask:chat"),
         "{:?}",
         t4.rule_ids
     );
     assert!(
-        t4.rule_ids.iter().any(|r| r == "size:warm_local"),
+        t4.rule_ids.iter().any(|r| r == "chat:online_first"),
+        "{:?}",
+        t4.rule_ids
+    );
+    assert!(
+        !t4.rule_ids.iter().any(|r| r == "size:warm_local"),
         "{:?}",
         t4.rule_ids
     );
@@ -4553,10 +4558,7 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t4.rule_ids
     );
-    assert_eq!(
-        super::local_live::local_reason(&t4.rule_ids, None, false, false, false),
-        "already warm on this computer"
-    );
+    assert_eq!(wire.n(), 3);
 
     assert_eq!(xai.0.lock().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(dir);

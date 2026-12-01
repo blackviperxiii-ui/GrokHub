@@ -1357,6 +1357,13 @@ pub(super) fn serve_request_noting(
     let Some(rt) = runtime() else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
+    if crate::code_guard::is_set(&req.conversation_id)
+        || crate::code_panel::call_code_local_only(&req.conversation_id, "")
+    {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Code);
+    } else if class_norm == super::ask::CHAT_CLASS && !super::local_sidecar::code_holds_sidecar() {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Chat);
+    }
     // The prompt calls the assistant Grok: the device is told which model it
     // is (the file the running sidecar loaded), so it says so when asked.
     let mut req = req.clone();

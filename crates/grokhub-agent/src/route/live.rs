@@ -657,6 +657,9 @@ impl Decision {
         if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
             return super::local::no_coding_local_fail_reason();
         }
+        if self.budget_pause.is_none() && rule("chat:code_holds_local") {
+            return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
+        }
         // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
         // no longer pause — the turn runs with a badge marker instead.
         self.pause_msg().to_string()
@@ -721,7 +724,32 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
         .flatten()
 }
 
+pub(crate) fn is_chat_surface(
+    class: &str,
+    session: &str,
+    episode: &str,
+    code_local_only: bool,
+    voice_reply: Option<super::voice_route::ReplyPref>,
+    voice_session_active: bool,
+) -> bool {
+    class_row(class).is_some_and(|r| r.class.starts_with("chat:"))
+        && !code_local_only
+        && !crate::code_guard::is_set(session)
+        && (episode.is_empty() || !crate::code_guard::is_set(episode))
+        && voice_reply.is_none()
+        && !voice_session_active
+}
+
 pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision {
+    decide_inspect(config_dir, call, now_ms, |_| {})
+}
+
+pub(crate) fn decide_inspect(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+    inspect: impl FnOnce(&RouteInput<'_>),
+) -> Decision {
     let mut laps = Breakdown::start();
     let (reg, profiles) = snapshot(config_dir);
     let reg = paced(config_dir, reg, now_ms);
@@ -1064,6 +1092,18 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
+    let chat_online_first = is_chat_surface(
+        call.class,
+        call.session,
+        call.episode,
+        code_local_only,
+        voice_reply.clone(),
+        super::voice_route::session_active(),
+    );
+    let code_holds_local = super::local_sidecar::code_holds_sidecar();
+    let chat_local_fits_beside_code = chat_online_first
+        && code_holds_local
+        && super::local_resident::can_fit_chat_beside_code(config_dir);
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1094,9 +1134,11 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         size: Some(size_est),
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
-        local_warm: super::local::warm_runtime().is_some(),
+        // Chat is online-first always and never uses warm-local.
+        local_warm: !chat_online_first && super::local::warm_runtime().is_some(),
         light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
-        local_coding_first: !code_local_only
+        local_coding_first: !chat_online_first
+            && !code_local_only
             && super::local::warm_runtime().is_some()
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
@@ -1116,10 +1158,18 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
             && tune::in_canary(key, super::trial::CANARY))
         .then_some(key),
         voice_reply,
-        code_local_only,
+        code_local_only: if chat_online_first {
+            false
+        } else {
+            code_local_only
+        },
         heavy_skill,
         user_bench,
+        chat_online_first,
+        code_holds_local,
+        chat_local_fits_beside_code,
     };
+    inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
         && !key.is_empty()
@@ -2068,6 +2118,19 @@ pub fn stream_routed(
     let decision = decide(&dir, &call, now);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
+        if decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local")
+        {
+            let msg = super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
+            sink(StreamEvent::TextDelta(msg.clone()));
+            return Ok(TurnOutput {
+                text: msg,
+                ..TurnOutput::default()
+            });
+        }
         return Err(ClientError::Protocol(decision.pause_text()));
     }
     let effort = decision.send_effort(req.effort.as_deref());
@@ -2361,6 +2424,24 @@ pub fn stream_routed(
                     && super::local::available()
                     && (active_on_provider || xai_falls_to_local(&err))
                 {
+                    if is_chat_surface(
+                        class,
+                        &req.conversation_id,
+                        "",
+                        code_local_only,
+                        super::voice_route::active_reply_pref(&dir),
+                        super::voice_route::session_active(),
+                    ) && super::local_sidecar::code_holds_sidecar()
+                        && !super::local_resident::can_fit_chat_beside_code(&dir)
+                    {
+                        let msg = super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
+                        sink(StreamEvent::TextDelta(msg.clone()));
+                        out = Ok(TurnOutput {
+                            text: msg,
+                            ..TurnOutput::default()
+                        });
+                        break;
+                    }
                     Some((
                         super::local::live_tier().to_string(),
                         sent.effort.clone(),
