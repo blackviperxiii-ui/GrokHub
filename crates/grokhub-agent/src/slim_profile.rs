@@ -690,6 +690,7 @@ pub(crate) fn coding_tools(gate: &crate::gate::Gate, turn: &(&str, &str, &str)) 
     );
     if should_apply(&crate::perm::config_dir(), conversation_id, model) {
         filter_tools(&mut list, conversation_id, user_text);
+        crate::route::hybrid::apply_session_step_scope(conversation_id, &mut list);
     }
     list
 }

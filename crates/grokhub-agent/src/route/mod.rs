@@ -30,6 +30,7 @@ pub mod guard;
 pub mod handoff;
 pub mod heal;
 pub mod host;
+pub mod hybrid;
 pub mod identity;
 pub mod intent;
 pub mod knn;
