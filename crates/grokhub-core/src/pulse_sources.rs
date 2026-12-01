@@ -539,6 +539,9 @@ pub struct SourceItem {
     /// Hacker News points or Reddit score. 0 for feeds.
     #[serde(default)]
     pub engagement: u32,
+    /// API URL for fetching top discussion comments when available (HN item or Reddit thread JSON).
+    #[serde(default)]
+    pub discussion_url: Option<String>,
 }
 
 pub fn parse(req: &SourceReq, body: &str) -> Vec<SourceItem> {
@@ -576,6 +579,146 @@ fn one_line(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end_matches([',', ';', ':', '.']))
 }
 
+fn push_fresh_query(planned: &mut Vec<String>, raw: &str) {
+    if planned.len() >= TOPIC_QUERIES {
+        return;
+    }
+    let q = crate::interests::clean_topic(raw);
+    if q.is_empty() || !crate::interests::topic_searchable(&q) {
+        return;
+    }
+    if !planned
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&q))
+    {
+        planned.push(q);
+    }
+}
+
+/// Synthesize up to three time-bounded HN `search_by_date` queries from top
+/// interests, active games, and taste notes when Hacker News search is enabled.
+pub fn fresh_requests(
+    s: &SourceSettings,
+    topics: &[String],
+    taste: &str,
+    games: &[String],
+    now_ms: u64,
+) -> Vec<SourceReq> {
+    if !s.hacker_news {
+        return Vec::new();
+    }
+    let mut planned: Vec<String> = Vec::new();
+    for topic in topics.iter().take(2) {
+        push_fresh_query(&mut planned, topic);
+    }
+    for game in games {
+        push_fresh_query(&mut planned, game);
+    }
+    if !taste.trim().is_empty() {
+        for piece in taste.split(['.', ';', '\n', ',']) {
+            let phrase = piece.trim();
+            if !phrase.is_empty() {
+                push_fresh_query(&mut planned, phrase);
+            }
+        }
+    }
+    for topic in topics.iter().skip(2) {
+        push_fresh_query(&mut planned, topic);
+    }
+    let since = now_ms.saturating_sub(SEARCH_WINDOW_MS) / 1000;
+    planned
+        .into_iter()
+        .take(TOPIC_QUERIES)
+        .map(|topic| SourceReq {
+            kind: SourceKind::HackerNews,
+            url: format!(
+                "https://hn.algolia.com/api/v1/search_by_date?query={}&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10",
+                query_value(&topic)
+            ),
+            name: "Hacker News".into(),
+            topic: Some(topic),
+        })
+        .collect()
+}
+
+/// Extract up to `max_comments` plain, substantive top-level comments from an
+/// HN Algolia item payload (`https://hn.algolia.com/api/v1/items/{id}`).
+pub fn extract_hn_comments(body: &str, max_comments: usize) -> Vec<String> {
+    if max_comments == 0 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for child in v["children"].as_array().into_iter().flatten() {
+        if child["deleted"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let raw = child["text"].as_str().unwrap_or("");
+        let clean = one_line(&decode_entities(&strip_tags(raw)), 360);
+        if clean.chars().count() < 20 {
+            continue;
+        }
+        let author = child["author"].as_str().unwrap_or("").trim();
+        let entry = if author.is_empty() {
+            clean
+        } else {
+            format!("{author}: {clean}")
+        };
+        out.push(entry);
+        if out.len() >= max_comments {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract up to `max_comments` highest-scoring top-level comments from a
+/// Reddit thread JSON payload (`{permalink}.json?limit=5&raw_json=1`).
+pub fn extract_reddit_comments(body: &str, max_comments: usize) -> Vec<String> {
+    if max_comments == 0 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let children = v
+        .get(1)
+        .and_then(|l| l["data"]["children"].as_array())
+        .or_else(|| v["data"]["children"].as_array());
+    let mut scored: Vec<(i64, String)> = Vec::new();
+    for child in children.into_iter().flatten() {
+        if child["kind"].as_str() == Some("more") {
+            continue;
+        }
+        let d = &child["data"];
+        if d["stickied"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let author = d["author"].as_str().unwrap_or("").trim();
+        if author.is_empty() || author == "AutoModerator" || author == "[deleted]" {
+            continue;
+        }
+        let raw = d["body"].as_str().unwrap_or("");
+        if raw.trim() == "[deleted]" || raw.trim() == "[removed]" {
+            continue;
+        }
+        let clean = one_line(&decode_entities(raw), 360);
+        if clean.chars().count() < 20 {
+            continue;
+        }
+        let score = d["score"].as_i64().unwrap_or(0);
+        scored.push((score, format!("u/{author} ({score} pts): {clean}")));
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored
+        .into_iter()
+        .take(max_comments)
+        .map(|(_, line)| line)
+        .collect()
+}
+
 fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -592,6 +735,8 @@ fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             .unwrap_or(discussion);
         let points = hit["points"].as_u64().unwrap_or(0);
         let comments = hit["num_comments"].as_u64().unwrap_or(0);
+        let discussion_url =
+            (!id.is_empty()).then(|| format!("https://hn.algolia.com/api/v1/items/{id}"));
         out.push(SourceItem {
             title,
             url,
@@ -602,6 +747,7 @@ fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image: None,
             topic: req.topic.clone(),
             engagement: u32::try_from(points).unwrap_or(u32::MAX),
+            discussion_url,
         });
     }
     out
@@ -732,6 +878,7 @@ fn parse_web_search(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image: None,
             topic: req.topic.clone(),
             engagement: 0,
+            discussion_url: None,
         });
     }
     out
@@ -748,6 +895,9 @@ fn parse_reddit(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             continue;
         }
         let permalink = d["permalink"].as_str().unwrap_or("");
+        let clean_perm = permalink.trim_end_matches('/');
+        let discussion_url = (permalink.starts_with('/') && !clean_perm.is_empty())
+            .then(|| format!("https://www.reddit.com{clean_perm}.json?limit=5&raw_json=1"));
         let thread = format!("https://www.reddit.com{permalink}");
         let is_self = d["is_self"].as_bool().unwrap_or(false);
         let url = d["url_overridden_by_dest"]
@@ -778,6 +928,7 @@ fn parse_reddit(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image,
             topic: req.topic.clone(),
             engagement: u32::try_from(d["score"].as_i64().unwrap_or(0).max(0)).unwrap_or(u32::MAX),
+            discussion_url,
         });
     }
     out
@@ -941,6 +1092,7 @@ fn finish(req: &SourceReq, feed_title: &str, e: Entry) -> SourceItem {
         image: Some(e.image).filter(|u| u.starts_with("https://")),
         topic: req.topic.clone(),
         engagement: 0,
+        discussion_url: None,
     }
 }
 
@@ -2063,6 +2215,7 @@ mod tests {
                 image: Some("https://cw.test/img/lineup.jpg".into()),
                 topic: None,
                 engagement: 0,
+                discussion_url: None,
             }]
         );
     }
@@ -2454,6 +2607,7 @@ mod tests {
             image: None,
             topic: None,
             engagement: 0,
+            discussion_url: None,
         }
     }
 
@@ -2996,6 +3150,7 @@ mod tests {
                 image: None,
                 topic: None,
                 engagement: 10,
+                discussion_url: None,
             }),
             Some((SourceKind::Reddit, "rust".into()))
         );
@@ -3203,5 +3358,73 @@ mod tests {
             &ranked(item("x", "https://c.test/3", NOW)),
             NOW
         )));
+    }
+
+    #[test]
+    fn hn_and_reddit_items_set_discussion_url_and_extract_top_comments() {
+        let hn_feed = r#"{"hits":[{"title":"Rust release","url":"https://blog.rust-lang.org/1","objectID":"42","points":120,"num_comments":15,"created_at_i":1791700000}]}"#;
+        let hn_items = parse(
+            &req(SourceKind::HackerNews, "Hacker News", Some("Rust")),
+            hn_feed,
+        );
+        assert_eq!(
+            hn_items[0].discussion_url.as_deref(),
+            Some("https://hn.algolia.com/api/v1/items/42")
+        );
+        let hn_thread = r#"{"children":[
+            {"deleted":true,"author":"ghost","text":"Removed comment long enough."},
+            {"author":"short","text":"Cool."},
+            {"author":"alice","text":"<p>We measured a 30% drop in compile time on 16-core CI workers.</p>"},
+            {"author":"bob","text":"<p>Linking with lld pushed incremental builds under 4 seconds.</p>"}
+        ]}"#;
+        let hn_comments = extract_hn_comments(hn_thread, 5);
+        assert_eq!(
+            hn_comments,
+            vec![
+                "alice: We measured a 30% drop in compile time on 16-core CI workers.",
+                "bob: Linking with lld pushed incremental builds under 4 seconds.",
+            ]
+        );
+
+        let reddit_feed = r#"{"data":{"children":[{"data":{"title":"Bevy 0.16 out","url":"https://bevyengine.org/news","permalink":"/r/rust/comments/xyz/bevy_016/","subreddit":"rust","score":450,"created_utc":1791700000,"selftext":""}}]}}"#;
+        let r_items = parse(
+            &req(SourceKind::Reddit, "Reddit", Some("Rust")),
+            reddit_feed,
+        );
+        assert_eq!(
+            r_items[0].discussion_url.as_deref(),
+            Some("https://www.reddit.com/r/rust/comments/xyz/bevy_016.json?limit=5&raw_json=1")
+        );
+        let reddit_thread = r#"[{}, {"data":{"children":[
+            {"kind":"t1","data":{"author":"AutoModerator","score":1,"stickied":true,"body":"Welcome to r/rust, please follow the rules."}},
+            {"kind":"t1","data":{"author":"low_scorer","score":4,"body":"Wait for the next minor patch before upgrading prod."}},
+            {"kind":"t1","data":{"author":"top_dev","score":89,"body":"Render graph scheduling cut frame time by 2.4ms on Vulkan."}},
+            {"kind":"more","data":{}}
+        ]}}]"#;
+        let r_comments = extract_reddit_comments(reddit_thread, 5);
+        assert_eq!(
+            r_comments,
+            vec![
+                "u/top_dev (89 pts): Render graph scheduling cut frame time by 2.4ms on Vulkan.",
+                "u/low_scorer (4 pts): Wait for the next minor patch before upgrading prod.",
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_requests_builds_search_by_date_queries() {
+        let s = SourceSettings::default();
+        let reqs = fresh_requests(
+            &s,
+            &["Rust".into(), "Local LLMs".into(), "Linux".into()],
+            "likes async runtimes",
+            &["Helldivers 2".into()],
+            NOW,
+        );
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.url.contains("search_by_date?query=")));
+        assert!(reqs
+            .iter()
+            .any(|r| r.topic.as_deref() == Some("Helldivers 2")));
     }
 }

@@ -281,6 +281,7 @@ fn builtin_skills() -> Vec<Skill> {
                 continue;
             };
             out.push(Skill {
+                weight: builtin_weight(&parsed),
                 name: parsed.name,
                 description: parsed.description,
                 allowed_tools: parsed.allowed_tools,
@@ -300,6 +301,7 @@ fn builtin_skills() -> Vec<Skill> {
         };
         let dir = PathBuf::from(format!("builtin:{folder}"));
         out.push(Skill {
+            weight: builtin_weight(&parsed),
             name: parsed.name,
             description: parsed.description,
             allowed_tools: parsed.allowed_tools,
@@ -316,14 +318,95 @@ pub fn builtin_names() -> Vec<&'static str> {
     BUILTIN_SKILL_BODIES.iter().map(|(n, _)| *n).collect()
 }
 
+/// Built-in vstack skills that perform multi-file exploration, board/card
+/// work, or Notion Command Center work and require the heavy-skill gate
+/// (upstream `assets/skills/` remains unmodified so
+/// `.github/scripts/vstack_sync.py` stays valid). Equivalent to
+/// `needs: deep-tools` in front matter.
+pub const BUILTIN_HEAVY_SKILLS: &[&str] = &[
+    "qa-walkthrough",
+    "av-qa-walkthrough",
+    "land-it",
+    "optimize",
+    "elevate",
+    "follow-through",
+    "viper-mode",
+];
+
+fn builtin_weight(parsed: &Parsed) -> SkillWeight {
+    if parsed.weight.is_heavy() || BUILTIN_HEAVY_SKILLS.contains(&parsed.name.as_str()) {
+        SkillWeight::Heavy
+    } else {
+        SkillWeight::Light
+    }
+}
+
+/// How much tool/reasoning capacity a skill expects before running unattended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillWeight {
+    #[default]
+    Light,
+    Heavy,
+}
+
+impl SkillWeight {
+    pub fn is_heavy(self) -> bool {
+        matches!(self, Self::Heavy)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub allowed_tools: Vec<String>,
+    pub weight: SkillWeight,
     pub source: SkillSource,
     pub path: PathBuf,
     pub dir: PathBuf,
+}
+
+/// Return the parsed [`SkillWeight`] for `name`, defaulting to [`SkillWeight::Light`].
+pub fn skill_weight(workspace: &Path, name: &str) -> SkillWeight {
+    let want = normalize_name(name);
+    if want.is_empty() {
+        return SkillWeight::Light;
+    }
+    let home = grokhub_core::user_home();
+    let plugin_dirs = crate::plugins::skill_dirs(workspace);
+    discover(workspace, home.as_deref(), &plugin_dirs)
+        .into_iter()
+        .find(|s| s.name == want || s.name == name || normalize_name(&s.name) == want)
+        .map(|s| s.weight)
+        .unwrap_or(SkillWeight::Light)
+}
+
+/// Detect whether `prompt` explicitly invokes a heavy (`needs: deep-tools`) skill
+/// via `/<slug>`, `/skill <slug>`, or `Follow skill <name>`, returning its canonical name.
+pub fn heavy_skill_in_prompt(workspace: &Path, prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("/skill ") {
+        rest.split_whitespace().next()
+    } else if let Some(rest) = trimmed.strip_prefix('/') {
+        rest.split_whitespace().next()
+    } else if let Some(rest) = trimmed.strip_prefix("Follow skill ") {
+        rest.split(['\n', '\r']).next()
+    } else {
+        None
+    }?;
+    let want = normalize_name(candidate);
+    if want.is_empty() {
+        return None;
+    }
+    let home = grokhub_core::user_home();
+    let plugin_dirs = crate::plugins::skill_dirs(workspace);
+    discover(workspace, home.as_deref(), &plugin_dirs)
+        .into_iter()
+        .find(|s| s.weight.is_heavy() && (s.name == want || normalize_name(&s.name) == want))
+        .map(|s| s.name)
 }
 
 pub fn schema() -> Value {
@@ -838,6 +921,7 @@ fn push_skill_root(out: &mut Vec<Found>, root: &Path, source: SkillSource, rank:
                 name: parsed.name,
                 description: parsed.description,
                 allowed_tools: parsed.allowed_tools,
+                weight: parsed.weight,
                 source,
                 path,
                 dir,
@@ -876,6 +960,7 @@ struct Parsed {
     name: String,
     description: String,
     allowed_tools: Vec<String>,
+    weight: SkillWeight,
 }
 
 fn parse_skill(text: &str, fallback: Option<&str>) -> Option<Parsed> {
@@ -897,10 +982,20 @@ fn parse_skill(text: &str, fallback: Option<&str>) -> Option<Parsed> {
         .or_else(|| fields.get("allowed_tools"))
         .map(|raw| split_tools(raw))
         .unwrap_or_default();
+    let weight = fields
+        .get("needs")
+        .filter(|raw| {
+            split_tools(raw)
+                .into_iter()
+                .any(|tok| tok.eq_ignore_ascii_case("deep-tools"))
+        })
+        .map(|_| SkillWeight::Heavy)
+        .unwrap_or(SkillWeight::Light);
     Some(Parsed {
         name,
         description,
         allowed_tools: allowed,
+        weight,
     })
 }
 
@@ -1385,6 +1480,7 @@ mod tests {
                 name: format!("skill-{i:02}"),
                 description: "d".repeat(400),
                 allowed_tools: Vec::new(),
+                weight: SkillWeight::Light,
                 source: SkillSource::User,
                 path: PathBuf::from("SKILL.md"),
                 dir: PathBuf::from("."),
@@ -1835,6 +1931,61 @@ mod tests {
         let out = tool_run(&repo, &json!({ "name": "bad-one" }));
         assert!(out.failed);
         assert!(out.text.contains("is quarantined"), "{}", out.text);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn needs_deep_tools_parses_heavy_and_defaults_to_light() {
+        let heavy = parse_skill(
+            "---\nname: deep-audit\ndescription: Audit.\nneeds: deep-tools\n---\nBody\n",
+            None,
+        )
+        .expect("parsed heavy");
+        assert_eq!(heavy.weight, SkillWeight::Heavy);
+        assert!(heavy.weight.is_heavy());
+
+        let light = parse_skill("---\nname: quick-tip\ndescription: Tip.\n---\nBody\n", None)
+            .expect("parsed light");
+        assert_eq!(light.weight, SkillWeight::Light);
+        assert!(!light.weight.is_heavy());
+
+        let root = scratch("weight");
+        let repo = root.join("repo");
+        let home = root.join("home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(root.join("cfg"));
+        invalidate_discover_cache();
+
+        for name in [
+            "qa-walkthrough",
+            "av-qa-walkthrough",
+            "land-it",
+            "optimize",
+            "elevate",
+            "follow-through",
+            "viper-mode",
+        ] {
+            assert_eq!(
+                skill_weight(&repo, name),
+                SkillWeight::Heavy,
+                "{name} should be heavy"
+            );
+        }
+        assert_eq!(skill_weight(&repo, "tdd"), SkillWeight::Light);
+        assert_eq!(
+            heavy_skill_in_prompt(&repo, "/qa-walkthrough check ui").as_deref(),
+            Some("qa-walkthrough")
+        );
+        assert_eq!(
+            heavy_skill_in_prompt(
+                &repo,
+                "/viper-mode you have a card to work in the notion command center"
+            )
+            .as_deref(),
+            Some("viper-mode")
+        );
+        assert_eq!(heavy_skill_in_prompt(&repo, "/tdd add test"), None);
         let _ = fs::remove_dir_all(&root);
     }
 }

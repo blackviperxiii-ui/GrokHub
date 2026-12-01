@@ -23,6 +23,40 @@ pub const APP_RUNNING: usize = 8;
 pub const TURN_TOKENS: u64 = 400_000;
 /// Model turns an explore helper gets.
 pub const EXPLORE_TURNS: u32 = 20;
+/// `app.json` key configuring a smaller/faster model for read-only Explore helpers.
+pub const EXPLORE_MODEL_KEY: &str = "exploreModel";
+/// Read-only search tools allowed for an Explore helper (never edit or shell write tools).
+pub const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "glob", "repo_map", "lsp"];
+
+/// Strict read-only tool set for Explore helpers (no edits or shell writes).
+pub fn explore_tool_set() -> crate::tools::ToolSet {
+    crate::tools::ToolSet::only_strict(EXPLORE_TOOLS.iter().copied())
+}
+
+/// Enforce that `tool_name` is permitted under the Explore helper's read-only policy.
+pub fn enforce_explore_readonly(tool_name: &str) -> Result<(), String> {
+    if EXPLORE_TOOLS.contains(&tool_name) {
+        Ok(())
+    } else {
+        Err(crate::gate::readonly_refusal(tool_name))
+    }
+}
+
+/// Choose the smaller/faster model configured for Explore helpers in `app.json`,
+/// falling back to `main_model` when none is configured.
+pub fn explore_model_for(config_dir: &Path, main_model: &str) -> String {
+    if let Ok(map) = grokhub_core::app_json::read(config_dir) {
+        if let Some(model) = map
+            .get(EXPLORE_MODEL_KEY)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return model.to_string();
+        }
+    }
+    main_model.to_string()
+}
 /// Model turns a general helper gets.
 pub const GENERAL_TURNS: u32 = 40;
 /// How long a foreground explore helper may run before it hands back what it has.
@@ -692,5 +726,40 @@ mod tests {
             Some("Helpers don't run under an on-device lead model. Do this step yourself.")
         );
         set_lead_session(session, None);
+    }
+
+    #[test]
+    fn explore_policy_enforces_readonly_and_resolves_small_or_main_model() {
+        let cfg =
+            std::env::temp_dir().join(format!("grokhub-explore-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        assert!(enforce_explore_readonly("write").is_err());
+        assert!(enforce_explore_readonly("search_replace").is_err());
+        assert!(enforce_explore_readonly("run_terminal_command").is_err());
+        assert!(enforce_explore_readonly("read_file").is_ok());
+        assert!(enforce_explore_readonly("grep").is_ok());
+        assert!(enforce_explore_readonly("repo_map").is_ok());
+        assert!(enforce_explore_readonly("lsp").is_ok());
+
+        let set = explore_tool_set();
+        assert!(!set.allows("write"));
+        assert!(!set.allows("search_replace"));
+        assert!(!set.allows("run_terminal_command"));
+        assert!(set.allows("read_file"));
+        assert!(set.allows("grep"));
+        assert!(set.allows("repo_map"));
+        assert!(set.allows("lsp"));
+
+        assert_eq!(explore_model_for(&cfg, "grok-4.7"), "grok-4.7");
+        grokhub_core::app_json::patch(
+            &cfg,
+            &[(EXPLORE_MODEL_KEY, serde_json::json!("grok-4-fast"))],
+        )
+        .unwrap();
+        assert_eq!(explore_model_for(&cfg, "grok-4.7"), "grok-4-fast");
+
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

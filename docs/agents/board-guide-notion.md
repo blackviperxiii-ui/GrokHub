@@ -6,7 +6,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 ## Fields
 - Name: card title. Body holds Evidence / Fix / Acceptance.
 - Status: Idea, Ready, Doing, Waiting, Needs you, Done, Notes.
-- Assigned: who owns the card. Coders: Claude, Copilot, Jules.
+- Assigned: who owns the card. Coders: Nyx, Cursor, Antigravity.
 - Order: pickup order (number). Lowest Ready Order goes first. Blank = not queued.
 - Priority: High, Medium, Low, Eh... Whenever.
 - Project: Loadout work is Project = Loadout.
@@ -15,7 +15,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 - Archive now / Archive section: archive controls. Leave them alone.
 
 ## Finding your work
-1. Filter: Status = Ready AND Assigned = your name (Claude, Copilot or Jules).
+1. Filter: Status = Ready AND Assigned = your name (Nyx, Cursor or Antigravity).
 2. Sort: Priority High first, then lowest Order.
 3. Take the top card. Read the whole body, and the linked GitHub issue if there is one.
 4. Don't start a new card while you already have 2 open PRs.

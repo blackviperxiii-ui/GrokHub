@@ -14,7 +14,6 @@ use super::ToolOutput;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
-const OUTPUT_CHARS: usize = 20_000;
 const MARKER: &str = "\n\n... (output truncated) ...\n\n";
 const POLL: Duration = Duration::from_millis(20);
 
@@ -473,20 +472,22 @@ fn timeout_ms(args: &Value) -> u64 {
 
 /// Keeps the head and tail of long output; shell and background tasks share
 /// it. With `keep`, the whole text is saved first and the marker says where.
+/// The char budget comes from [`super::output_budget`] (live context window).
 pub(crate) fn cap_output(raw: &str, keep: Option<&super::spool::Keep<'_>>) -> String {
     let text = raw.trim();
-    if text.chars().count() <= OUTPUT_CHARS {
+    let max_chars = super::output_budget::current_chars();
+    if text.chars().count() <= max_chars {
         return text.to_string();
     }
     let saved = keep.and_then(|keep| super::spool::save(keep, text));
-    cut_middle(text, saved.as_deref())
+    cut_middle(text, saved.as_deref(), max_chars)
 }
 
-/// `text`'s first and last `OUTPUT_CHARS / 2` characters. With `saved`, the
+/// `text`'s first and last `max_chars / 2` characters. With `saved`, the
 /// marker between them names the lines it cut (as `read_file` counts them)
 /// and the file that holds them all.
-fn cut_middle(text: &str, saved: Option<&str>) -> String {
-    let half = OUTPUT_CHARS / 2;
+fn cut_middle(text: &str, saved: Option<&str>, max_chars: usize) -> String {
+    let half = max_chars / 2;
     let total = text.chars().count();
     let front: String = text.chars().take(half).collect();
     let back: String = text.chars().skip(total.saturating_sub(half)).collect();
@@ -1114,6 +1115,74 @@ fn take_buf(buf: &Mutex<CapBuf>) -> Vec<u8> {
     .bytes()
 }
 
+/// A process whose DLLs failed to initialize exits with this NTSTATUS.
+#[cfg(any(windows, test))]
+const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+
+/// How a process container's command ended.
+#[cfg(any(windows, test))]
+enum ContainerEnd {
+    Ran(ToolOutput),
+    /// PowerShell died starting up inside the container (some Windows builds
+    /// refuse its DLLs there) before it printed anything, so the command
+    /// never ran.
+    DidNotStart,
+}
+
+/// Run a container's command to its end, a stop or the timeout. Exit code
+/// 0xC0000142 with no output at all is PowerShell failing to start; with
+/// output, it is the command's own exit code.
+#[cfg(any(windows, test))]
+fn wait_container(mut bg: BgProc, timeout_ms: u64, stop: &dyn Fn() -> bool) -> ContainerEnd {
+    enum End {
+        Exited(u32),
+        TimedOut,
+        Killed,
+    }
+    let out_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let err_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let readers = [
+        spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
+        spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
+    ];
+    let started = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    let end = loop {
+        if stop() {
+            bg.kill_tree();
+            break End::Killed;
+        }
+        if started.elapsed() >= limit {
+            bg.kill_tree();
+            break End::TimedOut;
+        }
+        match bg.poll() {
+            WaitPoll::Running => std::thread::sleep(POLL),
+            WaitPoll::Exited(code) => {
+                bg.disarm();
+                break End::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
+            }
+            WaitPoll::Failed(err) => {
+                bg.kill_tree();
+                return ContainerEnd::Ran(finish(&format!("wait failed: {err}"), &[], true));
+            }
+        }
+    };
+    let drained = drain_readers(&readers, stop, DRAIN_GRACE);
+    let mut raw = merge_output(take_buf(&out_buf), take_buf(&err_buf));
+    if drained && raw.is_empty() && matches!(end, End::Exited(STATUS_DLL_INIT_FAILED)) {
+        return ContainerEnd::DidNotStart;
+    }
+    if !drained {
+        raw.extend_from_slice(HELD_OPEN.as_bytes());
+    }
+    ContainerEnd::Ran(match end {
+        End::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
+        End::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
+        End::Killed => finish("killed", &raw, true),
+    })
+}
+
 #[cfg(unix)]
 struct Group {
     pgid: i32,
@@ -1493,13 +1562,13 @@ mod tests {
         assert_eq!(super::plain_dir(r"\\?\Volume{x}\ws"), r"\\?\Volume{x}\ws");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use super::run;
     use serde_json::json;
     #[cfg(unix)]
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "gh-sh-{tag}-{}-{}",
@@ -1593,6 +1662,67 @@ mod tests {
             started.elapsed()
         );
         assert!(out.text.starts_with("killed"), "{}", out.text);
+    }
+
+    /// Where the process container can't start PowerShell, the first try says
+    /// to run it again and the second runs with the restricted token.
+    #[cfg(windows)]
+    #[test]
+    fn an_echo_prints_by_the_second_try_where_the_container_cannot_start_it() {
+        let dir = scratch("container-echo");
+        let args = json!({"command": "echo container-check"});
+        let first = run(&dir, &args, &|| false);
+        let out = if first.text.contains("container-check") {
+            first
+        } else {
+            assert!(first.text.contains("run it again"), "{}", first.text);
+            run(&dir, &args, &|| false)
+        };
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("container-check"), "{}", out.text);
+    }
+
+    fn exited_container(code: u32, stdout: &'static [u8]) -> super::BgProc {
+        use super::{BgProc, WaitPoll};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let code = i32::from_ne_bytes(code.to_ne_bytes());
+        BgProc {
+            stdout: Some(Box::new(std::io::Cursor::new(stdout))),
+            stderr: Some(Box::new(std::io::empty())),
+            armed: Arc::new(AtomicBool::new(true)),
+            kill: Arc::new(|| {}),
+            wait: Mutex::new(Box::new(move || WaitPoll::Exited(code))),
+        }
+    }
+
+    #[test]
+    fn a_command_exiting_0xc0000142_with_output_keeps_its_output_and_exit_code() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"child dll init failed\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("a command that printed output was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 3221225794\nchild dll init failed");
+        assert!(out.failed);
+    }
+
+    #[test]
+    fn powershell_exiting_0xc0000142_with_no_output_is_a_container_that_did_not_start() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"");
+        assert!(matches!(
+            super::wait_container(bg, 5_000, &|| false),
+            super::ContainerEnd::DidNotStart
+        ));
+    }
+
+    #[test]
+    fn a_container_command_that_exits_0_returns_its_output() {
+        let bg = exited_container(0, b"container-check\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("exit 0 was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 0\ncontainer-check");
+        assert!(!out.failed);
     }
 
     #[cfg(unix)]
@@ -1753,10 +1883,11 @@ mod tests {
 
     #[test]
     fn a_cut_names_the_lines_it_left_out_and_the_file_that_has_them() {
+        let max = super::super::output_budget::MAX_CHARS;
         let numbers: Vec<String> = (1..=6000).map(|n| n.to_string()).collect();
         let text = format!("exit 0\n{}", numbers.join("\n"));
         assert_eq!(text.chars().count(), 28_899);
-        let cut = super::cut_middle(&text, Some("/c/tool-output/ab/shell-1.txt"));
+        let cut = super::cut_middle(&text, Some("/c/tool-output/ab/shell-1.txt"), max);
         assert!(
             cut.contains("\n\n... (output truncated: lines 2222-4001 of 6001 are cut. The whole output is in `/c/tool-output/ab/shell-1.txt`; read_file it with offset 2222.) ...\n\n"),
             "{}",
@@ -1764,17 +1895,66 @@ mod tests {
         );
         assert!(cut.starts_with("exit 0\n1\n2\n3\n"), "{}", &cut[..20]);
         assert!(cut.ends_with("5999\n6000"), "{}", &cut[cut.len() - 20..]);
-        let plain = super::cut_middle(&text, None);
+        let plain = super::cut_middle(&text, None, max);
         assert!(plain.contains(super::MARKER));
         assert_eq!(plain.chars().count(), 20_030);
         let one_line = format!("exit 0\n{}", "x".repeat(30_000));
         assert!(
-            super::cut_middle(&one_line, Some("/p"))
+            super::cut_middle(&one_line, Some("/p"), max)
                 .contains("(output truncated: line 2 of 2 is cut."),
             "one long line"
         );
         // Short output is never cut, so nothing is saved for it.
         assert_eq!(super::cap_output("  short\n", None), "short");
+    }
+
+    #[test]
+    fn tool_output_budget_scales_with_context_and_keeps_spill_path() {
+        let big = format!("exit 0\n{}", "x".repeat(30_000));
+        let _small = super::super::output_budget::bind(8_192);
+        let cut_small = super::cap_output(&big, None);
+        assert!(
+            cut_small.chars().count() < super::super::output_budget::MAX_CHARS,
+            "ctx 8192 must cap below today's 20k, got {}",
+            cut_small.chars().count()
+        );
+        assert_eq!(
+            cut_small.chars().count(),
+            super::super::output_budget::chars_for_context(8_192) + super::MARKER.chars().count()
+        );
+        drop(_small);
+
+        let _large = super::super::output_budget::bind(131_072);
+        let cut_large = super::cap_output(&big, None);
+        assert_eq!(
+            cut_large.chars().count(),
+            super::super::output_budget::MAX_CHARS + super::MARKER.chars().count()
+        );
+        drop(_large);
+
+        let root = crate::harness::test_dir("shell-budget-spill");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let _budget = super::super::output_budget::bind(8_192);
+        let keep = super::super::spool::Keep {
+            workspace: &ws,
+            session: Some("budget-spill"),
+            outside: false,
+        };
+        let with_spill = super::cap_output(&big, Some(&keep));
+        assert!(
+            with_spill.chars().count() < super::super::output_budget::MAX_CHARS
+                || with_spill.contains("tool-output"),
+            "spill cut still under or naming the file"
+        );
+        assert!(
+            with_spill.contains("The whole output is in `")
+                && with_spill.contains("tool-output")
+                && with_spill.contains("read_file it with offset"),
+            "spill path must be named in the cut message: {with_spill}"
+        );
     }
 
     #[test]
@@ -1989,7 +2169,12 @@ mod win {
     ) -> Result<super::ToolOutput, String> {
         if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
             let bg = container(cwd, command, plan)?;
-            return Ok(wait_container(bg, timeout_ms, stop));
+            return match super::wait_container(bg, timeout_ms, stop) {
+                super::ContainerEnd::Ran(out) => Ok(out),
+                super::ContainerEnd::DidNotStart => Err(container_off(
+                    "the Windows process container could not start PowerShell (0xC0000142)",
+                )),
+            };
         }
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
@@ -2065,10 +2250,7 @@ mod win {
         );
         let dir = super::plain_dir(&cwd.display().to_string());
         let env = crate::sandbox::windows::proxy_env(plan);
-        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(|err| {
-            crate::sandbox::mxc::mark_broken();
-            format!("{err}. Commands from now on run with the restricted token; run it again.")
-        })?;
+        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(container_off)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
         let proc = Arc::new(Mutex::new(proc));
@@ -2098,51 +2280,11 @@ mod win {
         })
     }
 
-    /// Run a container's command to its end, a stop or the timeout.
-    fn wait_container(
-        mut bg: super::BgProc,
-        timeout_ms: u64,
-        stop: &dyn Fn() -> bool,
-    ) -> super::ToolOutput {
-        let out_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let err_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let readers = [
-            super::spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
-            super::spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
-        ];
-        let started = Instant::now();
-        let limit = Duration::from_millis(timeout_ms);
-        let kind = loop {
-            if stop() {
-                bg.kill_tree();
-                break Kind::Killed;
-            }
-            if started.elapsed() >= limit {
-                bg.kill_tree();
-                break Kind::TimedOut;
-            }
-            match bg.poll() {
-                super::WaitPoll::Running => thread::sleep(POLL),
-                super::WaitPoll::Exited(code) => {
-                    bg.disarm();
-                    break Kind::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
-                }
-                super::WaitPoll::Failed(err) => {
-                    bg.kill_tree();
-                    return finish(&format!("wait failed: {err}"), &[], true);
-                }
-            }
-        };
-        let drained = super::drain_readers(&readers, stop, super::DRAIN_GRACE);
-        let mut raw = super::merge_output(super::take_buf(&out_buf), super::take_buf(&err_buf));
-        if !drained {
-            raw.extend_from_slice(super::HELD_OPEN.as_bytes());
-        }
-        match kind {
-            Kind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
-            Kind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
-            Kind::Killed => finish("killed", &raw, true),
-        }
+    /// Turn containers off for the session after `err`, so the next command
+    /// runs with the restricted token and the gate asks for it again.
+    fn container_off(err: impl std::fmt::Display) -> String {
+        crate::sandbox::mxc::mark_broken();
+        format!("{err}. Commands from now on run with the restricted token; run it again.")
     }
 
     /// `CreateProcessW`, or `CreateProcessAsUserW` with the sandbox's

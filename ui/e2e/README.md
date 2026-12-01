@@ -27,7 +27,7 @@ npm run colorshare -- --dir e2e/shots
 npm run colorshare -- --dir e2e/shots --baseline e2e/shots-before
 ```
 
-Linux CI runs this as the non-required `ui-shots` job (`continue-on-error: true`).
+Linux CI runs this as the non-required `ui-shots` job (`continue-on-error: true`), split into three parallel parts with `SHOTS_PART=1/3` to `3/3`. Each part runs its share of the screens and fails if it skips one of its own; without `SHOTS_PART` one run does them all. Each part uploads its own `ui-shots-N` artifact.
 
 ## Other
 

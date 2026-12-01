@@ -22,12 +22,12 @@ pub const RECENT_TITLES: usize = 20;
 pub const RESEARCH_MAX: usize = 5;
 /// Research items whose own page is read before writing. Each page read
 /// reaches that site even when the post ends up citing another item.
-pub const PAGE_READS: usize = 2;
+pub const PAGE_READS: usize = 4;
 /// Characters of one page's description, and of its lead paragraphs.
-pub const PAGE_TEXT_CHARS: usize = 1200;
+pub const PAGE_TEXT_CHARS: usize = 4500;
 /// Characters of one research item's text, feed text and page text together.
-pub const RESEARCH_TEXT_CHARS: usize = 1400;
-pub const SNIPPET_CHARS: usize = 600;
+pub const RESEARCH_TEXT_CHARS: usize = 5500;
+pub const SNIPPET_CHARS: usize = 1200;
 /// Characters of one key-detail line under More.
 pub const DETAIL_CHARS: usize = 200;
 /// Key-detail lines one post keeps.
@@ -48,6 +48,8 @@ pub const CADENCE_BASE_MINS: u32 = 120;
 pub const CADENCE_ENGAGED_MINS: u32 = 90;
 /// After three days without any of that.
 pub const CADENCE_IDLE_MINS: u32 = 240;
+/// Minimum cooldown before a feedback/interest refresh wake fires early.
+pub const REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const IDLE_DAYS: u64 = 3;
 
@@ -74,14 +76,19 @@ pub fn cadence_mins(last_engaged_ms: u64, now_ms: u64) -> u32 {
 }
 
 /// Should the writer run now? A queued post (the prompt was just saved) runs
-/// at once; otherwise never in quiet hours, and on the cadence clock with the
-/// open debounce.
+/// at once; otherwise never in quiet hours, early after a refresh request once
+/// [`REFRESH_COOLDOWN_MS`] has passed, or on the normal cadence clock.
 pub fn writer_due(state: &WriterState, now_ms: u64, just_opened: bool, quiet: bool) -> bool {
     if state.queued {
         return true;
     }
     if quiet {
         return false;
+    }
+    if state.refresh_requested_ms.is_some()
+        && now_ms.saturating_sub(state.last_run_ms) >= REFRESH_COOLDOWN_MS
+    {
+        return true;
     }
     let every = u64::from(cadence_mins(state.last_engaged_ms, now_ms)) * 60 * 1000;
     check_due(state.last_run_ms, now_ms, every, just_opened)
@@ -159,6 +166,9 @@ pub struct WriterState {
     /// What the last run did, for the page.
     #[serde(default)]
     pub note: String,
+    /// When an interest change or Love requested an early refresh.
+    #[serde(default)]
+    pub refresh_requested_ms: Option<u64>,
 }
 
 impl WriterState {
@@ -172,8 +182,14 @@ impl WriterState {
         self.queued = true;
     }
 
+    /// Record an interest or Love change requesting a cooldown-gated refresh.
+    pub fn request_refresh(&mut self, now_ms: u64) {
+        self.refresh_requested_ms = Some(now_ms);
+    }
+
     /// The owed post, once.
     pub fn take_queued(&mut self) -> bool {
+        self.refresh_requested_ms = None;
         std::mem::replace(&mut self.queued, false)
     }
 
@@ -313,6 +329,10 @@ pub struct Research {
     pub url: String,
     pub source: String,
     pub text: String,
+    /// Unclipped fetched article + comment text kept for grounding numeric details.
+    pub full_text: String,
+    /// Discussion API URL when the source carries HN or Reddit comments.
+    pub discussion_url: Option<String>,
     /// The item's own image from its feed (`SourceItem::image`), https only.
     /// The writer never sees it; a post citing the item caches it first.
     pub images: Vec<String>,
@@ -344,6 +364,8 @@ pub fn research_from(picks: &[Ranked]) -> Vec<Research> {
                 url: item.url.clone(),
                 source: item.source_name.clone(),
                 text: item.summary.clone(),
+                full_text: item.summary.clone(),
+                discussion_url: item.discussion_url.clone(),
                 images: item.image.iter().cloned().collect(),
                 published_ms: item.published_ms,
                 facts: fact.into_iter().filter(|f| !f.is_empty()).collect(),
@@ -352,21 +374,31 @@ pub fn research_from(picks: &[Ranked]) -> Vec<Research> {
         .collect()
 }
 
+fn append_research_text(research: &mut Research, chunk: &str) {
+    if research.full_text.is_empty()
+        || (!research.text.is_empty()
+            && research.text != clip(&research.full_text, RESEARCH_TEXT_CHARS))
+    {
+        research.full_text = research.text.trim().to_string();
+    }
+    let part = chunk.trim();
+    if part.is_empty() || research.full_text.contains(part) {
+        return;
+    }
+    if !research.full_text.is_empty() {
+        research.full_text.push(' ');
+    }
+    research.full_text.push_str(part);
+    research.text = clip(&research.full_text, RESEARCH_TEXT_CHARS);
+}
+
 /// Add what the item's own page says: its description and lead paragraphs
 /// after the feed's text, its published time when the feed gave none, and
 /// its author as a fact. A page that gave nothing leaves the item as it was.
 pub fn add_page(research: &mut Research, page: &crate::pulse::PageContext) {
-    let mut text = research.text.trim().to_string();
     for part in [page.description.trim(), page.lead.trim()] {
-        if part.is_empty() || text.contains(part) {
-            continue;
-        }
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str(part);
+        append_research_text(research, part);
     }
-    research.text = clip(&text, RESEARCH_TEXT_CHARS);
     if research.published_ms == 0 {
         research.published_ms = page.published_ms.unwrap_or(0);
     }
@@ -376,6 +408,16 @@ pub fn add_page(research: &mut Research, page: &crate::pulse::PageContext) {
             research.facts.push(by);
         }
     }
+}
+
+/// Append top extracted community comments into both unclipped `full_text`
+/// and the prompt-bounded `text` slice.
+pub fn add_comments(research: &mut Research, comments: &[String]) {
+    if comments.is_empty() {
+        return;
+    }
+    let line = format!("Top community comments: {}", comments.join(" | "));
+    append_research_text(research, &line);
 }
 
 /// `1234567` as `1,234,567`.
@@ -575,7 +617,12 @@ fn grounded_details(
     let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in research {
         let facts = r.facts.join(" ");
-        for text in [r.title.as_str(), r.text.as_str(), facts.as_str()] {
+        for text in [
+            r.title.as_str(),
+            r.text.as_str(),
+            r.full_text.as_str(),
+            facts.as_str(),
+        ] {
             known.extend(number_words(text));
         }
     }
@@ -790,6 +837,8 @@ mod tests {
                 url: "https://blog.rust-lang.org/2026/10/20/Rust-1.99.html".into(),
                 source: "Rust Blog".into(),
                 text: "Async closures are stable.".into(),
+                full_text: "Async closures are stable.".into(),
+                discussion_url: None,
                 images: Vec::new(),
                 published_ms: 0,
                 facts: Vec::new(),
@@ -799,6 +848,8 @@ mod tests {
                 url: "https://tauri.app/blog/tauri-2-5/".into(),
                 source: "tauri.app".into(),
                 text: "Faster builds on Windows.".into(),
+                full_text: "Faster builds on Windows.".into(),
+                discussion_url: None,
                 images: Vec::new(),
                 published_ms: 0,
                 facts: Vec::new(),
@@ -1066,6 +1117,8 @@ mod tests {
             url: "https://blog.rust-lang.org/2026/10/20/Rust-1.99.html".into(),
             source: "Blog".into(),
             text: "x".into(),
+            full_text: "x".into(),
+            discussion_url: None,
             images: Vec::new(),
             published_ms: 0,
             facts: Vec::new(),
@@ -1129,6 +1182,7 @@ mod tests {
                     image: None,
                     topic: None,
                     engagement: 0,
+                    discussion_url: None,
                 },
                 score: 50,
                 because: None,
@@ -1273,6 +1327,7 @@ mod tests {
                 image: None,
                 topic: None,
                 engagement,
+                discussion_url: None,
             },
             score: 50,
             because: None,
@@ -1309,6 +1364,7 @@ mod tests {
                 image: image.map(str::to_string),
                 topic: None,
                 engagement: 0,
+                discussion_url: None,
             },
             score: 50,
             because: None,
@@ -1354,5 +1410,49 @@ mod tests {
             WriterState::default()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_request_respects_cooldown_and_quiet_hours() {
+        let mut s = WriterState {
+            last_run_ms: NOW,
+            ..Default::default()
+        };
+        s.request_refresh(NOW + MIN);
+        assert!(!writer_due(&s, NOW + REFRESH_COOLDOWN_MS - 1, false, false));
+        assert!(!writer_due(&s, NOW + REFRESH_COOLDOWN_MS, false, true));
+        assert!(writer_due(&s, NOW + REFRESH_COOLDOWN_MS, false, false));
+        assert!(!s.take_queued());
+        assert_eq!(s.refresh_requested_ms, None);
+    }
+
+    #[test]
+    fn add_comments_and_grounded_details_use_unclipped_full_text() {
+        let mut r = research();
+        let padding = "word ".repeat(2000);
+        add_page(
+            &mut r[0],
+            &crate::pulse::PageContext {
+                description: String::new(),
+                lead: format!("{padding}Benchmark reached 4189 req/s cleanly."),
+                author: None,
+                published_ms: None,
+            },
+        );
+        add_comments(
+            &mut r[0],
+            &["alice: Latency dropped to 17ms under load.".into()],
+        );
+        // Clipped prompt text dropped the tail, while full_text keeps it for numeric validation.
+        assert!(r[0].text.chars().count() <= RESEARCH_TEXT_CHARS);
+        assert!(r[0].full_text.contains("4189"));
+        assert!(r[0].full_text.contains("17ms"));
+
+        let reply = r#"{"title":"Async closures speed up server throughput","snippet":"Benchmark [results](https://blog.rust-lang.org/2026/10/20/Rust-1.99.html).","details":["Throughput hit 4189 req/s and latency dropped to 17ms.","Latency dropped to 99999 req/s."],"icon":"🦀","why":"You write Rust services."}"#;
+        let parsed = parse_written(reply, &r, &[]).expect("parsed");
+        assert_eq!(
+            parsed.details,
+            vec!["Throughput hit 4189 req/s and latency dropped to 17ms.".to_string()]
+        );
     }
 }

@@ -195,6 +195,9 @@ pub struct BoardCard {
     /// step forward, never rename, drop or undo one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub user_steps: bool,
+    /// The workflow whose gated steps this card runs ([`crate::workflow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::CardWorkflow>,
     /// How this hook put the card in Doing. Cleared on settle. Not persisted.
     #[serde(skip)]
     undo: Option<InflightUndo>,
@@ -489,6 +492,7 @@ impl BoardCard {
             queued_ms: 0,
             flow: None,
             user_steps: false,
+            workflow: None,
             undo: None,
         }
     }

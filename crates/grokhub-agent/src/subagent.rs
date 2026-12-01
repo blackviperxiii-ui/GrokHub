@@ -656,11 +656,17 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             kill_hub.kill_owner(&id);
         }
     });
+    let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
+    let child_model = if spec.explore && !spec.review {
+        crate::subagent_policy::explore_model_for(&cfg_dir, call.model)
+    } else {
+        call.model.to_string()
+    };
     let id = match tasks.register_agent(
         call.agent_id.map(str::to_string),
         &spec.description,
         kill,
-        call.model,
+        &child_model,
     ) {
         Ok(id) => id,
         Err(err) => return (ToolOutput::err(err), Usage::default()),
@@ -782,7 +788,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             .unwrap_or_else(|| Arc::new(crate::gate::ClosedPermits)),
         desktop: call.desktop.clone(),
         workspace,
-        model: call.model.to_string(),
+        model: child_model,
         effort: call.effort.map(str::to_string),
         system: if fork.is_some() {
             call.system.to_string()
@@ -1006,7 +1012,18 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let _origin = crate::harness::OriginScope::enter(job.origin);
     let _trace = crate::tools::fence::enter(&job.fence);
     let _config = job.config.clone().map(crate::perm::ConfigGuard::set);
+    let _explore_tools = (job.kind_name == "explore").then(|| {
+        crate::run::bind_job_tool_set(
+            job.conversation_id.as_str(),
+            crate::tools::ToolSet::only(crate::subagent_policy::EXPLORE_TOOLS.iter().copied())
+                .with_tool("spawn_subagent")
+                .with_tool("todo_write"),
+        )
+    });
     let mut done = run_child_retrying(&job, &tx);
+    // The language servers the helper started end with it, before its
+    // worktree is sealed or removed.
+    crate::tools::lsp::shutdown_session(&job.conversation_id);
     // A worktree helper's work is sealed however the helper ended, once its
     // background commands and its own helpers are dead.
     let work_line = job.work.take().map(|(record, live)| {
@@ -1493,7 +1510,9 @@ fn child_system(parent: &str, persona: &str, explore: bool) -> String {
         text.push('\n');
     }
     if explore {
-        text.push_str("You are an explore subagent. You may only use read-only tools.");
+        text.push_str(
+            "You are an explore subagent. You may only use read-only search tools (read_file, list_dir, grep, glob, repo_map, lsp). Never edit files or run shell writes. Return a short summary with file:line references and keep raw tool output in your own context.",
+        );
     } else {
         text.push_str(
             "You are a general subagent. Follow the same permission rules as the parent.",
@@ -2410,6 +2429,70 @@ mod tests {
         let text = joined_outputs(&history);
         assert!(text.contains(READ_ONLY_PHASE), "{text}");
         assert!(!dir.join("secret.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helpers_language_server_stops_when_the_helper_ends() {
+        let Some(stub) = crate::tools::lsp::tests::StubServer::new("helper-end", "ws") else {
+            return;
+        };
+        crate::hooks::set_folder_trust(&stub.workspace, true).unwrap();
+        let (bin, args) = stub.resolver()(crate::tools::lsp::ServerKind::Rust).unwrap();
+        let workspace = stub.workspace.clone();
+        let dir = scratch("helper-lsp");
+        let sid = session("helperlsp");
+        let parent_id = sid.clone();
+        let helper = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&helper);
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => Ok(calls_turn(
+                    vec![call(
+                        "s",
+                        "spawn_subagent",
+                        &spawn_args("look", "explore", false, "none"),
+                    )],
+                    Usage::default(),
+                )),
+                (1, 0) => {
+                    let hover = crate::tools::lsp::run_with_resolver(
+                        &workspace,
+                        Some(&req.conversation_id),
+                        &json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 }),
+                        &|_| Some((bin.clone(), args.clone())),
+                    );
+                    let running = crate::tools::lsp::tests::has_server(&req.conversation_id);
+                    *seen.lock().unwrap() =
+                        Some((req.conversation_id.clone(), hover.text, running));
+                    Ok(text_turn("looked", Usage::default()))
+                }
+                _ => Ok(text_turn("done", Usage::default())),
+            }
+        });
+        let _ = run_parent(
+            &client,
+            &dir,
+            &sid,
+            Gate::phase_readonly(),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let (helper_session, hover, running_while_helping) = helper
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the helper made no model call");
+        let running_after = crate::tools::lsp::tests::has_server(&helper_session);
+        crate::tools::lsp::shutdown_session(&sid);
+        assert_eq!(hover, "stub hover");
+        assert!(
+            helper_session.starts_with(&format!("{sid}/")),
+            "{helper_session}"
+        );
+        assert!(running_while_helping);
+        assert!(!running_after, "{helper_session} kept its language server");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6615,6 +6698,131 @@ mod tests {
         );
         assert_eq!(log[0].state, grokhub_core::a2a::TaskState::Rejected);
         assert_eq!(log[0].reply, "There's no agent `front-desk`.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explore_helper_blocks_edits_hides_raw_output_and_picks_configured_or_main_model() {
+        let dir = scratch("explore-ac4");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "RAW_INTERNAL_TOOL_BLOB_98765\nfn target() {}\n",
+        )
+        .unwrap();
+
+        // Case 1: no exploreModel configured -> uses parent's main model ("grok-4.7").
+        let sid_main = session("explore-ac4-main");
+        let parent_main = sid_main.clone();
+        let child_models_main: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_main = Arc::clone(&child_models_main);
+        let client_main = fake(&sid_main, move |req, _cancel, n| {
+            let depth = depth_of(&parent_main, &req.conversation_id);
+            if depth == 0 && n == 0 {
+                return Ok(calls_turn(
+                    vec![call(
+                        "e1",
+                        "spawn_subagent",
+                        &spawn_args("find target fn", "explore", false, "none"),
+                    )],
+                    Usage::default(),
+                ));
+            }
+            if depth == 0 {
+                return Ok(text_turn("parent done", Usage::default()));
+            }
+            rec_main.lock().unwrap().push(req.model.clone());
+            match n {
+                0 => Ok(calls_turn(
+                    vec![
+                        call("r1", "read_file", r#"{"target_file":"src/main.rs"}"#),
+                        call(
+                            "w1",
+                            "write",
+                            r#"{"path":"blocked.txt","content":"should not exist"}"#,
+                        ),
+                    ],
+                    Usage::default(),
+                )),
+                _ => Ok(text_turn("Found target at src/main.rs:2", Usage::default())),
+            }
+        });
+        {
+            let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+            let (_out, history) = run_parent(
+                &client_main,
+                &dir,
+                &sid_main,
+                chat(PermMode::Always, false, true),
+                &closed(),
+                &CancelToken::new(),
+                &mut |_| {},
+            );
+            let parent_out = joined_outputs(&history);
+            assert!(
+                parent_out.contains("Found target at src/main.rs:2"),
+                "missing summary: {parent_out}"
+            );
+            assert!(
+                !parent_out.contains("RAW_INTERNAL_TOOL_BLOB_98765"),
+                "raw read_file output leaked to parent: {parent_out}"
+            );
+            assert!(!dir.join("blocked.txt").exists());
+            let seen = child_models_main.lock().unwrap();
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|m| m == "grok-4.7"), "{seen:?}");
+        }
+
+        // Case 2: exploreModel configured -> Explore helper uses configured small model.
+        grokhub_core::app_json::patch(
+            &cfg,
+            &[(
+                crate::subagent_policy::EXPLORE_MODEL_KEY,
+                json!("grok-4-fast"),
+            )],
+        )
+        .unwrap();
+        let sid_small = session("explore-ac4-small");
+        let parent_small = sid_small.clone();
+        let child_models_small: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_small = Arc::clone(&child_models_small);
+        let client_small = fake(&sid_small, move |req, _cancel, n| {
+            let depth = depth_of(&parent_small, &req.conversation_id);
+            if depth == 0 && n == 0 {
+                return Ok(calls_turn(
+                    vec![call(
+                        "e2",
+                        "spawn_subagent",
+                        &spawn_args("check src", "explore", false, "none"),
+                    )],
+                    Usage::default(),
+                ));
+            }
+            if depth == 0 {
+                return Ok(text_turn("done", Usage::default()));
+            }
+            rec_small.lock().unwrap().push(req.model.clone());
+            Ok(text_turn("Summary at src/main.rs:1", Usage::default()))
+        });
+        {
+            let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+            let (_out, history) = run_parent(
+                &client_small,
+                &dir,
+                &sid_small,
+                chat(PermMode::Always, false, true),
+                &closed(),
+                &CancelToken::new(),
+                &mut |_| {},
+            );
+            assert!(joined_outputs(&history).contains("src/main.rs:1"));
+            let seen = child_models_small.lock().unwrap();
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|m| m == "grok-4-fast"), "{seen:?}");
+        }
+        let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

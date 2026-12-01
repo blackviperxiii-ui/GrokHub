@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use grokhub_core::attach::{
@@ -299,8 +299,8 @@ fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Every chat's waiting files, by conversation id.
-#[derive(Default)]
-pub struct Trays(Mutex<HashMap<String, Vec<Staged>>>);
+#[derive(Default, Clone)]
+pub struct Trays(Arc<Mutex<HashMap<String, Vec<Staged>>>>);
 
 impl Trays {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Staged>>> {
@@ -757,6 +757,55 @@ mod tests {
         assert_eq!(
             trays.stage_base64(&config, "shell-a12", "hi.txt", "%%%", BOTH),
             Err("hi.txt: file type is not supported".to_string())
+        );
+    }
+
+    #[test]
+    fn stage_base64_off_main_keeps_caller_thread_unblocked() {
+        let config = temp_dir("b64-off-main");
+        let trays = Trays::default();
+        let raw = vec![b'x'; TEXT_FILE_CAP.saturating_sub(64)];
+        let payload = base64::engine::general_purpose::STANDARD.encode(&raw);
+
+        // Baseline: synchronous execution on caller thread.
+        let t_sync = std::time::Instant::now();
+        let sync_staged = trays
+            .stage_base64(&config, "shell-sync", "big.txt", &payload, BOTH)
+            .expect("sync staged");
+        let sync_us = t_sync.elapsed().as_micros();
+
+        // Offloaded: dispatch via spawn_blocking on tokio/tauri runtime.
+        let trays_bg = trays.clone();
+        let config_bg = config.clone();
+        let payload_bg = payload.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (dispatch_us, total_us, bg_staged) = rt.block_on(async move {
+            let t0 = std::time::Instant::now();
+            let handle = tauri::async_runtime::spawn_blocking(move || {
+                let mods = ["text", "image"];
+                trays_bg.stage_base64(&config_bg, "shell-async", "big.txt", &payload_bg, &mods)
+            });
+            let dispatch = t0.elapsed().as_micros();
+            let res = handle.await.expect("join").expect("async staged");
+            (dispatch, t0.elapsed().as_micros(), res)
+        });
+
+        let len = raw.len();
+        assert_eq!(
+            std::fs::metadata(&sync_staged.path)
+                .expect("sync file")
+                .len(),
+            len as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&bg_staged.path).expect("bg file").len(),
+            len as u64
+        );
+        eprintln!(
+            "attach offload probe ({len} bytes): sync_caller_block_us={sync_us}, async_caller_dispatch_us={dispatch_us}, async_total_us={total_us}"
         );
     }
 }

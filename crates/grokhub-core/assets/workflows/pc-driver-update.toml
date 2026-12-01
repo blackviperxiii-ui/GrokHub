@@ -1,0 +1,39 @@
+# Loadout workflow: update a PC driver, benchmark it, roll back if it is worse.
+#
+# A step is Done only when its check passes; the result is kept as proof.
+# The update itself is risky, so it asks you first every time. A gate can
+# never skip an approval.
+
+id = "pc-driver-update"
+name = "Driver update"
+summary = "Benchmark first, update the driver, benchmark again, and roll back to the old driver if the new one is worse."
+vars = ["benchmark", "update", "old_driver"]
+
+[retry]
+max = 2
+backoff_s = 60
+
+[[step]]
+name = "Benchmark before"
+done_when = "The benchmark ran and its score is saved as the baseline."
+gate = { kind = "command", run = "{benchmark}", expect = "(?i)score" }
+
+[[step]]
+name = "Keep the old driver"
+done_when = "The old driver's installer is saved, so it can be put back."
+gate = { kind = "file_exists", path = "{old_driver}" }
+
+[[step]]
+name = "Update"
+done_when = "The new driver installed from its official source."
+gate = { kind = "command", run = "{update}", risky = true }
+
+[[step]]
+name = "Benchmark after"
+done_when = "The benchmark ran again on the new driver."
+gate = { kind = "command", run = "{benchmark}", expect = "(?i)score" }
+
+[[step]]
+name = "Keep or roll back"
+done_when = "The new score is at least the baseline, or the old driver is back."
+gate = { kind = "human", ask = "Is the new score at least the baseline? If not, roll back to the old driver first, then confirm." }

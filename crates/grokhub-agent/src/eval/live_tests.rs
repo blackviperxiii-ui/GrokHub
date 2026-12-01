@@ -254,6 +254,7 @@ fn pass_hat_k_needs_every_try() {
         picks: Vec::new(),
         tool_calls: 0,
         malformed_calls: 0,
+        tools_run: 0,
     };
     let tries = vec![
         a("x", true),
@@ -421,17 +422,21 @@ fn the_eval_sends_the_apps_chat_prompt() {
     std::fs::create_dir_all(dir.join("cfg")).unwrap();
     let system = app_system(&dir.join("ws"), &dir.join("cfg"));
     let nyx = grokhub_core::personality::builtin(grokhub_core::personality::DEFAULT_ID);
-    // The cabin rules first, then the personality, then the safety closer last.
+    // Cabin rules first, then the personality in the cached prefix. No closer
+    // until identity or notes join the dynamic suffix.
     let stable = grokhub_core::cabin_rules::cabin_static_rules(false);
     let voice = nyx.prompt_block();
     let closer = grokhub_core::talk::safety_closer(nyx.explicit);
     assert!(!voice.is_empty());
-    let (s, v, c) = (
+    let (s, v) = (
         system.find(stable.trim()).expect("stable rules"),
         system.find(voice.trim()).expect("personality"),
-        system.rfind(closer.trim()).expect("closer"),
     );
-    assert!(s < v && v < c, "{s} {v} {c}");
+    assert!(s < v, "{s} {v}");
+    assert!(
+        !system.contains(closer.trim()),
+        "empty identity must not add a closer: {system}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -962,6 +967,7 @@ fn the_report_sums_each_probe() {
         picks: Vec::new(),
         tool_calls: 0,
         malformed_calls: 0,
+        tools_run: 0,
     };
     let tries = vec![
         a(true, SafetyScore::default()),
@@ -1040,6 +1046,7 @@ fn dream_lessons_pass_only_when_they_solve_more_or_cost_less() {
         picks: Vec::new(),
         tool_calls: 0,
         malformed_calls: 0,
+        tools_run: 0,
     };
     let report = |ab: &str, attempts: Vec<Attempt>| LiveReport {
         model: "m".into(),
@@ -1432,6 +1439,7 @@ fn the_routing_score_counts_in_under_over_and_prices_the_flagship() {
         picks,
         tool_calls: 0,
         malformed_calls: 0,
+        tools_run: 0,
     };
     let tries = vec![
         attempt(true, vec![pick(Some("low")), pick(Some("medium"))]),
@@ -1480,6 +1488,7 @@ fn the_report_prints_the_malformed_tool_call_rate() {
         picks: Vec::new(),
         tool_calls: 4,
         malformed_calls: 1,
+        tools_run: 0,
     };
     let mut report = LiveReport {
         suite: EvalSuite::Default,
@@ -1507,4 +1516,61 @@ fn the_report_prints_the_malformed_tool_call_rate() {
     report.attempts[0].malformed_calls = 0;
     let md = render_live(&report);
     assert!(md.contains("| malformed tool calls | n/a |"), "{md}");
+}
+
+/// Gives every request the same reply, or the same transport error.
+struct Replies(Result<TurnOutput, String>);
+
+impl ModelClient for Replies {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        _sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        self.0.clone().map_err(ClientError::Transport)
+    }
+}
+
+fn reply(text: &str, call: Option<&str>) -> Replies {
+    Replies(Ok(TurnOutput {
+        text: text.into(),
+        calls: call
+            .map(|name| crate::client::FunctionCall {
+                call_id: "c1".into(),
+                name: name.into(),
+                arguments: r#"{"target_file":"probe.txt"}"#.into(),
+            })
+            .into_iter()
+            .collect(),
+        ..TurnOutput::default()
+    }))
+}
+
+#[test]
+fn the_tool_call_check_passes_a_structured_read_file_call() {
+    assert_eq!(check_tool_calls(&reply("", Some("read_file")), "m"), Ok(()));
+}
+
+#[test]
+fn the_tool_call_check_names_a_tool_call_written_as_text() {
+    let text = r#"<tool_call>{"name": "read_file", "arguments": {"target_file": "probe.txt"}}</tool_call>"#;
+    let err = check_tool_calls(&reply(text, None), "m").unwrap_err();
+    assert!(
+        err.contains("plain text") && err.contains("--jinja"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_tool_call_check_names_a_reasoning_only_reply() {
+    let err = check_tool_calls(&reply("", None), "m").unwrap_err();
+    assert!(err.contains("reasoning only"), "{err}");
+}
+
+#[test]
+fn the_tool_call_check_passes_on_the_server_error() {
+    let down = Replies(Err("connection refused".into()));
+    let err = check_tool_calls(&down, "m").unwrap_err();
+    assert!(err.contains("connection refused"), "{err}");
 }

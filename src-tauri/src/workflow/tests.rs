@@ -1,0 +1,192 @@
+use std::path::PathBuf;
+
+use grokhub_agent::harness::APPROVAL_TTL;
+use grokhub_core::test_support::shell::fail_with;
+use grokhub_core::workflow::{GateKind, Verdict};
+use grokhub_core::{BoardStatus, StepStatus};
+
+use super::*;
+
+const NOW: u64 = 1_700_000_000_000;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "loadout-shell-workflow-{name}-{}-{}",
+        std::process::id(),
+        grokhub_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// A board with one card running the default workflow, its test step
+/// running `test`.
+fn started(name: &str, test: &str) -> (PathBuf, String) {
+    let dir = temp_dir(name);
+    workboard::add(&dir, "Fix the tray", "").unwrap();
+    let id = cards(&dir).unwrap()[0].id.clone();
+    let vars = BTreeMap::from([("test_command".to_string(), test.to_string())]);
+    attach(&dir, &id, "default", &vars, NOW).unwrap();
+    (dir, id)
+}
+
+fn passes(_: &Job, _: &str, _: &str) -> Result<Ran, String> {
+    Ok(Ran::Proof(Proof::new(
+        GateKind::Reviewer,
+        Verdict::Pass,
+        "matches the card",
+        "grok-4.7",
+    )))
+}
+
+fn check(dir: &Path, id: &str, answer: Option<bool>, now: u64) -> CheckView {
+    run_check(dir, dir, id, answer, now, &passes).unwrap()
+}
+
+#[test]
+fn every_shipped_workflow_is_offered() {
+    let ids: Vec<String> = templates(&temp_dir("offered"))
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "default",
+            "code-change",
+            "pc-driver-update",
+            "game-mod-install",
+            "shader-cache-clear",
+            "app-update"
+        ]
+    );
+    assert_eq!(
+        attach(&temp_dir("none"), "w1", "teleport", &BTreeMap::new(), NOW),
+        Err("There is no workflow called teleport.".into())
+    );
+}
+
+#[test]
+fn attaching_starts_the_first_step_and_logs_it() {
+    let (dir, id) = started("attach", "exit 0");
+    let p = pipeline(&dir, &id).unwrap();
+    assert_eq!(p.current, Some(0));
+    assert_eq!(p.workflow.as_ref().unwrap().id, "default");
+    let names: Vec<&str> = p.steps.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(names, ["Plan", "Build", "Test", "Verify", "Done"]);
+    assert_eq!(p.steps[0].status, StepStatus::Doing);
+    assert_eq!(
+        p.log.last().unwrap().text,
+        "Started the Plan, build, test, verify workflow"
+    );
+}
+
+#[test]
+fn a_failed_command_check_is_logged_and_retried() {
+    let (dir, id) = started("retry", &fail_with("2 tests failed", 3));
+    assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
+    assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
+    let v = check(&dir, &id, None, NOW);
+    assert_eq!(v.end, CheckEnd::Retry);
+    assert_eq!(v.message, "Test: command check failed (shell): exit 3");
+    assert_eq!(
+        v.check_in.as_deref(),
+        Some("Not quite yet. Test failed its check: exit 3. Try 1 of 3, so it goes back to be fixed. 🔁")
+    );
+    let test = &v.pipeline.steps[2];
+    assert_eq!((test.status, test.attempts), (StepStatus::Doing, 1));
+    assert_eq!(test.proof[0].evidence, ["2 tests failed"]);
+    assert_eq!(v.pipeline.log.last().unwrap().kind, "check");
+    assert_eq!(
+        run_check(&dir, &dir, &id, None, NOW + 1, &passes).unwrap_err(),
+        "\"Test\" can be checked again in 30s."
+    );
+}
+
+#[test]
+fn a_persons_check_parks_then_fails_closed() {
+    let (dir, id) = started("human", "exit 0");
+    for _ in 0..4 {
+        check(&dir, &id, None, NOW);
+    }
+    let parked = check(&dir, &id, None, NOW + 10);
+    assert_eq!(parked.end, CheckEnd::Parked);
+    assert_eq!(parked.message, "Is this card finished?");
+    assert_eq!(parked.pipeline.steps[4].parked_ms, NOW + 10);
+    assert_eq!(parked.pipeline.steps[4].attempts, 0);
+    assert_eq!(check(&dir, &id, None, NOW + 20).end, CheckEnd::Parked);
+
+    let ttl = APPROVAL_TTL.as_millis() as u64;
+    let late = check(&dir, &id, Some(true), NOW + 10 + ttl);
+    assert_eq!(late.end, CheckEnd::Retry);
+    assert_eq!(
+        late.message,
+        "Done: your OK check failed (you): no answer within 300s, so it failed closed"
+    );
+
+    let yes = check(&dir, &id, Some(true), NOW + 10 + ttl + 30_000);
+    assert_eq!(yes.end, CheckEnd::Finished);
+    assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::Done);
+}
+
+#[test]
+fn a_passing_check_says_what_is_next() {
+    let (dir, id) = started("passed", "exit 0");
+    let v = check(&dir, &id, None, NOW);
+    assert_eq!(v.end, CheckEnd::Advanced);
+    assert_eq!(
+        v.check_in.as_deref(),
+        Some("Nice, that one's through. Plan passed its check. Next: Build. ✅")
+    );
+}
+
+#[test]
+fn a_saved_workflow_can_go_on_a_card() {
+    let dir = temp_dir("saved");
+    let mut t = template(&dir, "app-update").unwrap();
+    t.id = "my-app-update".into();
+    workflow_store::save(&dir, t).unwrap();
+    assert!(templates(&dir).iter().any(|t| t.id == "my-app-update"));
+    workboard::add(&dir, "Update the editor", "").unwrap();
+    let id = cards(&dir).unwrap()[0].id.clone();
+    let vars = BTreeMap::from([
+        ("update".to_string(), "echo updated".to_string()),
+        ("launch".to_string(), "echo up".to_string()),
+    ]);
+    let p = attach(&dir, &id, "my-app-update", &vars, NOW).unwrap();
+    assert_eq!(p.workflow.unwrap().id, "my-app-update");
+}
+
+#[test]
+fn advance_restarts_a_blocked_workflow() {
+    let (dir, id) = started("blocked", "exit 1");
+    check(&dir, &id, None, NOW);
+    check(&dir, &id, None, NOW);
+    let mut at = NOW;
+    let mut last = CheckEnd::Retry;
+    for _ in 0..3 {
+        last = check(&dir, &id, None, at).end;
+        at += 10_000_000;
+    }
+    assert_eq!(last, CheckEnd::Blocked);
+    assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::Blocked);
+    let feed = crate::pulse::cards(&dir).unwrap();
+    let blocked = feed
+        .iter()
+        .find(|c| c.source_id == format!("workflow:{id}"))
+        .unwrap();
+    assert_eq!(blocked.title, "Fix the tray failed");
+    assert_eq!(
+        blocked.body.as_deref(),
+        Some("I hit a wall here. Test is blocked: exit 1. It needs you. ⛔")
+    );
+    assert!(grokhub_core::update_feed::card_needs_you(blocked));
+    let p = advance(&dir, &id, at).unwrap();
+    assert_eq!(
+        (p.steps[2].status, p.steps[2].attempts),
+        (StepStatus::Doing, 0)
+    );
+    assert_eq!(p.log.last().unwrap().text, "On Test");
+    assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::InProgress);
+}

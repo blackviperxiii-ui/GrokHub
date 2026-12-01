@@ -18,6 +18,7 @@ import {
   type TeamPage,
 } from "./teamApi";
 import { ago } from "./Devices";
+import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 export const KINDS: { kind: AgentKind; label: string; hint: string }[] = [
@@ -200,7 +201,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
   }
 
   return (
-    <section className="team" aria-label="Team">
+    <PageShell className="team" aria-label="Team">
       <PageHead title="Team">{TEAM_LEDE}</PageHead>
       <StatusLine note={note} />
       {page?.problem && (
@@ -444,7 +445,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
           </ul>
         </>
       )}
-    </section>
+    </PageShell>
   );
 }
 

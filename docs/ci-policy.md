@@ -34,7 +34,7 @@ Columns, left to right:
 4. Only when `Cargo.lock` or `deny.toml` changes.
 5. Only when shell paths change: `ui/`, `src-tauri/`, `brand/`, the crates the shell builds, the root `Cargo.toml`, the root Rust config (`clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`), `ci.yml`, `release.yml` and the two scripts the shell tests read. The Windows WebView2 smoke test runs on every event that runs the Windows shell job.
 6. Only when `ui/`, `src-tauri/` or `ci.yml` changes.
-7. The lint half of `shell` on ubuntu: ui eslint, vitest and the UI build, then `cargo fmt --check` and `cargo clippy --all-targets -D warnings` for `src-tauri`. It restores the `shell-ubuntu-latest` cache that a push to `beta` saves, and never saves one. It is not a required check of its own: `linux` fails unless `shell-lint` passed, or was skipped because no shell path changed.
+7. The lint and test half of `shell` on ubuntu: ui eslint, vitest, the UI build and the web smoke (`ui/e2e/web.mjs`), then `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and, unless the PR is UI-only (`rust` false), `cargo nextest` for `src-tauri`. The desktop smoke and bundles still run only on push to `beta`. It restores the `shell-ubuntu-latest` cache that a push to `beta` saves, and never saves one. It is not a required check of its own: `linux` fails unless `shell-lint` passed, or was skipped because no shell path changed.
 
 Every gate is a job-level `if:`, never a workflow-level path filter. A skipped job still reports, so a required check (`fmt`, `guards`, `linux`, `windows`, `pii-guard`) never sits waiting.
 
@@ -57,7 +57,7 @@ The `changes` job looks up the cache key `ci-nightly-green-<beta sha>`. If the k
 7. The nightly skips everything after `plan` when `vX.Y.Z-beta.N` already exists, which means nothing new landed on `beta`.
 
 - Rust caches (`shell-<os>`) are used only on the `beta` ref, the nightly included. Tags build cold.
-- A newer beta build cancels one still running. Tag runs never cancel.
+- A beta build that has started finishes and publishes; only the newest waiting push builds next. Tag runs never cancel.
 - A tag builds only when it is `v<VERSION>` or `v<VERSION>-beta.N` for the tagged commit. `plan` runs `scripts/release-tag-check.sh` before any build or signing, and the `guards` job fails when that call is missing or is not the first command for a tag (`scripts/ci-guards.sh`).
 - `publish` downloads only the `shell-*` artifacts.
 - Windows and macOS ignore letter case in file names, and Linux CI doesn't. The `guards` job fails when two tracked names in one folder (files, folders or links) or two JS/TS import names differ only by case, because a Windows checkout keeps only one of them and the Windows `ui` build would load the wrong file (`scripts/ci-guards.sh`). An import name counts `games/index.tsx` as `games` too.

@@ -25,6 +25,7 @@ import {
   type Mission,
 } from "./api";
 import { Lightbox } from "./FeedCard";
+import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
 
@@ -737,7 +738,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
       : null;
 
   return (
-    <section className="library" aria-label="Library">
+    <PageShell className="library" aria-label="Library">
       <div className="library-head">
         <div className="switch" role="group" aria-label="Library view">
           {TABS.map((t) => (
@@ -781,8 +782,13 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
           {emptyLibrary && <p className="empty">{emptyLibrary}</p>}
           {emptyFilter && !emptyLibrary && <p className="empty">{emptyFilter}</p>}
           {tile && (
-            <div className="library-body">
-              <ul className="library-grid" aria-label="Games">
+            <SplitPane className="library-body" ratio="minmax(0, 1fr) clamp(280px, 24cqi, 420px)">
+              <FluidGrid
+                as="ul"
+                className="library-grid"
+                minItemWidth="clamp(144px, 14cqi, 210px)"
+                aria-label="Games"
+              >
                 {shown.map((t) => (
                   <Tile
                     key={tileKey(t)}
@@ -797,7 +803,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     }}
                   />
                 ))}
-              </ul>
+              </FluidGrid>
               <aside className="library-detail card" aria-label="Game details">
                 <Art
                   name={tileName(tile)}
@@ -847,10 +853,10 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                   {companionScreen(tile)}
                 </GameCompanion>
               </aside>
-            </div>
+            </SplitPane>
           )}
         </>
       )}
-    </section>
+    </PageShell>
   );
 }

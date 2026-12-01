@@ -1623,6 +1623,24 @@ pub fn page_context(html: &str, max_chars: usize) -> PageContext {
         }
         lead.push_str(&text);
     }
+    // Fallback for JS/SPA/div-heavy HTML layouts when no real <p> paragraphs exist.
+    let looks_like_html = lower.contains("<html")
+        || lower.contains("<div")
+        || lower.contains("<section")
+        || lower.contains("<main")
+        || lower.contains("<article");
+    if lead.is_empty() && looks_like_html {
+        let fallback_raw = strip_non_content_blocks(&html[from..to]);
+        let fallback = flat(&decode_entities(&strip_tags(&fallback_raw)));
+        if fallback.chars().count() >= LEAD_MIN_CHARS
+            && fallback != description
+            && !LEAD_SKIP
+                .iter()
+                .any(|w| fallback.to_lowercase().contains(w))
+        {
+            lead = fallback;
+        }
+    }
     let author = ["author", "article:author"]
         .iter()
         .filter_map(|key| meta_content(html, &lower, key))
@@ -1708,6 +1726,36 @@ fn next_paragraph(lower: &str, from: usize, to: usize) -> Option<(usize, usize, 
             .map_or(next_open, |e| start + e);
         return Some((start, end, end));
     }
+}
+
+/// Remove `<script>`, `<style>`, `<nav>`, `<header>`, and `<footer>` subtrees
+/// before fallback plain-text extraction.
+fn strip_non_content_blocks(html: &str) -> String {
+    let mut current = html.to_string();
+    for tag in ["script", "style", "nav", "header", "footer"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        loop {
+            let lower = current.to_ascii_lowercase();
+            let Some(start) = lower.find(&open_pat) else {
+                break;
+            };
+            let after_tag = start + open_pat.len();
+            if !matches!(
+                lower.as_bytes().get(after_tag),
+                Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+            ) {
+                // Replace only the `<` so prefix matches like `<navx>` advance cleanly.
+                current.replace_range(start..=start, " ");
+                continue;
+            }
+            let end = lower[after_tag..]
+                .find(&close_pat)
+                .map_or(current.len(), |off| after_tag + off + close_pat.len());
+            current.replace_range(start..end, " ");
+        }
+    }
+    current
 }
 
 /// A name with the characters that would make it markdown or a tag dropped.
@@ -3378,5 +3426,23 @@ mod tests {
         std::fs::write(&path, vec![b'x'; 5 * 1024]).expect("write");
         assert_eq!(PingGate::load(&dir), PingGate::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_context_extracts_div_and_section_articles_without_nav_or_script() {
+        let html = r#"
+<html><body>
+  <nav><a href="/">Home</a><a href="/pricing">Pricing</a></nav>
+  <script>window.__STATE__ = {"secret": 123};</script>
+  <main>
+    <div class="post-body">
+      <section>Async runtime benchmarks show a 24% lower tail latency across 64 worker threads after removing the global mutex.</section>
+    </div>
+  </main>
+</body></html>"#;
+        let ctx = page_context(html, 500);
+        assert!(ctx.lead.contains("24% lower tail latency"), "{ctx:?}");
+        assert!(!ctx.lead.contains("__STATE__"), "{ctx:?}");
+        assert!(!ctx.lead.contains("Pricing"), "{ctx:?}");
     }
 }

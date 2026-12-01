@@ -177,24 +177,40 @@ export function EvidenceCard({ event }: { event: EvidenceEvent }) {
   );
 }
 
-/** The tier words a chat's ask or setting puts in the model line. */
-const TIER_WORD = /\b(Speed|Balance|Performance)\b/;
-
-/** The muted line under an on-device reply: which model answered and why.
- * A tier the chat asked for, or is set to, shows in red. */
-export function ModelLine({ text }: { text: string }) {
-  const tier = TIER_WORD.exec(text);
+/** Model badge under an on-device reply (Order 0.104 Spec v2): the display
+ * name only, with an optional under-bar marker and a separate non-routing
+ * warning (for example "The picture wasn't read"). */
+export function ModelLine({
+  text,
+  underBar = false,
+  warning,
+}: {
+  text: string;
+  underBar?: boolean;
+  warning?: string;
+}) {
   return (
-    <p className="note model-line" data-role="model-line">
-      {tier ? (
-        <>
-          {text.slice(0, tier.index)}
-          <span className="model-tier">{tier[0]}</span>
-          {text.slice(tier.index + tier[0].length)}
-        </>
-      ) : (
-        text
+    <div className="model-badge-wrap" data-role="model-line">
+      {text.trim() !== "" && (
+        <span
+          className={underBar ? "badge model-badge under-bar" : "badge model-badge"}
+          data-role="model-badge"
+          data-under-bar={underBar ? "true" : undefined}
+          title={underBar ? "Under the 30B bar for heavy skills. Results may be weaker." : undefined}
+        >
+          {text}
+          {underBar && (
+            <span className="model-under-bar-mark" aria-hidden="true">
+              ·
+            </span>
+          )}
+        </span>
       )}
-    </p>
+      {warning ? (
+        <p className="note warn model-warning" data-role="model-warning">
+          {warning}
+        </p>
+      ) : null}
+    </div>
   );
 }

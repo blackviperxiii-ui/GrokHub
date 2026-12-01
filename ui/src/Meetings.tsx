@@ -7,6 +7,8 @@ import {
   type MeetingsPage,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { Toggle } from "./Toggle";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 export const MEETINGS_EMPTY =
@@ -17,6 +19,10 @@ export const JOIN_HINT =
 
 export const RECORD_HINT =
   "Off until you allow it. Keeps a transcript of notes, Talk turns, and speech lines you save. Explicit consent before any recording.";
+
+export const REDACT_PII_TITLE = "Redact PII in transcripts";
+export const REDACT_PII_HINT =
+  "Off by default. When on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved.";
 
 /** Allow counts only from the pointer: Enter or Space on a focused Allow does nothing. */
 function pointer(e: MouseEvent) {
@@ -49,6 +55,40 @@ function LineList({ lines }: { lines: MeetingRow["transcript"] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"]> }) {
+  if (items.length === 0) {
+    return <p className="empty">No action items.</p>;
+  }
+  const copyText = items
+    .map((item) => {
+      const due = item.due ? `, due ${item.due}` : "";
+      return `${item.owner}: ${item.action}${due}`;
+    })
+    .join("\n");
+  return (
+    <div>
+      <ul className="rows" aria-label="Action items">
+        {items.map((item, i) => (
+          <li key={`${item.owner}-${item.action}-${i}`}>
+            <strong>{item.owner}</strong>
+            {": "}
+            {item.action}
+            {item.due ? ` · due ${item.due}` : ""}
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        onClick={() => {
+          void navigator.clipboard.writeText(copyText);
+        }}
+      >
+        Copy action items
+      </button>
+    </div>
   );
 }
 
@@ -122,6 +162,14 @@ export function Meetings() {
     );
   }
 
+  async function setRedactPii(on: boolean) {
+    if (busy) return;
+    await run(
+      () => meetingsAct({ kind: "setRedactPii", on }, query),
+      on ? "PII redaction on." : "PII redaction off.",
+    );
+  }
+
   async function start(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
@@ -170,7 +218,7 @@ export function Meetings() {
   }
 
   return (
-    <section className="meetings journal" aria-label="Meetings">
+    <PageShell className="meetings journal" aria-label="Meetings">
       <PageHead title="Meetings">
         Live notes and Talk during a call. Transcripts stay on this computer, and you can search them after.
       </PageHead>
@@ -209,6 +257,18 @@ export function Meetings() {
               Allow
             </button>
           )}
+        </div>
+        <div className="consent-row">
+          <Toggle
+            checked={page?.consent.redactPii ?? false}
+            disabled={busy || page == null}
+            onChange={(on) => void setRedactPii(on)}
+          >
+            {REDACT_PII_TITLE}
+          </Toggle>
+          <p className="hint" style={{ margin: 0 }}>
+            {REDACT_PII_HINT}
+          </p>
         </div>
       </div>
 
@@ -319,10 +379,11 @@ export function Meetings() {
             <article key={m.id}>
               <h4>{m.title}</h4>
               <LineList lines={m.transcript} />
+              <ActionItemList items={m.actionItems ?? []} />
             </article>
           ))}
         </div>
       )}
-    </section>
+    </PageShell>
   );
 }

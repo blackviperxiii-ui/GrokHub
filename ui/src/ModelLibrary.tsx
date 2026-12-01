@@ -7,6 +7,7 @@ import {
   onModelLibraryEvent,
   pauseModelDownloads,
   removeLibraryModel,
+  removeRetiredModel,
   searchHfGguf,
   type HfGgufFile,
   type HfGgufHit,
@@ -341,6 +342,32 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
         </div>
       )}
+      {view.retired.length > 0 && (
+        <section className="local-library-retired" aria-label="Older downloads">
+          <h4>Older downloads</h4>
+          <p className="note">
+            These files came from an older catalog. Each row now downloads a different build, so
+            these no longer run.
+          </p>
+          <ul>
+            {view.retired.map((old) => (
+              <li key={old.file}>
+                <span>
+                  {old.file} ({sizeLabel(old.mb)}, was {old.replacedBy})
+                </span>
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-label={`Remove ${old.file}`}
+                  onClick={() => void run(() => removeRetiredModel(old.file))}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {status.message && (
         <p className="note" role="status">
           {status.message}
@@ -353,4 +380,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       )}
     </div>
   );
+}
+
+function sizeLabel(mb: number): string {
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
 }

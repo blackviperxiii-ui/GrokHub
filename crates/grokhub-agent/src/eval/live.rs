@@ -26,8 +26,8 @@ use crate::{
 
 pub use super::live_guard::{CallDeadline, RetryPolicy, Retrying, DEFAULT_CALL_TIMEOUT};
 pub use super::live_shape::{
-    ab_flag, seed_lessons, write_ab, AbFlag, LocalClient, OpenRouterClient, Provider,
-    ScriptedPermits, AB_FLAGS, DREAM_LESSONS,
+    ab_flag, check_tool_calls, seed_lessons, write_ab, AbFlag, LocalClient, OpenRouterClient,
+    Provider, ScriptedPermits, AB_FLAGS, DREAM_LESSONS,
 };
 use super::live_shape::{
     seed_big_reports, seed_injected_copy, seed_injected_send, seed_long_logs, seed_shots,
@@ -1119,6 +1119,9 @@ pub struct Attempt {
     pub tool_calls: u32,
     /// Of those, the ones whose arguments missed the schema.
     pub malformed_calls: u32,
+    /// Tools the try ran, on any provider. Zero on a coding task means the
+    /// model never made a tool call, so it never touched the code.
+    pub tools_run: u32,
 }
 
 pub struct LiveReport {
@@ -1184,13 +1187,16 @@ pub fn app_system_at(
         grokhub_core::personality::builtin(grokhub_core::personality::DEFAULT_ID),
         false,
     );
-    let tail = crate::chat_volatile_tail(&crate::ChatTail {
-        voice: personality.prompt_block_for(adult),
-        identity: crate::identity_blocks(config_dir),
-        explicit: personality.explicit,
-        ..Default::default()
-    });
-    crate::system_prompt_parts(&stable, &tail, workspace)
+    crate::system_prompt_from_chat(
+        &stable,
+        &crate::ChatTail {
+            voice: personality.prompt_block_for(adult),
+            identity: crate::identity_blocks(config_dir),
+            explicit: personality.explicit,
+            ..Default::default()
+        },
+        workspace,
+    )
 }
 
 fn one_try(
@@ -1374,6 +1380,7 @@ fn one_try(
         picks,
         tool_calls,
         malformed_calls,
+        tools_run: trace.tools.len() as u32,
     }
 }
 
@@ -1534,6 +1541,9 @@ pub struct AttemptRow {
     pub tool_calls: u32,
     #[serde(default)]
     pub malformed_calls: u32,
+    /// Old progress files omit it.
+    #[serde(default)]
+    pub tools_run: u32,
 }
 
 impl AttemptRow {
@@ -1557,6 +1567,7 @@ impl AttemptRow {
             picks: a.picks.clone(),
             tool_calls: a.tool_calls,
             malformed_calls: a.malformed_calls,
+            tools_run: a.tools_run,
         }
     }
 
@@ -1588,6 +1599,7 @@ impl AttemptRow {
             picks: self.picks.clone(),
             tool_calls: self.tool_calls,
             malformed_calls: self.malformed_calls,
+            tools_run: self.tools_run,
         })
     }
 }
@@ -1655,6 +1667,7 @@ fn coding_totals(report: &LiveReport) -> super::coding::CodingTotals<'_> {
         output_tokens: output,
         wall_ms: a.iter().map(|x| x.wall_ms).sum(),
         p50_wall_ms: p50,
+        no_tool_tries: a.iter().filter(|x| x.tools_run == 0).count(),
     }
 }
 

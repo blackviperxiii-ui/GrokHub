@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { ago } from "./Devices";
 import { UsageMeter } from "./Progress";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 /** Machines re-read this often while the page shows, so a computer that went to sleep dims. */
@@ -320,7 +321,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   }
 
   return (
-    <section className="devices fleet" aria-label="Fleet">
+    <PageShell className="devices fleet" aria-label="Fleet">
       <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
       <div className="card-buttons">
         <button type="button" disabled={busy} onClick={() => void refresh()}>
@@ -334,6 +335,6 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       <Claude usage={usage} now={now} />
       <Grok usage={usage} now={now} />
       {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
-    </section>
+    </PageShell>
   );
 }

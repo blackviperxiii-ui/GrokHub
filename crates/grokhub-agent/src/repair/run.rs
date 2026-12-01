@@ -33,6 +33,7 @@ pub fn run_spec(spec: &ProbeSpec) -> ProbeRun {
         // Stable English output for the parsers.
         .env("LC_ALL", "C")
         .env("LANG", "C");
+    grokhub_core::proc_util::hide_windows_console(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return ProbeRun::Missing(e.to_string()),

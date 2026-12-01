@@ -9,6 +9,12 @@ Prefer Grok Build on the box (roles: explore, plan, implementer). Cursor Cloud p
 ## Compass files
 Read the compass file before editing a module: `docs/compass/README.md` lists one short map per crate and hot module (owns, change recipe, what breaks, gotchas). Fix it in the same PR when you move code; `compass_paths` fails on stale paths.
 
+## Where code goes
+- New frontend features go in `ui/src/features/<name>/` (component, API wrapper, tests, styles together); do not add new top-level files to `ui/src/`.
+- New Tauri backend features go in `src-tauri/src/<name>/` modules; keep `src-tauri/src/lib.rs` to command registration only.
+- Existing flat files stay put until a task already touches them (no mass moves).
+- Enforced by `scripts/ci-guards.d/26-feature-folders.sh` (`ui/src` top-level allowlist + `lib.rs` `#[tauri::command]` ratchet).
+
 ## Cross-platform recode
 Tauri 2 + React + TS shell approved (2026-10-23); it replaced the egui cabin. Plan and decisions: `docs/cross-platform/README.md`.
 
@@ -60,19 +66,21 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 
 ## Command Centre board guide (GitHub access only)
 
+Canonical guide: `docs/agents/board-guide.md` (moved out of `.github`).
+
 Work is planned on the Notion board "Grok Bot Command Centre". Cards with
 Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout").
 You don't need Notion access: the issue is your copy of the card.
 
 ### Finding your work
-1. Open issues with your label: claude, copilot or jules.
+1. Open issues with your label: nyx, cursor or antigravity.
 2. Do High priority first, then lowest Order (both are shown on the card, linked from the issue).
 3. Each issue links its Notion card and copies its Evidence / Fix / Acceptance.
 4. Don't start a new issue while you already have 2 open PRs.
 
 ### Board terms used in issues
 - Status: Idea, Ready, Doing, Waiting, Needs you, Done, Notes.
-- Assigned: Claude, Copilot or Jules (matches your label).
+- Assigned: Nyx, Cursor or Antigravity (matches your label).
 - Priority: High, Medium, Low, Eh... Whenever.
 - Order: pickup sequence. Lower goes first.
 - Result: the card's outcome line. Picked up / Done at: start and finish dates.

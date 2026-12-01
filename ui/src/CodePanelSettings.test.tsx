@@ -27,6 +27,7 @@ function stateFixture(over: Partial<CodePanelState> = {}): CodePanelState {
     branch: "work/feature",
     settings: {
       localOnlyNonstop: false,
+      codeLocalOnly: false,
       backupBeforeRisky: false,
       maxRepeatedFailures: 3,
       stallTimeoutMins: 15,
@@ -61,7 +62,7 @@ describe("CodePanelSettings", () => {
   it("saves toggles per project and shows the Local route chip when enabled", async () => {
     const initial = stateFixture();
     const afterLocal = stateFixture({
-      settings: { ...initial.settings, localOnlyNonstop: true },
+      settings: { ...initial.settings, localOnlyNonstop: true, codeLocalOnly: true },
     });
     const afterBoth = stateFixture({
       settings: { ...afterLocal.settings, backupBeforeRisky: true },
@@ -77,6 +78,7 @@ describe("CodePanelSettings", () => {
     await userEvent.click(await screen.findByRole("switch", { name: LOCAL_NONSTOP_LABEL }));
     expect(api.codePanelSettingsSave).toHaveBeenCalledWith({
       localOnlyNonstop: true,
+      codeLocalOnly: true,
       backupBeforeRisky: false,
       maxRepeatedFailures: 3,
       stallTimeoutMins: 15,
@@ -88,6 +90,7 @@ describe("CodePanelSettings", () => {
     await userEvent.click(screen.getByRole("switch", { name: BACKUP_RISKY_LABEL }));
     expect(api.codePanelSettingsSave).toHaveBeenLastCalledWith({
       localOnlyNonstop: true,
+      codeLocalOnly: true,
       backupBeforeRisky: true,
       maxRepeatedFailures: 3,
       stallTimeoutMins: 15,

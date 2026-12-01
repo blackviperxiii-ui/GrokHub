@@ -31,10 +31,12 @@ fn interrupted(id: &str, kind: WorkKind, mode: PermissionMode) -> BoardCard {
         WorkStep {
             text: "Fetch the feed".into(),
             status: grokhub_core::StepStatus::Done,
+            ..Default::default()
         },
         WorkStep {
             text: "Write the digest".into(),
             status: grokhub_core::StepStatus::Doing,
+            ..Default::default()
         },
     ];
     wr::begin_run(&mut c, kind, "s-1", "grok-4.7", NOW - HOUR);

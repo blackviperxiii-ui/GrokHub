@@ -112,7 +112,7 @@ pub struct RuntimeSettings {
     /// Canonical ladder rung → this model's effort (clamped), or `None` to send none.
     pub effort_map: BTreeMap<String, Option<String>>,
     pub api_shape: String,
-    /// `native` or `none`.
+    /// `native`, `text`, or `none`.
     pub tool_adapter: String,
     /// `native` (JSON schema) or `prompt`.
     pub json_adapter: String,
@@ -143,6 +143,52 @@ pub fn clamp_effort(effort: &str, menu: &[String]) -> Option<String> {
         .map(|(_, m)| m.to_string())
 }
 
+/// Hosted model prefixes whose tool-calling endpoint follows the native API schema
+/// unless explicitly marked incompatible in metadata or by probe.
+const HOSTED_NATIVE_TOOL_PREFIXES: &[&str] =
+    &["grok-", "claude-", "gpt-", "o1", "o3", "o4", "gemini-"];
+
+/// Catalog / registry id stem used for allowlist lookups (`local:` and
+/// `provider/` prefixes stripped).
+fn model_stem(model: &str) -> String {
+    let trimmed = model.trim();
+    let after_slash = trimmed
+        .rsplit_once('/')
+        .map(|(_, right)| right)
+        .unwrap_or(trimmed);
+    after_slash
+        .strip_prefix("local:")
+        .unwrap_or(after_slash)
+        .to_ascii_lowercase()
+}
+
+/// True when the local catalog lists this id with the `tools` badge.
+fn catalog_has_tools_badge(model: &str) -> bool {
+    let stem = model_stem(model);
+    crate::local_setup::model_by_id(&stem).is_some_and(|m| m.tools())
+}
+
+/// Returns `true` when `model` is allowlisted for native tool calls (via explicit
+/// registry/probe capability, a catalog `tools` badge, or a known hosted
+/// native-tool model family), and `false` when it should fall back to the
+/// `text` edit adapter.
+pub fn is_native_tool_allowlisted(model: &str, meta: &ProfileMeta, probe: &ProbeResult) -> bool {
+    if probe.tool_call == Some(false) || meta.tool_calling == Some(false) {
+        return false;
+    }
+    if probe.tool_call == Some(true) || meta.tool_calling == Some(true) {
+        return true;
+    }
+    let stem = model_stem(model);
+    if HOSTED_NATIVE_TOOL_PREFIXES
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+    {
+        return true;
+    }
+    catalog_has_tools_badge(model)
+}
+
 impl RuntimeSettings {
     pub fn from_profile(p: &ModelProfile, class: &str) -> Self {
         let menu = p.metadata.efforts.clone().unwrap_or_default();
@@ -151,6 +197,13 @@ impl RuntimeSettings {
             .map(|e| (e.to_string(), clamp_effort(e, &menu)))
             .collect();
         let tools_off = p.metadata.tool_calling == Some(false) || p.probe.tool_call == Some(false);
+        let tool_adapter = if !p.usable && tools_off {
+            "none"
+        } else if is_native_tool_allowlisted(&p.model, &p.metadata, &p.probe) {
+            "native"
+        } else {
+            "text"
+        };
         let json_off =
             p.metadata.structured_output == Some(false) || p.probe.json_mode == Some(false);
         Self {
@@ -161,7 +214,7 @@ impl RuntimeSettings {
                 .api_shape
                 .clone()
                 .unwrap_or_else(|| "responses".into()),
-            tool_adapter: if tools_off { "none" } else { "native" }.into(),
+            tool_adapter: tool_adapter.into(),
             json_adapter: if json_off { "prompt" } else { "native" }.into(),
             timeout_secs: if class.starts_with("background:") {
                 BACKGROUND_TIMEOUT_SECS
@@ -455,5 +508,88 @@ mod tests {
         assert_eq!(olds, vec![4, 5, 6]);
         assert_eq!(read_profiles(&d).len(), 1);
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn native_allowlist_keeps_capable_models_native_and_routes_unlisted_to_text() {
+        let mut local_meta = ModelMeta {
+            id: "local/qwen-coder-7b".into(),
+            tool_calling: None,
+            api_shape: Some("chat".into()),
+            ..ModelMeta::default()
+        };
+        let local_prof = ModelProfile::build(&local_meta, ProbeResult::status("ok"), 1);
+        let local_rs = RuntimeSettings::from_profile(&local_prof, "chat:coding");
+        assert_eq!(local_rs.tool_adapter, "text");
+        assert!(!is_native_tool_allowlisted(
+            &local_meta.id,
+            &local_prof.metadata,
+            &local_prof.probe
+        ));
+
+        local_meta.tool_calling = Some(true);
+        let allow_prof = ModelProfile::build(&local_meta, ProbeResult::status("ok"), 2);
+        let allow_rs = RuntimeSettings::from_profile(&allow_prof, "chat:coding");
+        assert_eq!(allow_rs.tool_adapter, "native");
+
+        let hosted_meta = meta(&["low", "high"]);
+        let hosted_prof = ModelProfile::build(&hosted_meta, ProbeResult::status("ok"), 3);
+        let hosted_rs = RuntimeSettings::from_profile(&hosted_prof, "chat:coding");
+        assert_eq!(hosted_rs.tool_adapter, "native");
+    }
+
+    /// Order 0.109: catalog `tools` badge (or a passing tool probe) → native.
+    /// Qwen3-Coder 30B-A3B must not route as text-only.
+    #[test]
+    fn catalog_tools_badge_allowlists_qwen3_coder_and_tool_calling_false_stays_text() {
+        let id = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        let meta = ModelMeta {
+            id: id.into(),
+            tool_calling: None,
+            api_shape: Some("chat".into()),
+            ..ModelMeta::default()
+        };
+        let prof = ModelProfile::build(&meta, ProbeResult::status("ok"), 1);
+        assert!(
+            is_native_tool_allowlisted(id, &prof.metadata, &prof.probe),
+            "catalog tools badge must allow native"
+        );
+        assert_eq!(
+            RuntimeSettings::from_profile(&prof, "chat:coding").tool_adapter,
+            "native"
+        );
+        // Prefixed forms the registry may store.
+        assert!(is_native_tool_allowlisted(
+            &format!("local:{id}"),
+            &prof.metadata,
+            &prof.probe
+        ));
+
+        let mut off = meta.clone();
+        off.tool_calling = Some(false);
+        let off_prof = ModelProfile::build(&off, ProbeResult::status("ok"), 2);
+        assert!(!is_native_tool_allowlisted(
+            id,
+            &off_prof.metadata,
+            &off_prof.probe
+        ));
+        assert_eq!(
+            RuntimeSettings::from_profile(&off_prof, "chat:coding").tool_adapter,
+            "text"
+        );
+
+        let mut probe_ok = ProbeResult::status("ok");
+        probe_ok.tool_call = Some(true);
+        let probe_meta = ModelMeta {
+            id: "local/no-catalog-tool-model".into(),
+            tool_calling: None,
+            ..ModelMeta::default()
+        };
+        let probe_prof = ModelProfile::build(&probe_meta, probe_ok, 3);
+        assert!(is_native_tool_allowlisted(
+            &probe_meta.id,
+            &probe_prof.metadata,
+            &probe_prof.probe
+        ));
     }
 }

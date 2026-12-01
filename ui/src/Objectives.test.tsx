@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { NO_STEPS } from "./Home";
+import { NO_STEPS } from "./xp";
 import { dayCaption, Objectives } from "./Objectives";
 import { VIEW_LABELS, views } from "./Palette";
 

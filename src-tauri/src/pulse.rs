@@ -712,10 +712,21 @@ fn build(
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
     let (today, older) = pc::feed_day(cards, &inputs);
-    // Trait beliefs from the learning engine: liked rise, disliked sink.
+    let profile =
+        grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
+    let taste = card_taste::load(config_dir);
+    let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
+    let signals = card_taste::PulseSignals::from_stores(
+        &profile,
+        &taste,
+        &source_cache.source_bias,
+        learned,
+        now_ms,
+    );
+    // Unified taste, interest weights/mutes, source bias, and trait beliefs.
     let (today, older) = (
-        card_taste::rank_live(today, now_ms),
-        card_taste::rank_live(older, now_ms),
+        card_taste::rank_live_with_signals(today, &signals, now_ms),
+        card_taste::rank_live_with_signals(older, &signals, now_ms),
     );
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
     // Only marks which posts are saved; a damaged file shows on the Saved page.
@@ -816,6 +827,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         return Err("That card is gone. The page now shows what is left.".into());
     };
     let source = ps::is_source_post(&card);
+    let feed_post = is_feed_post(&card);
     // Helper offers (posted by pulse_digests) answer through the helper's
     // own switch: Accept turns it on, Dismiss remembers the no.
     if let Some(offer) = crate::pulse_digests::HelperOffer::from_source(&card.source_id) {
@@ -862,32 +874,40 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             ps::save_saved(&path, &list)?;
         }
     }
+    let drop_card = |cards: &mut Vec<UpdateCard>| {
+        if card.kind == UpdateKind::Idea {
+            grokhub_core::dismiss_idea(cards, id)
+        } else {
+            let before = cards.len();
+            cards.retain(|c| c.id != id);
+            cards.len() != before
+        }
+    };
     let changed = match act {
-        Act::Dismiss | Act::Delete => {
-            // Dismiss absorbs Delete: Delete taste when shell Delete would have,
-            // then drop the row the way Delete did (retain — no leftover live row).
+        Act::Dismiss => drop_card(&mut cards),
+        Act::Delete => {
             let housekeeping = grokhub_core::card_offers::stale(&card, now_ms)
                 || grokhub_core::card_offers::one_off(&card);
             if card.kind != UpdateKind::Idea && !housekeeping {
                 learn_taste(config_dir, &card, Some(Reaction::Delete), None, now_ms)?;
             }
-            if card.kind == UpdateKind::Idea {
-                grokhub_core::dismiss_idea(&mut cards, id)
-            } else {
-                let before = cards.len();
-                cards.retain(|c| c.id != id);
-                cards.len() != before
-            }
+            drop_card(&mut cards)
         }
         Act::Dislike => {
             if card.kind != UpdateKind::Idea {
                 learn_taste(config_dir, &card, Some(Reaction::Dislike), None, now_ms)?;
+                if feed_post {
+                    source_less_like(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
+                }
             }
             note_less(config_dir, &card, now_ms)?;
             remove(&mut cards)
         }
         Act::NotThis => {
             note(&card.title, LedgerReason::NotThis, &day.date)?;
+            if card.kind != UpdateKind::Idea && feed_post {
+                source_less_like(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
+            }
             note_less(config_dir, &card, now_ms)?;
             remove(&mut cards)
         }
@@ -904,9 +924,12 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 if let Some(saved) = cards.iter_mut().find(|c| c.id == id) {
                     saved.reaction = Some(CardReaction::Up);
                 }
-                // Like absorbs More like this on source posts.
-                if source && act == Act::Love {
+                // Like and Save steer interest weights, source bias, and related searches on feed posts.
+                if feed_post {
                     source_more_like(config_dir, &card, now_ms)?;
+                    if act == Act::Love {
+                        pulse_feed::wake_debounced(config_dir, now_ms);
+                    }
                 }
                 true
             }
@@ -929,7 +952,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                             s.forget_more_like(&card.title)
                         })?;
                         retract_idea_like_learned(config_dir, &card);
-                    } else if source {
+                    } else if feed_post {
                         source_unlike_more(config_dir, &card, now_ms)?;
                     }
                     true
@@ -1010,7 +1033,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     // come back on the next look. Only once the click's own work is saved: a
     // click that failed left the card up, and its retry must not count twice.
     let feedback = match act {
-        Act::Dismiss | Act::Delete | Act::Ignore => Some(crate::proactive::Feedback::Dismiss),
+        Act::Delete | Act::Ignore => Some(crate::proactive::Feedback::Dismiss),
         Act::NotThis | Act::Dislike | Act::NotInterested => {
             Some(crate::proactive::Feedback::NotThis)
         }
@@ -1018,7 +1041,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             now_ms, day.hour, day.minute,
         ))),
         Act::Accept | Act::AddSkill | Act::Love => Some(crate::proactive::Feedback::Used),
-        Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
+        Act::Dismiss | Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
     };
     if let Some(feedback) = feedback {
         crate::proactive::card_acted(config_dir, &card, feedback, now_ms);
@@ -1057,15 +1080,26 @@ fn skill_to_add(
     }
 }
 
-/// More like this on a source post: topic weight, source nudge, related search, place.
+fn is_feed_post(card: &UpdateCard) -> bool {
+    ps::is_source_post(card) || card.source_id.starts_with("pulse:writer:")
+}
+
+/// More like this on a source or written Pulse post: topic weight, anchor edge,
+/// source nudge, related search, and place follow.
 fn source_more_like(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Result<(), String> {
     let text = format!(
         "{} {}",
         card.title,
         card.pulse.because.as_deref().unwrap_or("")
     );
-    crate::interests::feedback(config_dir, &text, InterestSignal::MoreLikeThis, now_ms)
-        .map(|_| ())?;
+    crate::interests::feedback_anchored(
+        config_dir,
+        &text,
+        card.pulse.because.as_deref(),
+        InterestSignal::MoreLikeThis,
+        now_ms,
+    )
+    .map(|_| ())?;
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
     cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), 1);
@@ -1082,6 +1116,34 @@ fn source_more_like(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Result
     } else {
         ps::save_cache(&cache_path, &cache)?;
     }
+    Ok(())
+}
+
+/// Not interested or Not this on a source or written Pulse post: lower topic
+/// weight, close anchor edge, and nudge source bias down.
+fn source_less_like(
+    config_dir: &Path,
+    card: &UpdateCard,
+    signal: InterestSignal,
+    now_ms: u64,
+) -> Result<(), String> {
+    let text = format!(
+        "{} {}",
+        card.title,
+        card.pulse.because.as_deref().unwrap_or("")
+    );
+    crate::interests::feedback_anchored(
+        config_dir,
+        &text,
+        card.pulse.because.as_deref(),
+        signal,
+        now_ms,
+    )
+    .map(|_| ())?;
+    let cache_path = config_dir.join(ps::CACHE_FILE);
+    let mut cache = ps::load_cache(&cache_path);
+    cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
+    ps::save_cache(&cache_path, &cache)?;
     Ok(())
 }
 
@@ -2021,13 +2083,25 @@ mod tests {
             .map(|e| e.reaction)
             .collect();
         assert_eq!(kinds, [Reaction::Engage, Reaction::Snooze]);
-        // A fresh card dismissed (Delete folded in) is a small "less of this".
+        // Dismiss is zero-penalty: removes fresh cards and ideas without taste or negative learning.
         let d = dirs("signals-dismiss", &cards);
-        act(&d.config, "post-1", Act::Dismiss, &day(), NOW).expect("dismiss");
-        let taste = card_taste::load(&d.config);
-        assert_eq!(taste.events.len(), 1);
-        assert_eq!(taste.events[0].reaction, Reaction::Delete);
-        // Alias still works.
+        let page = act(&d.config, "post-1", Act::Dismiss, &day(), NOW).expect("dismiss");
+        assert!(page.feed.is_empty(), "{page:?}");
+        assert!(
+            card_taste::load(&d.config).events.is_empty(),
+            "Dismiss must not record negative card taste"
+        );
+        let page = act(&d.config, "idea-1", Act::Dismiss, &day(), NOW).expect("dismiss idea");
+        assert!(page.ideas.is_empty(), "{page:?}");
+        assert!(
+            card_taste::load(&d.config).events.is_empty(),
+            "Idea Dismiss must not record negative card taste"
+        );
+        assert!(
+            !d.config.join("proactive-budget.json").exists(),
+            "Dismiss must not alter proactive budget"
+        );
+        // Delete still records Reaction::Delete on fresh cards.
         let d = dirs("signals-delete", &cards);
         act(&d.config, "post-1", Act::Delete, &day(), NOW).expect("delete");
         assert_eq!(
@@ -2461,5 +2535,164 @@ mod tests {
         other.source_id = "release-radar:gemma".into();
         other.action = up.action.clone();
         assert_eq!(post(&d.config, &other, &[], &[], NOW).model, "");
+    }
+
+    #[test]
+    fn writer_posts_feed_interests_source_bias_related_queue_and_wake() {
+        let mut cards = sample();
+        cards[1].source_id = "pulse:writer:1".into();
+        cards[1].title = "Async closures in Rust".into();
+        cards[1].pulse.because = Some("Rust".into());
+        cards[1].pulse.source_name = Some("Rust Blog".into());
+        cards[1].citations = vec!["https://blog.rust-lang.org/1.99.html".into()];
+
+        let mut second = cards[1].clone();
+        second.id = "post-2".into();
+        second.source_id = "pulse:writer:2".into();
+        cards.push(second);
+
+        let d = dirs("writer-feedback", &cards);
+        let mut profile = grokhub_core::interests::InterestProfile::default();
+        profile.add(
+            "Rust",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.add(
+            "async",
+            grokhub_core::interests::InterestSource::Memory,
+            NOW,
+        );
+        profile
+            .graph
+            .edges
+            .push(grokhub_core::interests::InterestEdge {
+                from: "Rust".into(),
+                to: "async".into(),
+                kind: grokhub_core::interests::EdgeKind::Related,
+                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                chat_ids: vec!["c1".into(), "c2".into()],
+                closed: false,
+                last_seen_ms: NOW,
+            });
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("interests");
+
+        let before =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME))
+                .find("Rust")
+                .unwrap()
+                .weight;
+
+        act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
+        let after_love =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(after_love.find("Rust").unwrap().weight > before);
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(1));
+        assert!(!cache.related.is_empty());
+        assert_eq!(pulse_feed::state(&d.config).refresh_requested_ms, Some(NOW));
+
+        act(&d.config, "post-1", Act::Dislike, &day(), NOW + 1).expect("dislike");
+        let after_dislike =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(
+            after_dislike.find("Rust").unwrap().weight < after_love.find("Rust").unwrap().weight
+        );
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), None);
+
+        act(&d.config, "post-2", Act::NotThis, &day(), NOW + 2).expect("not this");
+        let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(-1));
+    }
+
+    #[test]
+    fn build_ranks_feed_from_unified_signals_and_dismiss_remains_zero_penalty() {
+        let mut plain = grokhub_core::update_feed::digest_card(
+            "pulse:writer:plain",
+            "Routine update",
+            "Daily summary",
+            NOW - 10_000,
+        );
+        plain.id = "plain".into();
+
+        let mut preferred = grokhub_core::update_feed::digest_card(
+            "pulse:writer:pref",
+            "Deep dive into woodshop joinery",
+            "Mortise and tenon guide",
+            NOW - 120_000,
+        );
+        preferred.id = "preferred".into();
+        preferred.pulse.source_name = Some("Woodshop".into());
+        preferred.pulse.traits = vec!["topic:woodworking".into()];
+
+        let mut muted = grokhub_core::update_feed::digest_card(
+            "pulse:writer:muted",
+            "Crypto pump alert",
+            "Token rally",
+            NOW - 5_000,
+        );
+        muted.id = "muted".into();
+
+        let d = dirs(
+            "unified-rank",
+            &[plain.clone(), preferred.clone(), muted.clone()],
+        );
+
+        let mut profile = grokhub_core::interests::InterestProfile::default();
+        profile.add(
+            "woodworking",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.set_pinned("woodworking", true);
+        profile.add(
+            "crypto",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile.set_muted("crypto", true);
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("save profile");
+
+        let mut taste = card_taste::Taste::default();
+        for i in 0..3 {
+            taste.record(
+                &format!("l{i}"),
+                vec!["topic:woodworking".into()],
+                Reaction::Like,
+                NOW,
+            );
+        }
+        card_taste::save(&d.config, &taste).expect("save taste");
+
+        let mut cache = ps::SourceCache::default();
+        cache.nudge_source("Woodshop", 2);
+        ps::save_cache(&d.config.join(ps::CACHE_FILE), &cache).expect("save cache");
+
+        let p = peek(&d.config, NOW).expect("peek");
+        let ids: Vec<&str> = p.feed.iter().map(|c| c.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"muted"),
+            "muted topic card should hide: {ids:?}"
+        );
+        assert_eq!(ids.first().copied(), Some("preferred"), "{ids:?}");
+
+        // Dismissing remains strictly zero-penalty across all signal stores.
+        let before_taste = card_taste::load(&d.config);
+        let before_interests =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        let before_cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
+        act(&d.config, "plain", Act::Dismiss, &day(), NOW + 1).expect("dismiss");
+        assert_eq!(card_taste::load(&d.config), before_taste);
+        assert_eq!(
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME)),
+            before_interests
+        );
+        assert_eq!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE)).source_bias,
+            before_cache.source_bias
+        );
     }
 }

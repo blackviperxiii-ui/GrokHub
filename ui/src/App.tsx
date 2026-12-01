@@ -291,20 +291,14 @@ export function App() {
   // The open chat for the Agents page: the conversation the window last heard from.
   const [openChat, setOpenChat] = useState<string>();
   // The conversation each pane has open: the Chat tab's, and the Code tab's
-  // agent window's. One conversation is only ever open in one of them.
+  // agent window's. They are independent — New Chat must not reset Code,
+  // and New Session must not reset Chat (Order 0.116).
   const [chatSession, setChatSession] = useState<string>();
   const [agentSession, setAgentSession] = useState<string>();
   const agentNow = useRef<string>(undefined);
-  const chatNow = useRef<string | undefined>(undefined);
-  chatNow.current = chatSession;
   const onAgentSession = useCallback((id: string) => {
     agentNow.current = id;
     setAgentSession(id);
-    // One conversation in one place: if Hangout still held this Code session,
-    // start a fresh Chat so the agent window keeps it alone.
-    if (chatNow.current === id) {
-      setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
-    }
   }, []);
   // The pages opened so far. Each mounts the first time it opens, not before.
   const [opened, setOpened] = useState<ReadonlySet<View>>(() => new Set(["chat"]));

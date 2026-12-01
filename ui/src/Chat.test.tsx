@@ -842,6 +842,8 @@ describe("Chat", () => {
       detail: `IMAGINE: ${made}`,
       picture: made,
     });
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     const picture = await screen.findByRole("img", { name: "The picture this made" });
     expect(picture).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     expect(api.chatPicture.mock.calls).toEqual([[made]]);
@@ -862,6 +864,8 @@ describe("Chat", () => {
       detail: "IMAGINE: /etc/a.png",
       picture: "/etc/a.png",
     });
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     await waitFor(() => expect(api.chatPicture).toHaveBeenCalledWith("/etc/a.png"));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
     expect(screen.getByText("IMAGINE: /etc/a.png")).toBeInTheDocument();
@@ -906,6 +910,7 @@ describe("Chat", () => {
 
     expect(screen.getAllByText("Thought process")).toHaveLength(2);
     expect(screen.getByText("Need a snapshot.")).toBeVisible();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
     expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
     const [first] = screen.getAllByRole("button", { name: "Collapse" });
     expect(first).toHaveAttribute("aria-expanded", "true");
@@ -915,17 +920,19 @@ describe("Chat", () => {
     expect(screen.queryByText("Now write.")).toBeNull();
     expect(screen.queryByText("Thought process")).toBeNull();
     expect(screen.getAllByText("Thought")).toHaveLength(2);
-    const expands = screen.getAllByRole("button", { name: "Expand" });
-    expect(expands).toHaveLength(2);
-    await userEvent.click(expands[0]);
+    // Two thought rows + one tools row, all collapsed.
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
+    const thoughtExpand = screen.getAllByText("Thought")[0].closest('[data-role="thought"]')!
+      .querySelector("button")!;
+    await userEvent.click(thoughtExpand);
     expect(screen.getByText("Need a snapshot.")).toBeVisible();
     expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(1);
+    expect(screen.getAllByText("Thought")).toHaveLength(1);
     expect(screen.getByText("Done.")).toBeVisible();
     // Collapse on the one opened by hand folds it again with the rest.
     await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
   });
 
   it("after Collapse a new thought in that chat starts folded, and a fresh chat starts open", async () => {
@@ -938,7 +945,8 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
     emit(id, { kind: "thought", text: "Plan two." });
     expect(screen.queryByText("Plan two.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    // Two thoughts + one tools row.
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
@@ -967,6 +975,120 @@ describe("Chat", () => {
     expect(screen.getByText("Thought")).toBeVisible();
     expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Done.")).toBeVisible();
+  });
+
+  it("three consecutive tools fold into one Used 3 tools row, collapsed with no ToolCard detail", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("use tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "completed", detail: "query" });
+    emit(id, { kind: "tool", id: "t3", title: "write_file", status: "completed", detail: "b.txt" });
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    const row = screen.getByText("Used 3 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(row).toHaveAttribute("data-role", "tools");
+    expect(within(row).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".card.tool")).toBeNull();
+    expect(screen.queryByText("a.txt")).toBeNull();
+    await userEvent.click(within(row).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("read_file")).toBeVisible();
+    expect(screen.getByText("web_search")).toBeVisible();
+    expect(screen.getByText("write_file")).toBeVisible();
+    expect(screen.getByText("a.txt")).toBeVisible();
+    expect(document.querySelectorAll(".card.tool")).toHaveLength(3);
+  });
+
+  it("one tool reads Used 1 tool", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("one tool");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.queryByText("Used 1 tools")).toBeNull();
+  });
+
+  it("a thought between tool calls makes two Used N tools groups", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("split tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "thought", text: "Next." });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    emit(id, { kind: "tool", id: "t3", title: "write_file", status: "done", detail: "" });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+  });
+
+  it("a permission card between calls stays visible outside the tools group", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("ask first");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, {
+      kind: "permission",
+      id: "p1",
+      title: "Run shell",
+      action: "ls",
+      reason: "list files",
+    });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    expect(screen.getAllByText(/^Used 1 tool$/)).toHaveLength(2);
+    expect(screen.getByText("Run shell")).toBeVisible();
+    expect(screen.getByText("ls")).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("the tools fold state survives a re-render the same way thoughts do", async () => {
+    const finish = holdTurn();
+    const view = render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("fold tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "completed", detail: "q" });
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("read_file")).toBeVisible();
+    view.rerender(<Chat onOpenSettings={() => {}} />);
+    expect(screen.getByText("read_file")).toBeVisible();
+    expect(within(screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement).getByRole("button", { name: "Collapse" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  it("Code agent window after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await userEvent.type(screen.getByLabelText("Message the agent"), "code run{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+    const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+    emit(id, { kind: "thought", text: "I will read the file." });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "main.rs" });
+    emit(id, { kind: "tool", id: "t2", title: "edit_file", status: "completed", detail: "patched" });
+    emit(id, { kind: "text", text: "Patched." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(screen.queryByText("I will read the file.")).toBeNull();
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(document.querySelector(".card.tool")).toBeNull();
+    const thought = screen.getByText("Thought").closest('[data-role="thought"]') as HTMLElement;
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(within(thought).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Patched.")).toBeVisible();
   });
 
   it("a secret typed on a form card is scrubbed from the reply already on the page", async () => {
@@ -1957,17 +2079,20 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "findings", items: [], fixes: [], doAll: null });
     items = applyEvent(items, {
       kind: "modelLine",
-      text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+      text: "Gemma 4 E2B",
+      underBar: false,
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
       { kind: "assistant", text: "It maps names to addresses.", streaming: true },
       {
         kind: "modelLine",
-        text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+        text: "Gemma 4 E2B",
+        underBar: false,
       },
       { kind: "findings", items: [], fixes: [], doAll: null },
     ]);
+    expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
   });
 
   it("joins text, starts a new bubble after a tool, and updates a tool card in place", () => {
@@ -2292,7 +2417,9 @@ describe("Chat history", () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toHaveAttribute("data-role", "user");
-    expect(screen.getByText("Tools ran: read_file, web_search")).toHaveAttribute("data-role", "tools");
+    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "tools");
+    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
     expect(screen.getByText("blue").closest("[data-role]")).toHaveAttribute("data-role", "assistant");
     await startTurn("and the trim?");
     expect(api.sendChat).toHaveBeenLastCalledWith("shell-saved", "and the trim?", undefined);
@@ -2593,7 +2720,7 @@ describe("Chat history", () => {
       expect.objectContaining({ reply: true, text: "pick a paint colour", later: 0 }),
     );
     await waitFor(() => expect(screen.queryByText("White.")).toBeNull());
-    expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
+    expect(screen.queryByText("Used 2 tools")).toBeNull();
     expect(screen.getByText("pick a paint colour")).toBeVisible();
   });
 
@@ -3114,5 +3241,36 @@ describe("Chat queue", () => {
       "No plan yet. Use Plan mode.",
     );
     expect(api.codeSessionPlan).not.toHaveBeenCalled();
+  });
+
+  it("Steer button sends a mid-turn interjection without cancelling and labels it Steered", async () => {
+    let finish!: () => void;
+    api.sendChat.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = () => resolve("");
+        }),
+    );
+    api.steerChat.mockReset().mockResolvedValue(true);
+    const onConversation = vi.fn();
+    render(<Chat onOpenSettings={() => {}} onConversation={onConversation} />);
+    await waitFor(() => expect(onConversation).toHaveBeenCalledTimes(1));
+    const id = onConversation.mock.calls[0][0];
+
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "initial task{Enter}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+
+    await userEvent.type(box, "focus on tests first");
+    const steerBtn = screen.getByRole("button", { name: "Steer" });
+    expect(steerBtn).toBeVisible();
+    await userEvent.click(steerBtn);
+
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "focus on tests first"));
+    expect(api.cancelChat).not.toHaveBeenCalled();
+    expect(screen.getByText("Steered")).toBeVisible();
+    expect(screen.getByText("focus on tests first")).toBeVisible();
+
+    finish();
   });
 });

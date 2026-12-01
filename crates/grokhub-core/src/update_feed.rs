@@ -5505,6 +5505,7 @@ https://xstack.grok.me/post ZEPHYRTAIL"
             image: None,
             topic: None,
             engagement: 0,
+            discussion_url: None,
         };
         let ranked = crate::pulse_sources::Ranked {
             item,

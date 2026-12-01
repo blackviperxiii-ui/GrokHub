@@ -24,6 +24,14 @@ pub const SKILLS_NOTE: &str = "This chat works in a Code tab project. Follow the
 pub const MORE_HEAD: &str = "### More built-in skills";
 pub const MORE_NOTE: &str = "Load one of these with the skill tool when it fits the task.";
 pub const PUSH_NOTE: &str = "Push with `git push origin <branch>` (or `git push origin HEAD`) on its own. The push guard checks every push: never main or the default branch, never a force-push, and a form it can't read is refused.";
+pub const BOARD_MCP_NOTE: &str = "When the ask is about the Notion Command Center or a board card assigned to you, call a Notion connector tool first (search or query). Do not search the repo for the card.";
+
+/// Code tab identity: the companion's name, so Assigned-to-you cards are yours.
+/// Chat personality tone stays out; only who you are goes in (Order 0.109).
+pub fn code_identity_block() -> String {
+    let name = grokhub_core::brand::companion_name();
+    format!("You are {name}. Cards and board work assigned to {name} are yours. {BOARD_MCP_NOTE}")
+}
 
 /// A skill's text without its `---` front matter.
 fn body(text: &str) -> &str {

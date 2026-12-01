@@ -54,8 +54,15 @@ export function usesCrlf(text: string): boolean {
 }
 
 /** The Code tab's editor: a folder list of the project and one open file.
- * `refresh` is a counter: a new value lists the open folder again. */
-export default function CodeEditor({ refresh = 0 }: { refresh?: number }) {
+ * `refresh` is a counter: a new value lists the open folder again. `jump`: a
+ * new `n` opens `path` at `line` and says so, or shows why it could not. */
+export default function CodeEditor({
+  refresh = 0,
+  jump = null,
+}: {
+  refresh?: number;
+  jump?: { path: string; line: number; n: number } | null;
+}) {
   const [listing, setListing] = useState<CodeFileListing | null>(null);
   const [path, setPath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -187,8 +194,9 @@ export default function CodeEditor({ refresh = 0 }: { refresh?: number }) {
     setDirty(false);
   }, []);
 
-  /** `discard` is true when the person chose to throw the open file's edits away. */
-  async function open(file: string, discard = false) {
+  /** `discard` is true when the person chose to throw the open file's edits
+   * away. True when the file is now on screen. */
+  async function open(file: string, discard = false): Promise<boolean> {
     setPending(null);
     setNote(null);
     const pick = ++picked.current;
@@ -196,19 +204,53 @@ export default function CodeEditor({ refresh = 0 }: { refresh?: number }) {
       const got = await codeFileRead(file);
       const language = await languageFor(got.path).catch(() => []);
       // A newer pick was made while this one was on its way.
-      if (pick !== picked.current) return;
+      if (pick !== picked.current) return false;
       // Edits typed while it was on its way are not thrown away unasked.
       const now = docText();
       if (!discard && now !== null && now !== saved.current) {
         setUnasked(true);
         setPending(file);
-        return;
+        return false;
       }
       show(got, language);
+      return true;
     } catch (err) {
       if (pick === picked.current) setNote(String(err));
+      return false;
     }
   }
+
+  function revealLine(line: number) {
+    const cm = view.current;
+    if (!cm) return;
+    const n = Math.min(Math.max(1, line), cm.state.doc.lines);
+    const pos = cm.state.doc.line(n).from;
+    const selection = { anchor: pos, head: pos };
+    const canScroll = typeof navigator === "undefined" || !/jsdom/i.test(navigator.userAgent);
+    cm.dispatch(
+      canScroll
+        ? { selection, scrollIntoView: true, effects: EditorView.scrollIntoView(pos, { y: "center" }) }
+        : { selection },
+    );
+  }
+
+  const jumped = useRef(0);
+  const openRef = useRef(open);
+  const pathRef = useRef(path);
+  useEffect(() => {
+    openRef.current = open;
+    pathRef.current = path;
+  });
+  useEffect(() => {
+    if (!jump || jump.n === jumped.current) return;
+    jumped.current = jump.n;
+    const target = jump;
+    void (async () => {
+      if (pathRef.current !== target.path && !(await openRef.current(target.path))) return;
+      revealLine(target.line);
+      setNote(`Opened ${target.path} at line ${target.line}.`);
+    })();
+  }, [jump]);
 
   function pick(file: string) {
     // The newest pick wins: an older one still on its way is dropped.

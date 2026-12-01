@@ -58,9 +58,12 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Line {
     pub role: Role,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
 }
 
 /// A saved chat as the Chat page shows it.
@@ -156,6 +159,11 @@ fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
 
 /// Marks each row Main, pinned and with its project (from the folder `cwd`
 /// names), then sorts pins first and newest activity first.
+///
+/// Project is set only for conversations the Code agent window bound
+/// (`code_sessions::is_code_marked`). A Hangout New Chat that happens to
+/// share a project cwd stays a Hangout thread — it must not appear as a
+/// Code session.
 fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(ChatRow, T)> {
     let config_dir = grokhub_agent::perm::config_dir();
     let pins = pinned_ids(&config_dir);
@@ -165,7 +173,11 @@ fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(Cha
     for (row, item) in &mut found {
         row.main = main.as_deref() == Some(row.id.as_str());
         row.pinned = row.main || pins.contains(&row.id);
-        row.project = project_of(&nodes, cwd(item), home.as_deref());
+        row.project = if crate::code_sessions::is_code_marked(&config_dir, &row.id) {
+            project_of(&nodes, cwd(item), home.as_deref())
+        } else {
+            None
+        };
     }
     found.sort_by(|(a, _), (b, _)| {
         b.pinned
@@ -238,6 +250,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             out.push(Line {
                 role: Role::Thought,
                 text,
+                unverified: Vec::new(),
             });
             continue;
         }
@@ -251,6 +264,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 Some(Line {
                     role: Role::Tools,
                     text,
+                    ..
                 }) => {
                     text.push_str(", ");
                     text.push_str(name);
@@ -258,6 +272,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 _ => out.push(Line {
                     role: Role::Tools,
                     text: name.clone(),
+                    unverified: Vec::new(),
                 }),
             },
             (None, true) => {}
@@ -267,10 +282,12 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 text: grokhub_core::objectives::without_markers(
                     &grokhub_core::split_chip_trailer(&text).0,
                 ),
+                unverified: Vec::new(),
             }),
             (None, false) => out.push(Line {
                 role: Role::User,
                 text,
+                unverified: Vec::new(),
             }),
         }
     }
@@ -288,6 +305,12 @@ pub fn saved(config_dir: &Path, id: &str) -> Result<SessionInfo, String> {
 pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, String> {
     let info = saved(config_dir, id)?;
     let mut all = lines(&info);
+    for line in &mut all {
+        if line.role == Role::Assistant {
+            line.unverified =
+                grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
+        }
+    }
     let earlier = all.len().saturating_sub(limit.max(1));
     let lines = all.split_off(earlier);
     Ok(Transcript {
@@ -708,6 +731,7 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
                     Role::Assistant
                 },
                 text,
+                unverified: Vec::new(),
             })
             .collect());
     }
@@ -727,7 +751,11 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
         }
         let text = texts.join("\n").trim().to_string();
         if !text.is_empty() {
-            out.push(Line { role, text });
+            out.push(Line {
+                role,
+                text,
+                unverified: Vec::new(),
+            });
         }
     }
     Ok(out)
@@ -956,6 +984,7 @@ mod tests {
         Line {
             role,
             text: text.into(),
+            unverified: Vec::new(),
         }
     }
 
@@ -1590,6 +1619,44 @@ mod tests {
     }
 
     #[test]
+    fn a_hangout_chat_with_a_project_cwd_is_not_a_code_session() {
+        let config = temp_dir("hangout-cwd-cfg");
+        let pier = temp_dir("hangout-cwd-pier");
+        turn(
+            "shell-hangout-cwd",
+            &config,
+            &pier,
+            Model::new("Ok.", false),
+            "chat while a project is open",
+        );
+        crate::projects::save(
+            &config,
+            &[node(
+                "p1",
+                "Pier",
+                ProjectKind::Project,
+                &pier.to_string_lossy(),
+                None,
+            )],
+        )
+        .expect("save projects");
+        let row = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("row");
+        assert_eq!(
+            row.project, None,
+            "Hangout New Chat must not become a Code session from cwd alone"
+        );
+        crate::code_sessions::mark_for_test(&config, "shell-hangout-cwd");
+        let marked = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("marked");
+        assert_eq!(marked.project.as_deref(), Some("p1"));
+    }
+
+    #[test]
     fn a_project_lists_its_chats_and_pin_moves_a_chat_to_the_top() {
         let config = temp_dir("tree-cfg");
         let (ws_pier, ws_other) = (temp_dir("tree-pier"), temp_dir("tree-other"));
@@ -1600,6 +1667,9 @@ mod tests {
         ] {
             turn(id, &config, ws, Model::new("Ok.", false), text);
         }
+        // Code sessions need the durable mark; cwd alone is Hangout.
+        crate::code_sessions::mark_for_test(&config, "shell-tree-a");
+        crate::code_sessions::mark_for_test(&config, "shell-tree-b");
         crate::projects::save(
             &config,
             &[

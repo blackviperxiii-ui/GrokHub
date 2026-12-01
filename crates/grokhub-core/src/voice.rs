@@ -467,6 +467,31 @@ pub fn tts_request_body(text: &str, voice: &str) -> Value {
     })
 }
 
+/// Optional PII redaction on `/v1/stt`. An empty `redact` sends nothing extra
+/// (the default). With redaction on, the returned `text` already carries the
+/// tags in place of the personal data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SttRedact {
+    pub redact: Vec<String>,
+}
+
+impl SttRedact {
+    /// The Redact PII switch: personal data (`pii`), card details (`pci`),
+    /// and the bank account and routing numbers that neither group covers.
+    pub fn pii() -> Self {
+        Self {
+            redact: ["pii", "pci", "bank_account", "routing_number"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.redact.is_empty()
+    }
+}
+
+/// The reply's `text`, trimmed; `None` when it is missing or blank.
 pub fn parse_stt_text(body: &Value) -> Option<String> {
     body.get("text")
         .and_then(|v| v.as_str())
@@ -499,15 +524,34 @@ pub fn parse_voice_event_text(body: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// `file` must be last in the multipart body.
-pub fn stt_multipart(wav: &[u8], filename: &str, boundary: &str) -> Vec<u8> {
+fn stt_field(out: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+    );
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+/// `file` must be last in the multipart body. Repeated `redact` fields come
+/// before it when `opts` is set.
+pub fn stt_multipart(
+    wav: &[u8],
+    filename: &str,
+    boundary: &str,
+    opts: Option<&SttRedact>,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    out.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
-    out.extend_from_slice(b"en\r\n");
-    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    out.extend_from_slice(b"Content-Disposition: form-data; name=\"format\"\r\n\r\n");
-    out.extend_from_slice(b"true\r\n");
+    stt_field(&mut out, boundary, "language", "en");
+    stt_field(&mut out, boundary, "format", "true");
+    if let Some(opts) = opts.filter(|o| !o.is_empty()) {
+        for group in &opts.redact {
+            let group = group.trim();
+            if !group.is_empty() {
+                stt_field(&mut out, boundary, "redact", group);
+            }
+        }
+    }
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     out.extend_from_slice(
         format!(
@@ -640,6 +684,14 @@ mod tests {
             parse_stt_text(&serde_json::json!({ "text": " flash the pi " })).as_deref(),
             Some("flash the pi")
         );
+        assert_eq!(
+            parse_stt_text(&serde_json::json!({
+                "text": "ssn [SSN_1]",
+                "redacted_text": "ssn 123-45-6789"
+            }))
+            .as_deref(),
+            Some("ssn [SSN_1]")
+        );
         assert_eq!(transcribe_route(true, false), TranscribeRoute::Xai);
         assert_eq!(transcribe_route(false, true), TranscribeRoute::Local);
         assert_eq!(transcribe_route(false, false), TranscribeRoute::None);
@@ -679,10 +731,69 @@ mod tests {
         assert!(!voice_strip_visible(VoiceState::Idle, 0));
         assert_eq!(voice_state_after_ptt_stt(true, false), VoiceState::Ready);
         assert_eq!(voice_state_after_ptt_stt(false, false), VoiceState::Idle);
-        let form = stt_multipart(b"RIFF", "grokhub-voice.wav", "bound");
+        let form = stt_multipart(b"RIFF", "grokhub-voice.wav", "bound", None);
         let s = String::from_utf8_lossy(&form);
         assert!(s.find("name=\"language\"").unwrap() < s.find("name=\"file\"").unwrap());
         assert!(s.contains("filename=\"grokhub-voice.wav\""));
+        assert!(!s.contains("name=\"redact\""));
+        assert!(!s.contains("show_redacted_text"));
+        let pii = stt_multipart(b"RIFF", "voice.wav", "b", Some(&SttRedact::pii()));
+        let pii = String::from_utf8_lossy(&pii);
+        assert!(
+            pii.find("name=\"redact\"").unwrap() < pii.find("name=\"file\"").unwrap(),
+            "{pii}"
+        );
+        assert!(pii.contains("name=\"redact\"\r\n\r\npii\r\n"));
+        assert!(!pii.contains("show_redacted_text"), "{pii}");
+        let pci = SttRedact {
+            redact: vec!["pii".into(), "pci".into()],
+        };
+        let both_bytes = stt_multipart(b"x", "a.wav", "z", Some(&pci));
+        let both = String::from_utf8_lossy(&both_bytes);
+        assert_eq!(both.matches("name=\"redact\"").count(), 2, "{both}");
+        assert!(!both.contains("show_redacted_text"));
+    }
+
+    #[test]
+    fn pii_redaction_asks_for_the_tagged_text_only_and_reads_it() {
+        let batch = stt_multipart(b"RIFF", "voice.wav", "b", Some(&SttRedact::pii()));
+        let batch = String::from_utf8_lossy(&batch);
+        assert_eq!(batch.matches("name=\"redact\"\r\n\r\npii\r\n").count(), 1);
+        assert!(!batch.contains("show_redacted_text"), "{batch}");
+        let stream = crate::stt_stream::stt_stream_url_with(&[], Some(&SttRedact::pii()));
+        assert!(
+            stream.ends_with(
+                "&format=true&redact=pii&redact=pci&redact=bank_account&redact=routing_number"
+            ),
+            "{stream}"
+        );
+        let reply = serde_json::json!({
+            "text": "my name is [NAME_1]",
+            "redacted_text": "my name is Jane Doe"
+        });
+        assert_eq!(
+            parse_stt_text(&reply).as_deref(),
+            Some("my name is [NAME_1]")
+        );
+    }
+
+    #[test]
+    fn redact_pii_asks_xai_to_mask_card_bank_and_routing_numbers_too() {
+        let batch = stt_multipart(b"RIFF", "voice.wav", "b", Some(&SttRedact::pii()));
+        let batch = String::from_utf8_lossy(&batch);
+        let groups: Vec<&str> = batch
+            .split("name=\"redact\"\r\n\r\n")
+            .skip(1)
+            .map(|rest| rest.split("\r\n").next().unwrap_or(""))
+            .collect();
+        assert_eq!(groups, ["pii", "pci", "bank_account", "routing_number"]);
+        let stream = crate::stt_stream::stt_stream_url_with(&[], Some(&SttRedact::pii()));
+        assert!(
+            stream.ends_with(
+                "&format=true&redact=pii&redact=pci&redact=bank_account&redact=routing_number"
+            ),
+            "{stream}"
+        );
     }
 
     #[test]

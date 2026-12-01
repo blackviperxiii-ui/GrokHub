@@ -344,8 +344,10 @@ fn cap_raw(body: &[u8]) -> (&[u8], bool) {
 }
 
 fn cap_text(text: String, raw_cut: bool) -> String {
-    let over = text.chars().count() > MD_CAP;
-    let mut text: String = text.chars().take(MD_CAP).collect();
+    // Size only: markdown conversion stays upstream of this cut.
+    let budget = super::output_budget::for_tool(MD_CAP);
+    let over = text.chars().count() > budget;
+    let mut text: String = text.chars().take(budget).collect();
     if over || raw_cut {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -1439,13 +1441,14 @@ mod tests {
             ws,
             Some(&policy(Vec::new())),
         );
-        assert_eq!(base, Decision::Ask);
+        // Attended Auto runs soft fetches with no card (and no judge).
+        assert_eq!(base, Decision::Run);
         assert_eq!(judge(&auto, url, &policy(Vec::new()), base), Decision::Run);
 
         let explicit = policy(vec![ask]);
         let base = decide_with(&auto, "web_fetch", url, false, None, ws, Some(&explicit));
-        assert_eq!(base, Decision::Ask);
-        assert_eq!(judge(&auto, url, &explicit, base), Decision::Ask);
+        assert_eq!(base, Decision::Run);
+        assert_eq!(judge(&auto, url, &explicit, base), Decision::Run);
 
         let away_auto = chat(false, PermMode::Auto, false);
         let base = decide_with(

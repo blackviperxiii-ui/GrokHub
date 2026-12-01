@@ -29,7 +29,7 @@
 
 ## Non-obvious
 - Token never leaves the keychain into `app.json` or the view payload (`has_token` only).
-- `home_call_service` is CONTROL (asks on Auto/Ask); the three list/get tools are READONLY.
+- `home_call_service` is CONTROL (Ask parks; Auto runs soft tools; hard class / Deny still stop it); the three list/get tools are READONLY.
 
 ## See also
 - [desktop-mcp](desktop-mcp.md), [print-alerts](print-alerts.md), [harness](harness.md)

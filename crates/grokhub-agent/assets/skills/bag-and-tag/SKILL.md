@@ -1,11 +1,14 @@
 ---
 name: bag-and-tag
-description: Promote beta to main, bump VERSION/CHANGELOG, bag and tag vX.Y.Z, publish GitHub Release artifacts, verify install paths. Explicit user ask required. /bag-and-tag
+description: "Use when the user asks to bag and tag, bag-and-tag, use the bag and tag skill, promote beta to main, bump VERSION/CHANGELOG, tag a release, or publish GitHub Release artifacts, or types /bag-and-tag. Load this skill and follow its preflight; do not start a promotion unless they clearly asked in this turn."
+aliases:
+  - bag and tag
+  - bag & tag
 ---
 
 # Bag and Tag
 
-Promote ritual for this repo: **beta → main**, version bump, annotated tag, release artifacts, install verify. Not day-to-day beta PRs (**viper-mode** / **qa-walkthrough**).
+Promote ritual for this repo: **beta → main**, version bump, annotated tag, release artifacts, install verify. Not day-to-day beta PRs (**viper-mode** / **qa-walkthrough**). Do not start a promotion unless the user clearly asked in this turn.
 
 **Read `GUIDE.md` in this folder** for preflight, reconcile, bump files, tag, and verify.
 
@@ -13,7 +16,7 @@ Cite **principle-prove-it-works**, **principle-make-operations-idempotent**, **A
 
 ## Playbook
 
-1. **Preflight:** user explicitly asked to promote; beta tip green; Unreleased has content or bump is intentional.
+1. **Preflight:** the user clearly asked to promote in this turn; beta tip green; Unreleased has content or bump is intentional.
 2. **Reconcile:** compare `beta` vs `main` trees; never force-push either branch.
 3. **Bump on beta:** `VERSION`, root `plugin.json`, `.cursor-plugin/plugin.json`, `.claude-plugin/plugin.json`, marketplace files; move CHANGELOG Unreleased → `## X.Y.Z`; PR → beta; squash-merge on green.
 4. **Promote:** PR beta → main (squash-merge on green; same pattern as prior promote PRs).

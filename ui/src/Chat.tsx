@@ -15,6 +15,8 @@ import {
   answerElicit,
   codeSessionPlan,
   answerPermission,
+  answerHeavySkillConfirm,
+  type HeavySkillConfirmChoice,
   cancelChat,
   chatMedia,
   chatPicture,
@@ -136,12 +138,22 @@ import {
   THOUGHT_ROW_LABEL,
   type Fold,
 } from "./thoughts";
+import {
+  groupToolRows,
+  TOOLS_MARKER_FAILED,
+  TOOLS_MARKER_RUNNING,
+  toolsFoldOf,
+  toolsFromNames,
+  toolsMarker,
+  usedToolsLabel,
+  type ToolRow,
+} from "./toolsUsed";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
-  | { kind: "user"; text: string; sent?: string }
-  | { kind: "assistant"; text: string; streaming: boolean }
+  | { kind: "user"; text: string; sent?: string; steered?: boolean }
+  | { kind: "assistant"; text: string; streaming: boolean; unverified?: string[] }
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
@@ -208,6 +220,7 @@ export type Item =
   | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
+  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
   | ElicitItem;
 
 type Ended = "ended" | "halted";
@@ -225,10 +238,11 @@ export interface QueueAct {
 
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
- * `data-row` marker. */
+ * `data-row` marker. A tools group shares one card after several markers. */
 function findRow(log: HTMLElement, i: number): Element | null {
-  const next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling;
-  return next && !next.hasAttribute("data-row") ? next : null;
+  let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
+  while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
+  return next;
 }
 
 function withQueued(draft: string, texts: readonly string[]): string {
@@ -312,7 +326,12 @@ export function itemsFrom(transcript: Transcript): Item[] {
     if (line.role === "user") return { kind: "user", text: line.text };
     if (line.role === "tools") return { kind: "tools", text: line.text };
     if (line.role === "thought") return { kind: "thought", text: line.text };
-    return { kind: "assistant", text: line.text, streaming: false };
+    return {
+      kind: "assistant",
+      text: line.text,
+      streaming: false,
+      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+    };
   });
 }
 
@@ -461,6 +480,39 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
             );
       return [...swapped, { ...event }];
     }
+    case "unverified": {
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        if (items[i].kind === "assistant") {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) {
+        return event.replacedText
+          ? [
+              ...items,
+              {
+                kind: "assistant",
+                text: event.replacedText,
+                streaming: false,
+                unverified: event.paths,
+              },
+            ]
+          : items;
+      }
+      return items.map((item, i) =>
+        i === at && item.kind === "assistant"
+          ? {
+              ...item,
+              text: event.replacedText ?? item.text,
+              unverified: event.paths,
+            }
+          : item,
+      );
+    }
+    case "heavySkillConfirm":
+      return [...items, { ...event }];
     // A reply's follow-ups join the chip row under the box (`useChipRow`).
     default:
       return items;
@@ -557,9 +609,18 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   );
 }
 
-const UserBubble = memo(function UserBubble({ text, onMenu }: { text: string; onMenu?: MenuAt }) {
+const UserBubble = memo(function UserBubble({
+  text,
+  steered,
+  onMenu,
+}: {
+  text: string;
+  steered?: boolean;
+  onMenu?: MenuAt;
+}) {
   return (
     <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
+      {steered && <span className="steer-badge">Steered</span>}
       {text}
       {onMenu && <MoreButton onMenu={onMenu} />}
     </div>
@@ -569,10 +630,12 @@ const UserBubble = memo(function UserBubble({ text, onMenu }: { text: string; on
 const AssistantBubble = memo(function AssistantBubble({
   text,
   streaming,
+  unverified,
   onMenu,
 }: {
   text: string;
   streaming: boolean;
+  unverified?: string[];
   onMenu?: MenuAt;
 }) {
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
@@ -585,6 +648,12 @@ const AssistantBubble = memo(function AssistantBubble({
       data-role="assistant"
       onContextMenu={contextMenuAt(onMenu)}
     >
+      {unverified && unverified.length > 0 && (
+        <div className="unverified-banner" role="status" aria-label="Unverified paths">
+          <strong>Unverified</strong>
+          <span> — unverified repo refs: {unverified.join(", ")}</span>
+        </div>
+      )}
       {split ? (
         <>
           {split.answer && <Markdown text={split.answer} />}
@@ -628,6 +697,72 @@ const ThoughtCard = memo(function ThoughtCard({
       </div>
       <div className="thought-body">
         <Markdown text={displayText(text)} />
+      </div>
+    </div>
+  );
+});
+
+/** Consecutive tool calls: one "Used N tools" row, same deck fold as Thought. */
+const ToolsUsedCard = memo(function ToolsUsedCard({
+  tools,
+  fold,
+  onFold,
+}: {
+  tools: readonly ToolRow[];
+  fold: Fold;
+  onFold: (fold: Fold) => void;
+}) {
+  const label = usedToolsLabel(tools.length);
+  const marker = toolsMarker(tools);
+  if (fold === "minimized") {
+    return (
+      <div className="thought tools-used minimized" data-role="tools">
+        <span className="thought-label">{label}</span>
+        {marker === "running" && (
+          <span className="tools-used-marker" data-marker="running">
+            {TOOLS_MARKER_RUNNING}
+          </span>
+        )}
+        {marker === "failed" && (
+          <span className="tools-used-marker" data-marker="failed">
+            {TOOLS_MARKER_FAILED}
+          </span>
+        )}
+        <button type="button" className="link thought-fold" aria-expanded={false} onClick={() => onFold("expanded")}>
+          {EXPAND}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="thought tools-used" data-role="tools">
+      <div className="thought-head">
+        <span className="thought-label">{label}</span>
+        {marker === "running" && (
+          <span className="tools-used-marker" data-marker="running">
+            {TOOLS_MARKER_RUNNING}
+          </span>
+        )}
+        {marker === "failed" && (
+          <span className="tools-used-marker" data-marker="failed">
+            {TOOLS_MARKER_FAILED}
+          </span>
+        )}
+        <button type="button" className="link thought-fold" aria-expanded={true} onClick={() => onFold("minimized")}>
+          {COLLAPSE}
+        </button>
+      </div>
+      <div className="tools-used-body">
+        {tools.map((tool) => (
+          <ToolCard
+            key={tool.id}
+            title={tool.title}
+            status={tool.status}
+            detail={tool.detail}
+            picture={tool.picture}
+            video={tool.video}
+          />
+        ))}
       </div>
     </div>
   );
@@ -886,6 +1021,7 @@ function LogItem({
   onPanelDismiss,
   onFix,
   onChipPick,
+  onAnswerHeavySkill,
   nyxUrl,
   editable,
   thoughtsFolded,
@@ -903,6 +1039,7 @@ function LogItem({
   onMenu?: MenuAt;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
+  /** The reply's follow-ups / heavy-skill confirmation. */
   onAnswer: (id: string, answer: Answer) => void;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
@@ -917,21 +1054,38 @@ function LogItem({
   onPanelDismiss: () => void;
   /** A reply chip was picked; the shell remembers it for the next card. */
   onChipPick: (key: string) => void;
+  /** Decision on a heavy-skill weak-local confirmation card. */
+  onAnswerHeavySkill: (
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) => void;
 }) {
   "use memo";
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} onMenu={busy ? undefined : onMenu} />;
+      return <UserBubble text={item.text} steered={item.steered} onMenu={busy ? undefined : onMenu} />;
     case "assistant": {
       const menu = busy || item.streaming ? undefined : onMenu;
       if (nyxUrl)
         return (
           <div className="nyx-row">
             <NyxFace url={nyxUrl} size={32} />
-            <AssistantBubble text={item.text} streaming={Boolean(item.streaming)} onMenu={menu} />
+            <AssistantBubble
+              text={item.text}
+              streaming={Boolean(item.streaming)}
+              unverified={item.unverified}
+              onMenu={menu}
+            />
           </div>
         );
-      return <AssistantBubble text={item.text} streaming={Boolean(item.streaming)} onMenu={menu} />;
+      return (
+        <AssistantBubble
+          text={item.text}
+          streaming={Boolean(item.streaming)}
+          unverified={item.unverified}
+          onMenu={menu}
+        />
+      );
     }
     case "thought":
       return <ThoughtCard text={item.text} fold={foldOf(item.fold, thoughtsFolded)} onFold={onFold} />;
@@ -983,7 +1137,9 @@ function LogItem({
     case "evidence":
       return <EvidenceCard event={item} />;
     case "modelLine":
-      return <ModelLine text={item.text} />;
+      return (
+        <ModelLine text={item.text} underBar={item.underBar} warning={item.warning} />
+      );
     case "slash":
       return (
         <div className="card notice slash-notice" role="status" aria-label={`${item.command} result`}>
@@ -1047,6 +1203,57 @@ function LogItem({
           </div>
         </div>
       );
+    case "heavySkillConfirm":
+      return (
+        <div
+          className="card notice confirm-window"
+          role="group"
+          aria-label={`Confirm running ${item.skill} on ${item.bestLocal}`}
+        >
+          <span className="card-title">{item.skill} on local model</span>
+          <p className="card-detail-line plain">{item.reason}</p>
+          {item.answered ? (
+            <p className="note">{item.answered}</p>
+          ) : (
+            <div className="card-buttons">
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "local_anyway")}
+              >
+                Run locally anyway
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "pick_model")}
+              >
+                Pick another model
+              </button>
+              {item.cloudModel && (
+                <button
+                  type="button"
+                  className="cta"
+                  disabled={busy}
+                  onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                >
+                  Use {item.cloudModel} for this run
+                </button>
+              )}
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => onAnswerHeavySkill(item, "cancel")}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      );
     case "saved":
       return <SavedCard saved={item.saved} />;
     case "halted":
@@ -1056,10 +1263,10 @@ function LogItem({
         </p>
       );
     case "tools":
+      // Live groups render via ToolsUsedCard in the log map; a saved summary
+      // line still lands here when mapped one-to-one.
       return (
-        <p className="tools-ran" data-role="tools">
-          Tools ran: {item.text}
-        </p>
+        <ToolsUsedCard tools={toolsFromNames(item.text)} fold="minimized" onFold={() => {}} />
       );
   }
 }
@@ -1167,6 +1374,9 @@ export function Chat({
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
+  /** Fold for each "Used N tools" group, keyed by the first tool id (or a
+   * saved summary key). Default collapsed; a hand choice wins until remount. */
+  const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
   const [draft, setDraft] = useState("");
   /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
   const [hangoutMode, setHangout] = useState<HangoutMode>("type");
@@ -1187,6 +1397,7 @@ export function Chat({
   const busyHere = busy && runIn === conversationId;
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const steeringRef = useRef(false);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
@@ -1973,7 +2184,59 @@ export function Chat({
     }
     if (!took || queueRef.current[index] !== text) return;
     changeQueue(queueRef.current.filter((_, i) => i !== index));
-    setItems((now) => [...now, { kind: "user", text }]);
+    setItems((now) => [...now, { kind: "user", text, steered: true }]);
+  }
+
+  /** Steer immediately from the active-turn composer without cancelling the turn. */
+  async function steerDirect() {
+    const typed = draft.trim();
+    if (!typed || !busyHere || isSlashCommand(typed, remote) || steeringRef.current) return;
+    const targetConv = conversationId;
+    steeringRef.current = true;
+    let took: boolean;
+    try {
+      took = await steerChat(targetConv, typed);
+    } catch (err) {
+      steeringRef.current = false;
+      if (openNow.current === targetConv) setError(String(err));
+      return;
+    }
+    steeringRef.current = false;
+    if (!took || openNow.current !== targetConv) return;
+    boxUntyped.current = [];
+    setDraft("");
+    setAck("Steered into running reply");
+    setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
+  }
+
+  async function answerHeavySkill(
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) {
+    const label =
+      choice === "local_anyway"
+        ? "Running locally anyway."
+        : choice === "cloud_once" && item.cloudModel
+          ? `Using ${item.cloudModel} for this run.`
+          : choice === "pick_model"
+            ? "Opening model settings."
+            : "Cancelled.";
+    setItems((now) =>
+      now.map((it) => (it.kind === "heavySkillConfirm" && it.id === item.id ? { ...it, answered: label } : it)),
+    );
+    if (choice === "cancel") return;
+    if (choice === "pick_model") {
+      onOpenSettings?.();
+      return;
+    }
+    try {
+      const shouldSend = await answerHeavySkillConfirm(conversationId, choice, item.cloudModel);
+      if (shouldSend) {
+        await deliver(item.prompt, [], false, undefined, true);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
   }
 
   async function answer(id: string, choice: Answer) {
@@ -2096,7 +2359,7 @@ export function Chat({
       case "steer": {
         const took = await steerChat(conversationId, text).catch(() => false);
         if (took) {
-          setItems((now) => [...now, { kind: "user", text }]);
+          setItems((now) => [...now, { kind: "user", text, steered: true }]);
           return;
         }
         // The reply ended first: the words wait their turn instead.
@@ -2547,7 +2810,12 @@ export function Chat({
     }
   }
 
-  const thoughtsFolded = startsCollapsed(Boolean(settings?.alwaysCollapseThoughts), foldedChat === conversationId);
+  // Code's agent window (embedded) starts thoughts collapsed so a finished
+  // run shows the Thought row, not thought text as a chat message.
+  const thoughtsFolded = startsCollapsed(
+    Boolean(settings?.alwaysCollapseThoughts) || embedded,
+    foldedChat === conversationId,
+  );
   /** Collapse folds every thought in this chat and keeps new ones folded;
    * Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
@@ -2557,6 +2825,9 @@ export function Chat({
     } else {
       setItems((now) => expandOne(now, at));
     }
+  }
+  function foldTools(key: string, fold: Fold) {
+    setToolFolds((now) => ({ ...now, [key]: fold }));
   }
 
   // The "…" bubble shows only while nothing else in the log is moving.
@@ -2682,37 +2953,77 @@ export function Chat({
             Show earlier messages ({earlier})
           </button>
         )}
-        {items.map((item, i) => (
-          <Fragment key={i}>
-            {/* Find's marker for row i (display: none takes no gap). */}
-            <span hidden data-row={i} />
-            <LogItem
-              item={item}
-              busy={busy}
-              thoughtsFolded={thoughtsFolded}
-              onFold={(fold) => foldThought(i, fold)}
-              onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
-              nyxUrl={nyx?.url}
-              onAnswer={answer}
-              onAnswerCard={answerCard}
-              editable={embedded && lead}
-              onConfirm={settleConfirm}
-              onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
-              onFix={(text) => {
-                // A model wrote the fix's prompt: in the box, it isn't typed.
-                boxUntyped.current = [text];
-                setDraft(text);
-              }}
-              onPanelAction={panelAction}
-              onPanelDismiss={() => dismissPanel(i)}
-              onChipPick={(key) => {
-                void Promise.resolve()
-                  .then(() => replyPick(key))
-                  .catch(() => {});
-              }}
-            />
-          </Fragment>
-        ))}
+        {groupToolRows(items).map((row) => {
+          if (row.type === "tools") {
+            const tools: ToolRow[] = [];
+            for (let i = row.start; i <= row.end; i++) {
+              const item = items[i];
+              if (item.kind === "tool") tools.push(item);
+            }
+            const key = tools[0]?.id ?? `tools-${row.start}`;
+            return (
+              <Fragment key={`tools-${key}`}>
+                {Array.from({ length: row.end - row.start + 1 }, (_, k) => (
+                  <span key={row.start + k} hidden data-row={row.start + k} />
+                ))}
+                <ToolsUsedCard
+                  tools={tools}
+                  fold={toolsFoldOf(toolFolds[key])}
+                  onFold={(fold) => foldTools(key, fold)}
+                />
+              </Fragment>
+            );
+          }
+          const i = row.index;
+          const item = items[i];
+          if (item.kind === "tools") {
+            const key = `saved-${i}-${item.text}`;
+            return (
+              <Fragment key={i}>
+                <span hidden data-row={i} />
+                <ToolsUsedCard
+                  tools={toolsFromNames(item.text)}
+                  fold={toolsFoldOf(toolFolds[key])}
+                  onFold={(fold) => foldTools(key, fold)}
+                />
+              </Fragment>
+            );
+          }
+          return (
+            <Fragment key={i}>
+              {/* Find's marker for row i (display: none takes no gap). */}
+              <span hidden data-row={i} />
+              <LogItem
+                item={item}
+                busy={busy}
+                thoughtsFolded={thoughtsFolded}
+                onFold={(fold) => foldThought(i, fold)}
+                onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
+                nyxUrl={nyx?.url}
+                onAnswer={answer}
+                onAnswerCard={answerCard}
+                editable={embedded && lead}
+                onConfirm={settleConfirm}
+                onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
+                onFix={(text) => {
+                  // A model wrote the fix's prompt: in the box, it isn't typed.
+                  boxUntyped.current = [text];
+                  setDraft(text);
+                }}
+                onPanelAction={panelAction}
+                onPanelDismiss={() => dismissPanel(i)}
+                onChipPick={(key) => {
+                  void Promise.resolve()
+                    .then(() => replyPick(key))
+                    .catch(() => {});
+                }}
+                onAnswerHeavySkill={(it, choice) => {
+                  void answerHeavySkill(it, choice);
+                }}
+              />
+            </Fragment>
+          );
+        })}
         {busy && waiting && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
@@ -2834,13 +3145,23 @@ export function Chat({
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
-              <button
-                type="submit"
-                className="quiet"
-                title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
-              >
-                Send
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  title="Inject this steering note into the active turn at its next step without stopping"
+                  onClick={() => void steerDirect()}
+                >
+                  Steer
+                </button>
+                <button
+                  type="submit"
+                  className="quiet"
+                  title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
+                >
+                  Send
+                </button>
+              </>
             )}
             <button type="button" onClick={stopReply}>
               Stop
@@ -2882,7 +3203,7 @@ export function Chat({
   // no companion dock. A paired browser keeps the dock layout.
   if (!remote && settings?.chatObjectives && left !== undefined) {
     return (
-      <div className="chat-frame chat-first">
+      <div className="page-shell chat-frame chat-first" data-layout-shell="true">
         {leftWide && left}
         {lane}
         {sideWide && snapshot}
@@ -2893,7 +3214,7 @@ export function Chat({
   // under it from SIDE_MIN_WIDTH (slides 02 and 20).
   const cards = side !== undefined && sideWide;
   return (
-    <div className="chat-frame">
+    <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
       {(nyx || cards) && (
         <div className="chat-side">

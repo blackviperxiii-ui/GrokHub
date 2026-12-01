@@ -28,6 +28,7 @@ pub const NOT_DELETED: &str = "That chat is not in Recently deleted.";
 pub const ALREADY_ARCHIVED: &str = "That chat is already archived.";
 pub const ALREADY_DELETED: &str = "That chat is already deleted.";
 pub const NO_CHAT: &str = "That chat isn't one of this app's chats.";
+pub const NOT_CODE_SESSION: &str = "That chat isn't a Code project session.";
 pub const MAIN_TITLE: &str = "Main";
 pub const MAIN_FIXED: &str =
     "Main always stays: it can't be archived, deleted, renamed or unpinned. Clear empties it.";
@@ -249,6 +250,12 @@ fn ensure_known(config_dir: &Path, id: &str) -> Result<(), String> {
     history::saved(config_dir, id).map(|_| ())
 }
 
+/// Hangout's strip, archive and trash. A Code project session stays on the
+/// Code tab even after it is archived or deleted here.
+fn hangout_row(row: &history::ChatRow) -> bool {
+    row.main || row.project.is_none()
+}
+
 /// Live tabs: not archived, not soft-deleted, and not a Code project
 /// session (those stay in the Editor Projects tab). Main first, then
 /// pinned, then newest.
@@ -257,9 +264,7 @@ pub fn list_tabs(config_dir: &Path) -> Vec<ChatTab> {
     let mut tabs: Vec<ChatTab> = history::list(config_dir)
         .into_iter()
         .filter(|row| {
-            !is_archived(&store, &row.id)
-                && !is_deleted(&store, &row.id)
-                && (row.main || row.project.is_none())
+            !is_archived(&store, &row.id) && !is_deleted(&store, &row.id) && hangout_row(row)
         })
         .map(|row| row_from(&row, &store))
         .collect();
@@ -272,7 +277,9 @@ pub fn list_archived(config_dir: &Path) -> Vec<ChatTab> {
     let store = load_store(config_dir);
     history::list(config_dir)
         .into_iter()
-        .filter(|row| is_archived(&store, &row.id) && !is_deleted(&store, &row.id))
+        .filter(|row| {
+            is_archived(&store, &row.id) && !is_deleted(&store, &row.id) && hangout_row(row)
+        })
         .map(|row| row_from(&row, &store))
         .collect()
 }
@@ -281,9 +288,96 @@ pub fn list_deleted(config_dir: &Path) -> Vec<ChatTab> {
     let store = purged_store(config_dir);
     history::list(config_dir)
         .into_iter()
-        .filter(|row| is_deleted(&store, &row.id))
+        .filter(|row| is_deleted(&store, &row.id) && hangout_row(row))
         .map(|row| row_from(&row, &store))
         .collect()
+}
+
+fn by_updated(tabs: &mut [ChatTab]) {
+    tabs.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+}
+
+fn project_tabs(config_dir: &Path, project: &str, archived: bool) -> Vec<ChatTab> {
+    let store = if archived {
+        load_store(config_dir)
+    } else {
+        purged_store(config_dir)
+    };
+    let mut tabs: Vec<ChatTab> = history::list(config_dir)
+        .into_iter()
+        .filter(|row| {
+            row.project.as_deref() == Some(project)
+                && !row.main
+                && !is_deleted(&store, &row.id)
+                && is_archived(&store, &row.id) == archived
+        })
+        .map(|row| row_from(&row, &store))
+        .collect();
+    by_updated(&mut tabs);
+    tabs
+}
+
+/// Live Code sessions for one project: not archived, not deleted. Newest first.
+pub fn list_project_sessions(config_dir: &Path, project: &str) -> Vec<ChatTab> {
+    project_tabs(config_dir, project, false)
+}
+
+/// Archived Code sessions for one project. Newest first. A deleted session
+/// is absent here too.
+pub fn list_archived_project_sessions(config_dir: &Path, project: &str) -> Vec<ChatTab> {
+    project_tabs(config_dir, project, true)
+}
+
+/// Refuses Main and a chat that is not bound to a Code project. Changes nothing.
+pub fn require_project_session(config_dir: &Path, id: &str) -> Result<(), String> {
+    project_row(config_dir, id).map(|_| ())
+}
+
+/// The chat exists, is not Main, and is bound to a Code project.
+fn project_row(config_dir: &Path, id: &str) -> Result<history::ChatRow, String> {
+    let id = shell_id(id)?;
+    if is_main(&load_store(config_dir), id) {
+        return Err(MAIN_FIXED.into());
+    }
+    let row = history::list(config_dir)
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| NO_CHAT.to_string())?;
+    if row.project.is_none() {
+        return Err(NOT_CODE_SESSION.into());
+    }
+    Ok(row)
+}
+
+/// Archive a Code project session in the chat-tab store. The session file stays.
+pub fn archive_project_session(
+    config_dir: &Path,
+    id: &str,
+    now_ms: u64,
+) -> Result<ChatTab, String> {
+    project_row(config_dir, id)?;
+    archive_tab(config_dir, id, now_ms)
+}
+
+/// Put an archived Code project session back on the live list.
+pub fn restore_project_session(config_dir: &Path, id: &str) -> Result<ChatTab, String> {
+    project_row(config_dir, id)?;
+    unarchive_tab(config_dir, id)
+}
+
+/// Remove a Code project session from the chat store and its session directory
+/// (workspace, checkpoint, plan). Main is refused. Call `end_chat` as well
+/// when a reply may still be running.
+pub fn delete_project_session(config_dir: &Path, id: &str) -> Result<(), String> {
+    let row = project_row(config_dir, id)?;
+    history::delete(config_dir, &row.id)?;
+    crate::code_sessions::remove_session_dir(config_dir, &row.id);
+    let _lock = store_lock();
+    let mut store = load_store(config_dir);
+    if store.tabs.remove(&row.id).is_some() {
+        save_store(config_dir, &store)?;
+    }
+    Ok(())
 }
 
 /// Switch focus: proves the chat exists and is live (not trash). UI loads it.
@@ -801,7 +895,8 @@ mod tests {
         let pier = temp_dir("tabs-pier");
         write_session(&config, "shell-hangout", "Hangout chat", 0x81);
         write_session(&config, "shell-code", "Code session", 0x82);
-        // Bind the code session's cwd to a project so History tags it.
+        // Bind the code session's cwd to a project and stamp the Code mark
+        // so History tags it (cwd alone is not enough — Hangout stays Hangout).
         {
             let _config = grokhub_agent::perm::ConfigGuard::set(&config);
             let path = grokhub_agent::session_file("shell-code").expect("path");
@@ -819,6 +914,7 @@ mod tests {
                 .collect();
             std::fs::write(&path, out).expect("write");
         }
+        crate::code_sessions::mark_for_test(&config, "shell-code");
         crate::projects::save(
             &config,
             &[grokhub_core::ProjectNode {
@@ -851,5 +947,149 @@ mod tests {
         assert!(ids.contains(&main), "{ids:?}");
         assert!(ids.iter().any(|id| id == "shell-hangout"), "{ids:?}");
         assert!(!ids.iter().any(|id| id == "shell-code"), "{ids:?}");
+    }
+
+    fn tag_project(config: &Path, id: &str, project_id: &str, folder: &Path) {
+        {
+            let _config = ConfigGuard::set(config);
+            let path = grokhub_agent::session_file(id).expect("path");
+            let raw = std::fs::read_to_string(&path).expect("read");
+            let mut lines: Vec<serde_json::Value> = raw
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if let Some(meta) = lines.first_mut() {
+                meta["cwd"] = serde_json::json!(folder.to_string_lossy());
+            }
+            let out: String = lines
+                .iter()
+                .map(|value| serde_json::to_string(value).expect("json") + "\n")
+                .collect();
+            std::fs::write(&path, out).expect("write");
+        }
+        crate::code_sessions::mark_for_test(config, id);
+        crate::projects::save(
+            config,
+            &[grokhub_core::ProjectNode {
+                id: project_id.into(),
+                name: "Pier".into(),
+                kind: grokhub_core::ProjectKind::Project,
+                path: folder.to_string_lossy().into(),
+                parent: None,
+                open: true,
+                remote_url: None,
+                preferred_branch: None,
+            }],
+        )
+        .expect("save projects");
+    }
+
+    fn stamp(config: &Path, id: &str, updated_ms: u64) {
+        let path = config.join("sessions").join(format!("{id}.jsonl"));
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_millis(updated_ms);
+        file.set_modified(when).expect("mtime");
+    }
+
+    #[test]
+    fn archiving_a_project_chat_sets_archived_at_and_drops_it_from_the_live_list() {
+        let config = temp_dir("code-archive");
+        let pier = temp_dir("code-archive-pier");
+        write_session(&config, "shell-code-a", "Alpha session", 1_000);
+        write_session(&config, "shell-code-b", "Beta session", 2_000);
+        write_session(&config, "shell-hangout", "Hangout chat", 3_000);
+        tag_project(&config, "shell-code-a", "p1", &pier);
+        tag_project(&config, "shell-code-b", "p1", &pier);
+        stamp(&config, "shell-code-a", 5_000);
+        stamp(&config, "shell-code-b", 8_000);
+
+        let live: Vec<String> = list_project_sessions(&config, "p1")
+            .into_iter()
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(live, ["shell-code-b", "shell-code-a"]);
+
+        let archived = archive_project_session(&config, "shell-code-b", 9_000).expect("archive");
+        assert_eq!(archived.archived_at, Some(9_000));
+        assert_eq!(
+            list_project_sessions(&config, "p1")
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            ["shell-code-a"]
+        );
+        assert_eq!(
+            list_archived_project_sessions(&config, "p1")
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            ["shell-code-b"]
+        );
+        // Hangout's archive menu stays a hangout list.
+        assert!(list_archived(&config).is_empty());
+        assert_eq!(
+            archive_project_session(&config, "shell-code-b", 9_100).unwrap_err(),
+            ALREADY_ARCHIVED
+        );
+
+        let restored = restore_project_session(&config, "shell-code-b").expect("restore");
+        assert!(restored.archived_at.is_none());
+        assert_eq!(
+            list_project_sessions(&config, "p1")
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            ["shell-code-b", "shell-code-a"]
+        );
+        assert!(list_archived_project_sessions(&config, "p1").is_empty());
+    }
+
+    #[test]
+    fn delete_removes_the_session_dir_files_and_main_is_refused() {
+        let config = temp_dir("code-delete");
+        let pier = temp_dir("code-delete-pier");
+        let main = ensure_main(&config, 0x90).expect("main");
+        write_session(&config, "shell-code", "Doomed session", 1_000);
+        tag_project(&config, "shell-code", "p1", &pier);
+        let dir = config.join("sessions").join("shell-code");
+        std::fs::create_dir_all(&dir).expect("session dir");
+        std::fs::write(dir.join("workspace"), pier.to_string_lossy().as_bytes())
+            .expect("workspace");
+        std::fs::write(
+            dir.join("checkpoint.json"),
+            "{\"goal\":\"g\",\"next\":\"n\",\"blocker\":\"\"}",
+        )
+        .expect("checkpoint");
+        std::fs::write(dir.join("plan.md"), "keep this").expect("plan");
+
+        assert_eq!(
+            archive_project_session(&config, &main, 1).unwrap_err(),
+            MAIN_FIXED
+        );
+        assert_eq!(
+            delete_project_session(&config, &main).unwrap_err(),
+            MAIN_FIXED
+        );
+        assert!(config
+            .join("sessions")
+            .join(format!("{main}.jsonl"))
+            .is_file());
+
+        archive_project_session(&config, "shell-code", 4_000).expect("archive first");
+        delete_project_session(&config, "shell-code").expect("delete");
+        assert!(!config.join("sessions").join("shell-code.jsonl").is_file());
+        assert!(!dir.join("workspace").exists());
+        assert!(!dir.join("checkpoint.json").exists());
+        assert!(!dir.join("plan.md").exists());
+        assert!(!dir.exists());
+        assert!(list_project_sessions(&config, "p1").is_empty());
+        assert!(list_archived_project_sessions(&config, "p1").is_empty());
+        assert!(list_archived(&config).is_empty());
+        assert!(list_deleted(&config)
+            .iter()
+            .all(|tab| tab.id != "shell-code"));
     }
 }
