@@ -14,6 +14,7 @@ use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
 use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHit};
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
+use crate::harness::rails::{self, Subject};
 
 /// How long a parked hard-class card may wait before fail-closed Deny.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
@@ -231,6 +232,15 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         _ => "",
     };
     let no_local_backup = lacks_local_backup_target(&step);
+    let subject = match step {
+        Step::Tool { name, arguments }
+        | Step::Proactive {
+            name, arguments, ..
+        } => Subject::Tool { name, arguments },
+        Step::Desk { args, .. } => Subject::Desk { args },
+        Step::Repair { command } => Subject::Shell { command },
+        _ => Subject::Other,
+    };
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
@@ -289,6 +299,12 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     match hit {
         HardHit::Floor(HardFloor { reason }) => GateOutcome::Refuse { reason },
         HardHit::Class(class) => {
+            if let Some(rail) = rails::check(class, subject) {
+                return match rail {
+                    Ok(()) => GateOutcome::Allow,
+                    Err(reason) => GateOutcome::Refuse { reason },
+                };
+            }
             let untrusted_runs_later =
                 class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted();
             if !no_local_backup && !untrusted_runs_later && is_auto_backup_covered(class) {

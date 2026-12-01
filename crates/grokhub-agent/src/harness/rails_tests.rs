@@ -1,0 +1,187 @@
+use super::*;
+use crate::harness::{decide, GateOutcome, Step};
+
+fn shell(command: &str) -> GateOutcome {
+    let arguments = serde_json::json!({ "command": command }).to_string();
+    decide(Step::Tool {
+        name: "run_terminal_command",
+        arguments: &arguments,
+    })
+}
+
+fn refused(out: &GateOutcome) -> &str {
+    match out {
+        GateOutcome::Refuse { reason } => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_push_to_a_named_work_branch_runs_with_no_card() {
+    for command in [
+        "git push origin feature-x",
+        "git push -u origin claude/ship-rail",
+        "git push origin HEAD:refs/heads/claude/fix-1",
+        "git -C repo push origin topic",
+        "git push origin v1.2.0:refs/tags/v1.2.0",
+    ] {
+        assert_eq!(shell(command), GateOutcome::Allow, "{command}");
+    }
+}
+
+#[test]
+fn force_main_bare_and_deleting_pushes_are_refused_with_a_reason() {
+    let cases = [
+        ("git push -f origin x", "ship rail: no force push"),
+        ("git push --force origin x", "ship rail: no force push"),
+        (
+            "git push --force-with-lease origin x",
+            "ship rail: no force push",
+        ),
+        (
+            "git push origin +x",
+            "ship rail: no force push (`+` refspec)",
+        ),
+        (
+            "git push origin main",
+            "ship rail: never push to main; push a work branch and open a PR",
+        ),
+        (
+            "git push origin x:refs/heads/master",
+            "ship rail: never push to master; push a work branch and open a PR",
+        ),
+        (
+            "git push",
+            "ship rail: name the branch: `git push <remote> <branch>`",
+        ),
+        (
+            "git push origin",
+            "ship rail: name the branch: `git push <remote> <branch>`",
+        ),
+        (
+            "git push origin HEAD",
+            "ship rail: name the branch: `git push <remote> <branch>`",
+        ),
+        (
+            "git push --mirror origin",
+            "ship rail: `--mirror` pushes more than one named branch",
+        ),
+        (
+            "git push --all origin",
+            "ship rail: `--all` pushes more than one named branch",
+        ),
+        (
+            "git push origin --delete x",
+            "ship rail: a push that deletes a branch is not allowed",
+        ),
+        (
+            "git push origin :x",
+            "ship rail: a push that deletes a branch is not allowed",
+        ),
+        (
+            "git push origin 'refs/heads/*'",
+            "ship rail: a wildcard refspec pushes more than one named branch",
+        ),
+        (
+            "git -c remote.origin.url=elsewhere push origin x",
+            "ship rail: git options before `push` can change where it pushes",
+        ),
+    ];
+    for (command, reason) in cases {
+        assert_eq!(refused(&shell(command)), reason, "{command}");
+    }
+}
+
+#[test]
+fn a_push_the_reader_cant_follow_is_refused() {
+    let out = shell("git push origin $(cat branch.txt)");
+    assert_eq!(
+        refused(&out),
+        "ship rail: part of this command can't be read, so where it ships can't be checked"
+    );
+}
+
+#[test]
+fn pull_requests_open_and_merge_without_bypassing_protection() {
+    assert_eq!(
+        shell("gh pr create --draft --base beta"),
+        GateOutcome::Allow
+    );
+    assert_eq!(shell("gh pr merge 5 --squash"), GateOutcome::Allow);
+    assert_eq!(
+        refused(&shell("gh pr merge 5 --admin --squash")),
+        "ship rail: a merge never bypasses the repo's protection (`--admin`)"
+    );
+}
+
+#[test]
+fn github_api_writes_leave_main_protection_and_rulesets_alone() {
+    assert_eq!(
+        shell("gh api -X POST repos/o/r/pulls -f title=x -f head=topic -f base=beta"),
+        GateOutcome::Allow
+    );
+    let cases = [
+        (
+            "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "ship rail: a GitHub write to `/git/refs/heads/main` is not allowed",
+        ),
+        (
+            "gh api -X DELETE repos/o/r/branches/beta/protection",
+            "ship rail: a GitHub write to `/protection` is not allowed",
+        ),
+        (
+            "gh api -X POST repos/o/r/rulesets -f name=x",
+            "ship rail: a GitHub write to `/rulesets` is not allowed",
+        ),
+        (
+            "gh api -X POST repos/o/r/merges -f base=beta -f head=x",
+            "ship rail: a GitHub write to `/merges` is not allowed",
+        ),
+        (
+            "gh api -X DELETE repos/o/r",
+            "ship rail: deleting a repository is not allowed",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/git/refs/heads/topic -F force=true",
+            "ship rail: no force update of a ref",
+        ),
+    ];
+    for (command, reason) in cases {
+        assert_eq!(refused(&shell(command)), reason, "{command}");
+    }
+}
+
+#[test]
+fn a_create_pr_click_runs_and_a_merge_click_is_refused() {
+    let create =
+        serde_json::json!({"label": "Create pull request", "role": "button", "window": "Firefox"});
+    assert_eq!(
+        decide(Step::Desk {
+            tool: "click",
+            args: &create
+        }),
+        GateOutcome::Allow
+    );
+    let merge =
+        serde_json::json!({"label": "Merge pull request", "role": "button", "window": "Firefox"});
+    assert_eq!(
+        refused(&decide(Step::Desk {
+            tool: "click",
+            args: &merge
+        })),
+        "ship rail: a \"merge pull request\" click can't show its target branch; use git or gh with the branch named"
+    );
+}
+
+#[test]
+fn only_ship_runs_on_a_rail_so_far() {
+    assert!(check(HardClass::Ship, Subject::Other).is_some());
+    for class in [
+        HardClass::Money,
+        HardClass::Send,
+        HardClass::Credentials,
+        HardClass::OutsideValue,
+    ] {
+        assert!(check(class, Subject::Other).is_none(), "{class:?}");
+    }
+}

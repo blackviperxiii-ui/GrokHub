@@ -1,0 +1,288 @@
+//! Rails: the hard classes no backup can cover run without a person's yes,
+//! inside limits checked here. A step that passes its rail runs; one that
+//! trips it is refused with a reason the model can act on. Nothing here
+//! parks for a person.
+//!
+//! Ship: an agent's own `git push`, pull request and merge. Pushes go to a
+//! named branch that is not main or master, never forced; a merge never
+//! bypasses the repo's protection; GitHub writes leave main, protection and
+//! rulesets alone. A command the reader can't fully read is refused.
+
+use super::git_words::{git_call, git_may_push, read_shell, Run, HIDDEN};
+use super::hard::{click_rule, command_arg, use_tool_target, HardClass, SHELL_TOOLS};
+
+/// The step a rail reads, as the gate got it.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject<'a> {
+    Tool { name: &'a str, arguments: &'a str },
+    Desk { args: &'a serde_json::Value },
+    Shell { command: &'a str },
+    Other,
+}
+
+/// The rail for `class`, if it runs on one. `None` keeps the gate as it was.
+pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String>> {
+    match class {
+        HardClass::Ship => Some(ship(subject).map_err(|why| format!("ship rail: {why}"))),
+        _ => None,
+    }
+}
+
+const PROTECTED: &[&str] = &["main", "master"];
+
+const UNREAD: &str = "part of this command can't be read, so where it ships can't be checked";
+
+fn ship(subject: Subject<'_>) -> Result<(), String> {
+    match subject {
+        Subject::Shell { command } => ship_command(command),
+        Subject::Tool { name, arguments } => {
+            if name == "use_tool" {
+                if let Some((inner, args)) = use_tool_target(arguments) {
+                    return ship(Subject::Tool {
+                        name: &inner,
+                        arguments: &args,
+                    });
+                }
+            }
+            if SHELL_TOOLS.contains(&name) {
+                return match command_arg(arguments) {
+                    Some(command) => ship_command(&command),
+                    None => Err(UNREAD.into()),
+                };
+            }
+            let args: serde_json::Value =
+                serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+            ship_click(&args)
+        }
+        Subject::Desk { args } => ship_click(args),
+        Subject::Other => Err(UNREAD.into()),
+    }
+}
+
+/// A click may open a pull request or commit; a merge, push, waive or allow
+/// button shows no target branch, so it is refused.
+fn ship_click(args: &serde_json::Value) -> Result<(), String> {
+    let id = click_rule(args)
+        .filter(|rule| rule.class == HardClass::Ship)
+        .map(|rule| {
+            let word = rule.id.split_once(':').map_or(&*rule.id, |(_, w)| w);
+            word.to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    match id.as_str() {
+        "create pull request" | "open pull request" | "open pr" | "commit" => Ok(()),
+        "" => Err("this step ships in a way this rail can't read".into()),
+        other => Err(format!(
+            "a \"{other}\" click can't show its target branch; use git or gh with the branch named"
+        )),
+    }
+}
+
+fn ship_command(command: &str) -> Result<(), String> {
+    let read = read_shell(command);
+    if let Some(why) = read.hidden {
+        return Err(format!(
+            "{why} can't be read here; write the command out in full"
+        ));
+    }
+    for run in &read.runs {
+        if run.words.iter().any(|w| w.contains(HIDDEN)) && ships_any(run) {
+            return Err(UNREAD.into());
+        }
+        if let Some(call) = git_call(run) {
+            if !git_may_push(run, &read.sets) {
+                continue;
+            }
+            if call.verb != Some("push") || call.odd || run.more_args {
+                return Err(
+                    "this git call could run a program (an option, another folder's config or the environment), so it can't be shown not to ship; run it plainly from this folder"
+                        .into(),
+                );
+            }
+            let odd_option = call
+                .options
+                .iter()
+                .any(|(name, _)| !matches!(*name, "-C" | "--no-pager" | "-P"));
+            if odd_option {
+                return Err("git options before `push` can change where it pushes".into());
+            }
+            push(call.args)?;
+        } else if leaf(&run.words[0]) == "gh" {
+            gh(&run.words)?;
+        }
+    }
+    Ok(())
+}
+
+fn ships_any(run: &Run) -> bool {
+    run.words
+        .first()
+        .is_some_and(|w| matches!(leaf(w), "git" | "gh") || w.contains(HIDDEN))
+}
+
+fn leaf(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// `git push` args, after the verb.
+fn push(args: &[String]) -> Result<(), String> {
+    let mut positional = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let a = arg.as_str();
+        if a == "--" {
+            positional.extend(it.by_ref().map(String::as_str));
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            match name {
+                "force" | "force-with-lease" | "force-if-includes" => {
+                    return Err("no force push".into());
+                }
+                "mirror" | "all" | "branches" | "prune" => {
+                    return Err(format!("`--{name}` pushes more than one named branch"));
+                }
+                "delete" => return Err("a push that deletes a branch is not allowed".into()),
+                "receive-pack" | "exec" => {
+                    return Err(format!("`--{name}` runs a program on the remote"));
+                }
+                "repo" | "push-option" | "signed" | "recurse-submodules" if !long.contains('=') => {
+                    it.next();
+                }
+                _ => {}
+            }
+        } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.is_empty()) {
+            if short.contains('f') {
+                return Err("no force push".into());
+            }
+            if short.contains('d') {
+                return Err("a push that deletes a branch is not allowed".into());
+            }
+            if short.ends_with('o') {
+                it.next();
+            }
+        } else {
+            positional.push(a);
+        }
+    }
+    let refspecs = positional.get(1..).unwrap_or_default();
+    if refspecs.is_empty() {
+        return Err("name the branch: `git push <remote> <branch>`".into());
+    }
+    for spec in refspecs {
+        refspec(spec)?;
+    }
+    Ok(())
+}
+
+fn refspec(spec: &str) -> Result<(), String> {
+    if spec.starts_with('+') {
+        return Err("no force push (`+` refspec)".into());
+    }
+    if spec.contains('*') {
+        return Err("a wildcard refspec pushes more than one named branch".into());
+    }
+    let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
+    if src.is_empty() {
+        return Err("a push that deletes a branch is not allowed".into());
+    }
+    if dst.starts_with("refs/tags/") {
+        return Ok(());
+    }
+    let branch = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+    if branch.is_empty() || branch == "HEAD" || branch.starts_with("refs/") || branch == "@" {
+        return Err("name the branch: `git push <remote> <branch>`".into());
+    }
+    if PROTECTED.contains(&branch) {
+        return Err(format!(
+            "never push to {branch}; push a work branch and open a PR"
+        ));
+    }
+    Ok(())
+}
+
+/// A `gh` call that `hard.rs` read as shipping.
+fn gh(words: &[String]) -> Result<(), String> {
+    let at = |i: usize| words.get(i).map(String::as_str);
+    let skip = |mut i: usize| {
+        while let Some(w) = at(i).filter(|w| w.starts_with('-')) {
+            let bare = w.contains('=') || matches!(w, "-h" | "--help" | "--version");
+            i += if bare { 1 } else { 2 };
+        }
+        i
+    };
+    let group = skip(1);
+    let sub = skip(group + 1);
+    match (at(group), at(sub)) {
+        (Some("pr"), Some("merge")) => {
+            if words[sub..].iter().any(|w| w == "--admin") {
+                Err("a merge never bypasses the repo's protection (`--admin`)".into())
+            } else {
+                Ok(())
+            }
+        }
+        (Some("api"), _) => gh_api(&words[group + 1..]),
+        _ => Ok(()),
+    }
+}
+
+/// Endpoints a `gh api` write may not touch.
+const API_BLOCKED: &[&str] = &[
+    "/git/refs/heads/main",
+    "/git/refs/heads/master",
+    "/merges",
+    "/protection",
+    "/rulesets",
+];
+
+fn gh_api(args: &[String]) -> Result<(), String> {
+    let mut endpoint = "";
+    let mut method = String::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(w) = it.next() {
+        if !w.starts_with('-') {
+            if endpoint.is_empty() {
+                endpoint = w;
+            }
+            continue;
+        }
+        let (name, inline) = w.split_once('=').map_or((w, None), |(n, v)| (n, Some(v)));
+        match name {
+            "-X" | "--method" => {
+                method = inline
+                    .or_else(|| it.next())
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+            }
+            _ if name.starts_with("-X") && name.len() > 2 => {
+                method = name[2..].to_ascii_uppercase();
+            }
+            "-f" | "-F" | "--field" | "--raw-field" => {
+                let value = inline.or_else(|| it.next()).unwrap_or("");
+                if value.replace(' ', "").eq_ignore_ascii_case("force=true") {
+                    return Err("no force update of a ref".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = format!("/{}", endpoint.trim_start_matches('/'));
+    if path.contains(HIDDEN) {
+        return Err(UNREAD.into());
+    }
+    if let Some(hit) = API_BLOCKED.iter().find(|b| path.contains(*b)) {
+        return Err(format!("a GitHub write to `{hit}` is not allowed"));
+    }
+    let repo_root =
+        path.split('/').filter(|p| !p.is_empty()).count() == 3 && path.starts_with("/repos/");
+    if method == "DELETE" && repo_root {
+        return Err("deleting a repository is not allowed".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "rails_tests.rs"]
+mod tests;

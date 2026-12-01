@@ -119,9 +119,9 @@ pub enum HardHit {
     Floor(HardFloor),
 }
 
-const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
+pub(super) const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
 
-fn command_arg(arguments: &str) -> Option<String> {
+pub(super) fn command_arg(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     v.get("command")
         .and_then(|c| c.as_str())
@@ -164,7 +164,7 @@ pub fn classify(name: &str, arguments: &str) -> HardHit {
 }
 
 /// The `server__tool` name and its JSON arguments inside a `use_tool` call.
-fn use_tool_target(arguments: &str) -> Option<(String, String)> {
+pub(super) fn use_tool_target(arguments: &str) -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let name = v.get("name")?.as_str()?.trim();
     if name.is_empty() || name == "use_tool" {
