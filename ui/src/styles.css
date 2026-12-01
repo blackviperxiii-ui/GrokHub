@@ -4273,14 +4273,14 @@ textarea.code {
 .work-step-check {
   display: inline-flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 8px;
   cursor: pointer;
 }
 
 .work-step-how {
   color: var(--muted);
-  font-size: 0.9em;
-  margin-left: 6px;
+  font-size: var(--font-caption);
+  margin-left: 8px;
 }
 
 .todo-progress {
@@ -4290,7 +4290,7 @@ textarea.code {
 }
 
 .todo-progress-count {
-  font-size: 0.85em;
+  font-size: var(--font-caption);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
