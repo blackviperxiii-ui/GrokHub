@@ -6034,6 +6034,13 @@ mod tests {
             tools: Mutex::new(Vec::new()),
         };
         let conversation = format!("bare-run-{}", std::process::id());
+        crate::tools::registry::begin_turn(&conversation);
+        assert!(
+            !crate::tools::registry::run_load_tool_schema(
+                &serde_json::json!({"name": "box__poke"})
+            )
+            .failed
+        );
         let gate = Gate {
             readonly_session: false,
             ..Gate::phase_readonly()
@@ -13371,6 +13378,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 ALL,
             ),
             ("connection_list", "{}", ALL),
+            ("connection_reload", "{}", ALL),
             (
                 "connection_add",
                 r#"{"name":"notes","command":"notes-mcp","reason":"keep notes"}"#,
@@ -13468,7 +13476,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 84);
+        assert_eq!(native.len(), 85);
     }
 
     #[test]

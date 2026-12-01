@@ -68,6 +68,7 @@ pub fn run(
         "skill_enable" => skill_move(ctx, args, true),
         "skill_delete" => skill_delete(ctx, args),
         "connection_list" => return connections::list(),
+        "connection_reload" => return connections::reload(args),
         "connection_add" => return connections::add_with(args, ask_token),
         "connection_modify" => return connections::modify_with(args, ask_token),
         "connection_disable" => return connections::disable(args),
