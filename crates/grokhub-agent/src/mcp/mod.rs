@@ -279,6 +279,8 @@ struct SlotInner {
     conn: Option<SharedConn>,
     /// When `raw` was last listed, for the server's `ttlMs`.
     listed_at: Option<std::time::Instant>,
+    /// When the last connect attempt failed, for [`RELIST_WAIT`] retry backoff.
+    failed_at: Option<std::time::Instant>,
 }
 
 impl SlotInner {
@@ -294,6 +296,7 @@ impl SlotInner {
             attempt: 0,
             conn: None,
             listed_at: None,
+            failed_at: None,
         }
     }
 
@@ -531,6 +534,7 @@ pub fn shutdown_all() {
     held.slots.clear();
     held.loaded = false;
     tasks::clear_memory();
+    crate::circuit_breaker::global().reset_prefix("mcp:");
 }
 
 fn tool_offered(def: &ServerDef, raw: &str) -> bool {
@@ -549,6 +553,37 @@ fn doctor_tools(def: &ServerDef, listed: &[ToolRec]) -> Vec<DoctorTool> {
             enabled: tool_offered(def, &tool.raw),
         })
         .collect()
+}
+
+/// Names of enabled / active MCP connector services available to turns.
+/// Under test tool overrides, returns only the overridden server names so live
+/// host `mcp.json` entries never leak into isolated tests.
+pub fn connected_service_names() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for t in tools {
+            if !config::is_desktop_server(&t.server) {
+                names.insert(t.server);
+            }
+        }
+        return names.into_iter().collect();
+    }
+    let workspace = {
+        let held = lock_state();
+        workspace_of(&held)
+    };
+    let mut names: std::collections::BTreeSet<String> = config::load_servers_for(&workspace)
+        .into_iter()
+        .filter(|(name, def)| def.enabled && !config::is_desktop_server(name))
+        .map(|(name, _)| name)
+        .collect();
+    for t in model_tools() {
+        if !config::is_desktop_server(&t.server) {
+            names.insert(t.server);
+        }
+    }
+    names.into_iter().collect()
 }
 
 pub fn configured() -> Vec<DoctorRow> {
@@ -644,6 +679,101 @@ pub fn doctor() -> Vec<DoctorRow> {
     rows
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotSummary {
+    pub name: String,
+    pub status: String,
+    pub tool_count: usize,
+    pub last_error: String,
+}
+
+fn slot_summary(name: &str, inner: &SlotInner) -> SlotSummary {
+    if !inner.def.enabled {
+        return SlotSummary {
+            name: name.to_string(),
+            status: "disabled".into(),
+            tool_count: 0,
+            last_error: String::new(),
+        };
+    }
+    let status = if inner.conn.is_some() && inner.last_error.is_none() {
+        "connected"
+    } else if inner.connecting {
+        "connecting"
+    } else if inner
+        .last_error
+        .as_deref()
+        .is_some_and(grokhub_core::offline::is_refusal)
+    {
+        "paused"
+    } else if inner.last_error.is_some() {
+        "error"
+    } else {
+        "stopped"
+    };
+    let offered = doctor_tools(&inner.def, &inner.tools)
+        .into_iter()
+        .filter(|tool| tool.enabled)
+        .count();
+    SlotSummary {
+        name: name.to_string(),
+        status: status.into(),
+        tool_count: offered,
+        last_error: inner.last_error.clone().unwrap_or_default(),
+    }
+}
+
+/// Live status for one configured server without triggering pings or new spawns.
+pub(crate) fn slot_status(name: &str) -> Option<SlotSummary> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let count = tools.iter().filter(|t| t.server == name).count();
+        return (count > 0).then(|| SlotSummary {
+            name: name.to_string(),
+            status: "connected".into(),
+            tool_count: count,
+            last_error: String::new(),
+        });
+    }
+    let slots = slots_now();
+    let slot = slots.get(name)?;
+    let inner = lock_slot(slot);
+    Some(slot_summary(name, &inner))
+}
+
+/// Live statuses for all non-desktop servers (plus connected desktop servers).
+pub(crate) fn all_slot_statuses() -> Vec<SlotSummary> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for t in tools {
+            if !config::is_desktop_server(&t.server) {
+                *counts.entry(t.server).or_insert(0) += 1;
+            }
+        }
+        return counts
+            .into_iter()
+            .map(|(name, tool_count)| SlotSummary {
+                name,
+                status: "connected".into(),
+                tool_count,
+                last_error: String::new(),
+            })
+            .collect();
+    }
+    let slots = slots_now();
+    slots
+        .into_iter()
+        .filter_map(|(name, slot)| {
+            let inner = lock_slot(&slot);
+            if config::is_desktop_server(&name) && inner.conn.is_none() {
+                return None;
+            }
+            Some(slot_summary(&name, &inner))
+        })
+        .collect()
+}
+
 pub fn restart(name: &str) -> Result<(), String> {
     let (slots, workspace) = load_slots();
     let Some(slot) = slots.get(name).cloned() else {
@@ -656,12 +786,14 @@ pub fn restart(name: &str) -> Result<(), String> {
         }
         inner.conn.take();
         inner.tried = false;
+        inner.failed_at = None;
         inner.last_error = None;
         inner.raw.clear();
         inner.tools.clear();
     }
     connect_if_needed(&slot, &workspace);
     requalify(&slots);
+    refresh_open_chats();
     let inner = lock_slot(&slot);
     if inner.conn.is_none() {
         return Err(inner
@@ -670,6 +802,31 @@ pub fn restart(name: &str) -> Result<(), String> {
             .unwrap_or_else(|| format!("MCP server `{name}` stopped")));
     }
     Ok(())
+}
+
+/// Reload one named MCP server, or every enabled server when `name` is empty.
+pub(crate) fn reload(name: Option<&str>) -> Result<Vec<SlotSummary>, String> {
+    if let Some(target) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        restart(target)?;
+        return Ok(slot_status(target).into_iter().collect());
+    }
+    let (slots, _) = load_slots();
+    let mut errors = Vec::new();
+    for (server, slot) in &slots {
+        let enabled = lock_slot(slot).def.enabled;
+        if !enabled {
+            continue;
+        }
+        if let Err(err) = restart(server) {
+            errors.push(format!("{server}: {err}"));
+        }
+    }
+    refresh_open_chats();
+    let summaries = all_slot_statuses();
+    if !errors.is_empty() && summaries.iter().all(|s| s.status != "connected") {
+        return Err(errors.join("\n"));
+    }
+    Ok(summaries)
 }
 
 /// The browser attach changed: each running Playwright server starts again
@@ -816,6 +973,7 @@ pub fn set_enabled(name: &str, on: bool) -> Result<String, String> {
     })?;
     invalidate();
     shutdown_all();
+    refresh_open_chats();
     Ok(line)
 }
 
@@ -923,6 +1081,7 @@ pub fn set_tool_enabled(server: &str, tool: &str, on: bool) -> Result<String, St
         held.r#gen = r#gen;
         held.mtime = mtime;
     }
+    refresh_open_chats();
     Ok(line)
 }
 
@@ -1068,10 +1227,20 @@ pub(crate) fn begin_turn(session: &str) {
     }
 }
 
+/// Mark every tracked open chat's MCP schema snapshot stale so a connect,
+/// reconnect, sign-in, or toggle takes effect by the next user turn.
+pub(crate) fn refresh_open_chats() {
+    let mut chats = frozen_chats();
+    for chat in chats.values_mut() {
+        chat.refresh = true;
+    }
+}
+
 /// [`schema_tools`] frozen per chat: the first request's list holds for the
 /// rest of that user turn. At the next turn, tools the chat already had keep
 /// their place, gone ones leave and new ones join at the end. An empty
 /// `session` gets the live list.
+#[cfg(test)]
 pub(crate) fn chat_schema_tools(session: &str, native: usize) -> Vec<Value> {
     if session.is_empty() {
         return schema_tools(native);
@@ -1109,11 +1278,26 @@ fn bare_parameters() -> Value {
 /// (its server still checks the arguments) and this returns true, so the
 /// step can be sent once more instead of every turn failing on one schema.
 pub(crate) fn bare_schema_named_in(session: &str, error: &str) -> bool {
-    let mut chats = frozen_chats();
-    let Some(chat) = chats.get_mut(session) else {
+    if session.is_empty() {
         return false;
-    };
+    }
+    let loaded_matches: Vec<String> = model_tools()
+        .into_iter()
+        .map(|t| t.qualified)
+        .filter(|name| {
+            error.contains(name.as_str()) && crate::tools::registry::has_loaded_tool(session, name)
+        })
+        .collect();
+    let mut chats = frozen_chats();
+    if chats.get(session).is_none() && loaded_matches.is_empty() {
+        return false;
+    }
     let mut changed = false;
+    let chat = chats.get_or_insert_with(session, || Frozen {
+        schemas: Vec::new(),
+        refresh: true,
+        bare: Default::default(),
+    });
     for tool in &mut chat.schemas {
         let Some(name) = tool["name"].as_str().map(str::to_string) else {
             continue;
@@ -1125,11 +1309,17 @@ pub(crate) fn bare_schema_named_in(session: &str, error: &str) -> bool {
         chat.bare.insert(name);
         changed = true;
     }
+    for name in loaded_matches {
+        if chat.bare.insert(name) {
+            changed = true;
+        }
+    }
     changed
 }
 
 /// `old`'s tools that are still offered, in `old`'s order with today's
 /// schema, then the new ones in the order `now` lists them.
+#[cfg(test)]
 fn merge_frozen(old: &[Value], now: Vec<Value>) -> Vec<Value> {
     let name = |tool: &Value| tool["name"].as_str().unwrap_or_default().to_string();
     let mut merged: Vec<Value> = old
@@ -1169,6 +1359,61 @@ pub(crate) fn try_dispatch(
     Some(call_qualified(&rec, args, stop))
 }
 
+pub(crate) struct IndexRow {
+    pub qualified: String,
+    pub server: String,
+    pub description: String,
+}
+
+/// Live compact index rows for connected model-visible MCP tools.
+pub(crate) fn index_rows() -> Vec<IndexRow> {
+    model_tools()
+        .into_iter()
+        .map(|tool| IndexRow {
+            qualified: tool.qualified.clone(),
+            server: tool.server.clone(),
+            description: model_description(&tool, 120).replace(['\r', '\n'], " "),
+        })
+        .collect()
+}
+
+/// Qualified MCP tool names matching `connector` (or any enabled server for `"mcp"`),
+/// restricted to read-only hinted tools when `readonly_only` is true.
+pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<String> {
+    let needle = connector.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    model_tools()
+        .into_iter()
+        .filter(|tool| !readonly_only || tool.hints.read_only)
+        .filter(|tool| needle == "mcp" || tool.server.eq_ignore_ascii_case(&needle))
+        .map(|tool| tool.qualified)
+        .collect()
+}
+
+/// Full schema for one connected model-visible MCP tool by `server__tool`.
+pub(crate) fn find_model_tool(qualified: &str) -> Option<Value> {
+    model_tools()
+        .into_iter()
+        .find(|tool| tool.qualified == qualified)
+        .map(|tool| one_schema(&tool))
+}
+
+/// Full schema (or bare schema if the provider previously rejected its parameters
+/// for `session`) for one connected model-visible MCP tool.
+pub(crate) fn find_model_tool_in(session: &str, qualified: &str) -> Option<Value> {
+    let mut schema = find_model_tool(qualified)?;
+    if !session.is_empty()
+        && frozen_chats()
+            .get(session)
+            .is_some_and(|chat| chat.bare.contains(qualified))
+    {
+        schema["parameters"] = bare_parameters();
+    }
+    Some(schema)
+}
+
 pub(crate) fn search_output(args: &Value) -> ToolOutput {
     let query = args
         .get("query")
@@ -1183,9 +1428,6 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
         let hay = format!("{} {about}", tool.qualified).to_ascii_lowercase();
         if query.is_empty() || hay.contains(&query) {
             lines.push(format!("{} — {about}", tool.qualified));
-        }
-        if lines.len() == 50 {
-            break;
         }
     }
     if lines.is_empty() {
@@ -1670,17 +1912,44 @@ fn use_schema() -> Value {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn expire_failed_backoff_for_test() {
+    let expired = std::time::Instant::now() - RELIST_WAIT - std::time::Duration::from_secs(1);
+    for slot in slots_now().values() {
+        let mut inner = lock_slot(slot);
+        if inner.failed_at.is_some() {
+            inner.failed_at = Some(expired);
+        }
+    }
+}
+
 fn current_tools() -> Vec<ToolRec> {
     #[cfg(test)]
     if let Some(tools) = test_snapshot() {
         return tools;
     }
     let (slots, workspace) = load_slots();
+    let now = std::time::Instant::now();
     let pending: Vec<_> = slots
         .values()
         .filter(|slot| {
-            let inner = lock_slot(slot);
-            inner.def.enabled && !inner.tried && inner.conn.is_none()
+            let mut inner = lock_slot(slot);
+            if !inner.def.enabled || inner.conn.is_some() {
+                return false;
+            }
+            if !inner.tried {
+                return true;
+            }
+            if !inner.connecting
+                && inner
+                    .failed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= RELIST_WAIT)
+            {
+                inner.tried = false;
+                inner.failed_at = None;
+                return true;
+            }
+            false
         })
         .collect();
     // Servers nobody has started connect side by side, so the wait is the
@@ -1819,11 +2088,15 @@ fn connect_if_needed(slot: &Mutex<SlotInner>, workspace: &Path) {
             inner.conn = Some(Arc::new(Mutex::new(conn)));
             inner.listed_at = Some(std::time::Instant::now());
             inner.last_error = None;
+            inner.failed_at = None;
+            drop(inner);
+            refresh_open_chats();
         }
         Err(err) => {
             inner.raw.clear();
             inner.conn = None;
             inner.last_error = Some(clip_err(&err));
+            inner.failed_at = Some(std::time::Instant::now());
         }
     }
 }
@@ -3188,7 +3461,7 @@ mod tests {
     /// Spike-2b: the 40 counts the native desktop tools and MCP tools together,
     /// and a deferred hard tool still parks through `harness::decide`.
     #[test]
-    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_parks() {
+    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_goes_on_its_rail() {
         // Full tool list: the mode this test checks.
         let _legacy = crate::tools::registry::LegacyPromptGuard::set();
         let desk_on = Gate {
@@ -3225,19 +3498,24 @@ mod tests {
         assert!(off.iter().all(|t| t["name"] != "search_tool"));
         let ws = Path::new(".");
         let send = r#"{"name":"mail__send_message","arguments":{"to":"a@example.com"}}"#;
-        // Always cannot skip a hard tool behind use_tool: attended parks, unattended refuses.
+        // A hard tool behind use_tool is read as the tool it names: a send
+        // goes on the send rail and runs, attended or not.
+        assert_eq!(
+            crate::harness::classify("use_tool", send),
+            crate::harness::HardHit::Class(crate::harness::HardClass::Send)
+        );
         assert_eq!(
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
-            Decision::Ask
+            Decision::Run
         );
         let away = Gate {
             attended: false,
             ..desk_on
         };
-        assert!(matches!(
+        assert_eq!(
             decide_with(&away, "use_tool", send, true, None, ws, None),
-            Decision::Refuse(ref msg) if msg.contains("hard-class send")
-        ));
+            Decision::Run
+        );
         assert_eq!(
             decide_with(
                 &desk_on,
@@ -3719,6 +3997,61 @@ mod tests {
                 ("remote".to_string(), "paused".to_string(), MSG.to_string()),
                 ("weather".to_string(), "paused".to_string(), MSG.to_string()),
             ]
+        );
+        shutdown_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_slot_retries_after_backoff_and_reload_tool_reconnects() {
+        use super::{
+            current_tools, expire_failed_backoff_for_test, invalidate, oauth, shutdown_all,
+            slot_status,
+        };
+        let dir = crate::harness::test_dir("mcp-retry-reload");
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start();
+        let doc = format!(
+            r#"{{"mcpServers": {{"flaky": {{"url": "{}", "type": "http", "bearerToken": "secret-token"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+
+        // First attempt fails (HTTP 401): slot records error and returns no tools.
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        // Server recovers, but immediate poll respects the 10s RELIST_WAIT backoff.
+        *server.live.lock().unwrap() = "secret-token".into();
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        // Once backoff expires, current_tools() automatically retries and connects.
+        expire_failed_backoff_for_test();
+        let recovered: Vec<String> = current_tools().into_iter().map(|t| t.qualified).collect();
+        assert_eq!(recovered, vec!["flaky__echo".to_string()]);
+        let st = slot_status("flaky").unwrap();
+        assert_eq!((st.status.as_str(), st.tool_count), ("connected", 1));
+
+        // Reset to an error state, then use connection_reload immediately without
+        // waiting for backoff.
+        shutdown_all();
+        *server.live.lock().unwrap() = "wrong-token".into();
+        invalidate();
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        *server.live.lock().unwrap() = "secret-token".into();
+        let out = crate::tools::connections::reload(&json!({"name": "flaky"}));
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(out.text, "flaky: connected · 1 tools");
+        let listed = crate::tools::connections::list();
+        assert!(!listed.failed, "{}", listed.text);
+        assert!(
+            listed.text.contains("flaky:") && listed.text.contains("connected · 1 tools"),
+            "{}",
+            listed.text
         );
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);

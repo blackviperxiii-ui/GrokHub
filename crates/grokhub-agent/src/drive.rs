@@ -242,6 +242,236 @@ If {product} has no way to do it, mark it cancelled, say so once in plain words 
 /// more step to do it or say it isn't done.
 pub const UNBACKED_DONE_NOTE: &str = "You said this is done, but no tool ran this turn to make or check the change. Do it now and check the result with a tool, or say plainly that it isn't done and why.";
 
+/// Status line when a reply repeats an unbacked announcement after already
+/// being reminded once.
+pub const UNBACKED_ANNOUNCED_LINE: &str =
+    "Nothing ran this turn: no tool was called to do what was announced.";
+
+/// Cabin note when a tool fails and the model immediately asks the user a
+/// question instead of retrying or using another tool.
+pub const HANDBACK_NOTE: &str =
+    "A tool failed. Retry it, use another tool, or use what the card and chat already show. Don't ask the user for what you can get.";
+
+/// Present-progressive verbs that announce an action currently being started
+/// when paired with no tool call in that same model step.
+const PRESENT_ACTION_VERBS: &[(&str, &str)] = &[
+    ("rerunning", "rerun it"),
+    ("re-running", "rerun it"),
+    ("running", "run it"),
+    ("scanning", "scan it"),
+    ("checking", "check it"),
+    ("moving", "move it"),
+    ("deleting", "delete it"),
+    ("fixing", "fix it"),
+    ("trying", "try again"),
+    ("retrying", "retry it"),
+    ("reloading", "reload it"),
+    ("searching", "search for it"),
+    ("looking", "look into it"),
+];
+
+/// Action verbs following `"let me"`, `"i'll"`, `"i will"`, `"i'm going to"`,
+/// or `"on it"`.
+const INTENT_ACTION_VERBS: &[(&str, &str)] = &[
+    ("rerun", "rerun it"),
+    ("re-run", "rerun it"),
+    ("rescan", "rescan it"),
+    ("run", "run it"),
+    ("scan", "scan it"),
+    ("check", "check it"),
+    ("move", "move it"),
+    ("delete", "delete it"),
+    ("fix", "fix it"),
+    ("try", "try again"),
+    ("retry", "retry it"),
+    ("reload", "reload it"),
+    ("read", "read it"),
+    ("look", "look into it"),
+    ("search", "search for it"),
+    ("test", "test it"),
+    ("inspect", "inspect it"),
+    ("open", "open it"),
+    ("fetch", "fetch it"),
+    ("get", "get it"),
+    ("list", "list it"),
+    ("find", "find it"),
+    ("do", "do it"),
+];
+
+const NON_ANNOUNCEMENT_PREV: &[&str] = &[
+    "was", "were", "been", "being", "without", "instead", "after", "before", "if", "whether",
+    "unless", "would", "finished", "done", "stopped",
+];
+
+const GERUND_LINKING: &[&str] = &[
+    "is", "are", "was", "were", "can", "cannot", "takes", "helps",
+];
+
+const ACK_PREFIXES: &[&str] = &[
+    "fair",
+    "ok",
+    "okay",
+    "sure",
+    "alright",
+    "yes",
+    "yep",
+    "right",
+    "understood",
+];
+
+fn has_negator(words: &[&str], at: usize) -> bool {
+    words[..at]
+        .iter()
+        .any(|w| NEGATORS.contains(w) || w.ends_with("n't") || NON_ANNOUNCEMENT_PREV.contains(w))
+}
+
+fn match_announced_clause(clause: &str) -> Option<&'static str> {
+    let words = words_of(clause);
+    if words.is_empty() {
+        return None;
+    }
+    let has_timing = words.iter().any(|w| matches!(*w, "now" | "again"));
+
+    for (at, word) in words.iter().enumerate() {
+        if has_negator(&words, at) {
+            continue;
+        }
+        if let Some((_, phrase)) = PRESENT_ACTION_VERBS.iter().find(|(v, _)| v == word) {
+            let first_person = at > 0
+                && (matches!(words[at - 1], "i'm" | "im" | "we're")
+                    || (at >= 2
+                        && matches!(words[at - 1], "just" | "now" | "currently")
+                        && matches!(words[at - 2], "i'm" | "im" | "we're" | "am" | "are"))
+                    || (at >= 2
+                        && matches!((words[at - 2], words[at - 1]), ("i", "am") | ("we", "are"))));
+            let fragment_start = (at == 0 || (at == 1 && ACK_PREFIXES.contains(&words[0])))
+                && !words[at + 1..]
+                    .iter()
+                    .any(|tail| GERUND_LINKING.contains(tail));
+            if first_person || fragment_start || has_timing {
+                return Some(*phrase);
+            }
+        }
+    }
+
+    // `"let me <verb>"`, `"i'll <verb>"`, `"i will <verb>"`, `"i'm going to <verb>"`, `"on it ..."`
+    for at in 0..words.len() {
+        if has_negator(&words, at) {
+            continue;
+        }
+        let rest_start = if words[at..].starts_with(&["i'm", "going", "to"])
+            || words[at..].starts_with(&["im", "going", "to"])
+            || words[at..].starts_with(&["we're", "going", "to"])
+        {
+            Some(at + 3)
+        } else if words[at..].starts_with(&["let", "me"])
+            || words[at..].starts_with(&["i", "will"])
+            || words[at..].starts_with(&["we", "will"])
+            || words[at..].starts_with(&["on", "it"])
+        {
+            Some(at + 2)
+        } else if matches!(words[at], "i'll" | "we'll") {
+            Some(at + 1)
+        } else {
+            None
+        };
+        let Some(next) = rest_start else {
+            continue;
+        };
+        if words[at..].starts_with(&["on", "it"]) && (next == words.len() || has_timing) {
+            return Some("handle it");
+        }
+        if let Some(verb) = words.get(next) {
+            if let Some((_, phrase)) = INTENT_ACTION_VERBS.iter().find(|(v, _)| v == verb) {
+                return Some(*phrase);
+            }
+        }
+        if has_timing && words.get(next).is_some() {
+            return Some("do that");
+        }
+    }
+    None
+}
+
+/// Catches present-progressive or near-future action announcements (`"Rerunning
+/// the scan now"`, `"Let me run it again"`, `"I'll rescan"`) when no tool ran
+/// in that step (`ran_this_step == false`). Past tense (`"I reran it"`) and
+/// statements backed by a tool call return `None`.
+pub fn announced_not_done(reply: &str, ran_this_step: bool) -> Option<&'static str> {
+    if ran_this_step || reply.trim().is_empty() || grokhub_core::recap::split_recap(reply).is_some()
+    {
+        return None;
+    }
+    let text = reply
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .replace(" - ", " — ");
+    for sentence in sentences(&text) {
+        let bare = sentence.trim_end_matches(['*', '_', ')', '"', '\'', '`']);
+        let clauses: Vec<&str> = bare.split([',', ';', ':', '—', '–']).collect();
+        let said = if bare.ends_with('?') {
+            clauses
+                .iter()
+                .position(|clause| asks(clause))
+                .unwrap_or(clauses.len().saturating_sub(1))
+        } else {
+            clauses.len()
+        };
+        for clause in &clauses[..said] {
+            if let Some(phrase) = match_announced_clause(clause) {
+                return Some(phrase);
+            }
+        }
+    }
+    None
+}
+
+/// True when the reply ends with or poses a question asking the user to supply
+/// files/info after a failed tool call (`"Which files do you mean?"`).
+pub fn is_handback_question(reply: &str) -> bool {
+    let text = reply
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .replace(" - ", " — ");
+    sentences(&text).into_iter().any(|sentence| {
+        let bare = sentence.trim_end_matches(['*', '_', ')', '"', '\'', '`']);
+        bare.ends_with('?')
+            && bare
+                .split([',', ';', ':', '—', '–'])
+                .any(|clause| asks(clause.trim()))
+    })
+}
+
+/// Literal hand-back phrases after a missed `tool_search` / `search_tool` naming
+/// a configured MCP server.
+pub fn asks_for_manual_mcp_action(reply: &str) -> bool {
+    let text = reply.to_lowercase().replace('\u{2019}', "'");
+    [
+        "paste the",
+        "start a fresh chat",
+        "start a new chat",
+        "toggle the connector",
+        "reconnect it",
+        "restart the app",
+        "sign in again",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+/// True when the user pushes back on an incomplete/non-responsive reply.
+pub fn is_pushback(text: &str) -> bool {
+    let low = text.to_lowercase().replace('\u{2019}', "'");
+    [
+        "you gave me the card",
+        "you still aren't",
+        "that's not it",
+        "still not done",
+    ]
+    .iter()
+    .any(|phrase| low.contains(phrase))
+}
+
 /// The line a change request's reply gets when it claims the work is done
 /// but no tool ran this run: nothing backs the claim, so the turn says so.
 pub fn unbacked_done(reply: &str, evidence: usize) -> Option<&'static str> {
@@ -374,6 +604,7 @@ mod tests {
             id: id.into(),
             content: format!("check {id}"),
             status: status.into(),
+            ..TodoItem::default()
         }
     }
 
@@ -416,6 +647,7 @@ mod tests {
             id: "old".into(),
             content: "firewall".into(),
             status: "completed".into(),
+            ..TodoItem::default()
         };
         assert_eq!(
             Drive::new(&[item("old", "completed")]).check(&[reused], 0),
@@ -615,5 +847,89 @@ mod tests {
         assert!(is_session_tool("exit_plan_mode"));
         assert!(!is_session_tool("shell"));
         assert!(!is_session_tool("read_file"));
+    }
+
+    #[test]
+    fn announced_not_done_catches_unbacked_present_and_future_actions_and_skips_ran_or_past() {
+        assert!(announced_not_done("Fair. Rerunning the scan now.", false).is_some());
+        assert_eq!(
+            announced_not_done("Fair. Rerunning the scan now.", true),
+            None
+        );
+        assert_eq!(
+            announced_not_done("I reran it and found nothing.", false),
+            None
+        );
+        for reply in [
+            "Rerunning the scan now.",
+            "Let me run it again.",
+            "I'll rescan Downloads.",
+            "I'm going to check the logs now.",
+            "I'm scanning Downloads again.",
+            "On it now.",
+            "Checking the folder now, want me to clean it?",
+            "Fair. Trying a different command.",
+        ] {
+            assert!(
+                announced_not_done(reply, false).is_some(),
+                "expected match for: {reply}"
+            );
+            assert_eq!(
+                announced_not_done(reply, true),
+                None,
+                "ran_this_step=true must clear: {reply}"
+            );
+        }
+        for safe in [
+            "Which files do you mean?",
+            "Found 2 files: OldAppSetup.exe (120 MB) and ToolInstaller.msi (47 MB).",
+            "I ran the scan earlier and it failed.",
+            "I couldn't run it because access was denied.",
+            "I'm not running that right now.",
+            "Running tests is slow on cold cache.",
+            "Want me to rerun the scan?",
+        ] {
+            assert_eq!(
+                announced_not_done(safe, false),
+                None,
+                "expected None for: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn handback_and_pushback_helpers_match_expected_phrases() {
+        assert!(is_handback_question("Which files do you mean?"));
+        assert!(is_handback_question(
+            "The command failed. Could you paste the output?"
+        ));
+        assert!(!is_handback_question("Cleaned both installers."));
+
+        for phrase in [
+            "Please paste the card text.",
+            "Try to start a fresh chat and run again.",
+            "Please start a new chat for this.",
+            "You can toggle the connector in Settings.",
+            "Please reconnect it and retry.",
+            "You may need to restart the app.",
+            "Could you sign in again first?",
+            "Paste the card text, or start a fresh chat or toggle the connector.",
+        ] {
+            assert!(
+                asks_for_manual_mcp_action(phrase),
+                "expected manual MCP handback: {phrase}"
+            );
+        }
+        assert!(!asks_for_manual_mcp_action("Loaded 3 Notion tools."));
+
+        for p in [
+            "you gave me the card already",
+            "and you still aren't doing it",
+            "That\u{2019}s not it — check Downloads",
+            "still not done!",
+        ] {
+            assert!(is_pushback(p), "expected pushback: {p}");
+        }
+        assert!(!is_pushback("Looks good, thanks!"));
     }
 }

@@ -180,6 +180,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Accept as done (`set_mission_done`) stays on the computer; the layout
     // is only which tiles show, so a paired phone may edit it.
     "get_home",
+    "get_home_layout",
+    "get_home_slot",
     "get_mission",
     // Goals are the player's own list; a paired phone may add and move them.
     "get_goals",
@@ -1579,6 +1581,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "revoke_ai_premium",
+            "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
         }
@@ -1629,7 +1632,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 107] = [
+        const REVIEWED: [&str; 109] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1657,6 +1660,8 @@ mod tests {
             "get_feed_prompt",
             "get_goals",
             "get_home",
+            "get_home_layout",
+            "get_home_slot",
             "get_imagine",
             "get_memory",
             "get_memory_files",
@@ -1855,6 +1860,8 @@ mod tests {
     fn the_web_reads_home_and_objectives_but_never_accepts_a_mission() {
         for name in [
             "get_home",
+            "get_home_layout",
+            "get_home_slot",
             "get_mission",
             "get_goals",
             "goal_act",

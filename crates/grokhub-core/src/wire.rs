@@ -172,6 +172,18 @@ pub struct CompactDetail {
     pub dropped_message_count: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoWire {
+    pub id: String,
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpEvent {
     Ready {
@@ -181,6 +193,8 @@ pub enum AcpEvent {
     Text(String),
     Tool(ToolCard),
     Plan(String),
+    /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
+    Todos(Vec<TodoWire>),
     /// A findings card body (`grokhub_core::findings`), shown after the reply.
     Findings(String),
     /// A panel spec (`grokhub_core::panel_spec`), checked and whole, from the
@@ -224,6 +238,13 @@ pub enum AcpEvent {
     Unverified {
         paths: Vec<String>,
         replaced_text: Option<String>,
+    },
+    /// Undo-send hold on call `id`: holding, sent, undone or stopped.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
     },
     Done {
         stop_reason: String,

@@ -428,7 +428,11 @@ pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
     let mut rows: Vec<MemoryRow> = loaded
         .nodes
         .iter()
-        .filter(|n| n.node_type.is_user_model() && !superseded.contains(&n.id))
+        .filter(|n| {
+            n.node_type.is_user_model()
+                && !superseded.contains(&n.id)
+                && !super::is_profile_excluded_source(&n.source)
+        })
         .map(|n| {
             let mut beside = Vec::new();
             for edge in edges.iter().filter(|e| {

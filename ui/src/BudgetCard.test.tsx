@@ -45,27 +45,19 @@ describe("BudgetCard", () => {
     expect(screen.queryByRole("button", { name: "Keep going" })).toBeNull();
   });
 
-  it("Change cap opens Settings, and the nudge's Details show in place", async () => {
+  it("does not emit Change cap cards and renders upgrade nudge Details in place", async () => {
     const open = vi.fn();
-    spend.budgetCard.mockResolvedValueOnce({
-      ...ASK,
-      key: "eighty",
-      title: "You've used 80% of this week's usage.",
-      primary: "OK",
-      secondary: "Change cap",
-    });
+    spend.budgetCard.mockResolvedValueOnce(null);
     const { unmount } = render(<BudgetCard busy={false} onOpenSettings={open} />);
-    spend.answerBudgetCard.mockResolvedValue({ status: "", openAiModels: true, details: null });
-    await userEvent.click(await screen.findByRole("button", { name: "Change cap" }));
-    await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
-    expect(spend.answerBudgetCard).toHaveBeenCalledWith("eighty", false);
+    await waitFor(() => expect(spend.budgetCard).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: "Change cap" })).toBeNull();
     unmount();
 
     spend.budgetCard.mockResolvedValueOnce({
-      ...ASK,
       key: "nudge",
       eyebrow: "Your plan",
       title: "A bigger Grok plan includes more capacity. Want details?",
+      note: "Nothing opens until you click.",
       primary: "Details",
       secondary: "Not now",
     });
@@ -83,6 +75,6 @@ describe("BudgetCard", () => {
       await userEvent.click(screen.getByRole("button", { name: "Close" }));
     });
     expect(screen.queryByRole("note")).toBeNull();
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
   });
 });

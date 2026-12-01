@@ -70,6 +70,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/grokhub-core/src/http.rs", 1, "agent factory (LU-12, ureq 3): no guard of its own; each caller below runs its guard first, and public_only dials public_only_resolve (refuses all while on)"),
     // Model providers.
     ("crates/grokhub-agent/src/client.rs", 1, "XaiClient::once: egress guard (api.x.ai); a refusal is Protocol, never retried"),
+    ("crates/grokhub-agent/src/providers/grok_cli_proxy.rs", 1, "GrokCliProxyClient::try_stream: offline::check_url + guard_egress before calling cli-chat-proxy.grok.com"),
     ("crates/grokhub-agent/src/ws_mode.rs", 2, "WsPool::turn (TCP connect, then the WebSocket upgrade): XaiClient::over_socket runs the egress guard (api.x.ai) first; a refusal is Protocol, never retried"),
     ("crates/grokhub-agent/src/route/providers.rs", 1, "providers you added: guard_provider / provider_or_park"),
     // Model registry, probes, connectivity.
@@ -138,6 +139,9 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/grokhub-core/src/companion/wardrobe.rs", 1, "tool-title mood word list"),
     ("crates/grokhub-agent/src/routine_draft.rs", 1, "saved-step tool label list (web_fetch is \"fetch\")"),
     ("crates/grokhub-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),
+    ("crates/grokhub-agent/src/drive.rs", 1, "tool label word list (\"fetch\" for fetch_page)"),
+    ("crates/grokhub-agent/src/harness/rails.rs", 1, "fetcher command word list (`\"fetch\"` in FETCHERS)"),
+    ("crates/grokhub-agent/src/route/intent.rs", 2, "intent keyword word list (`\"fetch\"` and `\"pull\"`)"),
     ("src-tauri/src/sessions_board.rs", 1, "Sessions board PR link parser: the /pull/ segment of a github.com URL in transcript text"),
 ];
 

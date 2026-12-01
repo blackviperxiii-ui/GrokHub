@@ -8,6 +8,7 @@ import {
   setApiKey,
   setAutostart,
   setDockPanels,
+  setGrokCliProxy,
   setNotifications,
   setSummonHotkey,
   type Capabilities,
@@ -425,7 +426,19 @@ export function Settings({
           // Every desktop has a tray; phones have no file picker.
           canPick={caps.tray}
         />
-        {caps.grokSignIn && <GrokSignIn signedIn={loaded.signedIn} planNote={loaded.planNote} onChange={setSettings} />}
+        {caps.grokSignIn && (
+          <GrokSignIn
+            signedIn={loaded.signedIn}
+            planNote={loaded.planNote}
+            billingNote={loaded.billingNote}
+            grokCliProxy={loaded.grokCliProxy}
+            grokCliProxyPaused={loaded.grokCliProxyPaused}
+            onToggleCliProxy={(on) => {
+              void setGrokCliProxy(on).then(setSettings, () => {});
+            }}
+            onChange={setSettings}
+          />
+        )}
         <PriorityServiceTier />
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>

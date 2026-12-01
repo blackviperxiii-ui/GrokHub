@@ -457,3 +457,53 @@ fn a_branch_or_file_name_that_only_looks_like_a_key_prefix_is_still_remembered()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn push_guard_blocks_git_exe_two_word_flags_and_project_fence_bypasses() {
+    let dir = temp_dir("push-bypass");
+    let main_repo = Repo {
+        ship: CodeShip::default(),
+        current_branch: Some("main".into()),
+        default_branch: Some("main".into()),
+        host: Some(Host::GitHub),
+    };
+    for cmd in [
+        "git.exe push --force",
+        "git.exe push origin main --force",
+        "git --work-tree . push --force",
+        "git --git-dir .git push origin feature/x --force",
+        "git --namespace ns push --force",
+    ] {
+        assert_eq!(
+            judge(cmd, ROOT, HOME, &[], &main_repo),
+            blocked(cmd, FORCE_PUSH),
+            "{cmd}"
+        );
+    }
+    for cmd in [
+        "git.exe push",
+        "git --work-tree . push origin main",
+        "git --git-dir .git push",
+    ] {
+        assert!(
+            matches!(
+                judge(cmd, ROOT, HOME, &[], &main_repo),
+                Verdict::Blocked { .. }
+            ),
+            "expected main push blocked: {cmd}"
+        );
+    }
+    assert!(approve(&dir, &dir, "git.exe push --force", CodeShip::default()).is_err());
+    for cmd in [
+        "cat</etc/passwd",
+        "cat ${HOME}/secrets",
+        r"type %USERPROFILE%\secrets",
+    ] {
+        let v = judge(cmd, ROOT, HOME, &[], &main_repo);
+        assert!(
+            matches!(v, Verdict::Blocked { .. }),
+            "expected OUTSIDE/forbidden block for {cmd}, got {v:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

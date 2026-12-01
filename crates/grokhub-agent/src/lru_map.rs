@@ -81,6 +81,10 @@ impl<V> LruMap<V> {
         self.entries.remove(key).map(|(_, v)| v)
     }
 
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.values_mut().map(|(_, v)| v)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

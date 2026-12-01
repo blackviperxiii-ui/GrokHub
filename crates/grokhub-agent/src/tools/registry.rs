@@ -82,6 +82,37 @@ fn loaded_by_session() -> &'static Mutex<BTreeMap<String, Vec<String>>> {
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+const RECENT_CAP: usize = 16;
+
+fn recent_by_session() -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<Vec<String>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<Vec<String>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record a dispatched tool for this session so the 40-tool ranker keeps active tools warm.
+pub(crate) fn note_tool_used(session: &str, name: &str) {
+    if session.is_empty() || name.is_empty() {
+        return;
+    }
+    let mut map = recent_by_session();
+    let list = map.get_or_insert_with(session, Vec::new);
+    list.retain(|existing| existing != name);
+    list.insert(0, name.to_string());
+    list.truncate(RECENT_CAP);
+}
+
+/// Recently used tool names for `session` (most recent first).
+pub(crate) fn recent_tools(session: &str) -> Vec<String> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    recent_by_session()
+        .get(session)
+        .cloned()
+        .unwrap_or_default()
+}
+
 pub fn config_path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join(CONFIG_NAME)
 }
@@ -116,6 +147,7 @@ pub fn bind_session(session: &str) {
 pub fn begin_turn(session: &str) {
     bind_session(session);
     crate::mcp::begin_turn(session);
+    turn_indexes_by_session().remove(session);
     loaded_by_session()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -125,6 +157,30 @@ pub fn begin_turn(session: &str) {
 
 fn current_session() -> Option<String> {
     SESSION.with(|cell| cell.borrow().clone())
+}
+
+#[derive(Clone)]
+struct FrozenTurnIndex {
+    gate_key: (bool, bool, bool, crate::gate::PermMode),
+    index: String,
+}
+
+fn gate_key(gate: &Gate) -> (bool, bool, bool, crate::gate::PermMode) {
+    (
+        gate.readonly_session,
+        gate.desktop,
+        gate.attended,
+        gate.mode,
+    )
+}
+
+/// Deferred index frozen per turn so a mid-turn MCP connect never rewrites
+/// `stable`'s `tool_search` description (preserving prompt-cache prefix).
+fn turn_indexes_by_session(
+) -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<FrozenTurnIndex>> {
+    static MAP: Mutex<crate::lru_map::LruMap<FrozenTurnIndex>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The deferred index each chat was last offered. Keyed by chat, not by
@@ -165,6 +221,10 @@ fn loaded_names(session: &str) -> Vec<String> {
         .get(session)
         .cloned()
         .unwrap_or_default()
+}
+
+pub(crate) fn has_loaded_tool(session: &str, name: &str) -> bool {
+    !session.is_empty() && loaded_names(session).iter().any(|n| n == name)
 }
 
 fn remember_loaded(session: &str, name: &str) {
@@ -247,6 +307,42 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+const INTENT_MCP_CAP: usize = 12;
+
+/// Pre-load matching connected MCP tools into the session volatile tail when the ask
+/// or active card names a connector. Read-only sessions load only read-only hinted MCP tools.
+pub fn ensure_intent_tools(
+    session: &str,
+    text: &str,
+    card_connector: Option<&str>,
+    readonly: bool,
+) {
+    if session.is_empty() {
+        return;
+    }
+    let connected = crate::mcp::connected_service_names();
+    let intent = crate::route::read_intent(
+        text,
+        &crate::route::IntentCtx {
+            connected_services: &connected,
+            board_connector: card_connector,
+        },
+    );
+    let mut loaded = 0usize;
+    for conn in [intent.named_connector(), card_connector]
+        .into_iter()
+        .flatten()
+    {
+        for name in crate::mcp::matching_tool_names(conn, readonly) {
+            if loaded >= INTENT_MCP_CAP {
+                return;
+            }
+            remember_loaded(session, &name);
+            loaded += 1;
+        }
+    }
+}
+
 /// Append every demoted tool to the chat's tail, once, in [`TALK_DEMOTED`] order.
 fn upgrade_talk(session: &str) {
     if talk::mark_upgraded(session) {
@@ -285,14 +381,39 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     if !gate.readonly_session {
         stable.extend(crate::agent_message::schema());
     }
-    let selfs = if gate.readonly_session {
-        Vec::new()
+    let selfs: Vec<SelfRow> = if gate.readonly_session {
+        self_rows()
+            .into_iter()
+            .filter(|r| matches!(r.name.as_str(), "connection_list" | "connection_reload"))
+            .collect()
     } else {
         self_rows()
     };
-    // Self-manage reads (`*_list`) stay eager; its writes are deferred like the rest.
+    // Self-manage reads (`*_list`, `connection_reload`) stay eager; its writes stay deferred.
     stable.extend(selfs.iter().filter(|r| r.read).map(|r| r.schema.clone()));
-    let index = index_lines(&rows, &selfs, &indexed);
+    let gk = gate_key(gate);
+    let frozen = (!session.is_empty()).then(|| {
+        turn_indexes_by_session()
+            .get(&session)
+            .filter(|entry| entry.gate_key == gk)
+            .map(|entry| entry.index.clone())
+    });
+    let index = match frozen.flatten() {
+        Some(existing) => existing,
+        None => {
+            let built = index_lines(&rows, &selfs, &indexed, &crate::mcp::index_rows());
+            if !session.is_empty() {
+                turn_indexes_by_session().insert(
+                    &session,
+                    FrozenTurnIndex {
+                        gate_key: gk,
+                        index: built.clone(),
+                    },
+                );
+            }
+            built
+        }
+    };
     remember_index(&index);
     stable.push(tool_search_schema(&index));
     stable.push(load_tool_schema_schema(&index));
@@ -313,16 +434,11 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
                         .then(|| crate::self_manage::work::schema(name))
                         .flatten()
                 })
+                // Loaded MCP schemas join volatile on both read-only and write
+                // turns; gate::permission enforces read_only vs destructive.
+                .or_else(|| crate::mcp::find_model_tool_in(&session, name))
         })
         .collect();
-    if !gate.readonly_session {
-        let native = if gate.desktop {
-            desktop::schemas().len()
-        } else {
-            0
-        };
-        stable.extend(crate::mcp::chat_schema_tools(&session, native));
-    }
     Offer { stable, volatile }
 }
 
@@ -408,7 +524,25 @@ fn self_rows() -> Vec<SelfRow> {
 /// One `name — blurb` or `name — blurb [toolset]` line per deferred tool the gate
 /// shows, sorted by name so the index (and the stable prefix it sits in) is
 /// byte-identical from build to build.
-fn index_lines(rows: &[&ToolDef], selfs: &[SelfRow], indexed: &dyn Fn(&ToolDef) -> bool) -> String {
+fn mcp_index_line(row: &crate::mcp::IndexRow) -> String {
+    format!(
+        "{} — {} [mcp:{}]",
+        row.qualified, row.description, row.server
+    )
+}
+
+fn is_mcp_index_line(line: &str) -> bool {
+    line.rsplit_once('[')
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .is_some_and(|tag| tag.starts_with("mcp:"))
+}
+
+fn index_lines(
+    rows: &[&ToolDef],
+    selfs: &[SelfRow],
+    indexed: &dyn Fn(&ToolDef) -> bool,
+    mcp_rows: &[crate::mcp::IndexRow],
+) -> String {
     let native = rows
         .iter()
         .filter(|def| indexed(def))
@@ -417,8 +551,23 @@ fn index_lines(rows: &[&ToolDef], selfs: &[SelfRow], indexed: &dyn Fn(&ToolDef) 
         .iter()
         .filter(|r| !r.read)
         .map(|r| index_line(&r.name, &r.blurb));
-    let mut lines: Vec<String> = native.chain(own).collect();
+    let mcp = mcp_rows.iter().map(mcp_index_line);
+    let mut lines: Vec<String> = native.chain(own).chain(mcp).collect();
     lines.sort();
+    lines.join("\n")
+}
+
+/// Merge live connected MCP tools with the current chat's non-MCP index lines
+/// so `connection_reload` makes newly connected MCP servers searchable mid-turn.
+fn live_merged_index(frozen: &str) -> String {
+    let mut lines: Vec<String> = frozen
+        .lines()
+        .filter(|line| !line.is_empty() && !is_mcp_index_line(line))
+        .map(str::to_string)
+        .chain(crate::mcp::index_rows().iter().map(mcp_index_line))
+        .collect();
+    lines.sort();
+    lines.dedup();
     lines.join("\n")
 }
 
@@ -505,7 +654,7 @@ fn load_tool_schema_schema(index: &str) -> Value {
     })
 }
 
-/// Search the deferred index the chat was last offered. Empty query lists rare toolsets.
+/// Search the deferred index the chat was last offered, merged with live MCP tools.
 pub fn run_tool_search(args: &Value) -> ToolOutput {
     let query = args
         .get("query")
@@ -517,7 +666,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(20)
-        .clamp(1, 50) as usize;
+        .clamp(1, 200) as usize;
     let cfg = settings(&crate::perm::config_dir());
     if !cfg.enabled {
         return ToolOutput::err(
@@ -543,24 +692,43 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         };
         let rows = offered_defs(&gate);
         let selfs = self_rows();
-        index = index_lines(&rows, &selfs, &indexed);
+        index = index_lines(&rows, &selfs, &indexed, &crate::mcp::index_rows());
         remember_index(&index);
     }
+    let live_index = live_merged_index(&index);
     if query.is_empty() {
         return ToolOutput::ok(format!(
             "Rare toolsets: {}. Pass a query (toolset or keyword), then {LOAD_TOOL_SCHEMA} with a name.",
-            toolset_summary(&index)
+            toolset_summary(&live_index)
         ));
     }
-    let mut hits: Vec<&str> = index
+    let mut hits: Vec<&str> = live_index
         .lines()
         .filter(|line| line.to_ascii_lowercase().contains(&query))
         .collect();
     hits.truncate(limit);
     if hits.is_empty() {
+        let statuses = crate::mcp::all_slot_statuses();
+        let mcp_note = if statuses.is_empty() {
+            "Connected MCP servers: none.".to_string()
+        } else {
+            let parts: Vec<String> = statuses
+                .iter()
+                .map(|s| {
+                    if s.status == "connected" {
+                        format!("{} ({}, {} tools)", s.name, s.status, s.tool_count)
+                    } else if s.last_error.is_empty() {
+                        format!("{} ({})", s.name, s.status)
+                    } else {
+                        format!("{} ({}: {})", s.name, s.status, s.last_error)
+                    }
+                })
+                .collect();
+            format!("Connected MCP servers: {}.", parts.join("; "))
+        };
         ToolOutput::ok(format!(
-            "No deferred tools matched `{query}`. Rare toolsets: {}.",
-            toolset_summary(&index)
+            "No deferred tools matched `{query}`. Rare toolsets: {}. {mcp_note}",
+            toolset_summary(&live_index)
         ))
     } else {
         ToolOutput::ok(hits.join("\n"))
@@ -591,6 +759,9 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
             Some(row) => finish_load(name, row.schema),
             None => ToolOutput::err(format!("unknown tool `{name}`")),
         };
+    }
+    if let Some(schema) = crate::mcp::find_model_tool(name) {
+        return finish_load(name, schema);
     }
     let Some(def) = find_def(name) else {
         return ToolOutput::err(format!("unknown tool `{name}`"));
@@ -843,9 +1014,10 @@ mod tests {
     /// Schema byte budget per profile with deferred tools + tool_search on.
     /// Order 979 measured chat/agent 12_726, plan/ask 8_376, background 8_683
     /// (prior lean eager ~12_030 before the tool_search bridge). Order 0.14
-    /// adds the deferred `lsp` index line (+89 bytes in the tool_search index,
-    /// measuring chat/agent 12_880, plan/ask 8_530). To raise a budget, rerun
-    /// this test and name the delta in the PR.
+    /// added deferred `lsp` (+89 bytes -> 12_880 / 8_530). Order 0.00094
+    /// adds eager read-only `connection_reload` (+322 bytes -> chat/agent
+    /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
+    /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -855,20 +1027,20 @@ mod tests {
                 "chat",
                 profile(PermMode::Ask, false, true),
                 full.clone(),
-                12_950,
+                13_350,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                12_950,
+                13_350,
             ),
-            ("plan/ask", profile(PermMode::Ask, true, true), full, 8_600),
+            ("plan/ask", profile(PermMode::Ask, true, true), full, 9_200),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                8_900,
+                9_300,
             ),
         ];
         for (label, gate, set, budget) in cases {
@@ -1007,6 +1179,7 @@ mod tests {
                 "spawn_subagent",
                 "skill_list",
                 "connection_list",
+                "connection_reload",
                 "automation_list",
                 "know_me_tags",
                 TOOL_SEARCH,
@@ -1160,5 +1333,213 @@ mod tests {
             let text = serde_json::to_string(&stable_schemas(&gate, ON)).unwrap();
             assert!(!text.contains("\"work_"), "{text}");
         }
+    }
+
+    #[test]
+    fn connected_mcp_found_by_tool_search_in_read_only_turn() {
+        let dir = crate::harness::test_dir("registry-ro-mcp");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "search",
+            "Search Notion pages and databases",
+            true,
+        )]);
+        let plan = profile(PermMode::Ask, true, true);
+        begin_turn("conv-ro-mcp");
+        let stable = stable_schemas(&plan, ON);
+        let stable_names = names(&stable);
+        assert!(stable_names.contains(&TOOL_SEARCH));
+        assert!(stable_names.contains(&LOAD_TOOL_SCHEMA));
+        assert!(stable_names.contains(&"connection_list"));
+        assert!(stable_names.contains(&"connection_reload"));
+        assert!(
+            !stable_names.contains(&"notion__search"),
+            "MCP tools stay deferred until loaded"
+        );
+        let found = run_tool_search(&json!({"query": "notion"}));
+        assert!(!found.failed, "{}", found.text);
+        assert!(found.text.contains("notion__search"), "{}", found.text);
+        assert!(found.text.contains("[mcp:notion]"), "{}", found.text);
+        let loaded = run_load_tool_schema(&json!({"name": "notion__search"}));
+        assert!(!loaded.failed, "{}", loaded.text);
+        assert!(names(&volatile_schemas(&plan, ON)).contains(&"notion__search"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn connected_mcp_found_after_reconnect_in_same_session() {
+        let dir = crate::harness::test_dir("registry-midturn-reconnect");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let gate = chat(false, false);
+        let _empty = crate::mcp::install_test_tools(&[]);
+        begin_turn("conv-midturn-reconnect");
+        let stable_before = serde_json::to_string(&stable_schemas(&gate, ON)).unwrap();
+        let miss = run_tool_search(&json!({"query": "notion"}));
+        assert!(!miss.failed, "{}", miss.text);
+        assert!(
+            miss.text.contains("Connected MCP servers: none."),
+            "{}",
+            miss.text
+        );
+        drop(_empty);
+
+        // Server finishes connecting / reloading mid-turn (without begin_turn).
+        let _live = crate::mcp::install_test_tools(&[(
+            "notion",
+            "fetch",
+            "Fetch a Notion page by id",
+            true,
+        )]);
+        let stable_mid = serde_json::to_string(&stable_schemas(&gate, ON)).unwrap();
+        assert_eq!(
+            stable_before, stable_mid,
+            "mid-turn reconnect must keep stable prompt prefix byte-identical"
+        );
+        let found = run_tool_search(&json!({"query": "notion"}));
+        assert!(!found.failed, "{}", found.text);
+        assert!(found.text.contains("notion__fetch"), "{}", found.text);
+        let loaded = run_load_tool_schema(&json!({"name": "notion__fetch"}));
+        assert!(!loaded.failed, "{}", loaded.text);
+        assert!(names(&volatile_schemas(&gate, ON)).contains(&"notion__fetch"));
+
+        // Next turn picks it up in the turn's frozen index.
+        begin_turn("conv-midturn-reconnect");
+        let next_index = index_of(&stable_schemas(&gate, ON));
+        assert!(next_index.contains("notion__fetch"), "{next_index}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mcp_index_has_no_fifty_row_blind_spot() {
+        let dir = crate::harness::test_dir("registry-no-50-cap");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let owned: Vec<(String, String)> = (0..60)
+            .map(|i| {
+                if i == 54 {
+                    (
+                        format!("tool_{i:02}_needle"),
+                        "Locate the needle page in workspace".to_string(),
+                    )
+                } else {
+                    (format!("tool_{i:02}"), "Generic bulk operation".to_string())
+                }
+            })
+            .collect();
+        let rows: Vec<(&str, &str, &str, bool)> = owned
+            .iter()
+            .map(|(n, d)| ("bulk", n.as_str(), d.as_str(), true))
+            .collect();
+        let _mcp = crate::mcp::install_test_tools(&rows);
+
+        let raw_search = crate::mcp::search_output(&json!({"query": ""}));
+        assert!(!raw_search.failed, "{}", raw_search.text);
+        assert_eq!(
+            raw_search.text.lines().count(),
+            60,
+            "search_output must not cap at 50 rows"
+        );
+
+        let gate = chat(false, false);
+        begin_turn("conv-50-cap");
+        let _ = schemas_for_settings(&gate, ON);
+        let found = run_tool_search(&json!({"query": "needle"}));
+        assert!(!found.failed, "{}", found.text);
+        assert!(
+            found.text.contains("bulk__tool_54_needle"),
+            "{}",
+            found.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Second-time-bug lint check: every `offer()` gate mode and `ToolSet` profile
+    /// keeps `tool_search` reachable while connected MCP tools exist.
+    #[test]
+    fn every_offer_mode_and_toolset_exposes_tool_search_with_mcp() {
+        use super::super::set::ToolSet;
+        let dir = crate::harness::test_dir("registry-all-gates-mcp");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "search",
+            "Search Notion pages and databases",
+            true,
+        )]);
+        let gates = [
+            ("chat", profile(PermMode::Ask, false, true), ToolSet::FULL),
+            (
+                "agent",
+                profile(PermMode::Always, false, true),
+                ToolSet::FULL,
+            ),
+            ("plan", profile(PermMode::Ask, true, true), ToolSet::FULL),
+            ("ask", profile(PermMode::Ask, true, false), ToolSet::FULL),
+            (
+                "coding+mcp",
+                profile(PermMode::Always, false, true),
+                ToolSet::coding().with_mcp(),
+            ),
+            (
+                "background+mcp",
+                profile(PermMode::Auto, false, false),
+                ToolSet::background().with_mcp(),
+            ),
+        ];
+        for (idx, (label, gate, set)) in gates.iter().enumerate() {
+            let sid = format!("conv-lint-mcp-{idx}");
+            begin_turn(&sid);
+            let offered = super::super::schemas_for_job(gate, set);
+            let offered_names = names(&offered);
+            assert!(
+                offered_names.contains(&TOOL_SEARCH),
+                "{label} missing {TOOL_SEARCH}"
+            );
+            assert!(
+                offered_names.contains(&LOAD_TOOL_SCHEMA),
+                "{label} missing {LOAD_TOOL_SCHEMA}"
+            );
+            assert!(
+                offered_names.contains(&"connection_list"),
+                "{label} missing connection_list"
+            );
+            assert!(
+                offered_names.contains(&"connection_reload"),
+                "{label} missing connection_reload"
+            );
+            let search = run_tool_search(&json!({"query": "notion"}));
+            assert!(
+                !search.failed && search.text.contains("notion__search"),
+                "{label}: {}",
+                search.text
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn readonly_session_loads_only_readonly_mcp_tools_for_named_connector() {
+        let dir = crate::harness::test_dir("registry-intent-ro-mcp");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _mcp = crate::mcp::install_test_tools(&[
+            ("notion", "search", "Search Notion pages", true),
+            ("notion", "update_page", "Update a Notion page", false),
+            ("jira", "get_issue", "Fetch a Jira issue", true),
+        ]);
+        let plan = profile(PermMode::Ask, true, true);
+        let sid = "conv-intent-ro-mcp";
+        begin_turn(sid);
+        ensure_intent_tools(
+            sid,
+            "use the notion connection to get my card",
+            None,
+            plan.readonly_session,
+        );
+        let schemas = schemas_for_settings(&plan, ON);
+        let offered = names(&schemas);
+        assert!(offered.contains(&"notion__search"), "{offered:?}");
+        assert!(!offered.contains(&"notion__update_page"), "{offered:?}");
+        assert!(!offered.contains(&"jira__get_issue"), "{offered:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

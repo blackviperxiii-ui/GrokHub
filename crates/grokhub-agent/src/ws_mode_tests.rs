@@ -689,3 +689,29 @@ fn the_run_loop_chains_each_tool_step_on_the_socket() {
     }
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn ws_flat_error_shape_maps_to_payment_required_without_raw_json() {
+    let srv = server(|_, _| {
+        Answer::Events(vec![serde_json::json!({
+            "type": "error",
+            "status": 402,
+            "code": "personal-team-blocked:spending-limit",
+            "error": "You have run out of credits or need a Grok subscription."
+        })])
+    });
+    let pool = WsPool::new(&srv.url);
+    let outcome = run(&pool, "chat-402-flat", &body(vec![user("hi")]));
+    match outcome.turn {
+        WsTurn::Failed(ClientError::PaymentRequired {
+            status: 402,
+            message,
+        }) => {
+            assert!(!message.contains('{'), "{message}");
+            assert!(message.contains("run out of credits"), "{message}");
+        }
+        WsTurn::Failed(err) => panic!("expected PaymentRequired(402), got Failed({err})"),
+        WsTurn::Http => panic!("expected PaymentRequired(402), got Http"),
+        WsTurn::Done(_) => panic!("expected PaymentRequired(402), got Done"),
+    }
+}

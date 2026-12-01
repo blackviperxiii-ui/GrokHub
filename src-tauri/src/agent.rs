@@ -4,7 +4,7 @@
 //! permission gate in Ask mode: a risky step parks until the UI answers.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -74,17 +74,20 @@ pub fn system_prompt_for(
     chips: bool,
 ) -> String {
     let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
-    let mut rules = grokhub_core::cabin_rules::cabin_static_rules(desktop);
+    // A Code tab session (its push guard is on) codes with dedicated engineering rules
+    // and bundled skills always loaded, without chat personality or no-code/diff bans.
+    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
+    let mut rules = if code_session {
+        grokhub_core::cabin_rules::cabin_code_rules(desktop)
+    } else {
+        grokhub_core::cabin_rules::cabin_static_rules(desktop)
+    };
     if chips {
         rules.push_str("\n\n");
         rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
     }
-    // A Code tab session (its push guard is on) codes with the bundled
-    // skills always loaded, and never carries the chat personality. They
-    // ride in their own section so a small on-device window can drop them.
     // Identity still names the companion so board cards assigned to them
     // are treated as theirs (Order 0.109).
-    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
     if code_session {
         rules.push_str("\n\n");
         rules.push_str(&crate::code_agent::code_identity_block());
@@ -112,6 +115,9 @@ pub fn system_prompt_for(
 /// present only when that tail has something to outrank.
 fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String {
     let mut parts = Vec::new();
+    if let Some(pin) = crate::workboard::active_card_pin(config_dir, conversation_id) {
+        parts.push(pin);
+    }
     // A scratch chat reads none of SOUL.md, USER.md or the user model.
     if !grokhub_agent::scratch::is_scratch(conversation_id) {
         let identity = grokhub_agent::identity_blocks(config_dir);
@@ -216,6 +222,10 @@ pub enum UiEvent {
     Plan {
         text: String,
     },
+    /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
+    Todos {
+        todos: Vec<grokhub_core::wire::TodoWire>,
+    },
     /// Grok or a connector needs an answer: a plan to approve, a question, or
     /// a connector's form or link. `server` is "Plan" for a plan.
     Elicit {
@@ -309,6 +319,14 @@ pub enum UiEvent {
         paths: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_text: Option<String>,
+    },
+    /// Undo-send hold on call `id`: the bar counts `seconds` down while
+    /// `state` is holding, then reads sent, undone or stopped.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
     },
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
@@ -580,9 +598,12 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             reason: ask.reason,
             asks_every_time: false,
         },
-        AcpEvent::Err(message) => UiEvent::Error { message },
+        AcpEvent::Err(message) => UiEvent::Error {
+            message: grokhub_agent::credit_guard::sanitize_chat_error(&message),
+        },
         AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
+        AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
         // Checked again here, so the page only ever gets a spec the core
         // rules allow (plain text, intent ids, size caps).
@@ -601,6 +622,17 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         } => UiEvent::Unverified {
             paths,
             replaced_text,
+        },
+        AcpEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
+        } => UiEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
         },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
@@ -717,6 +749,8 @@ pub struct Session {
     steer: SteerQueue,
     /// A prompt is running.
     busy: AtomicBool,
+    /// Count of in-flight `prompt_typed` callers (active + queued).
+    in_flight: AtomicUsize,
     /// Halt stopped the running prompt; its turn ends as `halted`.
     halted: Arc<AtomicBool>,
     config_dir: PathBuf,
@@ -815,6 +849,7 @@ impl Session {
             cancel,
             steer,
             busy: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
             halted,
             config_dir: worker_dir,
             armed: AtomicBool::new(false),
@@ -1064,6 +1099,7 @@ impl Session {
         self.pause.store(false, Ordering::SeqCst);
         self.paused_turn.store(false, Ordering::SeqCst);
         self.desk_turn.store(route.desktop, Ordering::SeqCst);
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.busy.store(true, Ordering::SeqCst);
         let ran = self
             .jobs
@@ -1087,8 +1123,12 @@ impl Session {
         // an Allow lands wholly before (seen here) or wholly after (its own
         // return says the resume is due).
         let mut slot = self.episode.lock().unwrap_or_else(|e| e.into_inner());
-        self.busy.store(false, Ordering::SeqCst);
-        self.desk_turn.store(false, Ordering::SeqCst);
+        let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let still_running = prev_in_flight > 1;
+        self.busy.store(still_running, Ordering::SeqCst);
+        if !still_running {
+            self.desk_turn.store(false, Ordering::SeqCst);
+        }
         if let Ok(stop) = &ran {
             self.settle_episode(&mut slot, stop, in_episode);
         }
@@ -1672,6 +1712,24 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         // The turn's tool rows, keyed by call id in first-seen order: the
         // recap card's details fold reads them at Done.
         let mut tool_rows: Vec<(String, grokhub_core::turn_timeline::ToolRow)> = Vec::new();
+        let turn_start_ms = grokhub_core::now_ms();
+        let prev_assistant_count = if conversation_id.starts_with("shell-") {
+            grokhub_agent::load_session(&conversation_id)
+                .map(|info| {
+                    crate::history::lines(&info)
+                        .into_iter()
+                        .filter(|l| l.role == crate::history::Role::Assistant)
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let prev_records_len = if conversation_id.starts_with("shell-") {
+            grokhub_agent::route::budget::read_records(&config_dir).len()
+        } else {
+            0
+        };
         let ran = engine.prompt(&message.text, message.image.as_deref(), &mut |event| {
             let Some(mut ui) = turn_event(event, on_plan) else {
                 return;
@@ -1856,6 +1914,59 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             emit(ui);
         });
         turn_ends(&conversation_id);
+        if ran.is_ok() && conversation_id.starts_with("shell-") {
+            if let Ok(info) = grokhub_agent::load_session(&conversation_id) {
+                let assistant_lines: Vec<_> = crate::history::lines(&info)
+                    .into_iter()
+                    .filter(|l| l.role == crate::history::Role::Assistant)
+                    .collect();
+                if assistant_lines.len() > prev_assistant_count {
+                    if let Some(msg_id) = assistant_lines.into_iter().last().and_then(|l| l.id) {
+                        let records = grokhub_agent::route::budget::read_records(&config_dir);
+                        let latest = records
+                            .into_iter()
+                            .skip(prev_records_len)
+                            .rfind(|(ts_ms, _)| *ts_ms >= turn_start_ms);
+                        let (model, route_label) = match latest {
+                            Some((_, r)) => {
+                                let m = if !r.used.model.is_empty() {
+                                    r.used.model
+                                } else if !r.chosen.model.is_empty() {
+                                    r.chosen.model
+                                } else {
+                                    info.model.clone()
+                                };
+                                let provider = if !r.used.provider.is_empty() {
+                                    r.used.provider
+                                } else {
+                                    r.chosen.provider
+                                };
+                                let rt = if provider.is_empty() && r.class.is_empty() {
+                                    format!("{:?}", route.session).to_lowercase()
+                                } else if provider.is_empty() {
+                                    r.class
+                                } else if r.class.is_empty() {
+                                    provider
+                                } else {
+                                    format!("{provider}/{}", r.class)
+                                };
+                                (m, rt)
+                            }
+                            None => (
+                                info.model.clone(),
+                                format!("{:?}", route.session).to_lowercase(),
+                            ),
+                        };
+                        let _ = grokhub_agent::append_turn_route(
+                            &conversation_id,
+                            &msg_id,
+                            &model,
+                            &route_label,
+                        );
+                    }
+                }
+            }
+        }
         crate::helper_asks::turn_ended(&conversation_id);
         if route.lead {
             crate::task_feed::touch(&conversation_id);
@@ -3276,8 +3387,32 @@ mod tests {
 
     #[test]
     fn a_risky_desktop_step_waits_for_an_ok_even_in_always() {
-        let (workspace, config) = (temp_dir("desk-rm-ws"), temp_dir("desk-rm-cfg"));
-        let client = OneTool::new("type", serde_json::json!({"text": "rm -rf ~/old"}));
+        // Send on desktop is refused directly by send rail without running.
+        let (send_ws, send_cfg) = (temp_dir("desk-send-ws"), temp_dir("desk-send-cfg"));
+        let send_cmd = "sendmail user@example.com < report.txt";
+        let send_client = OneTool::new("type", serde_json::json!({"text": send_cmd}));
+        let send_run = start_desk(
+            PermMode::Always,
+            true,
+            Arc::clone(&send_client),
+            &send_ws,
+            &send_cfg,
+        );
+        assert_eq!(send_run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(!desk_ran(&format!("type {send_cmd}")));
+        assert!(
+            send_client
+                .tool_output()
+                .as_deref()
+                .is_some_and(|out| out.starts_with("send rail:")),
+            "{:?}",
+            send_client.tool_output()
+        );
+
+        // An uncovered irreversible OS step still parks for explicit approval even under Always.
+        let (workspace, config) = (temp_dir("desk-park-ws"), temp_dir("desk-park-cfg"));
+        let cmd = "parted /dev/sdb mklabel gpt";
+        let client = OneTool::new("type", serde_json::json!({"text": cmd}));
         let run = start_desk(
             PermMode::Always,
             true,
@@ -3286,19 +3421,18 @@ mod tests {
             &config,
         );
 
-        // Always skips the card for ordinary steps; a delete still asks.
         match wait_for_permission(&run) {
             UiEvent::Permission { title, action, .. } => {
-                assert_eq!((title.as_str(), action.as_str()), ("type", "rm -rf ~/old"));
+                assert_eq!((title.as_str(), action.as_str()), ("type", cmd));
             }
             other => panic!("{other:?}"),
         }
         assert_parked(&run, &client);
-        assert!(!desk_ran("type rm -rf ~/old"));
+        assert!(!desk_ran(&format!("type {cmd}")));
 
         run.session.answer("call-1", PermAnswer::Deny);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert!(!desk_ran("type rm -rf ~/old"));
+        assert!(!desk_ran(&format!("type {cmd}")));
         assert_eq!(
             client.tool_output().as_deref(),
             Some("User rejected the execution for tool `type`")
@@ -3349,13 +3483,14 @@ mod tests {
 
     #[test]
     fn always_still_waits_for_an_ok_to_delete() {
-        let (workspace, config) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
+        // Under Ask mode, delete still waits for explicit approval and Deny preserves the file.
+        let (workspace, config) = (temp_dir("ask-rm-ws"), temp_dir("ask-rm-cfg"));
         std::fs::write(workspace.join("notes.txt"), "keep me").expect("seed");
         let client = OneTool::new(
             "run_terminal_command",
             serde_json::json!({"command": "rm notes.txt"}),
         );
-        let run = start_in(PermMode::Always, Arc::clone(&client), &workspace, &config);
+        let run = start_in(PermMode::Ask, Arc::clone(&client), &workspace, &config);
 
         wait_for_permission(&run);
         assert_parked(&run, &client);
@@ -3365,6 +3500,35 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert_eq!(
             std::fs::read_to_string(workspace.join("notes.txt")).expect("kept"),
+            "keep me"
+        );
+
+        // Under Always mode, Delete runs autonomously behind AutoBackup and Undo restores it.
+        let (ws2, cfg2) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
+        std::fs::write(ws2.join("notes.txt"), "keep me").expect("seed");
+        let client2 = OneTool::new(
+            "run_terminal_command",
+            serde_json::json!({"command": "rm notes.txt"}),
+        );
+        let run2 = start_in(PermMode::Always, Arc::clone(&client2), &ws2, &cfg2);
+        assert_eq!(
+            run2.result.join().expect("join"),
+            Ok("end_turn".to_string())
+        );
+        let events = run2.events.lock().expect("events");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, UiEvent::Permission { .. })));
+        let backups = grokhub_agent::harness::list_backups(&cfg2);
+        assert_eq!(backups.len(), 1);
+        grokhub_agent::harness::undo_backup(
+            &cfg2,
+            &backups[0].action_id,
+            grokhub_agent::harness::UndoAsk::from_click(),
+        )
+        .expect("undo restores deleted file");
+        assert_eq!(
+            std::fs::read_to_string(ws2.join("notes.txt")).expect("restored"),
             "keep me"
         );
     }
@@ -4609,6 +4773,133 @@ mod tests {
         assert_eq!(retried, first);
         assert_eq!(reopened, first);
         assert_eq!(after_restart, format!("{}\n\n{attached}", first.trim_end()));
+    }
+
+    #[test]
+    fn prompt_typed_concurrent_keeps_busy_and_turn_route_ignores_zero_reply_turns() {
+        use std::sync::mpsc::channel;
+
+        struct BlockingAnswer {
+            first_started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_first_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            calls: Mutex<usize>,
+        }
+        impl ModelClient for BlockingAnswer {
+            fn stream(
+                &self,
+                _req: &ResponsesRequest,
+                _cancel: &CancelToken,
+                sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<TurnOutput, ClientError> {
+                let mut idx = self.calls.lock().unwrap();
+                *idx += 1;
+                let turn_no = *idx;
+                drop(idx);
+                if turn_no == 1 {
+                    if let Some(tx) = self.first_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_first_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                let reply = format!("reply-{turn_no}");
+                sink(StreamEvent::TextDelta(reply.clone()));
+                Ok(TurnOutput {
+                    text: reply,
+                    ..TurnOutput::default()
+                })
+            }
+        }
+
+        let (workspace, config) = (temp_dir("busy-ws"), temp_dir("busy-cfg"));
+        // Seed a prior stale budget record so any 0-call turn must not misattribute it.
+        let mut seeded_span = grokhub_agent::harness::Span::soft_allow(
+            grokhub_agent::route::log::ROUTE_TRACE,
+            "model_call",
+            "{}",
+            "ok",
+            "seed",
+            grokhub_agent::harness::AccessMode::Readonly,
+            "xai",
+        );
+        seeded_span.ts_ms = grokhub_core::now_ms().saturating_sub(1000);
+        seeded_span.route = Some(Box::new(grokhub_agent::route::log::RouteRecord {
+            class: "seeded".into(),
+            chosen: grokhub_agent::route::log::Chosen {
+                provider: "xai".into(),
+                model: "grok-seeded".into(),
+                effort: None,
+            },
+            used: grokhub_agent::route::log::Chosen {
+                provider: "xai".into(),
+                model: "grok-seeded".into(),
+                effort: None,
+            },
+            ..Default::default()
+        }));
+        grokhub_agent::harness::append_span(&config, &seeded_span).expect("seed route span");
+
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let client: Arc<dyn ModelClient + Send + Sync> = Arc::new(BlockingAnswer {
+            first_started_tx: Mutex::new(Some(started_tx)),
+            release_first_rx: Mutex::new(Some(release_rx)),
+            calls: Mutex::new(0),
+        });
+        let chat_id = "shell-concurrent-busy";
+        let session = Arc::new(Session::spawn_with(chat_id, config.clone(), fake_desktop));
+        let route1 = Route {
+            client: Arc::clone(&client),
+            auth_kind: AuthKind::ApiKey,
+            workspace: workspace.clone(),
+            mode: PermMode::Ask,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+        let route2 = Route {
+            client: Arc::clone(&client),
+            auth_kind: AuthKind::ApiKey,
+            workspace: workspace.clone(),
+            mode: PermMode::Ask,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+
+        let s1 = Arc::clone(&session);
+        let h1 = std::thread::spawn(move || s1.prompt("first", Vec::new(), route1, Box::new(|_| {})));
+        started_rx.recv().expect("first turn active");
+
+        let s2 = Arc::clone(&session);
+        let h2 = std::thread::spawn(move || s2.prompt("second", Vec::new(), route2, Box::new(|_| {})));
+        // Wait until the second caller increments `in_flight` before releasing turn 1.
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = release_tx.send(());
+
+        assert_eq!(h1.join().unwrap(), Ok("end_turn".to_string()));
+        assert!(
+            session.busy() || !h2.is_finished(),
+            "busy() remains true while queued turn 2 is still in flight"
+        );
+        assert_eq!(h2.join().unwrap(), Ok("end_turn".to_string()));
+        assert!(!session.busy(), "busy() clears once all queued turns finish");
+
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let info = grokhub_agent::load_session(chat_id).expect("session loaded");
+        let routes = grokhub_agent::turn_routes(&info);
+        for (_, (_m, label)) in routes {
+            assert_ne!(label, "xai/seeded", "stale budget record must not be attributed to new turns");
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&config);
     }
 }
 

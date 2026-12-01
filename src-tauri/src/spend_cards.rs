@@ -17,16 +17,11 @@ use serde::Serialize;
 /// Settings → Account when xAI's plan gate refused the sign-in.
 pub const ACCOUNT_PLAN_HINT: &str = "Signed in, but xAI says your Grok plan can't take chats from apps right now: it doesn't include app use, or its pool is used up. Check your plan on x.ai, or add an API key.";
 
-const BUDGET_EYEBROW: &str = "This week's usage";
 const NUDGE_EYEBROW: &str = "Your plan";
 
 /// One card over the chat box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Card {
-    /// 80% of the week used (once a week).
-    Eighty,
-    /// 100%: user-facing work waits for this answer.
-    Ask,
     /// The upgrade nudge, with its words.
     Nudge(String),
 }
@@ -35,7 +30,7 @@ pub enum Card {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardView {
-    /// `eighty`, `ask` or `nudge`.
+    /// `nudge`.
     pub key: &'static str,
     pub eyebrow: &'static str,
     pub title: String,
@@ -50,7 +45,7 @@ pub struct CardView {
 pub struct Answered {
     /// One line for the page.
     pub status: String,
-    /// Open Settings → AI models (Change cap).
+    /// Open Settings → AI models.
     pub open_ai_models: bool,
     /// The nudge's details, shown in place.
     pub details: Option<String>,
@@ -78,22 +73,6 @@ fn cards() -> std::sync::MutexGuard<'static, Cards> {
 
 pub fn view(card: &Card) -> CardView {
     match card {
-        Card::Eighty => CardView {
-            key: "eighty",
-            eyebrow: BUDGET_EYEBROW,
-            title: budget::EIGHTY_CARD.into(),
-            note: "Settings → AI models has the cap.",
-            primary: "OK",
-            secondary: "Change cap",
-        },
-        Card::Ask => CardView {
-            key: "ask",
-            eyebrow: BUDGET_EYEBROW,
-            title: budget::BUDGET_ASK.into(),
-            note: "Background work stays paused until next week.",
-            primary: "Keep going",
-            secondary: "Wait",
-        },
         Card::Nudge(text) => CardView {
             key: "nudge",
             eyebrow: NUDGE_EYEBROW,
@@ -150,18 +129,6 @@ pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<A
         details: None,
     };
     Ok(match (card, primary) {
-        (Card::Eighty, true) => said("OK. Chats stay at normal quality."),
-        (Card::Eighty, false) => Answered {
-            open_ai_models: true,
-            ..said("")
-        },
-        (Card::Ask, true) => {
-            let mut notes = BudgetNotes::load(config_dir);
-            notes.go_on_week = budget::week_of(now);
-            notes.save(config_dir);
-            said("Chats go on this week. Background work waits.")
-        }
-        (Card::Ask, false) => said("Chats wait until next week or a higher cap."),
         (Card::Nudge(_), true) => Answered {
             details: Some(budget::nudge_details(&c.facts)),
             ..said("")
@@ -178,14 +145,11 @@ pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<A
     })
 }
 
-/// One tally: this week's spend against the cap, and the nudge's facts.
+/// One tally: this week's spend (no cap) and the nudge's facts.
 pub fn tally(config_dir: &Path, gate: NudgeGate, now: u64) {
     let reg = load_registry(config_dir);
-    let cap = grokhub_agent::route::host::read(config_dir)
-        .spend
-        .weekly_cap_usd;
     let week = budget::load_week(config_dir, &reg, now);
-    let b = Budget::of(&week, reg.entitlement.credential, cap);
+    let b = Budget::of(&week, reg.entitlement.credential, 0.0);
     let records = budget::read_records(config_dir);
     let facts = budget::nudge_facts(&records, now);
     landed(
@@ -218,6 +182,46 @@ pub fn plan_note_now() -> Option<String> {
         plan_room::latest().as_ref(),
         grokhub_core::now_ms(),
     )
+}
+
+/// Billing team / blocked state summary shown in Settings → Account from fields xAI
+/// actually returned (never guesses a team name).
+pub fn billing_note_for(
+    quota: &grokhub_core::model_registry::quota::XaiQuota,
+    has_oauth: bool,
+    has_api_key: bool,
+) -> Option<String> {
+    let team = quota
+        .team_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            quota
+                .team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if has_oauth && quota.team_blocked == Some(true) {
+        return Some(match team {
+            Some(t) => format!("API team: {t} (spending limit $0, blocked)"),
+            None => "API team: blocked (spending limit $0)".to_string(),
+        });
+    }
+    if has_api_key {
+        return team.map(|t| format!("API key · team {t}"));
+    }
+    if has_oauth {
+        return team.map(|t| format!("API team: {t}"));
+    }
+    None
+}
+
+/// Load `quota.json` from `config_dir` and format [`billing_note_for`].
+pub fn billing_note(config_dir: &Path, has_oauth: bool, has_api_key: bool) -> Option<String> {
+    let q = grokhub_core::model_registry::store::load_quota(config_dir).xai;
+    billing_note_for(&q, has_oauth, has_api_key)
 }
 
 #[cfg(test)]

@@ -226,6 +226,8 @@ fn allowed(config_dir: &Path, scope: &Scope) -> bool {
         .is_allow()
 }
 
+/// The browser's display name, kept for the redesign's history rollups.
+#[allow(dead_code)]
 fn browser_name(id: &str) -> &str {
     match id {
         "firefox" => "Firefox",
@@ -240,37 +242,15 @@ fn browser_name(id: &str) -> &str {
 /// Read one scope. Only called after `decide` allowed it this tick.
 fn gather(scope: &Scope, env: &TickEnv<'_>) -> (Vec<Fact>, Vec<String>) {
     match scope {
-        Scope::Files(dir) => (
-            files::index_folder(env.fs, Path::new(dir)).facts,
-            Vec::new(),
-        ),
+        // A folder grant is for doing tasks, never for profiling the user.
+        Scope::Files(_) => (Vec::new(), Vec::new()),
         Scope::Apps => (
             apps::index_apps(env.fs, env.dirs, &apps::read_launch_counts(env.config_dir)),
             Vec::new(),
         ),
-        Scope::BrowserHistory(id) => {
-            let Some((kind, root)) = paths::browser_root(id, env.dirs) else {
-                return (Vec::new(), Vec::new());
-            };
-            let tmp = env.config_dir.join(INDEXERS_DIR).join("tmp");
-            let mut reads = Vec::new();
-            let mut tables: Vec<String> = Vec::new();
-            for db in paths::history_dbs(env.fs, kind, &root) {
-                if let Ok(read) = browser_history::read_history(env.fs, &db, kind, &tmp) {
-                    for t in &read.tables_read {
-                        if !tables.contains(t) {
-                            tables.push(t.clone());
-                        }
-                    }
-                    reads.push(read);
-                }
-            }
-            let _ = std::fs::remove_dir(&tmp);
-            (
-                browser_history::history_facts(browser_name(id), &reads),
-                tables,
-            )
-        }
+        // Nor is a browsing-history grant: no per-site memories. The reader
+        // stays for the redesign's rollups.
+        Scope::BrowserHistory(_) => (Vec::new(), Vec::new()),
         Scope::SystemState => (
             system_state::snapshot(env.probe, env.dirs).facts(&date_of(env.now_ms)),
             Vec::new(),

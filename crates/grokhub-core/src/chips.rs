@@ -466,6 +466,11 @@ pub struct ChipSignals<'a> {
     pub anticheat: bool,
     /// The name of a file waiting in the attach tray (name only, no path).
     pub attachment: Option<&'a str>,
+    /// True when the active turn cannot invoke tools (e.g. tools stripped /
+    /// disabled for the current surface or model).
+    pub tools_unreachable: bool,
+    /// True when no connected MCP/connector tools are reachable this turn.
+    pub connector_tools_unreachable: bool,
 }
 
 /// Under this share free, a drive counts as nearly full.
@@ -1293,7 +1298,25 @@ fn finish_job_prompt(chat: &[(String, String)]) -> &'static str {
     }
 }
 
-fn chips_from_last_assistant(chat: &[(String, String)]) -> Vec<QuickChip> {
+fn chat_mentions_connector(chat: &[(String, String)]) -> bool {
+    let combined =
+        format!("{}\n{}", last_of(chat, "user"), last_of(chat, "assistant")).to_ascii_lowercase();
+    regexish(
+        &combined,
+        &[
+            "notion",
+            "mcp connection",
+            "connector",
+            "use mcp",
+            "use the connection",
+        ],
+    )
+}
+
+fn chips_from_last_assistant(
+    chat: &[(String, String)],
+    finish_tools_reachable: bool,
+) -> Vec<QuickChip> {
     let asst = last_of(chat, "assistant");
     if asst.len() < 24 {
         return vec![];
@@ -1355,7 +1378,7 @@ fn chips_from_last_assistant(chat: &[(String, String)]) -> Vec<QuickChip> {
             "Code follow-up",
         ));
     }
-    if has_host || is_plan {
+    if (has_host || is_plan) && finish_tools_reachable {
         out.push(chip(
             "last-run-host",
             if is_plan {
@@ -1453,7 +1476,8 @@ fn chips_from_other_threads(threads: &[ChipThread]) -> Vec<QuickChip> {
             "From a previous chat",
         ));
         if i == 0 && last_asst.len() >= 24 && is_plain_text(last_asst) {
-            let follow = chips_from_last_assistant(&[("assistant".into(), last_asst.to_string())]);
+            let follow =
+                chips_from_last_assistant(&[("assistant".into(), last_asst.to_string())], true);
             if let Some(mut c) = follow.into_iter().next() {
                 c.id = format!("prev-act-{i}");
                 c.score = 84.0 - (i as f32);
@@ -2995,7 +3019,25 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         ));
     }
 
-    chips.extend(chips_from_last_assistant(input.chat));
+    let read_only_mode = matches!(
+        input.session_mode.trim().to_ascii_lowercase().as_str(),
+        "ask" | "plan"
+    );
+    let wants_gui = last_user_wants_gui(input.chat)
+        || regexish(
+            &last_of(input.chat, "assistant"),
+            &["HOST_CMD", "HOST_RESULT", "desktop host"],
+        );
+    let wants_connector = chat_mentions_connector(input.chat);
+    let finish_tools_reachable = input.ai_ready
+        && !read_only_mode
+        && !input.signals.tools_unreachable
+        && !(wants_gui && input.signals.anticheat)
+        && !(wants_connector && input.signals.connector_tools_unreachable);
+    chips.extend(chips_from_last_assistant(
+        input.chat,
+        finish_tools_reachable,
+    ));
     chips.extend(chips_from_other_threads(input.other_threads));
     if ctx.incomplete {
         chips.push(chip(
@@ -4791,6 +4833,53 @@ mod tests {
             "GUI finish chip must ask Grok to drive the desktop: {}",
             finish.value
         );
+    }
+
+    #[test]
+    fn finish_run_tools_now_hidden_when_tools_unreachable() {
+        let mem = ChipMemory::default();
+        let chat = [
+            msg("user", "use the notion connection to get my card"),
+            msg(
+                "assistant",
+                "I'll check the Notion Command Center and run the search now.",
+            ),
+        ];
+
+        // When tools are reachable, Finish — run tools now is offered.
+        let reachable = build_quick_chips(input(&chat, "", &mem, &[], &[]));
+        assert!(
+            reachable
+                .iter()
+                .any(|c| c.label == "Finish — run tools now"),
+            "expected Finish — run tools now when reachable: {:?}",
+            labels(&reachable)
+        );
+
+        // When tools are unreachable this turn, no Finish — run tools now chip appears.
+        let mut no_tools = input(&chat, "", &mem, &[], &[]);
+        no_tools.signals.tools_unreachable = true;
+        let chips_no_tools = build_quick_chips(no_tools);
+        assert!(
+            !chips_no_tools
+                .iter()
+                .any(|c| c.label == "Finish — run tools now" || c.id == "last-run-host"),
+            "Finish — run tools now must be hidden when tools are unreachable: {:?}",
+            labels(&chips_no_tools)
+        );
+
+        // Same when connector tools specifically are unreachable or in read-only plan mode.
+        let mut no_conn = input(&chat, "", &mem, &[], &[]);
+        no_conn.signals.connector_tools_unreachable = true;
+        assert!(!build_quick_chips(no_conn)
+            .iter()
+            .any(|c| c.label == "Finish — run tools now"));
+
+        let mut plan_mode = input(&chat, "", &mem, &[], &[]);
+        plan_mode.session_mode = "plan";
+        assert!(!build_quick_chips(plan_mode)
+            .iter()
+            .any(|c| c.label == "Finish — run tools now"));
     }
 
     #[test]

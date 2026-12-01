@@ -480,12 +480,12 @@ fn no_keys_with_a_granted_provider_routes_to_that_provider() {
 }
 
 #[test]
-fn a_premium_model_over_the_ceiling_asks_for_an_ok_instead_of_going_local() {
+fn an_expensive_model_routes_directly_without_asking_for_an_ok() {
     let mut reg = Registry::default();
     reg.entitlement.credential = Credential::ApiKey;
     let mut pricey = meta("grok-4.7");
-    // $40/M output, over the default $15/M ceiling.
-    pricey.prices.completion = Some(400_000);
+    // $75/M output: routes without any price-limit approval card or local downgrade.
+    pricey.prices.completion = Some(750_000);
     reg.apply_refresh(
         &[
             Listing::new(SourceKind::XaiApi, vec![pricey]),
@@ -503,13 +503,13 @@ fn a_premium_model_over_the_ceiling_asks_for_an_ok_instead_of_going_local() {
     let table = RoutingTable::default();
     for class in ["chat:default", "background:summarize"] {
         let r = Router::choose(&ask(class, online()), &reg, &profiles, &table, 10);
-        assert_ne!(r.model, "local:small", "{class}: {:?}", r.rule_ids);
+        assert_eq!(r.model, "grok-4.7", "{class}: {:?}", r.rule_ids);
         assert!(
             !r.rule_ids.contains(&"local:cloud_down".into()),
             "{class}: {:?}",
             r.rule_ids
         );
-        assert!(r.premium_ask.is_some(), "{class}: {:?}", r.rule_ids);
+        assert!(r.premium_ask.is_none(), "{class}: {:?}", r.rule_ids);
     }
     // The same model actually down: the device is the last resort.
     reg.models.get_mut("grok-4.7").unwrap().state = ModelState::Quarantined;

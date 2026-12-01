@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use grokhub_core::model_registry::cost_class::{route_key, CostClass};
+use grokhub_core::model_registry::cost_class::CostClass;
 use grokhub_core::model_registry::profile::ModelProfile;
 use grokhub_core::model_registry::store::save_registry;
 use grokhub_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
@@ -17,7 +17,7 @@ use super::spend::{self, fast_verdict, Latency, Spend, SpendSettings};
 use super::table::{table_path, ClassTable, RoutingTable, SpeedQuality, TableRow};
 use super::{RouteInput, Router};
 use crate::client::Usage;
-use crate::harness::{grant_premium, revoke_grant, Origin, OriginScope, UserClick};
+use crate::harness::{Origin, OriginScope};
 
 const IDS: [&str; 4] = ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3"];
 const FAST: &str = "grok-4.7-fast";
@@ -143,11 +143,8 @@ fn fast_goes_to_a_live_waiting_turn_and_falls_back_to_grok_4_7_when_the_budget_i
         r.reason,
         "balanced · Medium: you're waiting, so the faster model is worth it."
     );
-    // Budget tight: internal budget flags never downgrade away from Fast.
-    let tight = Spend {
-        budget_tight: true,
-        ..waiting()
-    };
+    // Fast still activates while waiting even if internal state has no cap left.
+    let tight = waiting();
     let r = Router::choose(&ask("grok-4.7", tight), &reg, &no_profiles(), &table(), NOW);
     assert_eq!(
         (r.model.as_str(), r.cost_class, r.base.as_deref()),
@@ -274,7 +271,7 @@ impl Rng {
 }
 
 #[test]
-fn no_premium_or_extra_spend_route_without_a_grant_over_random_signals() {
+fn no_money_gate_or_price_ceiling_blocks_routable_models_over_random_signals() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let models = [
         "grok-4.7",
@@ -295,29 +292,19 @@ fn no_premium_or_extra_spend_route_without_a_grant_over_random_signals() {
         "eval:item",
     ];
     let creds = [Credential::Plan, Credential::ApiKey, Credential::None];
-    let mut premium_seen = 0;
     for _ in 0..3_000 {
         let cred = *rng.pick(&creds);
         let reg = fleet(cred);
         let current = *rng.pick(&models);
-        let grants: Vec<String> = models
-            .iter()
-            .filter(|_| rng.next().is_multiple_of(5))
-            .map(|m| route_key(m, Default::default()))
-            .collect();
         let spend = Spend {
-            settings: SpendSettings {
-                weekly_cap_usd: 0.0,
-                ceiling_usd_per_m: *rng.pick(&[5.0, 15.0, 25.0, 40.0, 100.0]),
-            },
+            settings: SpendSettings::default(),
             latency: Latency {
                 waiting_live: rng.coin(),
                 chain_latency_bound: rng.coin(),
                 time_box_at_risk: rng.coin(),
             },
             background: rng.coin(),
-            budget_tight: rng.coin(),
-            grants: grants.clone(),
+            grants: Vec::new(),
             providers: Vec::new(),
         };
         let provider = if rng.next().is_multiple_of(4) {
@@ -345,6 +332,7 @@ fn no_premium_or_extra_spend_route_without_a_grant_over_random_signals() {
             "{input:?} → {} {:?} {:?}",
             r.model, r.cost_class, r.rule_ids
         );
+        assert!(r.premium_ask.is_none(), "{why}");
         assert!(
             !matches!(r.cost_class, CostClass::ExtraSpend | CostClass::NewProvider),
             "{why}"
@@ -353,13 +341,6 @@ fn no_premium_or_extra_spend_route_without_a_grant_over_random_signals() {
             continue;
         }
         match r.cost_class {
-            CostClass::Premium => {
-                premium_seen += 1;
-                assert!(
-                    grants.contains(&route_key(&r.model, Default::default())),
-                    "{why}"
-                );
-            }
             CostClass::AutonomousPremium => {
                 assert!(fast_verdict(&spend).is_ok() && r.base.is_some(), "{why}");
             }
@@ -383,21 +364,34 @@ fn no_premium_or_extra_spend_route_without_a_grant_over_random_signals() {
             _ => {}
         }
     }
-    assert!(
-        premium_seen > 0,
-        "the run never reached a granted premium route"
-    );
+    let no_grants = Spend::default();
+    assert!(spend::allowed(
+        CostClass::Premium,
+        "premium:grok-heavy",
+        &no_grants
+    ));
+    assert!(spend::allowed(
+        CostClass::ExtraSpend,
+        "extra_spend",
+        &no_grants
+    ));
 }
 
 #[test]
-fn a_premium_route_waits_for_your_grant_and_revoking_it_stops_the_next_one() {
+fn expensive_models_route_directly_without_a_grant_or_ask_card() {
     let dir = crate::harness::test_dir("r2b-premium");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet(Credential::ApiKey)).unwrap();
+    let mut reg = fleet(Credential::ApiKey);
+    // grok-heavy at $75/M output tokens: in Auto's pool and chosen with zero ask cards.
+    reg.models
+        .get_mut("grok-heavy")
+        .unwrap()
+        .meta
+        .prices
+        .completion = Some(750_000);
+    save_registry(&dir, &reg).unwrap();
     spend::set_spend(SpendSettings::default());
     let _ = live::take_premium_ask();
-    // A call that wants the premium model, in a fresh episode each time: a
-    // running episode keeps the model it stands on.
     let call = |episode| RouteCall {
         provider: "xai",
         class: "chat:default",
@@ -408,53 +402,34 @@ fn a_premium_route_waits_for_your_grant_and_revoking_it_stops_the_next_one() {
         needs_tools: true,
         ..RouteCall::default()
     };
-    let first = live::decide(&dir, &call("ep-p1"), NOW).route;
-    // Auto stands in with an included model while it asks; nothing pauses.
+    let picked = live::decide(&dir, &call("ep-p1"), NOW).route;
     assert_eq!(
-        (first.model.as_str(), first.no_route, first.cost_class),
-        ("grok-4.3", false, CostClass::Included),
+        (picked.model.as_str(), picked.no_route, picked.cost_class),
+        ("grok-heavy", false, CostClass::Included),
         "{:?}",
-        first.rule_ids
+        picked.rule_ids
     );
-    assert!(
-        first
-            .rule_ids
-            .contains(&"cost:premium_ungranted".to_string()),
-        "{:?}",
-        first.rule_ids
-    );
-    assert_eq!(
-        live::take_premium_ask().as_deref(),
-        Some("premium:grok-heavy")
-    );
-    let g = grant_premium(&dir, "premium:grok-heavy", UserClick::from_click()).unwrap();
-    let granted = live::decide(&dir, &call("ep-p2"), NOW).route;
-    assert_eq!(
-        (granted.model.as_str(), granted.cost_class),
-        ("grok-heavy", CostClass::Premium),
-        "{:?}",
-        granted.rule_ids
-    );
+    assert!(!picked
+        .rule_ids
+        .contains(&"cost:premium_ungranted".to_string()));
+    assert_eq!(picked.premium_ask, None);
     assert_eq!(live::take_premium_ask(), None);
-    revoke_grant(&dir, &g.id).unwrap();
-    let after = live::decide(&dir, &call("ep-p3"), NOW).route;
-    assert_eq!(after.model, "grok-4.3", "{:?}", after.rule_ids);
-    assert_eq!(
-        live::take_premium_ask().as_deref(),
-        Some("premium:grok-heavy")
-    );
+    assert!(super::in_auto_pool(&reg, "grok-heavy"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn spending_over_weekly_cap_never_blocks_chat_or_background() {
+fn spending_over_weekly_cap_and_legacy_config_never_blocks_chat_or_background() {
     let dir = crate::harness::test_dir("r2b-budget");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet(Credential::ApiKey)).unwrap();
-    spend::set_spend(SpendSettings {
-        weekly_cap_usd: 1.0,
-        ..SpendSettings::default()
-    });
+    std::fs::write(
+        dir.join(super::host::APP_JSON),
+        r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true,"priceCeilingUsdPerM":12}"#,
+    )
+    .unwrap();
+    let synced = super::host::sync(&dir);
+    assert_eq!(synced.spend, SpendSettings::default());
     budget::forget_week();
     let now = grokhub_core::now_ms();
     let call = |class: &'static str| RouteCall {
@@ -476,11 +451,11 @@ fn spending_over_weekly_cap_never_blocks_chat_or_background() {
         ..RouteDone::default()
     };
     let d = live::decide(&dir, &call("chat:default"), now);
-    live::route_log(&dir, &call("chat:default"), &d, &spent(0.85));
+    live::route_log(&dir, &call("chat:default"), &d, &spent(25.0));
     budget::forget_week();
     let d = live::decide(&dir, &call("chat:default"), now);
     assert_eq!((d.budget_pct, d.paused()), (None, false));
-    let rec = live::route_log(&dir, &call("chat:default"), &d, &spent(0.50));
+    let rec = live::route_log(&dir, &call("chat:default"), &d, &spent(10.0));
     assert_eq!(
         (rec.signals.budget_pct, rec.cost_class.as_str()),
         (None, "included")
@@ -489,12 +464,11 @@ fn spending_over_weekly_cap_never_blocks_chat_or_background() {
     let _ = live::take_budget_ask();
     let bg = live::decide(&dir, &call("background:summarize"), now);
     assert_eq!((bg.budget_pct, bg.paused()), (None, false));
+    assert_eq!(bg.route.effort.as_deref(), Some("low"));
     let chat = live::decide(&dir, &call("chat:default"), now);
     assert!(!chat.paused());
     assert!(!live::take_budget_ask());
     assert_eq!(live::take_no_route(), None);
-    spend::set_spend(SpendSettings::default());
-    budget::forget_week();
     let _ = std::fs::remove_dir_all(dir);
 }
 

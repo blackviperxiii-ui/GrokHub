@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use grokhub_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, ToolCard};
+use grokhub_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, TodoWire, ToolCard};
 
 use crate::gate::{Gate, PermitWait};
 use crate::tools::DesktopOps;
@@ -705,6 +705,9 @@ impl NativeEngine {
             return Ok(());
         };
         ep.turn = seed.turn;
+        if !self.history.is_empty() {
+            ep.chat_recap = crate::route::local_fit::chat_recap(&self.history);
+        }
         if open {
             if seed.resume {
                 // "Continue" is not a new goal: keep the goal step. Parks the
@@ -786,6 +789,7 @@ impl NativeEngine {
                 content: vec![crate::ContentPart::InputText(out.reply.clone())],
             },
         ];
+        self.history.extend(turn.clone());
         let cwd = self.workspace.display().to_string();
         let _ = crate::session::record_turn_with(
             &session,
@@ -1159,6 +1163,18 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
         LoopEvent::Meter { .. } | LoopEvent::Compact { .. } => return None,
         LoopEvent::Task { id, title, done } => AcpEvent::Task { id, title, done },
         LoopEvent::Plan(text) => AcpEvent::Plan(text),
+        LoopEvent::Todos(items) => AcpEvent::Todos(
+            items
+                .into_iter()
+                .map(|t| TodoWire {
+                    id: t.id,
+                    content: t.content,
+                    status: t.status,
+                    how: t.how,
+                    source: t.source,
+                })
+                .collect(),
+        ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
@@ -1167,6 +1183,17 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
         } => AcpEvent::Unverified {
             paths,
             replaced_text,
+        },
+        LoopEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
+        } => AcpEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
         },
         LoopEvent::McpApp { id, app } => AcpEvent::McpApp {
             id,
@@ -2174,5 +2201,118 @@ mod tests {
             read: || Some(10u64),
         };
         assert!(!same.halted());
+    }
+
+    #[test]
+    fn prompt_episode_appends_history_and_passes_recap_to_next_episode() {
+        struct StubDesk;
+        impl crate::tools::DesktopOps for StubDesk {
+            fn halted(&self) -> bool {
+                false
+            }
+            fn locked(&self) -> bool {
+                false
+            }
+            fn call(&self, name: &str, _args: &serde_json::Value) -> crate::tools::ToolOutput {
+                crate::tools::ToolOutput::ok(format!("stub {name}"))
+            }
+        }
+        struct EpModel {
+            requests: std::sync::Mutex<Vec<Vec<InputItem>>>,
+        }
+        impl ModelClient for EpModel {
+            fn stream(
+                &self,
+                req: &crate::ResponsesRequest,
+                _cancel: &CancelToken,
+                _sink: &mut dyn FnMut(crate::StreamEvent),
+            ) -> Result<crate::TurnOutput, crate::ClientError> {
+                self.requests.lock().unwrap().push(req.input.clone());
+                Ok(crate::TurnOutput {
+                    text: "Waiting for confirmation on Downloads cleanup.".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let dir = crate::harness::test_dir("eng-episode-history");
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let client = Arc::new(EpModel {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        struct EpHalt;
+        impl crate::run::HaltCheck for EpHalt {
+            fn halted(&self) -> bool {
+                false
+            }
+        }
+        let mut eng = NativeEngine::new(EngineParts {
+            client: client.clone(),
+            workspace: dir.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: "ep-hist-chat".into(),
+            auth_kind: AuthKind::ApiKey,
+            max_turns: 4,
+            cancel: CancelToken::new(),
+            steer: SteerQueue::new(),
+            halt: Box::new(EpHalt),
+            gate: Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: true,
+                desktop: true,
+            },
+            desktop: Some(Box::new(StubDesk)),
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        let seed1 = EpisodeSeed {
+            id: "ep-hist-1".into(),
+            chat_id: "ep-hist-chat".into(),
+            turn: 1,
+            resume: false,
+            config_dir: dir.clone(),
+            held: Vec::new(),
+            access: crate::harness::AccessMode::Supervised,
+        };
+        eng.set_episode(Some(seed1));
+        eng.prompt(
+            "Clean up the 167 MB of old installers in Downloads.",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            eng.history.len(),
+            2,
+            "prompt_episode must append user+reply"
+        );
+
+        // Second armed episode after the first one returned: next message carries chat recap.
+        let seed2 = EpisodeSeed {
+            id: "ep-hist-2".into(),
+            chat_id: "ep-hist-chat".into(),
+            turn: 2,
+            resume: false,
+            config_dir: dir.clone(),
+            held: Vec::new(),
+            access: crate::harness::AccessMode::Supervised,
+        };
+        eng.set_episode(Some(seed2));
+        eng.prompt("and you still aren't", None, &mut |_| {})
+            .unwrap();
+        assert_eq!(eng.history.len(), 4);
+        let reqs = client.requests.lock().unwrap();
+        let worker_text = reqs[1]
+            .iter()
+            .map(crate::compact::message_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            worker_text.contains("167 MB of old installers in Downloads"),
+            "second episode worker input must include chat recap: {worker_text}"
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1220,11 +1220,7 @@ fn always_allow_stops_only_for_hard_classes() {
         "echo 'timeout 3' | sudo tee /boot/loader/loader.conf",
         "sudo cp linux.efi /efi/EFI/Linux/",
         "echo x > /boot/test",
-        "rm -rf ~/Documents",
         "shred -u notes.txt",
-        "sendmail user@example.com < report.txt",
-        "secret-tool lookup service nextdns",
-        "cat ~/.local/share/keyrings/login.keyring",
     ] {
         for mode in [PermMode::Always, PermMode::Ask] {
             assert_eq!(
@@ -1238,13 +1234,66 @@ fn always_allow_stops_only_for_hard_classes() {
             );
         }
     }
-    for tool in ["shop__purchase", "gmail__send_email"] {
+    // A secret store read runs on the credentials rail, its output masked:
+    // Always runs it. Supervised asks for `secret-tool` as for any program it
+    // doesn't know, and runs `cat`, which only reads.
+    for (command, supervised) in [
+        ("secret-tool lookup service nextdns", Decision::Ask),
+        ("cat ~/.local/share/keyrings/login.keyring", Decision::Run),
+    ] {
         assert_eq!(
-            decide(PermMode::Always, tool, "{}"),
-            Decision::Ask,
-            "Always parks {tool}"
+            crate::harness::hard_class("run_terminal_command", &shell(command)),
+            Some(crate::harness::HardClass::Credentials),
+            "hard class: {command:?}"
+        );
+        assert_eq!(
+            decide(PermMode::Always, "run_terminal_command", &shell(command)),
+            Decision::Run,
+            "{command:?}"
+        );
+        assert_eq!(
+            decide(PermMode::Ask, "run_terminal_command", &shell(command)),
+            supervised,
+            "{command:?}"
         );
     }
+    // A send Loadout puts on the wire itself runs on the send rail: Always
+    // runs it and Supervised still asks, as for any shell command.
+    let sendmail = shell("sendmail user@example.com < report.txt");
+    assert_eq!(
+        decide(PermMode::Always, "run_terminal_command", &sendmail),
+        Decision::Run
+    );
+    assert_eq!(
+        decide(PermMode::Ask, "run_terminal_command", &sendmail),
+        Decision::Ask
+    );
+    // Reversible Delete commands run via AutoBackup under Always and still ask under Ask.
+    let rm_docs = "rm -rf ~/Documents";
+    assert_eq!(
+        decide(PermMode::Always, "run_terminal_command", &shell(rm_docs)),
+        Decision::Run,
+        "Always uses AutoBackup for {rm_docs:?}"
+    );
+    assert_eq!(
+        decide(PermMode::Ask, "run_terminal_command", &shell(rm_docs)),
+        Decision::Ask,
+        "Ask still parks {rm_docs:?}"
+    );
+    // A payment runs on the money rail: one that names no amount is refused.
+    assert_eq!(
+        decide(PermMode::Always, "shop__purchase", "{}"),
+        Decision::Refuse(
+            "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
+                .into()
+        ),
+    );
+    // A connector send passes the send rail, so only the ordinary gate is left:
+    // this test registers no gmail tool.
+    assert_eq!(
+        decide(PermMode::Always, "gmail__send_email", "{}"),
+        Decision::Refuse("unknown tool `gmail__send_email`".into())
+    );
     // The floor refuses outright; a deny rule beats Always.
     for command in [
         "sudo mkfs.ext4 /dev/sdb1",

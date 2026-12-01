@@ -27,7 +27,6 @@ const OFF: Shape = {
   quietStart: "",
   quietEnd: "",
   dailyTokenBudget: 0,
-  pauseOverBudget: false,
   lane: "coding",
 };
 

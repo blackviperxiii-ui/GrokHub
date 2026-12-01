@@ -55,6 +55,7 @@ mod approval;
 mod at_rest;
 mod audit;
 mod backend;
+mod backup;
 mod brain_tune;
 mod canary;
 mod changes;
@@ -74,13 +75,17 @@ mod park;
 pub mod post_turn;
 mod proactive;
 pub mod provenance;
+mod rails;
+pub use rails::{note_spend, runs_on_rail, scrub};
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
 mod self_manage;
+pub mod send_hold;
 mod span;
 mod span_search;
 mod span_tail;
+mod spend_log;
 mod trail;
 pub mod weekly_review;
 
@@ -103,6 +108,16 @@ pub use backend::{
     computer_tool_names, desk_access, desk_action, desk_args, desk_decide, desk_span,
     grok_build_click, park_desk_call, ClickOutcome, ClickRequest, ComputerUseBackend, DeskCall,
     CU_TRACE,
+};
+pub use backup::{
+    backup_strategy, backup_strategy_for, backups_root, execute_file_snapshot_delete,
+    extract_action_targets, extract_registry_key, extract_service_name, is_auto_backup_covered,
+    is_raw_block_or_boot_command, is_typed_delete_tool, list_backups, load_backup,
+    parse_sc_qc_start_type, prepare_tool_backup, prune_backups, rollback_after_failed_verify,
+    run_with_backup, snapshot_drivers, snapshot_git_ref, snapshot_paths, snapshot_registry,
+    snapshot_restore_point, snapshot_service, undo_backup, BackedUpPath, BackupManifest,
+    BackupStrategy, DriverBackup, GitBackup, RegistryBackup, RestorePointBackup, ServiceBackup,
+    UndoBackupResult, DEFAULT_BUDGET_BYTES, RETENTION_DAYS, UNCOVERABLE_CLASSES,
 };
 pub use brain_tune::{
     apply_brain_tweak, brain_ask, propose, user_version, BrainAsk, PlaybookTarget, PolicyTarget,
@@ -162,8 +177,8 @@ pub use git_words::{
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,
-    delete_targets, desk_classify, hard_class, hard_floor, needs_window, set_mod_roots, ClickRule,
-    ClickTarget, HardClass, HardFloor, HardHit, NO_BIN_HINT, TARGET_HINT,
+    delete_targets, desk_classify, hard_class, hard_floor, holds_send, needs_window, set_mod_roots,
+    ClickRule, ClickTarget, HardClass, HardFloor, HardHit, NO_BIN_HINT, TARGET_HINT,
 };
 pub use ladder::{hard_target, ladder_span, Ladder, LadderStep, Rung, RECOVERY_TOOL};
 pub use mindcheck::{

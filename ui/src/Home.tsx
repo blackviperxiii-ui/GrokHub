@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  getHome,
+  getHomeLayout,
+  getHomeSlot,
   homeOpenClip,
   homeTurnOn,
   homeSetup,
@@ -11,6 +12,7 @@ import {
   libraryPlay,
   openUrl,
   pulseAct,
+  uiReady,
   type HomePage,
   type HomeSlot,
   type HomeTile,
@@ -404,14 +406,33 @@ function body(tile: HomeTile, slot: HomeSlot, go: HomeRoutes, remote: boolean, r
           go={go}
           remote={remote}
           reload={reload}
-          stale={staleLabel(tile.view.updatedMs, slot.refreshSecs, now)}
+          stale={tile.view.state === "warming" ? null : staleLabel(tile.view.updatedMs, slot.refreshSecs, now)}
         />
       );
   }
 }
 
-/** Home: the cabin's tile grid from the same home_layout.json, every tile
- * filled with what this computer knows. Edit Home saves that same file. */
+const SLOW_MODULES = new Set([
+  "pc_loadout",
+  "up_next",
+  "now_playing",
+  "game_library",
+  "what_to_play",
+  "storage",
+  "frame_rate",
+  "audio_check",
+  "stream_check",
+  "squad",
+  "clips",
+  "systems_brief",
+  "coach_tip",
+  "local_ai",
+  "connection",
+  "game_mode",
+]);
+
+/** Home: the cabin's tile grid from the same home_layout.json, shell first
+ * with each tile loading behind it. Edit Home saves that same file. */
 export function Home({
   conversationId,
   remote,
@@ -419,6 +440,9 @@ export function Home({
 }: HomeRoutes & { conversationId?: string; remote: boolean }) {
   const [page, setPage] = useState<HomePage | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [slotTiles, setSlotTiles] = useState<Record<string, HomeTile>>({});
+  const [slotPending, setSlotPending] = useState<Record<string, boolean>>({});
+  const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
   const row = useChipRow({ surface: "home" });
 
   function tapChip(chip: QuickChip) {
@@ -443,51 +467,117 @@ export function Home({
   // Home has shown data before, so a failed read keeps it and says so.
   const [offline, setOffline] = useState(false);
   const shown = useRef(false);
+  const shellMarked = useRef(false);
+  const inFlightSlots = useRef<Set<string>>(new Set());
+  const cycleBusy = useRef(false);
+  const liveRef = useRef(true);
+
+  const loadSlot = (module: string, convId?: string): Promise<void> => {
+    if (inFlightSlots.current.has(module)) return Promise.resolve();
+    inFlightSlots.current.add(module);
+    setSlotPending((prev) => ({ ...prev, [module]: true }));
+    setSlotErrors((prev) => {
+      if (!(module in prev)) return prev;
+      const next = { ...prev };
+      delete next[module];
+      return next;
+    });
+    return Promise.resolve()
+      .then(() => getHomeSlot(module, convId))
+      .then(
+        (tile) => {
+          if (!liveRef.current) return;
+          setSlotTiles((prev) => ({ ...prev, [module]: tile }));
+          setNow(Date.now());
+          performance.mark?.(`home_tile_filled:${module}`);
+        },
+        (err) => {
+          if (!liveRef.current) return;
+          setSlotErrors((prev) => ({ ...prev, [module]: String(err) }));
+        },
+      )
+      .finally(() => {
+        inFlightSlots.current.delete(module);
+        if (liveRef.current) {
+          setSlotPending((prev) => ({ ...prev, [module]: false }));
+        }
+      });
+  };
+
+  const runReadCycle = async (convId?: string): Promise<void> => {
+    if (cycleBusy.current) return;
+    cycleBusy.current = true;
+    try {
+      const p = await getHomeLayout(convId);
+      if (!liveRef.current) return;
+      shown.current = true;
+      setPage(p);
+      setNote(null);
+      setOffline(false);
+      setNow(Date.now());
+      if (!shellMarked.current) {
+        shellMarked.current = true;
+        performance.mark?.("home_shell_painted");
+        void uiReady?.("home_shell_painted", Math.round(performance.now()))?.catch(() => {});
+      }
+      const slow = p.slots.filter((s) => SLOW_MODULES.has(s.module));
+      await Promise.allSettled(slow.map((s) => loadSlot(s.module, convId)));
+    } catch (err) {
+      if (!liveRef.current) return;
+      setNow(Date.now());
+      if (shown.current) setOffline(true);
+      else setNote(String(err));
+    } finally {
+      cycleBusy.current = false;
+    }
+  };
 
   useEffect(() => {
-    let live = true;
-    getHome(conversationId).then(
-      (p) => {
-        if (!live) return;
-        shown.current = true;
-        setPage(p);
-        setNote(null);
-        setOffline(false);
-        setNow(Date.now());
-      },
-      (err) => {
-        if (!live) return;
-        setNow(Date.now());
-        if (shown.current) setOffline(true);
-        else setNote(String(err));
-      },
-    );
-    // A slow answer for an older read never overwrites a newer one.
+    liveRef.current = true;
+    inFlightSlots.current.clear();
+    cycleBusy.current = false;
+    setSlotTiles({});
+    setSlotPending({});
+    setSlotErrors({});
+    void runReadCycle(conversationId);
     return () => {
-      live = false;
+      liveRef.current = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, reads]);
 
-  // Ask again at the fastest tile's cadence, only while Home can be seen.
+  // Ask again at the fastest tile's cadence, re-arming only after a read
+  // cycle completes so slow probes can never pile up.
   const every = page ? pollSecs(page.slots) : null;
   useEffect(() => {
     if (every === null) return;
+    let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = () => {
       clearTimeout(timer);
-      if (document.visibilityState !== "hidden") timer = setTimeout(() => setReads((n) => n + 1), every * 1000);
+      if (!active || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => {
+        if (!active || document.visibilityState === "hidden") return;
+        if (cycleBusy.current) {
+          arm();
+          return;
+        }
+        void runReadCycle(conversationId).finally(arm);
+      }, every * 1000);
     };
     const onShow = () => {
       if (document.visibilityState === "hidden") clearTimeout(timer);
-      else setReads((n) => n + 1);
+      else if (!cycleBusy.current) void runReadCycle(conversationId).finally(arm);
     };
     arm();
     document.addEventListener("visibilitychange", onShow);
     return () => {
+      active = false;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onShow);
     };
-  }, [every, reads]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [every, conversationId, reads]);
 
   return (
     <PageShell className="home" aria-label="Home">
@@ -512,7 +602,6 @@ export function Home({
           </button>
         </p>
       )}
-      {page === null && !note && <p className="empty">Loading Home…</p>}
       {editing && (
         <HomeEdit
           onDone={(saved) => {
@@ -539,19 +628,35 @@ export function Home({
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">
-            {page.slots.map((slot) => (
-              <li
-                key={slot.slot}
-                className={`home-tile ${slot.size}${slot.tile.kind === "objectives" ? " objective-tile" : ""}${away(slot.tile) ? " away" : ""}`}
-                aria-label={slot.name}
-              >
-                <h3>
-                  {slot.name}
-                  {slot.tile.kind === "view" && slot.tile.view.tag && <span className="home-tag">{slot.tile.view.tag}</span>}
-                </h3>
-                {body(slot.tile, slot, routes, remote, reload, now)}
-              </li>
-            ))}
+            {page.slots.map((slot) => {
+              const tile = slotTiles[slot.module] ?? slot.tile;
+              const pending = SLOW_MODULES.has(slot.module) && Boolean(slotPending[slot.module]) && !(slot.module in slotTiles);
+              const err = slotErrors[slot.module];
+              return (
+                <li
+                  key={slot.slot}
+                  className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}`}
+                  aria-label={slot.name}
+                >
+                  <h3>
+                    {slot.name}
+                    {!pending && !err && tile.kind === "view" && tile.view.tag && <span className="home-tag">{tile.view.tag}</span>}
+                  </h3>
+                  {err ? (
+                    <div className="home-stack state-error">
+                      <span className="home-muted">{err}</span>
+                      <button type="button" className="quiet" onClick={() => void loadSlot(slot.module, conversationId)}>
+                        Try again
+                      </button>
+                    </div>
+                  ) : pending ? (
+                    <span className="home-muted">Loading…</span>
+                  ) : (
+                    body(tile, slot, routes, remote, reload, now)
+                  )}
+                </li>
+              );
+            })}
           </ul>
           <div className="home-glance" role="group" aria-label="At a glance">
             <button type="button" onClick={() => go.onOpen("memory")}>

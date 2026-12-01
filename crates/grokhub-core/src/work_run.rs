@@ -73,15 +73,29 @@ pub fn begin_run(card: &mut BoardCard, kind: WorkKind, session: &str, model: &st
 /// their checks pass, so its run's to-dos leave them alone. True when the card
 /// changed.
 pub fn mirror_todos(card: &mut BoardCard, todos: &[(String, String)], now: u64) -> bool {
+    let rows: Vec<(String, String, Option<String>)> = todos
+        .iter()
+        .map(|(text, status)| (text.clone(), status.clone(), None))
+        .collect();
+    mirror_todo_rows(card, &rows, now)
+}
+
+/// Mirror `(text, status, how)` rows into the card's steps and checkpoint `next`.
+pub fn mirror_todo_rows(
+    card: &mut BoardCard,
+    todos: &[(String, String, Option<String>)],
+    now: u64,
+) -> bool {
     if card.workflow.is_some() {
         return false;
     }
     let steps = clean_steps(
         todos
             .iter()
-            .map(|(text, status)| WorkStep {
+            .map(|(text, status, how)| WorkStep {
                 text: text.clone(),
                 status: step_status(status),
+                how: how.clone().unwrap_or_default(),
                 ..Default::default()
             })
             .collect(),

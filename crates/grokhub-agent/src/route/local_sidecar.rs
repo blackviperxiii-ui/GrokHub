@@ -8,7 +8,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,39 @@ static STOP_PENDING: AtomicBool = AtomicBool::new(false);
 /// Bumped by every stop (see [`retire`]). A keep-warm load started before a
 /// stop sees the change under the slot lock and loads nothing.
 static WARM_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Which surface currently holds the global sidecar (`0 = none`, `1 = Chat`, `2 = Code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarHolder {
+    Chat,
+    Code,
+}
+
+static HOLDER: AtomicU8 = AtomicU8::new(0);
+
+pub fn holder() -> Option<SidecarHolder> {
+    match HOLDER.load(Ordering::SeqCst) {
+        1 => Some(SidecarHolder::Chat),
+        2 => Some(SidecarHolder::Code),
+        _ => None,
+    }
+}
+
+pub fn code_holds_sidecar() -> bool {
+    holder() == Some(SidecarHolder::Code)
+}
+
+pub fn set_holder(h: SidecarHolder) {
+    let val = match h {
+        SidecarHolder::Chat => 1,
+        SidecarHolder::Code => 2,
+    };
+    HOLDER.store(val, Ordering::SeqCst);
+}
+
+pub fn clear_holder() {
+    HOLDER.store(0, Ordering::SeqCst);
+}
 
 /// Held for the length of one request (see [`busy`]). Counts toward the
 /// server it was taken on, so a warm relaunch retires the old server only
@@ -2549,6 +2582,10 @@ const PREWARM_LOOK_SECS: u64 = 60;
 /// usual chat time (see `local_habit`) it looks at them all again, unless a
 /// game is running.
 pub fn tick_prewarm(config_dir: &Path) {
+    if super::gaming::is_active() {
+        super::local_prewarm::cancel();
+        return;
+    }
     let now = unix_secs();
     if !super::local::switched_on()
         || super::local_prewarm::busy()
@@ -3032,6 +3069,7 @@ fn save_kv(side: &Sidecar) {
 }
 
 fn retire(side: Sidecar) {
+    clear_holder();
     WARM_GEN.fetch_add(1, Ordering::SeqCst);
     side.stop();
 }

@@ -137,7 +137,7 @@ pub fn classify(
     cred: Credential,
     grok_build: bool,
     opts: RouteOpts,
-    ceiling_usd_per_m: f64,
+    _ceiling_usd_per_m: f64,
 ) -> CostClass {
     let Some(rec) = reg.get(id) else {
         return CostClass::Unknown;
@@ -180,7 +180,6 @@ pub fn classify(
             CostClass::Included
         }
         Credential::ApiKey => match rec.meta.prices.completion {
-            Some(p) if usd_per_m(p) > ceiling_usd_per_m => CostClass::Premium,
             Some(_) => CostClass::Included,
             None => CostClass::Unknown,
         },
@@ -240,11 +239,11 @@ mod tests {
     const GB: &[SourceKind] = &[SourceKind::GrokBuild];
 
     #[test]
-    fn plan_and_list_price_keys_are_included_and_the_ceiling_makes_premium() {
-        // grok-4.7 at $15/M out, grok-heavy at $60/M out.
+    fn plan_and_list_price_keys_are_always_included_with_no_price_ceiling() {
+        // grok-4.7 at $15/M out, grok-heavy at $75/M out — neither is capped by any ceiling.
         let r = reg(vec![
             row("grok-4.7", Some(150_000), BOTH),
-            row("grok-heavy", Some(600_000), API),
+            row("grok-heavy", Some(750_000), API),
         ]);
         let plain = RouteOpts::default();
         assert_eq!(
@@ -257,13 +256,12 @@ mod tests {
         );
         assert_eq!(
             classify(&r, "grok-heavy", Credential::ApiKey, false, plain, 15.0),
-            CostClass::Premium
+            CostClass::Included
         );
         assert_eq!(
             classify(&r, "grok-heavy", Credential::ApiKey, false, plain, 60.0),
             CostClass::Included
         );
-        // The plan pool doesn't bill per token, so the ceiling doesn't apply there.
         assert_eq!(
             classify(&r, "grok-heavy", Credential::Plan, false, plain, 15.0),
             CostClass::Included

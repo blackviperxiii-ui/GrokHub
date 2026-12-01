@@ -62,6 +62,9 @@ pub struct WorkStep {
     pub text: String,
     #[serde(default)]
     pub status: StepStatus,
+    /// Optional brief note explaining how this step is done.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub how: String,
     /// The check that must pass before the step is Done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<crate::workflow::Gate>,
@@ -169,6 +172,7 @@ pub fn clean_steps(steps: Vec<WorkStep>) -> Vec<WorkStep> {
         .into_iter()
         .map(|s| WorkStep {
             text: clip_line(&s.text, STEP_TEXT_MAX),
+            how: clip_line(&s.how, CHECKPOINT_GOAL_MAX),
             ..s
         })
         .filter(|s| !s.text.is_empty())

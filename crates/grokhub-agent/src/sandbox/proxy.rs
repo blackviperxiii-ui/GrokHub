@@ -179,7 +179,7 @@ fn serve(client: TcpStream, config_dir: &Path) {
     serve_with(client, &|host, url| {
         let basis = super::net_allow::verdict(config_dir, host)?;
         match guard_egress(config_dir, &EgressReq::new(url, &[])) {
-            GateOutcome::Allow => Ok(Pass {
+            GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(Pass {
                 inward_ok: basis.reaches_private(),
                 #[cfg(unix)]
                 unmask: super::mask::session().intercepts(host),

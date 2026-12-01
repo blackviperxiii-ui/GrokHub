@@ -9,6 +9,7 @@ import {
   statusFromWork,
   StatusTracker,
   StepTracker,
+  TodoProgress,
   UsageMeter,
   UsageRing,
 } from "./Progress";
@@ -122,5 +123,21 @@ describe("UsageMeter", () => {
     expect(container.querySelector(".usage-ring")).toHaveAttribute("aria-hidden", "true");
     expect(container.querySelector(".usage-ring-pct")).toHaveTextContent("25%");
     expect(screen.getByText("Short window: 25% used")).toBeInTheDocument();
+  });
+});
+
+describe("TodoProgress", () => {
+  it("renders 2/5 and non-hot GlowBar at 40% and stays calm at 100%", () => {
+    const { rerender } = render(<TodoProgress done={2} total={5} label="Task steps" />);
+    expect(screen.getByText("2/5")).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar", { name: "Task steps" });
+    expect(bar).toHaveClass("glow-bar", "glow-bar--progress", "todo-progress-bar");
+    expect(bar).not.toHaveClass("glow-bar--hot");
+    expect(bar).toHaveAttribute("aria-valuenow", "40");
+
+    rerender(<TodoProgress done={5} total={5} label="Task steps" />);
+    expect(screen.getByText("5/5")).toBeInTheDocument();
+    expect(bar).not.toHaveClass("glow-bar--hot");
+    expect(bar).toHaveAttribute("aria-valuenow", "100");
   });
 });

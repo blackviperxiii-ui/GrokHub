@@ -1030,3 +1030,110 @@ fn wipe_takes_merged_retired_and_proposed_lines_out_of_the_dream_report() {
         text
     );
 }
+
+/// File-grant and machine-state lines are not about the user: they never show
+/// on Personal or reach recall, yet stay on disk for "Forget these".
+#[test]
+fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
+    let tmp = Tmp::new("file-grant");
+    let store = tmp.store();
+    let seed = |id: &str, source: &str, body: &str| NodeDraft {
+        id: id.into(),
+        node_type: NodeType::Fact,
+        created: "2026-12-01T00:00:00Z".into(),
+        updated: "2026-12-01T00:00:00Z".into(),
+        source: source.into(),
+        confidence: 0.9,
+        tags: vec![],
+        body: format!("{body}\n"),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+    for draft in [
+        seed(
+            "scope-file-1",
+            "scope:files:/x",
+            "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-file-2",
+            "scope:files:/x",
+            "File Games/World of Warcraft/_retail_/Data/data/0001.idx · 8 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-file-3",
+            "scope:files:/x",
+            "File Games/World of Warcraft/_retail_/Data/data/0002.idx · 8 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-system-1",
+            "scope:system_state",
+            "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
+        ),
+        seed(
+            "scope-history-1",
+            "scope:browser_history:firefox",
+            "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+        ),
+        seed(
+            "scope-history-2",
+            "scope:browser_history:firefox",
+            "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+        ),
+        seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
+    ] {
+        store.remember(&draft).unwrap();
+    }
+
+    let (rows, locked) = memory_rows(&store);
+    assert_eq!(locked, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "Plays World of Warcraft");
+    let text = memory_text(&store);
+    assert!(!text.contains("SteamLibrary"), "{text}");
+    assert!(!text.contains("disk C:"), "{text}");
+    assert!(!text.contains("Visited"), "{text}");
+    assert!(!text.contains("fixture-docs.test"), "{text}");
+
+    let opts = RecallOpts {
+        now_ms: NOW,
+        half_life_secs: 0.0,
+        cap: 10,
+        meaning: None,
+    };
+    assert_eq!(
+        store
+            .recall_hybrid(&["call".into(), "duty".into()], &opts)
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .recall_hybrid(&["fixture".into(), "docs".into()], &opts)
+            .len(),
+        0
+    );
+    let wow = store.recall_hybrid(&["warcraft".into()], &opts);
+    assert_eq!(
+        wow.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["fact-wow"]
+    );
+    assert_eq!(store.recallable().0.len(), 1);
+    assert_eq!(store.plain_recallable().len(), 1);
+
+    // Hidden, never deleted: Settings > Permissions still sees them.
+    assert_eq!(store.node_file_count(), 7);
+    assert_eq!(store.live_from_source("scope:files:").0.len(), 3);
+    assert_eq!(
+        store
+            .live_from_source("scope:browser_history:firefox")
+            .0
+            .len(),
+        2
+    );
+    assert!(is_profile_excluded_source("scope:files:/x"));
+    assert!(is_profile_excluded_source("scope:system_state"));
+    assert!(is_profile_excluded_source("scope:browser_history:firefox"));
+    assert!(!is_profile_excluded_source("scope:apps"));
+    assert!(!is_profile_excluded_source("chat:t1#2"));
+}

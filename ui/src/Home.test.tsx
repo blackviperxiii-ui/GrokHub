@@ -2,10 +2,13 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { HomePage, HomeSlot, PulseAct, PulsePage, QuickChip, TileRow, TileView, Xp } from "./api";
+import type { HomePage, HomeSlot, HomeTile, PulseAct, PulsePage, QuickChip, TileRow, TileView, Xp } from "./api";
 
 const api = vi.hoisted(() => ({
   getHome: vi.fn<(conversationId?: string) => Promise<HomePage>>(),
+  getHomeLayout: vi.fn<(conversationId?: string) => Promise<HomePage>>(),
+  getHomeSlot: vi.fn<(module: string, conversationId?: string) => Promise<HomeTile>>(),
+  uiReady: vi.fn<(mark?: string, uiMs?: number) => Promise<void>>(),
   pulseAct: vi.fn<(id: string, act: PulseAct) => Promise<PulsePage>>(),
   quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
@@ -183,7 +186,19 @@ const tile = (name: string) => screen.getByRole("listitem", { name });
 
 describe("Home", () => {
   beforeEach(() => {
+    let lastPage: HomePage | null = null;
     api.getHome.mockReset();
+    api.getHomeLayout.mockReset().mockImplementation(async (conversationId?: string) => {
+      const p = await api.getHome(conversationId);
+      lastPage = p;
+      return p;
+    });
+    api.getHomeSlot.mockReset().mockImplementation(async (module: string) => {
+      const slotMatch = lastPage?.slots.find((s) => s.module === module);
+      if (!slotMatch) throw new Error(`missing slot ${module}`);
+      return slotMatch.tile;
+    });
+    api.uiReady.mockReset().mockResolvedValue();
     api.pulseAct.mockReset().mockResolvedValue({} as PulsePage);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
@@ -816,5 +831,73 @@ describe("Home", () => {
   it("groups XP as the cabin does", () => {
     expect(grouped(2340)).toBe("2,340");
     expect(grouped(0)).toBe("0");
+  });
+
+  it("renders Home heading and 3 slot frames while slow slots are still loading, never Loading Home…", async () => {
+    const missionControl: HomePage = {
+      ...PAGE,
+      slots: [
+        PAGE.slots[0],
+        PAGE.slots[1],
+        PAGE.slots.find((s) => s.module === "up_next")!,
+      ],
+    };
+    api.getHomeLayout.mockResolvedValue(missionControl);
+    api.getHomeSlot.mockImplementation(() => new Promise(() => {}));
+    render(<Home {...routes()} remote={false} />);
+    expect(screen.getByRole("heading", { name: "Home" })).toBeVisible();
+    const grid = await screen.findByRole("list", { name: "Tiles" });
+    expect(within(grid).getAllByRole("listitem")).toHaveLength(3);
+    expect(screen.queryByText(/Loading Home/)).toBeNull();
+    expect(within(tile("PC Loadout")).getByText("Loading…")).toBeVisible();
+    expect(within(tile("Up Next")).getByText("Loading…")).toBeVisible();
+  });
+
+  it("shows a failed slow tile's own Try again button without affecting the rest of Home", async () => {
+    const missionControl: HomePage = {
+      ...PAGE,
+      slots: [
+        PAGE.slots[0],
+        PAGE.slots[1],
+        PAGE.slots.find((s) => s.module === "up_next")!,
+      ],
+    };
+    api.getHomeLayout.mockResolvedValue(missionControl);
+    api.getHomeSlot.mockImplementation(async (module: string) => {
+      if (module === "pc_loadout") throw new Error("pc probe timed out");
+      return missionControl.slots.find((s) => s.module === module)!.tile;
+    });
+    render(<Home {...routes()} remote={false} />);
+    const pcTile = await screen.findByRole("listitem", { name: "PC Loadout" });
+    expect(await within(pcTile).findByRole("button", { name: "Try again" })).toBeVisible();
+    expect(tile("Objectives")).toHaveTextContent("Fix the server");
+    expect(tile("Up Next")).toHaveTextContent("Portal 2");
+  });
+
+  it("does not start overlapping getHomeSlot('pc_loadout') calls while one is pending", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const missionControl: HomePage = {
+        ...PAGE,
+        slots: PAGE.slots
+          .filter((s) => ["objectives", "pc_loadout", "up_next"].includes(s.module))
+          .map((s) => (s.module === "pc_loadout" ? { ...s, refreshSecs: 10 } : s)),
+      };
+      api.getHomeLayout.mockResolvedValue(missionControl);
+      api.getHomeSlot.mockImplementation((module: string) => {
+        if (module === "pc_loadout") return new Promise(() => {});
+        const found = missionControl.slots.find((s) => s.module === module);
+        return Promise.resolve(found!.tile);
+      });
+      render(<Home {...routes()} remote={false} />);
+      await screen.findByRole("listitem", { name: "PC Loadout" });
+      await waitFor(() => {
+        expect(api.getHomeSlot.mock.calls.filter(([m]) => m === "pc_loadout")).toHaveLength(1);
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(api.getHomeSlot.mock.calls.filter(([m]) => m === "pc_loadout")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

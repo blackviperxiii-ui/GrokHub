@@ -116,25 +116,66 @@ fn is_notion_mcp_tool(name: &str) -> bool {
         || low.contains("notion_query")
 }
 
-/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
-/// ahead of repo file tools so the model's first call is a board lookup.
-pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
-    if !asks_notion_board(ask) || tools.is_empty() {
+/// Prioritize MCP tools matching the ask's connector intent or active board connector ahead
+/// of generic file tools so connector asks call the connector first.
+pub fn prefer_connector_mcp_first(
+    tools: &mut Vec<serde_json::Value>,
+    ask: &str,
+    card_connector: Option<&str>,
+) {
+    if tools.is_empty() {
         return;
     }
-    let mut notion = Vec::new();
+    let services = crate::mcp::connected_service_names();
+    let intent = crate::route::read_intent(
+        ask,
+        &crate::route::IntentCtx {
+            connected_services: &services,
+            board_connector: card_connector,
+        },
+    );
+    let target_conn = intent
+        .named_connector()
+        .map(str::to_string)
+        .or_else(|| card_connector.map(|s| s.trim().to_ascii_lowercase()))
+        .or_else(|| asks_notion_board(ask).then(|| "notion".to_string()));
+    let Some(conn) = target_conn else {
+        return;
+    };
+
+    let matches_target = |name: &str| -> bool {
+        let low = name.to_ascii_lowercase();
+        if conn == "mcp" {
+            low.contains("__")
+        } else if conn == "notion" {
+            is_notion_mcp_tool(name)
+        } else {
+            low.starts_with(&format!("{conn}__")) || low.contains(&format!("{conn}-"))
+        }
+    };
+
+    let mut preferred = Vec::new();
     let mut search = Vec::new();
     let mut rest = Vec::new();
     for tool in tools.drain(..) {
         match tool["name"].as_str() {
-            Some(n) if is_notion_mcp_tool(n) => notion.push(tool),
-            Some("search_tool") | Some("use_tool") => search.push(tool),
+            Some(n) if matches_target(n) => preferred.push(tool),
+            Some("search_tool") | Some("use_tool") | Some("tool_search") => search.push(tool),
             _ => rest.push(tool),
         }
     }
-    tools.extend(notion);
+    tools.extend(preferred);
     tools.extend(search);
     tools.extend(rest);
+}
+
+/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
+/// ahead of repo file tools so the model's first call is a board lookup.
+pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
+    if !asks_notion_board(ask) {
+        return;
+    }
+    prefer_connector_mcp_first(tools, ask, Some("notion"));
 }
 
 /// True when this on-device request is a coding turn (Code tab or Task/Repair).
@@ -465,6 +506,42 @@ mod tests {
         assert!(
             coding_bytes * 2 < full_bytes,
             "coding payload should be less than half of full: full={full_bytes} coding={coding_bytes}"
+        );
+    }
+
+    #[test]
+    fn local_only_code_session_with_notion_connected_has_notion_tools_in_schema() {
+        use crate::gate::{Gate, PermMode};
+        use crate::tools::schemas_for_job;
+
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let _mcp = crate::mcp::install_test_tools(&[
+            (
+                "notion",
+                "notion-search",
+                "Search Notion pages and databases",
+                false,
+            ),
+            ("notion", "notion-fetch", "Fetch a Notion page", false),
+        ]);
+        crate::code_guard::set(
+            "code-notion-schema",
+            Some(std::sync::Arc::new(|_, _, _| None)),
+        );
+        let gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let mut schemas = schemas_for_job(&gate, &tool_set_for_session("code-notion-schema"));
+        filter_tools_keeping_mcp(&mut schemas, true);
+        crate::code_guard::set("code-notion-schema", None);
+
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            names.contains(&"notion__notion-search") && names.contains(&"notion__notion-fetch"),
+            "expected Notion MCP tools in local-only Code schema list: {names:?}"
         );
     }
 }

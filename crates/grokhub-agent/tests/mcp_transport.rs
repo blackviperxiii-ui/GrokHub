@@ -1560,7 +1560,7 @@ impl ModelClient for ApprovalScript {
                 calls: vec![FunctionCall {
                     call_id: "hard-1".into(),
                     name: "run_terminal_command".into(),
-                    arguments: r#"{"command":"rm -rf old"}"#.into(),
+                    arguments: r#"{"command":"shred --version"}"#.into(),
                 }],
                 usage: Usage::default(),
                 ..Default::default()

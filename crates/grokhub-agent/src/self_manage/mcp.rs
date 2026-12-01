@@ -114,6 +114,17 @@ impl<'a> SelfServer<'a> {
             arguments: &arguments,
         }) {
             GateOutcome::Allow => None,
+            GateOutcome::AutoBackup { class, .. } => {
+                if let Err(err) =
+                    hx::prepare_tool_backup(self.config_dir, None, class, &mcp, &arguments)
+                {
+                    let why = format!("Auto-backup failed before execution: {err}");
+                    self.span(hx::Span::deny("", &mcp, &span_args, &why, class.as_str()));
+                    return (false, why);
+                }
+                self.span(hx::Span::hard_approve("", &mcp, &span_args, class));
+                Some(class)
+            }
             GateOutcome::Refuse { reason } => {
                 self.span(hx::Span::deny(
                     "",

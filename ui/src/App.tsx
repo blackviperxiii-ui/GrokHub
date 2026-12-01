@@ -17,6 +17,7 @@ import {
   saveDockLayout,
   shareSchedulerClock,
   takeSkillInstallOffer,
+  uiReady,
   WEB,
   workboardSweepUndo,
   type BoardSwept,
@@ -483,6 +484,9 @@ export function App() {
       stop?.();
     };
   }, [notifyChat]);
+  useEffect(() => {
+    performance.mark?.("app_mounted");
+  }, []);
   // A new update, the local engine finishing or failing, and a Workboard
   // tidy land in the bell, whichever page is open.
   useEffect(() => {
@@ -492,7 +496,7 @@ export function App() {
       if (dropped) unlisten();
       else stops.push(unlisten);
     };
-    void onUpdateAvailable((update) => {
+    const updateReady = onUpdateAvailable((update) => {
       if (update.available)
         notify(
           "info",
@@ -506,7 +510,7 @@ export function App() {
         );
     }).then(keep);
     let downloading = false;
-    void onLocalEngineEvent((event) => {
+    const engineReady = onLocalEngineEvent((event) => {
       if (event.error) {
         downloading = false;
         notify(
@@ -527,6 +531,9 @@ export function App() {
         );
       }
     }).then(keep);
+    void Promise.all([updateReady, engineReady]).then(() => {
+      if (!dropped) void uiReady?.("app_mounted", Math.round(performance.now()))?.catch(() => {});
+    });
     return () => {
       dropped = true;
       for (const stop of stops) stop();

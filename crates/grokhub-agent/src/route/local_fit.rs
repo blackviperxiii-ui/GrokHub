@@ -63,9 +63,9 @@ const OPTIONAL_SECTIONS: &[&str] = &[
     crate::prompt::CODE_SKILLS_SECTION,
 ];
 
-/// Said in the system message when older turns were left out.
-pub const TRIMMED_NOTE: &str = "Earlier turns of this chat were left out to fit the on-device \
-model. If you need something from them, ask.";
+/// Said in the system message when older turns were folded into the recap.
+pub const TRIMMED_NOTE: &str =
+    "Earlier turns are summarized above. Use them; don't ask the user to repeat anything.";
 
 /// Room kept for the model's reply: a quarter of the window, 512 to 4096 tokens.
 pub fn reply_reserve(n_ctx: u64) -> u64 {
@@ -513,12 +513,182 @@ fn without_notes(text: &str) -> &str {
         .map_or(text, |(_, user)| user.strip_prefix("\n\n").unwrap_or(user))
 }
 
-/// Keep the system messages and the newest whole turns that fit `budget`.
-/// A turn starts at a user message, so a tool result never loses its call.
-/// The newest turn always stays. `prior` messages already left out stay
-/// out; when more must go, the cut moves to where the rest fills at most
-/// three quarters of the room, so the next turns fit without moving it
-/// again. Returns how many messages are left out.
+fn clip_middle(s: &str, max_bytes: usize) -> String {
+    let s = s.trim();
+    if s.len() <= max_bytes || max_bytes < 16 {
+        return s.chars().take(max_bytes).collect();
+    }
+    let half = (max_bytes.saturating_sub(5)) / 2;
+    let start: String = s
+        .chars()
+        .scan(0, |acc, ch| {
+            *acc += ch.len_utf8();
+            (*acc <= half).then_some(ch)
+        })
+        .collect();
+    let end_rev: String = s
+        .chars()
+        .rev()
+        .scan(0, |acc, ch| {
+            *acc += ch.len_utf8();
+            (*acc <= half).then_some(ch)
+        })
+        .collect();
+    let end: String = end_rev.chars().rev().collect();
+    format!("{start} ... {end}")
+}
+
+fn compact_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(cmd) = v.get("command").and_then(|x| x.as_str()) {
+            return clip_middle(cmd, 80);
+        }
+        for key in ["path", "target_file", "file_path", "pattern", "query"] {
+            if let Some(val) = v.get(key).and_then(|x| x.as_str()) {
+                return clip_middle(val, 80);
+            }
+        }
+    }
+    clip_middle(trimmed, 80)
+}
+
+/// Compact recap of a chat history for desktop episodes (last N turns plus the
+/// pinned first goal/card turn), reusing Card A's recap builder.
+pub(crate) fn chat_recap(history: &[InputItem]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let first_user_pin = history.iter().find_map(|item| match item {
+        InputItem::Message { role, content } if role == "user" => {
+            let text = content
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::InputText(t) => Some(without_notes(t).trim()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    });
+    let recent_start = history.len().saturating_sub(12);
+    build_recap(&history[recent_start..], first_user_pin.as_deref(), 400)
+}
+
+fn build_recap(
+    dropped_slice: &[InputItem],
+    first_user_pin: Option<&str>,
+    max_tokens: u64,
+) -> String {
+    let max_bytes = (max_tokens as usize).saturating_mul(4);
+    let mut lines = vec!["[Conversation recap]".to_string()];
+
+    // Always pin the first user turn (goal + card carry), middle-clipped if large.
+    if let Some(pin) = first_user_pin {
+        let cleaned = without_notes(pin).trim();
+        if !cleaned.is_empty() {
+            let pin_budget = (max_bytes / 2).clamp(160, 720);
+            lines.push(format!("Goal/Card: {}", clip_middle(cleaned, pin_budget)));
+        }
+    }
+
+    let mut calls: std::collections::HashMap<&str, (&str, String)> =
+        std::collections::HashMap::new();
+    for (idx, item) in dropped_slice.iter().enumerate() {
+        match item {
+            InputItem::Message { role, content } if role == "user" => {
+                // Skip duplicating the exact pinned first message if it's already idx 0.
+                if idx == 0 && first_user_pin.is_some() {
+                    continue;
+                }
+                let text = content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::InputText(t) => Some(without_notes(t).trim()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    lines.push(format!("- User: {}", clip_middle(&text, 140)));
+                }
+            }
+            InputItem::Message { role, content } if role == "assistant" => {
+                let text = content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::InputText(t) => Some(t.trim()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    let first_line = text.lines().next().unwrap_or(&text);
+                    lines.push(format!("- Assistant: {}", clip_middle(first_line, 140)));
+                }
+            }
+            InputItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                calls.insert(call_id.as_str(), (name.as_str(), compact_arg(arguments)));
+            }
+            InputItem::FunctionCallOutput { call_id, output } => {
+                let first_line = output
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                let is_err = first_line.to_ascii_lowercase().contains("error")
+                    || first_line.to_ascii_lowercase().contains("failed");
+                let status = if is_err { "error" } else { "ok" };
+                let label = calls
+                    .get(call_id.as_str())
+                    .map(|(n, a)| format!("{n}({a})"))
+                    .unwrap_or_else(|| "tool".to_string());
+                lines.push(format!(
+                    "- Tool {label}: {status} — {}",
+                    clip_middle(first_line, 160)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    for line in lines {
+        let next_len = if out.is_empty() {
+            line.len()
+        } else {
+            out.len() + 1 + line.len()
+        };
+        if next_len > max_bytes && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    clip_bytes_at_line(&out, max_bytes).to_string()
+}
+
+fn clip_bytes_at_line(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
+}
+
+/// Keep the system messages, an extractive recap of older folded turns, and
+/// the newest whole turns that fit `budget`. Returns how many messages were folded.
 fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> usize {
     let lead = req
         .input
@@ -538,24 +708,25 @@ fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> u
         ..req.clone()
     });
     let room = budget.saturating_sub(fixed);
+    let recap_cap = (room / 4).clamp(64, 384).min(room.saturating_mul(3) / 5);
+    let keep_room = room.saturating_sub(recap_cap);
     let rest = |start: usize| input_tokens(&req.input[start..]);
-    // A cut that no longer starts a turn (the chat changed) starts over.
     let held = Some(lead + prior).filter(|c| prior > 0 && starts.contains(c));
     let from = held.unwrap_or(lead);
     let cut = match held {
-        Some(c) if rest(c) <= room => c,
+        Some(c) if rest(c) <= keep_room => c,
         _ if held.is_none() && rest(lead) <= room => lead,
         _ => starts
             .iter()
             .copied()
             .filter(|&start| start >= from)
-            .find(|&start| rest(start) <= room * 3 / 4)
+            .find(|&start| rest(start) <= keep_room * 3 / 4)
             .or_else(|| {
                 starts
                     .iter()
                     .copied()
                     .filter(|&start| start >= from)
-                    .find(|&start| rest(start) <= room)
+                    .find(|&start| rest(start) <= keep_room)
             })
             .unwrap_or(newest),
     };
@@ -563,6 +734,23 @@ fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> u
         return 0;
     }
     let dropped = cut - lead;
+    let first_user_pin = starts.first().and_then(|&idx| match &req.input[idx] {
+        InputItem::Message { content, .. } => content.iter().find_map(|p| match p {
+            ContentPart::InputText(t) => Some(t.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    // Reserve at least 200 tokens (up to 25% of room, capped at 384) so the recap
+    // survives on tight 4k windows; subsequent SPARE_TOOLS / agents cuts rebalance.
+    let recap_tokens = (room / 4).clamp(200, 384);
+    let recap = build_recap(&req.input[lead..cut], first_user_pin, recap_tokens);
+    if !recap.is_empty() {
+        head.push(InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(recap)],
+        });
+    }
     head.extend(req.input[cut..].iter().cloned());
     req.input = head;
     dropped

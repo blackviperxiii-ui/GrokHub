@@ -45,6 +45,22 @@ fn the_weekly_tidy_posts_one_card_then_waits_a_week() {
     let cards = crate::pulse::cards(&c).unwrap();
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].title, "200 MB of old installers in Downloads");
+    let report = cards[0].pulse.report.as_ref().expect("tidy report");
+    assert!(
+        report
+            .summary
+            .contains("Flagged by the weekly Downloads check"),
+        "{}",
+        report.summary
+    );
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|line| line.contains("setup.exe")),
+        "{:?}",
+        report.evidence
+    );
     assert!(!tidy_tick(&c, NOW + 6 * 24 * 3_600_000, &scan));
     assert_eq!(scans.get(), 1, "not due again until a week has passed");
     assert!(tidy_tick(&c, NOW + 8 * 24 * 3_600_000, &|| vec![finding(

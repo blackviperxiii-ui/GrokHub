@@ -232,6 +232,9 @@ pub struct Episode {
     /// The latest batch's non-desktop results (or a park settle's). A
     /// desktop or look-only step, a park or a deny leaves them as they are.
     pub(crate) outputs: Vec<StepOutput>,
+    /// Compact recap of recent chat turns (user + assistant replies + goal) so
+    /// a resumed or newly armed episode retains chat context.
+    pub(crate) chat_recap: String,
 }
 
 fn cap_text(text: &str, held: &[String]) -> String {
@@ -265,6 +268,7 @@ impl Episode {
             replan_unheard: false,
             used_lessons: Vec::new(),
             outputs: Vec::new(),
+            chat_recap: String::new(),
         }
     }
 

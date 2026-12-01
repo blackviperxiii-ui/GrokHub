@@ -22,6 +22,7 @@ pub(crate) mod mods;
 pub(crate) mod output_budget;
 pub(crate) mod ports;
 pub(crate) mod ptc;
+pub mod rank;
 mod read_file;
 pub(crate) mod registry;
 mod repo_map;

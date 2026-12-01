@@ -143,3 +143,4 @@ src-tauri/src/voice_live.rs:voice_live_stop # in-memory: stops live voice sessio
 src-tauri/src/voice_live.rs:voice_reply_feed # in-memory: feeds TTS audio chunk
 src-tauri/src/voice_live.rs:voice_reply_finish # in-memory: finishes TTS stream
 src-tauri/src/voice_live.rs:voice_reply_hush # in-memory: interrupts TTS playback
+src-tauri/src/send_hold/mod.rs:undo_send_hold # in-memory: flips one Undo flag under a mutex

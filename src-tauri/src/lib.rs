@@ -14,6 +14,7 @@ pub mod auto_fixes;
 pub mod auto_setup;
 pub mod automations;
 pub mod background;
+pub mod backups;
 pub mod bg_runs;
 pub mod bot_screen;
 #[cfg(test)]
@@ -181,6 +182,7 @@ pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
 pub mod sessions_board;
+mod send_hold;
 pub mod settings;
 pub mod shell_update;
 pub mod ship_gate;
@@ -189,6 +191,7 @@ pub mod skills;
 pub mod slash;
 pub mod slash_ops;
 pub mod spend_cards;
+pub mod startup_timing;
 mod steam_checks;
 pub mod storage;
 mod stt_stream;
@@ -299,6 +302,12 @@ pub struct SettingsView {
     pub dock_panels: bool,
     /// The dock's pane layout, kept in `shell.json`.
     pub dock_layout: settings::DockLayout,
+    /// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
+    pub grok_cli_proxy: bool,
+    /// True while the unofficial Grok CLI proxy is auto-paused for 24h.
+    pub grok_cli_proxy_paused: bool,
+    /// Billing team / blocked status line from returned xAI metadata only.
+    pub billing_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,9 +319,15 @@ struct ChatEvent<'a> {
 
 fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
+    let has_api_key = credential::has_key();
+    let billing_note = spend_cards::billing_note(
+        &grokhub_agent::perm::app_config_dir(),
+        signed_in.is_some(),
+        has_api_key,
+    );
     SettingsView {
         close_to_tray: settings.close_to_tray,
-        has_api_key: credential::has_key(),
+        has_api_key,
         plan_note: signed_in
             .as_ref()
             .and_then(|_| spend_cards::plan_note_now()),
@@ -331,6 +346,11 @@ fn view(settings: &ShellSettings) -> SettingsView {
         chat_objectives: settings.chat_objectives,
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
+        grok_cli_proxy: settings.grok_cli_proxy,
+        grok_cli_proxy_paused: grokhub_agent::providers::grok_cli_proxy::is_paused(
+            grokhub_core::now_ms(),
+        ),
+        billing_note,
     }
 }
 
@@ -698,6 +718,19 @@ fn set_dock_panels(state: State<'_, ShellState>, on: bool) -> Result<SettingsVie
     Ok(view(&next))
 }
 
+/// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
+#[tauri::command]
+fn set_grok_cli_proxy(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
+    let next = ShellSettings {
+        grok_cli_proxy: on,
+        ..current(&state)
+    };
+    settings::save(&state.config_dir, &next)?;
+    grokhub_agent::providers::grok_cli_proxy::set_enabled(on);
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    Ok(view(&next))
+}
+
 /// The dock's layout as the person left it (a drag, a resize, a split). It is
 /// cleaned on the way in, so what loads back always obeys the dock's rules.
 #[tauri::command]
@@ -866,6 +899,13 @@ fn run_slash_line(
         screen_record::slash(line, &state.config_dir, remote, conversation_id, reporter)
     {
         return done;
+    }
+    if remote {
+        if let Some(cid) = conversation_id {
+            if owned.is_some_and(|check| !check(cid)) {
+                return Err(remote::NOT_YOURS.into());
+            }
+        }
     }
     let action = slash::parse(line, remote)?;
     if conversation_id.is_some_and(grokhub_agent::scratch::is_scratch)
@@ -1093,7 +1133,14 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
             .with_loopback_url(&url)?;
         return Ok((client, AuthKind::ApiKey));
     }
-    signed_client(oauth::bearer(&oauth::Keychain), credential::load_key, idle)
+    let oauth_cooled =
+        grokhub_agent::credit_guard::in_credit_cooldown("xai:oauth", grokhub_core::now_ms());
+    signed_client_with_cooldown(
+        oauth_cooled,
+        || oauth::bearer(&oauth::Keychain),
+        credential::load_key,
+        idle,
+    )
 }
 
 fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
@@ -1124,6 +1171,25 @@ fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Like [`signed_client`], but when the sign-in meter is cooling after a
+/// spending-limit/credit failure and an API key exists, prefers the key with
+/// zero OAuth calls during the cooldown.
+fn signed_client_with_cooldown(
+    oauth_cooled: bool,
+    oauth: impl FnOnce() -> Result<Option<String>, String>,
+    key: impl FnOnce() -> Result<String, String>,
+    idle: Duration,
+) -> Result<(XaiClient, AuthKind), String> {
+    if oauth_cooled {
+        return signed_client(
+            Err("Your Grok account credit is cooling down and no API key is set.".into()),
+            key,
+            idle,
+        );
+    }
+    signed_client(oauth(), key, idle)
 }
 
 /// Picks the bearer: a live Grok sign-in wins over a key. A sign-in that
@@ -1232,6 +1298,7 @@ async fn send_chat(
     attachments: Option<Vec<String>>,
     clock: Option<automations::Clock>,
     untyped: Option<Vec<String>>,
+    reply_to: Option<grokhub_core::chat_meta::ReplyRef>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
@@ -1282,7 +1349,10 @@ async fn send_chat(
             None
         }
     };
-    let (text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
+    let (mut text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
+    if let Some(ref reply) = reply_to {
+        text = format!("{}{text}", grokhub_core::chat_meta::format_reply_context(reply));
+    }
     let turn = Turn {
         text,
         typed,
@@ -1291,6 +1361,16 @@ async fn send_chat(
         clock,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
+}
+
+#[tauri::command]
+async fn toggle_message_reaction(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    message_id: String,
+    emoji: String,
+) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
+    history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
 }
 
 /// One message from the composer: its text, how it runs and attached files
@@ -1543,6 +1623,7 @@ async fn chat_turn(
             })
         });
         let resume_to = app.clone();
+        let board_dir = config_dir.clone();
         let stop = session.prompt_typed(
             &text,
             typed,
@@ -1552,6 +1633,13 @@ async fn chat_turn(
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
                 os_extras::on_chat_event(&app, &id, &event);
+                if let agent::UiEvent::Todos { todos } = &event {
+                    let rows: Vec<(String, String, Option<String>)> = todos
+                        .iter()
+                        .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+                        .collect();
+                    let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                }
                 let _ = app.emit(
                     CHAT_EVENT,
                     ChatEvent {
@@ -1859,6 +1947,12 @@ fn answer_inbox(
                 .get(&conversation_id)
                 .ok_or_else(|| "That chat is closed.".to_string())?;
             session.answer_elicit(&id, "cancel", None, "");
+            Ok("answered".to_string())
+        }
+        // A send the app closed on during its Undo window: it never left.
+        // Either button only clears the row.
+        "unsent" => {
+            grokhub_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
             Ok("answered".to_string())
         }
         _ => Err(format!("unknown decision kind: {kind}")),
@@ -3447,7 +3541,7 @@ fn home_args(
 }
 
 /// Runs `read` off the main thread with the sources `args` names.
-async fn home_read<T: Send + 'static>(
+pub(crate) async fn home_read<T: Send + 'static>(
     args: HomeArgs,
     read: impl FnOnce(&home::Sources<'_>) -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -3487,13 +3581,14 @@ async fn set_home_layout(
 }
 
 /// Home: the cabin's tiles from `home_layout.json`, filled where the shell
-/// can.
+/// can (all reads use local JSON and background snapshots).
 #[tauri::command]
 async fn get_home(
     state: State<'_, ShellState>,
     clock: automations::Clock,
     conversation_id: Option<String>,
 ) -> Result<home::Page, String> {
+    startup_timing::mark_first_invoke("get_home");
     home_read(home_args(&state, clock, conversation_id, None), home::page).await
 }
 
@@ -3502,6 +3597,7 @@ async fn get_home(
 async fn get_pc_snapshot(
     state: State<'_, ShellState>,
 ) -> Result<grokhub_core::home::TileView, String> {
+    startup_timing::mark_first_invoke("get_pc_snapshot");
     let dir = state.config_dir.clone();
     off_main(move || home_tiles::pc_tile(&dir)).await
 }
@@ -5418,9 +5514,10 @@ async fn workboard_act(
 async fn workboard_work(
     state: State<'_, ShellState>,
     id: String,
+    conversation_id: Option<String>,
 ) -> Result<workboard::Work, String> {
     let dir = state.config_dir.clone();
-    off_main(move || workboard::work(&dir, &id)).await?
+    off_main(move || workboard::work_in(&dir, &id, conversation_id.as_deref())).await?
 }
 
 /// Delete every archived card archived `days` ago or more (0: all of them),
@@ -9231,19 +9328,30 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             arg(args, "mood")?,
             arg(args, "tool")?,
         )),
-        "get_home" | "get_mission" => {
-            let args = home_args(
+        "get_home" | "get_home_layout" | "get_home_slot" | "get_mission" => {
+            let module: Option<String> = if command == "get_home_slot" {
+                Some(arg(args, "module")?)
+            } else {
+                None
+            };
+            let home = home_args(
                 &state,
                 arg(args, "clock")?,
                 arg(args, "conversationId")?,
                 Some(Arc::clone(&web)),
             );
-            if command == "get_home" {
-                out(block_on(home_read(args, home::page))?)
-            } else {
-                out(block_on(home_read(args, |src| {
+            match command {
+                "get_home" => out(block_on(home_read(home, home::page))?),
+                "get_home_layout" => out(block_on(home_read(home, home::layout_page))?),
+                "get_home_slot" => {
+                    let module = module.unwrap_or_default();
+                    out(block_on(home_read(home, move |src| {
+                        home::slot_tile(&module, src)
+                    }))?)
+                }
+                _ => out(block_on(home_read(home, |src| {
                     home::mission_for(src, src.clock.now_ms)
-                }))?)
+                }))?),
             }
         }
         "get_goals" => out(block_on(get_goals(state, arg(args, "clock")?))?),
@@ -9299,7 +9407,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                 workboard::act_by(&dir, &id, act, by)
             }))??)
         }
-        "workboard_work" => out(block_on(workboard_work(state, arg(args, "id")?))?),
+        "workboard_work" => out(block_on(workboard_work(state, arg(args, "id")?, None))?),
         "workboard_recur" => {
             let (dir, clock) = (state.config_dir.clone(), now_clock(arg(args, "clock")?));
             let (id, choice): (String, usize) = (arg(args, "id")?, arg(args, "choice")?);
@@ -9645,7 +9753,7 @@ fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
             if view.updatable {
                 if let Ok(Some(update)) = shell_update::plugin::check(&app, &config_dir).await {
                     view.available = Some(update.version);
-                    let _ = app.emit(shell_update::UPDATE_EVENT, view);
+                    startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
             }
             tokio::time::sleep(shell_update::CHECK_EVERY).await;
@@ -9655,6 +9763,7 @@ fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
 
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
+    os_extras::clear_unread(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -9829,6 +9938,19 @@ mod sign_in_tests {
             kind(signed_client(Ok(None), none, idle)),
             Err(grokhub_core::XAI_NEED_SIGNIN.to_string())
         );
+
+        let mut oauth_hits = 0usize;
+        let cooled_res = signed_client_with_cooldown(
+            true,
+            || {
+                oauth_hits += 1;
+                Ok(Some("at".into()))
+            },
+            key,
+            idle,
+        );
+        assert_eq!(kind(cooled_res), Ok(AuthKind::ApiKey));
+        assert_eq!(oauth_hits, 0);
     }
 }
 
@@ -9934,6 +10056,7 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    startup_timing::mark_process_start();
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
@@ -9949,6 +10072,8 @@ pub fn run() {
             #[cfg(mobile)]
             phone_home(app)?;
             let config_dir = grokhub_agent::perm::config_dir();
+            startup_timing::init_log(&config_dir);
+            startup_timing::mark("setup_begin");
             // One app per profile: the egui cabin may hold this config dir.
             #[cfg(desktop)]
             if !app_guard::take_profile(app.handle(), &config_dir) {
@@ -9972,8 +10097,13 @@ pub fn run() {
                 });
             }
             // Before anything reads the local model catalog.
+            let t_tidy = std::time::Instant::now();
             catalog_refresh::tidy(&config_dir);
+            startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
+            let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
+            grokhub_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
+            startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
                 install_desktop_host();
@@ -10027,6 +10157,10 @@ pub fn run() {
                 config_dir.clone(),
             );
             #[cfg(desktop)]
+            grokhub_agent::route::gaming::register_probe(|| {
+                grokhub_desktop::game_guard::peek().gaming
+            });
+            #[cfg(desktop)]
             local_governor::start(config_dir.clone());
             pulse_feed::start(config_dir.clone(), || {
                 let client: Box<dyn grokhub_agent::ModelClient> = Box::new(model_client()?.0);
@@ -10046,11 +10180,19 @@ pub fn run() {
             pc_health::start(config_dir.clone());
             // The learning engine: chips, cards and runs record to it from
             // here on. Memory only, with one small write when one is due.
+            let t_learn = std::time::Instant::now();
             grokhub_core::learn::hub::start(&config_dir);
+            startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
-            os_extras::setup(app.handle(), &loaded);
+            {
+                let t_extras = std::time::Instant::now();
+                os_extras::setup(app.handle(), &loaded);
+                startup_timing::mark_step_if_slow("os_extras_setup", t_extras);
+            }
             let text_size = loaded.text_size;
+            let t_sessions = std::time::Instant::now();
             let code_sessions = code_sessions::Folders::open(config_dir.clone());
+            startup_timing::mark_step_if_slow("code_sessions_open", t_sessions);
             app.manage(ShellState {
                 config_dir,
                 settings: Mutex::new(loaded),
@@ -10071,6 +10213,9 @@ pub fn run() {
                 game_session: Mutex::default(),
                 chat_pick: Mutex::default(),
             });
+            startup_timing::mark("state_managed");
+            #[cfg(desktop)]
+            home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
             skill_install::setup_from_env(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -10246,10 +10391,13 @@ pub fn run() {
             model_wait::start_watch(
                 app.state::<ShellState>().config_dir.clone(),
                 move |resume| {
-                    let _ = told.emit(model_wait::MODEL_BACK_EVENT, resume);
+                    startup_timing::emit_or_queue(&told, model_wait::MODEL_BACK_EVENT, &resume);
                 },
             );
+            let t_window = std::time::Instant::now();
             build_main_window(app)?;
+            startup_timing::mark_step_if_slow("build_main_window", t_window);
+            startup_timing::mark("window_built");
             #[cfg(desktop)]
             {
                 let settings = current(&app.state::<ShellState>());
@@ -10266,6 +10414,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let WindowEvent::Focused(focused) = event {
+                if *focused {
+                    os_extras::clear_unread(window.app_handle());
+                }
                 if window.label() == "main" {
                     let state = window.state::<ShellState>();
                     let on = pc_helpers::read(&state.config_dir).focus_help;
@@ -10328,6 +10479,8 @@ pub fn run() {
             revoke_routine,
             #[cfg(desktop)]
             undo_routine,
+            backups::list_action_backups,
+            backups::undo_action_backup,
             #[cfg(desktop)]
             run_routine_now,
             #[cfg(desktop)]
@@ -10347,6 +10500,7 @@ pub fn run() {
             save_settings,
             set_theme,
             set_dock_panels,
+            set_grok_cli_proxy,
             save_dock_layout,
             open_external,
             set_api_key,
@@ -10359,6 +10513,7 @@ pub fn run() {
             poll_grok_sign_in,
             grok_sign_out,
             send_chat,
+            toggle_message_reaction,
             transcribe,
             voice_live::voice_live_start,
             voice_live::voice_live_chat,
@@ -10376,6 +10531,7 @@ pub fn run() {
             voice_live::set_voice_route,
             answer_permission,
             answer_elicit,
+            send_hold::undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,
@@ -10836,6 +10992,8 @@ pub fn run() {
             get_task_detail,
             get_workboard,
             workboard_add,
+            workboard::workboard_add_from_session,
+            workboard::session_toggle_todo,
             workboard_act,
             workboard_say,
             workboard_work,
@@ -10920,7 +11078,10 @@ pub fn run() {
             reveal_saved,
             get_background,
             get_home,
+            home::get_home_layout,
+            home::get_home_slot,
             get_pc_snapshot,
+            startup_timing::ui_ready,
             get_mission,
             set_mission_done,
             get_goals,
@@ -11822,6 +11983,29 @@ mod web_command_tests {
         assert_eq!(send(&next, "shell-web-1"), Ok("shell-web-1".to_string()));
         assert_eq!(send(&next, "shell-desk-1"), not_yours);
         assert!(!next.owns("shell-desk-1"));
+    }
+
+    #[test]
+    fn web_run_slash_cannot_write_unowned_desktop_code_memory() {
+        let dir = temp_dir("web-slash-own");
+        let code_ws = temp_dir("web-slash-code-ws");
+        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let state = state_at(&dir);
+        state.code_sessions.bind("shell-code-1", &code_ws);
+        let web = crate::remote::WebAccess::default();
+        let owned = |id: &str| web.owns(id);
+        let res = super::run_slash_line(
+            &state,
+            "/remember leaked-from-web",
+            true,
+            Some("shell-code-1"),
+            Some(&owned as &dyn Fn(&str) -> bool),
+            None,
+        );
+        assert_eq!(res, Err(crate::remote::NOT_YOURS.to_string()));
+        assert!(!code_ws.join("MEMORY.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&code_ws);
     }
 
     /// The Agents page's tiles carry each chat's title and last line, so a
