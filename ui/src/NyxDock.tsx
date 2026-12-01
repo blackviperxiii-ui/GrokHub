@@ -6,6 +6,7 @@ import { MOOD_LABEL, type Mood } from "./nyx";
 import { inShell } from "./transport";
 import { useDesktopNyx } from "./useDesktopNyx";
 import { useMinWidth } from "./useMinWidth";
+import { useRailSlot } from "./features/rail/RailContext";
 
 /** Narrower windows keep the whole width for the chat. Keep in step with the
  * `.chat-side` rule in styles.css. */
@@ -85,11 +86,21 @@ export const NyxDock = memo(function NyxDock({
   mood: Mood;
 }) {
   const wide = useWide();
-  if (!wide) return null;
+  const slot = useRailSlot({
+    id: "nyx",
+    priority: 1,
+    value: "core",
+    hasContent: wide,
+    minHeight: 140,
+    maxHeight: 280,
+    compactHeight: 120,
+    narrowMinHeight: 120,
+  });
+  if (!wide || !slot.visible) return null;
   const doing = MOOD_LABEL[mood] ?? MOOD_LABEL["hanging-out"];
 
   return (
-    <aside className="card nyx-dock" aria-label={COMPANION_NAME}>
+    <aside className="card nyx-dock rail-slot" aria-label={COMPANION_NAME} {...slot.slotProps}>
       <NyxCard key={url} url={url} path={path} alt={`${COMPANION_NAME}: ${doing}`} draggable={false} />
       <p className="note">{doing}</p>
       <NyxDeskControls />

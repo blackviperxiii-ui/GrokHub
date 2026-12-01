@@ -92,6 +92,7 @@ import { useVoiceMode, VoiceButton, VoiceCaption, VoiceLine } from "./VoiceMode"
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
+import { RailProvider } from "./features/rail/RailContext";
 import { useMinWidth } from "./useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
@@ -3261,17 +3262,16 @@ export function Chat({
       </div>
     );
   }
-  // The right column: the docked companion from 900px, and the side cards
-  // under it from SIDE_MIN_WIDTH (slides 02 and 20).
-  const cards = side !== undefined && sideWide;
+  // The right column: fluid rail from 900px (compact 180px) to 320px+.
+  const cards = side !== undefined && leftWide;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
       {(nyx || cards) && (
-        <div className="chat-side">
+        <RailProvider className="chat-side">
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
-        </div>
+        </RailProvider>
       )}
     </div>
   );

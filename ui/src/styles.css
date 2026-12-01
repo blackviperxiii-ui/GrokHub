@@ -1706,6 +1706,8 @@ span.profile-avatar {
     width: 180px;
     min-height: 0;
     gap: 12px;
+    container: chat-rail / inline-size;
+    overflow-y: auto;
   }
 
   .chat-side:empty {
@@ -1781,6 +1783,49 @@ span.profile-avatar {
   align-items: stretch;
   gap: 8px;
   padding: 12px 16px;
+}
+
+.rail-slot {
+  overflow: hidden;
+  transition:
+    max-height var(--t-base) var(--ease-out),
+    padding var(--t-base) var(--ease-out);
+}
+
+.rail-slot[data-rail-mode="compact"] {
+  gap: 4px;
+}
+
+.rail-slot[data-rail-mode="compact"] .side-pairs,
+.rail-slot[data-rail-mode="compact"] .side-steps,
+.rail-slot[data-rail-mode="compact"] .side-posts {
+  gap: 2px;
+}
+
+@container chat-rail (max-width: 259px) {
+  .side-glance {
+    padding: 8px 12px;
+    gap: 4px;
+  }
+
+  .side-pairs li {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .nyx-dock .note {
+    font-size: var(--font-caption);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-slot {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .rail-slot {
+  transition: none;
 }
 
 .side-glance > button {

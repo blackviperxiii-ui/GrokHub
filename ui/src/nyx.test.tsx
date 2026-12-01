@@ -262,7 +262,7 @@ describe("Nyx in the chat", () => {
     expect(await screen.findByRole("complementary", { name: "Nyx" })).toBeVisible();
   });
 
-  it("puts the side cards under her from 1280px, and keeps her alone below that", async () => {
+  it("shows the side rail from 900px (compact at 1200px, wide at 1280px+), and hides below 900px", async () => {
     const { unmount } = render(<Chat onOpenSettings={() => {}} side={<p>Side cards</p>} />);
     const dock = await screen.findByRole("complementary", { name: "Nyx" });
     const column = dock.parentElement;
@@ -271,8 +271,14 @@ describe("Nyx in the chat", () => {
     unmount();
 
     window.innerWidth = 1200;
-    render(<Chat onOpenSettings={() => {}} side={<p>Side cards</p>} />);
+    const mid = render(<Chat onOpenSettings={() => {}} side={<p>Side cards</p>} />);
     expect(await screen.findByRole("complementary", { name: "Nyx" })).toBeVisible();
+    expect(screen.getByText("Side cards")).toBeVisible();
+    mid.unmount();
+
+    window.innerWidth = 700;
+    render(<Chat onOpenSettings={() => {}} side={<p>Side cards</p>} />);
+    expect(screen.queryByRole("complementary", { name: "Nyx" })).toBeNull();
     expect(screen.queryByText("Side cards")).toBeNull();
   });
 
