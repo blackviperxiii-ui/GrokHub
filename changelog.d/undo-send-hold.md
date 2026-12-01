@@ -1,0 +1,1 @@
+- Sends Loadout makes itself (connector mail, chat and post tools, shell mail) now wait 10 seconds after you approve them, with a "Sending… Undo" bar in the chat. Only your click can undo. A send the app closed on during the wait shows in the decision inbox as "Not sent" and never goes out on its own.

@@ -314,6 +314,14 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_text: Option<String>,
     },
+    /// Undo-send hold on call `id`: the bar counts `seconds` down while
+    /// `state` is holding, then reads sent, undone or stopped.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
+    },
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
@@ -606,6 +614,17 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         } => UiEvent::Unverified {
             paths,
             replaced_text,
+        },
+        AcpEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
+        } => UiEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
         },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.

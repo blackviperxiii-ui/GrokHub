@@ -117,6 +117,7 @@ import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
 import { ScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
+import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
@@ -229,6 +230,9 @@ export type Item =
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
+  /** An approved send waiting out its Undo window. `since` is when the bar
+   * appeared, for the countdown. */
+  | SendHoldItem
   | ElicitItem;
 
 type Ended = "ended" | "halted";
@@ -521,6 +525,12 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     }
     case "heavySkillConfirm":
       return [...items, { ...event }];
+    case "sendHold":
+      return items.some((it) => it.kind === "sendHold" && it.id === event.id)
+        ? items.map((it) =>
+            it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
+          )
+        : [...items, { ...event, since: Date.now() }];
     // A reply's follow-ups join the chip row under the box (`useChipRow`).
     default:
       return items;
@@ -1211,6 +1221,8 @@ function LogItem({
           </div>
         </div>
       );
+    case "sendHold":
+      return <SendHoldBar item={item} />;
     case "heavySkillConfirm":
       return (
         <div
