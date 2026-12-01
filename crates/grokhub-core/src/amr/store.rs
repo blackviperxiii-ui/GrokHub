@@ -489,9 +489,12 @@ impl AmrStore {
         self.unindex(id.as_str())
     }
 
-    /// A node recall leaves out though it is live: proposed or paused.
+    /// A node recall leaves out though it is live: proposed, paused, or from
+    /// a source that is not about the user (file grant, machine state).
     fn held_back(&self, node: &Node) -> bool {
-        is_proposed(node) || self.is_paused(&node.id)
+        is_proposed(node)
+            || self.is_paused(&node.id)
+            || super::is_profile_excluded_source(&node.source)
     }
 
     /// Every user-model node on disk, forgotten ones too, for Wipe. Sealed
