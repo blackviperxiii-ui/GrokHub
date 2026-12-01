@@ -825,3 +825,149 @@ fn code_connector_ask_on_local_model_without_tool_support_routes_online() {
     assert!(!local::is_local(&routed.model) && routed.provider != local::PROVIDER_LOCAL);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn auto_route_gaming_forces_online_zero_gpu_and_cancels_prewarm() {
+    use super::auto_route::ForceAutoRouteGuard;
+    use super::gaming::ForceGamingGuard;
+    use super::local_prewarm;
+
+    let dir = setup_env("c01195-s1-gaming", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _auto = ForceAutoRouteGuard::set(Some(true));
+    let _gaming = ForceGamingGuard::set(Some(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+    local_sidecar::tick_prewarm(&dir);
+    assert!(local_prewarm::cancelled());
+
+    let ep = non_holdout_session("auto-gaming-code");
+    let _code = CodeSessionGuard::set(&ep);
+    let call = RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: "grok-4.7",
+        episode: &ep,
+        session: &ep,
+        text: "rename helper in src/lib.rs",
+        ctx_tokens: 1_500,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert!(
+        !local::is_local(&d.route.model) && d.route.provider != local::PROVIDER_LOCAL,
+        "gaming must force online, got {:?} rules={:?}",
+        d.route.model,
+        d.route.rule_ids
+    );
+    assert!(
+        d.route.rule_ids.iter().any(|r| r == "auto:gaming_online"),
+        "{:?}",
+        d.route.rule_ids
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_route_offline_plus_gaming_pauses_without_gpu_load() {
+    use super::auto_route::{ForceAutoRouteGuard, OFFLINE_GAMING_MSG};
+    use super::gaming::ForceGamingGuard;
+
+    let dir = setup_env("c01195-s1-off-game", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _auto = ForceAutoRouteGuard::set(Some(true));
+    let _gaming = ForceGamingGuard::set(Some(true));
+    let _off = ForceOffline::on();
+    connectivity::sync_from_core();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+
+    let ep = non_holdout_session("auto-off-game");
+    let _code = CodeSessionGuard::set(&ep);
+    let call = RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: "grok-4.7",
+        episode: &ep,
+        session: &ep,
+        text: "edit src/main.rs",
+        ctx_tokens: 1_500,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert!(d.paused(), "expected hold pause, got {:?}", d.route);
+    assert!(
+        d.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "auto:offline_gaming_hold"),
+        "{:?}",
+        d.route.rule_ids
+    );
+    assert_eq!(d.pause_text(), OFFLINE_GAMING_MSG);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_route_respects_local_first_toggle_when_not_gaming() {
+    use super::auto_route::ForceAutoRouteGuard;
+    use super::gaming::ForceGamingGuard;
+
+    let dir = setup_env("c01195-s1-local-first", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _scope = TestSessionScope::enter();
+    let _auto = ForceAutoRouteGuard::set(Some(true));
+    let _gaming = ForceGamingGuard::set(Some(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    save_settings(
+        &dir,
+        &proj,
+        PanelSettings {
+            code_local_only: true,
+            ..PanelSettings::default()
+        },
+    )
+    .unwrap();
+    let ep = non_holdout_session("auto-local-first");
+    let _code = CodeSessionGuard::set(&ep);
+    bind_session(&ep, &dir, Some(&proj));
+
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: "grok-4.7",
+        episode: &ep,
+        session: &ep,
+        text: "fix bug in src/lib.rs",
+        ctx_tokens: 1_500,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert!(
+        local::is_local(&d.route.model),
+        "local-first toggle must stay local, got {} rules={:?}",
+        d.route.model,
+        d.route.rule_ids
+    );
+    assert!(
+        d.route.rule_ids.iter().any(|r| r == "code:local_only"),
+        "{:?}",
+        d.route.rule_ids
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

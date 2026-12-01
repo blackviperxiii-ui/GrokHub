@@ -2582,6 +2582,10 @@ const PREWARM_LOOK_SECS: u64 = 60;
 /// usual chat time (see `local_habit`) it looks at them all again, unless a
 /// game is running.
 pub fn tick_prewarm(config_dir: &Path) {
+    if super::gaming::is_active() {
+        super::local_prewarm::cancel();
+        return;
+    }
     let now = unix_secs();
     if !super::local::switched_on()
         || super::local_prewarm::busy()

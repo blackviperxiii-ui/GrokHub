@@ -10038,6 +10038,10 @@ pub fn run() {
                 config_dir.clone(),
             );
             #[cfg(desktop)]
+            grokhub_agent::route::gaming::register_probe(|| {
+                grokhub_desktop::game_guard::peek().gaming
+            });
+            #[cfg(desktop)]
             local_governor::start(config_dir.clone());
             pulse_feed::start(config_dir.clone(), || {
                 let client: Box<dyn grokhub_agent::ModelClient> = Box::new(model_client()?.0);
