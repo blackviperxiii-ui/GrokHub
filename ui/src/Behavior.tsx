@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
+import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
 
@@ -183,6 +184,7 @@ export function Behavior({
       <p className="note">{SCHEDULE_NOTE}</p>
       <SelfImprove />
       <ChangeRows />
+      <BackupsPanel />
       {note && (
         <p className="note" role="status">
           {note}

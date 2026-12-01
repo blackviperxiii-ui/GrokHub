@@ -157,7 +157,9 @@ pub fn diagnose(ctx: &DiagnoseCtx<'_>, probes: &[ProbeId]) -> DiagnoseReport {
         if !step.is_allow() || !crate::gate::is_readonly(DIAGNOSE_TOOL) {
             let why = match step {
                 GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => reason,
-                GateOutcome::Allow => "diagnose is not a read tool".into(),
+                GateOutcome::Allow | GateOutcome::AutoBackup { .. } => {
+                    "diagnose is not a read tool".into()
+                }
             };
             write_span(
                 ctx,

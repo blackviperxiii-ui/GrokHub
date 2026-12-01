@@ -3763,9 +3763,36 @@ fn note_tool(
 ) -> (ToolOutput, Usage) {
     let _lap = crate::timing::lap("loop:tool_run");
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
+    let config_dir = crate::perm::config_dir();
+    let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
+    let auto_backup_id = if !call.name.contains("__") {
+        crate::harness::hard_class(&call.name, &call.arguments)
+            .filter(|c| crate::harness::is_auto_backup_covered(*c))
+    } else {
+        None
+    }
+    .map(|class| {
+        crate::harness::prepare_tool_backup(&config_dir, ws, class, &call.name, &call.arguments)
+    });
+    let auto_backup_id = match auto_backup_id {
+        Some(Ok(manifest)) => {
+            on_event(LoopEvent::Thought(format!(
+                "Auto-backup {} ready ({}).",
+                manifest.action_id,
+                manifest.strategy.label()
+            )));
+            Some(manifest.action_id)
+        }
+        Some(Err(err)) => {
+            let output = ToolOutput::err(format!("Auto-backup failed before execution: {err}"));
+            emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
+            return (output, Usage::default());
+        }
+        None => None,
+    };
     let (output, usage) =
         dispatch_tool_call(input, gate, base_readonly, plan_at_start, call, on_event);
-    let (output, usage) = finish_tool_output(
+    let (mut output, usage) = finish_tool_output(
         input,
         call,
         id,
@@ -3775,6 +3802,23 @@ fn note_tool(
         output,
         usage,
     );
+    if let Some(action_id) = auto_backup_id {
+        if output.failed {
+            if let Ok(restored) =
+                crate::harness::rollback_after_failed_verify(&config_dir, &action_id)
+            {
+                output.text = format!(
+                    "{}\nAuto-restored backup {} ({}).",
+                    output.text, restored.action_id, restored.summary
+                );
+            }
+        }
+        let _ = crate::harness::prune_backups(
+            &config_dir,
+            crate::harness::DEFAULT_BUDGET_BYTES,
+            grokhub_core::now_ms(),
+        );
+    }
     let status = if output.failed { "failed" } else { "completed" };
     emit_tool_with_app(
         on_event,

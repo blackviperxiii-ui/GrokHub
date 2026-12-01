@@ -55,6 +55,7 @@ mod approval;
 mod at_rest;
 mod audit;
 mod backend;
+mod backup;
 mod brain_tune;
 mod canary;
 mod changes;
@@ -103,6 +104,12 @@ pub use backend::{
     computer_tool_names, desk_access, desk_action, desk_args, desk_decide, desk_span,
     grok_build_click, park_desk_call, ClickOutcome, ClickRequest, ComputerUseBackend, DeskCall,
     CU_TRACE,
+};
+pub use backup::{
+    backup_strategy, backups_root, extract_action_targets, is_auto_backup_covered, list_backups,
+    load_backup, prepare_tool_backup, prune_backups, rollback_after_failed_verify, run_with_backup,
+    snapshot_git_ref, snapshot_paths, undo_backup, BackedUpPath, BackupManifest, BackupStrategy,
+    GitBackup, UndoBackupResult, DEFAULT_BUDGET_BYTES, RETENTION_DAYS, UNCOVERABLE_CLASSES,
 };
 pub use brain_tune::{
     apply_brain_tweak, brain_ask, propose, user_version, BrainAsk, PlaybookTarget, PolicyTarget,

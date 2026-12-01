@@ -76,7 +76,7 @@ fn read_capped(resp: grokhub_core::http::Response) -> Result<String, String> {
 /// The guard in front of every router request. Listings and probes carry no user data.
 fn guard(config_dir: &Path, url: &str) -> Result<(), String> {
     match guard_egress(config_dir, &EgressReq::new(url, &[])) {
-        GateOutcome::Allow => Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(()),
         GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } => Err(reason),
     }
 }

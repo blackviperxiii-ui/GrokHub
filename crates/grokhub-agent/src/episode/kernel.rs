@@ -1182,6 +1182,43 @@ impl Run<'_, '_> {
                 self.run_allowed(call, &shape, &args_redacted, &id, on_event);
                 true
             }
+            GateOutcome::AutoBackup { class, .. } => {
+                let config_dir = crate::perm::config_dir();
+                let ws = (!self.k.workspace.as_os_str().is_empty()).then_some(self.k.workspace);
+                match crate::harness::prepare_tool_backup(
+                    &config_dir,
+                    ws,
+                    class,
+                    &call.name,
+                    &call.arguments,
+                ) {
+                    Ok(manifest) => {
+                        on_event(LoopEvent::Thought(format!(
+                            "Auto-backup {} verified ({}).",
+                            manifest.action_id,
+                            manifest.strategy.label()
+                        )));
+                        self.run_allowed(call, &shape, &args_redacted, &id, on_event);
+                        let _ = crate::harness::prune_backups(
+                            &config_dir,
+                            crate::harness::DEFAULT_BUDGET_BYTES,
+                            grokhub_core::now_ms(),
+                        );
+                        true
+                    }
+                    Err(err) => {
+                        let reason = format!("Auto-backup failed before execution: {err}");
+                        emit(on_event, call, "failed", &reason, None);
+                        self.record(
+                            &shape("deny", None, reason),
+                            &args_redacted,
+                            class.as_str(),
+                            &id,
+                        );
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -1271,7 +1308,7 @@ impl Run<'_, '_> {
         if !hard.is_allow() {
             return hard;
         }
-        if let Some(args) = hinted {
+        let desk_verdict = if let Some(args) = hinted {
             let desk = harness::decide(Step::Desk {
                 tool: &call.name,
                 args,
@@ -1279,7 +1316,10 @@ impl Run<'_, '_> {
             if !desk.is_allow() {
                 return desk;
             }
-        }
+            Some(desk)
+        } else {
+            None
+        };
         if call.name == ZOOM_TOOL {
             return GateOutcome::Allow;
         }
@@ -1302,7 +1342,15 @@ impl Run<'_, '_> {
             self.k.perms,
             base,
         ) {
-            Decision::Run => GateOutcome::Allow,
+            Decision::Run => {
+                if matches!(hard, GateOutcome::AutoBackup { .. }) {
+                    hard
+                } else if let Some(d @ GateOutcome::AutoBackup { .. }) = desk_verdict {
+                    d
+                } else {
+                    GateOutcome::Allow
+                }
+            }
             Decision::Ask => GateOutcome::Park {
                 reason: format!("permission ask for `{}`", call.name),
                 hard: None,

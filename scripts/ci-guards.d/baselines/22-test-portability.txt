@@ -37,8 +37,8 @@ crates/grokhub-agent/src/perm/tests.rs:90:tmp-path:("/tmp/x/ls -la", Some("/tmp/
 crates/grokhub-agent/src/repair/fix_tests.rs:175:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
 crates/grokhub-agent/src/routine_draft_tests.rs:52:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
 crates/grokhub-agent/src/run.rs:11911:unquoted-echo:r#"{"command":"echo test ok"}"#,
-crates/grokhub-agent/src/run.rs:6538:unquoted-echo:calls.push(shell_call(&format!("t{n}"), "echo t 2>&1 | tee t.log"));
-crates/grokhub-agent/src/run.rs:6539:unquoted-echo:calls.push(shell_call(&format!("b{n}"), "echo b 2>&1 | tee b.log"));
+crates/grokhub-agent/src/run.rs:6582:unquoted-echo:calls.push(shell_call(&format!("t{n}"), "echo t 2>&1 | tee t.log"));
+crates/grokhub-agent/src/run.rs:6583:unquoted-echo:calls.push(shell_call(&format!("b{n}"), "echo b 2>&1 | tee b.log"));
 crates/grokhub-agent/src/sandbox/tests.rs:120:tmp-path:socket: PathBuf::from("/tmp/egress-7-0/s"),
 crates/grokhub-agent/src/sandbox/tests.rs:301:tmp-path:"/tmp/sudo true",
 crates/grokhub-agent/src/sandbox/tests.rs:302:tmp-path:"/usr/bin/../../tmp/sudo true",

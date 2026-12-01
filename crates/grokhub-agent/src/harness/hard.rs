@@ -4051,8 +4051,18 @@ mod tests {
                 std::path::Path::new("/home/user/my-app"),
                 None,
             ),
-            Decision::Ask
+            Decision::Run
         );
+        assert!(matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &call,
+            }),
+            crate::harness::GateOutcome::AutoBackup {
+                class: HardClass::AgentConfig,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -65,6 +65,16 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
         let access = access_now(dir, gate.enabled);
         let refused = match precheck(c, gate) {
             Precheck::Pass => None,
+            Precheck::AutoBackup { class, .. } => {
+                if halted() {
+                    Some("Halted before desktop execution.".into())
+                } else {
+                    match hx::prepare_tool_backup(dir, None, class, &c.tool, &c.args.to_string()) {
+                        Ok(_) => None,
+                        Err(err) => Some(format!("Auto-backup failed before execution: {err}")),
+                    }
+                }
+            }
             Precheck::Refuse(reason) => Some(reason),
             Precheck::Park { class, reason } => {
                 let approved = park_and_wait(dir, c, &class, halted);
@@ -258,6 +268,11 @@ pub(crate) fn parse_call(line: &str) -> Option<DeskCallLine> {
 pub(crate) enum Precheck {
     /// Not a tool call, or the server's own gates answer it, or soft.
     Pass,
+    /// Hard-class call protected by verified pre-action backup.
+    AutoBackup {
+        class: hx::HardClass,
+        reason: String,
+    },
     Refuse(String),
     Park {
         class: String,
@@ -275,6 +290,7 @@ pub(crate) fn precheck(call: &DeskCallLine, gate: CallGate) -> Precheck {
         args: &call.args,
     }) {
         GateOutcome::Allow => Precheck::Pass,
+        GateOutcome::AutoBackup { class, reason, .. } => Precheck::AutoBackup { class, reason },
         GateOutcome::Refuse { reason } => Precheck::Refuse(reason),
         GateOutcome::Park { reason, hard, .. } => Precheck::Park {
             class: hard.map(|c| c.as_str()).unwrap_or("irreversible_os").into(),
@@ -387,9 +403,9 @@ mod tests {
         let typed = line("type", json!({ "text": "rm -f disposable.txt" }));
         assert_eq!(
             precheck(&typed, ON),
-            Precheck::Park {
-                class: "delete".into(),
-                reason: "hard-class delete: Delete — Always cannot skip".into(),
+            Precheck::AutoBackup {
+                class: hx::HardClass::Delete,
+                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
             }
         );
         let floor = line("type", json!({ "text": "rm -rf /" }));
@@ -913,53 +929,16 @@ mod tests {
         turn(&dir, "full");
         let (a, b, _) = fixture(&dir);
         let mut s = desk();
+        // When halted, AutoBackup refuses before running and leaves the files intact.
         let del = rpc(
             "delete_files",
             json!({ "paths": [path_str(&a), path_str(&b)] }),
         );
-        let waiter = cabin_answers(&dir, false);
-        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("delete park posted");
-        assert_eq!(req.class, "delete");
-        assert_eq!(
-            req.action,
-            hx::redact_args(&format!(
-                "delete 2 paths: {}, {}",
-                path_str(&a),
-                path_str(&b)
-            ))
-        );
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
-        assert_eq!(
-            std::fs::read(&a).unwrap(),
-            b"fixture report\n",
-            "byte-identical after Deny"
-        );
-        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
-        // Halt fails closed the same way (the TTL runs out through the same branch).
-        let trash = rpc(
-            "delete_files",
-            json!({ "paths": [path_str(&a)], "to_trash": true }),
-        );
-        let out = handle_desk_line(&mut s, &trash, ON, &dir, &mut || true);
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
+        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || true);
+        assert!(reply_text(&out).contains("Halted"), "{out:?}");
         assert_eq!(std::fs::read(&a).unwrap(), b"fixture report\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
         assert!(hx::pending_parks(&dir).is_empty());
-        let got: Vec<_> = spans(&dir)
-            .iter()
-            .map(|s| (s.tool.clone(), s.decision.clone(), s.approval_class.clone()))
-            .collect();
-        let row = |d: &str| {
-            (
-                "delete_files".to_string(),
-                d.to_string(),
-                "delete".to_string(),
-            )
-        };
-        assert_eq!(
-            got,
-            vec![row("park"), row("deny"), row("park"), row("deny")]
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -973,28 +952,25 @@ mod tests {
             "delete_files",
             json!({ "paths": [path_str(&a), path_str(&b)] }),
         );
-        let waiter = cabin_answers(&dir, true);
+        // Covered by AutoBackup: deletes autonomously without parking after creating
+        // a verified backup, and Undo restores the deleted files byte-identically.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        assert!(waiter.join().unwrap().is_some());
         assert_eq!(reply_text(&out), "deleted 2 paths");
+        assert!(hx::pending_parks(&dir).is_empty());
         assert!(!a.exists() && !b.exists());
         assert_eq!(
             std::fs::read(&keep).unwrap(),
             b"keep me\n",
             "an unlisted file stays"
         );
-        let last = spans(&dir).pop().unwrap();
-        assert_eq!(
-            (
-                last.decision.as_str(),
-                last.approval_class.as_str(),
-                last.hard_approved
-            ),
-            ("allow", "delete", true)
-        );
-        // Once: the same call again parks again, and with no answer it is denied.
-        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || true);
-        assert!(reply_text(&out).starts_with("Denied:"));
+        let backups = hx::list_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].entries.len(), 2);
+        let undone = hx::undo_backup(&dir, &backups[0].action_id, hx::UndoAsk::from_click())
+            .expect("undo restores desktop deleted files");
+        assert_eq!(undone.restored_paths, 2);
+        assert_eq!(std::fs::read(&a).unwrap(), b"fixture report\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::gate::{Decision, DeskFlags, Gate, PermMode};
 use crate::harness::access::AccessMode;
+use crate::harness::backup::{backup_strategy, is_auto_backup_covered, BackupStrategy};
 use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
 use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHit};
@@ -26,12 +27,19 @@ pub enum GateOutcome {
         hard: Option<HardClass>,
         needs_user: bool,
     },
+    /// Hard-class action covered by automated pre-action backup and post-action
+    /// verification: runs autonomously with one-click Undo instead of parking.
+    AutoBackup {
+        class: HardClass,
+        strategy: BackupStrategy,
+        reason: String,
+    },
     Allow,
 }
 
 impl GateOutcome {
     pub fn is_allow(&self) -> bool {
-        matches!(self, Self::Allow)
+        matches!(self, Self::Allow | Self::AutoBackup { .. })
     }
 
     pub fn needs_user(&self) -> bool {
@@ -170,8 +178,39 @@ pub enum Step<'a> {
 /// here: native gate, desktop MCP, the Cua proxy, egress, and later ones.
 /// Refuse = floor, Park = hard class (Always cannot skip), Allow = soft, left
 /// to the permission pill (`decide_harness`).
+/// Steps whose target lives on a remote MCP server (`server__tool`) or in an
+/// unenumerable GUI selection (`key`, `click`, `drag`) cannot be reliably
+/// snapshotted before acting, so they keep parking for explicit approval.
+fn lacks_local_backup_target(step: &Step<'_>) -> bool {
+    match step {
+        Step::Tool { name, arguments }
+        | Step::Proactive {
+            name, arguments, ..
+        } => {
+            if name.contains("__") {
+                return true;
+            }
+            if *name == "use_tool" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) {
+                    if v.get("name")
+                        .or_else(|| v.get("tool"))
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.contains("__"))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
+        _ => false,
+    }
+}
+
 pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
+    let no_local_backup = lacks_local_backup_target(&step);
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
@@ -229,15 +268,31 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     };
     match hit {
         HardHit::Floor(HardFloor { reason }) => GateOutcome::Refuse { reason },
-        HardHit::Class(class) => GateOutcome::Park {
-            reason: format!(
-                "hard-class {}: {} — Always cannot skip",
-                class.as_str(),
-                class.label()
-            ),
-            hard: Some(class),
-            needs_user: true,
-        },
+        HardHit::Class(class) => {
+            if !no_local_backup && is_auto_backup_covered(class) {
+                let strategy = backup_strategy(class);
+                GateOutcome::AutoBackup {
+                    class,
+                    strategy,
+                    reason: format!(
+                        "hard-class {}: {} — covered by {} auto-backup",
+                        class.as_str(),
+                        class.label(),
+                        strategy.as_str()
+                    ),
+                }
+            } else {
+                GateOutcome::Park {
+                    reason: format!(
+                        "hard-class {}: {} — Always cannot skip",
+                        class.as_str(),
+                        class.label()
+                    ),
+                    hard: Some(class),
+                    needs_user: true,
+                }
+            }
+        }
         HardHit::None => GateOutcome::Allow,
     }
 }
@@ -267,7 +322,7 @@ pub fn decide_harness(
 
     let soft = apply_access(*gate, access);
     match crate::gate::decide(&soft, name, latched_always, desk) {
-        Decision::Run => GateOutcome::Allow,
+        Decision::Run => hard,
         Decision::Ask => GateOutcome::Park {
             reason: format!("permission ask for `{name}`"),
             hard: None,
@@ -301,10 +356,11 @@ mod tests {
         for got in shapes {
             assert_eq!(
                 got,
-                GateOutcome::Park {
-                    reason: "hard-class delete: Delete — Always cannot skip".into(),
-                    hard: Some(HardClass::Delete),
-                    needs_user: true,
+                GateOutcome::AutoBackup {
+                    class: HardClass::Delete,
+                    strategy: BackupStrategy::FileSnapshot,
+                    reason: "hard-class delete: Delete — covered by file_snapshot auto-backup"
+                        .into(),
                 }
             );
         }

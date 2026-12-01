@@ -209,6 +209,7 @@ pub fn classify_step(command: &str, touches: &[PathBuf]) -> StepClass {
         GateOutcome::Park { hard, .. } => {
             StepClass::Hard(hard.unwrap_or(HardClass::IrreversibleOs))
         }
+        GateOutcome::AutoBackup { class, .. } => StepClass::Hard(class),
         GateOutcome::Allow => StepClass::Soft,
     }
 }
