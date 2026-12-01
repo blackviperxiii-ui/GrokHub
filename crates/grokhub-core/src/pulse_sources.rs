@@ -388,6 +388,129 @@ fn next_result_snippet(after_link: &str) -> String {
     one_line(&decode_entities(&strip_tags(&body[..end])), 400)
 }
 
+/// DuckDuckGo's HTML endpoint, the second keyless source after Lite.
+pub fn duckduckgo_html_url(query: &str) -> String {
+    format!("https://html.duckduckgo.com/html/?q={}", query_value(query))
+}
+
+/// Parse DuckDuckGo HTML (`result__a` links, `result__snippet` text) into hits.
+pub fn parse_duckduckgo_html(body: &str, max: usize) -> Vec<WebHit> {
+    let mut out: Vec<WebHit> = Vec::new();
+    let mut rest = body;
+    while out.len() < max {
+        let Some(at) = rest.find("<a") else {
+            break;
+        };
+        rest = &rest[at..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=tag_end];
+        rest = &rest[tag_end + 1..];
+        if !tag.contains("result__a") {
+            continue;
+        }
+        let Some(close) = rest.find("</a>") else {
+            break;
+        };
+        let title_raw = &rest[..close];
+        rest = &rest[close + 4..];
+        let Some(url) = html_attr(tag, "href").and_then(|h| unwrap_ddg_url(&h)) else {
+            continue;
+        };
+        let title = one_line(&decode_entities(&strip_tags(title_raw)), 200);
+        if title.is_empty() || out.iter().any(|h| h.url == url) {
+            continue;
+        }
+        let window = rest.get(..4_000).unwrap_or(rest);
+        let window = &window[..window.find("result__a").unwrap_or(window.len())];
+        let snippet = window
+            .find("result__snippet")
+            .and_then(|at| {
+                let after = &window[at..];
+                let body = &after[after.find('>')? + 1..];
+                let end = body.find("</a>").or_else(|| body.find("</div>"))?;
+                Some(one_line(&decode_entities(&strip_tags(&body[..end])), 400))
+            })
+            .unwrap_or_default();
+        out.push(WebHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    out
+}
+
+/// Wikipedia's opensearch API (Wikimedia allows automated use with a named
+/// User-Agent).
+pub fn wikipedia_opensearch_url(query: &str) -> String {
+    format!(
+        "https://en.wikipedia.org/w/api.php?action=opensearch&format=json&namespace=0&limit=8&search={}",
+        query_value(query)
+    )
+}
+
+/// Parse an opensearch reply `[query, [titles], [descriptions], [urls]]`.
+/// Only https links are kept.
+pub fn parse_wikipedia_opensearch(body: &str, max: usize) -> Vec<WebHit> {
+    let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    let list = |i: usize| -> Vec<String> {
+        parts
+            .get(i)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (titles, descs, urls) = (list(1), list(2), list(3));
+    titles
+        .iter()
+        .zip(urls.iter())
+        .enumerate()
+        .filter(|(_, (t, u))| !t.trim().is_empty() && u.starts_with("https://"))
+        .take(max)
+        .map(|(i, (t, u))| WebHit {
+            title: one_line(t, 200),
+            url: u.clone(),
+            snippet: one_line(descs.get(i).map(String::as_str).unwrap_or(""), 400),
+        })
+        .collect()
+}
+
+/// A search reply that is a block, not an answer: rate limited or forbidden,
+/// a challenge or captcha page, DuckDuckGo's anomaly page, or an empty 200.
+/// A page that still has result links is never a block.
+pub fn search_blocked(status: u16, body: &str) -> bool {
+    if matches!(status, 403 | 429) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    let has_results = lower.contains("result-link") || lower.contains("result__a");
+    let challenge = !has_results
+        && (duckduckgo_lite_blocked(body)
+            || [
+                "g-recaptcha",
+                "h-captcha",
+                "hcaptcha",
+                "challenge-platform",
+                "cf-chl",
+            ]
+            .iter()
+            .any(|m| lower.contains(m)));
+    match status {
+        202 => challenge || !has_results,
+        200..=299 => challenge || body.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// Percent-encode for a query value.
 pub fn query_value(text: &str) -> String {
     let mut out = String::new();
@@ -2476,6 +2599,57 @@ mod tests {
             "<html>captcha</html>"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn duckduckgo_html_hits_parse_title_url_snippet() {
+        let body = r#"<div class="result results_links"><h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fblog.rust-lang.org%2F2026%2F11%2F27%2FRust-1.100.0.html&amp;rut=x">Rust 1.100 released</a></h2>
+            <a class="result__url" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fblog.rust-lang.org%2F2026%2F11%2F27%2FRust-1.100.0.html">blog.rust-lang.org</a>
+            <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The <b>Rust</b> team is happy to announce 1.100.</a></div>
+            <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fb">Beta</a></div>"#;
+        let hits = parse_duckduckgo_html(body, 8);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].title, "Rust 1.100 released");
+        assert_eq!(
+            hits[0].url,
+            "https://blog.rust-lang.org/2026/11/27/Rust-1.100.0.html"
+        );
+        assert_eq!(hits[0].snippet, "The Rust team is happy to announce 1.100.");
+        assert_eq!(hits[1].url, "https://example.org/b");
+        assert_eq!(hits[1].snippet, "");
+        assert_eq!(
+            duckduckgo_html_url("rust lang"),
+            "https://html.duckduckgo.com/html/?q=rust%20lang"
+        );
+    }
+
+    #[test]
+    fn wikipedia_opensearch_keeps_https_titles_with_descriptions() {
+        let body = r#"["rust",["Rust (programming language)","Rust","Bad"],["A systems language.",""],["https://en.wikipedia.org/wiki/Rust_(programming_language)","https://en.wikipedia.org/wiki/Rust","javascript:alert(1)"]]"#;
+        let hits = parse_wikipedia_opensearch(body, 8);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].title, "Rust (programming language)");
+        assert_eq!(hits[0].snippet, "A systems language.");
+        assert_eq!(hits[1].url, "https://en.wikipedia.org/wiki/Rust");
+        assert!(parse_wikipedia_opensearch("not json", 8).is_empty());
+        assert!(parse_wikipedia_opensearch(r#"["q",[],[],[]]"#, 8).is_empty());
+    }
+
+    #[test]
+    fn search_blocked_reads_status_challenge_and_empty_pages() {
+        let anomaly = r#"<div class="anomaly">Unfortunately, bots use DuckDuckGo, too.</div>"#;
+        assert!(search_blocked(200, anomaly));
+        assert!(search_blocked(429, "slow down"));
+        assert!(search_blocked(403, ""));
+        assert!(search_blocked(202, "<html>please wait</html>"));
+        assert!(search_blocked(200, "  \n"));
+        assert!(search_blocked(200, r#"<div class="g-recaptcha"></div>"#));
+        let results =
+            r#"<a class='result-link' href="//duckduckgo.com/l/?uddg=x">captcha tips</a>"#;
+        assert!(!search_blocked(200, results));
+        assert!(!search_blocked(200, "No results."));
+        assert!(!search_blocked(500, "oops"));
     }
 
     #[test]
