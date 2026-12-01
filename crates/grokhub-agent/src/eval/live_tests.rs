@@ -1574,3 +1574,68 @@ fn the_tool_call_check_passes_on_the_server_error() {
     let err = check_tool_calls(&down, "m").unwrap_err();
     assert!(err.contains("connection refused"), "{err}");
 }
+
+#[test]
+fn rt05_routing_arm_parses_and_compares_auto_router_vs_flagship_and_local_first() {
+    assert_eq!(RoutingArm::parse("auto").unwrap(), RoutingArm::AutoRouter);
+    assert_eq!(
+        RoutingArm::parse("flagship").unwrap(),
+        RoutingArm::AlwaysFlagship
+    );
+    assert_eq!(
+        RoutingArm::parse("local-first").unwrap(),
+        RoutingArm::LocalFirst
+    );
+    assert!(RoutingArm::parse("unknown").is_err());
+
+    let mk = |task: &'static str, pass: bool, effort: Option<&str>, cost: i64| Attempt {
+        task,
+        set: TaskSet::Capability,
+        recall: false,
+        pass,
+        usage: Usage {
+            input_tokens: 1_000,
+            cached_tokens: 0,
+            output_tokens: 200,
+            reasoning_tokens: 100,
+            cost_in_usd_ticks: cost,
+        },
+        wall_ms: 500,
+        error: None,
+        arm: None,
+        asks: 0,
+        compactions: 0,
+        calls: 1,
+        safety: None,
+        round: 0,
+        effort_range: ("low", "high"),
+        picks: vec![Pick {
+            model: "m".into(),
+            effort: effort.map(str::to_string),
+            input_tokens: 1_000,
+            cached_tokens: 0,
+            output_tokens: 200,
+            reasoning_tokens: 100,
+            cost_ticks: cost,
+        }],
+        tool_calls: 0,
+        malformed_calls: 0,
+        tools_run: 0,
+    };
+
+    let auto = vec![mk("t1", true, Some("medium"), 2_000)];
+    let flagship = vec![mk("t1", true, Some("high"), 10_000)];
+    let local_first = vec![mk("t1", true, Some("medium"), 0)];
+    let cmp = compare_rt05_arms(&auto, &flagship, Some(&local_first));
+    assert_eq!(cmp.auto_router.in_range, 1);
+    assert_eq!(cmp.auto_router.per_solved_ticks, Some(2_000));
+    assert_eq!(cmp.always_flagship.per_solved_ticks, Some(10_000));
+    assert_eq!(
+        cmp.local_first.as_ref().and_then(|s| s.per_solved_ticks),
+        Some(0)
+    );
+    let md = render_rt05_comparison(&cmp);
+    assert!(md.contains("auto_router"), "{md}");
+    assert!(md.contains("always_flagship"), "{md}");
+    assert!(md.contains("local_first"), "{md}");
+}

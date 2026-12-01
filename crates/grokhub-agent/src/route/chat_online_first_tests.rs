@@ -828,13 +828,11 @@ fn code_connector_ask_on_local_model_without_tool_support_routes_online() {
 
 #[test]
 fn auto_route_gaming_forces_online_zero_gpu_and_cancels_prewarm() {
-    use super::auto_route::ForceAutoRouteGuard;
     use super::gaming::ForceGamingGuard;
     use super::local_prewarm;
 
     let dir = setup_env("c01195-s1-gaming", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    let _auto = ForceAutoRouteGuard::set(Some(true));
     let _gaming = ForceGamingGuard::set(Some(true));
     let calls = Arc::new(AtomicUsize::new(0));
     let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
@@ -874,12 +872,11 @@ fn auto_route_gaming_forces_online_zero_gpu_and_cancels_prewarm() {
 
 #[test]
 fn auto_route_offline_plus_gaming_pauses_without_gpu_load() {
-    use super::auto_route::{ForceAutoRouteGuard, OFFLINE_GAMING_MSG};
+    use super::auto_route::OFFLINE_GAMING_MSG;
     use super::gaming::ForceGamingGuard;
 
     let dir = setup_env("c01195-s1-off-game", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    let _auto = ForceAutoRouteGuard::set(Some(true));
     let _gaming = ForceGamingGuard::set(Some(true));
     let _off = ForceOffline::on();
     connectivity::sync_from_core();
@@ -918,13 +915,15 @@ fn auto_route_offline_plus_gaming_pauses_without_gpu_load() {
 
 #[test]
 fn auto_route_respects_local_first_toggle_when_not_gaming() {
-    use super::auto_route::ForceAutoRouteGuard;
+    use super::auto_route::is_active;
     use super::gaming::ForceGamingGuard;
+
+    assert!(is_active(false));
+    assert!(!is_active(true));
 
     let dir = setup_env("c01195-s1-local-first", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _scope = TestSessionScope::enter();
-    let _auto = ForceAutoRouteGuard::set(Some(true));
     let _gaming = ForceGamingGuard::set(Some(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
