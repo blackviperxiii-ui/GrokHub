@@ -1080,7 +1080,6 @@ pub(crate) fn decide_inspect(
         settings,
         latency,
         background: !facing || spend::background_origin(origin),
-        budget_tight: false,
         grants,
         providers,
     };
@@ -1756,7 +1755,6 @@ pub(crate) fn outage_stand_in(
         tools: call.needs_tools,
         reasoning: super::lane_needs_reasoning(call.class),
         ctx_tokens: call.ctx_tokens,
-        ceiling_usd_per_m: spend.settings.ceiling_usd_per_m,
     };
     let pool: Vec<&str> = reg
         .models

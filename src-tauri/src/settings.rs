@@ -259,8 +259,6 @@ pub struct Behavior {
     pub quiet_end: String,
     /// Tokens a day, one of [`grokhub_core::TOKEN_BUDGETS`]. 0 is off.
     pub daily_token_budget: u64,
-    /// Pause scheduled work over the daily budget.
-    pub pause_over_budget: bool,
     /// Which way the composer's suggestions lean when two are close.
     #[serde(default)]
     pub lane: Lane,
@@ -299,7 +297,6 @@ impl Default for Behavior {
             quiet_start: String::new(),
             quiet_end: String::new(),
             daily_token_budget: 0,
-            pause_over_budget: false,
             lane: Lane::Coding,
         }
     }
@@ -314,7 +311,6 @@ impl Behavior {
             quiet_start,
             quiet_end,
             daily_token_budget: 0,
-            pause_over_budget: false,
             ..self
         })
     }
@@ -362,7 +358,6 @@ fn lenient_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<Behavior, D::Erro
         quiet_start,
         quiet_end,
         daily_token_budget: 0,
-        pause_over_budget: false,
         lane: Lane::read(text("lane")),
     })
 }
@@ -631,7 +626,6 @@ mod tests {
                 quiet_start: "22:00".into(),
                 quiet_end: "07:00".into(),
                 daily_token_budget: 0,
-                pause_over_budget: false,
                 lane: Lane::Life,
             },
             summon_hotkey: true,
@@ -855,16 +849,15 @@ mod tests {
                 quiet_start: String::new(),
                 quiet_end: String::new(),
                 daily_token_budget: 0,
-                pause_over_budget: false,
                 lane: Lane::Coding,
             }
         );
         std::fs::write(path(&dir), r#"{"model":"grok-5","behavior":"loud"}"#).expect("write");
         assert_eq!(load(&dir).behavior, Behavior::default());
-        // One bad field leaves the good ones alone.
+        // One bad field leaves the good ones alone, and legacy pauseOverBudget is ignored.
         std::fs::write(
             path(&dir),
-            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","lane":" Life "}}"#,
+            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","pauseOverBudget":true,"lane":" Life "}}"#,
         )
         .expect("write");
         assert_eq!(
@@ -876,7 +869,6 @@ mod tests {
                 quiet_start: "23:00".into(),
                 quiet_end: "06:30".into(),
                 daily_token_budget: 0,
-                pause_over_budget: false,
                 lane: Lane::Life,
             }
         );
@@ -906,13 +898,11 @@ mod tests {
             quiet_start: "9:00".into(),
             quiet_end: "17:00".into(),
             daily_token_budget: 500_000,
-            pause_over_budget: true,
             ..Behavior::default()
         };
         let checked = picked.checked().unwrap();
         assert_eq!(checked.quiet_start, "09:00");
         assert_eq!(checked.daily_token_budget, 0);
-        assert!(!checked.pause_over_budget);
     }
 
     #[test]

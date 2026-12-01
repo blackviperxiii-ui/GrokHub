@@ -365,14 +365,14 @@ pub fn fits_any_cost(
 
 /// The cost class of `id`'s plain route for this sign-in (R2b). On the GB
 /// path, Grok Build's own plan list is the pool.
-pub fn route_class(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> CostClass {
+pub fn route_class(reg: &Registry, id: &str, grok_build: bool, _spend: &Spend) -> CostClass {
     classify(
         reg,
         id,
         reg.entitlement.credential,
         grok_build,
         RouteOpts::default(),
-        spend.settings.ceiling_usd_per_m,
+        0.0,
     )
 }
 

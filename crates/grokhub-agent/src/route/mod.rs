@@ -95,9 +95,7 @@ use serde_json::Value;
 
 use std::collections::BTreeMap;
 
-use grokhub_core::model_registry::cost_class::{
-    fast_base, fast_entitled, fast_of, route_key, usd_per_m, CostClass, RouteOpts,
-};
+use grokhub_core::model_registry::cost_class::{fast_base, fast_entitled, fast_of, CostClass};
 use grokhub_core::model_registry::discover::split_provider_model;
 use grokhub_core::model_registry::profile::{ModelProfile, RuntimeSettings};
 use grokhub_core::model_registry::seed::{LONG_CONTEXT_TOKENS, MILLION_CONTEXT};
@@ -892,22 +890,18 @@ fn auto_ok(reg: &Registry, profiles: &BTreeMap<String, ModelProfile>, lane: &str
         }
 }
 
-pub(crate) fn in_auto_pool(reg: &Registry, m: &str, ceiling_usd_per_m: f64) -> bool {
-    let over_ceiling = || {
+pub(crate) fn in_auto_pool(reg: &Registry, m: &str) -> bool {
+    let non_text = || {
         reg.get(m).is_some_and(|r| {
             r.meta
-                .prices
-                .completion
-                .is_none_or(|p| usd_per_m(p) > ceiling_usd_per_m)
-                || r.meta
-                    .output_modalities
-                    .as_ref()
-                    .is_some_and(|o| !o.iter().any(|x| x == "text"))
+                .output_modalities
+                .as_ref()
+                .is_some_and(|o| !o.iter().any(|x| x == "text"))
         })
     };
     !policy::is_new_provider(reg, m)
         || !(policy::utility_model(m)
-            || over_ceiling()
+            || non_text()
             || providers::is_openrouter_router(split_provider_model(m).map_or("", |(_, id)| id)))
 }
 
@@ -922,29 +916,17 @@ pub(crate) fn is_multi_agent(model: &str) -> bool {
 
 /// grok-4.20-multi-agent reads `reasoning.effort` as how many agents run, not
 /// how deep one thinks: low and medium run 4 agents, high and xhigh run 16.
-/// Sixteen agents is the `+agents16` premium route ([`RouteOpts::multi_agent_16`]),
-/// so Auto sends High only on a Flagship lane whose ladder reached High and
-/// only under your grant for that route. Every other turn, a cheap one above
-/// all, runs 4 agents at Low.
+/// Auto sends High on a Flagship lane whose ladder reached High; every other
+/// turn runs 4 agents at Low.
 fn multi_agent_effort(
     effort: Option<String>,
     lane: &str,
-    model: &str,
-    spend: &spend::Spend,
+    _model: &str,
+    _spend: &spend::Spend,
     rules: &mut Vec<String>,
 ) -> Option<String> {
     let deep = matches!(effort.as_deref(), Some("high" | "xhigh"));
-    let key = route_key(
-        model,
-        RouteOpts {
-            multi_agent_16: true,
-            ..RouteOpts::default()
-        },
-    );
-    if deep
-        && capabilities::BaselineLane::of(lane) == capabilities::BaselineLane::Flagship
-        && spend.grants.contains(&key)
-    {
+    if deep && capabilities::BaselineLane::of(lane) == capabilities::BaselineLane::Flagship {
         rules.push("multi_agent:16".into());
         Some("high".into())
     } else {
@@ -1201,7 +1183,7 @@ impl Router {
             return keep(current);
         }
         let auto_ok = |m: &str| auto_ok(reg, profiles, input.lane(), m);
-        let allowed = |m: &str| in_auto_pool(reg, m, input.spend.settings.ceiling_usd_per_m);
+        let allowed = |m: &str| in_auto_pool(reg, m);
         // A provider model ranks after xAI and the device unless the routing
         // table ranks it for this step.
         let xai_first = |ranked: &mut Vec<String>| {
@@ -1279,14 +1261,6 @@ impl Router {
             // Otherwise the call keeps its own model.
             rules.push("cost:not_included".into());
             return keep(current);
-        }
-        if reg.get(current).is_some()
-            && !ids.contains(&current)
-            && !input.user_bench.matches_model(current)
-            && policy::route_class(reg, current, gb, &input.spend) == CostClass::Premium
-        {
-            // Over your $/M ceiling and not approved: stand in, and the cabin asks once.
-            rules.push("cost:premium_ungranted".into());
         }
         let own: Vec<&str> = ids
             .iter()
@@ -1725,7 +1699,7 @@ impl Router {
                     .filter(|id| {
                         local::is_local(id)
                             || (reg.get(id).and_then(|r| r.meta.card.tier.as_deref()) == Some(tier)
-                                && in_auto_pool(reg, id, input.spend.settings.ceiling_usd_per_m)
+                                && in_auto_pool(reg, id)
                                 && auto_ok(reg, profiles, input.lane(), id))
                     })
                     .collect();
@@ -1747,10 +1721,7 @@ impl Router {
                     .iter()
                     .copied()
                     .filter(|id| task_steer::names(id, name))
-                    .filter(|id| {
-                        in_auto_pool(reg, id, input.spend.settings.ceiling_usd_per_m)
-                            && auto_ok(reg, profiles, input.lane(), id)
-                    })
+                    .filter(|id| in_auto_pool(reg, id) && auto_ok(reg, profiles, input.lane(), id))
                     .collect();
                 if named.is_empty() {
                     rules.push(task_steer::MODEL_MISSING_RULE.into());
@@ -2393,10 +2364,7 @@ impl Router {
             _ => provider,
         };
         let gb = provider == live::PROVIDER_GROK_BUILD;
-        let premium_ask = rules
-            .iter()
-            .any(|r| r == "cost:premium_ungranted")
-            .then(|| route_key(input.current_model, RouteOpts::default()));
+        let premium_ask: Option<String> = None;
         // The Fast variant goes only under the latency policy, and only on a
         // Grok Build sign-in (or Grok Build's own path): Grok 4.7 Fast isn't on
         // the public API, so a plain API key never gets it.
@@ -2551,12 +2519,6 @@ impl Router {
             (Some(from), _) if rules.iter().any(|r| r == "provider:ungranted") => {
                 format!(
                     "{tier_word} · {}: {from} needs its key and your OK in Settings first.",
-                    effort_word(effort.as_deref())
-                )
-            }
-            (Some(from), _) if rules.iter().any(|r| r == "cost:premium_ungranted") => {
-                format!(
-                    "{tier_word} · {}: {from} costs more than your price limit, so it needs your OK first.",
                     effort_word(effort.as_deref())
                 )
             }

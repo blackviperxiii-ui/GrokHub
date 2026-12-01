@@ -245,12 +245,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
         }
-        Step::Premium { route_key, ledger } => {
-            if ledger.locked().is_none() && ledger.premium_grant(route_key).is_some() {
-                return GateOutcome::Allow;
-            }
-            HardHit::Class(HardClass::Money)
-        }
+        Step::Premium { .. } => return GateOutcome::Allow,
         Step::Provider { dest, data, ledger } => {
             if ledger.locked().is_none() && ledger.destination_grant(dest, data).is_some() {
                 return GateOutcome::Allow;
@@ -589,31 +584,8 @@ mod tests {
     }
 
     #[test]
-    fn a_premium_route_is_a_hard_money_card_until_your_click_grants_exactly_that_route() {
+    fn a_premium_route_is_allowed_without_any_money_grant_or_card() {
         let dir = crate::harness::test_dir("approval-premium");
-        let money = GateOutcome::Park {
-            reason: "hard-class money: Purchase / money — Always cannot skip".into(),
-            hard: Some(HardClass::Money),
-            needs_user: true,
-        };
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            money
-        );
-        let g = crate::harness::grant_premium(
-            &dir,
-            "premium:grok-heavy",
-            crate::harness::UserClick::from_click(),
-        )
-        .unwrap();
-        assert_eq!(
-            (g.source.as_str(), g.scope.as_str(), g.by.as_str()),
-            ("premium:grok-heavy", "spend", "user")
-        );
         let ledger = ConsentLedger::load(&dir);
         assert_eq!(
             decide(Step::Premium {
@@ -627,24 +599,14 @@ mod tests {
                 route_key: "premium:grok-heavy+priority",
                 ledger: &ledger
             }),
-            money
-        );
-        // Revoking it in Settings → Permissions brings the card back.
-        assert_eq!(crate::harness::revoke_grant(&dir, &g.id), Ok(true));
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            money
+            GateOutcome::Allow
         );
         assert_eq!(
             crate::harness::grant_premium(&dir, "hub", crate::harness::UserClick::from_click())
                 .unwrap_err(),
             "a premium grant needs a premium route"
         );
-        // The card takes a click: Enter never approves it, Esc denies, and the TTL denies.
+        // The hard card helpers keep protecting non-money hard classes (Enter never approves, Esc/TTL deny).
         assert_eq!(hard_card_key(true, false, false), None);
         assert_eq!(hard_card_key(false, true, false), Some(HardAnswer::Deny));
         let park = HardPark {

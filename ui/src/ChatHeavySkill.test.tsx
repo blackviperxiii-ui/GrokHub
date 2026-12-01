@@ -42,7 +42,6 @@ vi.mock("./api", async (load) => {
           quietStart: "",
           quietEnd: "",
           dailyTokenBudget: 0,
-          pauseOverBudget: false,
           lane: "coding" as const,
         },
         budgets: [],

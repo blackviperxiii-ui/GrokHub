@@ -5019,7 +5019,6 @@ export interface Behavior {
   quietEnd: string;
   /** Tokens a day, one of `budgets`; 0 is off. */
   dailyTokenBudget: number;
-  pauseOverBudget: boolean;
   /** Which way the composer's near-tied suggestions lean. */
   lane: Lane;
 }
@@ -6531,12 +6530,7 @@ export interface AiProviderRow {
   ready: boolean;
 }
 
-export interface AiSpend {
-  weeklyCapUsd: number;
-  priceCeilingUsdPerM: number;
-  caps: number[];
-  ceilings: number[];
-}
+export interface AiSpend {}
 
 export interface AiPremiumRow {
   id: string;

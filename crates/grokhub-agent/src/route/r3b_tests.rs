@@ -2721,7 +2721,7 @@ fn set_routing_with_zdr_sends_provider_zdr_and_never_a_sort_or_a_models_list() {
 }
 
 #[test]
-fn auto_takes_a_set_up_provider_model_only_priced_under_the_ceiling_and_in_text() {
+fn auto_takes_a_set_up_provider_model_in_text_at_any_price() {
     let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
     let table = RoutingTable::default();
     // No sign-in, so nothing on xAI is included; no preferences of any kind.
@@ -2734,13 +2734,11 @@ fn auto_takes_a_set_up_provider_model_only_priced_under_the_ceiling_and_in_text(
             granted(&["openrouter", "anthropic"]),
         )
     };
-    // OpenRouter's model lists $0.50/M, under the $15/M ceiling: Auto takes it.
-    // The Anthropic model lists no price, so it is no candidate.
     let r = Router::choose(&input(), &reg, &profiles, &table, NOW);
-    assert_eq!(
-        (r.provider.as_str(), r.model.as_str()),
-        ("openrouter", OR_MODEL),
-        "{:?}",
+    assert!(
+        r.model == OR_MODEL || r.model == AN_MODEL,
+        "{}: {:?}",
+        r.model,
         r.rule_ids
     );
     assert!(
@@ -2762,33 +2760,31 @@ fn auto_takes_a_set_up_provider_model_only_priced_under_the_ceiling_and_in_text(
         "{:?}",
         r.rule_ids
     );
-    // Priced at $20/M, over the ceiling: out, and the call keeps its own model.
-    reg.models.get_mut(OR_MODEL).unwrap().meta.prices.completion = Some(200_000);
-    let r = Router::choose(&input(), &reg, &profiles, &table, NOW);
-    assert_eq!(r.model, "grok-4.7", "{:?}", r.rule_ids);
-    assert!(
-        r.rule_ids.contains(&"cost:not_included".into()),
-        "{:?}",
-        r.rule_ids
-    );
-    // The Anthropic model with a listed price under the ceiling: Auto takes it.
+    // Priced at $75/M: still in Auto's pool (price ceilings removed).
+    reg.models.get_mut(OR_MODEL).unwrap().meta.prices.completion = Some(750_000);
+    assert!(super::in_auto_pool(&reg, OR_MODEL));
     reg.models.get_mut(AN_MODEL).unwrap().meta.prices = Prices {
         prompt: Some(2_000),
         completion: Some(10_000),
         ..Prices::default()
     };
     let r = Router::choose(&input(), &reg, &profiles, &table, NOW);
-    assert_eq!(
-        (r.provider.as_str(), r.model.as_str()),
-        ("anthropic", AN_MODEL),
-        "{:?}",
+    assert!(
+        r.rule_ids.contains(&"provider:auto".into()),
+        "{}: {:?}",
+        r.model,
         r.rule_ids
     );
-    // One that answers in something other than text stays out.
+    // Models that answer in something other than text stay out.
     reg.models.get_mut(AN_MODEL).unwrap().meta.output_modalities = Some(vec!["embeddings".into()]);
     let r = Router::choose(&input(), &reg, &profiles, &table, NOW);
+    assert_eq!(r.model, OR_MODEL, "{:?}", r.rule_ids);
+    reg.models.get_mut(OR_MODEL).unwrap().meta.output_modalities = Some(vec!["embeddings".into()]);
+    let r = Router::choose(&input(), &reg, &profiles, &table, NOW);
     assert_eq!(r.model, "grok-4.7", "{:?}", r.rule_ids);
-    // An OpenRouter router lists no price (it may pick any model at any price): out.
+    // Restore text on OR_MODEL for the router exclusion check below.
+    reg.models.get_mut(OR_MODEL).unwrap().meta.output_modalities = Some(vec!["text".into()]);
+    // An OpenRouter router stays out.
     let router = "openrouter/openrouter/auto";
     let mut rec = reg.models.get(OR_MODEL).unwrap().clone();
     rec.meta.id = router.into();
@@ -3154,14 +3150,14 @@ fn auto_picks_openrouter_models_from_its_listing_never_its_router() {
         tools,
         reasoning,
         ctx_tokens,
-        ceiling_usd_per_m: 15.0,
     };
-    // An agent lane that reasons: tools and reasoning, under $15/M, text out.
+    // An agent lane that reasons: tools and reasoning, any price, text out.
     assert_eq!(
         pickable(&reg, &need(true, true, 50_000)),
         vec![
             "openrouter/vendor/agent-lite",
             "openrouter/vendor/agent-pro",
+            "openrouter/vendor/pricey",
             "openrouter/x-ai/grok-test"
         ]
     );
@@ -3171,24 +3167,26 @@ fn auto_picks_openrouter_models_from_its_listing_never_its_router() {
         vec![
             "openrouter/vendor/agent-lite",
             "openrouter/vendor/agent-pro",
+            "openrouter/vendor/pricey",
             "openrouter/vendor/small-window",
             "openrouter/x-ai/grok-test"
         ]
     );
     // No tools, no reasoning: the chat-only and tools-only models join. The
-    // router, the image model, the $150/M one and the retiring one never do.
+    // router, the image model and the retiring one never do (no price limit excludes pricey).
     assert_eq!(
         pickable(&reg, &need(false, false, 50_000)),
         vec![
             "openrouter/vendor/agent-lite",
             "openrouter/vendor/agent-pro",
             "openrouter/vendor/chat-only",
+            "openrouter/vendor/pricey",
             "openrouter/vendor/tools-only",
             "openrouter/x-ai/grok-test"
         ]
     );
     // Through the router: no sign-in, OpenRouter set up, an agent lane that
-    // reasons hard. The ranking takes the 400k model with its own effort list.
+    // reasons hard. With no price ceiling, the 1M-context $150/M model ranks first.
     let table = RoutingTable::default();
     let r = Router::choose(
         &ask("debug", "grok-4.7", granted(&["openrouter"])),
@@ -3199,7 +3197,7 @@ fn auto_picks_openrouter_models_from_its_listing_never_its_router() {
     );
     assert_eq!(
         (r.provider.as_str(), r.model.as_str()),
-        ("openrouter", "openrouter/vendor/agent-pro"),
+        ("openrouter", "openrouter/vendor/pricey"),
         "{:?}",
         r.rule_ids
     );
@@ -3305,7 +3303,6 @@ fn the_backup_is_the_next_pick_from_the_same_filter() {
         tools,
         reasoning,
         ctx_tokens,
-        ceiling_usd_per_m: 15.0,
     };
     let fit = |ctx_tokens| super::policy::Fit {
         needs_tools: true,
@@ -3322,14 +3319,24 @@ fn the_backup_is_the_next_pick_from_the_same_filter() {
             50_000
         )
         .as_deref(),
-        Some("openrouter/vendor/agent-pro")
+        Some("openrouter/vendor/pricey")
     );
-    // Only one model holds a 300k prompt: no backup.
+    // Agent-pro and pricey hold a 300k prompt (no price ceiling excludes pricey now).
     assert_eq!(
         backup(
             "openrouter/vendor/agent-pro",
             &need(true, true, 300_000),
             300_000
+        )
+        .as_deref(),
+        Some("openrouter/vendor/pricey")
+    );
+    // Only pricey holds a 500k prompt: no backup.
+    assert_eq!(
+        backup(
+            "openrouter/vendor/pricey",
+            &need(true, true, 500_000),
+            500_000
         ),
         None
     );
@@ -3344,7 +3351,7 @@ fn an_openrouter_call_sends_its_backup_session_and_deny_and_keeps_the_answering_
     add_provider(&dir, OR_URL, KEY, NOW).unwrap();
     grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
     // The backup answered: the reply names it.
-    *wire.reply.lock().unwrap() = r#"{"model":"vendor/agent-pro","choices":[{"message":{"content":"done","reasoning_details":[{"type":"reasoning.encrypted","data":"abc","id":"r1","format":"openai-responses-v1","index":0}]}}]}"#.into();
+    *wire.reply.lock().unwrap() = r#"{"model":"vendor/pricey","choices":[{"message":{"content":"done","reasoning_details":[{"type":"reasoning.encrypted","data":"abc","id":"r1","format":"openai-responses-v1","index":0}]}}]}"#.into();
     let tool = json!({"type": "function", "name": "read_file", "description": "Read a file", "parameters": {"type": "object", "properties": {}}});
     let req = ResponsesRequest {
         tools: vec![tool],
@@ -3365,7 +3372,7 @@ fn an_openrouter_call_sends_its_backup_session_and_deny_and_keeps_the_answering_
     assert_eq!(body["model"], "vendor/agent-lite");
     assert_eq!(
         body["models"],
-        json!(["vendor/agent-lite", "vendor/agent-pro"])
+        json!(["vendor/agent-lite", "vendor/pricey"])
     );
     assert_eq!(
         body["provider"],
@@ -3375,9 +3382,9 @@ fn an_openrouter_call_sends_its_backup_session_and_deny_and_keeps_the_answering_
     assert_eq!(body["reasoning"], json!({"effort": "high"}));
     // Which model answered never reaches the chat; its thinking goes back to it.
     assert_eq!((out.text.as_str(), out.reasoning.as_str()), ("done", ""));
-    assert!(!out.text.contains("agent-pro"));
+    assert!(!out.text.contains("pricey"));
     match &out.reasoning_items[..] {
-        [InputItem::Reasoning { model, .. }] => assert_eq!(model, "vendor/agent-pro"),
+        [InputItem::Reasoning { model, .. }] => assert_eq!(model, "vendor/pricey"),
         other => panic!("{other:?}"),
     }
     // A reply naming a model that wasn't sent is not believed.
@@ -3522,7 +3529,7 @@ fn a_busy_or_slow_provider_stands_in_after_a_healthy_one() {
 }
 
 #[test]
-fn an_openrouter_long_context_step_reaches_the_ceiling_and_the_cost() {
+fn an_openrouter_long_context_step_is_never_blocked_by_a_price_ceiling() {
     // Base $10/M out, $15/M past 200,000 prompt tokens (OpenRouter's
     // `pricing.overrides`), read the way a refresh reads the listing.
     let body = r#"{"data":[{"id":"vendor/long-ctx","context_length":1000000,
@@ -3537,13 +3544,12 @@ fn an_openrouter_long_context_step_reaches_the_ceiling_and_the_cost() {
         tools: true,
         reasoning: true,
         ctx_tokens,
-        ceiling_usd_per_m: 12.0,
     };
     let id = "openrouter/vendor/long-ctx";
     assert!(providers::auto_pickable(id, meta, &need(200_000)));
     assert!(
-        !providers::auto_pickable(id, meta, &need(200_001)),
-        "past the step its $15/M output is over a $12/M ceiling"
+        providers::auto_pickable(id, meta, &need(200_001)),
+        "long-context pricing is never gated by an app-side price ceiling"
     );
     // chat:default predicts 600 tokens out; no cache price is listed, so
     // cached tokens pay the prompt rate.
@@ -3572,7 +3578,6 @@ fn a_claude_row_becomes_auto_pickable_once_the_bundled_table_prices_it() {
         tools: true,
         reasoning: true,
         ctx_tokens: 10_000,
-        ceiling_usd_per_m: 15.0,
     };
     assert!(
         !providers::auto_pickable("anthropic/claude-sonnet-5.5", &rows[0], &need),

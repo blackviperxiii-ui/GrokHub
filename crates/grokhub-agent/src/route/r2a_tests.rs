@@ -308,9 +308,7 @@ fn fallback_never_picks_a_route_that_is_not_included() {
     );
     assert!(r.no_route, "{:?}", r.rule_ids);
     assert_ne!(r.model, "grok-4.8");
-    // R2b: a key at list price is included up to your $/M ceiling. grok-4.5
-    // ($25/M out) is over the default $15/M, so it's premium: Auto stands in
-    // with grok-4.3 ($15/M) and the cabin asks once.
+    // Models on an API key are included at any price with no $/M ceiling or approval ask.
     let (mut keyed, profiles) = fleet();
     keyed.entitlement.credential = Credential::ApiKey;
     let r = Router::choose(
@@ -326,16 +324,28 @@ fn fallback_never_picks_a_route_that_is_not_included() {
             r.rule_ids[0].as_str(),
             r.replaced.as_deref()
         ),
-        ("grok-4.3", "cost:premium_ungranted", None)
+        ("grok-4.5", "key:keep", None)
     );
     assert_eq!(
         (r.cost_class, r.premium_ask.as_deref()),
-        (CostClass::Included, Some("premium:grok-4.5"))
+        (CostClass::Included, None)
     );
-    // Under a $30/M ceiling it is included, and with no table row a key keeps the call's own model.
-    let mut wide = ask("grok-4.5");
-    wide.spend.settings.ceiling_usd_per_m = 30.0;
-    let r = Router::choose(&wide, &keyed, &profiles, &RoutingTable::default(), NOW);
+    // A $75/M model is in Auto's pool and chosen with no ask card.
+    keyed
+        .models
+        .get_mut("grok-4.5")
+        .unwrap()
+        .meta
+        .prices
+        .completion = Some(750_000);
+    assert!(super::in_auto_pool(&keyed, "grok-4.5"));
+    let r = Router::choose(
+        &ask("grok-4.5"),
+        &keyed,
+        &profiles,
+        &RoutingTable::default(),
+        NOW,
+    );
     assert_eq!(
         (
             r.model.as_str(),
