@@ -33,6 +33,7 @@ const CACHED_PCT: u8 = 90;
 const IO_WAITS: u32 = 30;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
 /// Files warmed: path, size, when (unix seconds).
 static WARMED: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
 
@@ -70,6 +71,17 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
 
+/// Cancel any active or queued model prewarm (e.g. while gaming).
+pub fn cancel() {
+    CANCELLED.store(true, Ordering::SeqCst);
+    BUSY.store(false, Ordering::SeqCst);
+}
+
+/// True when prewarm was cancelled by the gaming guard.
+pub fn cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
 fn now_secs() -> u64 {
     grokhub_core::now_ms() / 1000
 }
@@ -97,11 +109,15 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
     if files.is_empty() || BUSY.swap(true, Ordering::SeqCst) {
         return false;
     }
+    CANCELLED.store(false, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("model-prewarm".into())
         .spawn(move || {
             lower_priority();
             for f in files {
+                if CANCELLED.load(Ordering::SeqCst) {
+                    break;
+                }
                 warm_one(&f, gaming);
             }
             BUSY.store(false, Ordering::SeqCst);
@@ -152,6 +168,9 @@ fn read_into_cache(
     let began = Instant::now();
     let mut chunks: u32 = 0;
     loop {
+        if CANCELLED.load(Ordering::SeqCst) {
+            return Err("prewarm cancelled");
+        }
         let n = file.read(&mut buf).map_err(|_| "read failed")?;
         if n == 0 {
             return Ok(len);

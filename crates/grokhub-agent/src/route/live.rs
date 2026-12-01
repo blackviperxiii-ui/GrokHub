@@ -660,6 +660,9 @@ impl Decision {
         if self.budget_pause.is_none() && rule("chat:code_holds_local") {
             return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
         }
+        if self.budget_pause.is_none() && rule("auto:offline_gaming_hold") {
+            return super::auto_route::OFFLINE_GAMING_MSG.to_string();
+        }
         // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
         // no longer pause — the turn runs with a badge marker instead.
         self.pause_msg().to_string()
@@ -1109,6 +1112,11 @@ pub(crate) fn decide_inspect(
     let chat_local_fits_beside_code = chat_online_first
         && code_holds_local
         && super::local_resident::can_fit_chat_beside_code(config_dir);
+    let auto_on = super::auto_route::flag_enabled(config_dir);
+    let gaming_guard = auto_on && super::gaming::is_active();
+    if gaming_guard {
+        super::local_prewarm::cancel();
+    }
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1140,10 +1148,11 @@ pub(crate) fn decide_inspect(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: !chat_online_first && super::local::warm_runtime().is_some(),
+        local_warm: !chat_online_first && !gaming_guard && super::local::warm_runtime().is_some(),
         light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
         local_coding_first: !chat_online_first
             && !code_local_only
+            && !gaming_guard
             && super::local::warm_runtime().is_some()
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
@@ -1176,6 +1185,27 @@ pub(crate) fn decide_inspect(
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    let is_offline = matches!(
+        super::connectivity::state(),
+        super::connectivity::NetState::Offline
+    ) || input.local.offline_switch;
+    if gaming_guard && !input.code_local_only {
+        if !is_offline
+            && !route.no_route
+            && !super::local::is_local(&route.model)
+            && route.provider != super::local::PROVIDER_LOCAL
+        {
+            route.rule_ids.push("auto:gaming_online".into());
+        } else {
+            route.no_route = true;
+            route.rule_ids.push("auto:offline_gaming_hold".into());
+        }
+    } else if auto_on && !input.code_local_only {
+        let auto_tag = super::auto_route::live_rule_tag(&input, &route, size_est.size, steps);
+        if !route.rule_ids.iter().any(|r| r == auto_tag) {
+            route.rule_ids.push(auto_tag.into());
+        }
+    }
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
         && !key.is_empty()
     {

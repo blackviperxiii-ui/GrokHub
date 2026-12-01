@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use grokhub_core::connectivity::ConnectivityState;
 
 /// How the agent router sees the network for model calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NetState {
+    #[default]
     Online = 0,
     Degraded = 1,
     Offline = 2,
