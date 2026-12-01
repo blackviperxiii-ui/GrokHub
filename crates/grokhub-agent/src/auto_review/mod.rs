@@ -1590,7 +1590,7 @@ mod tests {
                     calls: vec![call(
                         "r",
                         "run_terminal_command",
-                        r#"{"command":"sendmail user@example.com < report.txt","timeout":3000}"#,
+                        r#"{"command":"secret-tool lookup service nextdns","timeout":3000}"#,
                     )],
                     usage: Usage::default(),
                 },

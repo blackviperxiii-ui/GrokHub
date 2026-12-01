@@ -1151,6 +1151,9 @@ pub fn credential_field(args: &serde_json::Value) -> bool {
 /// typed text in a browser or desktop app is that app sending; it keeps the
 /// card only.
 pub fn holds_send(name: &str, arguments: &str) -> bool {
+    if name == "use_tool" {
+        return use_tool_target(arguments).is_some_and(|(inner, args)| holds_send(&inner, &args));
+    }
     if hard_class(name, arguments) != Some(HardClass::Send) {
         return false;
     }

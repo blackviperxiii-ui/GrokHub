@@ -4064,7 +4064,7 @@ fn note_tool(
         }
         None => None,
     };
-    let holds = gate.attended && crate::harness::holds_send(&call.name, &call.arguments);
+    let holds = crate::harness::holds_send(&call.name, &call.arguments);
     let dispatched = if holds {
         hold_send(
             input,

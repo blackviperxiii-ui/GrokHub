@@ -7,9 +7,18 @@
 //! named branch that is not main or master, never forced; a merge never
 //! bypasses the repo's protection; GitHub writes leave main, protection and
 //! rulesets alone. A command the reader can't fully read is refused.
+//!
+//! Send: a send Loadout puts on the wire itself (a connector's send tool or
+//! a shell mail command) runs, waits out the Undo hold, and counts toward a
+//! rate limit. A recipient or other value found only in outside text is
+//! refused. A send by click or keystroke shows no recipient and can't be
+//! held, so it has no rail yet and keeps its card.
+
+use std::time::Instant;
 
 use super::git_words::{git_call, git_may_push, read_shell, Run, HIDDEN};
-use super::hard::{click_rule, command_arg, use_tool_target, HardClass, SHELL_TOOLS};
+use super::hard::{click_rule, command_arg, holds_send, use_tool_target, HardClass, SHELL_TOOLS};
+use super::{provenance, send_hold};
 
 /// The step a rail reads, as the gate got it.
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +33,9 @@ pub enum Subject<'a> {
 pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String>> {
     match class {
         HardClass::Ship => Some(ship(subject).map_err(|why| format!("ship rail: {why}"))),
+        HardClass::Send => {
+            send(subject).map(|rail| rail.map_err(|why| format!("send rail: {why}")))
+        }
         _ => None,
     }
 }
@@ -123,6 +135,24 @@ fn ships_any(run: &Run) -> bool {
 fn leaf(word: &str) -> &str {
     let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
     base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// `None` for a send by click or keystroke: no rail reads it yet.
+fn send(subject: Subject<'_>) -> Option<Result<(), String>> {
+    match subject {
+        Subject::Tool { name, arguments } if holds_send(name, arguments) => {
+            if let Some(value) = provenance::outside_value(name, arguments) {
+                return Some(Err(format!(
+                    "{value} appears only in outside text this run read, not in anything the person wrote, so nothing is sent to it"
+                )));
+            }
+            Some(send_hold::rate_check(Instant::now()))
+        }
+        Subject::Tool { .. } | Subject::Desk { .. } => None,
+        Subject::Shell { .. } | Subject::Other => Some(Err(
+            "this send can't be read here, so its recipient can't be checked".into(),
+        )),
+    }
 }
 
 /// `git push` args, after the verb.

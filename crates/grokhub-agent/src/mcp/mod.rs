@@ -3460,7 +3460,7 @@ mod tests {
     /// Spike-2b: the 40 counts the native desktop tools and MCP tools together,
     /// and a deferred hard tool still parks through `harness::decide`.
     #[test]
-    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_parks() {
+    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_goes_on_its_rail() {
         // Full tool list: the mode this test checks.
         let _legacy = crate::tools::registry::LegacyPromptGuard::set();
         let desk_on = Gate {
@@ -3497,19 +3497,24 @@ mod tests {
         assert!(off.iter().all(|t| t["name"] != "search_tool"));
         let ws = Path::new(".");
         let send = r#"{"name":"mail__send_message","arguments":{"to":"a@example.com"}}"#;
-        // Always cannot skip a hard tool behind use_tool: attended parks, unattended refuses.
+        // A hard tool behind use_tool is read as the tool it names: a send
+        // goes on the send rail and runs, attended or not.
+        assert_eq!(
+            crate::harness::classify("use_tool", send),
+            crate::harness::HardHit::Class(crate::harness::HardClass::Send)
+        );
         assert_eq!(
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
-            Decision::Ask
+            Decision::Run
         );
         let away = Gate {
             attended: false,
             ..desk_on
         };
-        assert!(matches!(
+        assert_eq!(
             decide_with(&away, "use_tool", send, true, None, ws, None),
-            Decision::Refuse(ref msg) if msg.contains("hard-class send")
-        ));
+            Decision::Run
+        );
         assert_eq!(
             decide_with(
                 &desk_on,
