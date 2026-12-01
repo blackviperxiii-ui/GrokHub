@@ -548,6 +548,9 @@ impl Run<'_, '_> {
             self.ep.steps + 1,
             self.ep.goal_step
         );
+        if !self.ep.chat_recap.is_empty() {
+            now.push_str(&format!("{}\n", self.ep.chat_recap));
+        }
         if let Some(note) = &self.ep.note {
             now.push_str(&format!(
                 "{product}'s check: {note}\n",

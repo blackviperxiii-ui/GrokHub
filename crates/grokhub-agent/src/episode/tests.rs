@@ -2761,3 +2761,18 @@ fn a_parked_steps_later_spans_carry_its_own_step_number() {
         ]
     );
 }
+
+#[test]
+fn ended_episode_carries_chat_recap_into_next_episode_worker_input() {
+    let r = rig("chat-recap", Box::new(|_| Act::Done));
+    let mut ep = Episode::begin("ep-recap", CHAT, "and you still aren't", T0, &[]);
+    ep.chat_recap = "[Conversation recap]\nGoal/Card: 167 MB of old installers in Downloads\n- User: and you still aren't".into();
+    let out = r.run(&mut ep, &mut EpisodeView::default());
+    assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Verified));
+    let calls = r.model.worker_calls.lock().unwrap();
+    let step_prompt = first_text(&calls[0], 2);
+    assert!(
+        step_prompt.contains("167 MB of old installers in Downloads"),
+        "{step_prompt}"
+    );
+}

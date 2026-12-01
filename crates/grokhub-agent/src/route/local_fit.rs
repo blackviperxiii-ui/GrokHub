@@ -553,6 +553,30 @@ fn compact_arg(raw: &str) -> String {
     clip_middle(trimmed, 80)
 }
 
+/// Compact recap of a chat history for desktop episodes (last N turns plus the
+/// pinned first goal/card turn), reusing Card A's recap builder.
+pub(crate) fn chat_recap(history: &[InputItem]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let first_user_pin = history.iter().find_map(|item| match item {
+        InputItem::Message { role, content } if role == "user" => {
+            let text = content
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::InputText(t) => Some(without_notes(t).trim()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    });
+    let recent_start = history.len().saturating_sub(12);
+    build_recap(&history[recent_start..], first_user_pin.as_deref(), 400)
+}
+
 fn build_recap(
     dropped_slice: &[InputItem],
     first_user_pin: Option<&str>,

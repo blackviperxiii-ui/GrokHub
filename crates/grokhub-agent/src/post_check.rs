@@ -95,7 +95,12 @@ impl Ran {
         };
         // Only a command's output is read (test summaries, git's lines), and
         // a background read's or a subagent's, for how its task ended.
-        let output = if command.is_empty() && name != BACKGROUND_READ && name != "spawn_subagent" {
+        let output = if command.is_empty()
+            && name != BACKGROUND_READ
+            && name != "spawn_subagent"
+            && name != crate::tools::registry::TOOL_SEARCH
+            && name != "search_tool"
+        {
             String::new()
         } else {
             head_and_tail(output)
