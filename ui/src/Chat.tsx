@@ -51,6 +51,7 @@ import {
   sideChat,
   steerChat,
   tellMain,
+  toggleMessageReaction,
   workboardAddFromSession,
   type Answer,
   type ChatEvent,
@@ -59,6 +60,8 @@ import {
   type HubSend,
   type ImagineKind,
   type ImagineTile,
+  type ReactionEntry,
+  type ReplyRef,
   type SavedFile,
   type SessionMode,
   type Settings,
@@ -157,12 +160,28 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
+import { MessageActionBar, ReactionPills } from "./EmojiPicker";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
-  | { kind: "user"; text: string; sent?: string; steered?: boolean }
-  | { kind: "assistant"; text: string; streaming: boolean; unverified?: string[] }
+  | {
+      kind: "user";
+      text: string;
+      sent?: string;
+      steered?: boolean;
+      msgId?: string;
+      replyTo?: ReplyRef;
+      reactions?: ReactionEntry[];
+    }
+  | {
+      kind: "assistant";
+      text: string;
+      streaming: boolean;
+      unverified?: string[];
+      msgId?: string;
+      reactions?: ReactionEntry[];
+    }
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
@@ -254,7 +273,20 @@ export interface QueueAct {
 function findRow(log: HTMLElement, i: number): Element | null {
   let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
   while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
+  if (next?.classList.contains("msg-block")) {
+    return next.querySelector(".bubble") ?? next;
+  }
   return next;
+}
+
+function computeRowMsgIds(items: Item[]): (string | undefined)[] {
+  let nextIdx = 0;
+  return items.map((it) => {
+    if (it.kind !== "user" && it.kind !== "assistant") return undefined;
+    const id = it.msgId ?? `m-${nextIdx}`;
+    nextIdx += 1;
+    return id;
+  });
 }
 
 function withQueued(draft: string, texts: readonly string[]): string {
@@ -335,7 +367,15 @@ function SignedOut({
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
   return transcript.lines.map((line): Item => {
-    if (line.role === "user") return { kind: "user", text: line.text };
+    if (line.role === "user") {
+      return {
+        kind: "user",
+        text: line.text,
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      };
+    }
     if (line.role === "tools") return { kind: "tools", text: line.text };
     if (line.role === "thought") return { kind: "thought", text: line.text };
     return {
@@ -343,6 +383,8 @@ export function itemsFrom(transcript: Transcript): Item[] {
       text: line.text,
       streaming: false,
       ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+      ...(line.id ? { msgId: line.id } : {}),
+      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
     };
   });
 }
@@ -627,20 +669,100 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   );
 }
 
+function useLongPressReveal() {
+  const [open, setOpen] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    };
+  }, []);
+
+  function onPointerDown(event: React.PointerEvent) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      setOpen((was) => !was);
+      timer.current = null;
+    }, 450);
+  }
+
+  function clear() {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }
+
+  return { open, onPointerDown, onPointerUp: clear, onPointerCancel: clear, onPointerLeave: clear };
+}
+
 const UserBubble = memo(function UserBubble({
   text,
   steered,
+  msgId,
+  replyTo,
+  reactions,
+  highlighted,
   onMenu,
+  onReply,
+  onJumpReply,
+  onToggleReaction,
 }: {
   text: string;
   steered?: boolean;
+  msgId?: string;
+  replyTo?: ReplyRef;
+  reactions?: ReactionEntry[];
+  highlighted?: boolean;
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onJumpReply?: (id: string) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  const longPress = useLongPressReveal();
+  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   return (
-    <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
-      {steered && <span className="steer-badge">Steered</span>}
-      {text}
-      {onMenu && <MoreButton onMenu={onMenu} />}
+    <div
+      className={`msg-block user${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
+      data-msg-id={msgId}
+      onPointerDown={longPress.onPointerDown}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+      onPointerLeave={longPress.onPointerLeave}
+    >
+      {replyTo && (
+        <button
+          type="button"
+          className="reply-quote"
+          aria-label={`Jump to quoted message: ${replyTo.text}`}
+          onClick={() => onJumpReply?.(replyTo.id)}
+        >
+          <span className="reply-quote-role">{replyTo.role === "assistant" ? "Assistant" : "You"}</span>
+          <span className="reply-quote-text">{replyTo.text}</span>
+        </button>
+      )}
+      <div className="msg-row">
+        <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
+          {steered && <span className="steer-badge">Steered</span>}
+          {text}
+          {onMenu && <MoreButton onMenu={onMenu} />}
+        </div>
+        {msgId && onReply && onToggleReaction && (
+          <MessageActionBar
+            activeEmojis={activeEmojis}
+            onReply={() => onReply({ id: msgId, role: "user", text })}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        )}
+      </div>
+      {msgId && onToggleReaction && (
+        <ReactionPills
+          reactions={reactions}
+          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+        />
+      )}
     </div>
   );
 });
@@ -649,38 +771,74 @@ const AssistantBubble = memo(function AssistantBubble({
   text,
   streaming,
   unverified,
+  msgId,
+  reactions,
+  highlighted,
   onMenu,
+  onReply,
+  onToggleReaction,
 }: {
   text: string;
   streaming: boolean;
   unverified?: string[];
+  msgId?: string;
+  reactions?: ReactionEntry[];
+  highlighted?: boolean;
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  const longPress = useLongPressReveal();
+  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
   const shown = displayText(text);
   // A list is only trailing once the reply stops, so it splits after the stream.
   const split = streaming ? null : splitSources(shown);
   return (
     <div
-      className={`bubble assistant${streaming ? " streaming" : ""}`}
-      data-role="assistant"
-      onContextMenu={contextMenuAt(onMenu)}
+      className={`msg-block assistant${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
+      data-msg-id={msgId}
+      onPointerDown={longPress.onPointerDown}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+      onPointerLeave={longPress.onPointerLeave}
     >
-      {unverified && unverified.length > 0 && (
-        <div className="unverified-banner" role="status" aria-label="Unverified paths">
-          <strong>Unverified</strong>
-          <span> — unverified repo refs: {unverified.join(", ")}</span>
+      <div className="msg-row">
+        <div
+          className={`bubble assistant${streaming ? " streaming" : ""}`}
+          data-role="assistant"
+          onContextMenu={contextMenuAt(onMenu)}
+        >
+          {unverified && unverified.length > 0 && (
+            <div className="unverified-banner" role="status" aria-label="Unverified paths">
+              <strong>Unverified</strong>
+              <span> — unverified repo refs: {unverified.join(", ")}</span>
+            </div>
+          )}
+          {split ? (
+            <>
+              {split.answer && <Markdown text={split.answer} />}
+              <SourceChips sources={split.sources} />
+            </>
+          ) : (
+            <Markdown text={shown} />
+          )}
+          {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
+        {!streaming && msgId && onReply && onToggleReaction && (
+          <MessageActionBar
+            activeEmojis={activeEmojis}
+            onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        )}
+      </div>
+      {msgId && onToggleReaction && (
+        <ReactionPills
+          reactions={reactions}
+          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+        />
       )}
-      {split ? (
-        <>
-          {split.answer && <Markdown text={split.answer} />}
-          <SourceChips sources={split.sources} />
-        </>
-      ) : (
-        <Markdown text={shown} />
-      )}
-      {onMenu && <MoreButton onMenu={onMenu} />}
     </div>
   );
 });
@@ -1029,8 +1187,13 @@ function PermissionCard({
  * transition and fade in where the webview has view transitions. */
 function LogItem({
   item,
+  msgId,
+  highlighted,
   busy,
   onMenu,
+  onReply,
+  onJumpReply,
+  onToggleReaction,
   onAnswer,
   onAnswerCard,
   onConfirm,
@@ -1046,6 +1209,8 @@ function LogItem({
   onFold,
 }: {
   item: Item;
+  msgId?: string;
+  highlighted?: boolean;
   busy: boolean;
   /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
@@ -1055,6 +1220,9 @@ function LogItem({
   editable: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onJumpReply?: (id: string) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   /** The reply's follow-ups / heavy-skill confirmation. */
@@ -1081,7 +1249,20 @@ function LogItem({
   "use memo";
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} steered={item.steered} onMenu={busy ? undefined : onMenu} />;
+      return (
+        <UserBubble
+          text={item.text}
+          steered={item.steered}
+          msgId={msgId}
+          replyTo={item.replyTo}
+          reactions={item.reactions}
+          highlighted={highlighted}
+          onMenu={busy ? undefined : onMenu}
+          onReply={busy ? undefined : onReply}
+          onJumpReply={onJumpReply}
+          onToggleReaction={onToggleReaction}
+        />
+      );
     case "assistant": {
       const menu = busy || item.streaming ? undefined : onMenu;
       if (nyxUrl)
@@ -1092,7 +1273,12 @@ function LogItem({
               text={item.text}
               streaming={Boolean(item.streaming)}
               unverified={item.unverified}
+              msgId={msgId}
+              reactions={item.reactions}
+              highlighted={highlighted}
               onMenu={menu}
+              onReply={busy || item.streaming ? undefined : onReply}
+              onToggleReaction={item.streaming ? undefined : onToggleReaction}
             />
           </div>
         );
@@ -1101,7 +1287,12 @@ function LogItem({
           text={item.text}
           streaming={Boolean(item.streaming)}
           unverified={item.unverified}
+          msgId={msgId}
+          reactions={item.reactions}
+          highlighted={highlighted}
           onMenu={menu}
+          onReply={busy || item.streaming ? undefined : onReply}
+          onToggleReaction={item.streaming ? undefined : onToggleReaction}
         />
       );
     }
@@ -1613,6 +1804,75 @@ export function Chat({
   /** A bubble's open menu, and the delete waiting on its confirm. */
   const [msgMenu, setMsgMenu] = useState<{ i: number; at: { x: number; y: number } } | null>(null);
   const [askDelete, setAskDelete] = useState<Cut | null>(null);
+  const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReplyTo(null);
+    setHighlightedMsgId(null);
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (!highlightedMsgId) return;
+    const t = window.setTimeout(() => setHighlightedMsgId(null), 1600);
+    return () => window.clearTimeout(t);
+  }, [highlightedMsgId]);
+
+  function startReply(ref: ReplyRef) {
+    setReplyTo(ref);
+    composerRef.current?.focus();
+  }
+
+  function jumpToMessage(targetId: string) {
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = logRef.current?.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    setHighlightedMsgId(targetId);
+  }
+
+  async function handleToggleReaction(msgId: string, emoji: string) {
+    const targetConv = conversationId;
+    const toggleItems = (list: Item[]): Item[] => {
+      let idx = 0;
+      return list.map((it) => {
+        if (it.kind !== "user" && it.kind !== "assistant") return it;
+        const id = it.msgId ?? `m-${idx}`;
+        idx += 1;
+        if (id !== msgId) return it;
+        const prev = it.reactions ?? [];
+        const has = prev.some((r) => r.emoji === emoji);
+        const nextReactions = has
+          ? prev.filter((r) => r.emoji !== emoji)
+          : [...prev, { messageId: msgId, emoji, tsMs: Date.now() }];
+        return { ...it, msgId: id, reactions: nextReactions };
+      });
+    };
+    setItems(toggleItems);
+    if (remote) return;
+    try {
+      const saved = await toggleMessageReaction(targetConv, msgId, emoji);
+      if (openNow.current !== targetConv) return;
+      setItems((list) => {
+        let idx = 0;
+        return list.map((it) => {
+          if (it.kind !== "user" && it.kind !== "assistant") return it;
+          const id = it.msgId ?? `m-${idx}`;
+          idx += 1;
+          if (id !== msgId) return it;
+          return { ...it, msgId: id, reactions: saved };
+        });
+      });
+    } catch (err) {
+      if (openNow.current !== targetConv) return;
+      setItems(toggleItems);
+      setError(String(err));
+    }
+  }
 
   function pickDelete(i: number) {
     const cut = cutFor(items, i, earlier);
@@ -2146,6 +2406,7 @@ export function Chat({
     again = false,
     /** The bubble's text when it isn't `text`. */
     shown?: string,
+    quote?: ReplyRef | null,
   ) {
     if ((!text && files.length === 0) || busy) return;
     touched.current = true;
@@ -2155,12 +2416,21 @@ export function Chat({
       setError(`${unread.name}: ${unread.status}`);
       return;
     }
+    const activeReply = quote ?? null;
     const said = [shown ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
-    if (!again) setItems((now) => [...now, shown ? { kind: "user", text: said, sent: text } : { kind: "user", text: said }]);
+    if (!again) {
+      setItems((now) => [
+        ...now,
+        shown
+          ? { kind: "user", text: said, sent: text, ...(activeReply ? { replyTo: activeReply } : {}) }
+          : { kind: "user", text: said, ...(activeReply ? { replyTo: activeReply } : {}) },
+      ]);
+    }
     if (fromDraft) {
       if (fromDraft === true) {
         setDraft("");
         boxUntyped.current = [];
+        if (activeReply) setReplyTo(null);
       }
       attach.clear();
     }
@@ -2178,11 +2448,13 @@ export function Chat({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (untyped.length
-        ? sendChat(conversationId, text, runs, paths, untyped)
-        : paths.length
-          ? sendChat(conversationId, text, runs, paths)
-          : sendChat(conversationId, text, runs));
+      stop = await (activeReply
+        ? sendChat(conversationId, text, runs, paths, untyped, activeReply)
+        : untyped.length
+          ? sendChat(conversationId, text, runs, paths, untyped)
+          : paths.length
+            ? sendChat(conversationId, text, runs, paths)
+            : sendChat(conversationId, text, runs));
     } catch (err) {
       setError(String(err));
     }
@@ -2859,7 +3131,7 @@ export function Chat({
       setItems((now) => [...now, { kind: "user", text }, { kind: "assistant", text: said, streaming: false }]);
       return;
     }
-    await deliver(text, files, true);
+    await deliver(text, files, true, undefined, false, undefined, replyTo);
   }
 
   /** One tap rule per chip (`grokhub_core::ChipAction`): Go opens its page;
@@ -2994,6 +3266,8 @@ export function Chat({
     return () => window.clearTimeout(timer);
   }, [queueAct]);
 
+  const rowMsgIds = computeRowMsgIds(items);
+
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
   const lane = (
@@ -3122,10 +3396,15 @@ export function Chat({
               <span hidden data-row={i} />
               <LogItem
                 item={item}
+                msgId={rowMsgIds[i]}
+                highlighted={Boolean(rowMsgIds[i] && rowMsgIds[i] === highlightedMsgId)}
                 busy={busy}
                 thoughtsFolded={thoughtsFolded}
                 onFold={(fold) => foldThought(i, fold)}
                 onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
+                onReply={remote ? undefined : startReply}
+                onJumpReply={jumpToMessage}
+                onToggleReaction={remote ? undefined : handleToggleReaction}
                 nyxUrl={nyx?.url}
                 onAnswer={answer}
                 onAnswerCard={answerCard}
@@ -3247,6 +3526,24 @@ export function Chat({
         </div>
       )}
       {!remote && <HelperStrip conversationId={conversationId} />}
+      {replyTo && (
+        <div className="reply-banner" role="region" aria-label="Replying to message">
+          <div className="reply-banner-body">
+            <span className="reply-banner-role">
+              Replying to {replyTo.role === "assistant" ? "Assistant" : "You"}
+            </span>
+            <span className="reply-banner-text">{replyTo.text}</span>
+          </div>
+          <button
+            type="button"
+            className="reply-banner-cancel"
+            aria-label="Cancel reply"
+            onClick={() => setReplyTo(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu

@@ -1291,6 +1291,7 @@ async fn send_chat(
     attachments: Option<Vec<String>>,
     clock: Option<automations::Clock>,
     untyped: Option<Vec<String>>,
+    reply_to: Option<grokhub_core::chat_meta::ReplyRef>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
@@ -1341,7 +1342,10 @@ async fn send_chat(
             None
         }
     };
-    let (text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
+    let (mut text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
+    if let Some(ref reply) = reply_to {
+        text = format!("{}{text}", grokhub_core::chat_meta::format_reply_context(reply));
+    }
     let turn = Turn {
         text,
         typed,
@@ -1350,6 +1354,16 @@ async fn send_chat(
         clock,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
+}
+
+#[tauri::command]
+async fn toggle_message_reaction(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    message_id: String,
+    emoji: String,
+) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
+    history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
 }
 
 /// One message from the composer: its text, how it runs and attached files
@@ -10492,6 +10506,7 @@ pub fn run() {
             poll_grok_sign_in,
             grok_sign_out,
             send_chat,
+            toggle_message_reaction,
             transcribe,
             voice_live::voice_live_start,
             voice_live::voice_live_chat,

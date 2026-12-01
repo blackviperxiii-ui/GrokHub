@@ -214,12 +214,13 @@ pub use run::{
     LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
-    attach_run, cancel_session, compacted_messages, delete_forks_of, delete_session,
-    export_markdown, forget_message, fork_session, format_cost_ticks, history_generation,
-    list_session_heads, list_sessions, load_session, local_title, merge_history, message_pairs,
-    record_compaction, record_turn, rename_session, resume_input, session_file, session_intact,
-    shown_pairs, transcript_pairs, usage_label, user_lines, Forget, Forgotten, HistoryRow,
-    RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
+    active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
+    cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
+    forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
+    list_sessions, load_session, local_title, merge_history, message_pairs, record_compaction,
+    record_turn, rename_session, reply_links, resume_input, session_file, session_intact,
+    shown_pairs, transcript_pairs, turn_routes, usage_label, user_lines, Forget, Forgotten,
+    HistoryRow, RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, plan_on, seed_from_card, seed_from_workflow,

@@ -475,6 +475,20 @@ export function clearApiKey(): Promise<Settings> {
 
 /** Runs one prompt through the agent loop; resolves with the stop reason.
  * `attachments`: paths from `stageAttachment`, in the chips' order. */
+export interface ReplyRef {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface ReactionEntry {
+  messageId: string;
+  emoji: string;
+  tsMs: number;
+  model?: string;
+  route?: string;
+}
+
 /** Sends one message. With no `mode` the app reads the message and picks:
  * a big multi-step job plans first, anything else is answered. `untyped`:
  * texts the window put in its box for the app, a card or a model (a fix
@@ -486,6 +500,7 @@ export function sendChat(
   mode?: SessionMode,
   attachments: string[] = [],
   untyped: string[] = [],
+  replyTo?: ReplyRef | null,
 ): Promise<string> {
   return invoke<string>("send_chat", {
     conversationId,
@@ -494,6 +509,19 @@ export function sendChat(
     attachments,
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
+    ...(replyTo ? { replyTo } : {}),
+  });
+}
+
+export function toggleMessageReaction(
+  conversationId: string,
+  messageId: string,
+  emoji: string,
+): Promise<ReactionEntry[]> {
+  return invoke<ReactionEntry[]>("toggle_message_reaction", {
+    conversationId,
+    messageId,
+    emoji,
   });
 }
 
@@ -923,6 +951,11 @@ export interface TranscriptLine {
   role: LineRole;
   text: string;
   unverified?: string[];
+  id?: string;
+  replyTo?: ReplyRef;
+  reactions?: ReactionEntry[];
+  model?: string;
+  route?: string;
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */

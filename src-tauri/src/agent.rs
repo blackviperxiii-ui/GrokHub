@@ -1888,6 +1888,56 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             emit(ui);
         });
         turn_ends(&conversation_id);
+        if ran.is_ok() && conversation_id.starts_with("shell-") {
+            if let Ok(info) = grokhub_agent::load_session(&conversation_id) {
+                let last_assistant_id = crate::history::lines(&info)
+                    .into_iter()
+                    .rev()
+                    .find(|l| l.role == crate::history::Role::Assistant)
+                    .and_then(|l| l.id);
+                if let Some(msg_id) = last_assistant_id {
+                    let latest = grokhub_agent::route::budget::read_records(&config_dir)
+                        .into_iter()
+                        .next_back();
+                    let (model, route_label) = match latest {
+                        Some((_, r)) => {
+                            let m = if !r.used.model.is_empty() {
+                                r.used.model
+                            } else if !r.chosen.model.is_empty() {
+                                r.chosen.model
+                            } else {
+                                info.model.clone()
+                            };
+                            let provider = if !r.used.provider.is_empty() {
+                                r.used.provider
+                            } else {
+                                r.chosen.provider
+                            };
+                            let rt = if provider.is_empty() && r.class.is_empty() {
+                                format!("{:?}", route.session).to_lowercase()
+                            } else if provider.is_empty() {
+                                r.class
+                            } else if r.class.is_empty() {
+                                provider
+                            } else {
+                                format!("{provider}/{}", r.class)
+                            };
+                            (m, rt)
+                        }
+                        None => (
+                            info.model.clone(),
+                            format!("{:?}", route.session).to_lowercase(),
+                        ),
+                    };
+                    let _ = grokhub_agent::append_turn_route(
+                        &conversation_id,
+                        &msg_id,
+                        &model,
+                        &route_label,
+                    );
+                }
+            }
+        }
         crate::helper_asks::turn_ended(&conversation_id);
         if route.lead {
             crate::task_feed::touch(&conversation_id);
