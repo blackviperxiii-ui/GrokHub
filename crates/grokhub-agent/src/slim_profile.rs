@@ -411,6 +411,11 @@ Push only via `git push origin <branch>` (never `main` or force-push)."
         }
     }
 
+    if matched.is_empty() {
+        let rendered = format!("{SLIM_SKILLS_MARKER} ({} omitted).", deferred.len());
+        return (rendered, matched, deferred);
+    }
+
     kept_parts.push(format!(
         "{SLIM_SKILLS_MARKER} ({} omitted).",
         deferred.len()
@@ -647,6 +652,46 @@ pub(crate) fn filter_tools(tools: &mut Vec<Value>, conversation_id: &str, ask: &
     if keep_mcp {
         crate::tools::coding::prefer_notion_mcp_first(tools, ask);
     }
+}
+
+/// Apply slim local profile when `Local first` is off, else Order 27 lean prompt,
+/// and append the repo map when enabled.
+pub(crate) fn apply_coding_prompt(
+    wire: &mut [InputItem],
+    nested: &mut crate::prompt::NestedAgents,
+    workspace: &Path,
+    conversation_id: &str,
+    model: &str,
+    user_text: &str,
+    context_length: u64,
+) {
+    if should_apply(&crate::perm::config_dir(), conversation_id, model) {
+        let report = apply_slim_local_profile(wire, user_text);
+        nested.defer_sections(report.deferred_agents);
+    } else {
+        crate::tools::coding::apply_lean_prompt(wire);
+    }
+    if crate::repo_map::enabled(&crate::perm::config_dir()) {
+        let budget = if context_length > 0 && context_length <= 8_192 {
+            crate::repo_map::COMPACT_TOKEN_BUDGET
+        } else {
+            crate::repo_map::DEFAULT_TOKEN_BUDGET
+        };
+        crate::tools::coding::apply_repo_map(wire, workspace, user_text, budget);
+    }
+}
+
+/// Coding tool schemas for a turn, filtered down when `slim_profile` is active.
+pub(crate) fn coding_tools(gate: &crate::gate::Gate, turn: &(&str, &str, &str)) -> Vec<Value> {
+    let &(conversation_id, model, user_text) = turn;
+    let mut list = crate::tools::schemas_for_job(
+        gate,
+        &crate::tools::coding::tool_set_for_session(conversation_id),
+    );
+    if should_apply(&crate::perm::config_dir(), conversation_id, model) {
+        filter_tools(&mut list, conversation_id, user_text);
+    }
+    list
 }
 
 #[cfg(test)]
