@@ -130,13 +130,13 @@ describe("ChatSide", () => {
     expect(onOpen.mock.calls).toEqual([["objectives"], ["home"], ["pulse"]]);
   });
 
-  it("says there is nothing planned yet, and shows this PC without reading Home", async () => {
+  it("hides empty Objectives filler when there is no mission, and shows this PC without reading Home", async () => {
     api.getMission.mockResolvedValue({ mission: null, xp: XP });
     api.getHome.mockResolvedValue(home([]));
     render(<ChatSide active pulse onOpen={() => {}} />);
-    const objectives = await screen.findByRole("region", { name: "Objectives" });
-    expect(within(objectives).getByText(NO_STEPS)).toBeVisible();
     await screen.findByRole("region", { name: "From Pulse" });
+    // Empty Objectives filler stays out of the rail when nothing is active.
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
     // The PC card is this PC's own tile, whether or not Home holds it.
     const pc = await screen.findByRole("region", { name: "PC loadout" });
     expect(within(pc).getByText("GPU 74° · driver latest")).toBeVisible();
