@@ -62,6 +62,10 @@ pub struct ShellSettings {
     /// chat. Off until the person turns it on. Same camelCase key as the
     /// cabin (`alwaysCollapseThoughts`).
     pub always_collapse_thoughts: bool,
+    /// Settings → Defaults → Show thinking. Off until the person turns it on,
+    /// so a Hangout reply does not open a Thought process card. A Code
+    /// session still shows its thoughts.
+    pub show_thinking: bool,
     /// Settings → Let Grok control the desktop. Off until the person turns it on.
     pub desktop_control: bool,
     /// Settings → Bot Desktop: the desktop tools work on a private screen
@@ -369,6 +373,7 @@ impl Default for ShellSettings {
             workspace: String::new(),
             approvals: Approvals::Ask,
             always_collapse_thoughts: false,
+            show_thinking: false,
             desktop_control: false,
             bot_desktop: false,
             personality: String::new(),
@@ -540,6 +545,7 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Ask,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: "nyx".into(),
@@ -608,6 +614,7 @@ mod tests {
             workspace: "/work/notes".into(),
             approvals: Approvals::Always,
             always_collapse_thoughts: true,
+            show_thinking: true,
             desktop_control: true,
             bot_desktop: true,
             personality: "pirate".into(),
@@ -668,6 +675,7 @@ mod tests {
         assert!(raw.contains("\"workspace\": \"/work/notes\""), "{raw}");
         assert!(raw.contains("\"approvals\": \"always\""), "{raw}");
         assert!(raw.contains("\"alwaysCollapseThoughts\": true"), "{raw}");
+        assert!(raw.contains("\"showThinking\": true"), "{raw}");
         assert!(raw.contains("\"desktopControl\": true"), "{raw}");
         assert!(raw.contains("\"personality\": \"pirate\""), "{raw}");
         assert!(raw.contains("\"explicitPersonalities\": true"), "{raw}");
@@ -703,6 +711,9 @@ mod tests {
         assert!(!load(&dir).always_collapse_thoughts);
         std::fs::write(path(&dir), r#"{"alwaysCollapseThoughts":true}"#).expect("write");
         assert!(load(&dir).always_collapse_thoughts);
+        assert!(!load(&dir).show_thinking);
+        std::fs::write(path(&dir), r#"{"showThinking":true}"#).expect("write");
+        assert!(load(&dir).show_thinking);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -720,6 +731,7 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Ask,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: String::new(),
@@ -769,6 +781,7 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Auto,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: "pirate".into(),

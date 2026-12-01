@@ -1462,6 +1462,12 @@ fn install_offer_event(
     })
 }
 
+/// Hangout thoughts reach the page only when Show thinking is on. A Code
+/// session always keeps them.
+fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
+    show_thinking || code_session
+}
+
 fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
     let Worker {
         id: conversation_id,
@@ -1578,6 +1584,11 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             &conversation_id,
             chips_on,
         );
+        // Show thinking is off until Settings turns it on. Code still streams
+        // thoughts. The index is this turn's own rules, so an echoed sentence
+        // can be removed from the reply and from a thought.
+        let show_thinking = crate::settings::load(&config_dir).show_thinking;
+        let echo = grokhub_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // Plan holds the turn read-only until its plan is approved; Chat and
         // btw clear a plan left from an earlier message.
@@ -1778,6 +1789,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             match &mut ui {
                 UiEvent::Text { text } => {
                     *text = trailer.feed(text);
+                    *text = grokhub_core::strip_prompt_echo(text, &echo);
                     raw.push_str(text);
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
@@ -1790,7 +1802,11 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 // the saved chat never see it. Strip chip trailers so raw
                 // `<chips>` markup never lands in the thought process.
                 UiEvent::Thought { text } => {
+                    if !keep_thought_event(show_thinking, code_session) {
+                        return;
+                    }
                     *text = thought_trailer.feed(text);
+                    *text = grokhub_core::strip_prompt_echo(text, &echo);
                     if text.is_empty() {
                         return;
                     }
@@ -1815,8 +1831,11 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
-                    if !thought_tail.is_empty() {
-                        emit(UiEvent::Thought { text: thought_tail });
+                    if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
+                        let text = grokhub_core::strip_prompt_echo(&thought_tail, &echo);
+                        if !text.is_empty() {
+                            emit(UiEvent::Thought { text });
+                        }
                     }
                     let (tail, block) = trailer.finish();
                     raw.push_str(&tail);
@@ -1825,9 +1844,13 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     let mut tail = tool_tags.feed(&tail);
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
-                        reply.push_str(&tail);
-                        emit(UiEvent::Text { text: tail });
+                        let tail = grokhub_core::strip_prompt_echo(&tail, &echo);
+                        if !tail.is_empty() {
+                            reply.push_str(&tail);
+                            emit(UiEvent::Text { text: tail });
+                        }
                     }
+                    reply = grokhub_core::collapse_exact_repeat(&reply);
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // evidence receipt the harness recorded for it, then the
@@ -2022,6 +2045,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn the_hangout_prompt_carries_one_chip_rule() {
+        let dir = temp_dir("chip-rule");
+        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let prompt = system_prompt_for(Path::new("/tmp/work"), false, "", "chip-rule-chat", true);
+        assert_eq!(prompt.matches(grokhub_core::CHIP_TRAILER_RULE).count(), 1);
+        assert_eq!(prompt.matches("otherwise write nothing").count(), 1);
+        assert!(!prompt.contains("End every reply with a hidden block"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_thinking_off_drops_the_hangout_thought_and_on_keeps_that_one_card() {
+        let line = "I should follow the chip format and the Sarcastic Sidekick rules.";
+        let events = vec![
+            UiEvent::Thought { text: line.into() },
+            UiEvent::Text {
+                text: "Rough week, sorry you're sick.".into(),
+            },
+        ];
+        let off = scripted_turn(false, false, events.clone());
+        assert_eq!(
+            off.iter()
+                .filter(|event| matches!(event, UiEvent::Thought { .. }))
+                .count(),
+            0
+        );
+        let on = scripted_turn(true, false, events.clone());
+        let thoughts: Vec<_> = on
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::Thought { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thoughts, vec![line]);
+        let code = scripted_turn(false, true, events);
+        assert_eq!(
+            code.iter()
+                .filter(|event| matches!(event, UiEvent::Thought { .. }))
+                .count(),
+            1
+        );
+    }
+
+    fn scripted_turn(
+        show_thinking: bool,
+        code_session: bool,
+        events: Vec<UiEvent>,
+    ) -> Vec<UiEvent> {
+        events
+            .into_iter()
+            .filter(|event| match event {
+                UiEvent::Thought { .. } => keep_thought_event(show_thinking, code_session),
+                _ => true,
+            })
+            .collect()
     }
 
     /// Asks for one tool call, then answers with the tool's output.
