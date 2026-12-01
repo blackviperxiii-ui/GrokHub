@@ -33,7 +33,6 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState("");
-  const pending = useRef(new Map<string | number, (msg: JsonRpc) => void>());
   const initialized = useRef(false);
 
   // A new app starts over: not ready, no status. Adjusted while rendering, so
@@ -55,139 +54,163 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
     const reply = (payload: Omit<Extract<JsonRpc, { id: string | number | null }>, "jsonrpc">) => {
       win.postMessage({ jsonrpc: "2.0", ...payload }, "*");
     };
-    switch (msg.method) {
-      case "ui/notifications/sandbox-proxy-ready":
-        win.postMessage(
-          {
-            jsonrpc: "2.0",
-            method: "ui/notifications/sandbox-resource-ready",
-            params: { html: app.html },
-          },
-          "*",
-        );
-        return;
-      case "ui/initialize": {
-        let hostInfo = { name: PRODUCT_NAME, version: "0" };
-        let hostCapabilities = { serverTools: {}, serverResources: {} };
-        try {
-          const init = await invoke<{
-            protocolVersion: string;
-            hostInfo: { name: string; version: string };
-            hostCapabilities: { serverTools: object; serverResources: object };
-            hostContext: object;
-          }>("mcp_app_initialize");
-          hostInfo = init.hostInfo;
-          hostCapabilities = init.hostCapabilities;
-          reply({
-            id: msg.id ?? null,
-            result: {
-              protocolVersion: init.protocolVersion ?? PROTOCOL,
-              hostInfo,
-              hostCapabilities,
-              hostContext: init.hostContext,
+    const ackIfId = () => {
+      if ("id" in msg && msg.id != null) reply({ id: msg.id, result: {} });
+    };
+
+    const handlers = new Map<string, () => Promise<void> | void>([
+      [
+        "ui/notifications/sandbox-proxy-ready",
+        () => {
+          win.postMessage(
+            {
+              jsonrpc: "2.0",
+              method: "ui/notifications/sandbox-resource-ready",
+              params: { html: app.html },
             },
-          });
-        } catch {
-          reply({
-            id: msg.id ?? null,
-            result: {
-              protocolVersion: PROTOCOL,
-              hostInfo,
-              hostCapabilities,
-              hostContext: { theme: "system", displayMode: "inline" },
+            "*",
+          );
+        },
+      ],
+      [
+        "ui/initialize",
+        async () => {
+          let hostInfo = { name: PRODUCT_NAME, version: "0" };
+          let hostCapabilities = { serverTools: {}, serverResources: {} };
+          try {
+            const init = await invoke<{
+              protocolVersion: string;
+              hostInfo: { name: string; version: string };
+              hostCapabilities: { serverTools: object; serverResources: object };
+              hostContext: object;
+            }>("mcp_app_initialize");
+            hostInfo = init.hostInfo;
+            hostCapabilities = init.hostCapabilities;
+            reply({
+              id: msg.id ?? null,
+              result: {
+                protocolVersion: init.protocolVersion ?? PROTOCOL,
+                hostInfo,
+                hostCapabilities,
+                hostContext: init.hostContext,
+              },
+            });
+          } catch {
+            reply({
+              id: msg.id ?? null,
+              result: {
+                protocolVersion: PROTOCOL,
+                hostInfo,
+                hostCapabilities,
+                hostContext: { theme: "system", displayMode: "inline" },
+              },
+            });
+          }
+        },
+      ],
+      [
+        "ui/notifications/initialized",
+        () => {
+          if (initialized.current) return;
+          initialized.current = true;
+          setReady(true);
+          win.postMessage(
+            {
+              jsonrpc: "2.0",
+              method: "ui/notifications/tool-input",
+              params: { arguments: app.toolInput },
             },
-          });
-        }
-        return;
-      }
-      case "ui/notifications/initialized": {
-        if (initialized.current) return;
-        initialized.current = true;
-        setReady(true);
-        win.postMessage(
-          {
-            jsonrpc: "2.0",
-            method: "ui/notifications/tool-input",
-            params: { arguments: app.toolInput },
-          },
-          "*",
-        );
-        win.postMessage(
-          {
-            jsonrpc: "2.0",
-            method: "ui/notifications/tool-result",
-            params: app.toolResult,
-          },
-          "*",
-        );
-        return;
-      }
-      case "tools/call": {
-        const params = (msg.params ?? {}) as { name?: string; arguments?: unknown };
-        const name = typeof params.name === "string" ? params.name : "";
-        try {
-          const result = await invoke<unknown>("mcp_app_call_tool", {
-            server: app.server,
-            name,
-            arguments: params.arguments ?? {},
-          });
-          reply({ id: msg.id ?? null, result });
-          setStatus("");
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          reply({
-            id: msg.id ?? null,
-            error: { code: -32000, message },
-          });
-          setStatus(message);
-        }
-        return;
-      }
-      case "ui/open-link": {
-        const params = (msg.params ?? {}) as { url?: string };
-        const url = typeof params.url === "string" ? params.url : "";
-        if (externalUrlOk(url)) {
-          void openExternal(url).catch(() => {});
-          reply({ id: msg.id ?? null, result: {} });
-        } else {
-          reply({
-            id: msg.id ?? null,
-            error: { code: -32602, message: "That link can't be opened." },
-          });
-        }
-        return;
-      }
-      case "ui/update-model-context":
-      case "ui/message":
-      case "ui/notifications/size-changed":
-      case "notifications/message":
-        if ("id" in msg && msg.id != null) reply({ id: msg.id, result: {} });
-        return;
-      default:
-        if ("id" in msg && msg.id != null) {
-          reply({
-            id: msg.id,
-            error: { code: -32601, message: `method not supported: ${msg.method}` },
-          });
-        }
+            "*",
+          );
+          win.postMessage(
+            {
+              jsonrpc: "2.0",
+              method: "ui/notifications/tool-result",
+              params: app.toolResult,
+            },
+            "*",
+          );
+        },
+      ],
+      [
+        "tools/call",
+        async () => {
+          const params = (msg.params ?? {}) as { name?: string; arguments?: unknown };
+          const name = typeof params.name === "string" ? params.name : "";
+          try {
+            const result = await invoke<unknown>("mcp_app_call_tool", {
+              server: app.server,
+              name,
+              arguments: params.arguments ?? {},
+            });
+            reply({ id: msg.id ?? null, result });
+            setStatus("");
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            reply({
+              id: msg.id ?? null,
+              error: { code: -32000, message },
+            });
+            setStatus(message);
+          }
+        },
+      ],
+      [
+        "ui/open-link",
+        () => {
+          const params = (msg.params ?? {}) as { url?: string };
+          const url = typeof params.url === "string" ? params.url : "";
+          if (externalUrlOk(url)) {
+            void openExternal(url).catch(() => {});
+            reply({ id: msg.id ?? null, result: {} });
+          } else {
+            reply({
+              id: msg.id ?? null,
+              error: { code: -32602, message: "That link can't be opened." },
+            });
+          }
+        },
+      ],
+      ["ui/update-model-context", ackIfId],
+      ["ui/message", ackIfId],
+      ["ui/notifications/size-changed", ackIfId],
+      ["notifications/message", ackIfId],
+    ]);
+
+    const handler = Object.hasOwn({
+      "ui/notifications/sandbox-proxy-ready": true,
+      "ui/initialize": true,
+      "ui/notifications/initialized": true,
+      "tools/call": true,
+      "ui/open-link": true,
+      "ui/update-model-context": true,
+      "ui/message": true,
+      "ui/notifications/size-changed": true,
+      "notifications/message": true,
+    }, msg.method)
+      ? handlers.get(msg.method)
+      : undefined;
+
+    if (handler) {
+      await handler();
+    } else if ("id" in msg && msg.id != null) {
+      reply({
+        id: msg.id,
+        error: { code: -32601, message: `method not supported: ${msg.method}` },
+      });
     }
   }
 
   useEffect(() => {
     function onMessage(ev: MessageEvent) {
-      if (frame.current && ev.source !== frame.current.contentWindow) return;
+      const win = frame.current?.contentWindow;
+      if (!win || ev.source !== win) return;
+      if (ev.origin && ev.origin !== "null" && ev.origin !== window.location.origin) return;
+      if (!ev.data || typeof ev.data !== "object") return;
       const msg = ev.data as JsonRpc;
-      if (!msg || msg.jsonrpc !== "2.0") return;
-      if ("method" in msg && msg.method) {
+      if (msg.jsonrpc !== "2.0") return;
+      if ("method" in msg && typeof msg.method === "string" && msg.method) {
         void handleRequest(msg);
-        return;
-      }
-      if ("id" in msg && msg.id != null) {
-        const done = pending.current.get(msg.id);
-        if (done) {
-          pending.current.delete(msg.id);
-          done(msg);
-        }
       }
     }
     window.addEventListener("message", onMessage);

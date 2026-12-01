@@ -984,11 +984,18 @@ def render(findings: list[Finding], surfaces: list[Surface], misses: dict[str, s
     if misses:
         lines += ["", "Unchecked sources (fetch elsewhere, save under fetched/<file>, rerun):"]
         for url, why in sorted(misses.items()):
-            lines.append(f"- {url} ({why}) -> {fetched_name(url + ('.tags' if url.count('/') == 4 and 'github.com' in url else ''))}")
+            lines.append(f"- {url} ({why}) -> {fetched_name(url + ('.tags' if is_github_repo_url(url) else ''))}")
     if used:
         lines += ["", "Saved bodies used (fetched/):"]
         lines += [f"- {name} ({size} bytes)" for name, size in sorted(used.items())]
     return "\n".join(lines) + "\n"
+
+
+def is_github_repo_url(url: str) -> bool:
+    """True only when `url` targets github.com directly with owner/repo path."""
+    parsed = urllib.parse.urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    return (parsed.hostname or "").lower() == "github.com" and len(parts) == 2
 
 
 def _cut(text: str, n: int = 40) -> str:

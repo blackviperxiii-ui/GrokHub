@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { externalUrlOk, noteLink } from "./external";
+import { describe, expect, it, vi } from "vitest";
+import { externalUrlOk, noteLink, openExternal, safeExternalUrl } from "./external";
 
 describe("noteLink", () => {
   it("opens a vault note in Obsidian and leaves web links alone", () => {
@@ -18,5 +18,18 @@ describe("noteLink", () => {
     expect(externalUrlOk("https://example.com")).toBe(true);
     expect(externalUrlOk("obsidian://advanced-uri?commandid=x")).toBe(false);
     expect(externalUrlOk("file:///home/user/vault/Code.md")).toBe(false);
+  });
+
+  it("rejects javascript: and data: links while normalizing https://example.com", async () => {
+    expect(externalUrlOk("javascript:alert(1)")).toBe(false);
+    expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(externalUrlOk("data:text/html,<script>alert(1)</script>")).toBe(false);
+    expect(safeExternalUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(externalUrlOk("https://example.com")).toBe(true);
+    expect(safeExternalUrl("https://example.com")).toBe("https://example.com/");
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    await expect(openExternal("javascript:alert(1)")).rejects.toThrow("That link can't be opened.");
+    expect(openSpy).not.toHaveBeenCalled();
+    openSpy.mockRestore();
   });
 });
