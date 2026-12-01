@@ -1203,8 +1203,25 @@ fn run_turn(
         // prompt). Hangout chat-only still wins with an empty list.
         let lean_coding = !chat_only
             && tools::coding::wants(input.conversation_id, input.model, turn_brief.as_ref());
+        let slim_local = lean_coding
+            && crate::slim_profile::should_apply(
+                &crate::perm::config_dir(),
+                input.conversation_id,
+                input.model,
+            );
         if chat_only {
             crate::prompt::apply_no_tool_prompt(&mut wire);
+        } else if slim_local {
+            let report = crate::slim_profile::apply_slim_local_profile(&mut wire, user_text);
+            nested_agents.defer_sections(report.deferred_agents);
+            if crate::repo_map::enabled(&crate::perm::config_dir()) {
+                let budget = if input.context_length > 0 && input.context_length <= 8_192 {
+                    crate::repo_map::COMPACT_TOKEN_BUDGET
+                } else {
+                    crate::repo_map::DEFAULT_TOKEN_BUDGET
+                };
+                tools::coding::apply_repo_map(&mut wire, input.workspace, user_text, budget);
+            }
         } else if lean_coding {
             tools::coding::apply_lean_prompt(&mut wire);
             if crate::repo_map::enabled(&crate::perm::config_dir()) {
@@ -1228,6 +1245,14 @@ fn run_turn(
             ) {
                 (Some(parents), _) => parents,
                 (None, Some(set)) => tools::schemas_for_job(&gate, &set),
+                (None, None) if slim_local => {
+                    let mut list = tools::schemas_for_job(
+                        &gate,
+                        &tools::coding::tool_set_for_session(input.conversation_id),
+                    );
+                    crate::slim_profile::filter_tools(&mut list, input.conversation_id, user_text);
+                    list
+                }
                 (None, None) if lean_coding => tools::schemas_for_job(
                     &gate,
                     &tools::coding::tool_set_for_session(input.conversation_id),
