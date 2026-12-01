@@ -593,6 +593,7 @@ mod tests {
             id: id.into(),
             content: format!("check {id}"),
             status: status.into(),
+            ..TodoItem::default()
         }
     }
 

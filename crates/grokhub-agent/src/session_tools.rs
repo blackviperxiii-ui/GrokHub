@@ -6,10 +6,12 @@
 //! the person approves `exit_plan_mode`. An unattended run cannot wait or leave plan mode.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use grokhub_core::wire::ElicitChoice;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::gate::Gate;
@@ -17,11 +19,15 @@ use crate::mcp::{self, ElicitView};
 use crate::tools::ToolOutput;
 use crate::{CancelToken, LoopEvent, Usage};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: String,
     pub content: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 pub struct SessionCall<'a> {
@@ -54,7 +60,9 @@ pub fn schemas() -> Vec<Value> {
                             "properties": {
                                 "id": {"type": "string"},
                                 "content": {"type": "string"},
-                                "status": {"type": "string"}
+                                "status": {"type": "string"},
+                                "how": {"type": "string"},
+                                "source": {"type": "string"}
                             },
                             "required": ["id"],
                             "additionalProperties": false
@@ -163,7 +171,7 @@ pub fn schemas() -> Vec<Value> {
 
 pub fn try_run(call: SessionCall<'_>) -> Option<(ToolOutput, Usage)> {
     let output = match call.name {
-        "todo_write" => todo_write(call.session, call.arguments),
+        "todo_write" => todo_write(call.session, call.arguments, call.on_event),
         "ask_user_question" => ask(call),
         "report_findings" => report_findings(call.arguments, call.on_event),
         "enter_plan_mode" => enter_plan(call.session, call.gate),
@@ -252,7 +260,7 @@ fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
     todos
 }
 
-fn todo_write(session: &str, arguments: &str) -> ToolOutput {
+fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent)) -> ToolOutput {
     let value = match serde_json::from_str::<Value>(arguments) {
         Ok(value) if value.as_object().is_some() => value,
         _ => return ToolOutput::err("todo_write arguments must be a JSON object"),
@@ -266,7 +274,65 @@ fn todo_write(session: &str, arguments: &str) -> ToolOutput {
         .unwrap_or_else(|err| err.into_inner())
         .insert(session.to_string(), current.clone());
     crate::tasks::mark_changed(session);
+    on_event(LoopEvent::Todos(current.clone()));
     ToolOutput::ok(render_todos(&current))
+}
+
+/// Seed todo items from a matched workflow template, storing step titles and
+/// recording the workflow id in `source` and `done_when` in `how`.
+pub fn seed_from_workflow(template: &grokhub_core::workflow::Template) -> Vec<TodoItem> {
+    template
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| TodoItem {
+            id: (i + 1).to_string(),
+            content: step.name.clone(),
+            status: "pending".to_string(),
+            how: (!step.done_when.trim().is_empty()).then(|| step.done_when.clone()),
+            source: Some(template.id.clone()),
+        })
+        .collect()
+}
+
+/// Find a workflow template whose id or name matches `ask` (case-insensitive).
+pub fn match_workflow(config_dir: &Path, ask: &str) -> Option<grokhub_core::workflow::Template> {
+    let lower = ask.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let (loaded, _) = crate::workflow_store::load(config_dir);
+    let templates: Vec<grokhub_core::workflow::Template> = if loaded.is_empty() {
+        grokhub_core::workflow::builtins()
+    } else {
+        loaded.into_iter().map(|entry| entry.template).collect()
+    };
+    templates.into_iter().find(|t| {
+        let id_low = t.id.to_ascii_lowercase();
+        let name_low = t.name.to_ascii_lowercase();
+        (!id_low.is_empty() && lower.contains(&id_low))
+            || (!name_low.is_empty() && lower.contains(&name_low))
+    })
+}
+
+/// Seed `session`'s todo list from `template` and emit a live `LoopEvent::Todos`.
+pub fn seed_session_from_workflow(
+    session: &str,
+    template: &grokhub_core::workflow::Template,
+    on_event: Option<&mut dyn FnMut(LoopEvent)>,
+) -> Vec<TodoItem> {
+    let items = seed_from_workflow(template);
+    if !session.is_empty() {
+        todo_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.to_string(), items.clone());
+        crate::tasks::mark_changed(session);
+    }
+    if let Some(cb) = on_event {
+        cb(LoopEvent::Todos(items.clone()));
+    }
+    items
 }
 
 fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
@@ -318,11 +384,25 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
         ) {
             return Err(format!("unknown todo status `{status}`"));
         }
+        let how = row
+            .get("how")
+            .and_then(|how| how.as_str())
+            .map(str::trim)
+            .filter(|how| !how.is_empty())
+            .map(str::to_string);
+        let source = row
+            .get("source")
+            .and_then(|source| source.as_str())
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .map(str::to_string);
         next.push((
             TodoItem {
                 id,
                 content,
                 status,
+                how,
+                source,
             },
             had_content,
         ));
@@ -334,8 +414,24 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
         if let Some(existing) = todos.iter_mut().find(|todo| todo.id == row.id) {
             if merge && !had_content {
                 existing.status = row.status;
+                if row.how.is_some() {
+                    existing.how = row.how;
+                }
+                if row.source.is_some() {
+                    existing.source = row.source;
+                }
             } else {
+                let prev_how = existing.how.clone();
+                let prev_source = existing.source.clone();
                 *existing = row;
+                if merge {
+                    if existing.how.is_none() {
+                        existing.how = prev_how;
+                    }
+                    if existing.source.is_none() {
+                        existing.source = prev_source;
+                    }
+                }
             }
         } else {
             todos.push(row);
@@ -378,7 +474,13 @@ fn render_todos(todos: &[TodoItem]) -> String {
     }
     let mut lines = Vec::new();
     for todo in todos {
-        lines.push(format!("[{}] {}: {}", todo.status, todo.id, todo.content));
+        match &todo.how {
+            Some(how) => lines.push(format!(
+                "[{}] {}: {} — {}",
+                todo.status, todo.id, todo.content, how
+            )),
+            None => lines.push(format!("[{}] {}: {}", todo.status, todo.id, todo.content)),
+        }
     }
     lines.join("\n")
 }
@@ -818,6 +920,7 @@ mod tests {
         let out = todo_write(
             "w2",
             r#"{"todos":[{"id":"1","content":"a","status":"pending"}]}"#,
+            &mut |_| {},
         );
         assert!(!out.failed, "{}", out.text);
         assert_eq!(crate::tasks::drain_task_changes(), vec!["w2".to_string()]);
@@ -833,6 +936,7 @@ mod tests {
         let out = todo_write(
             "w3",
             r#"{"todos":[{"id":"1","content":"a","status":"pending"}]}"#,
+            &mut |_| {},
         );
         assert!(!out.failed, "{}", out.text);
         assert_eq!(crate::tasks::drain_task_changes(), Vec::<String>::new());
@@ -1461,5 +1565,183 @@ mod tests {
                     .into()
             )]
         );
+    }
+
+    #[test]
+    fn slice1_scripted_3_step_run_writes_how_and_emits_live_todo_events() {
+        let dir = scratch("s1-3step");
+        let cfg = scratch("s1-3step-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let sample = dir.join("notes.txt");
+        std::fs::write(&sample, "port = 8080\n").unwrap();
+        let session = sid("s1-3step");
+        let init = json!({
+            "merge": false,
+            "todos": [
+                {"id": "1", "content": "Inspect notes", "status": "in_progress", "how": "read notes.txt"},
+                {"id": "2", "content": "Patch handler", "status": "pending", "how": "edit src/lib.rs"},
+                {"id": "3", "content": "Run unit tests", "status": "pending", "how": "cargo test --lib"}
+            ]
+        })
+        .to_string();
+        let step1_done = json!({"merge": true, "todos": [{"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"}]}).to_string();
+        let step2_done = json!({"merge": true, "todos": [{"id": "2", "status": "completed"}, {"id": "3", "status": "in_progress"}]}).to_string();
+        let step3_done =
+            json!({"merge": true, "todos": [{"id": "3", "status": "completed"}]}).to_string();
+        let read_args = json!({"path": sample.to_string_lossy()}).to_string();
+        let write_args =
+            json!({"path": dir.join("out.txt").to_string_lossy(), "content": "ok"}).to_string();
+        let edit_args =
+            json!({"path": sample.to_string_lossy(), "old": "8080", "new": "9090"}).to_string();
+
+        let pair =
+            |id_a: &str, name_a: &str, args_a: &str, id_b: &str, name_b: &str, args_b: &str| {
+                TurnOutput {
+                    text: String::new(),
+                    reasoning: String::new(),
+                    calls: vec![
+                        FunctionCall {
+                            call_id: id_a.into(),
+                            name: name_a.into(),
+                            arguments: args_a.into(),
+                        },
+                        FunctionCall {
+                            call_id: id_b.into(),
+                            name: name_b.into(),
+                            arguments: args_b.into(),
+                        },
+                    ],
+                    usage: Usage::default(),
+                    ..Default::default()
+                }
+            };
+
+        let mut snapshots = Vec::new();
+        let (out, _) = run(
+            &dir,
+            &session,
+            chat(false, true),
+            vec![
+                pair("1", "todo_write", &init, "2", "read", &read_args),
+                pair("3", "todo_write", &step1_done, "4", "write", &write_args),
+                pair("5", "todo_write", &step2_done, "6", "edit", &edit_args),
+                call("7", "todo_write", &step3_done),
+            ],
+            &mut |ev| {
+                if let LoopEvent::Todos(items) = ev {
+                    snapshots.push(items);
+                }
+            },
+        );
+        assert_eq!(out.stop, crate::run::StopReason::EndTurn);
+        assert_eq!(
+            snapshots.len(),
+            4,
+            "expected one live LoopEvent::Todos per todo_write"
+        );
+        assert_eq!(snapshots[0][0].how.as_deref(), Some("read notes.txt"));
+        assert_eq!(snapshots[0][0].status, "in_progress");
+        assert_eq!(snapshots[1][0].status, "completed");
+        assert_eq!(snapshots[1][1].status, "in_progress");
+        assert_eq!(snapshots[2][1].status, "completed");
+        assert_eq!(snapshots[2][2].status, "in_progress");
+
+        let final_rows = todos_for(&session);
+        assert_eq!(final_rows.len(), 3);
+        assert!(
+            final_rows.iter().all(|r| r.status == "completed"),
+            "{final_rows:?}"
+        );
+        assert_eq!(final_rows[0].how.as_deref(), Some("read notes.txt"));
+        assert_eq!(final_rows[1].how.as_deref(), Some("edit src/lib.rs"));
+        assert_eq!(final_rows[2].how.as_deref(), Some("cargo test --lib"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn slice1_single_step_ask_writes_no_todos() {
+        let dir = scratch("s1-1step");
+        let cfg = scratch("s1-1step-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("s1-1step");
+        let mut todo_events = 0usize;
+        let (out, _) = run(&dir, &session, chat(false, true), vec![], &mut |ev| {
+            if matches!(ev, LoopEvent::Todos(_)) {
+                todo_events += 1;
+            }
+        });
+        assert_eq!(out.stop, crate::run::StopReason::EndTurn);
+        assert_eq!(todo_events, 0);
+        assert!(todos_for(&session).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn slice1_old_history_without_how_replays_to_same_rows() {
+        let cfg = scratch("s1-replay-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let history = vec![
+            crate::InputItem::FunctionCall {
+                call_id: "fc1".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"todos":[{"id":"1","content":"Read log","status":"completed"},{"id":"2","content":"Restart service","status":"pending"}]}"#.into(),
+            },
+            crate::InputItem::FunctionCall {
+                call_id: "fc2".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"merge":true,"todos":[{"id":"2","status":"in_progress"}]}"#.into(),
+            },
+        ];
+        let replayed = replay_todos(&history);
+        assert_eq!(
+            replayed,
+            vec![
+                TodoItem {
+                    id: "1".into(),
+                    content: "Read log".into(),
+                    status: "completed".into(),
+                    how: None,
+                    source: None,
+                },
+                TodoItem {
+                    id: "2".into(),
+                    content: "Restart service".into(),
+                    status: "in_progress".into(),
+                    how: None,
+                    source: None,
+                },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn slice1_workflow_seeded_rows_equal_matched_workflow_step_titles() {
+        let cfg = scratch("s1-wf-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let template =
+            match_workflow(&cfg, "run the pc-driver-update workflow").expect("matched workflow");
+        let expected_titles: Vec<String> = template.steps.iter().map(|s| s.name.clone()).collect();
+        assert!(!expected_titles.is_empty());
+        let mut emitted = Vec::new();
+        let seeded = seed_session_from_workflow(
+            "s1-wf-session",
+            &template,
+            Some(&mut |ev| {
+                if let LoopEvent::Todos(items) = ev {
+                    emitted = items;
+                }
+            }),
+        );
+        let actual_titles: Vec<String> = seeded.iter().map(|t| t.content.clone()).collect();
+        assert_eq!(actual_titles, expected_titles);
+        assert!(seeded
+            .iter()
+            .all(|t| t.source.as_deref() == Some(template.id.as_str())));
+        assert_eq!(emitted, seeded);
+        assert_eq!(todos_for("s1-wf-session"), seeded);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

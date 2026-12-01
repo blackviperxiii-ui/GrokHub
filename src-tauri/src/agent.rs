@@ -216,6 +216,10 @@ pub enum UiEvent {
     Plan {
         text: String,
     },
+    /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
+    Todos {
+        todos: Vec<grokhub_core::wire::TodoWire>,
+    },
     /// Grok or a connector needs an answer: a plan to approve, a question, or
     /// a connector's form or link. `server` is "Plan" for a plan.
     Elicit {
@@ -583,6 +587,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error { message },
         AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
+        AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
         // Checked again here, so the page only ever gets a spec the core
         // rules allow (plain text, intent ids, size caps).

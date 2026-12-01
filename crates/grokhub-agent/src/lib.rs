@@ -217,7 +217,10 @@ pub use session::{
     shown_pairs, transcript_pairs, usage_label, user_lines, Forget, Forgotten, HistoryRow,
     RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
 };
-pub use session_tools::{plan_on, set_plan_session, todos_for, TodoItem};
+pub use session_tools::{
+    match_workflow, plan_on, seed_from_workflow, seed_session_from_workflow, set_plan_session,
+    todos_for, TodoItem,
+};
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills, heavy_skill_in_prompt,

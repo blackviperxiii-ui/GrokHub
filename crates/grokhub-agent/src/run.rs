@@ -240,6 +240,8 @@ pub enum LoopEvent {
     },
     /// Plan text for the existing plan card. `replace` is always true on the wire.
     Plan(String),
+    /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
+    Todos(Vec<crate::session_tools::TodoItem>),
     /// A findings card body ([`grokhub_core::findings::Findings::to_body`]),
     /// shown after the reply.
     Findings(String),
@@ -772,6 +774,21 @@ fn run_turn(
         .then(|| crate::checkpoint::turn_playbook(input.conversation_id))
         .flatten();
     let config_dir = crate::perm::config_dir();
+    if first_turn
+        && input.depth == 0
+        && !input.conversation_id.is_empty()
+        && crate::session_tools::todos_for(input.conversation_id).is_empty()
+    {
+        if let Some(wf) = crate::session_tools::match_workflow(&config_dir, user_text)
+            .filter(|template| template.id != "default")
+        {
+            crate::session_tools::seed_session_from_workflow(
+                input.conversation_id,
+                &wf,
+                Some(on_event),
+            );
+        }
+    }
     // Care-first is the router's setting, read from the app's folder as the
     // router reads it, also in an agent's turn.
     let soft_caps = crate::brain::care_first_enabled(&crate::perm::app_config_dir());
