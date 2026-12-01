@@ -276,9 +276,9 @@ commit_pr
 run_guard fail "final sigma and sigma, one name on Windows, fail"
 
 fresh_pr
-mkdir -p "$W/ui/src/Panel" "$W/ui/src/games"
+mkdir -p "$W/ui/src/features/case_test/Panel" "$W/ui/src/features/case_test/games"
 for f in ChatFindBar.tsx chatFind.ts chatFind.test.ts types.d.ts types.ts Panel.tsx Panel/index.tsx Games.tsx games/Wow.tsx straße.ts strasse.ts; do
-  printf 'export {};\n' >"$W/ui/src/$f"
+  printf 'export {};\n' >"$W/ui/src/features/case_test/$f"
 done
 commit_pr
 run_guard pass "distinct module names, a .d.ts beside its module, a same-case folder index, a folder without one, and ß beside ss pass"
