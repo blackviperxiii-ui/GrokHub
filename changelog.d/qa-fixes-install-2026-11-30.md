@@ -1,2 +1,0 @@
-- Windows: the rename update points a taskbar pin of the old app at the new one, recreates moved Start menu and desktop shortcuts so they start in the new folder, and stores the uninstall entry's install folder without quote marks.
-- The window can no longer be made narrower than 640 px, the narrowest width every page is checked at.

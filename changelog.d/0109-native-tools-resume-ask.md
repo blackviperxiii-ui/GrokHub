@@ -1,1 +1,0 @@
-- Code tab: catalog `tools` badge models route as native, resume keeps the original Ask, steers stay last, and Notion MCP is offered first for Command Center asks; the agent knows it is Nyx.

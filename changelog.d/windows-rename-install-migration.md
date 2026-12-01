@@ -1,1 +1,0 @@
-- Windows: an update now moves a pre-rename install's Start menu and desktop shortcuts and its start-at-login entry to Loadout, and removes the old program folder and its Apps entry. App data is not touched.

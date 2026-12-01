@@ -1,2 +1,0 @@
-- Restricted `explore` subagents to the read-only search tool set (`read_file`, `list_dir`, `grep`, `glob`, `repo_map`, `lsp`) with short summary handoff back to the parent context.
-- Added `exploreModel` configuration lookup in `subagent_policy::explore_model_for` so `explore` helpers use the configured small/fast model when available and fall back to the main model otherwise.

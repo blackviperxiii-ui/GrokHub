@@ -1,1 +1,0 @@
-- CI: the web and desktop smokes follow the Pulse corner menu (Not interested and Dismiss), PRs into beta run the web smoke and the shell's tests, the language-server tests run one at a time and the speed budget test runs alone, and the coding eval links each test build to a new file so Windows can't lock it.

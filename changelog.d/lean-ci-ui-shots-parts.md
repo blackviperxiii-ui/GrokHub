@@ -1,1 +1,0 @@
-- CI: PRs into beta that touch only ui/ and changelog fragments skip the Rust clippy and test jobs, changelog fragments and ui/ no longer widen the Rust test pick, and ui-shots runs as three parallel parts.

@@ -1,1 +1,0 @@
-- Code tab: archive or delete one project session from its row menu. Archive keeps the chat and lists it under Archived; delete asks first, stops a running reply, and removes the session files.
