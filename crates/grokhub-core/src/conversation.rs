@@ -205,7 +205,7 @@ const MACHINERY: [&str; 18] = [
 
 /// More machinery words a casual turn's thoughts drop, on top of
 /// [`MACHINERY`] and [`PROCESS`], unless the person used the word themselves.
-const THOUGHT_MACHINERY: [&str; 14] = [
+const THOUGHT_MACHINERY: [&str; 20] = [
     "tool",
     "tools",
     "terminal",
@@ -220,6 +220,12 @@ const THOUGHT_MACHINERY: [&str; 14] = [
     "another model",
     "model i was using",
     "carrying on with another",
+    "chip",
+    "chips",
+    "hidden block",
+    "personality",
+    "persona",
+    "turn-end rule",
 ];
 
 /// `phrase` in `text` as whole words: no letter, digit or `_` either side.
@@ -826,6 +832,15 @@ mod tests {
         ));
         assert!(admits_empty("The search came up empty, sorry."));
         assert!(!admits_empty("Found it: the patch shipped on Tuesday."));
+    }
+
+    #[test]
+    fn a_casual_thought_drops_chip_and_personality_words() {
+        let mut thoughts = CasualThoughts::new("been sick since friday");
+        let leaked = thoughts.push(
+            "I should follow the chip format and the Sarcastic Sidekick rules. Rough week, sorry you're sick.",
+        );
+        assert_eq!(leaked.trim(), "Rough week, sorry you're sick.");
     }
 
     #[test]

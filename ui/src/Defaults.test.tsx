@@ -4,7 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings } from "./api";
 
 const api = vi.hoisted(() => ({
-  saveDefaults: vi.fn<(workspace: string, approvals: string, alwaysCollapseThoughts: boolean) => Promise<Settings>>(),
+  saveDefaults: vi.fn<
+    (
+      workspace: string,
+      approvals: string,
+      alwaysCollapseThoughts: boolean,
+      showThinking: boolean,
+    ) => Promise<Settings>
+  >(),
 }));
 
 vi.mock("./api", () => api);
@@ -67,7 +74,7 @@ describe("Defaults", () => {
     await userEvent.type(screen.getByLabelText("Work folder"), " /work ");
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
 
-    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
     expect(onSaved).toHaveBeenCalledWith(saved);
     expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
   });
@@ -84,9 +91,23 @@ describe("Defaults", () => {
     expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(api.saveDefaults).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(api.saveDefaults).toHaveBeenCalledWith("", "ask", true);
+    expect(api.saveDefaults).toHaveBeenCalledWith("", "ask", true, false);
     expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Always collapse" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("saves Show thinking off by default and reads it back on", async () => {
+    api.saveDefaults.mockResolvedValue(shape({ showThinking: true }));
+    render(<Defaults settings={shape()} />);
+    const toggle = screen.getByRole("switch", { name: "Show thinking" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByText("Hangout shows a Thought process card while a reply is running. Off by default."),
+    ).toBeInTheDocument();
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
+    expect(api.saveDefaults).toHaveBeenCalledWith("", "ask", false, true);
+    expect(screen.getByRole("switch", { name: "Show thinking" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("an untouched Always collapse takes the value read again", () => {
@@ -107,6 +128,7 @@ describe("Defaults", () => {
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
     expect(screen.getByText("Only ask for risky things")).toBeInTheDocument();
     expect(screen.getByText("Always collapse").nextElementSibling).toHaveTextContent("Off");
+    expect(screen.getByText("Show thinking").nextElementSibling).toHaveTextContent("Off");
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();

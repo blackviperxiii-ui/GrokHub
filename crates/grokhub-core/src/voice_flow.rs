@@ -3,8 +3,9 @@
 //! topics from plain signals, smooths them, and a guest voice steps in only once
 //! a topic has clearly taken over. Hysteresis keeps it from flapping: the
 //! current topic gets a momentum bonus, a challenger has to win twice in a row,
-//! and a switch holds for a few turns. A low mood moves to a support voice at
-//! once. The chat's own voice comes back when the talk drifts home.
+//! and a switch holds for a few turns. A low mood never swaps the voice: it
+//! stays, and the turn note asks for a gentler tone inside it. The chat's own
+//! voice comes back when the talk drifts home.
 //!
 //! An 18+ turn (the app sets [`Signals::adult`] only with adults-only on)
 //! hands the chat to an adults-only voice at once. Explicit voices speak for
@@ -299,9 +300,10 @@ impl Flow {
             return self.finish(before);
         }
         let leader = self.leader();
-        // A low mood or an 18+ ask moves at once: waiting a turn reads as a refusal.
-        let urgent = (signals.low_mood && leader == Topic::Support)
-            || (signals.adult && leader == Topic::Adult);
+        // An 18+ ask moves at once: waiting a turn reads as a refusal.
+        // A low mood does not. Support never takes the voice; the turn note
+        // softens the one already speaking.
+        let urgent = signals.adult && leader == Topic::Adult;
         if leader == self.topic {
             self.challenger = None;
         } else if urgent {
@@ -351,9 +353,15 @@ impl Flow {
         self.topic = topic;
         self.challenger = None;
         self.dwell = 0;
+        if topic == Topic::Support {
+            return;
+        }
         self.voice = voice_for(topic, &self.home, roster);
     }
 }
+
+/// Added to the turn note when the mood is low. The voice does not change.
+pub const LOW_MOOD_TONE: &str = "They sound low or unwell: be gentler inside your own voice; no jokes at their expense; keep your usual style.";
 
 /// The voice for `topic`: home when home covers it (or it's plain hangout),
 /// else the first non-explicit voice that leads with it, else the first that
@@ -449,9 +457,11 @@ mod tests {
             ..chat("honestly I feel like shit, rough day")
         };
         let s = flow.step(&vent, &roster, false);
-        assert_eq!(s.voice, "gentle-listener");
-        assert!(s.switched);
-        // Back to banter: holds through the dwell, then home again.
+        assert_eq!(s.voice, "chief-engineer");
+        assert!(!s.switched);
+        assert_ne!(s.voice, "gentle-listener");
+        // Back to banter: the support topic can take the flow, never the voice,
+        // and home returns after the dwell.
         let mut voices = vec![];
         for t in [
             "ok I'm better",
@@ -462,8 +472,26 @@ mod tests {
         ] {
             voices.push(flow.step(&chat(t), &roster, false).voice);
         }
-        assert_eq!(voices.first().map(String::as_str), Some("gentle-listener"));
+        assert_eq!(voices.first().map(String::as_str), Some("chief-engineer"));
+        assert!(voices.iter().all(|voice| voice != "gentle-listener"));
         assert_eq!(voices.last().map(String::as_str), Some("nyx"), "{voices:?}");
+    }
+
+    #[test]
+    fn a_low_mood_keeps_sarcastic_sidekick() {
+        let roster = builtins();
+        let mut flow = Flow::new("sarcastic-sidekick");
+        let first = flow.step(&chat("hey, what's up"), &roster, false);
+        assert_eq!(first.voice, "sarcastic-sidekick");
+        assert!(!first.switched);
+        let low = Signals {
+            low_mood: true,
+            ..chat("been sick since friday")
+        };
+        let second = flow.step(&low, &roster, false);
+        assert_eq!(second.voice, "sarcastic-sidekick");
+        assert!(!second.switched);
+        assert_ne!(second.voice, "gentle-listener");
     }
 
     #[test]
