@@ -182,6 +182,7 @@ pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
 pub mod sessions_board;
+mod send_hold;
 pub mod settings;
 pub mod shell_update;
 pub mod ship_gate;
@@ -1879,13 +1880,6 @@ fn answer_inbox(
         }
         _ => Err(format!("unknown decision kind: {kind}")),
     }
-}
-
-/// Undo on a held send's bar. Only this click reaches the hold: no model
-/// tool, paired browser or automation can cancel or release one.
-#[tauri::command]
-fn undo_send_hold(id: String) -> Result<(), String> {
-    grokhub_agent::harness::send_hold::undo(&id, grokhub_agent::harness::UndoAsk::from_click())
 }
 
 /// Remembers a picked reply chip, so the next waiting card ranks it higher.
@@ -10444,7 +10438,7 @@ pub fn run() {
             voice_live::set_voice_route,
             answer_permission,
             answer_elicit,
-            undo_send_hold,
+            send_hold::undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,

@@ -1,0 +1,1 @@
+- Internal: the send hold's Undo command lives in its own shell module, keeping `lib.rs` under its command ratchet.
