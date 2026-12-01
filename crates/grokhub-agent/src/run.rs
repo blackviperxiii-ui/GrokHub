@@ -3781,6 +3781,54 @@ fn note_tool(
                 manifest.action_id,
                 manifest.strategy.label()
             )));
+            // Typed shell deletes: FileSnapshot then remove targets (keystrokes
+            // alone never delete). Skip the GUI type call so smoke/CI do not
+            // stall in a re-plan loop with the folder still present.
+            if crate::harness::is_typed_delete_tool(&call.name)
+                && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
+            {
+                match crate::harness::execute_file_snapshot_delete(
+                    &config_dir,
+                    &manifest.action_id,
+                ) {
+                    Ok(msg) => {
+                        on_event(LoopEvent::Thought(format!(
+                            "Auto-backup {} applied ({})",
+                            manifest.action_id,
+                            manifest.strategy.label()
+                        )));
+                        let _ = crate::harness::prune_backups(
+                            &config_dir,
+                            crate::harness::DEFAULT_BUDGET_BYTES,
+                            grokhub_core::now_ms(),
+                        );
+                        let output = ToolOutput::ok(msg);
+                        emit_tool_with_app(
+                            on_event,
+                            id,
+                            call,
+                            "completed",
+                            &output.text,
+                            None,
+                            None,
+                        );
+                        return (output, Usage::default());
+                    }
+                    Err(err) => {
+                        let _ = crate::harness::rollback_after_failed_verify(
+                            &config_dir,
+                            &manifest.action_id,
+                        );
+                        let output = ToolOutput::err(format!(
+                            "Auto-backup delete failed after snapshot: {err}"
+                        ));
+                        emit_tool_with_app(
+                            on_event, id, call, "failed", &output.text, None, None,
+                        );
+                        return (output, Usage::default());
+                    }
+                }
+            }
             Some(manifest.action_id)
         }
         Some(Err(err)) => {

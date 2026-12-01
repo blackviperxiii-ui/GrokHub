@@ -70,6 +70,29 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
                     Some("Halted before desktop execution.".into())
                 } else {
                     match hx::prepare_tool_backup(dir, None, class, &c.tool, &c.args.to_string()) {
+                        Ok(manifest)
+                            if hx::is_typed_delete_tool(&c.tool)
+                                && manifest.strategy == hx::BackupStrategy::FileSnapshot =>
+                        {
+                            match hx::execute_file_snapshot_delete(dir, &manifest.action_id) {
+                                Ok(msg) => {
+                                    write_span(dir, c, true, &msg, access, None, None);
+                                    return RpcOutcome {
+                                        reply: Some(ok_reply(&c.id, &msg)),
+                                        exit: false,
+                                    };
+                                }
+                                Err(err) => {
+                                    let _ = hx::rollback_after_failed_verify(
+                                        dir,
+                                        &manifest.action_id,
+                                    );
+                                    Some(format!(
+                                        "Auto-backup delete failed after snapshot: {err}"
+                                    ))
+                                }
+                            }
+                        }
                         Ok(_) => None,
                         Err(err) => Some(format!("Auto-backup failed before execution: {err}")),
                     }
@@ -305,6 +328,16 @@ pub(crate) fn refusal_reply(id: &Value, msg: &str) -> String {
         "jsonrpc": "2.0",
         "id": id,
         "result": { "content": [{ "type": "text", "text": msg }], "isError": true },
+    })
+    .to_string()
+}
+
+/// MCP tool success the model reads (AutoBackup typed-delete execute path).
+pub(crate) fn ok_reply(id: &Value, msg: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": [{ "type": "text", "text": msg }], "isError": false },
     })
     .to_string()
 }

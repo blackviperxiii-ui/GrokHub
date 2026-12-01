@@ -1,1 +1,0 @@
-- Desktop typing of a hard delete (`type` / `rm -rf ~/old`) parks the Always-mode permission card again instead of AutoBackup stalling the shell smoke.

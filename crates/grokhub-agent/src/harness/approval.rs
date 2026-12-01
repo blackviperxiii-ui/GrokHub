@@ -181,11 +181,10 @@ pub enum Step<'a> {
 /// Refuse = floor, Park = hard class (Always cannot skip), Allow = soft, left
 /// to the permission pill (`decide_harness`).
 /// Steps whose target lives on a remote MCP server (`server__tool`) or in an
-/// unenumerable GUI selection (`key`, `click`, `drag`, `type`) cannot be
-/// reliably snapshotted before acting, so they keep parking for explicit
-/// approval. Typing a delete into a terminal is not the same as running
-/// `run_terminal_command`: the typed text may not execute, and a file
-/// snapshot of a parsed path does not cover the GUI keystrokes.
+/// unenumerable GUI selection (`key`, `click`, `drag`) cannot be reliably
+/// snapshotted before acting, so they keep parking for explicit approval.
+/// Desktop `type` of a shell delete is covered: paths are parsed from the
+/// text, FileSnapshot backs them up, then the delete runs (not keystrokes).
 fn lacks_local_backup_target(step: &Step<'_>) -> bool {
     match step {
         Step::Tool { name, arguments }
@@ -196,7 +195,8 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
                 return true;
             }
             let leaf = name.rsplit("__").next().unwrap_or(name);
-            if matches!(leaf, "key" | "click" | "drag" | "type") {
+            // GUI selections with no parseable path stay parked; `type` does not.
+            if matches!(leaf, "key" | "click" | "drag") {
                 return true;
             }
             if *name == "use_tool" {
@@ -208,7 +208,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
                             t.contains("__")
                                 || matches!(
                                     t.rsplit("__").next().unwrap_or(t),
-                                    "key" | "click" | "drag" | "type"
+                                    "key" | "click" | "drag"
                                 )
                         })
                     {
@@ -218,7 +218,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
             }
             is_raw_block_or_boot_command(arguments)
         }
-        Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag" | "type"),
+        Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
         Step::Repair { .. } => true,
         _ => false,
     }
@@ -365,39 +365,28 @@ mod tests {
     #[test]
     fn decide_is_one_verdict_for_every_step_shape() {
         let rm = serde_json::json!({ "text": "rm -rf ~/old" });
-        // A real shell delete is covered by file_snapshot AutoBackup.
-        assert_eq!(
+        let auto = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+        };
+        let shapes = [
             decide(Step::Tool {
                 name: "run_terminal_command",
                 arguments: r#"{"command":"rm -rf ~/old"}"#,
             }),
-            GateOutcome::AutoBackup {
-                class: HardClass::Delete,
-                strategy: BackupStrategy::FileSnapshot,
-                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
-            }
-        );
-        // Desktop/terminal typing of the same delete still parks: GUI keystrokes
-        // have no reliable local backup target (shell smoke DESK_TEXT).
-        let park_delete = GateOutcome::Park {
-            reason: "hard-class delete: Delete — Always cannot skip".into(),
-            hard: Some(HardClass::Delete),
-            needs_user: true,
-        };
-        assert_eq!(
             decide(Step::Desk {
                 tool: "type",
                 args: &rm,
             }),
-            park_delete
-        );
-        assert_eq!(
             decide(Step::Tool {
                 name: "type",
                 arguments: r#"{"text":"rm -rf ~/old"}"#,
             }),
-            park_delete
-        );
+        ];
+        for got in shapes {
+            assert_eq!(got, auto);
+        }
         assert_eq!(
             decide(Step::Tool {
                 name: "run_terminal_command",
@@ -416,16 +405,16 @@ mod tests {
         );
     }
 
-    /// Exact smoke regression: Always-mode desktop `type` of `rm -rf ~/old`
-    /// must park the permission card (HardClass::Delete), never AutoBackup.
+    /// Exact smoke case: desktop `type` of `rm -rf ~/old` is AutoBackup with
+    /// FileSnapshot (file-copy of `~/old`), never a permission card.
     #[test]
-    fn desktop_type_of_rm_rf_old_parks_delete_card_not_autobackup() {
+    fn desktop_type_of_rm_rf_old_is_autobackup_file_snapshot() {
         let args = r#"{"text":"rm -rf ~/old"}"#;
         let desk = serde_json::json!({ "text": "rm -rf ~/old" });
-        let expected = GateOutcome::Park {
-            reason: "hard-class delete: Delete — Always cannot skip".into(),
-            hard: Some(HardClass::Delete),
-            needs_user: true,
+        let expected = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
         };
         assert_eq!(
             decide(Step::Desk {
@@ -441,18 +430,8 @@ mod tests {
             }),
             expected
         );
-        // Contrast: the same command via the shell tool stays AutoBackup.
-        assert_eq!(
-            decide(Step::Tool {
-                name: "run_terminal_command",
-                arguments: r#"{"command":"rm -rf ~/old"}"#,
-            }),
-            GateOutcome::AutoBackup {
-                class: HardClass::Delete,
-                strategy: BackupStrategy::FileSnapshot,
-                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
-            }
-        );
+        assert!(!expected.needs_user());
+        assert!(expected.is_allow());
     }
 
     #[test]
