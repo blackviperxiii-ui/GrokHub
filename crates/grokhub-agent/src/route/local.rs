@@ -1403,6 +1403,7 @@ pub(super) fn serve_request_noting(
             live_tier(),
         ) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
+            super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
             crate::slim_profile::apply_slim_local_profile(&mut req.input, &text);
         } else {
             let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
