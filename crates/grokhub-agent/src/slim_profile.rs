@@ -650,7 +650,7 @@ pub(crate) fn filter_tools(tools: &mut Vec<Value>, conversation_id: &str, ask: &
             || crate::route::is_connector_ask(ask, &crate::mcp::connected_service_names()));
     crate::tools::coding::filter_tools_keeping_mcp(tools, keep_mcp);
     if keep_mcp {
-        crate::tools::coding::prefer_notion_mcp_first(tools, ask);
+        crate::tools::coding::prefer_connector_mcp_first(tools, ask, None);
     }
 }
 

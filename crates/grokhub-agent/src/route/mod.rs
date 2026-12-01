@@ -110,6 +110,7 @@ use crate::client::{
 };
 use crate::CancelToken;
 
+pub use intent::{read_intent, IntentCtx, UserIntent};
 pub use live::{route_log, RouteCall, RouteDone};
 pub use log::{Chosen, RouteRecord};
 
@@ -1952,10 +1953,9 @@ impl Router {
         } else {
             None
         };
-        let is_connector_ask = input
-            .local
-            .connector_ask
-            .unwrap_or_else(|| is_connector_ask(input.text, &[]));
+        let is_connector_ask = input.local.connector_ask.unwrap_or_else(|| {
+            is_connector_ask(input.text, &crate::mcp::connected_service_names())
+        });
         let local_lacks_tools = reg.models.iter().any(|(id, r)| {
             !input.user_bench.matches_model(id)
                 && local::is_local_model(reg, id)

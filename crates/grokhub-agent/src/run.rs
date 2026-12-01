@@ -1254,8 +1254,14 @@ fn run_turn(
         } else {
             if input.depth == 0 {
                 tools::registry::ensure_media_tools(input.conversation_id, user_text);
+                tools::registry::ensure_intent_tools(
+                    input.conversation_id,
+                    user_text,
+                    None,
+                    gate.readonly_session,
+                );
             }
-            match (
+            let raw_tools = match (
                 crate::subagent::fork_tools(input.conversation_id),
                 bound_job_tool_set(input.conversation_id),
             ) {
@@ -1266,6 +1272,37 @@ fn run_turn(
                     &(input.conversation_id, input.model, user_text),
                 ),
                 (None, None) => tools::schemas_for(&gate),
+            };
+            if raw_tools.len() > tools::rank::TOOL_CAP {
+                let connected = crate::mcp::connected_service_names();
+                let intent = crate::route::read_intent(
+                    user_text,
+                    &crate::route::IntentCtx {
+                        connected_services: &connected,
+                        board_connector: None,
+                    },
+                );
+                let recent = tools::registry::recent_tools(input.conversation_id);
+                let session_kind = if input.depth > 0 {
+                    tools::rank::SessionKind::Helper
+                } else if crate::code_guard::is_set(input.conversation_id) {
+                    tools::rank::SessionKind::Code
+                } else {
+                    tools::rank::SessionKind::Chat
+                };
+                tools::rank::rank_and_cap(
+                    raw_tools,
+                    &tools::rank::RankCtx {
+                        session_kind,
+                        intent_connector: intent.named_connector(),
+                        card_connector: None,
+                        recent_tools: &recent,
+                        cap: tools::rank::TOOL_CAP,
+                    },
+                )
+                .kept
+            } else {
+                raw_tools
             }
         };
         let mut req = ResponsesRequest {
@@ -4341,6 +4378,7 @@ fn run_readonly_tool_batch(
             session: Some(session),
         };
         let set = turn_tool_set(session, input.model);
+        tools::registry::note_tool_used(session, &call.name);
         tools::dispatch_for_job(&ctx, &call.name, &call.arguments, set.as_ref())
     });
 
@@ -4413,6 +4451,7 @@ fn dispatch_tool_call(
 ) -> (ToolOutput, Usage) {
     let attended = gate.attended;
     let session = input.conversation_id.to_string();
+    tools::registry::note_tool_used(&session, &call.name);
     let cancel = input.cancel.clone();
     let tasks = input.tasks.clone();
     let halt = input.halt;
