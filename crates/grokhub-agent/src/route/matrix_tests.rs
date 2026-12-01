@@ -258,7 +258,7 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
 }
 
 #[test]
-fn a_loaded_device_model_takes_light_chat_and_leaves_hard_work_to_the_plan() {
+fn a_loaded_device_model_never_takes_online_chat_from_the_plan() {
     let dir = setup("m-warm", true, false, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _on = ForceOn::with(Some(Arc::new(Rt)));
@@ -271,8 +271,14 @@ fn a_loaded_device_model_takes_light_chat_and_leaves_hard_work_to_the_plan() {
         ),
     ] {
         let p = pick(&dir, true, label, text, 900, false);
-        assert_eq!(p.model, "local:small", "{text}: {:?}", p.rules);
-        assert!(p.has("size:warm_local"), "{text}: {:?}", p.rules);
+        assert!(
+            p.model.starts_with("grok-"),
+            "{text}: {} {:?}",
+            p.model,
+            p.rules
+        );
+        assert!(p.has("chat:online_first"), "{text}: {:?}", p.rules);
+        assert!(!p.has("size:warm_local"), "{text}: {:?}", p.rules);
     }
     for (label, text) in [
         ("m-warm-design", DESIGN),

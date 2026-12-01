@@ -123,6 +123,10 @@ pub const CLASS_COMPACT: &str = "background:compact";
 /// Effort for background calls (judge and fold). A constant, not a setting.
 pub const BACKGROUND_EFFORT: &str = "low";
 
+/// Plain Chat reply when offline/no online route and Code holds the local sidecar.
+pub const CHAT_CODE_HOLDS_LOCAL_MSG: &str =
+    "No online model is available and the local model is in use by Code.";
+
 /// One model call: who answers it and what it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCall {
@@ -313,6 +317,19 @@ pub fn call_model(
     let decision = live::decide(&dir, &rc, now);
     if decision.paused() {
         route_log(&dir, &rc, &decision, &RouteDone::unseen());
+        if decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local")
+        {
+            let out = TurnOutput {
+                text: CHAT_CODE_HOLDS_LOCAL_MSG.into(),
+                ..TurnOutput::default()
+            };
+            let tokens = CallTokens::of(&sent, &out.usage);
+            return Ok(Routed { out, tokens });
+        }
         return Err(ClientError::Protocol(decision.pause_text()));
     }
     sent.effort = decision.send_effort(call.effort.as_deref());
@@ -481,6 +498,22 @@ pub fn call_model(
                     && local::available()
                     && (on_provider || live::xai_falls_to_local(&err))
                 {
+                    if live::is_chat_surface(
+                        &call.class,
+                        &call.session,
+                        &call.conversation_id,
+                        rc.code_local_only,
+                        voice_route::active_reply_pref(&dir),
+                        voice_route::session_active(),
+                    ) && local_sidecar::code_holds_sidecar()
+                        && !local_resident::can_fit_chat_beside_code(&dir)
+                    {
+                        out = Ok(TurnOutput {
+                            text: CHAT_CODE_HOLDS_LOCAL_MSG.into(),
+                            ..TurnOutput::default()
+                        });
+                        break;
+                    }
                     let tier = local::live_tier().to_string();
                     handoff::log_switch(session_key, &sent.model, &tier, &err);
                     sent.model = tier;
@@ -625,6 +658,12 @@ pub struct RouteInput<'a> {
     pub local_coding_first: bool,
     /// User-benched models/providers to exclude from routing.
     pub user_bench: user_bench::UserBench,
+    /// Chat surface: online-first always (never warm-local default or coding-first).
+    pub chat_online_first: bool,
+    /// A Code tab session currently holds the loaded local sidecar.
+    pub code_holds_local: bool,
+    /// Chat's local model fits in memory without evicting Code's loaded sidecar.
+    pub chat_local_fits_beside_code: bool,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -906,6 +945,155 @@ fn multi_agent_effort(
 }
 
 impl Router {
+    #[allow(clippy::too_many_arguments)]
+    fn pick_chat_online_first(
+        input: &RouteInput<'_>,
+        reg: &Registry,
+        profiles: &BTreeMap<String, ModelProfile>,
+        cloud_ids: &[&str],
+        table: &RoutingTable,
+        e2: bool,
+        stronger: bool,
+        calm: bool,
+        now_ms: u64,
+        rules: &mut Vec<String>,
+    ) -> ModelPick {
+        rules.push("chat:online_first".into());
+        if rules.iter().any(|r| r == task_steer::MODEL_RULE) {
+            return Self::pick_model(
+                input, reg, profiles, cloud_ids, table, e2, stronger, now_ms, rules,
+            );
+        }
+        let is_light = input.light_chat
+            && calm
+            && !input.needs_tools
+            && !input.needs_image
+            && input.steer != ladder::Steer::Harder
+            && matches!(
+                input.size.map(|s| s.size),
+                None | Some(sizing::TaskSize::Tiny | sizing::TaskSize::Short)
+            );
+        let or_paid_credit = input.quota.openrouter.is_free_tier == Some(false)
+            && input.quota.openrouter.permits(false)
+            && input
+                .quota
+                .openrouter
+                .limit_remaining_usd
+                .is_none_or(|r| r > 0.0);
+        let quota_ok = |id: &str| -> bool {
+            let Some(rec) = reg.get(id) else {
+                return true;
+            };
+            if rec.state == ModelState::Degraded {
+                return false;
+            }
+            match rec.route() {
+                grokhub_core::model_registry::Route::OpenRouterFree => {
+                    input.quota.openrouter.permits(true)
+                }
+                grokhub_core::model_registry::Route::OpenRouterPaid => {
+                    input.quota.openrouter.permits(false)
+                }
+                grokhub_core::model_registry::Route::Xai => !input.quota.xai_blocked(),
+                grokhub_core::model_registry::Route::Anthropic => {
+                    !input.quota.anthropic_benched(now_ms)
+                }
+                grokhub_core::model_registry::Route::Local => true,
+            }
+        };
+        let try_subset =
+            |subset: &[&str], tag: &str, rules: &mut Vec<String>| -> Option<ModelPick> {
+                let filtered: Vec<&str> =
+                    subset.iter().copied().filter(|id| quota_ok(id)).collect();
+                if filtered.is_empty() {
+                    return None;
+                }
+                let mut sub_rules = Vec::new();
+                let sub_input = RouteInput {
+                    episode_model: input.episode_model.filter(|ep| filtered.contains(ep)),
+                    ..input.clone()
+                };
+                let pick = Self::pick_model(
+                    &sub_input,
+                    reg,
+                    profiles,
+                    &filtered,
+                    table,
+                    e2,
+                    stronger,
+                    now_ms,
+                    &mut sub_rules,
+                );
+                if !pick.no_route
+                    && !sub_rules.iter().any(|r| r == "cost:not_included")
+                    && filtered.contains(&pick.model.as_str())
+                {
+                    rules.extend(sub_rules);
+                    rules.push(tag.into());
+                    Some(pick)
+                } else {
+                    None
+                }
+            };
+        let openrouter_all: Vec<&str> = cloud_ids
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with("openrouter/"))
+            .collect();
+        let openrouter_free: Vec<&str> = openrouter_all
+            .iter()
+            .copied()
+            .filter(|id| {
+                reg.get(id).is_some_and(|r| {
+                    r.route() == grokhub_core::model_registry::Route::OpenRouterFree
+                })
+            })
+            .collect();
+        let openrouter_paid: Vec<&str> = openrouter_all
+            .iter()
+            .copied()
+            .filter(|id| {
+                reg.get(id).is_some_and(|r| {
+                    r.route() == grokhub_core::model_registry::Route::OpenRouterPaid
+                })
+            })
+            .collect();
+        let non_openrouter: Vec<&str> = cloud_ids
+            .iter()
+            .copied()
+            .filter(|id| !id.starts_with("openrouter/"))
+            .collect();
+        if is_light {
+            let picked = if input.quota.openrouter.is_free_tier != Some(false) {
+                try_subset(&openrouter_free, "chat:openrouter_light", rules)
+                    .or_else(|| try_subset(&openrouter_all, "chat:openrouter_light", rules))
+            } else {
+                try_subset(&openrouter_all, "chat:openrouter_light", rules)
+            };
+            if let Some(pick) = picked {
+                return pick;
+            }
+        } else if or_paid_credit {
+            let picked = try_subset(&openrouter_paid, "chat:openrouter_paid_stay", rules)
+                .or_else(|| try_subset(&openrouter_all, "chat:openrouter_paid_stay", rules));
+            if let Some(pick) = picked {
+                return pick;
+            }
+        } else if input.quota.openrouter.is_free_tier == Some(true)
+            || table
+                .rows(input.lane())
+                .first()
+                .is_none_or(|r| !r.model.starts_with("openrouter/"))
+        {
+            if let Some(pick) = try_subset(&non_openrouter, "chat:escalate", rules) {
+                return pick;
+            }
+        }
+        Self::pick_model(
+            input, reg, profiles, cloud_ids, table, e2, stronger, now_ms, rules,
+        )
+    }
+
     fn pick_model(
         input: &RouteInput<'_>,
         reg: &Registry,
@@ -1364,14 +1552,16 @@ impl Router {
                 .pick
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
-        let warm_chat = input.local_warm
+        let warm_chat = !input.chat_online_first
+            && input.local_warm
             && input.light_chat
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
             && calm
             && local::fits_by_trimming(input.class)
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled);
-        let coding_first = input.local_coding_first
+        let coding_first = !input.chat_online_first
+            && input.local_coding_first
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
             && calm
@@ -1651,7 +1841,8 @@ impl Router {
         // A cloud candidate must exist for the default to be a choice at
         // all: with no cloud route the device is a fallback, and the
         // fallback paths below own the pick (and its cabin note).
-        let warm_local = if input.local_warm
+        let warm_local = if !input.chat_online_first
+            && input.local_warm
             && input.episode_model.is_none()
             && calm
             && ids.iter().any(|id| !local::is_local(id))
@@ -1661,7 +1852,10 @@ impl Router {
         } else {
             None
         };
-        let coding_local = if coding_first && ids.iter().any(|id| !local::is_local(id)) {
+        let coding_local = if !input.chat_online_first
+            && coding_first
+            && ids.iter().any(|id| !local::is_local(id))
+        {
             ids.iter().find(|id| local::is_local(id)).copied()
         } else {
             None
@@ -1816,6 +2010,17 @@ impl Router {
                 no_route: true,
                 replaced: None,
             }
+        } else if input.chat_online_first
+            && (input.local.offline || input.local.offline_switch)
+            && input.code_holds_local
+            && !input.chat_local_fits_beside_code
+        {
+            rules.push("chat:code_holds_local".into());
+            ModelPick {
+                model: input.current_model.trim().to_string(),
+                no_route: true,
+                replaced: None,
+            }
         } else if local::offline_unavailable(&input.local, input.class, input.ctx_tokens) {
             // Offline and no on-device runtime: wait for the network, say why.
             rules.push("offline:local_unavailable".into());
@@ -1830,6 +2035,9 @@ impl Router {
             match ids.iter().find(|id| local::is_local(id)) {
                 Some(id) => {
                     rules.push("offline:local".into());
+                    if input.chat_online_first {
+                        rules.push("chat:local_fallback".into());
+                    }
                     ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -1946,16 +2154,28 @@ impl Router {
                     .models
                     .keys()
                     .any(|id| !local::is_local(id) && input.user_bench.matches_model(id));
-            // Online, the cloud always wins while any cloud model can take the step:
-            // the device is the last resort, never a cheaper pick.
-            let pool = if cloud_ids.is_empty() && (cloud_down || cloud_benched) {
-                &ids
+            let chat_blocked_by_code = input.chat_online_first
+                && input.code_holds_local
+                && !input.chat_local_fits_beside_code;
+            let mut pick = if input.chat_online_first && !cloud_ids.is_empty() && !cloud_down {
+                Self::pick_chat_online_first(
+                    input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
+                )
             } else {
-                &cloud_ids
+                // Online, the cloud always wins while any cloud model can take the step:
+                // the device is the last resort, never a cheaper pick.
+                let pool = if cloud_ids.is_empty()
+                    && (cloud_down || cloud_benched)
+                    && !chat_blocked_by_code
+                {
+                    &ids
+                } else {
+                    &cloud_ids
+                };
+                Self::pick_model(
+                    input, reg, profiles, pool, table, e2, stronger, now_ms, &mut rules,
+                )
             };
-            let mut pick = Self::pick_model(
-                input, reg, profiles, pool, table, e2, stronger, now_ms, &mut rules,
-            );
             // No sign-in or key and no provider you added took it: no cloud model can answer.
             let no_keys = no_cloud_route(&rules, &pick);
             // Cloud pool empty + local already won: retag as cloud_down / cloud_benched.
@@ -1984,8 +2204,14 @@ impl Router {
                 || (no_keys && no_keys_ok)
                 || cloud_pool_empty_local
             {
-                // Plan models down / cloud benched / no healthy cloud route / no keys: fall back to local.
-                if let Some(id) = local_id {
+                if chat_blocked_by_code {
+                    rules.push("chat:code_holds_local".into());
+                    pick = ModelPick {
+                        model: input.current_model.trim().to_string(),
+                        no_route: true,
+                        replaced: None,
+                    };
+                } else if let Some(id) = local_id {
                     rules.push(
                         if cloud_benched {
                             "local:cloud_benched"
@@ -1996,6 +2222,9 @@ impl Router {
                         }
                         .into(),
                     );
+                    if input.chat_online_first {
+                        rules.push("chat:local_fallback".into());
+                    }
                     pick = ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -2004,6 +2233,13 @@ impl Router {
                 } else if !input.user_bench.is_empty() && ids.is_empty() {
                     rules.push("bench:all_benched".into());
                 }
+            } else if chat_blocked_by_code && (pick.no_route || no_keys) {
+                rules.push("chat:code_holds_local".into());
+                pick = ModelPick {
+                    model: input.current_model.trim().to_string(),
+                    no_route: true,
+                    replaced: None,
+                };
             } else if pick.no_route && !input.user_bench.is_empty() && ids.is_empty() {
                 rules.push("bench:all_benched".into());
             } else if pick.no_route
@@ -3438,3 +3674,6 @@ mod offline_tests;
 
 #[cfg(test)]
 mod local_bootstrap_tests;
+
+#[cfg(test)]
+mod chat_online_first_tests;

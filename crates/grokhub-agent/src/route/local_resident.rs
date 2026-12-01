@@ -267,6 +267,25 @@ fn chat_entry(r: &sidecar::ChatResident, unified: bool) -> Entry {
     }
 }
 
+/// Returns true when the configured chat model fits in current free memory
+/// without evicting Code's loaded sidecar.
+pub fn can_fit_chat_beside_code(config_dir: &Path) -> bool {
+    let Some((room, at)) = super::local_scale::room_at(grokhub_core::now_ms()) else {
+        return false;
+    };
+    let Some(model) = super::local_sidecar::find_model(config_dir) else {
+        return false;
+    };
+    let main_mb =
+        super::local_swap::catalog_for(&model).map_or_else(|| file_mb(&model), |m| m.run_mb);
+    if main_mb == 0 {
+        return false;
+    }
+    let need = Mem::ram(main_mb);
+    let free = budget(&room, at, &holds());
+    admit(need, free, &[], room.unified) == Admit::Fits
+}
+
 /// Admissions run one at a time, so two jobs can't both count the same room.
 static ADMIT: Mutex<()> = Mutex::new(());
 /// Running jobs. A leaf lock: nothing else is called while it is held.
