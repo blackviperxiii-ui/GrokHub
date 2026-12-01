@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 3.9.0 — YYYY-MM-DD
+
+- Folder and browsing-history access no longer turns your files or sites into About you memories; old entries are hidden and get cleaned up in the next update.
+- Desktop `type` of a hard delete (`rm -rf ~/old`) runs under AutoBackup FileSnapshot: copy the folder, delete it, verify, one-click Undo — no permission card, no re-plan stall.
+- Credentials rail: a secret store read (`secret-tool`, `security find-generic-password`, a keyring file) or a tool named for secrets runs without a card, and its output reaches the model with keys, tokens and passwords masked. A secret written into the step, a network program in the same command, or setting or feeding an account password is refused. A send whose words hold a secret is refused. Typing into a password field and adding a connection that needs a token keep their card.
+- Home now renders its shell, chips, and slot frames immediately via `get_home_layout` while slow hardware, library, and system tiles load independently behind it via `get_home_slot`.
+- Moved Windows PC hardware, temperature, startup apps, drive, Steam library, audio, and clip probes into a single-flight background warmer so Home and Chat reads never block or hold static mutexes across child processes.
+- Bounded OS probe commands (`nvidia-smi` 3s, `vulkaninfo` 4s, `powershell` 5s, `reg` 2s) with `output_within`, switched Windows `ram_mb`/`free_disk_mb` in `local_ai` to native APIs, and added a CI ratchet guard (`27-unbounded-commands.sh`).
+- Deduplicated Chat landing PC snapshot polling between `ChatSide` and `ChatSnapshot`, added always-on `startup.log` timing marks, and queued early startup notifications until the webview signals `ui_ready`.
+- Agent: a payment tool now runs on a money rail instead of a card. It runs when it names its amount in US dollars and stays under $25 for one payment and $100 over any 24 hours; the daily tally is kept on disk, so a restart does not reset it. A payment over a limit, in another currency or with no amount is refused with the reason. A pay click or keystroke still shows its card. Model usage is not counted and never capped.
+- Agent: a step that names something only outside text named now runs on a rail instead of a card. An email address or phone number from outside text is refused. A site from outside text is checked: a look-alike name, a command that runs code fetched from it, or one that posts or uploads to it is refused; anything else runs inside the sandbox.
+- Pulse Downloads tidy cards hand their real file list and criteria into chat, and drop approval-only wording for restore-from-Recycle-Bin copy.
+- Rails lock-in: a step a rail can't check is refused with a reason, never asked. A send by click, keystroke or typing in an app (or a send tool Loadout can't hold) is refused, and the model sends with a connector's send tool, which is held for Undo, counted and recipient-checked. A payment by click, keystroke, command or desktop step shows no amount, so it is refused. Typing into a password field, or showing, copying or exporting a password, is refused, including a saved-password slot. Adding a connection that needs a token keeps its card, where the person types the token. The lock-in tests now assert each rail's refusal.
+- A hard step that its rail lets run (a push to a work branch, a held send, a secret store read) now runs inside the command sandbox. Only a hard step a person approved on a card, or a whole-command privilege raise, runs on the whole machine.
+- Internal: the send hold's Undo command lives in its own shell module, keeping `lib.rs` under its command ratchet.
+- Sends Loadout makes itself (a connector's send tool or a shell mail command) no longer stop for your approval. They run on a rail instead: every one waits 10 seconds with an Undo, in attended and unattended runs alike; at most 5 go out a minute and 30 an hour; and a recipient or other address that appears only in outside text the run read is refused. A send by click or keystroke in another app still shows its card.
+- The agent's own pushes and pull requests no longer stop for your approval. They run on a rail instead: a push must name a work branch, is never forced and never goes to main or master; a merge never uses `--admin`; GitHub writes leave main, branch protection and rulesets alone. Anything off the rail, or a command the agent can't fully read, is refused with a reason it can act on.
+- Sends Loadout makes itself (connector mail, chat and post tools, shell mail) now wait 10 seconds after you approve them, with a "Sending… Undo" bar in the chat. Only your click can undo. A send the app closed on during the wait shows in the decision inbox as "Not sent" and never goes out on its own.
+- Windows shell sandbox falls back immediately to the restricted token in the same call when MXC fails to start PowerShell, persists failed OS builds to `mxc-probe.json`, removes rerun/approval wording, and adds `28-no-tool-rerun-handback.sh`.
+
+- Shell (Tauri): `grokhub-shell-v3.9.0-linux-amd64.deb`, `grokhub-shell-v3.9.0-linux-amd64.AppImage`, `GrokHub-Shell-Setup-3.9.0.exe` and `grokhub-shell-v3.9.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.9.0`.
+
 ## 3.8.0 — 2026-12-01
 
 - Local models only runs a heavy skill on the strongest installed local that fits memory instead of blocking under the 30B bar; the model badge shows the name (with an under-bar marker when below 30B) instead of an "Answered by" routing line.

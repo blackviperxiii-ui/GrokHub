@@ -1,1 +1,0 @@
-- Folder and browsing-history access no longer turns your files or sites into About you memories; old entries are hidden and get cleaned up in the next update.
