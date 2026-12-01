@@ -1572,13 +1572,13 @@ mod tests {
         let dir = scratch("s1-3step");
         let cfg = scratch("s1-3step-cfg");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
-        let sample = dir.join("config.toml");
+        let sample = dir.join("notes.txt");
         std::fs::write(&sample, "port = 8080\n").unwrap();
         let session = sid("s1-3step");
         let init = json!({
             "merge": false,
             "todos": [
-                {"id": "1", "content": "Inspect config", "status": "in_progress", "how": "read config.toml"},
+                {"id": "1", "content": "Inspect notes", "status": "in_progress", "how": "read notes.txt"},
                 {"id": "2", "content": "Patch handler", "status": "pending", "how": "edit src/lib.rs"},
                 {"id": "3", "content": "Run unit tests", "status": "pending", "how": "cargo test --lib"}
             ]
@@ -1639,7 +1639,7 @@ mod tests {
             4,
             "expected one live LoopEvent::Todos per todo_write"
         );
-        assert_eq!(snapshots[0][0].how.as_deref(), Some("read config.toml"));
+        assert_eq!(snapshots[0][0].how.as_deref(), Some("read notes.txt"));
         assert_eq!(snapshots[0][0].status, "in_progress");
         assert_eq!(snapshots[1][0].status, "completed");
         assert_eq!(snapshots[1][1].status, "in_progress");
@@ -1652,7 +1652,7 @@ mod tests {
             final_rows.iter().all(|r| r.status == "completed"),
             "{final_rows:?}"
         );
-        assert_eq!(final_rows[0].how.as_deref(), Some("read config.toml"));
+        assert_eq!(final_rows[0].how.as_deref(), Some("read notes.txt"));
         assert_eq!(final_rows[1].how.as_deref(), Some("edit src/lib.rs"));
         assert_eq!(final_rows[2].how.as_deref(), Some("cargo test --lib"));
         let _ = std::fs::remove_dir_all(&dir);
