@@ -1,0 +1,1 @@
+- Windows shell sandbox falls back immediately to the restricted token in the same call when MXC fails to start PowerShell, persists failed OS builds to `mxc-probe.json`, removes rerun/approval wording, and adds `28-no-tool-rerun-handback.sh`.
