@@ -170,6 +170,7 @@ export type Item =
       text: string;
       sent?: string;
       steered?: boolean;
+      localOnly?: true;
       msgId?: string;
       replyTo?: ReplyRef;
       reactions?: ReactionEntry[];
@@ -179,6 +180,7 @@ export type Item =
       text: string;
       streaming: boolean;
       unverified?: string[];
+      localOnly?: true;
       msgId?: string;
       reactions?: ReactionEntry[];
     }
@@ -282,8 +284,13 @@ function findRow(log: HTMLElement, i: number): Element | null {
 function computeRowMsgIds(items: Item[]): (string | undefined)[] {
   let nextIdx = 0;
   return items.map((it) => {
-    if (it.kind !== "user" && it.kind !== "assistant") return undefined;
-    const id = it.msgId ?? `m-${nextIdx}`;
+    if ((it.kind !== "user" && it.kind !== "assistant") || it.localOnly) return undefined;
+    if (it.msgId) {
+      const matched = /^m-(\d+)$/.exec(it.msgId);
+      if (matched) nextIdx = Math.max(nextIdx, Number(matched[1]) + 1);
+      return it.msgId;
+    }
+    const id = `m-${nextIdx}`;
     nextIdx += 1;
     return id;
   });
@@ -543,7 +550,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     // text becomes the reply without the block.
     case "recap": {
       let at = -1;
-      for (let i = items.length - 1; i >= 0; i--) {
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
           at = i;
           break;
@@ -1858,40 +1865,41 @@ export function Chat({
     setHighlightedMsgId(targetId);
   }
 
+  const reactionSeqRef = useRef<Map<string, number>>(new Map());
+
   async function handleToggleReaction(msgId: string, emoji: string) {
     const targetConv = conversationId;
-    const toggleItems = (list: Item[]): Item[] => {
-      let idx = 0;
-      return list.map((it) => {
-        if (it.kind !== "user" && it.kind !== "assistant") return it;
-        const id = it.msgId ?? `m-${idx}`;
-        idx += 1;
-        if (id !== msgId) return it;
+    const key = `${targetConv}:${msgId}`;
+    const seq = (reactionSeqRef.current.get(key) ?? 0) + 1;
+    reactionSeqRef.current.set(key, seq);
+    const toggleItems = (list: Item[]): Item[] =>
+      list.map((it, rowIdx) => {
+        if (rowMsgIds[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+          return it;
+        }
         const prev = it.reactions ?? [];
         const has = prev.some((r) => r.emoji === emoji);
         const nextReactions = has
           ? prev.filter((r) => r.emoji !== emoji)
           : [...prev, { messageId: msgId, emoji, tsMs: Date.now() }];
-        return { ...it, msgId: id, reactions: nextReactions };
+        return { ...it, msgId, reactions: nextReactions };
       });
-    };
     setItems(toggleItems);
     if (remote) return;
     try {
       const saved = await toggleMessageReaction(targetConv, msgId, emoji);
-      if (openNow.current !== targetConv) return;
+      if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
       setItems((list) => {
-        let idx = 0;
-        return list.map((it) => {
-          if (it.kind !== "user" && it.kind !== "assistant") return it;
-          const id = it.msgId ?? `m-${idx}`;
-          idx += 1;
-          if (id !== msgId) return it;
-          return { ...it, msgId: id, reactions: saved };
+        const ids = computeRowMsgIds(list);
+        return list.map((it, rowIdx) => {
+          if (ids[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+            return it;
+          }
+          return { ...it, msgId, reactions: saved };
         });
       });
     } catch (err) {
-      if (openNow.current !== targetConv) return;
+      if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
       setItems(toggleItems);
       setError(String(err));
     }
@@ -2625,6 +2633,7 @@ export function Chat({
     if (!took || openNow.current !== targetConv) return;
     boxUntyped.current = [];
     setDraft("");
+    setReplyTo(null);
     setAck("Steered into running reply");
     setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
   }
@@ -3123,6 +3132,7 @@ export function Chat({
       }
       setDraft("");
       boxUntyped.current = [];
+      setReplyTo(null);
       // The web app lines messages up behind the reply, as before. In a chat
       // opened while another chat's reply ends, the message waits for it.
       if (remote || !busyHere) {
@@ -3151,7 +3161,11 @@ export function Chat({
       // "undo that" may have put back a setting this chat lays out by.
       getSettings().then(setSettings, () => {});
       setDraft("");
-      setItems((now) => [...now, { kind: "user", text }, { kind: "assistant", text: said, streaming: false }]);
+      setItems((now) => [
+        ...now,
+        { kind: "user", text, localOnly: true },
+        { kind: "assistant", text: said, streaming: false, localOnly: true },
+      ]);
       return;
     }
     await deliver(text, files, true, undefined, false, undefined, replyTo);
@@ -3349,7 +3363,7 @@ export function Chat({
         tabIndex={0}
         onScroll={(e) => {
           const el = e.currentTarget;
-          if (snapping.current || el.clientHeight === 0) return;
+          if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
           logAtEnd.current = atLogEnd(el);
         }}
       >

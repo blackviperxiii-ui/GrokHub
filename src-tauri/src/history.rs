@@ -128,6 +128,9 @@ pub fn pinned_ids(config_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+static PINS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PINS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `/pin`: pins the chat, or unpins it when it is pinned. True when it is
 /// pinned now. A chat with no file yet can't be pinned.
 pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
@@ -137,6 +140,7 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
         let _config = ConfigGuard::set(config_dir);
         grokhub_agent::load_session(id)?;
     }
+    let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ids = pinned_ids(config_dir);
     let pinned = if let Some(at) = ids.iter().position(|p| p == id) {
         ids.remove(at);
@@ -147,7 +151,8 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
     };
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{PINS_FILE}.tmp"));
+    let seq = PINS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{PINS_FILE}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, config_dir.join(PINS_FILE)).map_err(|e| e.to_string())?;
     Ok(pinned)
@@ -2323,5 +2328,71 @@ mod tests {
                 text: "First answer from agent.".into(),
             })
         );
+    }
+
+    #[test]
+    fn reactions_remap_on_forget_clear_on_compaction_and_toggle_pin_is_concurrent_safe() {
+        let (config, workspace) = (temp_dir("remap-pin-cfg"), temp_dir("remap-pin-ws"));
+        let id = "shell-remap-drift";
+        turn(id, &config, &workspace, Model::new("first answer", false), "first ask");
+        turn(id, &config, &workspace, Model::new("second answer", false), "second ask");
+        {
+            let _guard = ConfigGuard::set(&config);
+            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium").expect("route");
+        }
+        toggle_reaction(&config, id, "m-1", "👍").expect("react first answer");
+        toggle_reaction(&config, id, "m-3", "❤️").expect("react second answer");
+
+        // Forget first ask (m-0): surviving messages shift (m-1 -> m-0, m-2 -> m-1, m-3 -> m-2).
+        assert_eq!(forget(&config, id, false, Some("first ask"), 0), Ok(true));
+        let after_forget = load(&config, id, LOAD_CAP).expect("load after forget");
+        assert_eq!(after_forget.lines[0].text, "first answer");
+        assert_eq!(after_forget.lines[0].id.as_deref(), Some("m-0"));
+        assert_eq!(after_forget.lines[0].reactions.len(), 1);
+        assert_eq!(after_forget.lines[0].reactions[0].emoji, "👍");
+        assert_eq!(after_forget.lines[1].text, "second ask");
+        assert!(after_forget.lines[1].reactions.is_empty());
+        assert_eq!(after_forget.lines[2].text, "second answer");
+        assert_eq!(after_forget.lines[2].reactions.len(), 1);
+        assert_eq!(after_forget.lines[2].reactions[0].emoji, "❤️");
+
+        // Compaction clears pre-compaction reaction ids so they never attach onto kept turns.
+        {
+            let _guard = ConfigGuard::set(&config);
+            grokhub_agent::record_compaction(
+                id,
+                "",
+                "grok-4.20",
+                &[grokhub_agent::InputItem::Message {
+                    role: "user".into(),
+                    content: vec![grokhub_agent::ContentPart::InputText("fresh".into())],
+                }],
+                &grokhub_agent::Usage::default(),
+                "",
+            )
+            .expect("compaction");
+        }
+        let after_compact = load(&config, id, LOAD_CAP).expect("load after compact");
+        assert!(after_compact.lines[0].reactions.is_empty());
+
+        // Concurrent toggle_pin across 8 chats loses zero pins.
+        let mut chat_ids = Vec::new();
+        for idx in 0..8 {
+            let cid = format!("shell-pin-conc-{idx}");
+            turn(&cid, &config, &workspace, Model::new("ok", false), "hi");
+            chat_ids.push(cid);
+        }
+        std::thread::scope(|s| {
+            for cid in &chat_ids {
+                let cfg = &config;
+                s.spawn(move || {
+                    assert_eq!(toggle_pin(cfg, cid), Ok(true));
+                });
+            }
+        });
+        let saved = pinned_ids(&config);
+        for cid in &chat_ids {
+            assert!(saved.contains(cid), "missing pin {cid} in {saved:?}");
+        }
     }
 }

@@ -1,1 +1,0 @@
-- Pulse Downloads tidy cards hand their real file list and criteria into chat, and drop approval-only wording for restore-from-Recycle-Bin copy.

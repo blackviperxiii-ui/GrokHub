@@ -745,11 +745,19 @@ impl Runner<'_> {
 }
 
 /// `exit N` on the first line of a command's reply: the code and the rest.
+/// Skip a leading `[sandbox] ...` fallback notice line when present.
 fn exit_line<'t>(tool: &str, text: &'t str) -> Option<(i64, &'t str)> {
     if !gate::is_shell(tool) {
         return None;
     }
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let body = match text
+        .strip_prefix("[sandbox] ")
+        .and_then(|after_tag| after_tag.split_once('\n'))
+    {
+        Some((_, after)) => after,
+        None => text,
+    };
+    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
     let code = first.trim().strip_prefix("exit ")?.parse().ok()?;
     Some((code, rest))
 }
