@@ -129,6 +129,11 @@ pub fn note_outside(text: &str) {
 /// changes something. `None` outside a run, for read-only calls, and when
 /// every value traces to you.
 pub fn outside_value(name: &str, arguments: &str) -> Option<String> {
+    outside_raw(name, arguments).map(|v| display(&v))
+}
+
+/// [`outside_value`] as its kind and value: `mail:…`, `host:…` or `tel:…`.
+pub(crate) fn outside_raw(name: &str, arguments: &str) -> Option<String> {
     let trace = current()?;
     let (name, arguments) = unwrap_use_tool(name, arguments);
     let kinds = kinds_for(&name, &arguments)?;
@@ -139,14 +144,11 @@ pub fn outside_value(name: &str, arguments: &str) -> Option<String> {
     let sets = trace.lock();
     let mut found = values(&text, kinds == Kinds::AllStrings);
     found.extend(bare_hosts(&text));
-    found
-        .into_iter()
-        .find(|v| {
-            sets.outside.contains(v)
-                && !sets.yours.contains(v)
-                && !host_of(v).is_some_and(|h| sets.trusted_hosts.contains(h))
-        })
-        .map(|v| display(&v))
+    found.into_iter().find(|v| {
+        sets.outside.contains(v)
+            && !sets.yours.contains(v)
+            && !host_of(v).is_some_and(|h| sets.trusted_hosts.contains(h))
+    })
 }
 
 /// The note a refused call gets, so the model asks instead of retrying.
@@ -397,7 +399,7 @@ fn host_of(value: &str) -> Option<&str> {
     value.strip_prefix("host:")
 }
 
-fn display(value: &str) -> String {
+pub(crate) fn display(value: &str) -> String {
     let (kind, v) = value.split_once(':').unwrap_or(("", value));
     match kind {
         "mail" => format!("The address {v}"),
