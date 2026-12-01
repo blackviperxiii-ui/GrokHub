@@ -214,7 +214,7 @@ fn asks_group_with_their_replies_and_tool_steps() {
     let line = |role, text: &str| Line {
         role,
         text: text.into(),
-        unverified: Vec::new(),
+        ..Line::default()
     };
     let groups = group_turns(&[
         line(Role::User, "first"),

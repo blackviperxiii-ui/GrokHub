@@ -44,6 +44,7 @@ pub mod channel;
 pub mod chat;
 pub mod chat_bubble;
 pub mod chat_job;
+pub mod chat_meta;
 pub mod chat_view;
 pub mod chip_health;
 pub mod chip_rank;

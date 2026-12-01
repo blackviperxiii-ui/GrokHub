@@ -1581,6 +1581,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "revoke_ai_premium",
+            "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
         }
