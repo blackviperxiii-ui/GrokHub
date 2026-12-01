@@ -1198,7 +1198,47 @@ impl Run<'_, '_> {
                             manifest.action_id,
                             manifest.strategy.label()
                         )));
-                        self.run_allowed(call, &shape, &args_redacted, &id, on_event);
+                        if crate::harness::is_typed_delete_tool(&call.name)
+                            && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
+                        {
+                            match crate::harness::execute_file_snapshot_delete(
+                                &config_dir,
+                                &manifest.action_id,
+                            ) {
+                                Ok(msg) => {
+                                    emit(on_event, call, "completed", &msg, None);
+                                    self.record(
+                                        &shape("allow", None, msg),
+                                        &args_redacted,
+                                        class.as_str(),
+                                        &id,
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = crate::harness::rollback_after_failed_verify(
+                                        &config_dir,
+                                        &manifest.action_id,
+                                    );
+                                    let reason =
+                                        format!("Auto-backup delete failed after snapshot: {err}");
+                                    emit(on_event, call, "failed", &reason, None);
+                                    self.record(
+                                        &shape("deny", None, reason),
+                                        &args_redacted,
+                                        class.as_str(),
+                                        &id,
+                                    );
+                                    let _ = crate::harness::prune_backups(
+                                        &config_dir,
+                                        crate::harness::DEFAULT_BUDGET_BYTES,
+                                        grokhub_core::now_ms(),
+                                    );
+                                    return false;
+                                }
+                            }
+                        } else {
+                            self.run_allowed(call, &shape, &args_redacted, &id, on_event);
+                        }
                         let _ = crate::harness::prune_backups(
                             &config_dir,
                             crate::harness::DEFAULT_BUDGET_BYTES,

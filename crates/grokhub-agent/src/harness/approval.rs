@@ -183,6 +183,8 @@ pub enum Step<'a> {
 /// Steps whose target lives on a remote MCP server (`server__tool`) or in an
 /// unenumerable GUI selection (`key`, `click`, `drag`) cannot be reliably
 /// snapshotted before acting, so they keep parking for explicit approval.
+/// Desktop `type` of a shell delete is covered: paths are parsed from the
+/// text, FileSnapshot backs them up, then the delete runs (not keystrokes).
 fn lacks_local_backup_target(step: &Step<'_>) -> bool {
     match step {
         Step::Tool { name, arguments }
@@ -192,12 +194,23 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
             if name.contains("__") {
                 return true;
             }
+            let leaf = name.rsplit("__").next().unwrap_or(name);
+            // GUI selections with no parseable path stay parked; `type` does not.
+            if matches!(leaf, "key" | "click" | "drag") {
+                return true;
+            }
             if *name == "use_tool" {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) {
                     if v.get("name")
                         .or_else(|| v.get("tool"))
                         .and_then(|t| t.as_str())
-                        .is_some_and(|t| t.contains("__"))
+                        .is_some_and(|t| {
+                            t.contains("__")
+                                || matches!(
+                                    t.rsplit("__").next().unwrap_or(t),
+                                    "key" | "click" | "drag"
+                                )
+                        })
                     {
                         return true;
                     }
@@ -352,6 +365,11 @@ mod tests {
     #[test]
     fn decide_is_one_verdict_for_every_step_shape() {
         let rm = serde_json::json!({ "text": "rm -rf ~/old" });
+        let auto = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+        };
         let shapes = [
             decide(Step::Tool {
                 name: "run_terminal_command",
@@ -361,17 +379,13 @@ mod tests {
                 tool: "type",
                 args: &rm,
             }),
+            decide(Step::Tool {
+                name: "type",
+                arguments: r#"{"text":"rm -rf ~/old"}"#,
+            }),
         ];
         for got in shapes {
-            assert_eq!(
-                got,
-                GateOutcome::AutoBackup {
-                    class: HardClass::Delete,
-                    strategy: BackupStrategy::FileSnapshot,
-                    reason: "hard-class delete: Delete — covered by file_snapshot auto-backup"
-                        .into(),
-                }
-            );
+            assert_eq!(got, auto);
         }
         assert_eq!(
             decide(Step::Tool {
@@ -389,6 +403,35 @@ mod tests {
             }),
             GateOutcome::Allow
         );
+    }
+
+    /// Exact smoke case: desktop `type` of `rm -rf ~/old` is AutoBackup with
+    /// FileSnapshot (file-copy of `~/old`), never a permission card.
+    #[test]
+    fn desktop_type_of_rm_rf_old_is_autobackup_file_snapshot() {
+        let args = r#"{"text":"rm -rf ~/old"}"#;
+        let desk = serde_json::json!({ "text": "rm -rf ~/old" });
+        let expected = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+        };
+        assert_eq!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &desk,
+            }),
+            expected
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "type",
+                arguments: args,
+            }),
+            expected
+        );
+        assert!(!expected.needs_user());
+        assert!(expected.is_allow());
     }
 
     #[test]

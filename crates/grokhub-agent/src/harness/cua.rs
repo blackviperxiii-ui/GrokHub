@@ -854,17 +854,60 @@ impl<C: CuaChild> CuaProxy<C> {
         }) {
             GateOutcome::Allow => {}
             GateOutcome::AutoBackup { class, .. } => {
-                if let Err(err) = crate::harness::prepare_tool_backup(
+                match crate::harness::prepare_tool_backup(
                     dir,
                     None,
                     class,
                     &desk_tool,
                     &desk.to_string(),
                 ) {
-                    return refuse(
-                        &format!("Auto-backup failed before execution: {err}"),
-                        Some((class, false)),
-                    );
+                    Err(err) => {
+                        return refuse(
+                            &format!("Auto-backup failed before execution: {err}"),
+                            Some((class, false)),
+                        );
+                    }
+                    Ok(manifest)
+                        if crate::harness::is_typed_delete_tool(&desk_tool)
+                            && manifest.strategy
+                                == crate::harness::BackupStrategy::FileSnapshot =>
+                    {
+                        match crate::harness::execute_file_snapshot_delete(dir, &manifest.action_id)
+                        {
+                            Ok(msg) => {
+                                let call = DeskCall {
+                                    tool: &desk_tool,
+                                    args: &desk,
+                                    ok: true,
+                                    result: &msg,
+                                    access,
+                                    ui_changed: None,
+                                    parked: None,
+                                };
+                                write_cua_span(dir, &tool, &call);
+                                return json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": msg }],
+                                        "isError": false
+                                    }
+                                })
+                                .to_string();
+                            }
+                            Err(err) => {
+                                let _ = crate::harness::rollback_after_failed_verify(
+                                    dir,
+                                    &manifest.action_id,
+                                );
+                                return refuse(
+                                    &format!("Auto-backup delete failed after snapshot: {err}"),
+                                    Some((class, false)),
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
                 }
             }
             GateOutcome::Refuse { reason } => return refuse(&reason, None),

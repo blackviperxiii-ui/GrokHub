@@ -1602,6 +1602,15 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
             return Some(rule.class);
         }
     }
+    // Desktop/browser typing is classified like path A (typed shell text →
+    // Delete / Send / …) so AutoBackup prepares the same FileSnapshot.
+    if matches!(leaf, "type" | "key" | "click" | "drag") || is_typing_tool(leaf) {
+        let args = serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+        match desk_classify(leaf, &args) {
+            HardHit::Class(class) => return Some(class),
+            HardHit::Floor(_) | HardHit::None => {}
+        }
+    }
     if is_typing_tool(leaf)
         && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|v| credential_field(&v))
     {

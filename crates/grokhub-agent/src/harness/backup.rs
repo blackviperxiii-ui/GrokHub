@@ -503,6 +503,21 @@ fn snapshot_paths_at(
                 for item in &dir_items {
                     total_bytes = total_bytes.saturating_add(item.bytes);
                 }
+                // Keep the requested directory itself so typed-delete execute
+                // (and Undo) can remove/restore the folder, not only its leaves.
+                let root_recorded = dir_items
+                    .iter()
+                    .any(|e| e.is_dir && Path::new(&e.original_path) == path.as_path());
+                if !root_recorded {
+                    entries.push(BackedUpPath {
+                        original_path: path.to_string_lossy().to_string(),
+                        snapshot_rel: rel_name.clone(),
+                        existed: true,
+                        is_dir: true,
+                        sha256: None,
+                        bytes: 0,
+                    });
+                }
                 entries.append(&mut dir_items);
             } else if meta.is_file() {
                 let (orig_hash, orig_bytes) =
@@ -1295,6 +1310,76 @@ fn summarize_tool_action(class: HardClass, tool: &str, arguments: &str) -> Strin
     format!("{}: {tool}", class.label())
 }
 
+/// Whether `tool` is desktop/browser typing whose text may be a shell delete.
+pub fn is_typed_delete_tool(tool: &str) -> bool {
+    let leaf = tool.rsplit("__").next().unwrap_or(tool);
+    leaf == "type"
+        || [
+            "type_text",
+            "fill",
+            "input",
+            "enter_text",
+            "set_value",
+            "send_keys",
+            "keyboard",
+        ]
+        .iter()
+        .any(|w| leaf.contains(w))
+}
+
+/// After a verified FileSnapshot backup for Delete, remove the backed-up
+/// targets from disk and verify they are gone. Used when AutoBackup covers a
+/// typed shell delete (`type` of `rm -rf …`): keystrokes alone do not delete,
+/// so the harness executes the remove itself and leaves Undo in Settings.
+pub fn execute_file_snapshot_delete(config_dir: &Path, action_id: &str) -> Result<String, String> {
+    let manifest = load_backup(config_dir, action_id)?;
+    if manifest.strategy != BackupStrategy::FileSnapshot {
+        return Err(format!(
+            "backup `{action_id}` strategy is {}, not file_snapshot",
+            manifest.strategy.as_str()
+        ));
+    }
+    // Unique top-level originals: skip children whose parent is also listed.
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for entry in &manifest.entries {
+        let p = PathBuf::from(&entry.original_path);
+        if roots.iter().any(|r| p.starts_with(r)) {
+            continue;
+        }
+        roots.retain(|r| !r.starts_with(&p));
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    let mut removed = 0usize;
+    for path in &roots {
+        if !path.exists() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {} before delete: {e}", path.display()))?;
+        if meta.is_dir() {
+            fs::remove_dir_all(path).map_err(|e| format!("remove dir {}: {e}", path.display()))?;
+        } else {
+            fs::remove_file(path).map_err(|e| format!("remove file {}: {e}", path.display()))?;
+        }
+        removed += 1;
+    }
+    for path in &roots {
+        if path.exists() {
+            return Err(format!(
+                "verify failed: {} still exists after auto-backup delete",
+                path.display()
+            ));
+        }
+    }
+    Ok(format!(
+        "deleted {removed} path{} behind auto-backup {action_id} ({})",
+        if removed == 1 { "" } else { "s" },
+        manifest.summary
+    ))
+}
+
 /// Runs Backup -> Act -> Verify with automatic rollback if verification fails.
 /// If creating or verifying the pre-action backup fails, `act` is never called.
 pub fn run_with_backup<T, F, V>(
@@ -1646,6 +1731,63 @@ fn dir_size_bytes(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::harness::{decide, test_dir, GateOutcome, Step};
+
+    #[test]
+    fn typed_rm_rf_old_autobackup_file_copy_then_delete_and_undo() {
+        let cfg = test_dir("typed-rm-rf-old");
+        let home = cfg.join("home");
+        let old = home.join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("note.txt"), b"smoke old folder").unwrap();
+        let prev_home = std::env::var_os("HOME");
+        // SAFETY: test-only HOME override for ~/old resolution; restored below.
+        unsafe { std::env::set_var("HOME", &home) };
+
+        let args = r#"{"text":"rm -rf ~/old"}"#;
+        assert_eq!(
+            decide(Step::Tool {
+                name: "type",
+                arguments: args,
+            }),
+            GateOutcome::AutoBackup {
+                class: HardClass::Delete,
+                strategy: BackupStrategy::FileSnapshot,
+                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+            }
+        );
+        let manifest = prepare_tool_backup(&cfg, None, HardClass::Delete, "type", args).unwrap();
+        assert_eq!(manifest.strategy, BackupStrategy::FileSnapshot);
+        assert!(manifest.verified);
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .any(|e| e.is_dir && Path::new(&e.original_path) == old.as_path() && e.existed),
+            "FileSnapshot must record the ~/old directory root: {:?}",
+            manifest
+                .entries
+                .iter()
+                .map(|e| (&e.original_path, e.is_dir, e.existed))
+                .collect::<Vec<_>>()
+        );
+
+        let msg = execute_file_snapshot_delete(&cfg, &manifest.action_id).unwrap();
+        assert!(msg.contains("deleted 1 path"), "{msg}");
+        assert!(
+            !old.exists(),
+            "folder must be gone after AutoBackup execute"
+        );
+
+        let undone = undo_backup(&cfg, &manifest.action_id, UndoAsk::from_click()).unwrap();
+        assert!(undone.restored_paths >= 1);
+        assert_eq!(fs::read(old.join("note.txt")).unwrap(), b"smoke old folder");
+
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&cfg);
+    }
 
     #[test]
     fn covered_hard_class_returns_auto_backup_without_parking() {

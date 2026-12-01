@@ -106,14 +106,14 @@ pub use backend::{
     CU_TRACE,
 };
 pub use backup::{
-    backup_strategy, backup_strategy_for, backups_root, extract_action_targets,
-    extract_registry_key, extract_service_name, is_auto_backup_covered,
-    is_raw_block_or_boot_command, list_backups, load_backup, parse_sc_qc_start_type,
-    prepare_tool_backup, prune_backups, rollback_after_failed_verify, run_with_backup,
-    snapshot_drivers, snapshot_git_ref, snapshot_paths, snapshot_registry, snapshot_restore_point,
-    snapshot_service, undo_backup, BackedUpPath, BackupManifest, BackupStrategy, DriverBackup,
-    GitBackup, RegistryBackup, RestorePointBackup, ServiceBackup, UndoBackupResult,
-    DEFAULT_BUDGET_BYTES, RETENTION_DAYS, UNCOVERABLE_CLASSES,
+    backup_strategy, backup_strategy_for, backups_root, execute_file_snapshot_delete,
+    extract_action_targets, extract_registry_key, extract_service_name, is_auto_backup_covered,
+    is_raw_block_or_boot_command, is_typed_delete_tool, list_backups, load_backup,
+    parse_sc_qc_start_type, prepare_tool_backup, prune_backups, rollback_after_failed_verify,
+    run_with_backup, snapshot_drivers, snapshot_git_ref, snapshot_paths, snapshot_registry,
+    snapshot_restore_point, snapshot_service, undo_backup, BackedUpPath, BackupManifest,
+    BackupStrategy, DriverBackup, GitBackup, RegistryBackup, RestorePointBackup, ServiceBackup,
+    UndoBackupResult, DEFAULT_BUDGET_BYTES, RETENTION_DAYS, UNCOVERABLE_CLASSES,
 };
 pub use brain_tune::{
     apply_brain_tweak, brain_ask, propose, user_version, BrainAsk, PlaybookTarget, PolicyTarget,

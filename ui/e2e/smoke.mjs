@@ -27,7 +27,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect as tlsConnect } from "node:tls";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -174,14 +174,13 @@ function mockReply(callNumber, body) {
     }
     return textReply(AGENT_REPLY);
   }
-  // A supervised desktop session: its first step types a delete (the card
-  // waits), the next says it is waiting. Checked before the desktop prompt,
-  // whose turn the chat carries as history.
+  // Supervised desktop session: types a delete that AutoBackup runs (no card).
   if (body.includes(EP_PROMPT)) {
     const asks = mockSeen.filter((c) => c.path === "/v1/responses" && c.body.includes(EP_PROMPT)).length;
     if (asks <= 1) return toolCall("smoke-ep", "type", { text: EP_TEXT });
     return textReply(EP_REPLY);
   }
+  // Desktop Always: type a delete; AutoBackup snapshots + removes ~/old, no card.
   if (body.includes(DESK_PROMPT)) {
     if (!body.includes("smoke-desk")) return toolCall("smoke-desk", "type", { text: DESK_TEXT });
     return textReply(DESK_REPLY);
@@ -381,10 +380,11 @@ const PLAN_TEXT = "1. Read the smoke notes. 2. Merge the duplicates.";
 const PLAN_REPLY = "Plan approved, ready to tidy";
 const DESK_PROMPT = "clear out the old folder from the terminal";
 const DESK_TEXT = "rm -rf ~/old";
-const DESK_REPLY = "Left the old folder alone";
+const DESK_REPLY = "Cleared the old folder";
 const EP_PROMPT = "tidy the old folder as a watched session";
 const EP_TEXT = "rm -rf ~/old";
-const EP_REPLY = "Waiting for your OK on the delete";
+const EP_REPLY = "Cleared the old folder in the session";
+const OLD_FOLDER = join(homedir(), "old");
 const WEB_PROMPT = "hello from the browser smoke test";
 const TEAM_NAME = "Smoke researcher";
 const TEAM_ID = "smoke-researcher";
@@ -2373,9 +2373,8 @@ function offeredTools(body) {
 }
 
 // Computer-use: desktop tools are off until Settings turns them on. With the
-// switch on and approvals at Always, the model types a delete into the
-// desktop: the card must wait with nothing typed and no further model call,
-// and Deny must reach the model as a refusal.
+// switch on and approvals at Always, the model types a delete: AutoBackup
+// FileSnapshots ~/old, removes it, and no permission card appears.
 async function desktop(s, config) {
   const offered = (call) => offeredTools(call.body);
   const before = mockSeen.find((c) => c.path === "/v1/responses");
@@ -2410,51 +2409,69 @@ async function desktop(s, config) {
   });
   console.log("desktop control on, approvals at Always");
 
+  mkdirSync(OLD_FOLDER, { recursive: true });
+  writeFileSync(join(OLD_FOLDER, "note.txt"), "smoke old folder");
+  if (!existsSync(join(OLD_FOLDER, "note.txt"))) {
+    throw new Error(`failed to seed ${OLD_FOLDER}`);
+  }
+
   await tab(s, "Chat");
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, DESK_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  const card = await waitFor("the desktop permission card", async () => {
-    const cards = await wd("POST", `${s}/elements`, {
-      using: "css selector",
-      value: ".card.permission",
-    });
-    for (const el of cards) {
-      const t = await wd("GET", `${s}/element/${el[ELEMENT]}/text`);
-      if (t.includes(DESK_TEXT)) return { el: el[ELEMENT], text: t };
-    }
-    return null;
-  });
-  await shot(s, "desktop-card");
-  console.log(`desktop card shown: ${JSON.stringify(card.text.split("\n").slice(0, 2).join(" "))}`);
   const deskCalls = () => mockSeen.filter((c) => c.body.includes(DESK_PROMPT));
+  await waitFor("the desktop type tool to run", () => deskCalls().length >= 1);
   if (!offered(deskCalls()[0]).includes("type")) throw new Error("desktop tools were not offered");
-  await sleep(1500);
-  if (deskCalls().length !== 1) {
-    throw new Error(`the turn went on without an OK: ${deskCalls().length} model calls`);
-  }
-  console.log("nothing typed while the card waited, in Always mode");
-
-  const deny = await wd("POST", `${s}/element/${card.el}/element`, {
-    using: "xpath",
-    value: ".//button[normalize-space()='Deny']",
-  });
-  await wd("POST", `${s}/element/${deny[ELEMENT]}/click`, {});
-  await waitFor("the reply after Deny", () => deskCalls().length === 2);
-  const refused = deskCalls()[1].body;
-  if (!refused.includes("User rejected the execution for tool `type`")) {
-    throw new Error("Deny never reached the model as a refusal");
-  }
-  console.log("Deny reached the model as a refusal");
   await turnOver(s, DESK_REPLY);
-  console.log(`the turn ended on ${JSON.stringify(DESK_REPLY)}`);
+  await shot(s, "desktop-autobackup");
+
+  const cards = await wd("POST", `${s}/elements`, {
+    using: "css selector",
+    value: ".card.permission",
+  });
+  for (const el of cards) {
+    const t = await wd("GET", `${s}/element/${el[ELEMENT]}/text`);
+    if (t.includes(DESK_TEXT)) {
+      throw new Error(`permission card still shown for typed delete: ${JSON.stringify(t)}`);
+    }
+  }
+  if (existsSync(OLD_FOLDER)) {
+    throw new Error(`AutoBackup did not remove ${OLD_FOLDER}`);
+  }
+  const backupRoot = join(config, "backups");
+  const backupIds = existsSync(backupRoot)
+    ? readdirSync(backupRoot).filter((name) => existsSync(join(backupRoot, name, "manifest.json")))
+    : [];
+  if (backupIds.length === 0) {
+    throw new Error(`no AutoBackup entry under ${backupRoot}`);
+  }
+  let coveredOld = false;
+  for (const id of backupIds) {
+    const manifest = JSON.parse(readFileSync(join(backupRoot, id, "manifest.json"), "utf8"));
+    const blob = JSON.stringify(manifest);
+    if (
+      manifest.strategy === "file_snapshot" &&
+      (blob.includes(OLD_FOLDER) || blob.includes("~/old") || blob.includes("/old"))
+    ) {
+      coveredOld = true;
+      break;
+    }
+  }
+  if (!coveredOld) {
+    throw new Error(`no file_snapshot AutoBackup covered ${OLD_FOLDER}: ${backupIds.join(",")}`);
+  }
+  console.log(
+    `desktop AutoBackup ran type delete: folder gone, ${backupIds.length} backup(s), reply ${JSON.stringify(DESK_REPLY)}`,
+  );
 }
 
 // A supervised desktop session: with desktop control on, the switch arms the
-// chat, the mocked model types a delete, and the session panel shows the card
-// waiting for an OK in every approvals mode (Always is still on). Deny writes
-// the answer the session reads, and Stop ends the session with nothing run.
+// chat, the mocked model types a delete, AutoBackup removes ~/old with no
+// park card, then Stop ends the session.
 async function episode(s, config) {
+  mkdirSync(OLD_FOLDER, { recursive: true });
+  writeFileSync(join(OLD_FOLDER, "session-note.txt"), "episode old folder");
+
   await tab(s, "Chat");
   await clickStill(s, await find(s, ".episode-arm input"), "the session switch");
   await waitFor("the switch to read on", async () => {
@@ -2465,24 +2482,19 @@ async function episode(s, config) {
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, EP_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  await waitFor("the session's waiting card", async () => {
-    const [el] = await wd("POST", `${s}/elements`, { using: "css selector", value: ".episode .episode-park" });
-    return el ? wd("GET", `${s}/element/${el[ELEMENT]}/text`) : null;
-  });
   await turnOver(s, EP_REPLY);
-  await shot(s, "episode-card");
-  console.log("session card waits for an OK, in Always mode");
-  const parkDir = join(config, "harness", "park");
-  const deny = await wd("POST", `${s}/element`, {
-    using: "xpath",
-    value: "//section[contains(@class,'episode')]//div[contains(@class,'episode-park')]//button[normalize-space()='Deny']",
+  await shot(s, "episode-autobackup");
+  if (existsSync(OLD_FOLDER)) {
+    throw new Error(`session AutoBackup did not remove ${OLD_FOLDER}`);
+  }
+  const parks = await wd("POST", `${s}/elements`, {
+    using: "css selector",
+    value: ".episode .episode-park",
   });
-  await clickStill(s, deny[ELEMENT], "the session's Deny");
-  await waitFor("the deny answer file", () =>
-    existsSync(parkDir) &&
-    readdirSync(parkDir).some((f) => f.endsWith(".answer") && readFileSync(join(parkDir, f), "utf8").trim() === "deny"),
-  );
-  console.log("Deny wrote the answer the session reads");
+  if (parks.length > 0) {
+    throw new Error("session still showed a park card for an AutoBackup delete");
+  }
+  console.log("session AutoBackup cleared the old folder with no park card");
   const stop = await wd("POST", `${s}/element`, {
     using: "xpath",
     value: "//section[contains(@class,'episode')]//button[normalize-space()='Stop']",
