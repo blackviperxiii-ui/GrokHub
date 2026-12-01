@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { call as invoke } from "./transport";
 
 /** Settings → Your PC → PC helpers, files, system and printers
  * (src-tauri/src/pc_files.rs and pc_files_run.rs). */

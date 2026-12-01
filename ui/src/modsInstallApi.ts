@@ -1,8 +1,7 @@
 // Mods 2 of 2 (src-tauri/src/mods_install.rs): a mod's files, the install
 // sheet, uninstall and updates. Desktop only.
-import type { UnlistenFn } from "@tauri-apps/api/event";
 import type { ModRow } from "./api";
-import { call, inShell, subscribe } from "./transport";
+import { call, inShell, subscribe, type UnlistenFn } from "./transport";
 
 /** Progress lines for the one install at a time. */
 export const MODS_JOB_EVENT = "mods://job";
