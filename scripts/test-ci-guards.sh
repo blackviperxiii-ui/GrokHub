@@ -158,6 +158,33 @@ printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
 commit_pr
 run_guard pass "quoted multi-word echo in a test file passes"
 
+# ---- 24-sync-commands: unlisted sync command fails, reasoned/async pass --
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn new_sync() {}\n' >"$W/src-tauri/src/cmd.rs"
+commit_pr
+run_guard fail "unlisted sync tauri command fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn bad_entry() {}\n' >"$W/src-tauri/src/cmd.rs"
+printf 'src-tauri/src/cmd.rs:bad_entry\n' >>"$W/scripts/ci-guards.d/baselines/24-sync-commands.txt"
+commit_pr
+run_guard fail "allowlisted sync tauri command without reason fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn listed_sync() {}\n' >"$W/src-tauri/src/cmd.rs"
+printf 'src-tauri/src/cmd.rs:listed_sync # in-memory: test\n' >>"$W/scripts/ci-guards.d/baselines/24-sync-commands.txt"
+commit_pr
+run_guard pass "allowlisted sync tauri command with reason passes"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nasync fn ok_async() {}\n' >"$W/src-tauri/src/cmd.rs"
+commit_pr
+run_guard pass "new async tauri command passes without allowlist"
+
 run_guard fail "git grep error fails" grep
 run_guard fail "git diff error fails" diff
 # Only the case-clash guard runs exactly `git ls-files -z`.
