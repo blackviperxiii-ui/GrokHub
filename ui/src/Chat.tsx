@@ -1304,6 +1304,14 @@ function atLogEnd(log: HTMLElement): boolean {
   return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
 }
 
+/** Snap the conversation log and end marker to the real bottom edge. */
+export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | null): void {
+  if (log) {
+    log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
+  }
+  endEl?.scrollIntoView?.({ block: "end" });
+}
+
 /** `prefill`: text another page put in the box (Pulse's Run, Journal's To
  * mission). A new `n` replaces the draft; nothing is sent until the person
  * sends it. With `conversationId` the chat moves to that conversation first,
@@ -2015,24 +2023,87 @@ export function Chat({
     if (seek > 0) centreMatch();
   }, [seek]);
 
-  // The log follows new rows to the end. Folding a thought adds nothing at
-  // the end, so the view stays on it; while find is open the log stays put,
-  // and closing find leaves the view on the match.
+  // The log follows new rows and late layout changes to the real bottom edge
+  // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
+  // thought or finding in chat keeps the view where the person left it.
   const scrolledFor = useRef<Item[]>([]);
-  // Whether the log was at its end when last looked at.
   const logAtEnd = useRef(true);
-  const followEnd = useEffectEvent((before: Item[]) => {
-    if (!findOpen && !(items.length > 0 && onlyFoldsChanged(before, items))) {
-      endRef.current?.scrollIntoView?.({ block: "end" });
-    }
-    // New rows below a view that stayed put leave it short of the end.
-    if (logRef.current) logAtEnd.current = atLogEnd(logRef.current);
+  const snapping = useRef(false);
+  const skipNextResize = useRef(false);
+  const snapToEnd = useEffectEvent(() => {
+    snapping.current = true;
+    scrollLogToBottom(logRef.current, endRef.current);
+    snapping.current = false;
   });
-  useEffect(() => {
+  useLayoutEffect(() => {
+    logAtEnd.current = true;
+    skipNextResize.current = false;
+    if (!findOpen) snapToEnd();
+  }, [conversationId]);
+  const followEnd = useEffectEvent((before: Item[]) => {
+    if (findOpen) return;
+    if (items.length > 0 && onlyFoldsChanged(before, items)) {
+      skipNextResize.current = true;
+      return;
+    }
+    skipNextResize.current = false;
+    if (logAtEnd.current) snapToEnd();
+  });
+  useLayoutEffect(() => {
     const before = scrolledFor.current;
     scrolledFor.current = items;
     followEnd(before);
   }, [items]);
+  const wasActive = useRef(active);
+  useLayoutEffect(() => {
+    const resumed = !wasActive.current && active;
+    wasActive.current = active;
+    if (!resumed || findOpen || !logAtEnd.current) return;
+    snapToEnd();
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (!findOpen && logAtEnd.current) snapToEnd();
+          })
+        : 0;
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
+  }, [active]);
+  useEffect(() => {
+    const log = logRef.current;
+    if (!log || !active) return;
+    const onLateLayout = () => {
+      if (skipNextResize.current) {
+        skipNextResize.current = false;
+        return;
+      }
+      if (!findOpen && logAtEnd.current) snapToEnd();
+    };
+    log.addEventListener("load", onLateLayout, true);
+    if (typeof ResizeObserver === "undefined") {
+      return () => log.removeEventListener("load", onLateLayout, true);
+    }
+    const ro = new ResizeObserver(() => onLateLayout());
+    ro.observe(log);
+    for (const child of Array.from(log.children)) ro.observe(child);
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver((records) => {
+            for (const rec of records) {
+              for (const node of Array.from(rec.addedNodes)) {
+                if (node instanceof Element) ro.observe(node);
+              }
+            }
+          })
+        : null;
+    mo?.observe(log, { childList: true });
+    return () => {
+      log.removeEventListener("load", onLateLayout, true);
+      mo?.disconnect();
+      ro.disconnect();
+    };
+  }, [active, conversationId]);
   // Voice mode's caption above the composer grows as they talk and makes
   // the log shorter: a log that was at its end stays there. With find open
   // a match that was in view stays in view instead; one they scrolled away
@@ -2046,7 +2117,7 @@ export function Chat({
       const row = log && findRow(log, current);
       if (row && log && wasInView(row, log, shrunk)) row.scrollIntoView?.({ block: "nearest" });
     } else if (logAtEnd.current) {
-      endRef.current?.scrollIntoView?.({ block: "end" });
+      snapToEnd();
     }
   });
   // What shows: a caption appears and goes with listening, too.
@@ -2980,7 +3051,9 @@ export function Chat({
         aria-live="polite"
         tabIndex={0}
         onScroll={(e) => {
-          logAtEnd.current = atLogEnd(e.currentTarget);
+          const el = e.currentTarget;
+          if (snapping.current || el.clientHeight === 0) return;
+          logAtEnd.current = atLogEnd(el);
         }}
       >
         {items.length === 0 && !busy && settings && !settings.hasApiKey && !settings.signedIn ? (
