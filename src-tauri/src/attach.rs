@@ -764,7 +764,7 @@ mod tests {
     fn stage_base64_off_main_keeps_caller_thread_unblocked() {
         let config = temp_dir("b64-off-main");
         let trays = Trays::default();
-        let raw = vec![b'x'; (TEXT_FILE_CAP as usize).saturating_sub(64)];
+        let raw = vec![b'x'; TEXT_FILE_CAP.saturating_sub(64)];
         let payload = base64::engine::general_purpose::STANDARD.encode(&raw);
 
         // Baseline: synchronous execution on caller thread.
