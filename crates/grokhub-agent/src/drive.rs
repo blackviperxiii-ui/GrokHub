@@ -374,6 +374,7 @@ mod tests {
             id: id.into(),
             content: format!("check {id}"),
             status: status.into(),
+            ..TodoItem::default()
         }
     }
 
@@ -416,6 +417,7 @@ mod tests {
             id: "old".into(),
             content: "firewall".into(),
             status: "completed".into(),
+            ..TodoItem::default()
         };
         assert_eq!(
             Drive::new(&[item("old", "completed")]).check(&[reused], 0),

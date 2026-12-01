@@ -86,6 +86,10 @@ pub struct Todo {
     pub id: String,
     pub content: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// The helper the task was handed to, by its task id (`s3`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -510,6 +514,8 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
                 id: todo.id,
                 content: todo.content,
                 status: todo.status,
+                how: todo.how,
+                source: todo.source,
             }
         })
         .collect();

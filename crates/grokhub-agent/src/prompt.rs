@@ -696,7 +696,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
-- For a task with several parts, track it with todo_write and mark an item done only when a tool result shows it.
+- For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.

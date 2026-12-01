@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use grokhub_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, ToolCard};
+use grokhub_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, TodoWire, ToolCard};
 
 use crate::gate::{Gate, PermitWait};
 use crate::tools::DesktopOps;
@@ -1159,6 +1159,18 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
         LoopEvent::Meter { .. } | LoopEvent::Compact { .. } => return None,
         LoopEvent::Task { id, title, done } => AcpEvent::Task { id, title, done },
         LoopEvent::Plan(text) => AcpEvent::Plan(text),
+        LoopEvent::Todos(items) => AcpEvent::Todos(
+            items
+                .into_iter()
+                .map(|t| TodoWire {
+                    id: t.id,
+                    content: t.content,
+                    status: t.status,
+                    how: t.how,
+                    source: t.source,
+                })
+                .collect(),
+        ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
