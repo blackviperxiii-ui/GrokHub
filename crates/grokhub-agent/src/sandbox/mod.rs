@@ -9,8 +9,8 @@
 //! A command runs outside the sandbox only when it really needs the whole
 //! machine: the whole command is one privilege raise (`sudo`, `pkexec`,
 //! `doas`, `su`, `run0`, which no-new-privileges would break; the OS
-//! password dialog still asks), or the gate classed it hard (the user
-//! approved it on a hard card), which includes a call that sets
+//! password dialog still asks), or the gate classed it hard with no rail
+//! (the user approved it on a hard card), which includes a call that sets
 //! `outside_sandbox`. A raise inside a longer command (`cd x && sudo y`),
 //! with something set or wrapped around it (`PATH=… sudo`, `env sudo`,
 //! `exec -a sudo …`), or from a path that is not a system bin folder
@@ -545,17 +545,19 @@ fn masked_clause(network_guard: bool) -> String {
 }
 
 /// Whether this call runs on the whole machine: the whole command raises
-/// privileges, or the gate classed it hard (so the user approved it on a
-/// card).
+/// privileges, or the gate classed it hard and it has no rail (so the user
+/// approved it on a card). A hard step its rail let run had no card, so it
+/// stays in the sandbox.
 pub fn runs_outside(tool: &str, args: &Value) -> bool {
     let command = args.get("command").and_then(Value::as_str).unwrap_or("");
     if raises_privileges(command) {
         return true;
     }
+    let arguments = args.to_string();
     matches!(
-        crate::harness::classify(tool, &args.to_string()),
+        crate::harness::classify(tool, &arguments),
         crate::harness::HardHit::Class(_)
-    )
+    ) && !crate::harness::runs_on_rail(tool, &arguments)
 }
 
 /// Heads that raise privileges; no-new-privileges would make them fail.

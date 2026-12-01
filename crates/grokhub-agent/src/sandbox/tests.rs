@@ -337,6 +337,15 @@ fn only_privileges_or_a_hard_card_run_on_the_whole_machine() {
         "the flag is a hard card"
     );
     assert!(!call(json!({"command": "ls", "outside_sandbox": false})));
+    // A hard step its rail lets run had no card, so it stays in the sandbox.
+    assert!(!call(json!({"command": "git push origin claude/fix"})));
+    assert!(!call(
+        json!({"command": "secret-tool lookup service nextdns"})
+    ));
+    assert!(
+        call(json!({"command": "git push origin main"})),
+        "refused: never runs"
+    );
     assert!(runs_outside(
         "monitor",
         &json!({"command": "sudo dmesg -w"})

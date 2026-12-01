@@ -54,6 +54,18 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
     }
 }
 
+/// A hard step its rail lets run. No person said yes to it, so it stays in
+/// the sandbox ([`crate::sandbox::runs_outside`]).
+pub fn runs_on_rail(name: &str, arguments: &str) -> bool {
+    match classify(name, arguments) {
+        HardHit::Class(class) => matches!(
+            check(class, Subject::Tool { name, arguments }),
+            Some(Ok(()))
+        ),
+        _ => false,
+    }
+}
+
 const PROTECTED: &[&str] = &["main", "master"];
 
 const UNREAD: &str = "part of this command can't be read, so where it ships can't be checked";
