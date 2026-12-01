@@ -414,6 +414,65 @@ pub fn seed_session_from_workflow(
     items
 }
 
+/// Seed todo items from a workboard card's steps, promoting the first pending step to
+/// `in_progress` if no step is already marked `Doing`.
+pub fn seed_from_card(card: &grokhub_core::BoardCard) -> Vec<TodoItem> {
+    use grokhub_core::StepStatus;
+    let mut items: Vec<TodoItem> = card
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let status = match step.status {
+                StepStatus::Planned => "pending",
+                StepStatus::Doing => "in_progress",
+                StepStatus::Done => "completed",
+                StepStatus::Skipped | StepStatus::Failed => "cancelled",
+            };
+            let how = if !step.done_when.trim().is_empty() {
+                Some(step.done_when.trim().to_string())
+            } else if !step.how.trim().is_empty() {
+                Some(step.how.trim().to_string())
+            } else {
+                None
+            };
+            TodoItem {
+                id: format!("card-{}", i + 1),
+                content: step.text.clone(),
+                status: status.to_string(),
+                how,
+                source: Some(format!("card:{}", card.id)),
+            }
+        })
+        .collect();
+    if !items.iter().any(|t| t.status == "in_progress") {
+        if let Some(first) = items.iter_mut().find(|t| t.status == "pending") {
+            first.status = "in_progress".to_string();
+        }
+    }
+    items
+}
+
+/// Seed `session`'s todo list from `card.steps` when the session currently has no todos.
+/// Existing session todos are preserved untouched.
+pub fn seed_session_from_card(session: &str, card: &grokhub_core::BoardCard) -> Vec<TodoItem> {
+    if session.is_empty() || card.steps.is_empty() {
+        return Vec::new();
+    }
+    let existing = todos_for(session);
+    if !existing.is_empty() {
+        return existing;
+    }
+    let items = seed_from_card(card);
+    todo_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(session.to_string(), items.clone());
+    persist_todos(session, &items);
+    crate::tasks::mark_changed(session);
+    items
+}
+
 fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
     let Some(rows) = value.get("todos").and_then(|todos| todos.as_array()) else {
         return Err("todos must be an array".into());
@@ -1821,6 +1880,39 @@ mod tests {
             .all(|t| t.source.as_deref() == Some(template.id.as_str())));
         assert_eq!(emitted, seeded);
         assert_eq!(todos_for("s1-wf-session"), seeded);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn seed_session_from_card_populates_todos_with_one_in_progress_and_preserves_existing() {
+        let cfg = scratch("s2-card-seed-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let mut card = grokhub_core::BoardCard::new("Card Title", "", "");
+        card.id = "card-seed-1".into();
+        let mut s1 = grokhub_core::WorkStep::new("Step A", grokhub_core::StepStatus::Planned);
+        s1.done_when = "Check A passes".into();
+        let s2 = grokhub_core::WorkStep::new("Step B", grokhub_core::StepStatus::Planned);
+        card.steps = vec![s1, s2];
+
+        let session = "s2-card-seed-session";
+        let seeded = seed_session_from_card(session, &card);
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(seeded[0].content, "Step A");
+        assert_eq!(seeded[0].status, "in_progress");
+        assert_eq!(seeded[0].how.as_deref(), Some("Check A passes"));
+        assert_eq!(seeded[0].source.as_deref(), Some("card:card-seed-1"));
+        assert_eq!(seeded[1].status, "pending");
+        assert_eq!(todos_for(session), seeded);
+
+        // Calling again never clobbers existing session todos.
+        let mut other = grokhub_core::BoardCard::new("Other", "", "");
+        other.id = "card-other".into();
+        other.steps = vec![grokhub_core::WorkStep::new(
+            "Different step",
+            grokhub_core::StepStatus::Planned,
+        )];
+        let preserved = seed_session_from_card(session, &other);
+        assert_eq!(preserved, seeded);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 }
