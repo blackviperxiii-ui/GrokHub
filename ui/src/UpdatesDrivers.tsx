@@ -8,6 +8,7 @@ import {
   type UpdateOffer,
   type UpdatesPage,
 } from "./api";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 /** Offers that change what's installed: the page reads again after them. */
@@ -59,7 +60,7 @@ export function UpdatesDrivers() {
   }
 
   return (
-    <section className="updates-page" aria-label="Updates & Drivers">
+    <PageShell className="updates-page" aria-label="Updates & Drivers">
       <PageHead title="Updates & Drivers" />
       <div className="card">
         <div className="card-title">{page?.headline ?? "Checking what's waiting…"}</div>
@@ -98,6 +99,6 @@ export function UpdatesDrivers() {
         </div>
       ))}
       <StatusLine note={note} />
-    </section>
+    </PageShell>
   );
 }

@@ -14,8 +14,10 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
+import { ConnectorKey } from "./ConnectorKey";
 import { Github } from "./Github";
 import { Hooks } from "./Hooks";
+import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 export const DISCONNECT_DETAIL =
@@ -26,6 +28,8 @@ export const CONNECTORS_EMPTY = "No connectors yet. Add one from the catalog or 
 export const REMOTE_EMPTY = `No connectors yet. Add them in ${PRODUCT_NAME} on your computer.`;
 
 export const SIGN_IN_NOTE = "Needs a sign-in.";
+
+export const TOKEN_NOTE = "Needs a token. This server takes a pasted token, not a browser sign-in.";
 
 export const REMOTE_NOTE = `Add, sign in and switch connectors in ${PRODUCT_NAME} on your computer.`;
 
@@ -86,8 +90,29 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
     }
   }
 
+  async function signIn(name: string) {
+    setBusy(name);
+    setAsking(null);
+    try {
+      const changed = await signInConnector(name);
+      setRows(changed.rows);
+      const mine = changed.rows.find((row) => row.name === name);
+      if (mine?.status === "error") fail(mine.error || changed.status);
+      else ok(changed.status);
+    } catch (err) {
+      fail(err);
+      try {
+        setRows(await checkConnectors());
+      } catch {
+        // The status line already names the failure.
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
-    <section className="connectors" aria-label={PAGE_TITLE}>
+    <PageShell className="connectors" aria-label={PAGE_TITLE}>
       <PageHead title={PAGE_TITLE} />
       <div className="card-buttons">
         <button type="button" disabled={busy !== null || !rows?.length} onClick={() => void check()}>
@@ -143,6 +168,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
             <div className="card-detail-line">{row.detail}</div>
             {row.account && <div className="card-status">{row.account}</div>}
             {row.needsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
+            {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
             {row.error && <div className="card-health">{row.error}</div>}
             {!remote && row.toolRows.length > 0 && (
               <ul className="connector-tools" aria-label={`${row.name} tools`}>
@@ -165,6 +191,20 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                   </li>
                 ))}
               </ul>
+            )}
+            {!remote && row.keyHint !== null && asking !== row.name && (
+              <ConnectorKey
+                server={row.name}
+                label={`${row.name} token`}
+                hint={row.keyHint || "Token"}
+                saveLabel="Save token"
+                disabled={busy !== null}
+                onChanged={(changed) => {
+                  setRows(changed.rows);
+                  ok(changed.status);
+                }}
+                onError={fail}
+              />
             )}
             {asking === row.name ? (
               <ConfirmRow
@@ -190,7 +230,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() => void act(row.name, () => signInConnector(row.name))}
+                    onClick={() => void signIn(row.name)}
                   >
                     {busy === row.name ? "Waiting for the browser…" : "Sign in"}
                   </button>
@@ -223,6 +263,6 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       {!remote && <Github />}
       {!remote && <Channels />}
       {!remote && <Hooks />}
-    </section>
+    </PageShell>
   );
 }

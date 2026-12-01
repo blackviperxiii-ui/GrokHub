@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use grokhub_core::{
-    append_speech, end_meeting, follow_notes, search_transcripts, set_join_consent,
-    set_record_consent, start_meeting, talk, Meeting, MeetingStatus, MeetingsStore, TranscriptHit,
+    append_speech, end_meeting, extract_action_items, follow_notes, search_transcripts,
+    set_join_consent, set_record_consent, set_redact_pii, start_meeting, talk, Meeting,
+    MeetingStatus, MeetingsStore, TranscriptHit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +30,7 @@ fn path(config_dir: &Path) -> PathBuf {
 pub struct ConsentView {
     pub join: bool,
     pub record: bool,
+    pub redact_pii: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -51,6 +53,16 @@ pub struct MeetingView {
     pub ended_ms: Option<u64>,
     pub live_notes: String,
     pub transcript: Vec<LineView>,
+    pub action_items: Vec<ActionItemView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionItemView {
+    pub owner: String,
+    pub action: String,
+    pub due: String,
+    pub source_quote: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -84,6 +96,7 @@ pub struct Page {
 pub enum Act {
     SetJoin { on: bool },
     SetRecord { on: bool },
+    SetRedactPii { on: bool },
     Start { title: String },
     FollowNotes { notes: String },
     Talk { text: String },
@@ -111,6 +124,15 @@ fn meeting_view(m: &Meeting) -> MeetingView {
         ended_ms: m.ended_ms,
         live_notes: m.live_notes.clone(),
         transcript: m.transcript.iter().map(line_view).collect(),
+        action_items: extract_action_items(&m.transcript)
+            .into_iter()
+            .map(|item| ActionItemView {
+                owner: item.owner,
+                action: item.action,
+                due: item.due,
+                source_quote: item.source_quote,
+            })
+            .collect(),
     }
 }
 
@@ -146,6 +168,7 @@ fn page_of(store: &MeetingsStore, query: &str) -> Page {
         consent: ConsentView {
             join: store.consent.join,
             record: store.consent.record,
+            redact_pii: store.consent.redact_pii,
         },
         live,
         past,
@@ -178,6 +201,13 @@ fn save(config_dir: &Path, store: &MeetingsStore) -> Result<(), String> {
     std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
 }
 
+/// The Meetings switch Redact PII in transcripts. Off when there is no store
+/// yet; a store that cannot be read counts as on.
+pub fn redact_on(config_dir: &Path) -> bool {
+    let _g = store();
+    load_unlocked(config_dir).map_or(true, |data| data.consent.redact_pii)
+}
+
 /// Load the Meetings page. `query` is the current search box (may be blank).
 pub fn load(config_dir: &Path, query: &str) -> Result<Page, String> {
     let _g = store();
@@ -195,6 +225,7 @@ pub fn act(config_dir: &Path, act: Act, query: &str) -> Result<Page, String> {
     match act {
         Act::SetJoin { on } => set_join_consent(&mut data, on),
         Act::SetRecord { on } => set_record_consent(&mut data, on),
+        Act::SetRedactPii { on } => set_redact_pii(&mut data, on),
         Act::Start { title } => {
             start_meeting(&mut data, &title, None).map_err(|e| e.to_string())?;
         }
@@ -240,7 +271,14 @@ mod tests {
         let root = temp_config("round");
         let page = load(&root, "").unwrap();
         assert!(!page.consent.join);
+        assert!(!page.consent.redact_pii);
         assert!(page.live.is_none());
+
+        let page = act(&root, Act::SetRedactPii { on: true }, "").unwrap();
+        assert!(page.consent.redact_pii);
+        assert!(redact_on(&root));
+        act(&root, Act::SetRedactPii { on: false }, "").unwrap();
+        assert!(!redact_on(&root));
 
         act(&root, Act::SetJoin { on: true }, "").unwrap();
         act(&root, Act::SetRecord { on: true }, "").unwrap();
@@ -308,6 +346,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Join") || err.contains("join"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redaction_stays_on_when_the_store_cannot_be_read() {
+        let root = temp_config("redact-closed");
+        assert!(!redact_on(&root));
+
+        act(&root, Act::SetRedactPii { on: true }, "").unwrap();
+        assert!(redact_on(&root));
+        std::fs::File::options()
+            .write(true)
+            .open(path(&root))
+            .unwrap()
+            .set_len(STORE_CAP + 1)
+            .unwrap();
+        assert_eq!(
+            load(&root, "").unwrap_err(),
+            "meetings.json is too large to be meetings."
+        );
+        assert!(redact_on(&root));
+
+        std::fs::write(path(&root), "{\"consent\": ").unwrap();
+        assert!(load(&root, "").is_err());
+        assert!(redact_on(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

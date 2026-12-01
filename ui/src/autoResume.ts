@@ -1,8 +1,7 @@
 // The agent's own interrupted runs resume from their checkpoints by
 // themselves, twice a day at most. Past that a card waits in Blocked, and the
 // app says so once, for the bell.
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { subscribe } from "./transport";
+import { subscribe, type UnlistenFn } from "./transport";
 
 /** Sent when a card's auto-resume stops for the day. */
 export const AUTO_RESUME_EVENT = "workboard://auto-resume";

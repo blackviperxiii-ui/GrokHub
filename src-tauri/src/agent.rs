@@ -73,34 +73,45 @@ pub fn system_prompt_for(
     conversation_id: &str,
     chips: bool,
 ) -> String {
-    let volatile = volatile_tail(voice, &grokhub_agent::perm::config_dir(), conversation_id);
+    let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
     let mut rules = grokhub_core::cabin_rules::cabin_static_rules(desktop);
     if chips {
         rules.push_str("\n\n");
         rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
     }
     // A Code tab session (its push guard is on) codes with the bundled
-    // skills always loaded.
-    if grokhub_agent::code_guard::is_set(conversation_id) {
+    // skills always loaded, and never carries the chat personality. They
+    // ride in their own section so a small on-device window can drop them.
+    // Identity still names the companion so board cards assigned to them
+    // are treated as theirs (Order 0.109).
+    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
+    if code_session {
         rules.push_str("\n\n");
-        rules.push_str(&crate::code_agent::skills_block());
+        rules.push_str(&crate::code_agent::code_identity_block());
+        rules.push_str("\n\n");
+        rules.push_str(&grokhub_agent::code_skills_section(
+            &crate::code_agent::skills_block(),
+        ));
     }
+    // Real OS paths before personality (voice rides after the paths block).
     let home = grokhub_core::user_home();
     let paths = grokhub_agent::paths_block(workspace, home.as_deref());
     if !paths.is_empty() {
         rules.push_str("\n\n");
         rules.push_str(&paths);
     }
+    if !code_session && !voice.trim().is_empty() {
+        rules.push_str("\n\n");
+        rules.push_str(voice);
+    }
     grokhub_agent::system_prompt_parts(&rules, &volatile, workspace)
 }
 
-/// Voice, then the capped SOUL and USER blocks, then open intentions, then the
-/// safety closer. The closer is present only when that tail has something to outrank.
-fn volatile_tail(voice: &str, config_dir: &std::path::Path, conversation_id: &str) -> String {
+/// SOUL and USER blocks, then open intentions, then the safety closer.
+/// Personality lives in the cached static prefix, not here. The closer is
+/// present only when that tail has something to outrank.
+fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String {
     let mut parts = Vec::new();
-    if !voice.trim().is_empty() {
-        parts.push(voice.to_string());
-    }
     // A scratch chat reads none of SOUL.md, USER.md or the user model.
     if !grokhub_agent::scratch::is_scratch(conversation_id) {
         let identity = grokhub_agent::identity_blocks(config_dir);
@@ -270,11 +281,15 @@ pub enum UiEvent {
         recovery: String,
         tool_ran_not_verified: bool,
     },
-    /// The line under an on-device reply: which model answered, with its
-    /// draft or not, and why (`route::local_live::chat_line`). Not saved;
-    /// a reopened chat shows none.
+    /// Model badge under an on-device reply (Order 0.104 Spec v2): display
+    /// name only, optional under-bar marker, optional non-routing warning.
+    /// Not saved; a reopened chat shows none.
     ModelLine {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        under_bar: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     /// A report something on this computer wrote into the chat after its
     /// reply ended, such as a screen recording's diagnosis. It is saved as
@@ -288,6 +303,22 @@ pub enum UiEvent {
         command: String,
         prompt: String,
         yes: String,
+    },
+    /// Grounding check on the final reply: bad or unread repo citations.
+    Unverified {
+        paths: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaced_text: Option<String>,
+    },
+    /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
+    HeavySkillConfirm {
+        id: String,
+        skill: String,
+        best_local: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cloud_model: Option<String>,
+        prompt: String,
     },
 }
 
@@ -564,6 +595,13 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             grokhub_core::panel_spec::validate_panel_spec(&checked).ok()?;
             UiEvent::Panel { id, spec }
         }
+        AcpEvent::Unverified {
+            paths,
+            replaced_text,
+        } => UiEvent::Unverified {
+            paths,
+            replaced_text,
+        },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
             let uri = app
@@ -1351,12 +1389,22 @@ fn turn_ends(chat: &str) {
     }
 }
 
-/// The line under `conversation_id`'s on-device reply, taken so it never
-/// outlives its turn, as the event to send: none for a side answer, whose
-/// reply has no bubble of its own to sit under.
+/// The model badge for `conversation_id`'s on-device reply, taken so it never
+/// outlives its turn: none for a side answer, whose reply has no bubble of
+/// its own to sit under.
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
     let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
-    (session != SessionMode::Btw).then_some(UiEvent::ModelLine { text })
+    let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
+    let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
+    // Empty badge text is only kept so a warning-only turn still emits.
+    if text.is_empty() && warning.is_none() {
+        return None;
+    }
+    (session != SessionMode::Btw).then_some(UiEvent::ModelLine {
+        text,
+        under_bar,
+        warning,
+    })
 }
 
 /// The card offering a download that would do `kind` better than every
@@ -1472,16 +1520,21 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
-        let chips_on =
-            crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
+        // Code tab sessions never ask for reply chips (and strip any that leak).
+        let code_session = grokhub_agent::code_guard::is_set(&conversation_id);
+        let chips_on = !code_session
+            && crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
-        if let Some(voice) = route.voice_session {
-            grokhub_agent::voice_session::register(&conversation_id, voice);
+        // Code tab sessions stay personality-free.
+        if !code_session {
+            if let Some(voice) = route.voice_session {
+                grokhub_agent::voice_session::register(&conversation_id, voice);
+            }
         }
         let system = system_prompt_for(
             &route.workspace,
             route.desktop,
-            &route.voice,
+            if code_session { "" } else { &route.voice },
             &conversation_id,
             chips_on,
         );
@@ -1609,6 +1662,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
         let mut trailer = grokhub_core::ChipTrailerFilter::default();
+        // Thought stream also strips `<chips>` so markup never reaches the UI.
+        let mut thought_trailer = grokhub_core::ChipTrailerFilter::default();
         // Game goal lines are read at the end and never shown.
         let mut markers = grokhub_core::objectives::MarkerFilter::default();
         // A tool call the model wrote as text never shows (LO-51).
@@ -1674,8 +1729,14 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     reply.push_str(text);
                 }
                 // Thinking goes to the page only: the reply, the recap and
-                // the saved chat never see it.
-                UiEvent::Thought { text } if text.is_empty() => return,
+                // the saved chat never see it. Strip chip trailers so raw
+                // `<chips>` markup never lands in the thought process.
+                UiEvent::Thought { text } => {
+                    *text = thought_trailer.feed(text);
+                    if text.is_empty() {
+                        return;
+                    }
+                }
                 UiEvent::Tool {
                     id,
                     title,
@@ -1695,6 +1756,10 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 }
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
+                    let (thought_tail, _) = thought_trailer.finish();
+                    if !thought_tail.is_empty() {
+                        emit(UiEvent::Thought { text: thought_tail });
+                    }
                     let (tail, block) = trailer.finish();
                     raw.push_str(&tail);
                     let mut tail = markers.feed(&tail);
@@ -1770,6 +1835,22 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     }
                 }
                 UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Unverified {
+                    paths,
+                    replaced_text,
+                } => {
+                    if let Some(t) = replaced_text {
+                        reply = t.clone();
+                    }
+                    if !paths.is_empty() && !reply.trim().is_empty() {
+                        grokhub_agent::grounding::note_unverified(
+                            &config_dir,
+                            &conversation_id,
+                            &reply,
+                            paths,
+                        );
+                    }
+                }
                 _ => {}
             }
             emit(ui);
@@ -2794,10 +2875,25 @@ mod tests {
     fn the_model_line_goes_out_as_its_own_event_once() {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
-                text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.".into()
+                text: "Gemma 4 E2B".into(),
+                under_bar: false,
+                warning: None,
             })
             .expect("json"),
-            serde_json::json!({"kind": "modelLine", "text": "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer."})
+            serde_json::json!({"kind": "modelLine", "text": "Gemma 4 E2B"})
+        );
+        assert_eq!(
+            serde_json::to_value(UiEvent::ModelLine {
+                text: "Qwen3-Coder 14B".into(),
+                under_bar: true,
+                warning: None,
+            })
+            .expect("json"),
+            serde_json::json!({
+                "kind": "modelLine",
+                "text": "Qwen3-Coder 14B",
+                "underBar": true
+            })
         );
         let id = "shell-model-line-test";
         assert_eq!(
@@ -2805,11 +2901,15 @@ mod tests {
             None,
             "no on-device reply, no line"
         );
-        let line = "Answered by Gemma 4 E2B with its draft, your pick.";
+        let line = "Gemma 4 E2B";
         grokhub_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
-            Some(UiEvent::ModelLine { text: line.into() })
+            Some(UiEvent::ModelLine {
+                text: line.into(),
+                under_bar: false,
+                warning: None,
+            })
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
         // A side answer's line is taken and dropped: it never shows later.
@@ -3045,8 +3145,10 @@ mod tests {
             let voice = crate::personality::voice(&cfg, &settings);
             assert!(!voice.is_empty());
             let prompt = system_prompt(ws, false, &voice);
-            assert_eq!(prompt.matches(closer).count(), 1, "{prompt}");
-            assert!(prompt.trim_end().ends_with(closer), "{prompt}");
+            assert!(prompt.contains(&voice), "{prompt}");
+            // Personality sits in the static prefix after cabin rules, so a
+            // closer is not needed until identity or notes join the suffix.
+            assert_eq!(prompt.matches(closer).count(), 0, "{prompt}");
         }
     }
 

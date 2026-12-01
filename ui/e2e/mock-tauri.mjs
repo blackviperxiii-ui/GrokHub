@@ -2,6 +2,8 @@
 // Injected before the app boots so `inShell()` is true and every `invoke`
 // resolves from fixtures (no real desktop).
 
+import { SHOT_THUMB, WORKFLOW_PIPES, WORKFLOW_TEMPLATES, plainBoard, workflowBoard } from "./workflow-board.mjs";
+
 /** Stable fake settings the Appearance and top bar read. */
 export function settings(theme = "ops-dark") {
   return {
@@ -555,6 +557,21 @@ const EMPTY_MODEL_LIBRARY = {
   lineup: null,
   everything: null,
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
+  retired: [],
+};
+
+const LIBRARY_GAMES = {
+  steamFound: true,
+  games: [
+    { appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 1732500000, playtimeMin: 5160 },
+    { appId: 10202, name: "Hollow Peak", installed: true, lastPlayed: 1732400000, playtimeMin: 1840 },
+    { appId: 10303, name: "Starfall Ops", installed: true, lastPlayed: 1732300000, playtimeMin: 920 },
+    { appId: 10404, name: "Iron Tide", installed: true, lastPlayed: 1732200000, playtimeMin: 640 },
+    { appId: 10505, name: "Glass Orbit", installed: false, lastPlayed: 1732100000, playtimeMin: 310 },
+    { appId: 10606, name: "Dustline", installed: true, lastPlayed: 1732000000, playtimeMin: 480 },
+    { appId: 10707, name: "Night Vault", installed: false, lastPlayed: 0, playtimeMin: 0 },
+    { appId: 10808, name: "Echo Front", installed: true, lastPlayed: 1731900000, playtimeMin: 215 },
+  ],
 };
 
 /** Browser init script: installs `__TAURI_INTERNALS__` for one theme. */
@@ -564,6 +581,12 @@ export function initScript(theme = "ops-dark") {
     settings: settings(theme),
     caps: capabilities(),
     board: EMPTY_BOARD,
+    // localStorage "grokhub-workflow-shot": "before" or "after" swaps in a
+    // board of workflow cards (e2e/workflow-board.mjs).
+    workflowBoard: { before: plainBoard(), after: workflowBoard() },
+    workflowPipes: WORKFLOW_PIPES,
+    workflowTemplates: WORKFLOW_TEMPLATES,
+    shotThumb: SHOT_THUMB,
     pulse: EMPTY_PULSE,
     chat: EMPTY_TRANSCRIPT,
     tab: EMPTY_TAB,
@@ -602,6 +625,7 @@ export function initScript(theme = "ops-dark") {
     codeDeploy: EMPTY_CODE_DEPLOY,
     codeSecrets: EMPTY_CODE_SECRETS,
     modelLibrary: EMPTY_MODEL_LIBRARY,
+    library: LIBRARY_GAMES,
     codeRepo: EMPTY_CODE_REPO,
     codeProjects: EMPTY_CODE_PROJECTS,
     codeTestPlan: EMPTY_CODE_TEST_PLAN,
@@ -610,6 +634,42 @@ export function initScript(theme = "ops-dark") {
     const fix = ${payload};
     const emptyList = [];
     const emptyObj = {};
+    function boardWatchFixture() {
+      let mode = "before";
+      try {
+        mode = localStorage.getItem("grokhub-board-shot") || "before";
+      } catch {
+        mode = "before";
+      }
+      const off = {
+        enabled: false,
+        projectId: "proj-1",
+        projectName: "Example",
+        provider: "notion",
+        boardId: "",
+        mine: "",
+        assigneeProperty: "Assigned",
+        assigneeKind: "select",
+        providers: ["notion"],
+        activities: [],
+        cards: [],
+      };
+      if (mode !== "after") return off;
+      return {
+        ...off,
+        enabled: true,
+        boardId: "collection://11111111-1111-1111-1111-111111111111",
+        mine: "Code",
+        activities: [
+          { atMs: 1700000000000, kind: "claimed", cardId: "card-mine", detail: "Card card-mine", url: "https://example.com/card-mine" },
+          { atMs: 1700000001000, kind: "started", cardId: "card-mine", detail: "session shell-board-1", url: "https://example.com/card-mine" },
+          { atMs: 1700000002000, kind: "pr", cardId: "card-mine", detail: "https://example.com/pr/9", url: "https://example.com/card-mine" },
+          { atMs: 1700000003000, kind: "done", cardId: "card-mine", detail: "shipped", url: "https://example.com/card-mine" },
+          { atMs: 1700000004000, kind: "blocked", cardId: "card-other", detail: "needs a decision", url: "https://example.com/card-other" },
+          { atMs: 1700000005000, kind: "error", cardId: "card-mine", detail: "notion write failed", url: "https://example.com/card-mine" },
+        ],
+      };
+    }
     function reply(cmd, args) {
       switch (cmd) {
         case "plugin:event|listen":
@@ -618,6 +678,11 @@ export function initScript(theme = "ops-dark") {
         case "plugin:event|emit":
         case "plugin:event|emit-to":
           return null;
+        case "get_priority_service_tier":
+        case "set_priority_service_tier":
+          // Settings → Account (#2324). Default off; null here blew ui-shots
+          // with "Cannot read properties of null (reading 'on')".
+          return { on: false };
         case "get_settings":
           return { ...fix.settings, theme: fix.theme };
         case "get_profile":
@@ -669,6 +734,8 @@ export function initScript(theme = "ops-dark") {
           return { on: false, ping: false, note: "" };
         case "companion_note":
           return { game: "Hades", note: "" };
+        case "companion_frame":
+          return { note: "", news: [], guidesUrl: null };
         case "companion_set_note":
           return "";
         case "get_living_wall":
@@ -694,6 +761,11 @@ export function initScript(theme = "ops-dark") {
         case "reset_playbook":
         case "delete_playbook":
           return fix.playbooks;
+        case "workflow_library":
+        case "workflow_save":
+        case "workflow_reset":
+        case "workflow_import":
+          return { rows: [], problems: [] };
         case "get_permissions":
         case "add_permission_rule":
         case "remove_permission_rule":
@@ -742,7 +814,40 @@ export function initScript(theme = "ops-dark") {
           return fix.interests;
         case "get_plugins":
         case "plugin_act":
+        case "install_plugin":
           return fix.plugins;
+        case "fetch_plugin_market": {
+          const url =
+            "https://raw.githubusercontent.com/xai-org/plugin-marketplace/main/.grok-plugin/marketplace.json";
+          return {
+            entries: [
+              {
+                name: "vercel",
+                version: "1.0.0",
+                description: "Vercel deployment platform integration.",
+                source: "https://github.com/vercel/vercel-plugin.git",
+                category: "deployment",
+                homepage: "https://github.com/vercel/vercel-plugin",
+                keywords: ["vercel"],
+                sha: "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f",
+                domains: ["vercel.com"],
+              },
+              {
+                name: "sentry",
+                version: "1.0.0",
+                description: "Sentry error monitoring integration.",
+                source: "https://github.com/getsentry/plugin-grok.git",
+                category: "monitoring",
+                homepage: "https://github.com/getsentry/sentry-for-ai",
+                keywords: ["sentry"],
+                sha: "3b4ec482aa94a964b210d004c817bdce15cda8f7",
+                domains: ["sentry.io"],
+              },
+            ],
+            page: { ...fix.plugins, marketUrl: url, note: "2 entries. Nothing was installed." },
+            read: true,
+          };
+        }
         case "get_web_access":
         case "set_web_access":
           return fix.web;
@@ -798,8 +903,19 @@ export function initScript(theme = "ops-dark") {
         case "know_me_wipe":
           return fix.knowMeAnswer;
         case "get_workboard":
-        case "list_workboard":
-          return fix.board;
+        case "list_workboard": {
+          let scene = null;
+          try {
+            scene = localStorage.getItem("grokhub-workflow-shot");
+          } catch {}
+          return fix.workflowBoard[scene] || fix.board;
+        }
+        case "workflow_templates":
+          return fix.workflowTemplates;
+        case "workflow_pipeline":
+          return fix.workflowPipes[args.id] || { id: args.id, workflow: null, steps: [], current: null };
+        case "workflow_evidence_image":
+          return fix.shotThumb;
         case "get_pulse":
         case "pulse_page":
         case "list_pulse":
@@ -956,6 +1072,7 @@ export function initScript(theme = "ops-dark") {
             branch: "beta",
             settings: args?.settings ?? {
               localOnlyNonstop: false,
+              codeLocalOnly: false,
               backupBeforeRisky: false,
               maxRepeatedFailures: 3,
               stallTimeoutMins: 15,
@@ -965,6 +1082,17 @@ export function initScript(theme = "ops-dark") {
             retentionWarnLimit: 20,
             retentionWarning: null,
           };
+        case "board_watch_view":
+        case "board_watch_save":
+        case "board_watch_mark":
+          return boardWatchFixture();
+        case "board_watch_boards":
+          return [
+            {
+              id: "collection://11111111-1111-1111-1111-111111111111",
+              title: "Example board",
+            },
+          ];
         case "code_panel_backups":
           return {
             workspace: "/work/demo",
@@ -981,6 +1109,7 @@ export function initScript(theme = "ops-dark") {
         case "get_model_library":
         case "download_models":
         case "remove_library_model":
+        case "remove_retired_model":
           return fix.modelLibrary;
         case "pause_model_downloads":
           return null;
@@ -1042,8 +1171,33 @@ export function initScript(theme = "ops-dark") {
           };
         case "get_memory_files":
           return fix.memoryFiles;
+        case "get_library":
+          return fix.library;
+        case "library_cover":
+          return null;
         case "get_battlenet":
           return { found: false, games: [] };
+        case "list_chat_artifacts":
+          return [
+            {
+              id: "art-1",
+              kind: "link",
+              name: "Setup guide",
+              path: "https://example.com/guide",
+              chatId: "shot-chat",
+              chatTitle: "Hangout",
+              created: 1732500000,
+            },
+            {
+              id: "art-2",
+              kind: "file",
+              name: "notes.md",
+              path: "/work/demo/notes.md",
+              chatId: "shot-chat-2",
+              chatTitle: "Fan curve",
+              created: 1732400000,
+            },
+          ];
         case "get_imagine":
           return { tiles: [], ready: true, account: null, canSignIn: false };
         case "imagine_cancel":
@@ -1052,6 +1206,10 @@ export function initScript(theme = "ops-dark") {
         case "chat_picture":
         case "chat_media":
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        case "mods_icon":
+          return args?.url?.trim()
+            ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            : null;
         case "save_chat_media_to_library":
           return {
             id: "saved-1",

@@ -326,14 +326,17 @@ mod tests {
                 Line {
                     role: Role::User,
                     text: "plan it".into(),
+                    unverified: Vec::new(),
                 },
                 Line {
                     role: Role::Tools,
                     text: "web_search, read_file".into(),
+                    unverified: Vec::new(),
                 },
                 Line {
                     role: Role::Assistant,
                     text: "Here's the plan.".into(),
+                    unverified: Vec::new(),
                 },
             ],
             earlier: 0,

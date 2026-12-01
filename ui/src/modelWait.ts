@@ -2,8 +2,7 @@
 // back up on its own once one does (the router's no-route wait). The app
 // re-checks in the background and says when one is back; the open chat then
 // takes its resume, at most once.
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { call, subscribe } from "./transport";
+import { call, subscribe, type UnlistenFn } from "./transport";
 
 /** Sent when a model in your plan answers again after a wait. */
 export const MODEL_BACK_EVENT = "router://model-back";

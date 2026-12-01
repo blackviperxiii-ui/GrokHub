@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
 import { Goals } from "./Goals";
-import { NO_STEPS, Weeks, XpBar } from "./Home";
+import { NO_STEPS, Weeks, XpBar } from "./xp";
+import { PageShell } from "./LayoutPrimitives";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */
 export const STEP_TAGS: Record<StepStatus, string> = {
@@ -71,7 +72,7 @@ export function Objectives({
   const current = steps.findIndex((s) => s.status !== "verified");
 
   return (
-    <section className="objectives" aria-label="Objectives">
+    <PageShell className="objectives" aria-label="Objectives">
       <div className="objectives-head">
         <div>
           <p className="home-caption">{dayCaption()}</p>
@@ -142,6 +143,6 @@ export function Objectives({
       <button type="button" className="quiet objectives-back" onClick={onHome}>
         Back to Home
       </button>
-    </section>
+    </PageShell>
   );
 }

@@ -63,8 +63,11 @@ static STATE: Mutex<()> = Mutex::new(());
 static IDEAS: Mutex<()> = Mutex::new(());
 /// One run at a time.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Wakes the clock early (a saved prompt owes a post now).
+/// Wakes the clock early (a saved prompt or explicit feedback owes a check).
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Last debounced wake timestamp (ms) so bursts collapse into one wake.
+static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+const WAKE_DEBOUNCE_MS: u64 = 5_000;
 /// When this process last cleaned the image cache (0: not yet).
 static LAST_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
 /// Makes each image temp file name unique within this process.
@@ -249,6 +252,12 @@ pub fn note_clock(config_dir: &Path, hour: u32, minute: u32, now_ms: u64) -> Res
     with_state(config_dir, |s| s.utc_offset_min = Some(offset))
 }
 
+/// Something the person said in a chat: taste summary + interest evidence.
+pub fn note_chat_in(config_dir: &Path, chat_id: &str, text: &str, now_ms: u64) {
+    let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
+    let _ = crate::interests::observe_chat(config_dir, chat_id, text, now_ms);
+}
+
 /// Something the person said in the main chat: taste, never engagement.
 pub fn note_chat(config_dir: &Path, text: &str, now_ms: u64) {
     let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
@@ -259,6 +268,17 @@ pub fn wake() {
     let (flag, cv) = &WAKE;
     *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cv.notify_all();
+}
+
+/// Request a cooldown-gated refresh on explicit interest edits or Likes,
+/// debouncing back-to-back wake signals within [`WAKE_DEBOUNCE_MS`].
+pub fn wake_debounced(config_dir: &Path, now_ms: u64) {
+    let _ = with_state(config_dir, |s| s.request_refresh(now_ms));
+    let prev = LAST_WAKE_MS.load(Ordering::Relaxed);
+    if prev == 0 || now_ms.saturating_sub(prev) >= WAKE_DEBOUNCE_MS {
+        LAST_WAKE_MS.store(now_ms, Ordering::Relaxed);
+        wake();
+    }
 }
 
 /// Download the remote images of recent cards that don't have them cached
@@ -382,12 +402,23 @@ pub fn run_once(
     net: &dyn Net,
     now_ms: u64,
 ) -> Result<Outcome, String> {
+    run_once_with_games(config_dir, model, client, net, &[], now_ms)
+}
+
+fn run_once_with_games(
+    config_dir: &Path,
+    model: &str,
+    client: &dyn ModelClient,
+    net: &dyn Net,
+    games: &[String],
+    now_ms: u64,
+) -> Result<Outcome, String> {
     let state = with_state(config_dir, |s| {
         s.take_queued();
         s.last_run_ms = now_ms;
         s.clone()
     })?;
-    let outcome = write_post(config_dir, model, client, net, &state, now_ms);
+    let outcome = write_post(config_dir, model, client, net, &state, games, now_ms);
     let note = match &outcome {
         Ok(Outcome::Posted(_)) => "Posted a new story.".to_string(),
         Ok(Outcome::Nothing(why)) => why.clone(),
@@ -516,16 +547,41 @@ fn write_post(
     client: &dyn ModelClient,
     net: &dyn Net,
     state: &WriterState,
+    games: &[String],
     now_ms: u64,
 ) -> Result<Outcome, String> {
-    crate::interests::seed_once(config_dir, now_ms)?;
+    crate::interests::sync_periodic(config_dir, games, now_ms)?;
     let profile =
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
-    let topics = profile.search_topics();
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
+    let taste_store = grokhub_core::card_taste::load(config_dir);
+    let reactions_store =
+        grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME));
+    let signals = grokhub_core::card_taste::PulseSignals::from_stores(
+        &profile,
+        &taste_store,
+        &cache.source_bias,
+        &reactions_store,
+        now_ms,
+    );
+    let topics = signals.search_topics(&profile.search_topics());
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
+    let taste_hint = std::fs::read_to_string(config_dir.join(pw::TASTE_FILE)).unwrap_or_default();
+    for req in ps::fresh_requests(&settings, &topics, &taste_hint, games, now_ms) {
+        if !reqs.iter().any(|existing| existing.url == req.url) {
+            reqs.push(req);
+        }
+    }
+    let probes = profile.probe_queries(grokhub_core::interests::PROBE_MAX);
+    if !probes.is_empty() {
+        for req in ps::related_requests(&settings, &probes, now_ms) {
+            if !reqs.iter().any(|existing| existing.url == req.url) {
+                reqs.push(req);
+            }
+        }
+    }
     // Drain More like this / Like related searches when a search kind is on.
     if !cache.related.is_empty() {
         let related_reqs = ps::related_requests(&settings, &cache.related, now_ms);
@@ -567,9 +623,7 @@ fn write_post(
         ));
     }
     let mut taste = taste_summary(config_dir, model, client, state, &mut cache, day, now_ms);
-    let liked = grokhub_core::card_taste::writer_line(
-        &grokhub_core::card_taste::load(config_dir).preferences(),
-    );
+    let liked = signals.writer_line();
     if !liked.is_empty() {
         taste = format!("{}\n{liked}", taste.trim()).trim().to_string();
     }
@@ -597,8 +651,10 @@ fn write_post(
     let written = match pw::parse_written(&reply, &research, &recent) {
         Ok(written) => written,
         Err(why) => {
-            // Offered and passed over: these items don't come back.
-            ps::mark_seen(&mut cache, &picks);
+            if why == pw::SKIPPED {
+                // Model explicitly skipped these items: don't repeat them.
+                ps::mark_seen(&mut cache, &picks);
+            }
             ps::save_cache(&cache_path, &cache)?;
             return Ok(Outcome::Nothing(why));
         }
@@ -626,10 +682,8 @@ fn write_post(
 /// A read that failed is kept with no images, so it is not asked again.
 type PageRead = (String, Vec<String>);
 
-/// Read the top [`pw::PAGE_READS`] items' own pages before writing, so the
-/// writer has the article's text and not only the feed's line. Each page's
-/// text goes into its item; a page that fails or says nothing leaves its
-/// item as it was. Nothing is read while Offline only is on.
+/// Read the top [`pw::PAGE_READS`] items' own pages and discussion comments
+/// before writing, so the writer has full article text and community context.
 fn read_pages(net: &dyn Net, research: &mut [pw::Research]) -> Vec<PageRead> {
     if grokhub_core::offline::enabled() {
         return Vec::new();
@@ -644,6 +698,27 @@ fn read_pages(net: &dyn Net, research: &mut [pw::Research]) -> Vec<PageRead> {
             }
             Err(_) => Vec::new(),
         };
+        if let Some(comment_url) = item.discussion_url.clone() {
+            let is_hn = comment_url.starts_with("https://hn.algolia.com/");
+            let req = SourceReq {
+                kind: if is_hn {
+                    ps::SourceKind::HackerNews
+                } else {
+                    ps::SourceKind::Reddit
+                },
+                url: comment_url,
+                name: item.source.clone(),
+                topic: None,
+            };
+            if let Fetched::Body { body, .. } = net.source(&req, None) {
+                let comments = if is_hn {
+                    ps::extract_hn_comments(&body, 5)
+                } else {
+                    ps::extract_reddit_comments(&body, 5)
+                };
+                pw::add_comments(item, &comments);
+            }
+        }
         read.push((url, gallery));
     }
     read
@@ -716,13 +791,13 @@ fn cache_gallery(
     kept
 }
 
-/// One plain model call: no tools, no hosted search, background effort.
+/// Feed synthesis model call at `"medium"` effort, no tools or hosted search.
 fn ask(
     client: &dyn ModelClient,
     model: &str,
     messages: &[(String, String)],
 ) -> Result<String, String> {
-    ask_as(client, model, "pulse-writer", messages)
+    ask_with_effort(client, model, "pulse-writer", "medium", messages)
 }
 
 /// [`ask`] under another conversation id, for other background writers.
@@ -732,10 +807,26 @@ pub(crate) fn ask_as(
     conversation_id: &str,
     messages: &[(String, String)],
 ) -> Result<String, String> {
+    ask_with_effort(
+        client,
+        model,
+        conversation_id,
+        grokhub_core::BACKGROUND_EFFORT,
+        messages,
+    )
+}
+
+fn ask_with_effort(
+    client: &dyn ModelClient,
+    model: &str,
+    conversation_id: &str,
+    effort: &str,
+    messages: &[(String, String)],
+) -> Result<String, String> {
     let req = ResponsesRequest {
         text_format: None,
         model: model.to_string(),
-        effort: Some(grokhub_core::BACKGROUND_EFFORT.to_string()),
+        effort: Some(effort.to_string()),
         input: messages
             .iter()
             .map(|(role, text)| InputItem::Message {
@@ -804,7 +895,15 @@ fn tick(
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = run_once(config_dir, &model, client.as_ref(), net().as_ref(), now);
+    let games = played_games(config_dir, grokhub_core::steam::detect_root().as_deref());
+    let _ = run_once_with_games(
+        config_dir,
+        &model,
+        client.as_ref(),
+        net().as_ref(),
+        &games,
+        now,
+    );
     let _ = run_ideas(config_dir, &model, client.as_ref(), now);
     let _ = crate::pulse_digests::run_due(config_dir, now);
     RUNNING.store(false, Ordering::SeqCst);
@@ -1478,7 +1577,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_reads_at_most_two_pages_before_writing() {
+    fn a_run_reads_up_to_page_reads_before_writing() {
         let d = dirs("two-pages");
         let reply = citing("https://four.example/rust");
         let client = Script::new(&[&reply]);
@@ -1488,13 +1587,13 @@ mod tests {
         else {
             panic!("no post");
         };
-        assert_eq!(
-            *net.pages.lock().unwrap(),
-            vec![
-                "https://four.example/rust".to_string(),
-                "https://one.example/rust".to_string()
-            ],
-            "two pages, read before writing, and the cited one is not read again"
+        let pages = net.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), pw::PAGE_READS, "{pages:?}");
+        assert!(pages.contains(&"https://four.example/rust".to_string()));
+        assert!(pages.contains(&"https://one.example/rust".to_string()));
+        assert!(
+            !pages.contains(&"https://six.example/rust".to_string()),
+            "top PAGE_READS read before writing, outside one waits for gallery: {pages:?}"
         );
         let seen = client.seen.lock().unwrap();
         assert!(
@@ -1503,8 +1602,8 @@ mod tests {
             seen[0]
         );
         assert!(seen[0].contains("The article on one.example explains"));
-        assert!(seen[0].contains("https://eight.example/rust"));
-        assert!(!seen[0].contains("eight.example explains"));
+        assert!(seen[0].contains("https://six.example/rust"));
+        assert!(!seen[0].contains("six.example explains"));
         let cards = crate::pulse::cards(&d.config).expect("cards");
         let card = cards.iter().find(|c| c.id == id).expect("posted");
         assert_eq!(
@@ -1520,7 +1619,7 @@ mod tests {
     #[test]
     fn a_cite_outside_the_read_pages_is_read_once_for_its_gallery() {
         let d = dirs("cite-outside");
-        let reply = citing("https://eight.example/rust");
+        let reply = citing("https://six.example/rust");
         let client = Script::new(&[&reply]);
         let net = PageLog::default();
         let Outcome::Posted(id) =
@@ -1528,25 +1627,23 @@ mod tests {
         else {
             panic!("no post");
         };
+        let pages = net.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), pw::PAGE_READS + 1, "{pages:?}");
         assert_eq!(
-            *net.pages.lock().unwrap(),
-            vec![
-                "https://four.example/rust".to_string(),
-                "https://one.example/rust".to_string(),
-                "https://eight.example/rust".to_string()
-            ]
+            pages.last().map(String::as_str),
+            Some("https://six.example/rust")
         );
         let cards = crate::pulse::cards(&d.config).expect("cards");
         let card = cards.iter().find(|c| c.id == id).expect("posted");
         assert_eq!(
             card.pulse.image_urls,
-            vec!["https://eight.example/hero.jpg".to_string()]
+            vec!["https://six.example/hero.jpg".to_string()]
         );
         // Its page was read only for the gallery, after writing, so its
         // author never became a fact.
         assert_eq!(
             grokhub_core::card_report::report_more(card).as_deref(),
-            Some("- The article explains the whole story.\n\nScore 700 on r/gamedev · Published Jan 15, 2027")
+            Some("- The article explains the whole story.\n\nScore 900 on r/rust · Published Jan 15, 2027")
         );
     }
 
@@ -1566,7 +1663,7 @@ mod tests {
         };
         assert_eq!(
             net.pages.lock().unwrap().len(),
-            2,
+            pw::PAGE_READS,
             "a failed page is not asked again"
         );
         let seen = client.seen.lock().unwrap();
@@ -2252,6 +2349,121 @@ mod tests {
         assert_eq!(
             LiveNet.image("http://192.168.1.20/webcam/?action=snapshot"),
             Err(FetchErr::Gone("not a public address".into()))
+        );
+    }
+
+    #[test]
+    fn note_chat_in_promotes_repeated_topics_and_probes_run() {
+        let d = dirs("chat-promote-probes");
+        let mut profile = grokhub_core::interests::InterestProfile {
+            seeded: true,
+            last_sync_ms: NOW,
+            ..Default::default()
+        };
+        profile.add(
+            "Rust",
+            grokhub_core::interests::InterestSource::Explicit,
+            NOW,
+        );
+        profile
+            .graph
+            .edges
+            .push(grokhub_core::interests::InterestEdge {
+                from: "Rust".into(),
+                to: "async closures".into(),
+                kind: grokhub_core::interests::EdgeKind::Related,
+                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                chat_ids: vec!["seed-1".into(), "seed-2".into()],
+                closed: false,
+                last_seen_ms: NOW,
+            });
+        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+            .expect("interests");
+
+        note_chat_in(&d.config, "chat-1", "Home espresso", NOW);
+        note_chat_in(&d.config, "chat-2", "Home espresso", NOW + 1);
+        let promoted =
+            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+        assert!(
+            promoted.find("Home espresso").is_some(),
+            "repeated chats promote into interests.json"
+        );
+
+        let rec = Recording::default();
+        let client = Script::new(&["Interested in home espresso.", POST]);
+        assert!(matches!(
+            run_once(&d.config, "grok-test", &client, &rec, NOW),
+            Ok(Outcome::Posted(_))
+        ));
+        let asked = rec.0.lock().unwrap();
+        assert!(
+            asked
+                .iter()
+                .any(|u| u.contains("async") && u.contains("closures")),
+            "expected probe query URL in {asked:?}"
+        );
+
+        wake_debounced(&d.config, NOW + 10);
+        let st = state(&d.config);
+        assert_eq!(st.refresh_requested_ms, Some(NOW + 10));
+        assert!(!pw::writer_due(&st, NOW + 10, false, false));
+        assert!(!pw::writer_due(
+            &st,
+            NOW + pw::REFRESH_COOLDOWN_MS,
+            false,
+            true
+        ));
+        assert!(pw::writer_due(
+            &st,
+            NOW + pw::REFRESH_COOLDOWN_MS,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn comments_flow_into_research_and_unreadable_reply_preserves_picks() {
+        struct CommentNet;
+        impl Net for CommentNet {
+            fn source(&self, req: &SourceReq, _have: Option<&CacheEntry>) -> Fetched {
+                let body = if req.url.contains("/api/v1/items/") {
+                    r#"{"children":[{"author":"alice","text":"<p>Latency dropped by 35% after switching to io_uring workers.</p>"}]}"#
+                } else if req.url.contains(".json?limit=5") {
+                    r#"[{},{"data":{"children":[{"kind":"t1","data":{"author":"dev","score":42,"body":"Compile throughput scaled cleanly across 16 cores."}}]}}]"#
+                } else {
+                    ""
+                };
+                if !body.is_empty() {
+                    return Fetched::Body {
+                        body: body.into(),
+                        etag: None,
+                        last_modified: None,
+                    };
+                }
+                FakeNet.source(req, None)
+            }
+            fn page(&self, url: &str) -> Result<String, String> {
+                FakeNet.page(url)
+            }
+            fn image(&self, url: &str) -> Result<Vec<u8>, FetchErr> {
+                FakeNet.image(url)
+            }
+        }
+
+        let d = dirs("comments-unreadable");
+        let bad_client = Script::new(&["not valid json"]);
+        let res = run_once(&d.config, "grok-test", &bad_client, &CommentNet, NOW).expect("run");
+        assert_eq!(res, Outcome::Nothing(pw::UNREADABLE.into()));
+        let seen_msg = &bad_client.seen.lock().unwrap()[0];
+        assert!(
+            seen_msg.contains("Latency dropped by 35%"),
+            "HN comment should reach research prompt: {seen_msg}"
+        );
+        assert!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE))
+                .seen
+                .is_empty(),
+            "parse_written failure must not burn picks in seen cache"
         );
     }
 }

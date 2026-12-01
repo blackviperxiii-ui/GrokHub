@@ -15,6 +15,10 @@
     "smoke": "node e2e/smoke.mjs",
     "web": "node e2e/web.mjs",
     "shots": "node e2e/shots.mjs",
+    "shot:no-coding-confirm": "node e2e/code-no-coding-confirm-shot.mjs",
+    "shot:order-0104": "node e2e/order-0104-local-only-heavy-shot.mjs",
+    "shot:order-0110": "node e2e/order-0110-used-tools-shot.mjs",
+    "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
   },
   "dependencies": {

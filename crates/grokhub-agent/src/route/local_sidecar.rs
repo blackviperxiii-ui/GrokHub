@@ -1518,6 +1518,24 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
             Plan::Later { model, stand_in } => Plan::Load { model, stand_in },
             other => other,
         };
+        // A heavy skill without LocalAnyway never keeps or starts on a silent
+        // capacity stand-in (tight memory, OOM, lighter, battery, game).
+        if super::local_swap::heavy_no_downgrade() {
+            let keep_why = matches!(swap, Plan::Keep | Plan::Later { .. })
+                .then(|| slot.as_ref().and_then(|s| s.stand_in))
+                .flatten()
+                .filter(|s| s.is_capacity_downgrade());
+            let load_why = match &swap {
+                Plan::Load { stand_in, .. } => stand_in.filter(|s| s.is_capacity_downgrade()),
+                _ => None,
+            };
+            if let Some(why) = keep_why.or(load_why) {
+                return Err(format!(
+                    "heavy skill needs confirmation before running as {}",
+                    why.reason()
+                ));
+            }
+        }
         let (model, stand_in) = match swap {
             Plan::Keep | Plan::Later { .. } => (paths.model.clone(), None),
             Plan::Load { model, stand_in } => {
@@ -1679,6 +1697,11 @@ fn start_or_stand_in(
     let mut refused = super::local_swap::Refusals::default();
     let mut started = start(&paths);
     while let Err(e) = &started {
+        // Heavy skills must not walk down to a weaker model after an OOM or
+        // pair-fit miss; the confirm card owns that choice.
+        if super::local_swap::heavy_no_downgrade() {
+            break;
+        }
         let oom_before = walk == Some(StandIn::OutOfMemory);
         let Some((model, why)) = next_step(e, &paths.model, &disk, oom_before) else {
             break;
@@ -2784,6 +2807,12 @@ pub fn cut_reason() -> Option<&'static str> {
         .then_some("the on-device model stopped because a game started")
 }
 
+/// Tests set the same note a game cut leaves, then clear it.
+#[cfg(test)]
+pub(crate) fn set_cut_for_test(on: bool) {
+    CUT_AT_MS.store(if on { unix_ms() } else { 0 }, Ordering::SeqCst);
+}
+
 /// Process id of the running sidecar.
 pub fn global_pid() -> Option<u32> {
     let slot = global_slot().lock().expect("sidecar global");
@@ -3086,11 +3115,23 @@ pub fn resident() -> Resident {
 /// keeping its cache as a quiet unload does. Checked under the slot lock:
 /// with a request in flight, Keep loaded on, or another model loaded since
 /// it was priced, it stays and this returns false. Nothing loaded is true.
+///
+/// `even_if_kept`: a picture (or its guard) may unload a Keep-loaded idle
+/// model so drawing is not refused for an idle coding model sitting in RAM.
 pub fn unload_for(reason: &str, model: &Path) -> bool {
+    unload_for_opts(reason, model, false)
+}
+
+/// [`unload_for`] with an option to drop Keep loaded for short media jobs.
+pub fn unload_for_opts(reason: &str, model: &Path, even_if_kept: bool) -> bool {
     let mut slot = global_slot().lock().expect("sidecar global");
     match slot.as_ref() {
         None => return true,
-        Some(side) if side.model != model || in_flight() > 0 || keep_loaded() => return false,
+        Some(side)
+            if side.model != model || in_flight() > 0 || (!even_if_kept && keep_loaded()) =>
+        {
+            return false
+        }
         Some(_) => {}
     }
     if let Some(side) = slot.take() {
@@ -3244,7 +3285,7 @@ pub mod fake_server {
 
     /// Read one HTTP/1.1 request (headers + Content-Length body). Windows often
     /// delivers headers and body in separate TCP packets; a single `read` is not enough.
-    fn read_http_request(stream: &mut TcpStream) -> Result<String, ()> {
+    pub(crate) fn read_http_request(stream: &mut TcpStream) -> Result<String, ()> {
         stream
             .set_read_timeout(Some(Duration::from_millis(2_000)))
             .ok();

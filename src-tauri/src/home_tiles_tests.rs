@@ -404,9 +404,23 @@ fn updates_opens_its_page_and_shows_what_the_page_last_found() {
         ..Sources::default()
     };
     let v = updates_view("3.5.0", Some(&read));
-    assert_eq!(v.text.big, "2 waiting");
+    // The same count the Updates page heads with: one game and two packages.
+    assert_eq!(v.text.big, "3 waiting");
     assert_eq!(v.text.caption, "Hades II · 2 system packages");
     assert_eq!(v.text.detail.as_deref(), Some("GPU driver 560.35"));
+    assert_eq!(
+        grokhub_core::home::updates::page(&read).headline,
+        v.text.big
+    );
+
+    let apps_only = Sources {
+        version: "3.5.0".into(),
+        apps: Some(Found::items(vec![UpdateItem::named("7-Zip")])),
+        ..Sources::default()
+    };
+    let v = updates_view("3.5.0", Some(&apps_only));
+    assert_eq!(v.text.big, "1 waiting");
+    assert_eq!(v.text.caption, "App, Windows or driver updates are waiting");
 }
 
 #[test]

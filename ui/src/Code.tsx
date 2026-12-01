@@ -19,6 +19,7 @@ import {
   codeSessionLead,
   codeSessionLeft,
   codeSessionResume,
+  loadChat,
   type CodeLeftOff,
   type CodePanelState,
   codeTestPlan,
@@ -29,9 +30,18 @@ import {
   type CodeOverriddenBy,
   type CodeRepo,
 } from "./api";
+import {
+  CODE_REVIEW_JSON_SCHEMA,
+  CODE_REVIEW_PROMPT,
+  parseCodeReview,
+  type ReviewOutput,
+  type ReviewSeverity,
+} from "./codeReview";
+import { CodeReviewPanel } from "./ReviewPanel";
 import { Agents } from "./Agents";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { CodeDeploy } from "./CodeDeploy";
+import { BoardWatchPanel } from "./BoardWatchPanel";
 import { CodePanelSettings } from "./CodePanelSettings";
 import { CodeProjects, folderName } from "./CodeProjects";
 import type { View } from "./Palette";
@@ -119,7 +129,7 @@ export function leftOffLine(left: CodeLeftOff): string {
   return `Goal: ${left.goal}`;
 }
 export const CODE_DESKTOP_ONLY = "The editor and terminal are only in the desktop app.";
-export const CODE_REVIEW_PROMPT = "Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing.";
+export { CODE_REVIEW_PROMPT } from "./codeReview";
 export const CODE_BUILTINS = "Built-in skills";
 export const CODE_TESTS = "Tests";
 export const CODE_CONFIRM = "Run this test command?";
@@ -193,6 +203,15 @@ export function Code({
   const [localOnlyRoute, setLocalOnlyRoute] = useState(false);
   /** Counts replies ended, so the Sessions list reads again. */
   const [ended, setEnded] = useState(0);
+  /** Sessions deleted from the Code tab, folded into the agent window's delete signal. */
+  const [sessionGone, setSessionGone] = useState<{ id: string; ids: string[]; n: number }>();
+  const agentDeleted = sessionGone
+    ? {
+        id: sessionGone.id,
+        ids: [...(deleted?.ids ?? (deleted ? [deleted.id] : [])), ...sessionGone.ids],
+        n: (deleted?.n ?? 0) + sessionGone.n,
+      }
+    : deleted;
   const sessionNow = useRef<string>(undefined);
   const busyNow = useRef(false);
   const appFolder = useRef<string>(undefined);
@@ -200,6 +219,10 @@ export function Code({
   const [agentPct, setAgentPct] = useState(readAgentWidthPct);
   const tabRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ startX: number; startPct: number } | null>(null);
+  const awaitingReview = useRef(false);
+  const [review, setReview] = useState<ReviewOutput | null>(null);
+  const [reviewFilter, setReviewFilter] = useState<ReviewSeverity | "all">("all");
+  const [jump, setJump] = useState<{ path: string; line: number; n: number } | null>(null);
 
   const selectSideTab = useCallback((tab: CodeSideTab) => {
     setSideTab(tab);
@@ -214,6 +237,20 @@ export function Code({
     codeSessionBind(id).then(show, show);
   }, []);
 
+  /** The review on screen, its filter and its jump belong to one project. */
+  const dropReview = useCallback(() => {
+    awaitingReview.current = false;
+    setReview(null);
+    setReviewFilter("all");
+    setJump(null);
+  }, []);
+
+  const startReview = useCallback(() => {
+    dropReview();
+    awaitingReview.current = true;
+    startSession(CODE_REVIEW_PROMPT);
+  }, [dropReview, startSession]);
+
   /** A message to the lead, sent in the session the agent window shows. */
   const askLead = useCallback((text: string) => {
     const id = sessionNow.current;
@@ -221,7 +258,7 @@ export function Code({
   }, []);
 
   /** A saved project session: always opens in the agent window. Hangout Chat
-   * no longer lists these; App vacates Chat when the agent takes the same id. */
+   * no longer lists these; Chat and Code keep independent session ids. */
   function openSession(id: string) {
     const show = () => setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
     codeSessionBind(id).then(show, show);
@@ -279,13 +316,35 @@ export function Code({
   const onRan = useCallback(() => setEnded((n) => n + 1), []);
 
   const onBusy = useCallback((now: boolean) => {
+    const endedTurn = busyNow.current && !now;
     busyNow.current = now;
     setBusy(now);
     if (!now) setEnded((n) => n + 1);
+    if (!endedTurn || !awaitingReview.current) return;
+    const id = sessionNow.current;
+    if (!id) return;
+    awaitingReview.current = false;
+    loadChat(id).then(
+      (transcript) => {
+        // Review only puts its prompt in the box: a turn the person sent
+        // without it is not the review.
+        const asked = [...transcript.lines].reverse().find((line) => line.role === "user");
+        if (!asked?.text.includes(CODE_REVIEW_JSON_SCHEMA)) return;
+        const last = [...transcript.lines].reverse().find((line) => line.role === "assistant");
+        if (!last) {
+          setReview({ kind: "markdown", text: "No review reply yet." });
+          return;
+        }
+        setReview(parseCodeReview(last.text));
+      },
+      (err) => {
+        setReview({ kind: "markdown", text: String(err) });
+      },
+    );
   }, []);
 
   const onPanelState = useCallback((next: CodePanelState) => {
-    setLocalOnlyRoute(Boolean(next?.settings?.localOnlyNonstop));
+    setLocalOnlyRoute(Boolean(next?.settings?.codeLocalOnly));
   }, []);
 
   // Refresh the active project's route chip whenever the project switches or a turn ends.
@@ -293,7 +352,7 @@ export function Code({
     let active = true;
     codePanelState().then(
       (next) => {
-        if (active && next?.settings) setLocalOnlyRoute(next.settings.localOnlyNonstop);
+        if (active && next?.settings) setLocalOnlyRoute(next.settings.codeLocalOnly);
       },
       () => {},
     );
@@ -316,8 +375,9 @@ export function Code({
   }, [ended, session]);
 
   // The app works in another folder than when this tab last looked (a switch
-  // here, or a project bound in chat): the agent window starts a session
-  // there. A reply still running keeps its session and its folder.
+  // here, or a project bound in chat): the old project's review goes, and the
+  // agent window starts a session there. A reply still running keeps its
+  // session and its folder.
   // With no open project, the window stays on Projects (restart default),
   // not a mid-session Editor/Helpers/Tests/Skills pick from last time.
   const onFolder = useCallback(
@@ -331,9 +391,11 @@ export function Code({
           return "projects";
         });
       }
-      if (before !== undefined && before !== next && !busyNow.current) startSession("");
+      if (before === undefined || before === next) return;
+      dropReview();
+      if (!busyNow.current) startSession("");
     },
-    [startSession],
+    [dropReview, startSession],
   );
 
   function onSplitDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -375,7 +437,8 @@ export function Code({
   return (
     <div
       ref={tabRef}
-      className="code-tab"
+      className="page-shell code-tab"
+      data-layout-shell="true"
       hidden={!shown}
       style={{ ["--code-agent-pct" as string]: `${agentPct}%` }}
     >
@@ -414,7 +477,7 @@ export function Code({
           onConversation={onConversation}
           onBusy={onBusy}
           onRan={onRan}
-          deleted={deleted}
+          deleted={agentDeleted}
           onOpenSettings={onOpenSettings}
           onSignIn={onSignIn}
           onOpenView={onOpenView}
@@ -478,12 +541,33 @@ export function Code({
                 while another side tab is open. */}
             <div className="code-projects-host" hidden={sideTab !== "projects"}>
               <CodeProjects
-                onSwitched={() => setSwitches((n) => n + 1)}
+                onSwitched={() => {
+                  dropReview();
+                  setSwitches((n) => n + 1);
+                }}
                 onNewSession={() => startSession("")}
                 onOpenSession={openSession}
+                onImportClaude={(context) => {
+                  if (sessionNow.current && !busyNow.current) {
+                    setPrefill((now) => ({
+                      text: context,
+                      n: (now?.n ?? 0) + 1,
+                      conversationId: sessionNow.current,
+                    }));
+                  } else {
+                    startSession(context);
+                  }
+                }}
                 onFolder={onFolder}
                 agentBusy={busy}
                 openSession={session}
+                onSessionDeleted={(id) =>
+                  setSessionGone((now) => ({
+                    id,
+                    ids: [...(now?.ids ?? []), id],
+                    n: (now?.n ?? 0) + 1,
+                  }))
+                }
                 refresh={ended}
               />
             </div>
@@ -499,15 +583,32 @@ export function Code({
               />
             </div>
             {sideTab === "settings" && (
-              <CodePanelSettings
-                key={switches}
-                refresh={ended}
-                onState={onPanelState}
-                onRestored={() => setShipped((n) => n + 1)}
-              />
+              <>
+                <BoardWatchPanel key={`board-${switches}`} refresh={ended} />
+                <CodePanelSettings
+                  key={switches}
+                  refresh={ended}
+                  onState={onPanelState}
+                  onRestored={() => setShipped((n) => n + 1)}
+                />
+              </>
             )}
             {sideTab !== "helpers" && sideTab !== "projects" && sideTab !== "settings" && (
-              <CodeWorkspace key={switches} agentBusy={busy} onAsk={startSession} shipped={shipped} tab={sideTab} />
+              <CodeWorkspace
+                key={switches}
+                agentBusy={busy}
+                onReview={startReview}
+                review={review}
+                reviewFilter={reviewFilter}
+                onReviewFilter={setReviewFilter}
+                jump={jump}
+                onJump={(file, line) => {
+                  selectSideTab("editor");
+                  setJump((now) => ({ path: file, line, n: (now?.n ?? 0) + 1 }));
+                }}
+                shipped={shipped}
+                tab={sideTab}
+              />
             )}
           </div>
         </section>
@@ -520,12 +621,22 @@ export function Code({
  * `shipped` counts commits and pushes made from the Tasks panel: each one reads the repo again. */
 function CodeWorkspace({
   agentBusy,
-  onAsk,
+  onReview,
+  review,
+  reviewFilter,
+  onReviewFilter,
+  jump,
+  onJump,
   shipped = 0,
   tab,
 }: {
   agentBusy: boolean;
-  onAsk: (prompt: string) => void;
+  onReview: () => void;
+  review: ReviewOutput | null;
+  reviewFilter: ReviewSeverity | "all";
+  onReviewFilter: (next: ReviewSeverity | "all") => void;
+  jump: { path: string; line: number; n: number } | null;
+  onJump: (file: string, line: number) => void;
   shipped?: number;
   tab: CodeSideTab;
 }) {
@@ -870,7 +981,7 @@ function CodeWorkspace({
             {busy ? "Refreshing…" : "Refresh"}
           </button>
           {repo?.isRepo && repo.files.length > 0 && (
-            <button type="button" disabled={agentBusy} onClick={() => onAsk(CODE_REVIEW_PROMPT)}>
+            <button type="button" disabled={agentBusy} onClick={onReview}>
               Ask the agent to review
             </button>
           )}
@@ -910,10 +1021,18 @@ function CodeWorkspace({
           )}
         </div>
       )}
+      {review && (
+        <CodeReviewPanel
+          output={review}
+          filter={reviewFilter}
+          onFilter={onReviewFilter}
+          onJump={onJump}
+        />
+      )}
       {repo !== null &&
         (inShell() ? (
           <Suspense fallback={<p className="note">Loading the editor and terminal…</p>}>
-            <CodeEditor refresh={refreshes} />
+            <CodeEditor refresh={refreshes} jump={jump} />
             <CodeTerminal />
           </Suspense>
         ) : (

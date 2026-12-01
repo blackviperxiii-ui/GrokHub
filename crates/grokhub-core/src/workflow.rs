@@ -1,0 +1,805 @@
+//! Gated workflows on a Workboard card: ordered steps, each with what done
+//! means and a gate, a check that must pass before the step is Done. Every
+//! check leaves proof on the step, a failed check sends the step back to its
+//! doer with the reason, and after the retry cap the card is Blocked.
+//!
+//! Data, not code, like [`crate::playbook`]: shipped templates in
+//! `assets/workflows/`. This module checks a template's shape and runs the
+//! step state machine. Running a gate (commands through the hard-class
+//! check, the reviewer's own session, a person's answer) is `grokhub-agent`'s.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::work_item::{clean_card, clip_line, StepStatus, WorkStep, STEPS_MAX, STEP_TEXT_MAX};
+use crate::work_run::checkpoint;
+use crate::work_triage::{block_card, place_card};
+use crate::workboard::{BoardCard, BoardStatus, KanbanColumn};
+
+/// The workflows GrokHub ships, as TOML text.
+pub const BUILTIN: &[&str] = &[
+    include_str!("../assets/workflows/default.toml"),
+    include_str!("../assets/workflows/code-change.toml"),
+    include_str!("../assets/workflows/pc-driver-update.toml"),
+    include_str!("../assets/workflows/game-mod-install.toml"),
+    include_str!("../assets/workflows/shader-cache-clear.toml"),
+    include_str!("../assets/workflows/app-update.toml"),
+];
+
+pub const ID_MAX: usize = 48;
+pub const NAME_MAX: usize = 60;
+/// Longest summary, done-when, ask or command.
+pub const TEXT_MAX: usize = 300;
+pub const RETRY_DEFAULT: u32 = 3;
+pub const RETRY_MAX: u32 = 10;
+pub const BACKOFF_DEFAULT_S: u64 = 30;
+/// The longest wait between two checks of one step.
+pub const BACKOFF_MAX_S: u64 = 15 * 60;
+pub const REASON_MAX: usize = 160;
+pub const EVIDENCE_ITEMS_MAX: usize = 4;
+pub const EVIDENCE_ITEM_MAX: usize = 200;
+pub const BY_MAX: usize = 64;
+/// Gate results kept on a step, newest last.
+pub const PROOF_KEEP: usize = 3;
+pub const STAYS_UP_MAX_S: u32 = 600;
+pub const VARS_MAX: usize = 8;
+pub const VAR_VALUE_MAX: usize = 300;
+/// The kind of a card's progress log line for a check.
+pub const LOG_KIND: &str = "check";
+
+/// Words no workflow text may use: a gate can't drop an approval.
+const REFUSED: &[&str] = &[
+    "skip approval",
+    "no approval",
+    "without approval",
+    "bypass",
+    "don't ask",
+    "never ask",
+    "without asking",
+];
+
+/// The check a step must pass. `{name}` in a text field is the card's value
+/// for `name`, filled in when the gate runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Gate {
+    /// Exits 0, and its output matches `expect` when one is set. With
+    /// `stays_up_s`, passes when it is still running after that many seconds
+    /// (a game that launched and stayed up). A hard-class command must be
+    /// `risky`, and a risky one waits for your yes every time.
+    Command {
+        run: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        expect: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        risky: bool,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        stays_up_s: u32,
+    },
+    FileExists {
+        path: String,
+    },
+    /// Every check on a pull request (`owner/repo#123`) or ref
+    /// (`owner/repo@ref`) passed. Read-only.
+    CiGreen {
+        target: String,
+    },
+    /// `shot` differs from `reference` in at most `max_diff_pct` percent of pixels.
+    ScreenshotDiff {
+        shot: String,
+        reference: String,
+        max_diff_pct: u8,
+    },
+    /// A second model pass, in its own session on another model than the doer's.
+    Reviewer {
+        ask: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+    },
+    /// Waits for your yes and never passes on its own.
+    Human {
+        ask: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateKind {
+    Command,
+    FileExists,
+    CiGreen,
+    ScreenshotDiff,
+    Reviewer,
+    Human,
+}
+
+impl GateKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::FileExists => "file",
+            Self::CiGreen => "CI",
+            Self::ScreenshotDiff => "screenshot",
+            Self::Reviewer => "review",
+            Self::Human => "your OK",
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Gate {
+    pub fn kind(&self) -> GateKind {
+        match self {
+            Self::Command { .. } => GateKind::Command,
+            Self::FileExists { .. } => GateKind::FileExists,
+            Self::CiGreen { .. } => GateKind::CiGreen,
+            Self::ScreenshotDiff { .. } => GateKind::ScreenshotDiff,
+            Self::Reviewer { .. } => GateKind::Reviewer,
+            Self::Human { .. } => GateKind::Human,
+        }
+    }
+
+    /// Waits for your yes before it runs: a person's check, or a risky command.
+    pub fn needs_you(&self) -> bool {
+        matches!(self, Self::Human { .. } | Self::Command { risky: true, .. })
+    }
+
+    fn texts_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Command { run, expect, .. } => vec![run, expect],
+            Self::FileExists { path } => vec![path],
+            Self::CiGreen { target } => vec![target],
+            Self::ScreenshotDiff {
+                shot, reference, ..
+            } => vec![shot, reference],
+            Self::Reviewer { ask, model } => vec![ask, model],
+            Self::Human { ask } => vec![ask],
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut g = self.clone();
+        let mut out: Vec<String> = Vec::new();
+        for t in g.texts_mut() {
+            for n in placeholders(t) {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    }
+
+    /// The gate with every `{name}` filled from `vars`. An error names the
+    /// first value the card doesn't have yet.
+    pub fn with_vars(&self, vars: &BTreeMap<String, String>) -> Result<Gate, String> {
+        let mut g = self.clone();
+        for t in g.texts_mut() {
+            for n in placeholders(t) {
+                let v = vars
+                    .get(&n)
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| format!("This check needs a value for `{n}` first."))?;
+                *t = t.replace(&format!("{{{n}}}"), v);
+            }
+        }
+        Ok(g)
+    }
+}
+
+/// The `{name}` placeholders in `text`: a-z first, then a-z, 0-9 and _, so a
+/// regex count like `\d{3}` is not one.
+fn placeholders(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { break };
+        let name = &after[..close];
+        if name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            out.push(name.to_string());
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+/// One gate result kept on the step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proof {
+    pub kind: GateKind,
+    pub verdict: Verdict,
+    pub reason: String,
+    /// A log tail, a diff stat, a screenshot path or a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// Who or what ran the check: `shell`, `GitHub`, `you`, a reviewer model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+impl Proof {
+    pub fn new(kind: GateKind, verdict: Verdict, reason: &str, by: &str) -> Self {
+        Self {
+            kind,
+            verdict,
+            reason: reason.to_string(),
+            evidence: Vec::new(),
+            by: by.to_string(),
+            at_ms: 0,
+        }
+    }
+
+    pub fn with_evidence(mut self, evidence: Vec<String>) -> Self {
+        self.evidence = evidence;
+        self
+    }
+
+    /// Every field within its cap. Evidence keeps its line breaks (a log
+    /// tail), cut to [`EVIDENCE_ITEM_MAX`] bytes from the end.
+    pub fn clean(self) -> Self {
+        Self {
+            reason: clip_line(&self.reason, REASON_MAX),
+            evidence: self
+                .evidence
+                .iter()
+                .map(|e| tail(e.trim(), EVIDENCE_ITEM_MAX))
+                .filter(|e| !e.is_empty())
+                .take(EVIDENCE_ITEMS_MAX)
+                .collect(),
+            by: clip_line(&self.by, BY_MAX),
+            ..self
+        }
+    }
+}
+
+/// The last `max` bytes of `text`, on a character boundary.
+fn tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    #[serde(default = "retry_default")]
+    pub max: u32,
+    #[serde(default = "backoff_default")]
+    pub backoff_s: u64,
+}
+
+fn retry_default() -> u32 {
+    RETRY_DEFAULT
+}
+
+fn backoff_default() -> u64 {
+    BACKOFF_DEFAULT_S
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            max: RETRY_DEFAULT,
+            backoff_s: BACKOFF_DEFAULT_S,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateStep {
+    pub name: String,
+    pub done_when: String,
+    pub gate: Gate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Template {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub retry: Retry,
+    /// The values its gates name as `{name}`, set when the workflow is attached.
+    #[serde(default)]
+    pub vars: Vec<String>,
+    #[serde(rename = "step")]
+    pub steps: Vec<TemplateStep>,
+}
+
+fn text(field: &str, s: &str, max: usize) -> Result<(), String> {
+    if s.trim().is_empty() || s.chars().count() > max {
+        return Err(format!("{field} must be 1 to {max} characters"));
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(w) = REFUSED.iter().find(|w| lower.contains(*w)) {
+        return Err(format!(
+            "{field} says \"{w}\"; a gate can't drop an approval"
+        ));
+    }
+    Ok(())
+}
+
+fn var_ok(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The shape checks: id and lengths, 1 to [`STEPS_MAX`] steps, a retry cap of
+/// 1 to [`RETRY_MAX`], every `{name}` declared in `vars` and every var used,
+/// and gate values in range.
+pub fn check(t: &Template) -> Result<(), String> {
+    if !crate::playbook::id_ok(&t.id) || t.id.len() > ID_MAX {
+        return Err(format!("id must be 1 to {ID_MAX} of a-z, 0-9 and -"));
+    }
+    text("name", &t.name, NAME_MAX)?;
+    text("summary", &t.summary, TEXT_MAX)?;
+    if t.retry.max == 0 || t.retry.max > RETRY_MAX {
+        return Err(format!("retry.max must be 1 to {RETRY_MAX}"));
+    }
+    if t.retry.backoff_s > BACKOFF_MAX_S {
+        return Err(format!("retry.backoff_s must be at most {BACKOFF_MAX_S}"));
+    }
+    if t.steps.is_empty() || t.steps.len() > STEPS_MAX {
+        return Err(format!("a workflow needs 1 to {STEPS_MAX} steps"));
+    }
+    if t.vars.len() > VARS_MAX {
+        return Err(format!("a workflow names at most {VARS_MAX} vars"));
+    }
+    if let Some(bad) = t.vars.iter().find(|v| !var_ok(v)) {
+        return Err(format!(
+            "var `{bad}` must be 1 to 32 of a-z, 0-9 and _, starting with a letter"
+        ));
+    }
+    let mut used: Vec<String> = Vec::new();
+    for s in &t.steps {
+        text("a step name", &s.name, STEP_TEXT_MAX)?;
+        text("done_when", &s.done_when, TEXT_MAX)?;
+        let mut g = s.gate.clone();
+        for t in g.texts_mut() {
+            if t.chars().count() > TEXT_MAX {
+                return Err(format!(
+                    "step \"{}\": gate text must be at most {TEXT_MAX} characters",
+                    s.name
+                ));
+            }
+        }
+        match &s.gate {
+            Gate::Command {
+                run,
+                expect,
+                stays_up_s,
+                ..
+            } => {
+                text("a command gate's run", run, TEXT_MAX)?;
+                if !expect.is_empty() {
+                    regex::Regex::new(expect).map_err(|e| {
+                        format!("step \"{}\": expect is not a valid regex: {e}", s.name)
+                    })?;
+                }
+                if *stays_up_s > STAYS_UP_MAX_S {
+                    return Err(format!(
+                        "step \"{}\": stays_up_s must be at most {STAYS_UP_MAX_S}",
+                        s.name
+                    ));
+                }
+            }
+            Gate::FileExists { path } => text("a file gate's path", path, TEXT_MAX)?,
+            Gate::CiGreen { target } => text("a CI gate's target", target, TEXT_MAX)?,
+            Gate::ScreenshotDiff {
+                shot,
+                reference,
+                max_diff_pct,
+            } => {
+                text("a screenshot gate's shot", shot, TEXT_MAX)?;
+                text("a screenshot gate's reference", reference, TEXT_MAX)?;
+                if *max_diff_pct > 100 {
+                    return Err(format!(
+                        "step \"{}\": max_diff_pct must be 0 to 100",
+                        s.name
+                    ));
+                }
+            }
+            Gate::Reviewer { ask, .. } | Gate::Human { ask } => {
+                text("a gate's ask", ask, TEXT_MAX)?
+            }
+        }
+        for n in s.gate.names() {
+            if !t.vars.contains(&n) {
+                return Err(format!(
+                    "step \"{}\" names `{{{n}}}`, which is not in vars",
+                    s.name
+                ));
+            }
+            used.push(n);
+        }
+    }
+    if let Some(unused) = t.vars.iter().find(|v| !used.contains(v)) {
+        return Err(format!("var `{unused}` is never used by a gate"));
+    }
+    Ok(())
+}
+
+/// Parse one workflow file and check its shape.
+pub fn parse(text: &str) -> Result<Template, String> {
+    let t: Template = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    check(&t)?;
+    Ok(t)
+}
+
+/// The shipped workflows that parse (all of them; a test holds that).
+pub fn builtins() -> Vec<Template> {
+    BUILTIN.iter().filter_map(|t| parse(t).ok()).collect()
+}
+
+/// The workflow a card runs: which template, its retry policy and the values
+/// its gates fill in. The steps themselves live on the card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWorkflow {
+    pub id: String,
+    pub name: String,
+    pub retry_max: u32,
+    pub backoff_s: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+}
+
+impl CardWorkflow {
+    /// `vars` merged in: only names the template declared, each on one line
+    /// within [`VAR_VALUE_MAX`]. An empty value clears one.
+    pub fn set_vars(
+        &mut self,
+        declared: &[String],
+        vars: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for (k, v) in vars {
+            if !declared.contains(k) {
+                return Err(format!("This workflow has no value named `{k}`."));
+            }
+            let v = clip_line(v, VAR_VALUE_MAX);
+            if v.is_empty() {
+                self.vars.remove(k);
+            } else {
+                self.vars.insert(k.clone(), v);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find(cards: &mut [BoardCard], id: &str) -> Result<usize, String> {
+    cards
+        .iter()
+        .position(|c| c.id == id)
+        .ok_or_else(|| "That card is gone.".to_string())
+}
+
+/// Put `t` on card `id`: its steps replace the card's, the first one starts,
+/// and the plan is fixed (a run's to-do list never rewrites it).
+pub fn attach(
+    cards: &mut [BoardCard],
+    id: &str,
+    t: &Template,
+    vars: &BTreeMap<String, String>,
+    now: u64,
+) -> Result<(), String> {
+    check(t)?;
+    let i = find(cards, id)?;
+    let c = &mut cards[i];
+    if let Some(w) = &c.workflow {
+        return Err(format!("This card already runs the {} workflow.", w.name));
+    }
+    if c.status == BoardStatus::Dismissed {
+        return Err("It is archived. Restore it first.".into());
+    }
+    let mut w = CardWorkflow {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        retry_max: t.retry.max,
+        backoff_s: t.retry.backoff_s,
+        vars: BTreeMap::new(),
+    };
+    w.set_vars(&t.vars, vars)?;
+    c.steps = t
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(n, s)| WorkStep {
+            text: clip_line(&s.name, STEP_TEXT_MAX),
+            status: if n == 0 {
+                StepStatus::Doing
+            } else {
+                StepStatus::Planned
+            },
+            gate: Some(s.gate.clone()),
+            done_when: clip_line(&s.done_when, crate::workflow::TEXT_MAX),
+            ..WorkStep::default()
+        })
+        .collect();
+    c.user_steps = true;
+    c.workflow = Some(w);
+    c.touched = true;
+    let next = c.steps[0].text.clone();
+    let cp = checkpoint(c);
+    cp.next = next;
+    cp.at_ms = now;
+    clean_card(c);
+    Ok(())
+}
+
+/// The step the workflow is on: the first one not Done or Skipped.
+pub fn current(card: &BoardCard) -> Option<usize> {
+    card.steps
+        .iter()
+        .position(|s| !matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+}
+
+/// A gated step may be Done only with a passing check as its newest proof.
+pub fn done_allowed(step: &WorkStep) -> bool {
+    step.gate.is_none()
+        || step
+            .proof
+            .last()
+            .is_some_and(|p| p.verdict == Verdict::Pass && !p.reason.trim().is_empty())
+}
+
+/// Mark step `step` of card `id` Done by hand: refused for a gated step
+/// whose newest proof is not a pass.
+pub fn mark_done(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<(), String> {
+    let i = find(cards, id)?;
+    let c = &mut cards[i];
+    let s = c
+        .steps
+        .get_mut(step)
+        .ok_or_else(|| "That step is gone.".to_string())?;
+    if !done_allowed(s) {
+        return Err(format!(
+            "\"{}\" needs a passing check before it is Done.",
+            s.text
+        ));
+    }
+    s.status = StepStatus::Done;
+    checkpoint(c).at_ms = now;
+    Ok(())
+}
+
+/// Move the workflow on by hand: a Planned step starts, and a Failed one
+/// (its card Blocked after the retry cap) starts over with no attempts and
+/// the card back in Doing. A step in Doing waits for its check. The step's index.
+pub fn advance(cards: &mut [BoardCard], id: &str, now: u64) -> Result<usize, String> {
+    let i = find(cards, id)?;
+    if cards[i].workflow.is_none() {
+        return Err("This card runs no workflow.".into());
+    }
+    let n = current(&cards[i]).ok_or_else(|| "Every step is done.".to_string())?;
+    match cards[i].steps[n].status {
+        StepStatus::Doing => return Ok(n),
+        StepStatus::Planned => cards[i].steps[n].status = StepStatus::Doing,
+        StepStatus::Failed => {
+            let s = &mut cards[i].steps[n];
+            s.status = StepStatus::Doing;
+            s.attempts = 0;
+            s.retry_at_ms = 0;
+            s.parked_ms = 0;
+            if cards[i].status == BoardStatus::Blocked {
+                place_card(cards, id, KanbanColumn::Doing, None, now);
+            }
+        }
+        StepStatus::Done | StepStatus::Skipped => {}
+    }
+    let c = &mut cards[i];
+    let next = c.steps[n].text.clone();
+    let cp = checkpoint(c);
+    cp.next = next;
+    cp.at_ms = now;
+    clean_card(c);
+    Ok(n)
+}
+
+/// Step `step` of `card` may run its check now: the workflow is on it, it is
+/// in Doing and any backoff has passed. The step's gate.
+pub fn ready(card: &BoardCard, step: usize, now: u64) -> Result<&Gate, String> {
+    if card.workflow.is_none() {
+        return Err("This card runs no workflow.".into());
+    }
+    if current(card) != Some(step) {
+        return Err("Check the step the workflow is on.".into());
+    }
+    let s = &card.steps[step];
+    if s.status != StepStatus::Doing {
+        return Err(format!("\"{}\" is not in Doing.", s.text));
+    }
+    if now < s.retry_at_ms {
+        return Err(format!(
+            "\"{}\" can be checked again in {}s.",
+            s.text,
+            (s.retry_at_ms - now).div_ceil(1000)
+        ));
+    }
+    s.gate
+        .as_ref()
+        .ok_or_else(|| format!("\"{}\" has no check.", s.text))
+}
+
+/// The gate parked for your answer at `now`; kept until it is answered or
+/// its time runs out. The time it parked at, which a second park keeps.
+pub fn park(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<u64, String> {
+    let i = find(cards, id)?;
+    ready(&cards[i], step, now)?;
+    let s = &mut cards[i].steps[step];
+    if s.parked_ms == 0 {
+        s.parked_ms = now;
+    }
+    Ok(s.parked_ms)
+}
+
+/// Wait before check number `attempt + 1`: `base` doubled per failed check, at
+/// most [`BACKOFF_MAX_S`]. Milliseconds.
+pub fn backoff_ms(base_s: u64, attempt: u32) -> u64 {
+    let doubled = base_s.saturating_mul(1u64 << attempt.saturating_sub(1).min(16));
+    doubled.min(BACKOFF_MAX_S) * 1000
+}
+
+/// What a recorded check did to the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Passed; the workflow is on this step now.
+    Advanced { next: usize },
+    /// Passed the last step; the card is Done.
+    Finished,
+    /// Failed; the doer gets the reason and the step may be checked again from `at_ms`.
+    Retry { attempt: u32, at_ms: u64 },
+    /// Failed at the retry cap; the step is Failed and the card Blocked.
+    Blocked,
+}
+
+/// Record a check's result on step `step` of card `id`. A pass makes the step
+/// Done and starts the next; a fail sends the step back with its reason, and
+/// the failure that reaches the retry cap fails the step and blocks the card.
+pub fn record(
+    cards: &mut [BoardCard],
+    id: &str,
+    step: usize,
+    proof: Proof,
+    now: u64,
+) -> Result<Outcome, String> {
+    let i = find(cards, id)?;
+    let gate = ready(&cards[i], step, now)?;
+    if gate.kind() != proof.kind {
+        return Err(format!(
+            "That is a {} result; this step's check is {}.",
+            proof.kind.label(),
+            gate.kind().label()
+        ));
+    }
+    let proof = Proof {
+        at_ms: now,
+        ..proof.clean()
+    };
+    if proof.reason.is_empty() {
+        return Err("A check result needs a reason.".into());
+    }
+    let (retry_max, backoff_s) = cards[i]
+        .workflow
+        .as_ref()
+        .map(|w| (w.retry_max.max(1), w.backoff_s))
+        .unwrap_or((RETRY_DEFAULT, BACKOFF_DEFAULT_S));
+    let verdict = proof.verdict;
+    let reason = proof.reason.clone();
+    let s = &mut cards[i].steps[step];
+    s.attempts = s.attempts.saturating_add(1);
+    s.parked_ms = 0;
+    s.proof.push(proof);
+    if s.proof.len() > PROOF_KEEP {
+        let drop = s.proof.len() - PROOF_KEEP;
+        s.proof.drain(..drop);
+    }
+    let attempt = s.attempts;
+    let name = s.text.clone();
+    let outcome = match verdict {
+        Verdict::Pass => {
+            s.status = StepStatus::Done;
+            s.retry_at_ms = 0;
+            match current(&cards[i]) {
+                Some(next) => {
+                    let n = &mut cards[i].steps[next];
+                    if n.status == StepStatus::Planned {
+                        n.status = StepStatus::Doing;
+                    }
+                    let text = n.text.clone();
+                    let c = &mut cards[i];
+                    let cp = checkpoint(c);
+                    cp.next = text;
+                    cp.at_ms = now;
+                    Outcome::Advanced { next }
+                }
+                None => {
+                    let cp = checkpoint(&mut cards[i]);
+                    cp.next.clear();
+                    cp.at_ms = now;
+                    place_card(cards, id, KanbanColumn::Done, None, now);
+                    Outcome::Finished
+                }
+            }
+        }
+        Verdict::Fail if attempt >= retry_max => {
+            s.status = StepStatus::Failed;
+            s.retry_at_ms = 0;
+            block_card(
+                cards,
+                id,
+                &format!("{name} failed its check: {reason}"),
+                now,
+            )?;
+            Outcome::Blocked
+        }
+        Verdict::Fail => {
+            let at_ms = now + backoff_ms(backoff_s, attempt);
+            s.retry_at_ms = at_ms;
+            let cp = checkpoint(&mut cards[i]);
+            cp.next = format!("Fix {name}, then check again: {reason}");
+            cp.at_ms = now;
+            Outcome::Retry { attempt, at_ms }
+        }
+    };
+    clean_card(&mut cards[i]);
+    Ok(outcome)
+}
+
+/// The card's progress log line for a check: the step, the gate, the verdict,
+/// who ran it and why.
+pub fn log_text(step: &str, proof: &Proof) -> String {
+    let verdict = match proof.verdict {
+        Verdict::Pass => "passed",
+        Verdict::Fail => "failed",
+    };
+    let by = if proof.by.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", proof.by)
+    };
+    format!(
+        "{step}: {} check {verdict}{by}: {}",
+        proof.kind.label(),
+        proof.reason
+    )
+}
+
+pub mod checkin;
+pub mod share;
+
+#[cfg(test)]
+mod tests;

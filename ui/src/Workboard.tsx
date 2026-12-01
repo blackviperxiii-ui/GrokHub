@@ -5,12 +5,10 @@ import {
   type CSSProperties,
   type DragEvent,
   type FormEvent,
-  type KeyboardEvent,
 } from "react";
 import {
   getWorkboard,
   workboardAct,
-  workboardAdd,
   workboardDeleteArchived,
   workboardLog,
   workboardPlaybook,
@@ -32,7 +30,13 @@ import { StatusTracker, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
+import { PageShell } from "./LayoutPrimitives";
+import { Menu, MenuItem } from "./Menu";
 import { PageHead } from "./ui";
+import { WorkflowDetail } from "./ProofDrawer";
+import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
+import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
+import { ago } from "./ago";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -56,15 +60,6 @@ const STEP_MARK: Record<BoardCard["steps"][number]["status"], string> = {
 function clip(text: string, max: number): string {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
-}
-
-/** "just now", "5m ago", "3h ago", "2d ago". */
-export function ago(at: number, now: number): string {
-  const s = Math.max(0, Math.round((now - at) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }
 
 type Lanes = { lane: BoardLane; label: string }[];
@@ -127,6 +122,7 @@ export function Workboard({
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
   const [page, setPage] = useState<BoardPage | null>(null);
+  const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
   const [note, setNote] = useState<string | null>(null);
@@ -204,9 +200,11 @@ export function Workboard({
   async function add(event: FormEvent) {
     event.preventDefault();
     if (!title.trim() || busy) return;
-    if (await run(() => workboardAdd(title, detail), "Added to Todo.")) {
+    const done = pick ? "Added to Todo with its workflow." : "Added to Todo.";
+    if (await run(() => addCard(page, title, detail, pick), done)) {
       setTitle("");
       setDetail("");
+      setPick(null);
     }
   }
 
@@ -278,7 +276,7 @@ export function Workboard({
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
 
   return (
-    <section className="workboard" aria-label="Workboard">
+    <PageShell className="workboard" aria-label="Workboard">
       <PageHead title="Workboard" />
       <div className="workboard-kinds" role="tablist" aria-label="Board kind">
         <button
@@ -321,6 +319,7 @@ export function Workboard({
           value={detail}
           onChange={(e) => setDetail(e.target.value)}
         />
+        <WorkflowPicker value={pick} onChange={setPick} />
         <button type="submit" disabled={busy || !title.trim()}>
           Add card
         </button>
@@ -451,7 +450,7 @@ export function Workboard({
       )}
         </>
       )}
-    </section>
+    </PageShell>
   );
 }
 
@@ -573,19 +572,6 @@ function MoveMenu({
     button.current?.focus();
   }
 
-  function onKey(event: KeyboardEvent) {
-    const items = [...(menu.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
-    const at = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close();
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      items[(at + step + items.length) % items.length]?.focus();
-    }
-  }
-
   return (
     <span className="board-move">
       <button
@@ -599,21 +585,19 @@ function MoveMenu({
         Move
       </button>
       {open && (
-        <div ref={menu} className="board-menu" role="menu" aria-label="Move to" onKeyDown={onKey}>
+        <Menu ref={menu} className="board-menu" aria-label="Move to" onClose={close}>
           {dests.map((d) => (
-            <button
+            <MenuItem
               key={d.lane}
-              type="button"
-              role="menuitem"
               onClick={() => {
                 close();
                 onMove(d.lane);
               }}
             >
               {d.label}
-            </button>
+            </MenuItem>
           ))}
-        </div>
+        </Menu>
       )}
     </span>
   );
@@ -637,6 +621,8 @@ function CardDetail({
   onNow,
   onPage,
   onError,
+  checking,
+  onChecking,
 }: {
   card: BoardCard;
   lane: BoardLane;
@@ -645,6 +631,8 @@ function CardDetail({
   busy: boolean;
   now: number;
   resumable: boolean;
+  checking: number | null;
+  onChecking: (step: number | null) => void;
   onAct: OnAct;
   onWork: () => void;
   onResume: () => void;
@@ -680,7 +668,16 @@ function CardDetail({
         onError={onError}
       />
       {card.userSteps && card.steps.length > 0 && <p className="card-status">Your plan</p>}
-      {card.steps.length > 0 && (
+      {hasWorkflow(card) ? (
+        <WorkflowDetail
+          card={card}
+          busy={busy}
+          checking={checking}
+          onChecking={onChecking}
+          onPage={onPage}
+          onError={onError}
+        />
+      ) : card.steps.length > 0 && (
         <ol className="work-steps" aria-label="Steps">
           {card.steps.map((step, i) => (
             <li key={i} className={`work-step ${step.status}`}>
@@ -838,6 +835,8 @@ function BoardCardRow({
 }) {
   const [editing, setEditing] = useState<{ title: string; detail: string } | null>(null);
   const [notes, setNotes] = useState<string | null>(null);
+  const [editPick, setEditPick] = useState<WorkflowPick>(null);
+  const [checking, setChecking] = useState<number | null>(null);
   const [done, total] = card.progress;
 
   async function saveEdit(event: FormEvent) {
@@ -845,6 +844,13 @@ function BoardCardRow({
     if (!editing || !editing.title.trim()) return;
     if (await onAct({ kind: "edit", title: editing.title, detail: editing.detail }, "Saved.")) {
       setEditing(null);
+      try {
+        const page = await attachPick(card.id, editPick);
+        if (page) onPage(page);
+      } catch (err) {
+        onError(err);
+      }
+      setEditPick(null);
     }
   }
 
@@ -890,6 +896,11 @@ function BoardCardRow({
             value={editing.detail}
             onChange={(e) => setEditing({ ...editing, detail: e.target.value })}
           />
+          <WorkflowPicker
+            value={editPick}
+            onChange={setEditPick}
+            noneLabel={card.workflow ? `Keep ${card.workflow.name}` : "No workflow"}
+          />
           <div className="card-buttons">
             <button type="submit" disabled={busy || !editing.title.trim()}>
               Save
@@ -925,6 +936,16 @@ function BoardCardRow({
             )}
             {meta.length > 0 && <span className="card-status">{meta.join(" · ")}</span>}
           </div>
+          {hasWorkflow(card) && (
+            <WorkflowRail
+              card={card}
+              blocked={lane === "blocked"}
+              checking={checking}
+              busy={busy}
+              onPage={onPage}
+              onError={onError}
+            />
+          )}
           {card.detail && <div className="card-status">{card.detail}</div>}
           {card.result && (
             <details className="board-report board-result" open>
@@ -976,6 +997,8 @@ function BoardCardRow({
           onNow={onNow}
           onPage={onPage}
           onError={onError}
+          checking={checking}
+          onChecking={setChecking}
         />
       )}
       {editing === null && notes === null && (

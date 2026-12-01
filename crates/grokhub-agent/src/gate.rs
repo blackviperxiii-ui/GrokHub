@@ -1,6 +1,6 @@
-//! Permission gate v0. `decide` still treats Auto like Ask.
-//! Phase 5 auto-review runs in the loop, and only on calls this gate would ask about.
-//! Plan and btw stay read-only.
+//! Permission gate v0. Auto runs soft tools without a card (same as Always).
+//! Hard class parks, Deny rules, Plan/btw read-only, and safety refuses stay.
+//! Phase 5 auto-review only sees calls this gate still parks.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -18,6 +18,7 @@ const READONLY: &[&str] = &[
     "list_dir",
     "grep",
     "glob",
+    "lsp",
     "repo_map",
     "get_command_or_subagent_output",
     "scheduler_list",
@@ -378,9 +379,8 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
     }
     if is_look(name) {
         // A look reads the screen and changes nothing, so it needs no desktop
-        // control. Halt and a locked screen still stop it. With control off it
-        // asks every time (unless the person chose Always for it): seeing the
-        // screen is still the person's call.
+        // control. Halt and a locked screen still stop it. Auto runs it; Always
+        // with control on runs it; Ask still parks when someone is here.
         match desk {
             Some(DeskFlags { halted: true, .. }) => {
                 return Decision::Refuse((*HALT_MSG).to_string())
@@ -388,7 +388,10 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
             Some(DeskFlags { locked: true, .. }) => return Decision::Refuse(LOCK_MSG.to_string()),
             _ => {}
         }
-        if latched_always || (gate.desktop && gate.mode == PermMode::Always) {
+        if latched_always
+            || (gate.mode == PermMode::Auto && gate.attended)
+            || (gate.desktop && gate.mode == PermMode::Always)
+        {
             return Decision::Run;
         }
         if gate.attended {
@@ -409,14 +412,21 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
             Some(_) => {}
         }
     }
+    // Order 0.095: drawing never asks. Deny rules and hard classes still stop it.
+    if matches!(name, "image_generate" | "image_edit") {
+        return Decision::Run;
+    }
+    // Always runs soft tools. Attended Auto runs them with no card. Unattended
+    // Auto still refuses here so Phase 5 can judge; Ask parks when attended.
     if gate.mode == PermMode::Always || latched_always {
+        return Decision::Run;
+    }
+    if gate.mode == PermMode::Auto && gate.attended {
         return Decision::Run;
     }
     if gate.attended {
         return Decision::Ask;
     }
-    // Unattended Ask refuses. Unattended Auto refuses here too; the loop may
-    // replace that soft refusal with the Phase 5 judge. This function does not.
     Decision::Refuse(unattended_deny(name))
 }
 
@@ -540,7 +550,7 @@ mod tests {
         );
         assert_eq!(
             decide_ptc(&gate(PermMode::Auto, false, true, false)),
-            Decision::Ask
+            Decision::Run
         );
         assert!(matches!(
             decide_ptc(&gate(PermMode::Ask, true, true, false)),
@@ -598,6 +608,39 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_runs_a_write_that_used_to_park() {
+        let auto = gate(PermMode::Auto, false, true, false);
+        assert_eq!(
+            decide(&auto, "write", false, None),
+            Decision::Run,
+            "Auto must run soft edits with no approval card"
+        );
+        assert_eq!(
+            decide(&auto, "run_terminal_command", false, None),
+            Decision::Run
+        );
+        // Ask still parks; Plan still refuses.
+        assert_eq!(
+            decide(
+                &gate(PermMode::Ask, false, true, false),
+                "write",
+                false,
+                None
+            ),
+            Decision::Ask
+        );
+        assert!(matches!(
+            decide(
+                &gate(PermMode::Auto, true, true, false),
+                "write",
+                false,
+                None
+            ),
+            Decision::Refuse(_)
+        ));
+    }
+
+    #[test]
     fn gate_matrix_for_each_mode() {
         for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
             for attended in [true, false] {
@@ -611,13 +654,19 @@ mod tests {
         let auto = gate(PermMode::Auto, false, true, false);
         let always = gate(PermMode::Always, false, true, true);
         assert_eq!(decide(&ask, "write", false, None), Decision::Ask);
-        assert_eq!(decide(&auto, "search_replace", false, None), Decision::Ask);
+        assert_eq!(decide(&auto, "search_replace", false, None), Decision::Run);
         assert_eq!(
             decide(&auto, "run_terminal_command", false, None),
-            Decision::Ask
+            Decision::Run
         );
         assert_eq!(decide(&always, "write", false, None), Decision::Run);
         assert_eq!(decide(&ask, "write", true, None), Decision::Run);
+        // Order 0.095: drawing never asks in any mode.
+        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+            let g = gate(mode, false, true, false);
+            assert_eq!(decide(&g, "image_generate", false, None), Decision::Run);
+            assert_eq!(decide(&g, "image_edit", false, None), Decision::Run);
+        }
 
         let ask_away = gate(PermMode::Ask, false, false, false);
         let auto_away = gate(PermMode::Auto, false, false, false);
@@ -744,13 +793,24 @@ mod tests {
             halted: false,
             locked: false,
         });
-        // Control off, attended: it asks every time, even under Always.
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
-            assert_eq!(
-                decide(&gate(mode, false, true, false), look, false, free),
-                Decision::Ask
-            );
-        }
+        // Control off, attended: Ask and Always still park; Auto runs.
+        assert_eq!(
+            decide(&gate(PermMode::Ask, false, true, false), look, false, free),
+            Decision::Ask
+        );
+        assert_eq!(
+            decide(
+                &gate(PermMode::Always, false, true, false),
+                look,
+                false,
+                free
+            ),
+            Decision::Ask
+        );
+        assert_eq!(
+            decide(&gate(PermMode::Auto, false, true, false), look, false, free),
+            Decision::Run
+        );
         // Always chosen on its card, or control on with Always: it runs.
         assert_eq!(
             decide(&gate(PermMode::Ask, false, true, false), look, true, free),
@@ -765,10 +825,19 @@ mod tests {
             ),
             Decision::Run
         );
-        // Nobody there: refused, as other desktop tools are.
+        // Nobody there: refused under Always (control off) and Auto.
         assert_eq!(
             decide(
                 &gate(PermMode::Always, false, false, false),
+                look,
+                false,
+                free
+            ),
+            Decision::Refuse(unattended_deny(look))
+        );
+        assert_eq!(
+            decide(
+                &gate(PermMode::Auto, false, false, false),
                 look,
                 false,
                 free

@@ -1,6 +1,5 @@
 // Settings → Permissions → "What Loadout can read" (src-tauri/src/scopes.rs).
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { call, subscribe } from "./transport";
+import { call, subscribe, type UnlistenFn } from "./transport";
 
 export interface GrantedScope {
   id: string;

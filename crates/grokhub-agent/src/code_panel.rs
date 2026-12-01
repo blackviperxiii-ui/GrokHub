@@ -28,6 +28,8 @@ use crate::stall::Did;
 
 /// Per-project toggle store in `{config_dir}`.
 pub const SETTINGS_FILE: &str = "code-panel-settings.json";
+/// App-wide local-only, separate from the Code tab setting.
+pub const APP_LOCAL_ONLY_FILE: &str = "app-local-only.json";
 /// Per-project backup index in `{config_dir}`.
 pub const BACKUPS_FILE: &str = "code-panel-backups.json";
 /// Folder inside a non-git workspace holding pre-action copies.
@@ -131,8 +133,11 @@ const PACKAGE_INSTALLERS: &[(&str, &[&str])] = &[
 pub struct PanelSettings {
     /// Route Code turns to local models only, work through the task list
     /// without waiting, checkpoint before risky steps, and enforce loop/stall
-    /// guards.
+    /// guards. Nonstop behavior only. Routing reads [`Self::code_local_only`].
     pub local_only_nonstop: bool,
+    /// Code tab only. When set, Code-tab conversations for this project route
+    /// to local models. App-wide local-only is a separate setting.
+    pub code_local_only: bool,
     /// When Allow always is on, back up before risky-looking actions and
     /// continue without prompting (hard-class and dangerous commands still ask).
     pub backup_before_risky: bool,
@@ -148,6 +153,7 @@ impl Default for PanelSettings {
     fn default() -> Self {
         Self {
             local_only_nonstop: false,
+            code_local_only: false,
             backup_before_risky: false,
             max_repeated_failures: DEFAULT_MAX_REPEATED_FAILURES,
             stall_timeout_mins: DEFAULT_STALL_TIMEOUT_MINS,
@@ -431,15 +437,103 @@ pub fn session_settings(conversation_id: &str) -> Option<(PathBuf, PathBuf, Pane
     Some((bound.config_dir, bound.workspace, cfg))
 }
 
-/// True when `conversation_id` belongs to a Code tab project with
-/// "Local models only and nonstop coding" enabled.
+/// Per-run override after the user confirms a heavy skill warning in Code local-only mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeavySkillOverride {
+    LocalAnyway,
+    CloudOnce(String),
+}
+
+static HEAVY_OVERRIDES: OnceLock<Mutex<HashMap<String, HeavySkillOverride>>> = OnceLock::new();
+
+fn heavy_overrides() -> &'static Mutex<HashMap<String, HeavySkillOverride>> {
+    HEAVY_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn heavy_override_key(conversation_id: &str) -> String {
+    conversation_id
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn set_heavy_override(conversation_id: &str, ov: HeavySkillOverride) {
+    let key = heavy_override_key(conversation_id);
+    if !key.is_empty() {
+        heavy_overrides()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, ov);
+    }
+}
+
+pub fn peek_heavy_override(conversation_id: &str) -> Option<HeavySkillOverride> {
+    let key = heavy_override_key(conversation_id);
+    heavy_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+pub fn take_heavy_override(conversation_id: &str) -> Option<HeavySkillOverride> {
+    let key = heavy_override_key(conversation_id);
+    heavy_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+}
+
+/// True when `conversation_id` is a Code tab chat (a bound project, or a
+/// `/` child such as a subagent) whose Code-tab local-only setting is on.
+///
+/// This does not read the app-wide local-only setting.
 pub fn session_local_only(conversation_id: &str) -> bool {
-    session_settings(conversation_id).is_some_and(|(_, _, s)| s.local_only_nonstop)
+    session_settings(conversation_id).is_some_and(|(_, _, s)| s.code_local_only)
+}
+
+/// Whether this routed call is Code-tab local-only. A one-run `CloudOnce`
+/// heavy-skill override bypasses local-only for that run while keeping
+/// [`session_local_only`] true.
+///
+/// The Code setting applies to the conversation being answered when that id
+/// is a bound Code chat. A span `session` that points at a Code chat does not
+/// pull a different conversation (`pulse-writer`, a hangout chat) onto the
+/// Code rule. An episode id (`ep-…`) or a `/` child still follows its Code chat.
+pub fn call_code_local_only(session: &str, episode: &str) -> bool {
+    let overridden = matches!(
+        peek_heavy_override(if episode.is_empty() { session } else { episode }),
+        Some(HeavySkillOverride::CloudOnce(_))
+    ) || matches!(
+        peek_heavy_override(session),
+        Some(HeavySkillOverride::CloudOnce(_))
+    );
+    if overridden {
+        return false;
+    }
+    if !episode.is_empty() && session_local_only(episode) {
+        return true;
+    }
+    if episode.is_empty() || episode_follows_code_session(session, episode) {
+        return session_local_only(session);
+    }
+    false
+}
+
+/// `episode` is this Code chat's own id, a `/` child, or an episode worker id.
+fn episode_follows_code_session(session: &str, episode: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    episode == session || episode.starts_with("ep-") || episode.starts_with(&format!("{session}/"))
 }
 
 /// Load a project's panel settings. Missing files or projects return defaults
 /// (both toggles off).
 pub fn load_settings(config_dir: &Path, workspace: &Path) -> PanelSettings {
+    let _ = migrate_local_only_scope(config_dir);
     let key = project_key(workspace);
     let store = read_settings_store(config_dir);
     store
@@ -456,6 +550,7 @@ pub fn save_settings(
     workspace: &Path,
     settings: PanelSettings,
 ) -> Result<PanelSettings, String> {
+    let _ = migrate_local_only_scope(config_dir);
     let next = settings.clamped();
     let key = project_key(workspace);
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -498,6 +593,128 @@ fn write_json_atomic<T: Serialize>(
         fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Saved app-wide local-only. `origin` is `code_toggle` when the Code toggle
+/// wrote it, or `settings` when the user set it on purpose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLocalOnlyFile {
+    pub local_only: bool,
+    pub origin: String,
+    pub previous: bool,
+    pub migrated: bool,
+    #[serde(default)]
+    pub log: String,
+}
+
+impl Default for AppLocalOnlyFile {
+    fn default() -> Self {
+        Self {
+            local_only: false,
+            origin: "default".into(),
+            previous: false,
+            migrated: false,
+            log: String::new(),
+        }
+    }
+}
+
+/// What [`migrate_local_only_scope`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalOnlyMigration {
+    pub moved: bool,
+    pub log: String,
+}
+
+/// One-time split of Code-tab local-only from app-wide local-only.
+///
+/// A value whose `origin` is `code_toggle` moves onto each saved project's
+/// Code setting and the app-wide flag returns to `previous` (default off).
+/// A value whose `origin` is `settings` stays. A second call changes nothing.
+pub fn migrate_local_only_scope(config_dir: &Path) -> LocalOnlyMigration {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = read_app_local_only(config_dir);
+    if app.migrated {
+        return LocalOnlyMigration {
+            moved: false,
+            log: "already migrated, no-op".into(),
+        };
+    }
+    let user_set = app.origin == "settings" && app.local_only;
+    let toggle_wrote = app.origin == "code_toggle" && app.local_only;
+    let mut store = read_settings_store(config_dir);
+    let mut copied = Vec::new();
+    for entry in &mut store.entries {
+        if entry.settings.local_only_nonstop && !entry.settings.code_local_only {
+            entry.settings.code_local_only = true;
+            copied.push(entry.project_key.clone());
+        }
+    }
+    let mut moved_keys = Vec::new();
+    if toggle_wrote {
+        for entry in &mut store.entries {
+            entry.settings.code_local_only = true;
+            entry.settings.local_only_nonstop = true;
+            moved_keys.push(entry.project_key.clone());
+        }
+        app.local_only = app.previous;
+    }
+    let log = if toggle_wrote {
+        format!(
+            "moved code_toggle app-wide local_only true onto code setting for {}; reset app-wide local_only to {}",
+            if moved_keys.is_empty() {
+                "(no project)".to_string()
+            } else {
+                moved_keys.join(", ")
+            },
+            app.local_only
+        )
+    } else if user_set && copied.is_empty() {
+        "kept settings app-wide local_only true; code setting left false".into()
+    } else if user_set {
+        format!(
+            "kept settings app-wide local_only true; copied localOnlyNonstop onto codeLocalOnly for {}",
+            copied.join(", ")
+        )
+    } else if !copied.is_empty() {
+        format!(
+            "copied localOnlyNonstop onto codeLocalOnly for {}; app-wide local_only left false",
+            copied.join(", ")
+        )
+    } else {
+        "no code-toggle app-wide value; app-wide local_only left false".into()
+    };
+    app.migrated = true;
+    app.log = log.clone();
+    if let Err(err) = write_json_atomic(config_dir, SETTINGS_FILE, &store) {
+        return LocalOnlyMigration {
+            moved: false,
+            log: format!("migration failed: {err}"),
+        };
+    }
+    if let Err(err) = write_json_atomic(config_dir, APP_LOCAL_ONLY_FILE, &app) {
+        return LocalOnlyMigration {
+            moved: false,
+            log: format!("migration failed: {err}"),
+        };
+    }
+    LocalOnlyMigration {
+        moved: toggle_wrote || !copied.is_empty(),
+        log,
+    }
+}
+
+/// App-wide local-only is on. Does not migrate and does not create the file.
+pub fn app_wide_local_only(config_dir: &Path) -> bool {
+    read_app_local_only(config_dir).local_only || grokhub_core::offline::read_from(config_dir)
+}
+
+fn read_app_local_only(config_dir: &Path) -> AppLocalOnlyFile {
+    fs::read_to_string(config_dir.join(APP_LOCAL_ONLY_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 /// Build the full state snapshot for the Code tab's Settings panel.

@@ -19,6 +19,7 @@ import {
   type SuggestedTile,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead } from "./ui";
@@ -255,7 +256,7 @@ export function Automations({
   }
 
   return (
-    <section className="automations" aria-label="Automations">
+    <PageShell className="automations" aria-label="Automations">
       <PageHead title="Automations" />
       <form className="add" onSubmit={add}>
         <input
@@ -457,6 +458,6 @@ export function Automations({
           </ul>
         </section>
       )}
-    </section>
+    </PageShell>
   );
 }

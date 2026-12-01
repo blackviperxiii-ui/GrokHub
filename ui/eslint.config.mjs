@@ -61,6 +61,17 @@ export default [
       ...reactHooks.configs.flat.recommended.rules,
       "no-undef": "off",
       "local/uses-types-and-jsx": "error",
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@tauri-apps/api", "@tauri-apps/api/*"],
+              message: "Use ./transport (or ./api) instead of importing @tauri-apps/api/* directly.",
+            },
+          ],
+        },
+      ],
       "no-unused-vars": [
         "error",
         {
@@ -68,6 +79,35 @@ export default [
           argsIgnorePattern: "^_",
           caughtErrors: "all",
           ignoreRestSiblings: true,
+        },
+      ],
+    },
+  },
+  {
+    // Approved transport layer bridging Tauri invoke/events/webview and web remote RPC.
+    files: ["src/transport.ts"],
+    rules: {
+      "no-restricted-imports": "off",
+    },
+  },
+  {
+    // Native frameless window chrome (minimize/maximize/close) uses @tauri-apps/api/window only.
+    files: ["src/WindowControls.tsx"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: [
+                "@tauri-apps/api/core",
+                "@tauri-apps/api/event",
+                "@tauri-apps/api/webview",
+                "@tauri-apps/api/app",
+              ],
+              message: "WindowControls.tsx may only import @tauri-apps/api/window; use ./transport for RPC/events.",
+            },
+          ],
         },
       ],
     },

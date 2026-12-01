@@ -1,0 +1,153 @@
+import "@testing-library/jest-dom/vitest";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { WorkflowDef, WorkflowImportPreview, WorkflowLibrary } from "./api";
+
+const api = vi.hoisted(() => ({
+  getWorkflowLibrary: vi.fn<() => Promise<WorkflowLibrary>>(),
+  saveWorkflow: vi.fn<(t: WorkflowDef) => Promise<WorkflowLibrary>>(),
+  resetWorkflow: vi.fn<(id: string) => Promise<WorkflowLibrary>>(),
+  exportWorkflow: vi.fn<(id: string) => Promise<string>>(),
+  previewWorkflowImport: vi.fn<(text: string) => Promise<WorkflowImportPreview>>(),
+  importWorkflow: vi.fn<(text: string, approved: boolean) => Promise<WorkflowLibrary>>(),
+}));
+
+vi.mock("./api", () => api);
+
+import { IMPORT_YES, Workflows, WORKFLOWS_NOTE } from "./Workflows";
+
+const APP_UPDATE: WorkflowDef = {
+  id: "app-update",
+  name: "App update",
+  summary: "Update the app, then launch it and check it stays open.",
+  retry: { max: 2, backoff_s: 30 },
+  vars: ["update", "launch"],
+  step: [
+    { name: "Update", done_when: "It installed.", gate: { kind: "command", run: "{update}", risky: true } },
+    { name: "Launch check", done_when: "It stays open.", gate: { kind: "command", run: "{launch}", stays_up_s: 30 } },
+    { name: "Done", done_when: "It works.", gate: { kind: "human", ask: "Does the app work as before?" } },
+  ],
+};
+
+const LIBRARY: WorkflowLibrary = { rows: [{ template: APP_UPDATE, source: "shipped" }], problems: [] };
+
+async function fill(field: HTMLElement, text: string) {
+  await userEvent.click(field);
+  await userEvent.paste(text);
+}
+
+function card(name: string) {
+  const list = within(screen.getByRole("list", { name: "All workflows" }));
+  return within(list.getByRole("listitem", { name }));
+}
+
+describe("Workflows", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(api)) fn.mockReset();
+    api.getWorkflowLibrary.mockResolvedValue(LIBRARY);
+  });
+
+  it("lists a built-in one and exports it to a file", async () => {
+    api.exportWorkflow.mockResolvedValue("/home/user/Downloads/app-update.workflow.toml");
+    render(<Workflows />);
+    expect(screen.getByText(WORKFLOWS_NOTE)).toBeVisible();
+    await screen.findByRole("list", { name: "All workflows" });
+    expect(card("App update").getByText("Built in")).toBeVisible();
+    expect(card("App update").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+    expect(card("App update").queryByRole("button", { name: "Reset" })).toBeNull();
+    await userEvent.click(card("App update").getByRole("button", { name: "Export" }));
+    expect(api.exportWorkflow).toHaveBeenCalledWith("app-update");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Saved /home/user/Downloads/app-update.workflow.toml.",
+    );
+  });
+
+  it("builds a workflow step by step and saves it", async () => {
+    api.saveWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    const form = within(screen.getByRole("form", { name: "New workflow" }));
+    await fill(form.getByLabelText("Id"), "shader-check");
+    await fill(form.getByLabelText("Name"), "Shader check");
+    await fill(form.getByLabelText("Summary"), "Clear the cache, then check the frame rate.");
+
+    const first = within(form.getByRole("listitem", { name: "Step 1" }));
+    await fill(first.getByLabelText("Step name"), "Looks right");
+    await fill(first.getByLabelText("Done when"), "It plays smoothly.");
+    await fill(first.getByLabelText("What you are asked"), "Does it look right?");
+
+    await userEvent.click(form.getByRole("button", { name: "Add step" }));
+    const second = within(form.getByRole("listitem", { name: "Step 2" }));
+    await fill(second.getByLabelText("Step name"), "Clear");
+    await fill(second.getByLabelText("Done when"), "The cache is empty.");
+    await userEvent.selectOptions(second.getByLabelText("Check"), "command");
+    await fill(second.getByLabelText("Command"), "{clear}");
+    await userEvent.click(second.getByLabelText("Risky: ask me every time before it runs"));
+    await userEvent.click(second.getByRole("button", { name: "Move up" }));
+
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledWith({
+      id: "shader-check",
+      name: "Shader check",
+      summary: "Clear the cache, then check the frame rate.",
+      retry: { max: 3, backoff_s: 30 },
+      vars: [],
+      step: [
+        {
+          name: "Clear",
+          done_when: "The cache is empty.",
+          gate: { kind: "command", run: "{clear}", expect: "", risky: true, stays_up_s: 0 },
+        },
+        { name: "Looks right", done_when: "It plays smoothly.", gate: { kind: "human", ask: "Does it look right?" } },
+      ],
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved workflow Shader check.");
+  });
+
+  it("shows a refused save in the editor", async () => {
+    api.saveWorkflow.mockRejectedValue(
+      'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',
+    );
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    const form = within(screen.getByRole("form", { name: "Edit App update" }));
+    expect(form.getByLabelText("Id")).toBeDisabled();
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(
+      await form.findByText(
+        'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',
+      ),
+    ).toBeVisible();
+  });
+
+  it("imports a shared file only after you read its commands and say yes", async () => {
+    const text = 'id = "app-update-2"\n';
+    api.previewWorkflowImport.mockResolvedValue({
+      template: { ...APP_UPDATE, id: "app-update-2", name: "App update 2" },
+      commands: [
+        { step: "Update", run: "{update}", risky: true },
+        { step: "Launch check", run: "{launch}", risky: false },
+      ],
+    });
+    api.importWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    const box = within(screen.getByRole("region", { name: "Import a workflow" }));
+    await userEvent.click(box.getByLabelText("Shared workflow file"));
+    await userEvent.paste(text);
+    await userEvent.click(box.getByRole("button", { name: "Check file" }));
+    const commands = within(await box.findByRole("list", { name: "Commands it runs" }));
+    expect(commands.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Update: {update} (risky: asks you every run)",
+      "Launch check: {launch}",
+    ]);
+    const bring = box.getByRole("button", { name: "Import" });
+    expect(bring).toBeDisabled();
+    await userEvent.click(box.getByLabelText(IMPORT_YES));
+    await userEvent.click(bring);
+    expect(api.importWorkflow).toHaveBeenCalledWith(text, true);
+    expect(await screen.findByRole("status")).toHaveTextContent("Imported workflow App update 2.");
+  });
+});

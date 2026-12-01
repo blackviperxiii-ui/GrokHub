@@ -4,12 +4,14 @@
 //! (at most [`HOPS`] times), and bodies read up to a cap. Dialing and the
 //! egress guard live with the dialer; this module only decides.
 
-use super::{Reply, Request, SourceError};
+use super::{Reply, Request, Source, SourceError};
 
 /// Largest body read for a source's package list (Thunderstore's is big).
 pub const LIST_CAP: u64 = 96 * 1024 * 1024;
 /// Largest body read for anything else.
 pub const BODY_CAP: u64 = 8 * 1024 * 1024;
+/// Largest mod thumbnail read into memory for the UI.
+pub const IMAGE_CAP: u64 = 2 * 1024 * 1024;
 /// Largest mod file Loadout downloads (the unpack limit is the same).
 pub const DOWNLOAD_CAP: u64 = 2 << 30;
 /// Redirects followed at most.
@@ -38,6 +40,17 @@ pub fn https_host(url: &str) -> Option<String> {
 pub fn allowed(req: &Request, url: &str) -> bool {
     https_host(url).is_some_and(|h| req.source.hosts().contains(&h.as_str()))
         && crate::public_http_url(url)
+}
+
+/// Sanctioned source owning `url`'s thumbnail CDN host, if `url` is public https.
+pub fn image_source(url: &str) -> Option<Source> {
+    if !crate::public_http_url(url) {
+        return None;
+    }
+    let host = https_host(url)?;
+    Source::ALL
+        .into_iter()
+        .find(|s| s.image_hosts().contains(&host.as_str()))
 }
 
 /// Resolve a redirect's `Location` against the URL it came from.
@@ -185,5 +198,28 @@ mod tests {
             LIST_CAP
         );
         assert_eq!(cap_for("https://api.modrinth.com/v2/search"), BODY_CAP);
+    }
+
+    #[test]
+    fn only_sanctioned_https_image_hosts_are_allowed() {
+        assert_eq!(
+            image_source(
+                "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg"
+            ),
+            Some(Source::Nexus)
+        );
+        assert_eq!(
+            image_source("https://cdn.modrinth.com/data/AANobbMI/icon.png"),
+            Some(Source::Modrinth)
+        );
+        assert_eq!(
+            image_source("http://staticdelivery.nexusmods.com/x.jpg"),
+            None
+        );
+        assert_eq!(image_source("https://evil.example/x.jpg"), None);
+        assert_eq!(
+            image_source("https://user@staticdelivery.nexusmods.com/x.jpg"),
+            None
+        );
     }
 }

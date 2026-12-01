@@ -16,7 +16,7 @@ use grokhub_agent::route::local_resident::{reserve, Kind, Mem};
 use grokhub_agent::route::voice_route::{self, SpeechSource, StageKind, StagePlan, VoiceEnv};
 use grokhub_agent::route::{connectivity, host, local, local_live};
 use grokhub_core::runtime_download as rd;
-use grokhub_core::voice::{parse_stt_text, pcm_from_capture, stt_multipart, stt_url};
+use grokhub_core::voice::{parse_stt_text, pcm_from_capture, stt_multipart, stt_url, SttRedact};
 use grokhub_core::voice_engine as ve;
 
 /// Points transcribe at a local mock STT server, for tests only. Only a
@@ -491,6 +491,21 @@ fn hear_with_whisper(
     })
 }
 
+/// The voice settings with Redact PII in dictation settled. Before that
+/// setting existed the Meetings switch turned it on, so its value carries
+/// over once.
+pub(crate) fn voice_route_config(config_dir: &Path) -> voice_route::VoiceRouteConfig {
+    voice_route::read_seeded(config_dir, || crate::meetings::redact_on(config_dir))
+}
+
+/// The xAI redact groups for push to talk and voice mode, from Redact PII in
+/// dictation alone.
+pub(crate) fn stt_redact(config_dir: &Path) -> Option<SttRedact> {
+    voice_route_config(config_dir)
+        .redact_pii
+        .then(SttRedact::pii)
+}
+
 /// [`transcribe`] against `to`: the egress guard, then one POST.
 pub fn transcribe_at(config_dir: &Path, wav: &[u8], to: &Target) -> Result<String, String> {
     check(wav)?;
@@ -498,7 +513,7 @@ pub fn transcribe_at(config_dir: &Path, wav: &[u8], to: &Target) -> Result<Strin
         config_dir,
         &hx::EgressReq::new(&to.url, &[hx::DataClass::Chat]),
     )?;
-    let body = stt_multipart(wav, "voice.wav", BOUNDARY);
+    let body = stt_multipart(wav, "voice.wav", BOUNDARY, stt_redact(config_dir).as_ref());
     let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
         overall: Some(TIMEOUT),
         redirects: 0,
@@ -642,8 +657,75 @@ mod tests {
             + 4;
         assert_eq!(
             &req[body_at..],
-            stt_multipart(&recording, "voice.wav", BOUNDARY)
+            stt_multipart(&recording, "voice.wav", BOUNDARY, None)
         );
+    }
+
+    #[test]
+    fn the_meetings_redact_switch_leaves_chat_dictation_unredacted() {
+        let (url, server) = mock_stt(r#"{"text":"send it to jane@example.com"}"#);
+        let config = temp_dir("meetings-redact-scope");
+        voice_route::write(&config, voice_route::VoiceRouteConfig::default()).expect("route");
+        crate::meetings::act(&config, crate::meetings::Act::SetRedactPii { on: true }, "")
+            .expect("meetings switch");
+        assert_eq!(
+            transcribe_at(&config, &wav(16_000), &at(&url)),
+            Ok("send it to jane@example.com".to_string())
+        );
+        let req = server.join().expect("server");
+        let text = String::from_utf8_lossy(&req);
+        assert!(!text.contains("name=\"redact\""), "{text}");
+    }
+
+    #[test]
+    fn redact_pii_in_dictation_alone_redacts_chat_dictation() {
+        let (url, server) = mock_stt(r#"{"text":"send it to [EMAIL_ADDRESS_1]"}"#);
+        let config = temp_dir("dictation-redact");
+        voice_route::write(
+            &config,
+            voice_route::VoiceRouteConfig {
+                redact_pii: true,
+                ..voice_route::VoiceRouteConfig::default()
+            },
+        )
+        .expect("route");
+        assert!(!crate::meetings::redact_on(&config));
+        assert_eq!(
+            transcribe_at(&config, &wav(16_000), &at(&url)),
+            Ok("send it to [EMAIL_ADDRESS_1]".to_string())
+        );
+        let req = server.join().expect("server");
+        let text = String::from_utf8_lossy(&req);
+        let groups: Vec<&str> = text
+            .split("name=\"redact\"\r\n\r\n")
+            .skip(1)
+            .map(|rest| rest.split("\r\n").next().unwrap_or(""))
+            .collect();
+        assert_eq!(groups, ["pii", "pci", "bank_account", "routing_number"]);
+    }
+
+    #[test]
+    fn the_meetings_switch_carries_over_to_dictation_once() {
+        let on = temp_dir("redact-seed-on");
+        crate::meetings::act(&on, crate::meetings::Act::SetRedactPii { on: true }, "")
+            .expect("meetings switch");
+        assert!(voice_route_config(&on).redact_pii);
+        crate::meetings::act(&on, crate::meetings::Act::SetRedactPii { on: false }, "")
+            .expect("meetings switch");
+        assert!(voice_route_config(&on).redact_pii);
+        assert_eq!(stt_redact(&on), Some(SttRedact::pii()));
+        assert_eq!(
+            std::fs::read_to_string(on.join("voice-route.json")).expect("saved"),
+            "{\n  \"mode\": \"auto\",\n  \"redactPii\": true\n}"
+        );
+
+        let off = temp_dir("redact-seed-off");
+        assert!(!voice_route_config(&off).redact_pii);
+        assert_eq!(stt_redact(&off), None);
+
+        let unreadable = temp_dir("redact-seed-unreadable");
+        std::fs::write(unreadable.join("meetings.json"), "{\"consent\": ").expect("bad store");
+        assert!(voice_route_config(&unreadable).redact_pii);
     }
 
     #[test]
@@ -766,6 +848,7 @@ mod tests {
             &config,
             voice_route::VoiceRouteConfig {
                 mode: voice_route::VoiceRouteMode::LocalOnly,
+                ..voice_route::VoiceRouteConfig::default()
             },
         )
         .expect("write route");

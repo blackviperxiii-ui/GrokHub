@@ -647,7 +647,14 @@ pub fn updates_view(
                 os,
                 steam: s.steam.clone().unwrap_or_default(),
             };
-            tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref())
+            let mut text =
+                tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref());
+            let big = grokhub_core::home::updates::waiting_line(s);
+            if text.big == "Up to date" && big != text.big {
+                text.caption = "App, Windows or driver updates are waiting".into();
+            }
+            text.big = big;
+            text
         }
     };
     TileView::ready(text)

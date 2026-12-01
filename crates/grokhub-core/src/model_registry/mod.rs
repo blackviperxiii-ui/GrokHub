@@ -29,6 +29,7 @@ pub use discover::{
 };
 pub use entitlement::{tier_notice, Credential, Entitlement};
 pub use health::{classify_status, CallStatus, Observation};
+pub use profile::is_native_tool_allowlisted;
 pub use record::{
     model_id_stem, Breaker, CapabilityScores, DataPolicy, ModelCard, ModelMeta, ModelRecord,
     ModelState, Notice, Prices, Reliability, Route, SourceKind,

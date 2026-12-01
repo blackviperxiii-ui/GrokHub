@@ -168,10 +168,7 @@ mod tests {
     }
 
     fn step(text: &str, status: StepStatus) -> WorkStep {
-        WorkStep {
-            text: text.into(),
-            status,
-        }
+        WorkStep::new(text, status)
     }
 
     fn running_card() -> BoardCard {

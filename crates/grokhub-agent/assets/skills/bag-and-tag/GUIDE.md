@@ -6,7 +6,7 @@ Do **not** treat this skill as a generic “ship” or “deploy” playbook for
 
 ## Preflight
 
-- Explicit promote/release ask from the user (standing rule: never invent a main promote).
+- Explicit promote/release ask from the user in this turn (standing rule: never invent a main promote).
 - `origin/beta` tip CI green on required checks (`lint`, `token-check`, `pii-guard`).
 - Decide open Dependabot / noise PRs: merge, close, or defer — do not leave them ambiguous mid-cut.
 - `CHANGELOG.md` `## Unreleased` has content, or the bump is intentional with an empty Unreleased after move.

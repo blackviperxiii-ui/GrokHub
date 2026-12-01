@@ -37,6 +37,7 @@ function row(over: Partial<ConnectorRow>): ConnectorRow {
     detail: "node fake-mcp.mjs",
     account: "",
     needsSignIn: false,
+    keyHint: null,
     canDisconnect: true,
     enabled: true,
     toolRows: [],
@@ -144,6 +145,7 @@ describe("Connectors", () => {
     await userEvent.click(within(box).getByRole("button", { name: "Disconnect…" }));
     expect(api.disconnectConnector).not.toHaveBeenCalled();
     const question = within(box).getByRole("group", { name: "Disconnect box?" });
+    expect(screen.getAllByRole("group")).toHaveLength(1);
     expect(question).toHaveTextContent("its sign-in and saved token are deleted");
 
     await userEvent.click(within(question).getByRole("button", { name: "Keep" }));
@@ -156,6 +158,38 @@ describe("Connectors", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Disconnected box");
     expect(screen.queryByRole("listitem", { name: "box" })).not.toBeInTheDocument();
     expect(screen.getByRole("listitem", { name: "linear" })).toBeInTheDocument();
+  });
+
+  it("gives a token server a token box and its card instead of a dead Sign in", async () => {
+    const hint = "Create a fine-grained personal access token.";
+    api.listConnectors.mockResolvedValue([row({ name: "github", detail: "https://mcp.example.com/gh", keyHint: hint })]);
+    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-github-1", name: "github", action: "Save its API key (github)" });
+    api.answerConnectorKey.mockResolvedValue({
+      status: "Saved github's key",
+      rows: [row({ name: "github", detail: "https://mcp.example.com/gh" })],
+    });
+    render(<Connectors />);
+
+    const github = await screen.findByRole("listitem", { name: "github" });
+    expect(github).toHaveTextContent("Needs a token.");
+    expect(within(github).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    const field = within(github).getByLabelText("github token");
+    expect(field).toHaveAttribute("type", "password");
+    expect(field).toHaveAttribute("placeholder", hint);
+    const save = within(github).getByRole("button", { name: "Save token" });
+    expect(save).toBeDisabled();
+
+    await userEvent.type(field, "ghp_fake_token_for_tests");
+    await userEvent.click(save);
+    expect(api.saveConnectorKey).toHaveBeenCalledWith("github", "ghp_fake_token_for_tests");
+    const card = await within(github).findByRole("group", { name: "Save the github key?" });
+    expect(api.answerConnectorKey).not.toHaveBeenCalled();
+    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
+    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-github-1", true);
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved github's key");
+    const saved = screen.getByRole("listitem", { name: "github" });
+    expect(saved).not.toHaveTextContent("Needs a token.");
+    expect(within(saved).queryByLabelText("github token")).not.toBeInTheDocument();
   });
 
   it("offers sign out when signed in and Sign in when it needs one", async () => {
@@ -213,9 +247,60 @@ describe("Connectors", () => {
     expect(within(screen.getByRole("listitem", { name: "box" })).getByRole("switch")).not.toBeChecked();
 
     const notion = screen.getByRole("listitem", { name: "notion" });
+    expect(within(notion).queryByRole("group")).not.toBeInTheDocument();
     await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    expect(api.signInConnector).toHaveBeenCalledTimes(1);
     expect(api.signInConnector).toHaveBeenCalledWith("notion");
+    expect(within(notion).queryByRole("group")).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Signed in to Notion as ada@example.com");
+  });
+
+  it("lists the tools after a sign-in that connects", async () => {
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.signInConnector.mockResolvedValue({
+      status: "Signed in to notion",
+      rows: [
+        row({
+          name: "notion",
+          status: "connected",
+          tools: 1,
+          account: "Signed in to notion",
+          needsSignIn: false,
+          toolRows: [{ name: "echo", enabled: true }],
+        }),
+      ],
+    });
+    render(<Connectors />);
+    const notion = await screen.findByRole("listitem", { name: "notion" });
+    await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    const connected = await screen.findByRole("listitem", { name: "notion" });
+    expect(connected).toHaveTextContent("Connected · 1 tool");
+    expect(connected).toHaveTextContent("echo");
+    expect(await screen.findByRole("status")).toHaveClass("status--ok");
+  });
+
+  it("shows a failed connect on the row, not a success line", async () => {
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.signInConnector.mockRejectedValue(new Error("HTTP 401"));
+    api.checkConnectors.mockResolvedValue([
+      row({
+        name: "notion",
+        status: "error",
+        error: "HTTP 401",
+        account: "Signed in to notion",
+        needsSignIn: false,
+      }),
+    ]);
+    render(<Connectors />);
+    const notion = await screen.findByRole("listitem", { name: "notion" });
+    await userEvent.click(within(notion).getByRole("button", { name: "Sign in" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("HTTP 401");
+    expect(status).toHaveClass("status--error");
+    const failed = await screen.findByRole("listitem", { name: "notion" });
+    expect(failed).toHaveTextContent("Not connected");
+    expect(failed).toHaveTextContent("HTTP 401");
+    expect(api.checkConnectors).toHaveBeenCalled();
   });
 
   it("the web remote lists and checks but adds and switches nothing", async () => {

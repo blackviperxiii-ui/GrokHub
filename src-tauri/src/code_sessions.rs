@@ -3,6 +3,10 @@
 //! folder for every later message, whatever project the app opens after.
 //! The folder is written under the session's own directory so a restart
 //! keeps it.
+//!
+//! A durable `code` mark also lives there: Hangout Chat threads that merely
+//! share a project cwd stay out of the Code session list. Only sessions the
+//! agent window bound get the mark (and keep it across New Session / close).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +16,10 @@ use std::sync::Mutex;
 pub(crate) const WORKSPACE_FILE: &str = "workspace";
 /// Where the session left off. `code_keep` writes it; forget removes it.
 pub(crate) const CHECKPOINT_FILE: &str = "checkpoint.json";
+/// Durable mark that this conversation is a Code tab session. Survives
+/// [`Folders::forget`] (New Session / close); only [`remove_session_dir`]
+/// drops it with the rest of the session folder.
+pub(crate) const CODE_MARK: &str = "code";
 
 /// Session id to its folder. The map is this launch; the files outlive it.
 pub struct Folders {
@@ -40,7 +48,12 @@ impl Folders {
 
     /// Gives `conversation_id` the folder `open` unless it has one already
     /// (in memory or on disk). Returns the folder the session works in.
+    /// Always stamps the durable Code mark so Hangout threads that only
+    /// share this folder's cwd stay out of the Code session list.
     pub fn bind(&self, conversation_id: &str, open: &Path) -> PathBuf {
+        if let Some(config) = &self.config {
+            let _ = mark_code(config, conversation_id);
+        }
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(kept) = map.get(conversation_id) {
             return kept.clone();
@@ -85,8 +98,9 @@ impl Folders {
         })
     }
 
-    /// The session was closed or deleted. Opened again in the agent window,
-    /// it takes the project open then.
+    /// The session was closed. Opened again in the agent window, it takes
+    /// the project open then. Deletes the workspace and checkpoint files
+    /// only; [`remove_session_dir`] drops the rest of the directory.
     pub fn forget(&self, conversation_id: &str) {
         self.map
             .lock()
@@ -122,6 +136,14 @@ pub(crate) fn session_dir(config_dir: &Path, conversation_id: &str) -> Option<Pa
     Some(config_dir.join("sessions").join(safe(conversation_id)?))
 }
 
+/// Deletes `<config>/sessions/<id>`: the workspace file, the checkpoint,
+/// the plan and anything else kept for that session.
+pub fn remove_session_dir(config_dir: &Path, conversation_id: &str) {
+    if let Some(dir) = session_dir(config_dir, conversation_id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn workspace_file(config_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
     Some(session_dir(config_dir, conversation_id)?.join(WORKSPACE_FILE))
 }
@@ -149,6 +171,25 @@ fn write_workspace(config_dir: &Path, conversation_id: &str, path: &Path) -> std
     std::fs::write(dir.join(WORKSPACE_FILE), text.as_bytes())
 }
 
+fn mark_code(config_dir: &Path, conversation_id: &str) -> std::io::Result<()> {
+    let dir = session_dir(config_dir, conversation_id)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad session id"))?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(CODE_MARK), b"")
+}
+
+/// True when the agent window bound this conversation as a Code session.
+/// Hangout chats that only share a project cwd are false.
+pub fn is_code_marked(config_dir: &Path, conversation_id: &str) -> bool {
+    session_dir(config_dir, conversation_id).is_some_and(|dir| dir.join(CODE_MARK).is_file())
+}
+
+/// Test helper: stamp the durable Code mark without binding a folder.
+#[cfg(test)]
+pub fn mark_for_test(config_dir: &Path, conversation_id: &str) {
+    let _ = mark_code(config_dir, conversation_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +213,26 @@ mod tests {
         assert_eq!(folders.of("s1"), Some(first.clone()));
         assert_eq!(folders.bind("s2", &second), second);
         assert_eq!(folders.of("s2"), Some(second.clone()));
+    }
+
+    #[test]
+    fn bind_stamps_a_durable_code_mark_that_survives_forget() {
+        let config = temp_dir("code-mark-cfg");
+        let project = temp_dir("code-mark-project");
+        let folders = Folders::open(&config);
+        assert!(!is_code_marked(&config, "shell-code-1"));
+        folders.bind("shell-code-1", &project);
+        assert!(is_code_marked(&config, "shell-code-1"));
+        folders.forget("shell-code-1");
+        assert!(
+            is_code_marked(&config, "shell-code-1"),
+            "New Session / close must keep the Code mark so history stays a Code session"
+        );
+        assert!(!folders.holds("shell-code-1"));
+        remove_session_dir(&config, "shell-code-1");
+        assert!(!is_code_marked(&config, "shell-code-1"));
+        let _ = std::fs::remove_dir_all(&config);
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]
@@ -227,6 +288,29 @@ mod tests {
         assert_eq!(third.bind("s1", &second), second);
         assert_eq!(third.of("s1"), Some(second));
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn delete_removes_the_session_dir_files() {
+        let cfg = temp_dir("purge-dir");
+        let project = temp_dir("purge-dir-project");
+        let folders = Folders::open(&cfg);
+        folders.bind("shell-del", &project);
+        let dir = session_dir(&cfg, "shell-del").expect("dir");
+        std::fs::write(
+            dir.join(CHECKPOINT_FILE),
+            "{\"goal\":\"g\",\"next\":\"n\",\"blocker\":\"\"}",
+        )
+        .expect("checkpoint");
+        std::fs::write(dir.join("plan.md"), "Ship the note").expect("plan");
+        assert!(dir.join(WORKSPACE_FILE).is_file());
+        assert!(dir.join(CHECKPOINT_FILE).is_file());
+        remove_session_dir(&cfg, "shell-del");
+        folders.forget("shell-del");
+        assert!(!dir.exists(), "session dir remains at {}", dir.display());
+        assert!(!folders.holds("shell-del"));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

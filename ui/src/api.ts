@@ -1,7 +1,13 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { call as invoke, GAP_EVENT, inShell, subscribe } from "./transport";
+import {
+  call as invoke,
+  currentWebview,
+  GAP_EVENT,
+  inShell,
+  subscribe,
+  type UnlistenFn,
+} from "./transport";
 
 /** How chat handles tools that change things (the cabin's permission mode). */
 export type Approvals = "ask" | "auto" | "always";
@@ -232,9 +238,9 @@ export type ChatEvent =
       undo: string[];
       steps: { title: string; failed: boolean }[];
     }
-  /** The line under an on-device reply: which model answered, with its
-   * draft or not, and why. It comes before Done and is never saved. */
-  | { kind: "modelLine"; text: string }
+  /** Model badge under an on-device reply (Order 0.104): display name, optional
+   * under-bar marker, optional non-routing warning. Before Done; never saved. */
+  | { kind: "modelLine"; text: string; underBar?: boolean; warning?: string }
   /** The evidence receipt for the turn that just ended. */
   | {
       kind: "evidence";
@@ -248,6 +254,22 @@ export type ChatEvent =
       confidence: string;
       recovery: string;
       toolRanNotVerified: boolean;
+    }
+  /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
+  | {
+      kind: "unverified";
+      paths: string[];
+      replacedText?: string;
+    }
+  /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
+  | {
+      kind: "heavySkillConfirm";
+      id: string;
+      skill: string;
+      bestLocal: string;
+      reason: string;
+      cloudModel?: string | null;
+      prompt: string;
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -443,6 +465,20 @@ export function sendChat(
   });
 }
 
+export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
+
+export function answerHeavySkillConfirm(
+  conversationId: string,
+  choice: HeavySkillConfirmChoice,
+  cloudModel?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>("answer_heavy_skill_confirm", {
+    conversationId,
+    choice,
+    cloudModel: cloudModel ?? null,
+  });
+}
+
 /** What a message typed during a reply is for (src-tauri/src/turns.rs). */
 export type RunningRoute = "side" | "steer" | "queue" | "stop";
 
@@ -556,8 +592,8 @@ export async function onFileDrop(
   handler: (paths: string[]) => void,
 ): Promise<UnlistenFn> {
   if (!inShell()) return () => {};
-  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-  return getCurrentWebview().onDragDropEvent((event) => {
+  const webview = await currentWebview();
+  return webview.onDragDropEvent((event) => {
     if (event.payload.type === "drop" && event.payload.paths.length > 0)
       handler(event.payload.paths);
   });
@@ -662,6 +698,8 @@ export type VoiceRouteMode = "auto" | "local_only";
 
 export interface VoiceRouteConfig {
   mode: VoiceRouteMode;
+  /** Push to talk and voice mode ask xAI speech to text to mask personal data. */
+  redactPii: boolean;
 }
 
 /** Shared voice routing preference across STT, reply model and TTS. */
@@ -847,6 +885,7 @@ export type LineRole = "user" | "assistant" | "tools" | "thought";
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  unverified?: string[];
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */
@@ -1638,7 +1677,11 @@ export interface ConnectorRow {
   detail: string;
   /** "Signed in to … as …", empty when not signed in. */
   account: string;
+  /** A server that signs in through the browser and isn't signed in yet. */
   needsSignIn: boolean;
+  /** Set when the server takes a pasted token and none is saved: where to
+   * get one. Such a row has no browser sign-in. */
+  keyHint: string | null;
   canDisconnect: boolean;
   /** False once its switch turned it off. */
   enabled: boolean;
@@ -2291,6 +2334,13 @@ export interface MeetingLine {
   text: string;
 }
 
+export interface MeetingActionItem {
+  owner: string;
+  action: string;
+  due: string;
+  sourceQuote: string;
+}
+
 export interface MeetingRow {
   id: string;
   title: string;
@@ -2299,6 +2349,7 @@ export interface MeetingRow {
   endedMs: number | null;
   liveNotes: string;
   transcript: MeetingLine[];
+  actionItems?: MeetingActionItem[];
 }
 
 export interface MeetingHit {
@@ -2312,7 +2363,7 @@ export interface MeetingHit {
 }
 
 export interface MeetingsPage {
-  consent: { join: boolean; record: boolean };
+  consent: { join: boolean; record: boolean; redactPii: boolean };
   live: MeetingRow | null;
   past: MeetingRow[];
   hits: MeetingHit[];
@@ -2322,6 +2373,7 @@ export interface MeetingsPage {
 export type MeetingsAct =
   | { kind: "setJoin"; on: boolean }
   | { kind: "setRecord"; on: boolean }
+  | { kind: "setRedactPii"; on: boolean }
   | { kind: "start"; title: string }
   | { kind: "followNotes"; notes: string }
   | { kind: "talk"; text: string }
@@ -2414,9 +2466,26 @@ export function sessionsBoardReshape(
 /** The workboard (src-tauri/src/workboard.rs), from the cabin's workboard.json. */
 export type BoardLane = "followUp" | "todo" | "doing" | "blocked" | "done";
 
+export type WorkStepStatus = "planned" | "doing" | "done" | "skipped" | "failed";
+export type GateKind = "command" | "file_exists" | "ci_green" | "screenshot_diff" | "reviewer" | "human";
+export type Verdict = "pass" | "fail";
+
+/** A workflow step's check as the board shows it. */
+export interface StepCheck {
+  kind: GateKind;
+  /** The check waits for your yes before it counts. */
+  needsYou: boolean;
+  /** How many times the check ran. */
+  attempts: number;
+  /** The newest check's verdict; null before the first run. */
+  verdict: Verdict | null;
+}
+
 export interface WorkStepView {
   text: string;
-  status: "planned" | "doing" | "done" | "skipped" | "failed";
+  status: WorkStepStatus;
+  /** A workflow step's check; a plain step has none. */
+  check?: StepCheck;
 }
 
 export interface BoardCard {
@@ -2467,6 +2536,8 @@ export interface BoardCard {
   stepsText: string;
   /** When this card is due, as unix ms. Missing when it has no due time. */
   dueAt?: number | null;
+  /** The workflow attached to it; a plain card has none. */
+  workflow?: { name: string; retryMax: number };
 }
 
 export interface BoardColumn {
@@ -2573,6 +2644,79 @@ export function workboardAdd(
 
 export function workboardAct(id: string, act: BoardAct): Promise<BoardPage> {
   return invoke<BoardPage>("workboard_act", { id, act });
+}
+
+/** One check of a workflow step (src-tauri/src/workflow.rs). */
+export interface WorkflowProof {
+  kind: GateKind;
+  verdict: Verdict;
+  reason: string;
+  /** Log tail, CI target and failed checks, screenshot path, reviewer text. */
+  evidence?: string[];
+  /** Who or what checked: "shell", "GitHub", "pixels", a reviewer. */
+  by?: string;
+  atMs: number;
+}
+
+export interface PipelineStep {
+  text: string;
+  status: WorkStepStatus;
+  doneWhen?: string;
+  attempts?: number;
+  /** Oldest first. */
+  proof?: WorkflowProof[];
+}
+
+export interface WorkflowPipeline {
+  id: string;
+  workflow: { id: string; name: string; retryMax: number; backoffS: number } | null;
+  steps: PipelineStep[];
+  current: number | null;
+}
+
+export interface WorkflowCheck {
+  end: "advanced" | "finished" | "retry" | "blocked" | "parked" | "waiting";
+  message: string;
+  pipeline: WorkflowPipeline;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  summary: string;
+  vars: string[];
+  steps: string[];
+}
+
+export function workflowTemplates(): Promise<WorkflowTemplate[]> {
+  return invoke<WorkflowTemplate[]>("workflow_templates");
+}
+
+export function workflowAttach(
+  id: string,
+  template: string,
+  vars: Record<string, string>,
+): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_attach", { id, template, vars });
+}
+
+/** Retry a blocked card: its failed step starts over at try 0. */
+export function workflowAdvance(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_advance", { id });
+}
+
+/** Run the current step's check; `answer` is your yes or no to a waiting one. */
+export function workflowRunGate(id: string, answer?: boolean): Promise<WorkflowCheck> {
+  return invoke<WorkflowCheck>("workflow_run_gate", answer === undefined ? { id } : { id, answer });
+}
+
+export function workflowPipeline(id: string): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_pipeline", { id });
+}
+
+/** A screenshot listed as proof on card `id`, as a data URL. */
+export function workflowEvidenceImage(id: string, path: string): Promise<string> {
+  return invoke<string>("workflow_evidence_image", { id, path });
 }
 
 /** Say on a card: the chat it works in and the message to send there. */
@@ -3189,6 +3333,16 @@ export interface LibraryView {
   lineup: LibraryQueueOffer | null;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
+  /** Files an older catalog downloaded that no row lists now. */
+  retired: RetiredModelFile[];
+}
+
+/** A download from before a catalog row moved to another file. */
+export interface RetiredModelFile {
+  file: string;
+  /** The catalog row that now downloads another file. */
+  replacedBy: string;
+  mb: number;
 }
 
 /** Reads the hardware, so it can take a moment. */
@@ -3206,6 +3360,11 @@ export function pauseModelDownloads(): Promise<void> {
 
 export function removeLibraryModel(id: string): Promise<LibraryView> {
   return invoke<LibraryView>("remove_library_model", { id });
+}
+
+/** Deletes a download an older catalog made. */
+export function removeRetiredModel(file: string): Promise<LibraryView> {
+  return invoke<LibraryView>("remove_retired_model", { file });
 }
 
 export function onModelLibraryEvent(
@@ -3584,6 +3743,8 @@ export interface PluginRow {
   enabled: boolean;
   /** Installed through GrokHub, so it can be removed here. */
   installed: boolean;
+  /** Git commit the copy was checked out at, or empty. */
+  installedSha?: string;
 }
 
 export interface PluginPage {
@@ -3604,6 +3765,9 @@ export interface PluginEntry {
   /** An https page about the plugin, or empty. */
   homepage?: string;
   keywords?: string[];
+  /** Pinned git commit from the index, or empty. */
+  sha?: string;
+  domains?: string[];
 }
 
 export interface PluginMarket {
@@ -3660,8 +3824,8 @@ export function pluginAct(name: string, act: PluginAct): Promise<PluginPage> {
   return invoke<PluginPage>("plugin_act", { name, act });
 }
 
-export function installPlugin(source: string): Promise<PluginPage> {
-  return invoke<PluginPage>("install_plugin", { source });
+export function installPlugin(source: string, sha?: string): Promise<PluginPage> {
+  return invoke<PluginPage>("install_plugin", { source, sha: sha || null });
 }
 
 export function fetchPluginMarket(url: string): Promise<PluginMarket> {
@@ -3796,6 +3960,83 @@ export function duplicatePlaybook(id: string): Promise<[string, PlaybookPage]> {
 
 export function resetPlaybook(id: string): Promise<PlaybookPage> {
   return invoke<PlaybookPage>("reset_playbook", { id });
+}
+
+/** A workflow's gate (grokhub_core::workflow::Gate). `{name}` in a text is a
+ * value the card fills in. */
+export type WorkflowGate =
+  | { kind: "command"; run: string; expect?: string; risky?: boolean; stays_up_s?: number }
+  | { kind: "file_exists"; path: string }
+  | { kind: "ci_green"; target: string }
+  | { kind: "screenshot_diff"; shot: string; reference: string; max_diff_pct: number }
+  | { kind: "reviewer"; ask: string; model?: string }
+  | { kind: "human"; ask: string };
+
+export interface WorkflowDefStep {
+  name: string;
+  done_when: string;
+  gate: WorkflowGate;
+}
+
+/** A workflow template, the same shape as its TOML file. */
+export interface WorkflowDef {
+  id: string;
+  name: string;
+  summary: string;
+  retry: { max: number; backoff_s: number };
+  /** Filled from the gates on save. */
+  vars: string[];
+  step: WorkflowDefStep[];
+}
+
+/** Settings → Playbooks → Workflows (src-tauri/src/workflow_library.rs). */
+export interface WorkflowLibraryRow {
+  template: WorkflowDef;
+  /** "edited": Reset puts the shipped one back. */
+  source: "shipped" | "edited" | "yours";
+}
+
+export interface WorkflowLibrary {
+  rows: WorkflowLibraryRow[];
+  /** Files of yours that could not be used. */
+  problems: string[];
+}
+
+export interface WorkflowGateCommand {
+  step: string;
+  run: string;
+  risky: boolean;
+}
+
+export interface WorkflowImportPreview {
+  template: WorkflowDef;
+  /** Every command a gate would run, shown before the yes. */
+  commands: WorkflowGateCommand[];
+}
+
+export function getWorkflowLibrary(): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_library");
+}
+
+export function saveWorkflow(template: WorkflowDef): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_save", { template });
+}
+
+export function resetWorkflow(id: string): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_reset", { id });
+}
+
+/** The path of the file saved in Downloads. */
+export function exportWorkflow(id: string): Promise<string> {
+  return invoke<string>("workflow_export", { id });
+}
+
+export function previewWorkflowImport(text: string): Promise<WorkflowImportPreview> {
+  return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
+}
+
+export function importWorkflow(text: string, approved: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text, approved });
 }
 
 /** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */
@@ -5217,6 +5458,19 @@ export function setLivingWall(on: boolean): Promise<LivingWall> {
   return invoke<LivingWall>("set_living_wall", { on });
 }
 
+/** Settings → Account → Priority service tier (`app.json` priorityServiceTier). Off by default. */
+export interface PriorityServiceTier {
+  on: boolean;
+}
+
+export function getPriorityServiceTier(): Promise<PriorityServiceTier> {
+  return invoke<PriorityServiceTier>("get_priority_service_tier");
+}
+
+export function setPriorityServiceTier(on: boolean): Promise<PriorityServiceTier> {
+  return invoke<PriorityServiceTier>("set_priority_service_tier", { on });
+}
+
 /** The living wall's cover as it starts, lands in the Imagine gallery, or
  * fails (`living_wall::News`). */
 export type WallNews = { state: "painting"; title: string } | { state: "painted"; title: string } | { state: "failed" };
@@ -5517,6 +5771,41 @@ export interface RepoRulesBundle {
   promptBlock: string;
 }
 
+/** One Claude Code session row for the Code tab import picker. */
+export interface ClaudeSessionRow {
+  id: string;
+  title: string;
+  cwd?: string | null;
+  path: string;
+  turnCount: number;
+  updatedMs: number;
+  matchesWorkspace: boolean;
+}
+
+/** Sanitized Claude Code session context ready for a Code thread. */
+export interface ClaudeImport {
+  title: string;
+  cwd?: string | null;
+  turns: Array<{ role: string; text: string }>;
+  files: string[];
+  context: string;
+}
+
+/** Recent Claude Code sessions matching the open workspace. */
+export function claudeSessionsList(): Promise<ClaudeSessionRow[]> {
+  return invoke<ClaudeSessionRow[]>("claude_sessions_list");
+}
+
+/** Import one Claude Code session JSONL into sanitized context text. */
+export function claudeSessionImport(path: string): Promise<ClaudeImport> {
+  return invoke<ClaudeImport>("claude_session_import", { path });
+}
+
+/** System file picker for a Claude Code `.jsonl`; null when cancelled. */
+export function claudeSessionPick(): Promise<ClaudeImport | null> {
+  return invoke<ClaudeImport | null>("claude_session_pick");
+}
+
 export function codeProjects(): Promise<CodeProjects> {
   return invoke<CodeProjects>("code_projects");
 }
@@ -5582,6 +5871,8 @@ export function codeSessionPlan(conversationId: string): Promise<string | null> 
 
 /** Where a Code tab session left off. Null when it has no checkpoint. */
 export interface CodeLeftOff {
+  /** First user ask (Order 0.109); omitted on older checkpoints. */
+  ask?: string;
   goal: string;
   next: string;
   blocker: string;
@@ -5990,6 +6281,8 @@ export type CodeBackupStrategy =
 
 export interface CodePanelSettings {
   localOnlyNonstop: boolean;
+  /** Code tab only. Separate from Settings → Privacy offline-only. */
+  codeLocalOnly: boolean;
   backupBeforeRisky: boolean;
   maxRepeatedFailures: number;
   stallTimeoutMins: number;
@@ -6040,6 +6333,80 @@ export function codePanelBackupRestore(
   return invoke<CodeBackupRestoreResult>("code_panel_backup_restore", {
     backupId,
   });
+}
+
+/** One board the Code tab picker can select. */
+export interface BoardPick {
+  id: string;
+  title: string;
+}
+
+/** One line in the board watcher activity log. */
+export interface BoardActivity {
+  atMs: number;
+  kind: string;
+  cardId: string;
+  detail: string;
+  url: string;
+}
+
+/** A card the board watcher started and nobody marked Done or Blocked yet. */
+export interface BoardStartedCard {
+  key: string;
+  projectId: string;
+  card: { id: string; title: string; url: string; assignee: string; status: string };
+  /** The Code session the start opened. */
+  session: string;
+  /** The PR link written to the card, once its session opened one. */
+  prUrl: string;
+  closed: boolean;
+}
+
+/** Code tab board watcher for the open project. `enabled` defaults off. */
+export interface BoardWatchView {
+  enabled: boolean;
+  projectId: string;
+  projectName: string;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+  providers: string[];
+  activities: BoardActivity[];
+  cards: BoardStartedCard[];
+}
+
+export interface BoardWatchSave {
+  enabled: boolean;
+  provider: string;
+  boardId: string;
+  mine: string;
+  assigneeProperty: string;
+  assigneeKind: string;
+}
+
+export function boardWatchView(): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_view");
+}
+
+export function boardWatchSave(input: BoardWatchSave): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_save", { input });
+}
+
+export interface BoardWatchMark {
+  projectId: string;
+  cardId: string;
+  state: "done" | "blocked";
+}
+
+/** Writes Done or Blocked on a card the watcher started. */
+export function boardWatchMark(input: BoardWatchMark): Promise<BoardWatchView> {
+  return invoke<BoardWatchView>("board_watch_mark", { input });
+}
+
+export function boardWatchBoards(provider: string, query: string): Promise<BoardPick[]> {
+  return invoke<BoardPick[]>("board_watch_boards", { provider, query });
 }
 
 /** Settings → Code → Coding skills (vstack): active version/commit and sync state. */
@@ -6414,6 +6781,11 @@ export function modsNotForMe(source: string, id: string): Promise<void> {
 /** Hide or show For you's suggestions for one game. */
 export function modsHideGame(game: string, hidden: boolean): Promise<void> {
   return invoke<void>("mods_hide_game", { game, hidden });
+}
+
+/** Resolve a mod thumbnail URL to a cached CSP-safe `data:image/...` URL. */
+export function modsIcon(url: string): Promise<string | null> {
+  return invoke<string | null>("mods_icon", { url });
 }
 
 /** grokhub_core::panel_spec: what show_panel draws. Plain text only; a

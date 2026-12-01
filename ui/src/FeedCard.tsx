@@ -4,6 +4,7 @@ import { externalUrlOk, openExternal } from "./external";
 import { Markdown } from "./Markdown";
 import { VerdictLine } from "./PulseFix";
 import { reducedMotion } from "./rubberBand";
+import { Menu, MenuItem } from "./Menu";
 import { ConfirmRow, ExternalLink, useDismiss, useModalFocus } from "./ui";
 
 /** Topic emoji with a bundled 3D picture (Fluent Emoji 3D, MIT, see
@@ -284,22 +285,18 @@ export function fullDate(ms: number): string {
   });
 }
 
-/** The same row of buttons on every card, in one line: Like first (far
- * left), the card's own buttons in the middle, Not interested last (far
- * right). A like turns into a filled heart that stays; a second tap takes
- * it back. The heart pops once on the like tap, unless reduced motion is on.
- * Not interested drops the card immediately — no confirm. */
+/** A row of card actions: Like first, the card's primary buttons beside it.
+ * Not interested and rare actions live in the corner ⋯ menu so buttons wrap
+ * cleanly instead of scrolling. */
 export function CardButtons({
   liked,
   busy,
   onLike,
-  onDislike,
   children,
 }: {
   liked: boolean;
   busy: boolean;
   onLike: () => void;
-  onDislike: () => void;
   children?: ReactNode;
 }) {
   const [popping, setPopping] = useState(false);
@@ -343,14 +340,63 @@ export function CardButtons({
         )}
       </button>
       {children}
+    </div>
+  );
+}
+
+function isOverflowChip(chip: PulseChip): boolean {
+  return chip.act === "ignore" || chip.act === "remind";
+}
+
+function CardCorner({
+  meta,
+  busy,
+  menu,
+  cornerRef,
+  onToggleMenu,
+  onCloseMenu,
+  onDismiss,
+  children,
+}: {
+  meta?: ReactNode;
+  busy: boolean;
+  menu: boolean;
+  cornerRef: RefObject<HTMLDivElement | null>;
+  onToggleMenu: () => void;
+  onCloseMenu: () => void;
+  onDismiss?: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className="feed-corner" ref={cornerRef}>
+      {meta}
       <button
         type="button"
-        className="quiet card-not-interested"
-        disabled={busy}
-        onClick={onDislike}
+        className="quiet icon-button"
+        aria-label="More"
+        aria-haspopup="menu"
+        aria-expanded={menu}
+        onClick={onToggleMenu}
       >
-        Not interested
+        ⋯
       </button>
+      {onDismiss && (
+        <button
+          type="button"
+          className="quiet icon-button feed-dismiss"
+          aria-label="Dismiss"
+          title="Dismiss"
+          disabled={busy}
+          onClick={onDismiss}
+        >
+          ×
+        </button>
+      )}
+      {menu && (
+        <Menu className="feed-menu" onClose={onCloseMenu}>
+          {children}
+        </Menu>
+      )}
     </div>
   );
 }
@@ -361,6 +407,8 @@ export interface FeedCardProps {
   /** Like, or take it back when the post is already liked. */
   onLove: () => void;
   onDiscuss: () => void;
+  /** Dismiss the card cleanly with zero taste or ranking penalty. */
+  onDismiss?: () => void;
   /** The post's source page opened in the browser, from the title or Read it. */
   onOpen?: () => void;
   /** The browser could not open the source page. */
@@ -407,6 +455,7 @@ export function FeedCard({
   busy,
   onLove,
   onDiscuss,
+  onDismiss,
   onOpen,
   onOpenFailed,
   onOpenModel,
@@ -421,6 +470,8 @@ export function FeedCard({
   onStop,
 }: FeedCardProps) {
   const chips = post.chips ?? [];
+  const primaryChips = chips.filter((chip) => !isOverflowChip(chip));
+  const overflowChips = chips.filter(isOverflowChip);
   const [menu, setMenu] = useState(false);
   const [why, setWhy] = useState<string | null>(null);
   const [undoing, setUndoing] = useState(false);
@@ -430,6 +481,8 @@ export function FeedCard({
   const [open, setOpen] = useState(() => Boolean(post.review));
   const [shown, setShown] = useState<Shot | null>(null);
   const linked = externalUrlOk(post.link);
+  const isPlainDigest =
+    (post.items?.length ?? 0) > 0 && !linked && !post.review && !post.model && !openDone;
   const hasMore = Boolean(post.more || post.why) || post.images.length > 1;
   const regionId = `more-${post.id}`;
   async function askWhy() {
@@ -449,13 +502,17 @@ export function FeedCard({
     if (window.getSelection()?.toString()) return;
     setOpen((o) => !o);
   }
+  const cardClass = [
+    "card",
+    "post",
+    "feed-card",
+    open ? "open" : "",
+    post.images.length > 0 ? "has-media" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
-    <li
-      className={open ? "card post feed-card open" : "card post feed-card"}
-      aria-label={post.title}
-      data-card-id={post.id}
-      onClick={clickBody}
-    >
+    <li className={cardClass} aria-label={post.title} data-card-id={post.id} onClick={clickBody}>
       <div className="feed-main">
         <div className="feed-head">
           <TopicIcon icon={post.icon} />
@@ -475,42 +532,74 @@ export function FeedCard({
           ) : (
             <div className="feed-title">{post.title}</div>
           )}
-          <div className="feed-corner" ref={corner}>
-            <span className="card-status" title={fullDate(post.createdAt)}>
-              {post.ago}
-            </span>
-            {onWhy && (
-              <button
-                type="button"
-                className="quiet icon-button"
-                aria-label="More"
-                aria-haspopup="menu"
-                aria-expanded={menu}
-                onClick={() => setMenu((m) => !m)}
+          <CardCorner
+            meta={
+              <span className="card-status" title={fullDate(post.createdAt)}>
+                {post.ago}
+              </span>
+            }
+            busy={busy}
+            menu={menu}
+            cornerRef={corner}
+            onToggleMenu={() => setMenu((m) => !m)}
+            onCloseMenu={() => setMenu(false)}
+            onDismiss={onDismiss}
+          >
+            {onWhy && <MenuItem onClick={() => void askWhy()}>Why I created this</MenuItem>}
+            {post.issue && onIssue && (
+              <MenuItem
+                onClick={() => {
+                  setMenu(false);
+                  onIssue();
+                }}
               >
-                ⋯
-              </button>
+                Copy as GitHub issue
+              </MenuItem>
             )}
-            {menu && (
-              <div className="feed-menu" role="menu">
-                <button type="button" role="menuitem" onClick={() => void askWhy()}>
-                  Why I created this
-                </button>
-                {post.issue && onIssue && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenu(false);
-                      onIssue();
-                    }}
-                  >
-                    Copy as GitHub issue
-                  </button>
-                )}
-              </div>
+            {post.save && onSave && (
+              <MenuItem
+                disabled={busy || post.saved}
+                onClick={() => {
+                  setMenu(false);
+                  onSave();
+                }}
+              >
+                {post.saved ? "Saved" : "Save"}
+              </MenuItem>
             )}
-          </div>
+            {post.snooze && onSnooze && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onSnooze();
+                }}
+              >
+                Snooze
+              </MenuItem>
+            )}
+            {overflowChips.map((chip) => (
+              <MenuItem
+                key={`${chip.act}-${chip.index}`}
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onChip?.(chip);
+                }}
+              >
+                {chip.label}
+              </MenuItem>
+            ))}
+            <MenuItem
+              disabled={busy}
+              onClick={() => {
+                setMenu(false);
+                onDislike();
+              }}
+            >
+              Not interested
+            </MenuItem>
+          </CardCorner>
         </div>
         <div className="feed-text">
           <p className="feed-source">
@@ -590,13 +679,15 @@ export function FeedCard({
           onCancel={() => setUndoing(false)}
         />
       )}
-      <CardButtons liked={post.loved} busy={busy} onLike={onLove} onDislike={onDislike}>
+      <CardButtons liked={post.loved} busy={busy} onLike={onLove}>
         {chips.length === 0 ? (
-          <button type="button" className="quiet" disabled={busy} onClick={onDiscuss}>
-            Discuss
-          </button>
+          !isPlainDigest && (
+            <button type="button" className="quiet" disabled={busy} onClick={onDiscuss}>
+              Discuss
+            </button>
+          )
         ) : (
-          chips.map((chip) => (
+          primaryChips.map((chip) => (
             <button
               key={`${chip.act}-${chip.index}`}
               type="button"
@@ -641,22 +732,6 @@ export function FeedCard({
             Open in Settings
           </button>
         )}
-        {post.save && onSave && (
-          <button
-            type="button"
-            className="quiet"
-            aria-pressed={post.saved}
-            disabled={busy || post.saved}
-            onClick={onSave}
-          >
-            {post.saved ? "Saved" : "Save"}
-          </button>
-        )}
-        {post.snooze && onSnooze && (
-          <button type="button" className="quiet" disabled={busy} onClick={onSnooze}>
-            Snooze
-          </button>
-        )}
       </CardButtons>
     </li>
   );
@@ -674,16 +749,15 @@ export interface IdeaRowProps {
   onMoreLike: () => void;
   /** Not interested: the idea goes immediately, with some of its topics' weight. */
   onNotInterested: () => void;
+  /** Dismiss the idea cleanly with zero taste or ranking penalty. */
+  onDismiss?: () => void;
   /** A chip on a card that found something; Discuss goes to `onDiscuss`. */
   onChip?: (chip: PulseChip) => void;
   onDiscuss?: () => void;
 }
 
-/** One Ideas row, always fully open: a clay icon, the title, its verdict, its
- * grey "I can …" line and any full report, then the same row of buttons as
- * every card: Like, its own buttons (Let's do it, or Fix it / Options and
- * Ask about it on a PC health card, or the chips of a card that found
- * something), Not interested. A click on the row is the main button. */
+/** One Ideas row, rendered as a card with icon, title, verdict, corner menu
+ * and Dismiss button, full report, and primary action row. */
 export function IdeaRow({
   idea,
   busy,
@@ -692,34 +766,71 @@ export function IdeaRow({
   onFix,
   onMoreLike,
   onNotInterested,
+  onDismiss,
   onChip,
   onDiscuss,
 }: IdeaRowProps) {
+  const [menu, setMenu] = useState(false);
+  const corner = useDismiss<HTMLDivElement>(menu, () => setMenu(false));
   const chips = idea.chips ?? [];
+  const primaryChips = chips.filter((chip) => !isOverflowChip(chip));
+  const overflowChips = chips.filter(isOverflowChip);
   const fix = idea.fix && onFix ? onFix : null;
   const addSkill = idea.skill && onAddSkill ? onAddSkill : null;
   const main = fix ?? addSkill ?? onDo;
   return (
     <li className="idea-row" aria-label={idea.title}>
-      <button type="button" className="idea-main" disabled={busy} onClick={main}>
-        <TopicIcon icon={idea.icon} fallback={IDEA_ICON} className="idea-icon" />
-        <span className="idea-text">
-          <span className="idea-title">{idea.title}</span>
-          {idea.verdict && (
-            <span className={`verdict ${idea.verdict.tone}`}>
-              <span className="verdict-dot" aria-hidden="true" />
-              {idea.verdict.line}
-            </span>
-          )}
-          {idea.summary && <span className="idea-summary">{idea.summary}</span>}
-        </span>
-      </button>
+      <div className="idea-head">
+        <button type="button" className="idea-main" disabled={busy} onClick={main}>
+          <TopicIcon icon={idea.icon} fallback={IDEA_ICON} className="idea-icon" />
+          <span className="idea-text">
+            <span className="idea-title">{idea.title}</span>
+            {idea.verdict && (
+              <span className={`verdict ${idea.verdict.tone}`}>
+                <span className="verdict-dot" aria-hidden="true" />
+                {idea.verdict.line}
+              </span>
+            )}
+            {idea.summary && <span className="idea-summary">{idea.summary}</span>}
+          </span>
+        </button>
+        <CardCorner
+          busy={busy}
+          menu={menu}
+          cornerRef={corner}
+          onToggleMenu={() => setMenu((m) => !m)}
+          onCloseMenu={() => setMenu(false)}
+          onDismiss={onDismiss}
+        >
+          {overflowChips.map((chip) => (
+            <MenuItem
+              key={`${chip.act}-${chip.index}`}
+              disabled={busy}
+              onClick={() => {
+                setMenu(false);
+                onChip?.(chip);
+              }}
+            >
+              {chip.label}
+            </MenuItem>
+          ))}
+          <MenuItem
+            disabled={busy}
+            onClick={() => {
+              setMenu(false);
+              onNotInterested();
+            }}
+          >
+            Not interested
+          </MenuItem>
+        </CardCorner>
+      </div>
       {idea.more && (
         <div className="feed-report">
           <Markdown text={idea.more} />
         </div>
       )}
-      <CardButtons liked={idea.loved} busy={busy} onLike={onMoreLike} onDislike={onNotInterested}>
+      <CardButtons liked={idea.loved} busy={busy} onLike={onMoreLike}>
         {chips.length === 0 ? (
           <>
             <button type="button" className="quiet" disabled={busy} onClick={main}>
@@ -732,7 +843,7 @@ export function IdeaRow({
             )}
           </>
         ) : (
-          chips.map((chip) => (
+          primaryChips.map((chip) => (
             <button
               key={`${chip.act}-${chip.index}`}
               type="button"

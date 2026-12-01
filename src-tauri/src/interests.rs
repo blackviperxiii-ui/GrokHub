@@ -74,19 +74,44 @@ pub fn add(config_dir: &Path, text: &str) -> Result<Page, String> {
     if topic.is_empty() {
         return Err("Type a topic first.".into());
     }
+    let now_ms = grokhub_core::now_ms();
+    let (added, page_out) = {
+        let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = interests::load(&path(config_dir));
+        let added = profile.add(&topic, InterestSource::Explicit, now_ms);
+        let note = if added {
+            interests::save(&path(config_dir), &profile)?;
+            grokhub_core::learn::hub::note_all(grokhub_core::learn::sources::interest_topic(
+                &topic, true, now_ms,
+            ));
+            format!("Pulse will look for {topic}.")
+        } else {
+            format!("{topic} is already on your list.")
+        };
+        (added, page(&profile, note))
+    };
+    if added {
+        crate::pulse_feed::wake_debounced(config_dir, now_ms);
+    }
+    Ok(page_out)
+}
+
+/// Move every topic `text` names (closing edges anchored by `anchor` on dislike).
+pub fn feedback_anchored(
+    config_dir: &Path,
+    text: &str,
+    anchor: Option<&str>,
+    signal: interests::InterestSignal,
+    now_ms: u64,
+) -> Result<Vec<String>, String> {
     let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let mut profile = interests::load(&path(config_dir));
-    let now_ms = grokhub_core::now_ms();
-    let note = if profile.add(&topic, InterestSource::Explicit, now_ms) {
+    let before = profile.clone();
+    let moved = profile.feedback_anchored(text, anchor, signal, now_ms);
+    if !moved.is_empty() || profile != before {
         interests::save(&path(config_dir), &profile)?;
-        grokhub_core::learn::hub::note_all(grokhub_core::learn::sources::interest_topic(
-            &topic, true, now_ms,
-        ));
-        format!("Pulse will look for {topic}.")
-    } else {
-        format!("{topic} is already on your list.")
-    };
-    Ok(page(&profile, note))
+    }
+    Ok(moved)
 }
 
 /// A Pulse idea's More like this or Not interested moves every topic its
@@ -97,13 +122,26 @@ pub fn feedback(
     signal: interests::InterestSignal,
     now_ms: u64,
 ) -> Result<Vec<String>, String> {
+    feedback_anchored(config_dir, text, None, signal, now_ms)
+}
+
+/// Record a chat turn in interest evidence and promote topics that cross the
+/// multi-chat threshold.
+pub fn observe_chat(
+    config_dir: &Path,
+    chat_id: &str,
+    text: &str,
+    now_ms: u64,
+) -> Result<usize, String> {
     let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let mut profile = interests::load(&path(config_dir));
-    let moved = profile.feedback(text, signal, now_ms);
-    if !moved.is_empty() {
+    let before = profile.clone();
+    profile.observe_chat(chat_id, text, now_ms);
+    let promoted = profile.promote_from_evidence(now_ms);
+    if profile != before {
         interests::save(&path(config_dir), &profile)?;
     }
-    Ok(moved)
+    Ok(promoted)
 }
 
 /// Take back a earlier idea More like this (or the same kind of signal).
@@ -121,55 +159,53 @@ pub fn retract_feedback(
 }
 
 pub fn act(config_dir: &Path, topic: &str, act: Act) -> Result<Page, String> {
-    let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut profile = interests::load(&path(config_dir));
-    let (changed, note) = match act {
-        Act::Pin { on } => (
-            profile.set_pinned(topic, on),
-            if on {
-                format!("Pinned {topic}.")
-            } else {
-                format!("Unpinned {topic}.")
-            },
-        ),
-        Act::Mute { on } => (
-            profile.set_muted(topic, on),
-            if on {
-                format!("Muted {topic}.")
-            } else {
-                format!("Unmuted {topic}.")
-            },
-        ),
-        Act::Remove => (
-            profile.remove(topic),
-            format!("Removed {topic}. It won't come back."),
-        ),
+    let (changed, page_out) = {
+        let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = interests::load(&path(config_dir));
+        let (changed, note) = match act {
+            Act::Pin { on } => (
+                profile.set_pinned(topic, on),
+                if on {
+                    format!("Pinned {topic}.")
+                } else {
+                    format!("Unpinned {topic}.")
+                },
+            ),
+            Act::Mute { on } => (
+                profile.set_muted(topic, on),
+                if on {
+                    format!("Muted {topic}.")
+                } else {
+                    format!("Unmuted {topic}.")
+                },
+            ),
+            Act::Remove => (
+                profile.remove(topic),
+                format!("Removed {topic}. It won't come back."),
+            ),
+        };
+        if !changed {
+            return Ok(page(&profile, String::new()));
+        }
+        interests::save(&path(config_dir), &profile)?;
+        if matches!(act, Act::Remove) {
+            let now_ms = grokhub_core::now_ms();
+            grokhub_core::learn::hub::note_all(grokhub_core::learn::sources::interest_topic(
+                topic, false, now_ms,
+            ));
+        }
+        (changed, page(&profile, note))
     };
-    if !changed {
-        return Ok(page(&profile, String::new()));
+    if changed && matches!(act, Act::Pin { on: true }) {
+        crate::pulse_feed::wake_debounced(config_dir, grokhub_core::now_ms());
     }
-    interests::save(&path(config_dir), &profile)?;
-    if matches!(act, Act::Remove) {
-        let now_ms = grokhub_core::now_ms();
-        grokhub_core::learn::hub::note_all(grokhub_core::learn::sources::interest_topic(
-            topic, false, now_ms,
-        ));
-    }
-    Ok(page(&profile, note))
+    Ok(page_out)
 }
 
 /// Most of a memory file seeding reads.
 const SEED_READ_CAP: u64 = 64 * 1024;
 
-/// The first Pulse run seeds topics from `memory/USER.md`, `memory/MEMORY.md`
-/// and loved posts, the same way the desktop app does. Runs once; topics the
-/// person removed never come back. Returns how many topics it added.
-pub fn seed_once(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
-    let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut profile = interests::load(&path(config_dir));
-    if profile.seeded {
-        return Ok(0);
-    }
+fn read_seed_inputs(config_dir: &Path) -> (String, String, Vec<String>) {
     let read = |name: &str| {
         use std::io::Read;
         let mut text = String::new();
@@ -186,6 +222,26 @@ pub fn seed_once(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
         .filter(|c| c.reaction == Some(grokhub_core::CardReaction::Up))
         .map(|c| c.title)
         .collect();
+    (user_md, memory_md, saved_titles)
+}
+
+/// The first Pulse run seeds topics from `memory/USER.md`, `memory/MEMORY.md`
+/// and loved posts, the same way the desktop app does. Runs once; topics the
+/// person removed never come back. Returns how many topics it added.
+pub fn seed_once(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
+    {
+        let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = interests::load(&path(config_dir));
+        if profile.seeded {
+            return Ok(0);
+        }
+    }
+    let (user_md, memory_md, saved_titles) = read_seed_inputs(config_dir);
+    let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut profile = interests::load(&path(config_dir));
+    if profile.seeded {
+        return Ok(0);
+    }
     let added = profile.seed(
         &interests::SeedFrom {
             user_md: &user_md,
@@ -196,6 +252,30 @@ pub fn seed_once(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
         now_ms,
     );
     interests::save(&path(config_dir), &profile)?;
+    Ok(added)
+}
+
+/// Periodically re-sync `USER.md`, `MEMORY.md`, liked posts, and active PC
+/// tags (`games`), and gently decay stale unpinned topics.
+pub fn sync_periodic(config_dir: &Path, games: &[String], now_ms: u64) -> Result<usize, String> {
+    let (user_md, memory_md, saved_titles) = read_seed_inputs(config_dir);
+    let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut profile = interests::load(&path(config_dir));
+    let before = profile.clone();
+    let mut added = profile.sync_from(
+        &interests::SeedFrom {
+            user_md: &user_md,
+            memory_md: &memory_md,
+            chats: &[],
+            saved_titles: &saved_titles,
+        },
+        now_ms,
+    );
+    added += profile.sync_know_me(games, now_ms);
+    let _decayed = profile.decay_stale(now_ms);
+    if profile != before {
+        interests::save(&path(config_dir), &profile)?;
+    }
     Ok(added)
 }
 

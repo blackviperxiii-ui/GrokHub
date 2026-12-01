@@ -15,9 +15,11 @@ mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;
 mod lock;
+pub(crate) mod lsp;
 pub(crate) mod media;
 mod models_check;
 pub(crate) mod mods;
+pub(crate) mod output_budget;
 pub(crate) mod ports;
 pub(crate) mod ptc;
 mod read_file;
@@ -385,6 +387,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         }
         "grep" => grep::run(ctx.workspace, args),
         "glob" => glob::run(ctx.workspace, args),
+        lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
         "scheduler_list" => control::scheduler_list(),
@@ -445,6 +448,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "list_dir"
             | "grep"
             | "glob"
+            | "lsp"
             | "repo_map"
             | "write"
             | "search_replace"
@@ -674,7 +678,7 @@ pub fn str_field(v: &Value, key: &str) -> String {
 pub(crate) fn is_path_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "list_dir" | "grep" | "search_replace" | "write"
+        "read_file" | "list_dir" | "grep" | "lsp" | "search_replace" | "write"
     )
 }
 
@@ -684,7 +688,7 @@ pub(crate) fn is_path_tool(name: &str) -> bool {
 pub(crate) fn tool_path_arg(name: &str, args: &Value) -> Option<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file", "path", "file_path"],
-        "list_dir" | "grep" => &["path"],
+        "list_dir" | "grep" | "lsp" => &["path"],
         "search_replace" => &["file_path", "path", "target_file"],
         "write" => &["path", "file_path", "target_file"],
         _ => return None,

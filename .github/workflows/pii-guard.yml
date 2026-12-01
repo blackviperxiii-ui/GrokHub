@@ -1,6 +1,8 @@
 name: pii-guard
 on:
   pull_request:
+    # edited: a PR body change is checked again before it can be squashed.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main, beta]
   merge_group:
@@ -23,6 +25,8 @@ jobs:
       - name: Block personal info
         env:
           BASE_REF: ${{ github.base_ref }}
+          # The squash commit's body; checked for private task-board links.
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           if [ -n "$BASE_REF" ]; then
             python3 scripts/pii-guard/pii_guard.py "origin/$BASE_REF"

@@ -6,6 +6,11 @@
 # path filter in ci.yml turns the build jobs back on for it. This guard fails
 # when such a file sits where that filter does not reach, or when ci.yml and
 # the list below stop agreeing.
+# ci.yml also skips linux-clippy and linux-tests (the `rust` output) for a
+# pull request that only touches ui/ and changelog.d/, and the test picker
+# (.github/scripts/affected_crates.py) ignores both, so no file under
+# crates/ or xtask/ may embed a file from there. src-tauri/ may: shell-lint
+# runs for every ui/ change.
 # The last two entries are docs that tests read from disk when they run:
 # crates/grokhub-core/tests/compass_paths.rs reads docs/compass/ and
 # crates/grokhub-agent/tests/eval_r6.rs reads docs/eval/. The scan below only
@@ -30,7 +35,7 @@ else
     fail=1
     embedded_bad=1
   fi
-  for embedded_output in code windows; do
+  for embedded_output in code rust windows; do
     if ! grep -qE "^ +$embedded_output: .*steps\.paths\.outputs\.embedded == 'true'" "$embedded_yml"; then
       echo "ci-guards: the $embedded_output output in $embedded_yml must include steps.paths.outputs.embedded == 'true'" >&2
       fail=1
@@ -65,22 +70,43 @@ embedded_scan=$(git ls-files -z -- '*.rs' | xargs -0 awk '
       sub(/^[[:space:]]*"/, "", target)
       sub(/".*$/, "", target)
       path = resolve(FILENAME, target)
+      if (path ~ /^(ui|changelog\.d)\// && FILENAME ~ /^(crates|xtask)\//) {
+        printf "bad %s:%d: %s (the Rust jobs skip pull requests that touch only ui/ and changelog.d/)\n", FILENAME, FNR, path
+        return
+      }
       if (path !~ /\.md$/ && path !~ /^(docs|screenshots|research)\//) return
       if (path == "PRIVACY.md" || path ~ /^(crates|src-tauri)\/.*\.md$/ || path ~ /^docs\/(compass|eval)\//) print "ok " path
       else printf "bad %s:%d: %s\n", FILENAME, FNR, path
-    } else if (arg ~ /\.md"|(docs|screenshots|research)\//) {
+    } else if (arg ~ /\.md"|(docs|screenshots|research)\// || (FILENAME ~ /^(crates|xtask)\// && arg ~ /[\/"](ui|changelog\.d)\//)) {
       printf "bad %s:%d: a computed path, write it as one plain string\n", FILENAME, FNR
     }
   }
+  # Open minus close parens. The text after `include_str!(` is whole once
+  # this goes below zero (the macro'"'"'s own closing paren).
+  function depth(s,    i, c, d) {
+    d = 0
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "(") d++
+      else if (c == ")") d--
+    }
+    return d
+  }
   FNR == 1 { pending = 0 }
   /^[[:space:]]*\/\// { next }
+  # rustfmt splits a long include over lines; gather it (at most 8) first.
+  pending {
+    buf = buf " " $0
+    if (depth(buf) < 0 || ++held >= 8) { pending = 0; check(buf) }
+    next
+  }
   {
     line = $0
-    if (pending) { pending = 0; check(line) }
     while (match(line, /include_(str|bytes)!\(/)) {
       line = substr(line, RSTART + RLENGTH)
-      if (line ~ /^[[:space:]]*$/) pending = 1
-      else check(line)
+      if (depth(line) < 0) { check(line); continue }
+      pending = 1; held = 0; buf = line
+      break
     }
   }
 ') || embedded_rc=$?

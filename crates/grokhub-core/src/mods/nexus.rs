@@ -371,6 +371,10 @@ mod tests {
             page.mods[0].page_url,
             "https://www.nexusmods.com/skyrimspecialedition/mods/12604"
         );
+        assert_eq!(
+            page.mods[0].icon_url.as_deref(),
+            Some("https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg")
+        );
         assert!(page.mods[1].adult);
         let v1 = parse_search(SKY, fixture("nexus_trending_v1.json").as_bytes()).unwrap();
         assert_eq!(v1.mods.len(), 1, "unavailable mods are dropped");

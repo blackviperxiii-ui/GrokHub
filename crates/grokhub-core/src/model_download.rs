@@ -1310,7 +1310,7 @@ mod tests {
         assert_eq!(STARS.len(), 64);
         let phi =
             *crate::local_setup::model_by_id("microsoft-phi4-mini-3.8b-heretic-q4_k_m").unwrap();
-        let pin = "15b925dec5237c100597068357360d22750c6eee6fa02ba6bdb81fd564f0cbcf";
+        let pin = "bcab8b877bfe32f7dc5df11ac36b733d37c91f5855d51ed2c96afa37bd30c49a";
         assert_eq!(phi.sha256, pin);
         assert!(phi.parts.is_empty());
         assert_eq!(
@@ -1326,7 +1326,7 @@ mod tests {
             Ok(pin)
         );
         let granite = crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
-        let gpin = "198acf45f90e07463b8eeba1b6083bb675bfb83a0d9fd3cda5ccd850e4cbb23b";
+        let gpin = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be";
         assert_eq!(granite.sha256, gpin);
         assert_eq!(
             sha256_lookup(granite.repo, granite.file, &mut |_| {

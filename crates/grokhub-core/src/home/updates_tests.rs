@@ -106,6 +106,18 @@ fn linux_sources() -> Sources {
 }
 
 #[test]
+fn checked_drivers_name_the_version_on_their_row_not_beside_the_count() {
+    let p = page(&Sources {
+        drivers: Some(Drivers::UpToDate),
+        ..linux_sources()
+    });
+    assert_eq!(p.headline, "2 waiting");
+    assert_eq!(p.driver, None);
+    let drivers = p.groups.iter().find(|g| g.kind == Kind::Drivers).unwrap();
+    assert_eq!(drivers.line, "GPU driver NVIDIA 560.35 is up to date");
+}
+
+#[test]
 fn the_page_lists_each_source_with_one_offer() {
     let p = page(&linux_sources());
     assert_eq!(p.headline, "2 waiting");

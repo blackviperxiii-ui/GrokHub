@@ -33,6 +33,10 @@ pub struct MeetingConsent {
     /// May keep a transcript and accept Talk / speech lines.
     #[serde(default)]
     pub record: bool,
+    /// Mask personal data in notes, Talk and speech lines before they are
+    /// stored.
+    #[serde(default)]
+    pub redact_pii: bool,
 }
 
 /// Lifecycle of one meeting.
@@ -165,6 +169,11 @@ pub fn set_record_consent(store: &mut MeetingsStore, on: bool) {
     store.consent.record = on;
 }
 
+/// Turn PII redaction on or off. Off by default; only a user click turns it on.
+pub fn set_redact_pii(store: &mut MeetingsStore, on: bool) {
+    store.consent.redact_pii = on;
+}
+
 /// Start a live meeting. Needs join consent. Recording/Talk need record too
 /// later; start itself only requires join so the person can sit in without
 /// capturing until they allow Record.
@@ -201,6 +210,16 @@ pub fn start_meeting<'a>(
     store.meetings.iter().find(|m| m.id == id).ok_or(MISSING)
 }
 
+/// The text as it is stored: masked by [`crate::redact_pii`] when the
+/// person turned Redact PII on.
+fn stored_text(store: &MeetingsStore, text: &str) -> String {
+    if store.consent.redact_pii {
+        crate::redact_pii(text).0
+    } else {
+        text.to_string()
+    }
+}
+
 fn live_mut(store: &mut MeetingsStore) -> Result<&mut Meeting, &'static str> {
     let id = store.live_id.as_deref().ok_or(NO_LIVE)?;
     store
@@ -221,17 +240,17 @@ pub fn follow_notes<'a>(
         return Err(RECORD_OFF);
     }
     let at = now.unwrap_or_else(now_ms);
-    let notes = notes.trim();
+    let notes = stored_text(store, notes.trim());
     let meeting = live_mut(store)?;
     if notes == meeting.live_notes {
         return Ok(meeting);
     }
-    meeting.live_notes = notes.to_string();
     if !notes.is_empty() {
         meeting
             .transcript
-            .push(TranscriptLine::new(LineKind::Note, notes, "", at));
+            .push(TranscriptLine::new(LineKind::Note, &notes, "", at));
     }
+    meeting.live_notes = notes;
     Ok(meeting)
 }
 
@@ -252,10 +271,11 @@ pub fn talk<'a>(
         return Err(EMPTY_WORDS);
     }
     let at = now.unwrap_or_else(now_ms);
+    let text = stored_text(store, text);
     let meeting = live_mut(store)?;
     meeting
         .transcript
-        .push(TranscriptLine::new(LineKind::Talk, text, "", at));
+        .push(TranscriptLine::new(LineKind::Talk, &text, "", at));
     Ok(meeting)
 }
 
@@ -274,10 +294,11 @@ pub fn append_speech<'a>(
         return Err(EMPTY_WORDS);
     }
     let at = now.unwrap_or_else(now_ms);
+    let text = stored_text(store, text);
     let meeting = live_mut(store)?;
     meeting
         .transcript
-        .push(TranscriptLine::new(LineKind::Speech, text, speaker, at));
+        .push(TranscriptLine::new(LineKind::Speech, &text, speaker, at));
     Ok(meeting)
 }
 
@@ -329,6 +350,168 @@ pub fn search_transcripts(store: &MeetingsStore, query: &str) -> Vec<TranscriptH
 /// Look up one meeting by id.
 pub fn get_meeting<'a>(store: &'a MeetingsStore, id: &str) -> Option<&'a Meeting> {
     store.meetings.iter().find(|m| m.id == id)
+}
+
+/// One post-transcript action item. `due` is empty when the line named none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionItem {
+    pub owner: String,
+    pub action: String,
+    pub due: String,
+    pub source_quote: String,
+}
+
+/// Pull `{owner, action, due, source_quote}` items from a finished transcript,
+/// one per text line. Note lines are snapshots of the live notes, so only the
+/// latest one is read. An "<owner> will / to …" line needs `user` or one of
+/// the transcript's speakers as its owner. No lines matching the patterns
+/// yields an empty list, not a placeholder.
+pub fn extract_action_items(lines: &[TranscriptLine]) -> Vec<ActionItem> {
+    let latest_note = lines.iter().rposition(|l| l.kind == LineKind::Note);
+    let speakers: Vec<&str> = lines
+        .iter()
+        .map(|l| l.speaker.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut items = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.kind == LineKind::Note && Some(i) != latest_note {
+            continue;
+        }
+        for quote in line.text.lines() {
+            if let Some(item) = parse_action_line(quote, line.speaker.trim(), &speakers) {
+                items.push(item);
+            }
+        }
+    }
+    items
+}
+
+fn parse_action_line(quote: &str, speaker: &str, speakers: &[&str]) -> Option<ActionItem> {
+    let quote = quote.trim();
+    if quote.is_empty() || quote.ends_with('?') {
+        return None;
+    }
+    if let Some(rest) = strip_prefix_ci(quote, "action:") {
+        return labeled_action(rest, quote, speaker);
+    }
+    if let Some(rest) = strip_prefix_ci(quote, "action item:") {
+        return labeled_action(rest, quote, speaker);
+    }
+    if let Some(rest) =
+        strip_prefix_ci(quote, "i'll ").or_else(|| strip_prefix_ci(quote, "i will "))
+    {
+        return split_due(rest, speaker_or_user(speaker), quote);
+    }
+    will_or_to(quote, speakers)
+}
+
+fn speaker_or_user(speaker: &str) -> String {
+    if speaker.is_empty() {
+        "user".to_string()
+    } else {
+        speaker.to_string()
+    }
+}
+
+fn labeled_action(rest: &str, quote: &str, speaker: &str) -> Option<ActionItem> {
+    let rest = rest.trim().trim_end_matches('.');
+    if rest.is_empty() {
+        return None;
+    }
+    let (body, owner_paren, due_paren) = split_owner_due_paren(rest);
+    let action = body.trim().trim_end_matches('.').trim();
+    if action.is_empty() {
+        return None;
+    }
+    let owner = owner_paren.unwrap_or_else(|| speaker_or_user(speaker));
+    Some(ActionItem {
+        owner,
+        action: action.to_string(),
+        due: due_paren.unwrap_or_default(),
+        source_quote: quote.to_string(),
+    })
+}
+
+fn split_owner_due_paren(rest: &str) -> (String, Option<String>, Option<String>) {
+    let Some(open) = rest.rfind('(') else {
+        return (rest.to_string(), None, None);
+    };
+    if !rest.ends_with(')') {
+        return (rest.to_string(), None, None);
+    }
+    let inner = rest[open + 1..rest.len() - 1].trim();
+    let body = rest[..open].trim().to_string();
+    let mut owner = None;
+    let mut due = None;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(v) = strip_prefix_ci(part, "owner:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                owner = Some(v.to_string());
+            }
+        } else if let Some(v) = strip_prefix_ci(part, "due:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                due = Some(v.to_string());
+            }
+        }
+    }
+    (body, owner, due)
+}
+
+fn will_or_to(quote: &str, speakers: &[&str]) -> Option<ActionItem> {
+    let lower = quote.to_ascii_lowercase();
+    let (owner_end, rest) = if let Some(i) = lower.find(" will ") {
+        (i, &quote[i + 6..])
+    } else {
+        let i = lower.find(" to ")?;
+        (i, &quote[i + 4..])
+    };
+    let owner = quote[..owner_end].trim();
+    let known = owner.eq_ignore_ascii_case("user")
+        || speakers.iter().any(|s| s.eq_ignore_ascii_case(owner));
+    if !known {
+        return None;
+    }
+    split_due(rest, owner.to_string(), quote)
+}
+
+fn split_due(rest: &str, owner: String, quote: &str) -> Option<ActionItem> {
+    let rest = rest.trim().trim_end_matches('.');
+    if rest.is_empty() {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let (action, due) = if let Some(i) = lower.rfind(" by ") {
+        (rest[..i].trim(), rest[i + 4..].trim())
+    } else {
+        (rest, "")
+    };
+    if action.is_empty() {
+        return None;
+    }
+    Some(ActionItem {
+        owner,
+        action: action.to_string(),
+        due: due.to_string(),
+        source_quote: quote.to_string(),
+    })
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let t = text.as_bytes();
+    let p = prefix.as_bytes();
+    if t.len() < p.len() {
+        return None;
+    }
+    if t[..p.len()].eq_ignore_ascii_case(p) {
+        Some(&text[p.len()..])
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -404,10 +587,168 @@ mod tests {
     }
 
     #[test]
+    fn redact_pii_starts_off_and_flips() {
+        let mut store = MeetingsStore::default();
+        assert!(!store.consent.redact_pii);
+        set_redact_pii(&mut store, true);
+        assert!(store.consent.redact_pii);
+        set_redact_pii(&mut store, false);
+        assert!(!store.consent.redact_pii);
+    }
+
+    #[test]
+    fn redact_pii_on_masks_notes_talk_and_speech_before_they_are_stored() {
+        let mut store = ready();
+        set_redact_pii(&mut store, true);
+        start_meeting(&mut store, "Standup", Some(1)).unwrap();
+        follow_notes(&mut store, "Call Sam on 312-555-0142", Some(2)).unwrap();
+        follow_notes(&mut store, "Call Sam on 312-555-0142", Some(3)).unwrap();
+        talk(
+            &mut store,
+            "Email the deck to jane.doe@example.com",
+            Some(4),
+        )
+        .unwrap();
+        append_speech(
+            &mut store,
+            "Sam",
+            "mail jane.doe@example.com, card 4111 1111 1111 1111",
+            Some(5),
+        )
+        .unwrap();
+        let m = &store.meetings[0];
+        assert_eq!(m.live_notes, "Call Sam on [phone]");
+        let texts: Vec<&str> = m.transcript.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Call Sam on [phone]",
+                "Email the deck to [email]",
+                "mail [email], card [card]",
+            ]
+        );
+
+        set_redact_pii(&mut store, false);
+        append_speech(&mut store, "Sam", "mail jane.doe@example.com", Some(6)).unwrap();
+        let last = store.meetings[0].transcript.last().unwrap();
+        assert_eq!(last.text, "mail jane.doe@example.com");
+    }
+
+    #[test]
     fn empty_title_becomes_untitled() {
         let mut store = ready();
         let m = start_meeting(&mut store, "   ", Some(1)).unwrap();
         assert_eq!(m.title, "Untitled meeting");
+    }
+
+    fn speech(speaker: &str, text: &str) -> TranscriptLine {
+        TranscriptLine::new(LineKind::Speech, text, speaker, 1)
+    }
+
+    #[test]
+    fn extract_action_items_from_transcript_lines() {
+        let lines = [
+            speech("host", "user will file the bug by Friday"),
+            speech(
+                "host",
+                "Action: ship the beta (owner: user, due: 2026-12-01)",
+            ),
+            speech("user", "I'll send the notes by EOD"),
+            speech("host", "host to merge the PR"),
+            speech("host", "Yes if CI is green"),
+            speech("host", "Can we ship tomorrow?"),
+        ];
+        let items = extract_action_items(&lines);
+        assert_eq!(
+            items,
+            vec![
+                ActionItem {
+                    owner: "user".into(),
+                    action: "file the bug".into(),
+                    due: "Friday".into(),
+                    source_quote: "user will file the bug by Friday".into(),
+                },
+                ActionItem {
+                    owner: "user".into(),
+                    action: "ship the beta".into(),
+                    due: "2026-12-01".into(),
+                    source_quote: "Action: ship the beta (owner: user, due: 2026-12-01)".into(),
+                },
+                ActionItem {
+                    owner: "user".into(),
+                    action: "send the notes".into(),
+                    due: "EOD".into(),
+                    source_quote: "I'll send the notes by EOD".into(),
+                },
+                ActionItem {
+                    owner: "host".into(),
+                    action: "merge the PR".into(),
+                    due: "".into(),
+                    source_quote: "host to merge the PR".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_action_items_empty_when_none() {
+        let lines = [
+            speech("host", "No blockers"),
+            TranscriptLine::new(LineKind::Note, "Decide on rollout", "", 2),
+        ];
+        assert!(extract_action_items(&lines).is_empty());
+        assert!(extract_action_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn will_or_to_owner_must_be_user_or_a_speaker() {
+        let lines = [
+            speech("host", "Welcome to the standup"),
+            speech("Sam", "Nice to meet you"),
+            speech("Alex", "Happy to help"),
+            speech("host", "Revenue will grow by 10%"),
+            speech("host", "sam will send the deck by Monday"),
+        ];
+        assert_eq!(
+            extract_action_items(&lines),
+            vec![ActionItem {
+                owner: "sam".into(),
+                action: "send the deck".into(),
+                due: "Monday".into(),
+                source_quote: "sam will send the deck by Monday".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn updated_notes_give_each_action_item_once() {
+        let mut store = ready();
+        start_meeting(&mut store, "Standup", Some(1)).unwrap();
+        follow_notes(&mut store, "Action: ship the beta", Some(2)).unwrap();
+        follow_notes(
+            &mut store,
+            "Action: ship the beta\nAction: write the docs",
+            Some(3),
+        )
+        .unwrap();
+        let items = extract_action_items(&store.meetings[0].transcript);
+        assert_eq!(
+            items,
+            vec![
+                ActionItem {
+                    owner: "user".into(),
+                    action: "ship the beta".into(),
+                    due: "".into(),
+                    source_quote: "Action: ship the beta".into(),
+                },
+                ActionItem {
+                    owner: "user".into(),
+                    action: "write the docs".into(),
+                    due: "".into(),
+                    source_quote: "Action: write the docs".into(),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -415,6 +756,7 @@ mod tests {
         let store: MeetingsStore = serde_json::from_str("{}").unwrap();
         assert!(!store.consent.join);
         assert!(!store.consent.record);
+        assert!(!store.consent.redact_pii);
         assert!(store.meetings.is_empty());
         assert!(store.live_id.is_none());
     }

@@ -18,7 +18,7 @@ import {
   type TileView,
 } from "./api";
 import { isCodeSession } from "./CodeProjects";
-import { NO_STEPS, XpBar } from "./Home";
+import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import type { View } from "./Palette";
 

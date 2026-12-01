@@ -1,0 +1,29 @@
+# Loadout workflow: update an app and prove it still opens.
+#
+# A step is Done only when its check passes; the result is kept as proof.
+# The update itself is risky, so it asks you first every time. A gate can
+# never skip an approval.
+
+id = "app-update"
+name = "App update"
+summary = "Update the app from its official source, then launch it and check it stays open."
+vars = ["update", "launch"]
+
+[retry]
+max = 2
+backoff_s = 30
+
+[[step]]
+name = "Update"
+done_when = "The new version installed from its official source."
+gate = { kind = "command", run = "{update}", risky = true }
+
+[[step]]
+name = "Launch check"
+done_when = "The app opens and is still running after 30 seconds."
+gate = { kind = "command", run = "{launch}", stays_up_s = 30 }
+
+[[step]]
+name = "Done"
+done_when = "You used the app and it works as before."
+gate = { kind = "human", ask = "Does the app work as before?" }

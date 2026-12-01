@@ -2,8 +2,7 @@
  * in a sandboxed iframe and talks to this page over postMessage JSON-RPC:
  * ui/initialize, tool-input / tool-result, tools/call, ui/open-link. */
 import { useEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { call as invoke, inShell } from "./transport";
+import { convertFileSrc, call as invoke, inShell } from "./transport";
 import { PRODUCT_NAME } from "./brand";
 import { openExternal, externalUrlOk } from "./external";
 

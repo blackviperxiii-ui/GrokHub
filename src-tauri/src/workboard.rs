@@ -32,6 +32,7 @@ use grokhub_core::work_file::{
 use grokhub_core::work_item::{remove_work_log, DAY_MS, IDLE_ARCHIVE_MS, SWEEP_EVERY_MS};
 use grokhub_core::work_resume as res;
 use grokhub_core::work_triage::{self as wt, end_rank, in_column};
+use grokhub_core::workflow::{GateKind, Verdict};
 use grokhub_core::{
     BoardCard, BoardStatus, KanbanColumn, StepStatus, WorkKind, WorkLogEvent, WorkOrigin,
 };
@@ -93,6 +94,28 @@ pub struct Step {
     pub text: String,
     /// planned, doing, done, skipped or failed.
     pub status: &'static str,
+    /// A workflow step's check; a plain step has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<StepCheck>,
+}
+
+/// What the card face shows of a step's check: its kind, whether it waits for
+/// your yes, how often it ran and the newest verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepCheck {
+    pub kind: GateKind,
+    pub needs_you: bool,
+    pub attempts: u32,
+    pub verdict: Option<Verdict>,
+}
+
+/// The workflow a card runs, as its face names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFace {
+    pub name: String,
+    pub retry_max: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,6 +177,9 @@ pub struct Card {
     /// The card as one mission (Doing or Blocked): checklist, status and
     /// header, projected from its steps, checkpoint and newest outcome.
     pub mission: Option<grokhub_core::MissionView>,
+    /// The gated workflow it runs; none on a plain card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowFace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -368,6 +394,12 @@ fn card(c: &BoardCard, all: &[BoardCard], outcomes: &crate::mission::Outcomes) -
             .map(|s| Step {
                 text: s.text.clone(),
                 status: step_status(s.status),
+                check: s.gate.as_ref().map(|g| StepCheck {
+                    kind: g.kind(),
+                    needs_you: g.needs_you(),
+                    attempts: s.attempts,
+                    verdict: s.proof.last().map(|p| p.verdict),
+                }),
             })
             .collect(),
         checkpoint: c
@@ -395,6 +427,10 @@ fn card(c: &BoardCard, all: &[BoardCard], outcomes: &crate::mission::Outcomes) -
         steps_text: wt::steps_text(c),
         due_at: c.due_at,
         mission: crate::mission::project(c, outcomes),
+        workflow: c.workflow.as_ref().map(|w| WorkflowFace {
+            name: w.name.clone(),
+            retry_max: w.retry_max.max(1),
+        }),
     }
 }
 
@@ -1101,14 +1137,17 @@ mod tests {
             WorkStep {
                 text: "Read the spec".into(),
                 status: StepStatus::Done,
+                ..Default::default()
             },
             WorkStep {
                 text: "Write the parser".into(),
                 status: StepStatus::Doing,
+                ..Default::default()
             },
             WorkStep {
                 text: "Test it".into(),
                 status: StepStatus::Planned,
+                ..Default::default()
             },
         ];
         c.checkpoint = Some(Checkpoint {
@@ -1682,6 +1721,7 @@ mod tests {
             .map(|n| WorkStep {
                 text: format!("step {n} {}", "x".repeat(150)),
                 status: StepStatus::Planned,
+                ..Default::default()
             })
             .collect();
         cabin_writes(
@@ -2087,6 +2127,7 @@ mod tests {
                 .map(|text| WorkStep {
                     text: text.into(),
                     status: StepStatus::Planned,
+                    ..Default::default()
                 })
                 .into();
             c.checkpoint = Some(Checkpoint {
@@ -2144,5 +2185,71 @@ mod tests {
                 RunOrigin::Window
             )
         );
+    }
+
+    #[test]
+    fn a_workflow_card_shows_each_check_and_its_workflow() {
+        let dir = temp_dir("workflow-face");
+        add(&dir, "Fix the tray", "").unwrap();
+        let id = read_board(&path(&dir)).unwrap()[0].id.clone();
+        let vars =
+            std::collections::BTreeMap::from([("test_command".to_string(), "true".to_string())]);
+        crate::workflow::attach(&dir, &id, "default", &vars, 1_700_000_000_000).unwrap();
+        change(&dir, |cards| {
+            let s = &mut cards[0].steps[0];
+            s.attempts = 2;
+            s.proof = vec![grokhub_core::workflow::Proof::new(
+                GateKind::Reviewer,
+                Verdict::Fail,
+                "the plan names no test",
+                "grok-4.7",
+            )];
+            Ok(())
+        })
+        .unwrap();
+        let page = load(&dir).unwrap();
+        let card = page
+            .columns
+            .iter()
+            .flat_map(|c| &c.cards)
+            .find(|c| c.id == id)
+            .expect("card");
+        assert_eq!(
+            card.workflow,
+            Some(WorkflowFace {
+                name: "Plan, build, test, verify".into(),
+                retry_max: 3,
+            })
+        );
+        assert_eq!(
+            card.steps[0].check,
+            Some(StepCheck {
+                kind: GateKind::Reviewer,
+                needs_you: false,
+                attempts: 2,
+                verdict: Some(Verdict::Fail),
+            })
+        );
+        assert_eq!(
+            card.steps[4].check,
+            Some(StepCheck {
+                kind: GateKind::Human,
+                needs_you: true,
+                attempts: 0,
+                verdict: None,
+            })
+        );
+        let json = serde_json::to_value(&card.steps[0]).unwrap();
+        assert_eq!(json["check"]["kind"], "reviewer");
+        assert_eq!(json["check"]["needsYou"], false);
+    }
+
+    #[test]
+    fn a_plain_card_carries_no_workflow_fields() {
+        let dir = seed("plain-face");
+        let page = load(&dir).unwrap();
+        let card = &lane(&page, Lane::Doing)[0];
+        let json = serde_json::to_value(card).unwrap();
+        assert!(json.get("workflow").is_none(), "{json}");
     }
 }

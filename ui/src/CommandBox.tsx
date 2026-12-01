@@ -7,6 +7,7 @@ import {
   type CommandBoxView,
 } from "./api";
 import { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
+import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
 
 export const COMMAND_TITLE = "Command line";
@@ -114,7 +115,7 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
 
   const shown = [...history].reverse().slice(0, HISTORY_SHOWN);
   return (
-    <section className="code command-box" aria-label={COMMAND_TITLE}>
+    <PageShell className="code command-box" aria-label={COMMAND_TITLE}>
       <PageHead title={COMMAND_TITLE}>{view ? `Runs in ${view.project}` : "Reading the project folder…"}</PageHead>
       <p className="note">{COMMAND_ABOUT}</p>
       <div className="code-test-row">
@@ -204,6 +205,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
           </div>
         </div>
       )}
-    </section>
+    </PageShell>
   );
 }

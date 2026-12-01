@@ -128,6 +128,7 @@ pub mod imagine_auth;
 pub mod imagine_pick;
 pub use grokhub_proto::inhabit;
 pub mod ask_offers;
+pub mod board_watch;
 /// The conversation core under every personality.
 pub mod conversation;
 pub mod day_brief;
@@ -220,6 +221,7 @@ pub mod scheduler_lease;
 pub mod screen_record;
 pub mod screenshot_offer;
 pub mod sddl;
+pub mod self_heal;
 pub mod self_review;
 pub mod shell_line;
 pub mod shortcuts;
@@ -246,6 +248,7 @@ pub mod systems_brief;
 pub mod talk;
 pub mod task;
 pub mod telephony;
+pub mod test_support;
 pub mod thread_tab;
 pub mod tool_engine;
 pub mod tool_tags;
@@ -278,6 +281,7 @@ pub mod work_resume;
 pub mod work_run;
 pub mod work_triage;
 pub mod workboard;
+pub mod workflow;
 pub mod wow_addon;
 pub mod wow_saved;
 pub mod xai_signin;
@@ -340,6 +344,13 @@ pub use autonomy::{
     host_step_autorun, should_anticipate, HostAuto, LearnMode, Policy, SkillFollow, SkillWrite,
 };
 pub use bg_task::{bg_result_body, bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
+pub use board_watch::{
+    activities as board_watch_activities, exercise_contract, load_config as load_board_watch,
+    queue_write as queue_board_write, set_enabled as set_board_watch_enabled,
+    tick as tick_board_watch, upsert_project as upsert_board_project,
+    wait_after as board_watch_wait, Activity as BoardActivity, BoardProvider, BoardState,
+    ClaimProof, ProjectBoard, Registry as BoardRegistry, StartOrder, StartPermission,
+};
 pub use browser::{
     browser_windshield_line, cdp_activate_payload, cdp_new_tab_path, cdp_page_close_payload,
     cdp_page_focus_payload, format_tab_list, match_browser_tabs, parse_cdp_targets,
@@ -529,27 +540,29 @@ pub use imagine::{
     compose_imagine_prompt, curate_wall, dedicated_imagine_model, dedicated_video_model,
     extract_imagine_prompt, image_bytes_data_uri, imagine_api_aspect, imagine_aspect_label,
     imagine_aspect_name, imagine_dest, imagine_edit_body, imagine_edit_mask_fallback,
-    imagine_empty_reply_hint, imagine_generation_body, imagine_image_body,
-    imagine_image_fallback_model, imagine_image_model_id, imagine_image_quality,
-    imagine_image_resolution, imagine_image_shaped, imagine_is_network_stall,
-    imagine_is_video_path, imagine_mask_rejected, imagine_media_click, imagine_moderation_blocked,
-    imagine_network_hint, imagine_quality_field, imagine_receipt_path, imagine_request_body,
-    imagine_result_fit, imagine_should_retry_model, imagine_slug, imagine_stage_h,
-    imagine_stage_visible, imagine_style_label, imagine_toolbox_dock, imagine_toolbox_shows_title,
-    imagine_toolbox_top, imagine_video_body, imagine_video_dur_label, imagine_video_duration_secs,
-    imagine_video_fallback_model, imagine_video_model_id, imagine_video_poster_args,
-    imagine_video_poster_path, imagine_video_res_label, imagine_video_resolution,
-    imagine_wall_bounds, imagine_wall_overlaps_toolbox, last_imagine_receipt, media_ext_from_bytes,
-    parse_imagine_url, parse_imagine_urls, parse_video_job_status, parse_video_request_id,
-    parse_video_url, pick_fresh_seed, retired_imagine_model, video_bytes_data_uri,
+    imagine_edit_req_body, imagine_empty_reply_hint, imagine_generation_body,
+    imagine_generation_req_body, imagine_image_body, imagine_image_fallback_model,
+    imagine_image_model_id, imagine_image_quality, imagine_image_resolution, imagine_image_shaped,
+    imagine_is_network_stall, imagine_is_video_path, imagine_mask_rejected, imagine_media_click,
+    imagine_moderation_blocked, imagine_network_hint, imagine_quality_field, imagine_receipt_path,
+    imagine_request_body, imagine_result_fit, imagine_should_retry_model, imagine_slug,
+    imagine_stage_h, imagine_stage_visible, imagine_style_label, imagine_toolbox_dock,
+    imagine_toolbox_shows_title, imagine_toolbox_top, imagine_video_body, imagine_video_dur_label,
+    imagine_video_duration_secs, imagine_video_fallback_model, imagine_video_model_id,
+    imagine_video_poster_args, imagine_video_poster_path, imagine_video_res_label,
+    imagine_video_resolution, imagine_wall_bounds, imagine_wall_overlaps_toolbox,
+    last_imagine_receipt, media_ext_from_bytes, parse_imagine_url, parse_imagine_urls,
+    parse_video_job_status, parse_video_request_id, parse_video_url, pick_fresh_seed,
+    retired_imagine_model, try_imagine_video_body, validate_video_keyframes, video_bytes_data_uri,
     video_failure_detail, video_moderation_blocked, video_request_body, video_resolution_for,
-    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, ImagineKind,
-    ImagineMediaClick, ImagineSpec, ImagineToolboxDock, ImagineVideoOp, ImagineWall, VideoBodyReq,
-    VideoJobStatus, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL, DEFAULT_VIDEO_MODEL,
-    FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL, IMAGINE_API_ASPECTS, IMAGINE_ASPECTS,
-    IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES, IMAGINE_TOOLBOX_PAD,
+    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, ImageEditReq,
+    ImageGenerationReq, ImagineKind, ImagineMediaClick, ImagineSpec, ImagineToolboxDock,
+    ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio, StorageOptions, VideoBodyReq,
+    VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL,
+    DEFAULT_VIDEO_MODEL, FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL, IMAGINE_API_ASPECTS,
+    IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES, IMAGINE_TOOLBOX_PAD,
     IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES, IMAGINE_WALL_GAP,
-    MASK_PROMPT_NOTE, WALL_GIF_EVERY_MS, WALL_GIF_MAX, WALL_SEEDS,
+    MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX, WALL_SEEDS,
 };
 pub use imagine_auth::{
     choose_imagine_bearer, ct_eq, imagine_access_usable, imagine_authorize_url, imagine_code_form,
@@ -591,10 +604,10 @@ pub use md::{
     CodeTok, MdAlign, MdBlock, MdSpan,
 };
 pub use meetings::{
-    append_speech, end_meeting, follow_notes, get_meeting, search_transcripts, set_join_consent,
-    set_record_consent, start_meeting, talk, LineKind, Meeting, MeetingConsent, MeetingStatus,
-    MeetingsStore, TranscriptHit, TranscriptLine, ALREADY_LIVE, JOIN_OFF, MISSING, NO_LIVE,
-    RECORD_OFF,
+    append_speech, end_meeting, extract_action_items, follow_notes, get_meeting,
+    search_transcripts, set_join_consent, set_record_consent, set_redact_pii, start_meeting, talk,
+    ActionItem, LineKind, Meeting, MeetingConsent, MeetingStatus, MeetingsStore, TranscriptHit,
+    TranscriptLine, ALREADY_LIVE, JOIN_OFF, MISSING, NO_LIVE, RECORD_OFF,
 };
 pub use mission::{
     mission_worthy_intent, MissionCheckItem, MissionCheckStatus, MissionOutcomeView, MissionSeed,
@@ -699,6 +712,11 @@ pub use screenshot_offer::{
     dismiss as dismiss_screenshot_offer, is_image_name, newest_in_watch_dirs,
     tick as tick_screenshot_offer, watch_dirs, ScreenshotExplainSettings, ScreenshotOfferLedger,
     TickOutcome, CHIP_LABEL, CHIP_TTL_MS, DISMISS_LABEL, EXPLAIN_PROMPT,
+};
+pub use self_heal::{
+    fingerprint, ingest, playbook, redact_for_error_report, report_markdown, run_playbook,
+    ErrorCategory, ErrorReport, HealAction, HealAttempt, HealExecutor, HealOutcome, IngestInput,
+    ReportStore, HEAL_BACKOFF_MS, MAX_HEAL_TRIES, REPORT_CAP, STORE_FILE,
 };
 pub use shortcuts::{
     apply_composer_enter, composer_enter, composer_go, composer_go_tip, filter_palette,
@@ -823,8 +841,8 @@ pub use voice::{
     transcribe_route, tts_request_body, tts_url, tts_voice, voice_can_connect, voice_log_role,
     voice_mode_active, voice_mode_label, voice_session_url, voice_state_after_ptt_stt,
     voice_stream_token, voice_strip_visible, voice_transcript_sends_chat, voice_tts_script,
-    CabinEyesState, HeyGrokAction, HeyGrokRoute, PttLine, TranscribeRoute, VoiceEvent, VoiceRole,
-    VoiceState, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, RECORDERS, TRANSCRIBERS, TTS_VOICES,
+    CabinEyesState, HeyGrokAction, HeyGrokRoute, PttLine, SttRedact, TranscribeRoute, VoiceEvent,
+    VoiceRole, VoiceState, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, RECORDERS, TRANSCRIBERS, TTS_VOICES,
     VOICE_PAUSED, VOICE_READY_HIDE_MS, VOICE_TALK_STYLE,
 };
 pub use wake_word::{

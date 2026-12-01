@@ -319,12 +319,13 @@ async function main() {
     await page.getByRole("button", { name: "For You", exact: true }).click();
     const idea = page.getByRole("listitem", { name: IDEA_TITLE });
     await idea.locator(".card-row button").first().waitFor({ timeout: 30000 });
-    check((await idea.getByRole("button", { name: "More", exact: true }).count()) === 0, "the idea still has a menu");
+    check((await idea.getByRole("button", { name: "More", exact: true }).count()) === 1, "the idea has no corner menu");
+    check((await idea.getByRole("button", { name: "Dismiss", exact: true }).count()) === 1, "the idea has no Dismiss");
     const buttons = (await idea.locator(".card-row button").allTextContents()).map((t) =>
       t.replace(/[\u2661\u2665]/g, "").trim(),
     );
     check(
-      buttons.join("|") === "Like|Let's do it|Not interested",
+      buttons.join("|") === "Like|Let's do it",
       `the idea buttons say ${JSON.stringify(buttons)}`,
     );
     await idea.getByRole("button", { name: new RegExp(IDEA_TITLE) }).click();

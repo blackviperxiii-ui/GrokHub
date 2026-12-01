@@ -7,6 +7,7 @@
 //
 //   npm run shots --prefix ui
 //   SHOTS_OUT=ui/e2e/shots npm run shots --prefix ui
+//   SHOTS_PART=2/3 npm run shots --prefix ui   # one of three parts (CI)
 //
 // It also sweeps every page in the views bar (and every Settings section) for
 // gray or white outlines (e2e/outlines.mjs), writes them to outlines.json and
@@ -21,6 +22,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
+import { runLayoutSweep } from "./layout-sweep.mjs";
+import { runWorkflowBoardShots } from "./workflow-board-shot.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 
@@ -36,6 +39,23 @@ const VIEWPORTS = [
   // The window's default size (src-tauri/tauri.conf.json).
   { name: "narrow", width: 900, height: 700 },
 ];
+
+const FLUID_KEY_VIEWPORTS = [
+  { name: "ultrawide-5k", width: 5120, height: 1440, dpr: 1 },
+  { name: "ultrawide-3440", width: 3440, height: 1440, dpr: 1 },
+  { name: "4k-2x", width: 3840, height: 2160, dpr: 2 },
+  { name: "qhd-15x", width: 2560, height: 1440, dpr: 1.5 },
+  { name: "fhd", width: 1920, height: 1080, dpr: 1 },
+  { name: "hd-laptop", width: 1366, height: 768, dpr: 1 },
+  { name: "surface-1280", width: 1280, height: 800, dpr: 1 },
+  { name: "portrait-1080", width: 1080, height: 1920, dpr: 1 },
+  { name: "tablet-portrait", width: 1024, height: 1366, dpr: 1 },
+  { name: "snap-960", width: 960, height: 800, dpr: 1 },
+  { name: "small-800", width: 800, height: 600, dpr: 1 },
+  { name: "short-1920x700", width: 1920, height: 700, dpr: 1 },
+];
+
+const FLUID_VIEWS = ["home", "chat", "code", "library", "pulse"];
 
 const THEMES = [
   { id: "ops-dark", label: "ops-dark" },
@@ -70,6 +90,54 @@ const SETTINGS_SECTIONS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * The run's units of work with their rough cost in seconds on a 4-core CI
+ * runner (measured 2026-11-30). SHOTS_PART=k/n runs part k of n: longest
+ * unit first onto the lightest part, so every unit lands in exactly one
+ * part and the parts take about the same time. The costs only balance the
+ * parts; a new unit without a measured cost still runs.
+ */
+const UNITS = [
+  ...THEMES.flatMap((t) => VIEWPORTS.map((vp) => ({ key: `${t.label}/${vp.name}`, cost: 27 }))),
+  { key: "fit", cost: 12 },
+  ...FLUID_KEY_VIEWPORTS.map((vp) => ({ key: `fluid/${vp.name}`, cost: 5 * vp.dpr })),
+  { key: "layout", cost: 150 },
+  { key: "board", cost: 13 },
+];
+
+function assignParts(units, parts) {
+  if (new Set(units.map((u) => u.key)).size !== units.length) throw new Error("shots units need unique keys");
+  const load = new Array(parts).fill(0);
+  const owner = new Map();
+  const order = [...units].sort((a, b) => b.cost - a.cost || a.key.localeCompare(b.key));
+  for (const unit of order) {
+    const part = load.indexOf(Math.min(...load));
+    load[part] += unit.cost;
+    owner.set(unit.key, part + 1);
+  }
+  return owner;
+}
+
+function parsePart(spec) {
+  const m = /^(\d+)\/(\d+)$/.exec(spec);
+  const [part, parts] = m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  if (part < 1 || part > parts) throw new Error(`SHOTS_PART must look like 2/3, got "${spec}"`);
+  return [part, parts];
+}
+
+const [PART, PARTS] = parsePart(process.env.SHOTS_PART || "1/1");
+const OWNER = assignParts(UNITS, PARTS);
+const MINE = UNITS.map((u) => u.key).filter((key) => OWNER.get(key) === PART);
+/** The units this part ran; checked against MINE at the end. */
+const ran = new Set();
+/** True when this part runs `key`, and records that it did. */
+function take(key) {
+  if (!OWNER.has(key)) throw new Error(`shots unit "${key}" is missing from UNITS`);
+  if (OWNER.get(key) !== PART) return false;
+  ran.add(key);
+  return true;
+}
 
 /** True once Vite answers on ORIGIN (stdout alone is buffered / flaky in CI). */
 async function viteAnswers() {
@@ -159,6 +227,7 @@ async function shoot(page, path) {
 
 async function run() {
   mkdirSync(OUT, { recursive: true });
+  if (PARTS > 1) console.log(`part ${PART}/${PARTS}: ${MINE.join(", ")}`);
   const vite = startVite();
   const errors = [];
   try {
@@ -193,6 +262,7 @@ async function run() {
     try {
       for (const theme of THEMES) {
         for (const vp of VIEWPORTS) {
+          if (!take(`${theme.label}/${vp.name}`)) continue;
           const context = await browser.newContext({
             viewport: { width: vp.width, height: vp.height },
             deviceScaleFactor: 1,
@@ -272,7 +342,7 @@ async function run() {
       const long = initScript("ops-dark")
         .replace('"name":"Default"', '"name":"Patient senior engineer who reviews every change"')
         .replace('"sentCalls":0', '"sentCalls":128');
-      for (const width of [601, 700, 800, 900, 1100]) {
+      for (const width of take("fit") ? [601, 700, 800, 900, 1100] : []) {
         const context = await browser.newContext({ viewport: { width, height: 700 }, deviceScaleFactor: 1 });
         const page = await context.newPage();
         page.on("pageerror", (err) => errors.push(`fit/${width}: ${err.message}`));
@@ -284,9 +354,42 @@ async function run() {
         await check(page, `fit-${width}_chat`);
         await context.close();
       }
+
+      // Key fluid layout matrix (Order 0.064) for Core + Pulse under Ops Dark.
+      for (const vp of FLUID_KEY_VIEWPORTS) {
+        if (!take(`fluid/${vp.name}`)) continue;
+        const context = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          deviceScaleFactor: vp.dpr,
+        });
+        const page = await context.newPage();
+        let at = "fluid-start";
+        page.on("pageerror", (err) => errors.push(`fluid/${vp.name}/${at}: ${err.message}`));
+        await page.addInitScript(initScript("ops-dark"));
+        await page.goto(ORIGIN, { waitUntil: "networkidle", timeout: 60_000 });
+        await sleep(600);
+        await page.keyboard.press("Escape").catch(() => {});
+        for (const view of FLUID_VIEWS) {
+          const label = view[0].toUpperCase() + view.slice(1);
+          at = label;
+          await openTab(page, label);
+          const file = `ops-dark_${vp.name}_${view}.png`;
+          await shoot(page, join(OUT, file));
+          await check(page, file);
+          manifest.push({ file, theme: "ops-dark", viewport: vp.name, dpr: vp.dpr, view });
+        }
+        await context.close();
+      }
+
+      if (take("layout")) await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
+      if (take("board")) errors.push(...(await runWorkflowBoardShots({ origin: ORIGIN, outDir: OUT, browser })));
     } finally {
       await browser.close();
     }
+
+    // A unit this part owns but never reached would vanish from every part.
+    const missed = MINE.filter((key) => !ran.has(key));
+    if (missed.length) errors.push(`part ${PART}/${PARTS} never ran: ${missed.join(", ")}`);
 
     writeFileSync(join(OUT, "manifest.json"), JSON.stringify({ out: OUT, shots: manifest }, null, 2));
     console.log(`wrote ${manifest.length} shots to ${OUT}`);

@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_core::mods::fetch::{self, cap_for, DOWNLOAD_CAP, KEPT, LIST_CAP};
+use grokhub_core::mods::fetch::{self, cap_for, DOWNLOAD_CAP, IMAGE_CAP, KEPT, LIST_CAP};
 use grokhub_core::mods::{Fetch, Keys, Reply, Request, Source, SourceError};
 
 use crate::harness::{self as hx, DataClass};
@@ -77,13 +77,17 @@ impl ModsNet {
         })
     }
 
-    /// One request. With `sink`, a 2xx body is written there instead of kept.
-    fn once(&self, req: &Request, url: &str, sink: Option<&Path>) -> Result<Reply, SourceError> {
-        if !self.live || cfg!(test) || !fetch::allowed(req, url) {
-            return Err(fetch::not_allowed(req, url));
-        }
+    /// One checked HTTP call through the egress guard with a hard body cap.
+    fn send_http(
+        &self,
+        url: &str,
+        body: Option<&str>,
+        req_headers: &[(String, String)],
+        data: &'static [DataClass],
+        sink: Option<&Path>,
+        cap: u64,
+    ) -> Result<Reply, SourceError> {
         grokhub_core::offline::refuse().map_err(|_| SourceError::Offline)?;
-        let data = sent_classes(req, url);
         hx::guard_quiet(&self.config_dir, &hx::EgressReq::new(url, data)).map_err(|why| {
             if grokhub_core::offline::is_refusal(&why) {
                 SourceError::Offline
@@ -92,15 +96,15 @@ impl ModsNet {
             }
         })?;
         let agent = Self::agent(url, sink.is_some());
-        let mut call = match &req.body {
+        let mut call = match body {
             Some(_) => agent.post(url),
             None => agent.get(url),
         };
-        for (name, value) in &req.headers {
+        for (name, value) in req_headers {
             call = call.header(name, value);
         }
-        let sent = match &req.body {
-            Some(body) => call.send_string(body),
+        let sent = match body {
+            Some(text) => call.send_string(text),
             None => call.call(),
         };
         let resp = match sent {
@@ -139,20 +143,68 @@ impl ModsNet {
                 headers,
             });
         }
-        let cap = cap_for(url);
-        let mut body = Vec::new();
+        let mut bytes = Vec::new();
         resp.into_reader()
             .take(cap + 1)
-            .read_to_end(&mut body)
+            .read_to_end(&mut bytes)
             .map_err(|e| SourceError::Net(e.to_string()))?;
-        if body.len() as u64 > cap {
+        if bytes.len() as u64 > cap {
             return Err(SourceError::Net("the answer was too large".into()));
         }
         Ok(Reply {
             status,
-            body,
+            body: bytes,
             headers,
         })
+    }
+
+    /// One request. With `sink`, a 2xx body is written there instead of kept.
+    fn once(&self, req: &Request, url: &str, sink: Option<&Path>) -> Result<Reply, SourceError> {
+        if !self.live || cfg!(test) || !fetch::allowed(req, url) {
+            return Err(fetch::not_allowed(req, url));
+        }
+        let data = sent_classes(req, url);
+        self.send_http(
+            url,
+            req.body.as_deref(),
+            &req.headers,
+            data,
+            sink,
+            cap_for(url),
+        )
+    }
+
+    /// Fetch one mod thumbnail from a sanctioned source CDN up to [`IMAGE_CAP`].
+    pub fn fetch_image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        let mut current = url.to_string();
+        for _ in 0..=fetch::HOPS {
+            let Some(src) = fetch::image_source(&current) else {
+                return Err(SourceError::Net(
+                    "thumbnail host is not a sanctioned mod CDN".into(),
+                ));
+            };
+            if !self.live || cfg!(test) {
+                return Err(SourceError::Net("network disabled in tests".into()));
+            }
+            let reply = self.send_http(&current, None, &[], &[], None, IMAGE_CAP)?;
+            if !(300..400).contains(&reply.status) {
+                if (200..300).contains(&reply.status) {
+                    return Ok(reply.body);
+                }
+                return Err(SourceError::Http(reply.status));
+            }
+            current = reply
+                .header("location")
+                .and_then(|l| fetch::redirect_target(&current, l))
+                .filter(|next| fetch::image_source(next).is_some())
+                .ok_or_else(|| {
+                    SourceError::Net(format!(
+                        "{} sent Loadout somewhere else, so it stopped",
+                        src.label()
+                    ))
+                })?;
+        }
+        Err(SourceError::Net("too many redirects".into()))
     }
 
     /// Download one mod file to `dest`, after the user's click. Same rules
@@ -209,6 +261,11 @@ mod tests {
             let dest = dir.join(format!("never-{live}"));
             assert!(net.download(&req, &dest).is_err());
             assert!(!dest.exists());
+            assert!(net
+                .fetch_image(
+                    "https://staticdelivery.nexusmods.com/mods/1704/images/thumbnails/12604/x.jpg"
+                )
+                .is_err());
         }
     }
 }

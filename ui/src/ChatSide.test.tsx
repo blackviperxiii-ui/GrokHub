@@ -28,7 +28,7 @@ vi.mock("./transport", async (importOriginal) => ({
 }));
 
 import { ChatLeft, ChatSide, ChatSnapshot, RECENT_EMPTY, recentChats } from "./ChatSide";
-import { NO_STEPS } from "./Home";
+import { NO_STEPS } from "./xp";
 
 const XP = { level: 14, title: "Grinder", xp: 2340, nextLevelXp: 2600, frac: 0.9, today: 0, week: { days: [], streak: 0 } } as unknown as MissionPage["xp"];
 
