@@ -262,6 +262,11 @@ impl CircuitBreakerRegistry {
         guard.entries.remove(endpoint);
     }
 
+    pub fn reset_prefix(&self, prefix: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn reset_all(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();

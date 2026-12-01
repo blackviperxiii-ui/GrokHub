@@ -448,6 +448,22 @@ pub fn run_ideas(
     client: &dyn ModelClient,
     now_ms: u64,
 ) -> Result<usize, String> {
+    run_ideas_with_steam(
+        config_dir,
+        model,
+        client,
+        grokhub_core::steam::detect_root().as_deref(),
+        now_ms,
+    )
+}
+
+pub(crate) fn run_ideas_with_steam(
+    config_dir: &Path,
+    model: &str,
+    client: &dyn ModelClient,
+    steam_root: Option<&Path>,
+    now_ms: u64,
+) -> Result<usize, String> {
     let ideas = with_ideas_state(config_dir, |s| s.clone())?;
     if !ideas.due(now_ms) {
         return Ok(0);
@@ -471,7 +487,7 @@ pub fn run_ideas(
         .filter(|c| c.kind == grokhub_core::UpdateKind::Idea)
         .map(|c| c.title.clone())
         .collect();
-    let games = played_games(config_dir, grokhub_core::steam::detect_root().as_deref());
+    let games = played_games(config_dir, steam_root);
     let pc = pi::pc_lines(&cards);
     let Some(messages) = pi::idea_messages(&pi::IdeaInput {
         games: &games,
@@ -1808,7 +1824,10 @@ mod tests {
         let d = dirs("ideas-empty");
         std::fs::remove_file(d.config.join(grokhub_core::interests::FILE_NAME)).expect("rm");
         let client = Script::new(&[]);
-        assert_eq!(run_ideas(&d.config, "grok-test", &client, NOW), Ok(0));
+        assert_eq!(
+            run_ideas_with_steam(&d.config, "grok-test", &client, None, NOW),
+            Ok(0)
+        );
         assert_eq!(
             with_ideas_state(&d.config, |s| s.last_run_ms).expect("state"),
             0,

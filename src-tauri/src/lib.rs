@@ -900,6 +900,13 @@ fn run_slash_line(
     {
         return done;
     }
+    if remote {
+        if let Some(cid) = conversation_id {
+            if owned.is_some_and(|check| !check(cid)) {
+                return Err(remote::NOT_YOURS.into());
+            }
+        }
+    }
     let action = slash::parse(line, remote)?;
     if conversation_id.is_some_and(grokhub_agent::scratch::is_scratch)
         && slash::writes_memory(&action)
@@ -11976,6 +11983,29 @@ mod web_command_tests {
         assert_eq!(send(&next, "shell-web-1"), Ok("shell-web-1".to_string()));
         assert_eq!(send(&next, "shell-desk-1"), not_yours);
         assert!(!next.owns("shell-desk-1"));
+    }
+
+    #[test]
+    fn web_run_slash_cannot_write_unowned_desktop_code_memory() {
+        let dir = temp_dir("web-slash-own");
+        let code_ws = temp_dir("web-slash-code-ws");
+        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let state = state_at(&dir);
+        state.code_sessions.bind("shell-code-1", &code_ws);
+        let web = crate::remote::WebAccess::default();
+        let owned = |id: &str| web.owns(id);
+        let res = super::run_slash_line(
+            &state,
+            "/remember leaked-from-web",
+            true,
+            Some("shell-code-1"),
+            Some(&owned as &dyn Fn(&str) -> bool),
+            None,
+        );
+        assert_eq!(res, Err(crate::remote::NOT_YOURS.to_string()));
+        assert!(!code_ws.join("MEMORY.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&code_ws);
     }
 
     /// The Agents page's tiles carry each chat's title and last line, so a

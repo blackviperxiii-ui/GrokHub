@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatEnvelope, ReactionEntry, ReplyRef, Settings, Transcript } from "./api";
+import type { ChatEnvelope, ChatTab, ReactionEntry, ReplyRef, Settings, Transcript } from "./api";
 
 const api = vi.hoisted(() => ({
   handler: null as ((envelope: ChatEnvelope) => void) | null,
   reactionStore: new Map<string, ReactionEntry[]>(),
+  settingAsk: vi.fn<(text: string) => Promise<string | null>>(() => Promise.resolve(null)),
   sendChat: vi.fn<
     (
       id: string,
@@ -15,10 +16,14 @@ const api = vi.hoisted(() => ({
       replyTo?: ReplyRef | null,
     ) => Promise<string>
   >(),
+  steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
+  forgetMessage: vi.fn(() => Promise.resolve(true)),
   toggleMessageReaction: vi.fn<(id: string, msgId: string, emoji: string) => Promise<ReactionEntry[]>>(),
   getSettings: vi.fn<() => Promise<Settings>>(),
   getStartChat: vi.fn<() => Promise<Transcript | null>>(),
   loadChat: vi.fn<(id: string, limit?: number) => Promise<Transcript>>(),
+  listChatTabs: vi.fn<() => Promise<ChatTab[]>>(() => Promise.resolve([])),
+  chatTabSwitch: vi.fn<(id: string) => Promise<void>>(() => Promise.resolve()),
 }));
 
 vi.mock("./modelWait", () => ({
@@ -27,7 +32,7 @@ vi.mock("./modelWait", () => ({
 }));
 
 vi.mock("./autoSetupApi", () => ({
-  settingAsk: vi.fn(() => Promise.resolve(null)),
+  settingAsk: api.settingAsk,
 }));
 
 vi.mock("./api", () => ({
@@ -65,13 +70,13 @@ vi.mock("./api", () => ({
   answerPermission: vi.fn(),
   cancelChat: vi.fn(),
   chatPicture: vi.fn(),
-  steerChat: vi.fn(),
+  steerChat: api.steerChat,
   readTurn: vi.fn(),
   sideChat: vi.fn(),
   tellMain: vi.fn(),
   closeChat: vi.fn(() => Promise.resolve()),
   clearChat: vi.fn(() => Promise.resolve(null)),
-  forgetMessage: vi.fn(() => Promise.resolve(true)),
+  forgetMessage: api.forgetMessage,
   getStartChat: api.getStartChat,
   loadChat: api.loadChat,
   slashHits: vi.fn(() => Promise.resolve([])),
@@ -91,10 +96,10 @@ vi.mock("./api", () => ({
   codeSessionPlan: vi.fn(() => Promise.resolve(null)),
   getHangoutMode: vi.fn(() => Promise.resolve("type" as const)),
   setHangoutMode: vi.fn(),
-  listChatTabs: vi.fn(() => Promise.resolve([])),
+  listChatTabs: api.listChatTabs,
   listArchivedChats: vi.fn(() => Promise.resolve([])),
   listDeletedChats: vi.fn(() => Promise.resolve([])),
-  chatTabSwitch: vi.fn(),
+  chatTabSwitch: api.chatTabSwitch,
   chatTabPin: vi.fn(),
   chatTabRename: vi.fn(),
   chatTabArchive: vi.fn(),
@@ -138,7 +143,7 @@ vi.mock("./api", () => ({
   getNyxFace: vi.fn(() => Promise.resolve({ enabled: false, mood: "neutral", url: null })),
 }));
 
-import { Chat } from "./Chat";
+import { applyEvent, Chat, type Item } from "./Chat";
 
 const SETTINGS: Settings = {
   closeToTray: true,
@@ -170,6 +175,11 @@ describe("Chat quoted replies and emoji reactions", () => {
     vi.clearAllMocks();
     api.handler = null;
     api.reactionStore.clear();
+    api.settingAsk.mockResolvedValue(null);
+    api.steerChat.mockResolvedValue(true);
+    api.listChatTabs.mockResolvedValue([]);
+    api.chatTabSwitch.mockResolvedValue();
+    api.forgetMessage.mockResolvedValue(true);
     api.getSettings.mockResolvedValue(SETTINGS);
     api.getStartChat.mockResolvedValue(TRANSCRIPT);
     api.loadChat.mockResolvedValue({ ...TRANSCRIPT, id: "shell-code-1" });
@@ -303,5 +313,164 @@ describe("Chat quoted replies and emoji reactions", () => {
         { id: "m-1", role: "assistant", text: "First answer from Grok" },
       ),
     );
+  });
+
+  it("assigns monotonic non-colliding IDs after earlier > 0, post-delete, and local settingAsk", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "shell-trunc",
+      title: "Truncated",
+      earlier: 2,
+      lines: [
+        { id: "m-2", role: "user", text: "older Q" },
+        { id: "m-3", role: "assistant", text: "older A" },
+      ],
+    });
+    api.sendChat.mockImplementation(async (convId) => {
+      act(() => {
+        api.handler?.({
+          conversationId: convId,
+          event: { kind: "text", text: "new reply" },
+        });
+        api.handler?.({
+          conversationId: convId,
+          event: { kind: "done", stop: "end_turn" },
+        });
+      });
+      return "end_turn";
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("older A");
+    const input = screen.getByLabelText("Message");
+    fireEvent.change(input, { target: { value: "fresh Q" } });
+    fireEvent.submit(input.closest("form")!);
+    await screen.findByText("new reply");
+
+    const blocks = Array.from(document.querySelectorAll("[data-msg-id]"));
+    const ids = blocks.map((el) => el.getAttribute("data-msg-id"));
+    expect(ids).toEqual(["m-2", "m-3", "m-4", "m-5"]);
+    expect(new Set(ids).size).toBe(4);
+  });
+
+  it("ignores local settingAsk turns for backend IDs and preserves concurrent emoji toggles", async () => {
+    api.getStartChat.mockResolvedValue(null);
+    api.settingAsk.mockResolvedValueOnce("Made text larger.").mockResolvedValueOnce(null);
+    api.sendChat.mockResolvedValue("end_turn");
+
+    let resolveFire!: (rows: ReactionEntry[]) => void;
+    let resolveHeart!: (rows: ReactionEntry[]) => void;
+    api.toggleMessageReaction
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReactionEntry[]>((res) => {
+            resolveFire = res;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReactionEntry[]>((res) => {
+            resolveHeart = res;
+          }),
+      );
+
+    render(<Chat onOpenSettings={() => {}} />);
+    const input = await screen.findByLabelText("Message");
+    fireEvent.change(input, { target: { value: "make the text bigger" } });
+    fireEvent.submit(input.closest("form")!);
+    await screen.findByText("Made text larger.");
+
+    fireEvent.change(input, { target: { value: "real backend ask" } });
+    fireEvent.submit(input.closest("form")!);
+    const askEl = await screen.findByText("real backend ask", { selector: ".bubble" });
+    const realBlock = askEl.closest("[data-msg-id]") as HTMLElement;
+    expect(realBlock.getAttribute("data-msg-id")).toBe("m-0");
+
+    fireEvent.click(within(realBlock).getByRole("button", { name: "React 🔥" }));
+    fireEvent.click(within(realBlock).getByRole("button", { name: "React ❤️" }));
+    expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
+
+    // Even when ❤️ resolves before 🔥, stale 🔥 response must not clobber ❤️.
+    await act(async () => {
+      resolveHeart([
+        { messageId: "m-0", emoji: "🔥", tsMs: 1 },
+        { messageId: "m-0", emoji: "❤️", tsMs: 2 },
+      ]);
+      await Promise.resolve();
+      resolveFire([{ messageId: "m-0", emoji: "🔥", tsMs: 1 }]);
+      await Promise.resolve();
+    });
+    expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
+  });
+
+  it("clears replyTo on steerDirect, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
+    // 1. applyEvent recap turn boundary
+    const items: Item[] = [
+      { kind: "user", text: "turn 1 ask" },
+      { kind: "assistant", text: "turn 1 answer", streaming: false },
+      { kind: "user", text: "turn 2 ask" },
+    ];
+    const afterRecap = applyEvent(items, {
+      kind: "recap",
+      body: "turn 2 recap body",
+      lines: [],
+      needsYou: [],
+      undo: [],
+      steps: [],
+    });
+    const firstAsst = afterRecap.find((it) => it.kind === "assistant");
+    expect(firstAsst && firstAsst.kind === "assistant" ? firstAsst.text : "").toBe("turn 1 answer");
+
+    // 2. steerDirect clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
+    let finishTurn!: (stop: string) => void;
+    api.sendChat.mockImplementationOnce(
+      () =>
+        new Promise<string>((res) => {
+          finishTurn = res;
+        }),
+    );
+    api.listChatTabs.mockResolvedValue([
+      {
+        id: "shell-chat-1",
+        title: "First question",
+        main: false,
+        pinned: false,
+        updated: 2,
+      },
+      {
+        id: "shell-other",
+        title: "Other tab",
+        main: false,
+        pinned: false,
+        updated: 1,
+      },
+    ]);
+
+    render(<Chat onOpenSettings={() => {}} />);
+    const agentMsg = await screen.findByText("First answer from Grok");
+    const agentBlock = agentMsg.closest("[data-msg-id='m-1']") as HTMLElement;
+    fireEvent.click(within(agentBlock).getByRole("button", { name: "Reply to message" }));
+    expect(screen.getByRole("region", { name: "Replying to message" })).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Message");
+    fireEvent.change(input, { target: { value: "start long turn" } });
+    fireEvent.submit(input.closest("form")!);
+
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("region", { name: "Replying to message" })).toBeNull();
+
+    // Clicking another tab while busy must not mutate backend active tab
+    const otherTab = await screen.findByRole("tab", { name: "Other tab" });
+    fireEvent.click(otherTab);
+    expect(api.chatTabSwitch).not.toHaveBeenCalled();
+
+    // Steer mid-turn sends straight through steerChat
+    fireEvent.change(input, { target: { value: "change direction" } });
+    const steerBtn = screen.getByRole("button", { name: "Steer" });
+    fireEvent.click(steerBtn);
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith("shell-chat-1", "change direction"));
+
+    await act(async () => {
+      finishTurn("end_turn");
+      await Promise.resolve();
+    });
   });
 });

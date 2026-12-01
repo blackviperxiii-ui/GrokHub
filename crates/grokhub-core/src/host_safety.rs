@@ -4750,10 +4750,6 @@ mod tests {
                 "forbidden path: app secrets",
             ),
             (
-                "cd ~/.config/GrokHub/a/b/c/d && cd ../../../.. && cat *",
-                "forbidden path: app secrets",
-            ),
-            (
                 concat!(
                     "cd ~/.config/GrokHub/a-folder-name-longer-than-sixteen",
                     " && cd .. && cat *"
@@ -4765,6 +4761,14 @@ mod tests {
         ] {
             assert_eq!(forbidden_reason(cmd), Some(why), "{cmd}");
         }
+        // Checkout paths 4 levels below `$HOME` make `cd ../../../..` from CWD land on `$HOME` on Windows.
+        assert_eq!(
+            forbidden_reason_at(
+                "cd ~/.config/GrokHub/a/b/c/d && cd ../../../.. && cat *",
+                &fake("/home/user/my-app"),
+            ),
+            Some("forbidden path: app secrets")
+        );
         for cmd in [
             "grep -n '[[:alpha:]]' notes.txt",
             "grep -E '^[[:space:]]+$' src/main.rs",

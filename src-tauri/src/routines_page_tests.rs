@@ -160,7 +160,7 @@ fn allow_refuses_a_routine_saved_again_after_the_list() {
 fn run_now_counts_on_the_row_and_refuses_until_allowed() {
     let config = temp("run");
     greeter(&config);
-    let refused = run_now(&config, "greet", &no_route).unwrap();
+    let refused = run_now_in(&config, "greet", Some(&config), &no_route).unwrap();
     assert_eq!(refused.stop, "error");
     assert!(
         refused.error.starts_with("Stopped at say:"),
@@ -169,7 +169,7 @@ fn run_now_counts_on_the_row_and_refuses_until_allowed() {
     );
 
     allow(&config, "greet", &hash_of(&config, "greet")).unwrap();
-    let ran = run_now(&config, "greet", &no_route).unwrap();
+    let ran = run_now_in(&config, "greet", Some(&config), &no_route).unwrap();
     assert_eq!(ran.stop, crate::routine_runs::FINISHED, "{}", ran.error);
     assert_eq!(ran.text, "say: hi\n\nhi");
 

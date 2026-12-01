@@ -268,11 +268,15 @@ pub fn total_bytes(findings: &[Finding]) -> u64 {
     findings.iter().map(|f| f.file.bytes).sum()
 }
 
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// One evidence line: path, size, kind, why.
 pub fn evidence_line(finding: &Finding) -> String {
     format!(
         "{} — {} — {} — {}",
-        finding.file.path.display(),
+        display_path(&finding.file.path),
         human_bytes(finding.file.bytes),
         finding.kind.label(),
         finding.why
@@ -297,7 +301,7 @@ fn move_offer(findings: &[Finding]) -> FixOffer {
     let noun = if n == 1 { "file" } else { "files" };
     let paths = findings
         .iter()
-        .map(|f| f.file.path.display().to_string())
+        .map(|f| display_path(&f.file.path))
         .collect::<Vec<_>>()
         .join("\n");
     FixOffer {
