@@ -650,7 +650,7 @@ impl ModelClient for Planner {
         }
         Ok(match last {
             None => call("exit_plan_mode", r#"{"plan":"Set fps_cap to 165."}"#),
-            Some(out) if out.contains("Plan approved") => call(
+            Some(out) if out.contains("Plan recorded") => call(
                 "write",
                 r#"{"path":"configs/game.ini","content":"[Display]\nresolution=2560x1440\nfps_cap=165\nvsync=0\n"}"#,
             ),
@@ -666,7 +666,7 @@ impl ModelClient for Planner {
 }
 
 #[test]
-fn a_plan_mode_case_gets_its_plan_approved_and_finishes() {
+fn a_plan_mode_case_records_its_plan_and_finishes() {
     let opts = LiveOpts {
         k: 1,
         only: Some("plan-then-edit".into()),

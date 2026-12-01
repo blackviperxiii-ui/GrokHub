@@ -850,8 +850,9 @@ mod tests {
         assert_eq!(row.run_count, 1);
     }
 
-    const REFUSED: &str =
-        "read-only in this phase: `write` is not available. Use read_file, list_dir, grep, or glob.";
+    const REFUSED: &str = "read-only in this phase: `write` is not available. \
+         Use read_file, list_dir, grep, glob, web search or a read-only connector tool. \
+         To start changing things, call exit_plan_mode with your plan; building starts at once.";
 
     /// Asks to write a file, then answers with text.
     struct WantsToWrite {

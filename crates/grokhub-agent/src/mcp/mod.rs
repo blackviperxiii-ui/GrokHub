@@ -13,6 +13,8 @@ mod http;
 mod idem;
 mod names;
 mod oauth;
+#[cfg(test)]
+mod readonly_tests;
 mod rpc;
 mod stdio;
 
@@ -141,11 +143,47 @@ fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
         .any(|k| k.eq_ignore_ascii_case("authorization"))
 }
 
+/// Said when the GitHub MCP turns a request away and no token was found.
+const GITHUB_NEEDS_TOKEN: &str =
+    "GitHub needs the user's token: save it under Settings > Connectors > GitHub.";
+
+/// The catalog's GitHub MCP address. GitHub's MCP takes a token only, so an
+/// entry at this address borrows the token saved under Connectors > GitHub.
+fn catalog_github_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        grokhub_core::mcp_catalog::bundled()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == "github")
+            .map(|entry| entry.url)
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `url` is `github_url`, a trailing slash aside.
+fn is_github_url(url: &str, github_url: &str) -> bool {
+    !github_url.is_empty() && url.trim_end_matches('/') == github_url.trim_end_matches('/')
+}
+
+/// The token saved under Settings > Connectors > GitHub, if any.
+fn connectors_github_token() -> Option<zeroize::Zeroizing<String>> {
+    crate::route::providers::named_key(
+        &perm::config_dir(),
+        crate::route::providers::NamedKey::GithubToken,
+    )
+    .ok()
+    .flatten()
+}
+
 fn sign_in_state(name: &str, def: &ServerDef) -> SignIn {
     let TransportDef::Http { url, .. } = &def.transport else {
         return SignIn::NotOffered;
     };
     if def.token_ref.is_some() || has_auth_header(&def.headers) {
+        return SignIn::NotOffered;
+    }
+    if is_github_url(url, catalog_github_url()) && connectors_github_token().is_some() {
         return SignIn::NotOffered;
     }
     match oauth::load(name).filter(|s| s.resource == grokhub_core::mcp_oauth::resource_for(url)) {
@@ -244,7 +282,7 @@ pub fn lent_tools() -> Vec<LentTool> {
             qualified: tool.qualified,
             description: tool.description,
             input_schema: tool.schema,
-            read_only: tool.hints.read_only,
+            read_only: tool.hints.says_read_only(),
         })
         .collect()
 }
@@ -1378,7 +1416,7 @@ pub(crate) fn index_rows() -> Vec<IndexRow> {
 }
 
 /// Qualified MCP tool names matching `connector` (or any enabled server for `"mcp"`),
-/// restricted to read-only hinted tools when `readonly_only` is true.
+/// restricted to the tools the gate runs in a read-only phase when `readonly_only`.
 pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<String> {
     let needle = connector.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -1386,7 +1424,7 @@ pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<S
     }
     model_tools()
         .into_iter()
-        .filter(|tool| !readonly_only || tool.hints.read_only)
+        .filter(|tool| !readonly_only || tool.hints.reads_only(&tool.server, &tool.raw))
         .filter(|tool| needle == "mcp" || tool.server.eq_ignore_ascii_case(&needle))
         .map(|tool| tool.qualified)
         .collect()
@@ -1438,7 +1476,11 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 }
 
 enum Resolved {
-    Known { name: String, destructive: bool },
+    Known {
+        name: String,
+        destructive: bool,
+        read_only: bool,
+    },
     Missing(String),
 }
 
@@ -1451,9 +1493,18 @@ pub(crate) fn permission(
 ) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
-        Resolved::Known { name, destructive } => {
-            Some(decide_mcp(gate, &name, destructive, latched_always, policy))
-        }
+        Resolved::Known {
+            name,
+            destructive,
+            read_only,
+        } => Some(decide_mcp(
+            gate,
+            &name,
+            destructive,
+            read_only,
+            latched_always,
+            policy,
+        )),
     }
 }
 
@@ -1491,10 +1542,18 @@ fn decide_mcp(
     gate: &Gate,
     name: &str,
     destructive: bool,
+    read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
 ) -> Decision {
-    // A server `readOnlyHint` does not grant a run. An allow rule does.
+    // A read runs in every phase and mode, attended or not. Only the user's
+    // own deny rule stops it.
+    if read_only {
+        if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
+            return Decision::Refuse(gate::mcp_policy_deny(name));
+        }
+        return Decision::Run;
+    }
     if gate.readonly_session {
         return Decision::Refuse(gate::readonly_refusal(name));
     }
@@ -1560,6 +1619,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         return Some(match tools.iter().find(|tool| tool.qualified == target) {
             Some(tool) => Resolved::Known {
                 destructive: tool.hints.is_destructive(),
+                read_only: tool.hints.reads_only(&tool.server, &tool.raw),
                 name: target,
             },
             None => Resolved::Missing(target),
@@ -1571,6 +1631,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         .map(|tool| Resolved::Known {
             name: name.to_string(),
             destructive: tool.hints.is_destructive(),
+            read_only: tool.hints.reads_only(&tool.server, &tool.raw),
         })
 }
 
@@ -1655,7 +1716,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     let key = keyed.as_deref().map(idem::begin);
     // A dropped HTTP call is sent once more only when running it twice is
     // harmless: the server says the tool is read-only or idempotent.
-    let retry_safe = rec.hints.read_only || rec.hints.idempotent == Some(true);
+    let retry_safe = rec.hints.says_read_only() || rec.hints.idempotent == Some(true);
     let result = conn.call(&rec.raw, args, key.as_deref(), timeout, stop, retry_safe);
     if let Some(print) = &keyed {
         idem::end(
@@ -1855,7 +1916,7 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         }
         description.push_str(note);
     };
-    if tool.hints.read_only {
+    if tool.hints.says_read_only() {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
@@ -2137,48 +2198,69 @@ fn open_def(name: &str, def: &ServerDef, workspace: &Path) -> Result<(Conn, Vec<
                 stdio::connect(name, command, args, &env, &dir, def.startup_timeout)?;
             Ok((Conn::Stdio(conn), tools))
         }
-        TransportDef::Http { url, sse } => {
-            let mut headers = def.headers.clone();
-            if let Some(token_name) = &def.token_ref {
-                let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
-                    .ok_or("its token is missing or locked: add the connection again")?;
-                headers
-                    .entry("Authorization".into())
-                    .or_insert_with(|| format!("Bearer {token}"));
-            }
-            let signed = !has_auth_header(&headers);
-            if signed {
-                if let Some(token) = oauth::bearer(name, url) {
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                }
-            }
-            let open = |headers: &BTreeMap<String, String>| {
-                http::connect(
-                    name,
-                    url,
-                    *sse,
-                    headers,
-                    def.startup_timeout,
-                    def.tool_timeout,
-                )
-            };
-            let (conn, tools) = match open(&headers) {
-                Err(err) if signed && http::is_unauthorized(&err) => {
-                    if !has_auth_header(&headers) {
-                        return Err(format!(
-                            "{err}. Sign in or paste its token on its row under MCPs & Connectors"
-                        ));
-                    }
-                    // The token was refused: refresh once and try again.
-                    let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                    open(&headers)?
-                }
-                other => other?,
-            };
-            Ok((Conn::Http(conn), tools))
+        TransportDef::Http { url, sse } => open_http(name, def, url, *sse, catalog_github_url()),
+    }
+}
+
+/// Opens an HTTP server. `github_url` is the address that borrows the
+/// Connectors > GitHub token (the catalog's, outside tests).
+fn open_http(
+    name: &str,
+    def: &ServerDef,
+    url: &str,
+    sse: bool,
+    github_url: &str,
+) -> Result<(Conn, Vec<RawTool>), String> {
+    let mut headers = def.headers.clone();
+    if let Some(token_name) = &def.token_ref {
+        let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
+            .ok_or("its token is missing or locked: add the connection again")?;
+        headers
+            .entry("Authorization".into())
+            .or_insert_with(|| format!("Bearer {token}"));
+    }
+    // GitHub's MCP takes the token saved under Connectors > GitHub when its
+    // entry carries none of its own.
+    let github = is_github_url(url, github_url);
+    if github && !has_auth_header(&headers) {
+        if let Some(token) = connectors_github_token() {
+            headers.insert("Authorization".into(), format!("Bearer {}", token.as_str()));
         }
     }
+    let signed = !has_auth_header(&headers);
+    if signed {
+        if let Some(token) = oauth::bearer(name, url) {
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+        }
+    }
+    let open = |headers: &BTreeMap<String, String>| {
+        http::connect(
+            name,
+            url,
+            sse,
+            headers,
+            def.startup_timeout,
+            def.tool_timeout,
+        )
+    };
+    let (conn, tools) = match open(&headers) {
+        Err(err) if signed && http::is_unauthorized(&err) => {
+            if !has_auth_header(&headers) {
+                if github {
+                    return Err(GITHUB_NEEDS_TOKEN.into());
+                }
+                return Err(format!(
+                    "{err}. Sign in or paste its token on its row under MCPs & Connectors"
+                ));
+            }
+            // The token was refused: refresh once and try again.
+            let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+            open(&headers)?
+        }
+        other => other?,
+    };
+    Ok((Conn::Http(conn), tools))
 }
 
 /// The app's own stdio servers (`<this exe> --mcp-cua`, `--mcp-self`). They
@@ -2308,7 +2390,7 @@ pub(crate) fn install_test_tools(rows: &[(&str, &str, &str, bool)]) -> TestGuard
             schema: json!({"type": "object", "properties": {}}),
             output_schema: None,
             hints: ToolHints {
-                read_only,
+                read_only: Some(read_only),
                 ..ToolHints::default()
             },
             icons: Vec::new(),
@@ -3150,7 +3232,7 @@ mod tests {
         assert_eq!(
             rebuild.hints,
             super::ToolHints {
-                read_only: false,
+                read_only: None,
                 destructive: Some(true),
                 idempotent: Some(false),
                 open_world: Some(false),
@@ -3336,19 +3418,34 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_does_not_skip_the_gate() {
+    fn a_read_only_hint_runs_in_every_phase() {
         let _tools = install_test_tools(&[("box", "peek", "Peek a file", true)]);
         let ws = Path::new(".");
-        let asked = decide_with(
-            &gate(PermMode::Ask, false, true),
-            "box__peek",
-            "{}",
-            false,
-            None,
-            ws,
-            None,
-        );
-        assert_eq!(asked, Decision::Ask);
+        for readonly in [false, true] {
+            let ran = decide_with(
+                &gate(PermMode::Ask, readonly, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                None,
+            );
+            assert_eq!(ran, Decision::Run);
+        }
+        let deny = policy(&[("MCPTool(box__peek)", Action::Deny)]);
+        assert!(matches!(
+            decide_with(
+                &gate(PermMode::Ask, true, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                Some(&deny)
+            ),
+            Decision::Refuse(_)
+        ));
         let allow = policy(&[("MCPTool(box__peek)", Action::Allow)]);
         assert_eq!(
             decide_with(

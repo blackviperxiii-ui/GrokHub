@@ -1,0 +1,1 @@
+- Read-only connector tools (Notion search and fetch, GitHub reads and the like) now run while the agent plans, and leaving plan mode goes straight to building. GitHub MCP uses the token saved under Settings > Connectors > GitHub.
