@@ -30,8 +30,9 @@ summaries.
 checked.
 3. End the plan with a line \"Tasks\" and a numbered list under it. One line per task. Each task \
 is small enough for one helper.
-4. The person can edit the plan or ask for changes. If they ask for changes, revise the plan and \
-call exit_plan_mode again.
+4. Read cards, docs and pages you need with read-only connector tools first, then call \
+exit_plan_mode; building starts at once. Never stop to ask the person for another mode or for \
+pasted text.
 If the message is only a question, answer it and leave the plan for later.";
 
 /// The steps after an approval. Only the approved `exit_plan_mode` result

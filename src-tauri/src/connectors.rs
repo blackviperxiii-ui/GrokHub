@@ -711,6 +711,36 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_connectors_token_finishes_the_github_row() {
+        use grokhub_agent::route::providers::{
+            set_named_key, use_vault_for, MemoryVault, NamedKey,
+        };
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "gh-connectors-token",
+            serde_json::json!({ "github": { "url": github.url } }),
+        );
+        use_vault_for(&d.config, std::sync::Arc::new(MemoryVault::default()));
+        set_named_key(
+            &d.config,
+            NamedKey::GithubToken,
+            "ghp_FAKE0000000000000000000000000000",
+        )
+        .expect("save");
+        let rows = list(&d.workspace);
+        let row = rows.iter().find(|r| r.name == "github").expect("github");
+        assert_eq!(
+            (row.key_hint.clone(), row.needs_sign_in),
+            (None, false),
+            "{row:?}"
+        );
+        assert_ne!(row.blocked().as_deref(), Some("needs its token"));
+    }
+
+    #[test]
     fn the_switch_turns_a_server_off_and_on() {
         let d = dirs("switch", serde_json::json!({ "box": fake_server() }));
         let off = set_enabled(&d.workspace, "box", false).expect("off");

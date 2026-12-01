@@ -6435,7 +6435,9 @@ mod tests {
         // it; then the set stops it. Either way it never runs.
         let script = &outputs["run_tool_script"];
         let read_only = "read-only in this phase: `run_tool_script` is not available. \
-                         Use read_file, list_dir, grep, or glob.";
+                         Use read_file, list_dir, grep, glob, web search or a read-only \
+                         connector tool. To start changing things, call exit_plan_mode with \
+                         your plan; building starts at once.";
         assert!(
             script.contains(read_only)
                 || script.contains(&crate::tools::tool_set_refusal("run_tool_script")),

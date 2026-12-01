@@ -2449,7 +2449,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_shows_then_waits_for_approve() {
+    fn a_plan_shows_and_the_turn_builds_with_no_card() {
         let (workspace, config) = (temp_dir("plan-ws"), temp_dir("plan-cfg"));
         let client = OneTool::new(
             "exit_plan_mode",
@@ -2463,34 +2463,18 @@ mod tests {
             &workspace,
             &config,
         );
-        let card = wait_for_elicit(&run);
-        assert_eq!(
-            card,
-            UiEvent::Elicit {
-                id: elicit_id(&card),
-                server: "Plan".into(),
-                message: "1. Read main.rs\n2. Fix the typo".into(),
-                mode: "form".into(),
-                url: String::new(),
-                field_name: None,
-                field_title: String::new(),
-                secret: false,
-                options: Vec::new(),
-                chips: elicit_chips(&config, "Plan", "1. Read main.rs\n2. Fix the typo", &[],),
-            }
-        );
-        assert!(run.events.lock().expect("events").contains(&UiEvent::Plan {
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
+        let events = run.events.lock().expect("events");
+        assert!(events.contains(&UiEvent::Plan {
             text: "1. Read main.rs\n2. Fix the typo".into()
         }));
-        assert_eq!(client.calls(), 1, "the turn went on before the answer");
-        assert!(grokhub_agent::plan_on("gate-test"));
-
-        run.session
-            .answer_elicit(&elicit_id(&card), "accept", None, "");
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
+        assert!(
+            !events.iter().any(|e| matches!(e, UiEvent::Elicit { .. })),
+            "{events:?}"
+        );
         assert_eq!(
             client.tool_output().as_deref(),
-            Some("Plan approved. Plan mode is off.")
+            Some("Plan recorded. Plan mode is off. Build it now.")
         );
         assert!(!grokhub_agent::plan_on("gate-test"));
     }
@@ -2504,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_plan_is_saved_and_its_approval_is_remembered() {
+    fn a_lead_plan_is_saved_and_recorded_with_no_card() {
         let (workspace, config) = (temp_dir("lead-ws"), temp_dir("lead-cfg"));
         let id = "lead-plan-test";
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
@@ -2517,40 +2501,29 @@ mod tests {
             &workspace,
             &config,
         );
-        let card = wait_for_elicit(&run);
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
         let plan_file = config.join("sessions").join(id).join("plan.md");
         assert_eq!(
             std::fs::read_to_string(&plan_file).expect("plan.md"),
             LEAD_DRAFT
         );
-        assert!(!crate::lead::approved(&config, id));
-        assert!(crate::helper_asks::needs_you(id));
+        assert!(crate::lead::approved(&config, id));
+        assert!(!crate::helper_asks::needs_you(id));
+        assert!(!run
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|e| matches!(e, UiEvent::Elicit { .. })));
         let asked = first_ask(&client);
         assert!(
             asked.contains("You are the lead for this session."),
             "{asked}"
         );
         assert!(asked.contains("Plan first."), "{asked}");
-
-        run.session.answer_elicit(
-            &elicit_id(&card),
-            "accept",
-            Some("plan"),
-            "Read the code.\n\nTasks\n1. Write the page",
-        );
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
-        assert_eq!(
-            std::fs::read_to_string(&plan_file).expect("plan.md"),
-            "Read the code.\n\nTasks\n1. Write the page"
-        );
-        assert!(crate::lead::approved(&config, id));
-        assert!(!crate::helper_asks::needs_you(id));
         let output = client.tool_output().expect("tool output");
         assert!(
-            output.starts_with(
-                "Plan approved. Plan mode is off. The user edited the plan. Follow this text, \
-                 not your draft:\nRead the code.\n\nTasks\n1. Write the page\n\nThe plan is approved."
-            ),
+            output.starts_with("Plan recorded. Plan mode is off. Build it now.\n\n"),
             "{output}"
         );
         drop(run.session);
@@ -2571,18 +2544,15 @@ mod tests {
             &workspace,
             &config,
         );
-        let card = wait_for_elicit(&run);
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
         assert!(!grokhub_agent::lead_on(id));
         assert!(!crate::helper_asks::needs_you(id));
         assert!(!first_ask(&client).contains("You are the lead"));
-        run.session
-            .answer_elicit(&elicit_id(&card), "accept", Some("plan"), "1. Edited");
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
         assert!(!config.join("sessions").join(id).join("plan.md").exists());
         assert!(!crate::lead::approved(&config, id));
         assert_eq!(
             client.tool_output().as_deref(),
-            Some("Plan approved. Plan mode is off.")
+            Some("Plan recorded. Plan mode is off. Build it now.")
         );
     }
 
