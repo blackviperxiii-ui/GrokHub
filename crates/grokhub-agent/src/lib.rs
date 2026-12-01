@@ -21,6 +21,7 @@ pub mod code_guard;
 pub mod code_panel;
 mod compact;
 mod config_file;
+pub mod credit_guard;
 mod denials;
 pub mod device;
 mod diet;

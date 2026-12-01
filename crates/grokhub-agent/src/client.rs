@@ -651,6 +651,9 @@ pub fn map_http_status(
     match status {
         401 | 403 if kind == AuthKind::OAuth => ClientError::KeyOffer { status, message },
         401 | 403 => ClientError::Auth { status, message },
+        429 if crate::credit_guard::credit_exhausted(429, &message).is_some() => {
+            ClientError::PaymentRequired { status, message }
+        }
         429 => ClientError::RateLimited {
             retry_after_secs,
             message,
@@ -1389,14 +1392,39 @@ impl XaiClient {
                     grokhub_core::now_ms(),
                 );
                 let retry_after = retry_after_header(&resp);
-                let message = read_error_body(resp);
+                let parsed = read_error_parts(resp);
+                let mut status_for_map = status;
+                let mut message = parsed.message;
+                if status == 402
+                    && self.auth_kind == AuthKind::OAuth
+                    && parsed
+                        .code
+                        .as_deref()
+                        .is_some_and(crate::credit_guard::is_spending_limit_code)
+                {
+                    message = crate::credit_guard::friendly_credit_notice(
+                        &crate::credit_guard::CreditProvider::Xai,
+                        parsed.code.as_deref(),
+                        true,
+                        None,
+                        None,
+                        false,
+                    );
+                } else if status == 429
+                    && parsed
+                        .code
+                        .as_deref()
+                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
+                {
+                    status_for_map = 402;
+                }
                 if self.auth_kind == AuthKind::OAuth
-                    && crate::plan_room::plan_refusal(status, &message)
+                    && crate::plan_room::plan_refusal(status_for_map, &message)
                 {
                     crate::plan_room::note_refused(grokhub_core::now_ms());
                 }
                 Err(map_http_status(
-                    status,
+                    status_for_map,
                     &message,
                     retry_after,
                     self.auth_kind,
@@ -1960,20 +1988,10 @@ pub fn take_watermarked() -> bool {
     WATERMARKED.with(|s| s.replace(false))
 }
 
-fn read_error_body(resp: grokhub_core::http::Response) -> String {
+fn read_error_parts(resp: grokhub_core::http::Response) -> crate::credit_guard::ParsedApiError {
     let mut buf = String::new();
     let _ = resp.into_reader().take(4096).read_to_string(&mut buf);
-    let trimmed = buf.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(msg) = v
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-        {
-            return msg.to_string();
-        }
-    }
-    trimmed.chars().take(500).collect()
+    crate::credit_guard::parse_error_body(&buf)
 }
 
 fn classify_transport(msg: String) -> ClientError {

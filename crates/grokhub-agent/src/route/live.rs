@@ -434,6 +434,18 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
         }
+        let provider_key = if let Some((p, _)) = model.split_once('/') {
+            p.to_ascii_lowercase()
+        } else if err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("spending limit")
+        {
+            "xai:oauth".to_string()
+        } else {
+            "xai".to_string()
+        };
+        crate::credit_guard::record_credit_exhausted(&provider_key, now_ms);
     }
 }
 
