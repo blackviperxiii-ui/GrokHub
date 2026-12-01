@@ -9,6 +9,12 @@ Prefer Grok Build on the box (roles: explore, plan, implementer). Cursor Cloud p
 ## Compass files
 Read the compass file before editing a module: `docs/compass/README.md` lists one short map per crate and hot module (owns, change recipe, what breaks, gotchas). Fix it in the same PR when you move code; `compass_paths` fails on stale paths.
 
+## Where code goes
+- New frontend features go in `ui/src/features/<name>/` (component, API wrapper, tests, styles together); do not add new top-level files to `ui/src/`.
+- New Tauri backend features go in `src-tauri/src/<name>/` modules; keep `src-tauri/src/lib.rs` to command registration only.
+- Existing flat files stay put until a task already touches them (no mass moves).
+- Enforced by `scripts/ci-guards.d/26-feature-folders.sh` (`ui/src` top-level allowlist + `lib.rs` `#[tauri::command]` ratchet).
+
 ## Cross-platform recode
 Tauri 2 + React + TS shell approved (2026-10-23); it replaced the egui cabin. Plan and decisions: `docs/cross-platform/README.md`.
 
