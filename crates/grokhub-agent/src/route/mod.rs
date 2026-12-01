@@ -496,6 +496,11 @@ pub fn call_model(
                 }
                 if !bench.blocks_local()
                     && local::available()
+                    && !active_decision
+                        .route
+                        .rule_ids
+                        .iter()
+                        .any(|r| r == "code:connector_online")
                     && (on_provider || live::xai_falls_to_local(&err))
                 {
                     if live::is_chat_surface(
@@ -942,6 +947,81 @@ fn multi_agent_effort(
         rules.push("multi_agent:4".into());
         Some("low".into())
     }
+}
+
+/// True when `text` asks to use a connected MCP / connector service rather
+/// than inspect or edit connector source code.
+pub fn is_connector_ask(text: &str, connected_services: &[String]) -> bool {
+    let low = text.to_ascii_lowercase();
+    let trimmed = low.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // File paths like `src/mcp/mod.rs` alone are coding asks, not connector calls.
+    let explicit_phrases = [
+        "use mcp",
+        "use the mcp",
+        "mcp connection",
+        "use connection",
+        "use the connection",
+        "multiple connector",
+        "several connector",
+        "2 connector",
+        "two connector",
+        "multiple mcp",
+    ];
+    if explicit_phrases
+        .iter()
+        .any(|p| contains_word_phrase(&low, p))
+    {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    // `"use <name> connection"` / `"use the <name> mcp"` etc.
+    for w in words.windows(3) {
+        if w[0] == "use" && matches!(w[2], "connection" | "connector" | "mcp") {
+            return true;
+        }
+    }
+    for w in words.windows(4) {
+        if w[0] == "use" && w[1] == "the" && matches!(w[3], "connection" | "connector" | "mcp") {
+            return true;
+        }
+    }
+    connected_services.iter().any(|svc| {
+        let needle = svc.trim().to_ascii_lowercase();
+        !needle.is_empty() && has_standalone_token(&low, &needle)
+    })
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack[start..].find(phrase) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        let after = abs + phrase.len();
+        let after_ok = after == haystack.len()
+            || haystack[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_standalone_token(haystack: &str, token: &str) -> bool {
+    contains_word_phrase(haystack, token)
 }
 
 impl Router {
@@ -1869,7 +1949,39 @@ impl Router {
         } else {
             None
         };
-        let chosen = if gov_paused
+        let is_connector_ask = input
+            .local
+            .connector_ask
+            .unwrap_or_else(|| is_connector_ask(input.text, &[]));
+        let local_lacks_tools = reg.models.iter().any(|(id, r)| {
+            !input.user_bench.matches_model(id)
+                && local::is_local_model(reg, id)
+                && (r.meta.tool_calling == Some(false) || r.meta.card.caps.tools == Some(0))
+        }) && !ids.iter().any(|id| {
+            local::is_local(id)
+                && reg.get(id).is_some_and(|r| {
+                    r.meta.tool_calling != Some(false) && r.meta.card.caps.tools != Some(0)
+                })
+        });
+        let would_be_local = input.code_local_only
+            || warm_local.is_some()
+            || coding_local.is_some()
+            || local::is_local(input.current_model);
+        let connector_online = is_connector_ask
+            && would_be_local
+            && (input.local.connector_malformed || local_lacks_tools)
+            && !input.local.offline
+            && !input.local.offline_switch
+            && !local::privacy_only(&input.local)
+            && !input.adult
+            && !cloud_ids.is_empty()
+            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
+        let chosen = if connector_online {
+            rules.push("code:connector_online".into());
+            Self::pick_chat_online_first(
+                input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
+            )
+        } else if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
                     && local::eligible_if_running(&input.local, input.class, input.ctx_tokens))
@@ -2274,6 +2386,7 @@ impl Router {
                 local::PROVIDER_LOCAL
             }
             Some((p, _)) if !chosen.no_route && policy::is_new_provider(reg, &chosen.model) => p,
+            _ if !chosen.no_route && provider == local::PROVIDER_LOCAL => PROVIDER_XAI,
             _ => provider,
         };
         let gb = provider == live::PROVIDER_GROK_BUILD;

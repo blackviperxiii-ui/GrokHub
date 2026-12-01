@@ -670,3 +670,158 @@ fn guard_table_every_chat_call_path_clears_code_and_warm_flags() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn code_connector_ask_with_two_of_four_malformed_routes_online_without_touching_sidecar() {
+    use grokhub_core::model_registry::store::load_registry;
+    use std::collections::BTreeMap;
+
+    let dir = setup_env("c0119-conn-malformed", true, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(Some(SidecarHolder::Code));
+    let _mcp =
+        crate::mcp::install_test_tools(&[("notion", "notion-search", "Search Notion", false)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+    let _cg = CodeSessionGuard::set("code-conn-ep");
+
+    // Record 2/4 malformed local tool calls on this Code session.
+    for i in 0..4 {
+        crate::route::session_metrics::note_local_tool(&dir, "code-conn-ep", i < 2, NOW + i as u64);
+    }
+
+    let mut reg = load_registry(&dir);
+    reg.apply_refresh(
+        &[Listing::new(
+            SourceKind::Local,
+            vec![ModelMeta {
+                id: "local:coder-30b".into(),
+                tool_calling: Some(true),
+                context_length: Some(32_000),
+                ..ModelMeta::default()
+            }],
+        )],
+        &[],
+        1,
+    );
+    let profiles = BTreeMap::new();
+    let table = super::table::RoutingTable::default();
+    let mut input = super::RouteInput {
+        provider: local::PROVIDER_LOCAL,
+        class: "code:edit-small",
+        current_model: "local:coder-30b",
+        ctx_tokens: 2_000,
+        needs_tools: true,
+        code_local_only: true,
+        local_coding_first: true,
+        text: "use the notion connection to get my card",
+        local: local::LocalGate {
+            enabled: true,
+            tier: "local:coder-30b".into(),
+            connector_ask: Some(true),
+            connector_malformed: super::session_metrics::malformed_over_threshold(
+                &dir,
+                "code-conn-ep",
+            ),
+            capacity: local::LocalCapacity {
+                ready: true,
+                level: grokhub_core::local_governor::Level::Normal,
+            },
+            ..local::LocalGate::default()
+        },
+        ..super::RouteInput::default()
+    };
+    let routed = super::Router::choose(&input, &reg, &profiles, &table, NOW);
+    assert!(
+        routed.rule_ids.iter().any(|r| r == "code:connector_online"),
+        "expected code:connector_online, got {:?}",
+        routed.rule_ids
+    );
+    assert!(
+        !local::is_local(&routed.model) && routed.provider != local::PROVIDER_LOCAL,
+        "expected online route, got provider={} model={}",
+        routed.provider,
+        routed.model
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "sidecar must stay untouched"
+    );
+    assert_eq!(local_sidecar::holder(), Some(SidecarHolder::Code));
+
+    // A pure Code ask with no connector stays local, unchanged.
+    input.local.connector_ask = Some(false);
+    input.text = "fix the parser in src/lib.rs";
+    let local_code = super::Router::choose(&input, &reg, &profiles, &table, NOW);
+    assert!(
+        local::is_local(&local_code.model) && local_code.provider == local::PROVIDER_LOCAL,
+        "non-connector Code ask must stay local, got provider={} model={} rules={:?}",
+        local_code.provider,
+        local_code.model,
+        local_code.rule_ids
+    );
+    assert!(!local_code
+        .rule_ids
+        .iter()
+        .any(|r| r == "code:connector_online"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn code_connector_ask_on_local_model_without_tool_support_routes_online() {
+    use grokhub_core::model_registry::store::load_registry;
+    use std::collections::BTreeMap;
+
+    let dir = setup_env("c0119-conn-notools", true, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let mut reg = load_registry(&dir);
+    let non_local: Vec<_> = reg
+        .models
+        .keys()
+        .filter(|id| !local::is_local(id))
+        .cloned()
+        .collect();
+    reg.models.retain(|id, _| non_local.contains(id));
+    let mut no_tools_meta = ModelMeta {
+        id: "local:plain-model".into(),
+        tool_calling: Some(false),
+        context_length: Some(16_000),
+        ..ModelMeta::default()
+    };
+    no_tools_meta.card.caps.tools = Some(0);
+    reg.apply_refresh(
+        &[Listing::new(SourceKind::Local, vec![no_tools_meta])],
+        &[],
+        1,
+    );
+    let profiles = BTreeMap::new();
+    let table = super::table::RoutingTable::default();
+    let input = super::RouteInput {
+        provider: local::PROVIDER_LOCAL,
+        class: "code:edit-small",
+        current_model: "local:plain-model",
+        ctx_tokens: 2_000,
+        needs_tools: true,
+        code_local_only: true,
+        text: "use the notion connection to get my card",
+        local: local::LocalGate {
+            enabled: true,
+            tier: "local:plain-model".into(),
+            connector_ask: Some(true),
+            capacity: local::LocalCapacity {
+                ready: true,
+                level: grokhub_core::local_governor::Level::Normal,
+            },
+            ..local::LocalGate::default()
+        },
+        ..super::RouteInput::default()
+    };
+    let routed = super::Router::choose(&input, &reg, &profiles, &table, NOW);
+    assert!(routed.rule_ids.iter().any(|r| r == "code:connector_online"));
+    assert!(!local::is_local(&routed.model) && routed.provider != local::PROVIDER_LOCAL);
+    let _ = std::fs::remove_dir_all(dir);
+}

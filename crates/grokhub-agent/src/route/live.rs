@@ -1092,6 +1092,11 @@ pub(crate) fn decide_inspect(
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
+    local_gate.connector_malformed =
+        super::session_metrics::malformed_over_threshold(config_dir, call.session)
+            || super::session_metrics::malformed_over_threshold(config_dir, call.episode);
+    let services = crate::mcp::connected_service_names();
+    local_gate.connector_ask = Some(super::is_connector_ask(call.text, &services));
     let chat_online_first = is_chat_surface(
         call.class,
         call.session,
