@@ -511,14 +511,16 @@ button {
     filter var(--t-fast) var(--ease-out);
 }
 
-button:hover:not(:disabled) {
-  filter: none;
-  background: var(--red-wash);
-  box-shadow: var(--red-glow);
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) {
+    filter: none;
+    background: var(--red-wash);
+    box-shadow: var(--red-glow);
+  }
 }
 
 button:active:not(:disabled) {
-  transform: translateY(1px) scale(0.98);
+  transform: scale(0.985);
   filter: brightness(0.96);
 }
 
@@ -848,7 +850,7 @@ select:focus-visible {
   /* The bar reaches the window's top edge, so all of it drags the window. */
   padding-top: 12px;
   padding-bottom: 8px;
-  border-bottom: 1px solid var(--red-dim);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
 }
 
 .topbar-fill {
@@ -985,7 +987,7 @@ button.pill:focus-visible {
   flex: none;
   gap: 4px;
   padding: 8px 12px 8px 0;
-  border-right: 1px solid var(--red-dim);
+  border-right: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
 }
 
 .rail button {
@@ -1324,6 +1326,7 @@ span.profile-avatar {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 /* The script trims max-height so the next row peeks in (peek.ts); rows are
@@ -1334,6 +1337,7 @@ span.profile-avatar {
   padding: 0;
   max-height: 50vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   position: relative;
 }
 
@@ -3379,6 +3383,7 @@ button.danger:hover:not(:disabled):not([role="menuitem"]) {
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 /* Form-like screens read better in one centered column than edge to edge. */
@@ -5823,6 +5828,58 @@ a.feed-title:focus-visible {
     transition-duration: 0.01ms !important;
     transition-delay: 0s !important;
     scroll-behavior: auto !important;
+  }
+
+  button:active:not(:disabled) {
+    transform: none;
+    filter: none;
+  }
+}
+
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-reduce-motion="true"] button:active:not(:disabled) {
+  transform: none;
+  filter: none;
+}
+
+/* Pass 1 craft: balanced display headings, pretty body wrap, and scroll containment. */
+h1,
+h2,
+h3,
+.page-head h1,
+.shortcuts h2 {
+  text-wrap: balance;
+}
+
+.page-lede,
+.empty,
+.note,
+.palette-none {
+  text-wrap: pretty;
+}
+
+.code > .code-split > .code-changed,
+.code-activity,
+.emoji-picker-grid,
+.chat-side,
+.chat-left,
+.chat-snapshot,
+.log {
+  overscroll-behavior: contain;
+}
+
+@media (min-width: 900px) {
+  .log {
+    scrollbar-gutter: stable;
   }
 }
 
