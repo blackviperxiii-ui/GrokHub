@@ -4,8 +4,9 @@
 //! archives nobody has touched in a month, archives already extracted next
 //! to themselves, and exact duplicates. Duplicates are found by size, then a
 //! SHA-256 of the bytes; nothing else reads a file's contents. Nothing is
-//! removed here: the user picks from a review list, approves the exact list,
-//! and the files go to the Trash or Recycle Bin.
+//! removed here: the user picks from a review list, Loadout moves the chosen
+//! files to the Trash or Recycle Bin when they say so, and they can restore
+//! them from there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -14,7 +15,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::card_report::{CardReport, FixOffer};
 use crate::update_feed::{digest_card, UpdateCard};
+
+/// Exact criteria the weekly Downloads check uses, carried into chat.
+pub const CRITERIA_SUMMARY: &str = "Flagged by the weekly Downloads check: installers 7+ days old for apps already installed; disk images and archives 500 MB+ untouched 30+ days; archives already extracted; exact duplicates by SHA-256";
+/// Evidence lines kept on the card; past this, one "and N more" line.
+const EVIDENCE_CAP: usize = 25;
 
 pub const FILE_NAME: &str = "downloads-tidy.json";
 pub const SOURCE_ID: &str = "source:downloads-tidy";
@@ -261,6 +268,45 @@ pub fn total_bytes(findings: &[Finding]) -> u64 {
     findings.iter().map(|f| f.file.bytes).sum()
 }
 
+/// One evidence line: path, size, kind, why.
+pub fn evidence_line(finding: &Finding) -> String {
+    format!(
+        "{} — {} — {} — {}",
+        finding.file.path.display(),
+        human_bytes(finding.file.bytes),
+        finding.kind.label(),
+        finding.why
+    )
+}
+
+fn evidence_lines(findings: &[Finding]) -> Vec<String> {
+    let mut lines: Vec<String> = findings
+        .iter()
+        .take(EVIDENCE_CAP)
+        .map(evidence_line)
+        .collect();
+    let extra = findings.len().saturating_sub(EVIDENCE_CAP);
+    if extra > 0 {
+        lines.push(format!("and {extra} more"));
+    }
+    lines
+}
+
+fn move_offer(findings: &[Finding]) -> FixOffer {
+    let n = findings.len();
+    let noun = if n == 1 { "file" } else { "files" };
+    let paths = findings
+        .iter()
+        .map(|f| f.file.path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    FixOffer {
+        label: format!("Move these {n} {noun} to the Recycle Bin"),
+        prompt: format!("Move these {n} {noun} to the Recycle Bin:\n{paths}"),
+        ..Default::default()
+    }
+}
+
 /// The one suggestion card, when there is enough to bother about.
 pub fn card(findings: &[Finding], now_ms: u64) -> Option<UpdateCard> {
     let total = total_bytes(findings);
@@ -297,10 +343,18 @@ pub fn card(findings: &[Finding], now_ms: u64) -> Option<UpdateCard> {
         }
     }
     let body = format!(
-        "{}. Review the list and pick what goes; it moves to the Trash only after you approve it.",
+        "{}. They're listed in this card; Loadout moves them to the Recycle Bin when you say so, and you can restore them from there.",
         counts.join(", ")
     );
-    Some(digest_card(SOURCE_ID, &title, &body, now_ms))
+    let mut card = digest_card(SOURCE_ID, &title, &body, now_ms);
+    card.pulse.report = Some(CardReport {
+        found: title,
+        summary: CRITERIA_SUMMARY.to_string(),
+        evidence: evidence_lines(findings),
+        offers: vec![move_offer(findings)],
+        ..Default::default()
+    });
+    Some(card)
 }
 
 fn join_and(parts: &[&str]) -> String {
@@ -514,16 +568,78 @@ mod tests {
         assert_eq!(
             posted.body.as_deref(),
             Some(
-                "1 old installer, 1 big and old, 1 already extracted, 1 duplicate. Review the list and pick what goes; it moves to the Trash only after you approve it."
+                "1 old installer, 1 big and old, 1 already extracted, 1 duplicate. They're listed in this card; Loadout moves them to the Recycle Bin when you say so, and you can restore them from there."
             )
         );
         assert_eq!(posted.source_id, SOURCE_ID);
+        let report = posted.pulse.report.as_ref().expect("report");
+        assert_eq!(
+            report.evidence[0],
+            "/home/user/Downloads/report (1).pdf — 3 MB — Duplicate — Same file as report.pdf"
+        );
+        let discord = report
+            .evidence
+            .iter()
+            .find(|line| line.contains("DiscordSetup.exe"))
+            .expect("discord evidence");
+        assert_eq!(
+            discord,
+            "/home/user/Downloads/DiscordSetup.exe — 90 MB — Old installer — Discord is already installed"
+        );
+        assert_eq!(report.summary, CRITERIA_SUMMARY);
+        assert_eq!(report.offers.len(), 1);
+        assert_eq!(
+            report.offers[0].label,
+            "Move these 4 files to the Recycle Bin"
+        );
+        let ctx = crate::card_report::card_context(&posted).expect("context");
+        assert!(
+            ctx.contains("Flagged by the weekly Downloads check"),
+            "{ctx}"
+        );
+        for path in [
+            "/home/user/Downloads/DiscordSetup.exe",
+            "/home/user/Downloads/ubuntu-24.04-desktop-amd64.iso",
+            "/home/user/Downloads/photos.zip",
+            "/home/user/Downloads/report (1).pdf",
+        ] {
+            assert!(ctx.contains(path), "missing {path} in {ctx}");
+        }
         let small = vec![Finding {
             file: file("x.zip", 5 * MB, 1),
             kind: Kind::Extracted,
             why: String::new(),
         }];
         assert!(card(&small, NOW).is_none());
+    }
+
+    /// 12/1 regression: two old installers, 167 MB total, paths in chat.
+    #[test]
+    fn the_december_first_card_hands_paths_to_chat() {
+        let files = vec![
+            file("OldAppSetup.exe", 120 * MB, 20),
+            file("ToolInstaller.msi", 47 * MB, 12),
+        ];
+        let installed = vec!["OldApp".to_string(), "Tool".to_string()];
+        let found = classify(&files, &BTreeSet::new(), &installed, NOW, &mut |_| None);
+        assert_eq!(found.len(), 2);
+        let posted = card(&found, NOW).expect("card");
+        assert_eq!(posted.title, "167 MB of old installers in Downloads");
+        let ctx = crate::card_report::card_context(&posted).expect("context");
+        assert!(ctx.contains("/home/user/Downloads/OldAppSetup.exe"), "{ctx}");
+        assert!(
+            ctx.contains("/home/user/Downloads/ToolInstaller.msi"),
+            "{ctx}"
+        );
+        assert!(ctx.contains("7+ days"), "{ctx}");
+        assert!(
+            !ctx.starts_with("Let's talk about this post"),
+            "seed must not fall back to headline-only discuss_seed: {ctx}"
+        );
+        assert_eq!(
+            posted.pulse.report.as_ref().unwrap().evidence[0],
+            "/home/user/Downloads/OldAppSetup.exe — 120 MB — Old installer — OldApp is already installed"
+        );
     }
 
     #[test]
