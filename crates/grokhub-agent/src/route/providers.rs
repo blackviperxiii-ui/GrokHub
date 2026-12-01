@@ -35,7 +35,6 @@ use zeroize::Zeroizing;
 
 use sha2::{Digest, Sha256};
 
-use grokhub_core::model_registry::cost_class::usd_per_m;
 use grokhub_core::model_registry::discover::{
     parse_anthropic_catalog, parse_openai_compatible_catalog, split_provider_model,
 };
@@ -1123,15 +1122,13 @@ impl CatalogSource for ProviderSource {
 // ---- Which provider models Auto picks ----------------------------------------
 
 /// What a step needs from a provider model Auto picks itself.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickNeed {
     /// An agent lane: the model must take `tools`.
     pub tools: bool,
     /// A reasoning lane: the model must take `reasoning` and an effort.
     pub reasoning: bool,
     pub ctx_tokens: u64,
-    /// Your $/M ceiling on the listed output price at this prompt's size.
-    pub ceiling_usd_per_m: f64,
 }
 
 /// Whether a provider model takes a reasoning effort: what its listing's
@@ -1161,10 +1158,7 @@ pub fn auto_pickable(id: &str, meta: &ModelMeta, need: &PickNeed) -> bool {
             .output_modalities
             .as_ref()
             .is_none_or(|o| o.iter().any(|x| x == "text"))
-        && meta
-            .prices
-            .completion_at(need.ctx_tokens)
-            .is_some_and(|p| usd_per_m(p) <= need.ceiling_usd_per_m)
+        && meta.prices.completion_at(need.ctx_tokens).is_some()
         && (!need.tools || meta.tool_calling != Some(false))
         && (!need.reasoning || takes_reasoning(id, meta))
         && meta.context_length.is_none_or(|c| need.ctx_tokens <= c)
@@ -2881,7 +2875,6 @@ fn call_backup(
         tools: !req.tools.is_empty(),
         reasoning: effort_sent || super::lane_needs_reasoning(class),
         ctx_tokens,
-        ceiling_usd_per_m: super::spend::spend_settings().ceiling_usd_per_m,
     };
     let fit = super::policy::Fit {
         needs_image,

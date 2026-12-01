@@ -91,6 +91,7 @@ fn connection_and_usage_read_like_the_desktop_app() {
     assert_eq!(v.text.caption, "Online · local AI ready");
     let u = usage_from(3.5, Some(42), 80, None);
     assert_eq!(u.text.big, "$3.50");
+    assert_eq!(usage_from(12.40, None, 80, None).text.big, "$12.40");
     assert_eq!(u.text.detail.as_deref(), Some("Prompt cache 42% (low)"));
     assert_eq!(usage_from(0.0, None, 80, None).text.tone, Tone::Quiet);
     let with_share = usage_from(
