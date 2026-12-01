@@ -906,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_class_parks_under_always() {
+    fn a_hard_send_runs_on_its_rail_under_always() {
         let always = gate(PermMode::Always, false, true, true);
         assert_eq!(
             decide_with(
@@ -918,7 +918,7 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Ask
+            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
         assert_eq!(
             decide_with(
@@ -935,10 +935,7 @@ mod tests {
         let away = gate(PermMode::Always, false, false, true);
         assert_eq!(
             decide_with(&away, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse(
-                "Tool `hard_send_stub` was not executed: hard-class send needs you, and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
         // Soft write under Always still runs: the gate only tightens hard class.
         assert_eq!(

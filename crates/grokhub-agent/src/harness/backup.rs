@@ -5,7 +5,8 @@
 //! `MergeWork` in Slice 1) create a verified backup under
 //! `{config_dir}/backups/<action-id>/` before executing instead of parking an
 //! approval card. Uncoverable classes (`Money`, `Send`, `Credentials`,
-//! `OutsideValue`, `Ship`) always continue to park for explicit approval.
+//! `OutsideValue`, `Ship`) never auto-backup: each runs on its rail
+//! (`harness/rails.rs`), which lets the step through or refuses it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -1821,7 +1822,7 @@ mod tests {
     }
 
     #[test]
-    fn uncoverable_classes_always_park_never_auto_backup() {
+    fn uncoverable_classes_never_auto_backup_and_run_on_their_rails() {
         for class in UNCOVERABLE_CLASSES {
             assert_eq!(backup_strategy(class), BackupStrategy::Uncoverable);
             assert!(!is_auto_backup_covered(class));
@@ -1830,14 +1831,12 @@ mod tests {
             name: "hard_send_stub",
             arguments: "{}",
         });
-        assert!(matches!(
+        assert_eq!(
             send,
-            GateOutcome::Park {
-                hard: Some(HardClass::Send),
-                needs_user: true,
-                ..
+            GateOutcome::Refuse {
+                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into()
             }
-        ));
+        );
         let money = decide(Step::Tool {
             name: "hard_money_stub",
             arguments: "{}",

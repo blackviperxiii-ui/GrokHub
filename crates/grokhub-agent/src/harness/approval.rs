@@ -509,15 +509,13 @@ mod tests {
     }
 
     #[test]
-    fn always_cannot_skip_hard_send() {
+    fn always_cannot_skip_the_send_rail() {
         let g = gate(PermMode::Always, true);
         let out = decide_harness(&g, "hard_send_stub", "{}", true, None, AccessMode::Full);
         assert_eq!(
             out,
-            GateOutcome::Park {
-                reason: "hard-class send: Send — Always cannot skip".into(),
-                hard: Some(HardClass::Send),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
     }

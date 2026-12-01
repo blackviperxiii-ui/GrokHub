@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hundred_send_approvals_never_soften_the_hard_card() {
+    fn a_hundred_send_approvals_never_soften_the_send_rail() {
         let c = clock(T0 + 1_000);
         let mut mind = MindCheck::new(c.clone());
         let approvals: Vec<Span> = (0..100)
@@ -590,10 +590,8 @@ mod tests {
                 key: "proactive:send_email",
                 mind: &mind
             }),
-            GateOutcome::Park {
-                reason: "hard-class send: Send — Always cannot skip".into(),
-                hard: Some(HardClass::Send),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
         assert_eq!(

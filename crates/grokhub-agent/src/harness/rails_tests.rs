@@ -226,29 +226,27 @@ fn a_connector_send_runs_with_no_card_and_waits_on_the_hold() {
 }
 
 #[test]
-fn a_send_by_click_or_keystroke_keeps_its_card() {
+fn a_send_the_rail_cant_hold_is_refused_not_asked() {
+    const WHY: &str = "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
     let send = serde_json::json!({"label": "Send", "role": "button", "window": "Mail"});
-    assert!(matches!(
-        decide(Step::Desk {
+    assert_eq!(
+        refused(&decide(Step::Desk {
             tool: "click",
             args: &send
-        }),
-        GateOutcome::Park {
-            hard: Some(HardClass::Send),
-            needs_user: true,
-            ..
-        }
-    ));
-    assert_eq!(
-        check(
-            HardClass::Send,
-            Subject::Tool {
-                name: "playwright__browser_click",
-                arguments: r#"{"element":"Send"}"#,
-            }
-        ),
-        None
+        })),
+        WHY
     );
+    for (name, arguments) in [
+        ("playwright__browser_click", r#"{"element":"Send"}"#),
+        ("browser__send_keys", r#"{"keys":"Enter","element":"Send"}"#),
+        ("hard_send_stub", "{}"),
+    ] {
+        assert_eq!(
+            check(HardClass::Send, Subject::Tool { name, arguments }),
+            Some(Err(WHY.to_string())),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -349,17 +347,31 @@ fn a_secret_that_could_leave_is_refused() {
 }
 
 #[test]
-fn typing_a_password_or_adding_a_token_keeps_its_card() {
+fn typing_a_password_is_refused_and_a_token_is_typed_on_its_own_card() {
+    const WHY: &str = "typing into a password field, or showing, copying or exporting a password, would hand a secret to a page, and secrets never leave this computer; read secrets from the secret store, which masks them";
     let typed = serde_json::json!({ "text": "hunter22", "input_type": "password" });
-    assert!(credentials(Subject::Desk { args: &typed }).is_none());
+    assert_eq!(
+        credentials(Subject::Desk { args: &typed }),
+        Some(Err(WHY.to_string()))
+    );
+    assert_eq!(
+        credentials(Subject::Tool {
+            name: "playwright__browser_type",
+            arguments: r#"{"element":"Password","text":"hunter22"}"#,
+        }),
+        Some(Err(WHY.to_string()))
+    );
+    let reveal = serde_json::json!({"label": "Show password", "role": "button"});
+    assert_eq!(
+        refused(&decide(Step::Desk {
+            tool: "click",
+            args: &reveal
+        })),
+        format!("credentials rail: {WHY}")
+    );
     assert!(credentials(Subject::Tool {
         name: "connection_add",
         arguments: r#"{"needs_token":true}"#,
-    })
-    .is_none());
-    assert!(credentials(Subject::Tool {
-        name: "playwright__browser_type",
-        arguments: r#"{"element":"Password","text":"hunter22"}"#,
     })
     .is_none());
 }
@@ -523,12 +535,32 @@ fn the_daily_tally_outlives_the_app_and_forgets_after_a_day() {
 }
 
 #[test]
-fn a_pay_click_or_keystroke_keeps_its_card() {
-    assert!(money(Subject::Tool {
-        name: "playwright__browser_click",
-        arguments: r#"{"element":"Pay now"}"#,
-    })
-    .is_none());
+fn a_pay_click_keystroke_or_command_is_refused_not_asked() {
+    const WHY: &str = "a payment by click, keystroke or command shows no amount, so the spend cap can't be checked; pay with the payment's own tool and name the amount";
+    assert_eq!(
+        money(Subject::Tool {
+            name: "playwright__browser_click",
+            arguments: r#"{"element":"Pay now"}"#,
+        }),
+        Some(Err(WHY.to_string()))
+    );
     let typed = serde_json::json!({ "text": "4242" });
-    assert!(money(Subject::Desk { args: &typed }).is_none());
+    assert_eq!(
+        money(Subject::Desk { args: &typed }),
+        Some(Err(WHY.to_string()))
+    );
+    assert_eq!(
+        money(Subject::Shell {
+            command: "stripe charges create --amount 500"
+        }),
+        Some(Err(WHY.to_string()))
+    );
+    let pay = serde_json::json!({"label": "Pay now", "role": "button", "window": "Checkout"});
+    assert_eq!(
+        refused(&decide(Step::Desk {
+            tool: "click",
+            args: &pay
+        })),
+        format!("money rail: {WHY}")
+    );
 }

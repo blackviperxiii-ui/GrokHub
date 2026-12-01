@@ -9571,16 +9571,16 @@ linter (or run the changed file) before you finish: a re-read or git status does
 
     #[test]
     fn a_hard_class_still_asks_on_the_next_turn() {
-        let dir = workspace("hard-pay");
-        let conv = "hard-pay-ac2";
+        let dir = workspace("hard-delete");
+        let conv = "hard-delete-ac2";
         crate::perm::clear_conversation(conv);
-        let args = r#"{"x":30,"y":40,"label":"Pay now","role":"push button"}"#;
+        let args = r#"{"x":30,"y":40,"label":"Delete","role":"push button"}"#;
         let spy = Spy {
             calls: AtomicUsize::new(0),
             halted: false,
             locked: false,
         };
-        let first = script_calls(vec![vec![call("pay-1", "click", args)]]);
+        let first = script_calls(vec![vec![call("delete-1", "click", args)]]);
         let always = Answer {
             answer: PermAnswer::Always,
             asks: AtomicUsize::new(0),
@@ -9589,7 +9589,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &first,
             &dir,
             conv,
-            "pay",
+            "delete",
             chat(gate::PermMode::Ask, true, true),
             Some(&spy),
             &always,
@@ -9599,7 +9599,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(always.asks.load(Ordering::SeqCst), 1);
         assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
         assert!(!crate::perm::session_covers(conv, "click", args));
-        let second = script_calls(vec![vec![call("pay-2", "click", args)]]);
+        let second = script_calls(vec![vec![call("delete-2", "click", args)]]);
         let again = Answer {
             answer: PermAnswer::Deny,
             asks: AtomicUsize::new(0),
@@ -9608,7 +9608,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             &second,
             &dir,
             conv,
-            "pay again",
+            "delete again",
             chat(gate::PermMode::Ask, true, true),
             Some(&spy),
             &again,
@@ -9618,7 +9618,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(again.asks.load(Ordering::SeqCst), 1);
         assert!(events.iter().any(|ev| matches!(
             ev,
-            LoopEvent::Permission { id, .. } if id == "pay-2"
+            LoopEvent::Permission { id, .. } if id == "delete-2"
         )));
         crate::perm::clear_conversation(conv);
         let _ = std::fs::remove_dir_all(&dir);
@@ -10602,7 +10602,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     /// Spike-2b: a batch with a Pay in the middle. The step before it runs,
     /// Pay parks even under Always, and Deny stops the rest.
     #[test]
-    fn a_denied_pay_in_a_batch_stops_the_steps_after_it() {
+    fn a_refused_pay_in_a_batch_stops_the_steps_after_it() {
         let dir = workspace("batch-pay");
         let script = Script {
             turns: Mutex::new(vec![
@@ -10660,12 +10660,12 @@ linter (or run the changed file) before you finish: a re-read or git status does
         );
         assert_eq!(
             deny.asks.load(Ordering::SeqCst),
-            1,
-            "Pay parked once under Always"
+            0,
+            "the money rail refuses Pay without asking"
         );
-        assert!(events
+        assert!(!events
             .iter()
-            .any(|ev| matches!(ev, LoopEvent::Permission { name, .. } if name == "click")));
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         let outputs: Vec<(String, String)> = history
             .iter()
             .filter_map(|item| match item {
@@ -10679,7 +10679,10 @@ linter (or run the changed file) before you finish: a re-read or git status does
             outputs,
             vec![
                 ("1".to_string(), "ok".to_string()),
-                ("2".to_string(), gate::user_rejected("click")),
+                (
+                    "2".to_string(),
+                    "money rail: a payment by click, keystroke or command shows no amount, so the spend cap can't be checked; pay with the payment's own tool and name the amount".to_string()
+                ),
                 (
                     "3".to_string(),
                     "Not executed: earlier action failed".to_string()
@@ -10694,7 +10697,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     /// Card 18: the desktop reports Slack has focus, so Enter there is a
-    /// send and parks under Always; Deny keeps it from being pressed. The
+    /// send the send rail can't hold, and it is refused without asking. The
     /// same Enter with no window hint is a plain key.
     struct InSlack(Spy);
 
@@ -10720,7 +10723,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
-    fn enter_in_a_chat_app_parks_by_the_window_the_desktop_reports() {
+    fn enter_in_a_chat_app_is_refused_by_the_window_the_desktop_reports() {
         let dir = workspace("enter-slack");
         let script = || Script {
             turns: Mutex::new(vec![
@@ -10760,21 +10763,28 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(
             deny.asks.load(Ordering::SeqCst),
-            1,
-            "Enter in Slack parked under Always"
+            0,
+            "the send rail refuses Enter in Slack without asking"
         );
         assert_eq!(
             slack.0.calls.load(Ordering::SeqCst),
             0,
-            "the denied Enter was never pressed"
+            "the refused Enter was never pressed"
         );
-        assert!(events
+        assert!(!events
             .iter()
-            .any(|ev| matches!(ev, LoopEvent::Permission { name, .. } if name == "key")));
-        assert!(history.iter().any(|item| matches!(
-            item,
-            InputItem::FunctionCallOutput { call_id, output } if call_id == "1" && *output == gate::user_rejected("key")
-        )));
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        let refused: Vec<&String> = history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == "1" => Some(output),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            refused,
+            vec![&"send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".to_string()]
+        );
         let plain = Spy {
             calls: AtomicUsize::new(0),
             halted: false,
@@ -10789,7 +10799,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         );
         assert_eq!(
             deny.asks.load(Ordering::SeqCst),
-            1,
+            0,
             "no window, no ask: Enter is a plain key"
         );
         assert_eq!(plain.calls.load(Ordering::SeqCst), 1);

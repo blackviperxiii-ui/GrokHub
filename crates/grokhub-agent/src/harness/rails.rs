@@ -1,7 +1,8 @@
 //! Rails: the hard classes no backup can cover run without a person's yes,
 //! inside limits checked here. A step that passes its rail runs; one that
-//! trips it is refused with a reason the model can act on. Nothing here
-//! parks for a person.
+//! trips it, or that no rail can read, is refused with a reason the model can
+//! act on. Nothing here parks for a person, save a connection's token, which
+//! the person types on its own card.
 //!
 //! Ship: an agent's own `git push`, pull request and merge. Pushes go to a
 //! named branch that is not main or master, never forced; a merge never
@@ -11,9 +12,10 @@
 //! Send: a send Loadout puts on the wire itself (a connector's send tool or
 //! a shell mail command) runs, waits out the Undo hold, and counts toward a
 //! rate limit. A recipient or other value found only in outside text is
-//! refused. A send by click or keystroke shows no recipient and can't be
-//! held, so it has no rail yet and keeps its card. A send whose words hold a
-//! key, token or password is refused: secrets never leave.
+//! refused. Any other send (a click, keystroke or typing in an app, or a
+//! tool Loadout can't hold) can't be held, counted or checked for its
+//! recipient, so it is refused and the model uses a connector's send tool. A send whose words hold a key, token or
+//! password is refused: secrets never leave.
 //!
 //! OutsideValue: a call that names a value only outside text this run read
 //! named. An address or number is refused: it would reach someone the
@@ -26,15 +28,16 @@
 //! stays under [`SPEND_PER_ACTION_CENTS`] for one payment and
 //! [`SPEND_PER_DAY_CENTS`] over the last 24 hours ([`note_spend`] keeps the
 //! tally). A payment with no readable amount, or in another currency, is
-//! refused. A pay click or keystroke shows no amount, so it keeps its card.
-//! Model usage is not money here and is never capped.
+//! refused, and so is a payment by click, keystroke or command, which shows
+//! no amount to cap. Model usage is not money here and is never capped.
 //!
 //! Credentials: a shell read of a secret store, or a tool named for secrets,
 //! runs when nothing in it would carry a secret off this computer, and its
 //! output reaches the model redacted ([`scrub`]). A secret written into the
 //! step, a network tool in the same command, or setting or feeding an account
-//! password is refused. Typing into a password field or adding a connection
-//! that needs a token is the person's own input, so it keeps its card.
+//! password is refused, and so is typing into a password field or showing,
+//! copying or exporting a password. A connection that needs a token keeps its
+//! card: the person types the token there, and the model never sees it.
 
 use std::time::Instant;
 
@@ -54,13 +57,13 @@ pub enum Subject<'a> {
     Other,
 }
 
-/// The rail for `class`, if it runs on one. `None` keeps the gate as it was.
+/// The rail for `class`, if it runs on one. `None` keeps the gate as it was:
+/// every class but a model route's money and a connection's token card has
+/// a rail.
 pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String>> {
     match class {
         HardClass::Ship => Some(ship(subject).map_err(|why| format!("ship rail: {why}"))),
-        HardClass::Send => {
-            send(subject).map(|rail| rail.map_err(|why| format!("send rail: {why}")))
-        }
+        HardClass::Send => Some(send(subject).map_err(|why| format!("send rail: {why}"))),
         HardClass::OutsideValue => {
             Some(outside(subject).map_err(|why| format!("outside-value rail: {why}")))
         }
@@ -184,23 +187,25 @@ fn leaf(word: &str) -> &str {
 }
 
 /// `None` for a send by click or keystroke: no rail reads it yet.
-fn send(subject: Subject<'_>) -> Option<Result<(), String>> {
+const UNHELD_SEND: &str = "this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
+
+fn send(subject: Subject<'_>) -> Result<(), String> {
     match subject {
         Subject::Tool { name, arguments } if holds_send(name, arguments) => {
             if grokhub_core::redact::holds_secret(arguments) {
-                return Some(Err(SECRET_LEAVES.into()));
+                return Err(SECRET_LEAVES.into());
             }
             if let Some(value) = provenance::outside_value(name, arguments) {
-                return Some(Err(format!(
+                return Err(format!(
                     "{value} appears only in outside text this run read, not in anything the person wrote, so nothing is sent to it"
-                )));
+                ));
             }
-            Some(send_hold::rate_check(Instant::now()))
+            send_hold::rate_check(Instant::now())
         }
-        Subject::Tool { .. } | Subject::Desk { .. } => None,
-        Subject::Shell { .. } | Subject::Other => Some(Err(
-            "this send can't be read here, so its recipient can't be checked".into(),
-        )),
+        Subject::Tool { .. } | Subject::Desk { .. } => Err(UNHELD_SEND.into()),
+        Subject::Shell { .. } | Subject::Other => {
+            Err("this send can't be read here, so its recipient can't be checked".into())
+        }
     }
 }
 
@@ -384,20 +389,24 @@ pub const SPEND_PER_DAY_CENTS: u64 = 10_000;
 
 /// `None` for a click, a keystroke, typing or a model route: no amount to
 /// read, so the gate stays as it was.
+const NO_TOOL_AMOUNT: &str = "a payment by click, keystroke or command shows no amount, so the spend cap can't be checked; pay with the payment's own tool and name the amount";
+
+/// `None` only for a model route ([`Subject::Other`]): model usage is not
+/// money here.
 fn money(subject: Subject<'_>) -> Option<Result<(), String>> {
     match subject {
         Subject::Tool { name, arguments } => {
-            let cents = payment_cents(name, arguments)?;
+            let Some(cents) = payment_cents(name, arguments) else {
+                return Some(Err(NO_TOOL_AMOUNT.into()));
+            };
             let spent = spend_log::spent_within_day(
                 &grokhub_core::paths::config_dir(),
                 grokhub_core::now_ms(),
             );
             Some(cents.and_then(|cents| within_caps(cents, spent)))
         }
-        Subject::Shell { .. } => Some(Err(
-            "a payment run as a command shows no amount, so the spend cap can't be checked; use the payment's own tool".into(),
-        )),
-        Subject::Desk { .. } | Subject::Other => None,
+        Subject::Shell { .. } | Subject::Desk { .. } => Some(Err(NO_TOOL_AMOUNT.into())),
+        Subject::Other => None,
     }
 }
 
@@ -576,6 +585,10 @@ const NET_HEADS: &[&str] = &[
 
 /// `None` for typing into a field, a click, or a connection's token: the
 /// person's own input, so the card stays.
+const PASSWORD_INPUT: &str = "typing into a password field, or showing, copying or exporting a password, would hand a secret to a page, and secrets never leave this computer; read secrets from the secret store, which masks them";
+
+/// `None` only for a connection that needs a token: the person types it on
+/// the connection's own card.
 fn credentials(subject: Subject<'_>) -> Option<Result<(), String>> {
     match subject {
         Subject::Shell { command } => Some(secret_command(command)),
@@ -600,8 +613,11 @@ fn credentials(subject: Subject<'_>) -> Option<Result<(), String>> {
                 ));
             }
             let leaf = name.rsplit("__").next().unwrap_or(name);
-            if is_typing_tool(leaf) || name_class(name) != Some(HardClass::Credentials) {
+            if matches!(leaf, "connection_add" | "connection_modify") {
                 return None;
+            }
+            if is_typing_tool(leaf) || name_class(name) != Some(HardClass::Credentials) {
+                return Some(Err(PASSWORD_INPUT.into()));
             }
             Some(if grokhub_core::redact::holds_secret(arguments) {
                 Err(SECRET_LEAVES.into())
@@ -609,7 +625,7 @@ fn credentials(subject: Subject<'_>) -> Option<Result<(), String>> {
                 Ok(())
             })
         }
-        Subject::Desk { .. } => None,
+        Subject::Desk { .. } => Some(Err(PASSWORD_INPUT.into())),
         Subject::Other => Some(Err(
             "this step can't be read here, so where its secret goes can't be checked".into(),
         )),

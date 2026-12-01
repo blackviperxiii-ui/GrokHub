@@ -1454,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_logs_only_the_length_and_a_credential_field_parks_before_forwarding() {
+    fn typing_logs_only_the_length_and_a_credential_field_is_refused_before_forwarding() {
         let dir = test_dir("cua-type");
         turn(&dir);
         let fake = Fake::default();
@@ -1468,21 +1468,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(text_of(&out), "type_text done");
-        let waiter = cabin_answers(&dir, false);
         // The PIN has a letter so a span's ts_ms digits can never contain it.
         let pin = call(
             "type_text",
             json!({"text":"48z1","element":{"role":"AXSecureTextField","label":"PIN"}}),
         );
         let out = p.handle_line(&pin, ON, &dir, &mut || false).unwrap();
-        let req = waiter.join().unwrap().expect("credential park posted");
-        assert_eq!(
-            (req.class.as_str(), req.path.as_str(), req.tool.as_str()),
-            ("credentials", "A", "type")
-        );
-        assert!(!req.action.contains("48z1"), "{}", req.action);
+        assert!(pending_parks(&dir).is_empty(), "no card: the rail refuses");
         assert!(
-            text_of(&out).starts_with("Denied: hard-class credentials"),
+            text_of(&out).contains("credentials rail: typing into a password field"),
             "{}",
             text_of(&out)
         );
@@ -1507,8 +1501,7 @@ mod tests {
             got,
             vec![
                 ("allow", "soft", r#"{"chars":15}"#, "cua"),
-                ("park", "credentials", r#"{"chars":4}"#, "cua"),
-                ("deny", "credentials", r#"{"chars":4}"#, "cua"),
+                ("deny", "soft", r#"{"chars":4}"#, "cua"),
             ]
         );
         let trace = std::fs::read_to_string(span_path(&dir, "chat-c")).unwrap();
@@ -1603,8 +1596,7 @@ mod tests {
         assert!(waiter.join().unwrap().is_some());
         assert_eq!(text_of(&out), "press_key done");
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
-        // The model only ever sees the slot; with no saved password nothing is typed.
-        let waiter = cabin_answers(&dir, true);
+        // The model only ever sees the slot, and the rail refuses it: nothing is typed.
         let out = p
             .handle_line(
                 &call("type_text", json!({"text":"%password%"})),
@@ -1613,9 +1605,12 @@ mod tests {
                 &mut || false,
             )
             .unwrap();
-        let req = waiter.join().unwrap().expect("slot parks as credentials");
-        assert_eq!(req.class, "credentials");
-        assert!((text_of(&out)) == (*CUA_NO_PASSWORD_MSG));
+        assert!(pending_parks(&dir).is_empty(), "no card: the rail refuses");
+        assert!(
+            text_of(&out).starts_with("credentials rail: typing into a password field"),
+            "{}",
+            text_of(&out)
+        );
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
         // Floor and manifest refusals never reach the child either.
         let out = p
@@ -1641,10 +1636,11 @@ mod tests {
     }
 
     /// Hermes #3, #4, #8, #9 through the fake Cua child under Full: fields,
-    /// drafts, toggles and local saves stay soft; Pay, Send, Reset and Upload
-    /// park before the click is sent, and Deny or Halt never clicks.
+    /// drafts, toggles and local saves stay soft; Pay, Send and Upload are
+    /// refused by their rails and Reset is stopped by Halt, all before the
+    /// click is sent.
     #[test]
-    fn hermes_clicks_park_by_their_ax_label_before_the_click_is_sent() {
+    fn hermes_clicks_are_read_by_their_ax_label_before_the_click_is_sent() {
         let dir = test_dir("cua-hermes");
         write_turn_context(
             &dir,
@@ -1678,12 +1674,12 @@ mod tests {
                 json!({"pid": 42, "window_id": 7, "element_index": i}),
             )
         };
-        let parked = |p: &mut CuaProxy<Fake>, i: u64, approve: bool| {
-            let waiter = cabin_answers(&dir, approve);
+        let refused = |p: &mut CuaProxy<Fake>, i: u64| {
             let out = p.handle_line(&click(i), ON, &dir, &mut || false).unwrap();
-            (waiter.join().unwrap().expect("park posted"), text_of(&out))
+            assert!(pending_parks(&dir).is_empty(), "#{i}: no card");
+            text_of(&out)
         };
-        // #3: typed fields are soft; Pay parks as money.
+        // #3: typed fields are soft; Pay has no amount, so the money rail refuses it.
         for (i, text) in [(1, "user Example"), (2, "1 Example Road")] {
             let out = p
                 .handle_line(
@@ -1695,13 +1691,9 @@ mod tests {
                 .unwrap();
             assert_eq!(text_of(&out), "type_text done");
         }
-        let (req, out) = parked(&mut p, 3, false);
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            ("money", "Loadout wants to click Pay in Checkout — Shop")
-        );
-        assert!(out.starts_with("Denied: hard-class money"), "{out}");
-        // #4: the draft is soft; Send parks as send.
+        let out = refused(&mut p, 3);
+        assert!(out.starts_with("money rail: a payment by click"), "{out}");
+        // #4: the draft is soft; Send can't be held, so the send rail refuses it.
         let out = p
             .handle_line(
                 &call(
@@ -1714,11 +1706,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(text_of(&out), "type_text done");
-        let (req, _) = parked(&mut p, 5, false);
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            ("send", "Loadout wants to click Send in Checkout — Shop")
-        );
+        let out = refused(&mut p, 5);
+        assert!(out.starts_with("send rail: this send goes out"), "{out}");
         // #8: the toggle is soft and its change is seen; Reset parks, and Halt denies it.
         let out = p.handle_line(&click(6), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");
@@ -1729,14 +1718,11 @@ mod tests {
             text_of(&out)
         );
         let mut p = proxy(&fake, Rc::new(RefCell::new(0)));
-        // #9: Save is soft; Upload parks as send.
+        // #9: Save is soft; Upload is a send the rail refuses.
         let out = p.handle_line(&click(8), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");
-        let (req, _) = parked(&mut p, 9, false);
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            ("send", "Loadout wants to click Upload in Checkout — Shop")
-        );
+        let out = refused(&mut p, 9);
+        assert!(out.starts_with("send rail: this send goes out"), "{out}");
         // Only the soft clicks ever reached the child.
         let clicked: Vec<Value> = fake
             .got
@@ -1762,15 +1748,12 @@ mod tests {
         assert_eq!(
             clicks,
             vec![
-                ("park", "ax", "money:Pay", "full"),
                 ("deny", "ax", "money:Pay", "full"),
-                ("park", "ax", "send:Send", "full"),
                 ("deny", "ax", "send:Send", "full"),
                 ("allow", "ax", "", "full"),
                 ("park", "ax", "irreversible_os:Reset", "full"),
                 ("deny", "ax", "irreversible_os:Reset", "full"),
                 ("allow", "ax", "", "full"),
-                ("park", "ax", "send:Upload", "full"),
                 ("deny", "ax", "send:Upload", "full"),
             ]
         );
