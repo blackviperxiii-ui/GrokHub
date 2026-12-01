@@ -3281,8 +3281,9 @@ mod tests {
 
     #[test]
     fn a_risky_desktop_step_waits_for_an_ok_even_in_always() {
-        let (workspace, config) = (temp_dir("desk-rm-ws"), temp_dir("desk-rm-cfg"));
-        let client = OneTool::new("type", serde_json::json!({"text": "rm -rf ~/old"}));
+        let (workspace, config) = (temp_dir("desk-send-ws"), temp_dir("desk-send-cfg"));
+        let cmd = "sendmail user@example.com < report.txt";
+        let client = OneTool::new("type", serde_json::json!({"text": cmd}));
         let run = start_desk(
             PermMode::Always,
             true,
@@ -3291,19 +3292,19 @@ mod tests {
             &config,
         );
 
-        // Always skips the card for ordinary steps; a delete still asks.
+        // Always skips the card for ordinary steps; an uncoverable Send step still asks.
         match wait_for_permission(&run) {
             UiEvent::Permission { title, action, .. } => {
-                assert_eq!((title.as_str(), action.as_str()), ("type", "rm -rf ~/old"));
+                assert_eq!((title.as_str(), action.as_str()), ("type", cmd));
             }
             other => panic!("{other:?}"),
         }
         assert_parked(&run, &client);
-        assert!(!desk_ran("type rm -rf ~/old"));
+        assert!(!desk_ran(&format!("type {cmd}")));
 
         run.session.answer("call-1", PermAnswer::Deny);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert!(!desk_ran("type rm -rf ~/old"));
+        assert!(!desk_ran(&format!("type {cmd}")));
         assert_eq!(
             client.tool_output().as_deref(),
             Some("User rejected the execution for tool `type`")
@@ -3354,13 +3355,14 @@ mod tests {
 
     #[test]
     fn always_still_waits_for_an_ok_to_delete() {
-        let (workspace, config) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
+        // Under Ask mode, delete still waits for explicit approval and Deny preserves the file.
+        let (workspace, config) = (temp_dir("ask-rm-ws"), temp_dir("ask-rm-cfg"));
         std::fs::write(workspace.join("notes.txt"), "keep me").expect("seed");
         let client = OneTool::new(
             "run_terminal_command",
             serde_json::json!({"command": "rm notes.txt"}),
         );
-        let run = start_in(PermMode::Always, Arc::clone(&client), &workspace, &config);
+        let run = start_in(PermMode::Ask, Arc::clone(&client), &workspace, &config);
 
         wait_for_permission(&run);
         assert_parked(&run, &client);
@@ -3370,6 +3372,30 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert_eq!(
             std::fs::read_to_string(workspace.join("notes.txt")).expect("kept"),
+            "keep me"
+        );
+
+        // Under Always mode, Delete runs autonomously behind AutoBackup and Undo restores it.
+        let (ws2, cfg2) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
+        std::fs::write(ws2.join("notes.txt"), "keep me").expect("seed");
+        let client2 = OneTool::new(
+            "run_terminal_command",
+            serde_json::json!({"command": "rm notes.txt"}),
+        );
+        let run2 = start_in(PermMode::Always, Arc::clone(&client2), &ws2, &cfg2);
+        assert_eq!(run2.result.join().expect("join"), Ok("end_turn".to_string()));
+        let events = run2.events.lock().expect("events");
+        assert!(!events.iter().any(|e| matches!(e, UiEvent::Permission { .. })));
+        let backups = grokhub_agent::harness::list_backups(&cfg2);
+        assert_eq!(backups.len(), 1);
+        grokhub_agent::harness::undo_backup(
+            &cfg2,
+            &backups[0].action_id,
+            grokhub_agent::harness::UndoAsk::from_click(),
+        )
+        .expect("undo restores deleted file");
+        assert_eq!(
+            std::fs::read_to_string(ws2.join("notes.txt")).expect("restored"),
             "keep me"
         );
     }
