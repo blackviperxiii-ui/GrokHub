@@ -50,6 +50,12 @@ export interface Settings {
   dockPanels: boolean;
   /** The dock's pane layout, kept in shell.json. */
   dockLayout: DockLayout;
+  /** Settings → Account → unofficial Grok CLI proxy toggle (on by default). */
+  grokCliProxy?: boolean;
+  /** True while the unofficial Grok CLI proxy is auto-paused for 24h. */
+  grokCliProxyPaused?: boolean;
+  /** Billing team / blocked status line from returned xAI metadata only. */
+  billingNote?: string | null;
 }
 
 /** One pane of the dock (src-tauri/src/settings.rs `DockPane`). */
@@ -449,6 +455,10 @@ export function setNotifications(on: boolean): Promise<Settings> {
 
 export function setDockPanels(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_dock_panels", { on });
+}
+
+export function setGrokCliProxy(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_grok_cli_proxy", { on });
 }
 
 export function saveDockLayout(layout: DockLayout): Promise<Settings> {

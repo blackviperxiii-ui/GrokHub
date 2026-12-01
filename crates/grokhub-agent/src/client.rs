@@ -815,6 +815,17 @@ pub trait ModelClient {
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError>;
 
+    /// Which xAI credential meter this client carries, if known.
+    fn auth_kind(&self) -> Option<AuthKind> {
+        None
+    }
+
+    /// Signed-in OAuth bearer for isolated same-account routes (`grok_cli_proxy`).
+    /// Never logged or included in errors.
+    fn oauth_bearer(&self) -> Option<&str> {
+        None
+    }
+
     /// True when [`ModelClient::compact`] can reach xAI's compaction endpoint.
     fn compacts_server_side(&self) -> bool {
         false
@@ -1181,7 +1192,7 @@ const BATCH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BATCH_REPLY_CAP: u64 = 8 * 1024 * 1024;
 
 /// `http://127.0.0.1:<port>/…` or `http://localhost:<port>/…` only.
-fn loopback_http(url: &str) -> bool {
+pub(crate) fn loopback_http(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
@@ -1743,6 +1754,15 @@ impl std::fmt::Debug for XaiClient {
 }
 
 impl ModelClient for XaiClient {
+    fn auth_kind(&self) -> Option<AuthKind> {
+        Some(self.auth_kind)
+    }
+
+    fn oauth_bearer(&self) -> Option<&str> {
+        (self.auth_kind == AuthKind::OAuth && !self.bearer.trim().is_empty())
+            .then_some(self.bearer.as_str())
+    }
+
     fn stream(
         &self,
         req: &ResponsesRequest,
@@ -1942,7 +1962,7 @@ fn sleep_cancellable(total: Duration, cancel: &CancelToken) -> bool {
     !cancel.is_cancelled()
 }
 
-fn retry_after_header(resp: &grokhub_core::http::Response) -> Option<u64> {
+pub(crate) fn retry_after_header(resp: &grokhub_core::http::Response) -> Option<u64> {
     resp.header("retry-after")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
@@ -1988,13 +2008,15 @@ pub fn take_watermarked() -> bool {
     WATERMARKED.with(|s| s.replace(false))
 }
 
-fn read_error_parts(resp: grokhub_core::http::Response) -> crate::credit_guard::ParsedApiError {
+pub(crate) fn read_error_parts(
+    resp: grokhub_core::http::Response,
+) -> crate::credit_guard::ParsedApiError {
     let mut buf = String::new();
     let _ = resp.into_reader().take(4096).read_to_string(&mut buf);
     crate::credit_guard::parse_error_body(&buf)
 }
 
-fn classify_transport(msg: String) -> ClientError {
+pub(crate) fn classify_transport(msg: String) -> ClientError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
         if lower.contains("connect") || lower.contains("dns") {
@@ -2031,7 +2053,7 @@ const READ_POLL: Duration = Duration::from_millis(250);
 /// How long a stream may go quiet before it counts as stalled. High and
 /// xhigh effort can think in silence for minutes, so they get two and a half
 /// times the base (120 s becomes 300 s).
-fn idle_for(effort: Option<&str>, base: Duration) -> Duration {
+pub(crate) fn idle_for(effort: Option<&str>, base: Duration) -> Duration {
     match effort.map(str::trim) {
         Some("high" | "xhigh") => base.saturating_mul(5) / 2,
         _ => base,
@@ -2079,7 +2101,7 @@ fn pump(
     rx
 }
 
-fn read_sse(
+pub(crate) fn read_sse(
     reader: impl Read + Send + 'static,
     cancel: &CancelToken,
     idle: Duration,

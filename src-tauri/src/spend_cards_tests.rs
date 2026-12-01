@@ -137,3 +137,30 @@ fn account_says_only_recent_plan_refusal_never_supergrok_room_meter() {
     assert_eq!(plan_note(Some(NOW), Some(&room), later), None);
     assert_eq!(plan_note(None, None, NOW), None);
 }
+
+#[test]
+fn billing_note_only_shows_returned_team_or_blocked_fields() {
+    use grokhub_core::model_registry::quota::XaiQuota;
+
+    let empty = XaiQuota::default();
+    assert_eq!(billing_note_for(&empty, true, false), None);
+
+    let blocked = XaiQuota {
+        team_blocked: Some(true),
+        team_name: Some("Personal".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        billing_note_for(&blocked, true, false).as_deref(),
+        Some("API team: Personal (spending limit $0, blocked)")
+    );
+
+    let key_team = XaiQuota {
+        team_name: Some("Acme Dev".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        billing_note_for(&key_team, false, true).as_deref(),
+        Some("API key · team Acme Dev")
+    );
+}

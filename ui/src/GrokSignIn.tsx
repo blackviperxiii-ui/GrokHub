@@ -15,6 +15,11 @@ import { StatusLine, useNote } from "./ui";
 export const SIGN_IN_NOTE =
   "Use your Grok subscription instead of API credits. Your sign-in is kept in this device's keychain.";
 
+export const CLI_PROXY_NOTE =
+  "Unofficial: uses the Grok CLI's endpoint so your SuperGrok subscription pays. xAI may change or block this at any time, and it may not follow xAI's terms. The official API stays the default.";
+
+export const CLI_PROXY_PAUSED_NOTE = "Grok CLI route paused: xAI changed something";
+
 /** Who is signed in, in a few words. Missing account → a safe fallback (a
  * ready poll that omitted `signedIn` must not throw). */
 export function signedInAs(who: SignedIn | null | undefined): string {
@@ -64,12 +69,20 @@ function ranOut(deadline: number): boolean {
 export function GrokSignIn({
   signedIn,
   planNote,
+  billingNote,
+  grokCliProxy,
+  grokCliProxyPaused,
+  onToggleCliProxy,
   onChange,
   flow,
 }: {
   signedIn: SignedIn | null | undefined;
   /** The SuperGrok pool's room or the plan gate's refusal, under the account. */
   planNote?: string | null;
+  billingNote?: string | null;
+  grokCliProxy?: boolean;
+  grokCliProxyPaused?: boolean;
+  onToggleCliProxy?: (on: boolean) => void;
   onChange?: (settings: Settings) => void;
   flow?: SignInFlow;
 }) {
@@ -219,7 +232,22 @@ export function GrokSignIn({
       {signedIn ? (
         <>
           <p>Signed in as {signedInAs(signedIn)}.</p>
+          {billingNote ? <p className="home-muted">{billingNote}</p> : null}
           {planNote ? <p className="home-muted">{planNote}</p> : null}
+          {!flow ? (
+            <div className="cli-proxy-toggle">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={grokCliProxy ?? true}
+                  onChange={(e) => onToggleCliProxy?.(e.target.checked)}
+                />
+                Grok subscription (CLI proxy, unofficial)
+              </label>
+              <p className="note">{CLI_PROXY_NOTE}</p>
+              {grokCliProxyPaused ? <p className="home-muted">{CLI_PROXY_PAUSED_NOTE}</p> : null}
+            </div>
+          ) : null}
           <button type="button" className="quiet" onClick={() => void signOut()}>
             Sign out
           </button>
