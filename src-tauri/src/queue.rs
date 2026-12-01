@@ -707,6 +707,8 @@ mod tests {
                     status: "completed".into(),
                     owner: None,
                     state: TodoState::Done,
+                    how: None,
+                    source: None,
                 },
                 // The session is not running, so nothing works on it now.
                 Todo {
@@ -715,6 +717,8 @@ mod tests {
                     status: "in_progress".into(),
                     owner: None,
                     state: TodoState::Planned,
+                    how: None,
+                    source: None,
                 },
             ]
         );
