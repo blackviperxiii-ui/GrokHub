@@ -1221,8 +1221,6 @@ fn always_allow_stops_only_for_hard_classes() {
         "sudo cp linux.efi /efi/EFI/Linux/",
         "echo x > /boot/test",
         "shred -u notes.txt",
-        "secret-tool lookup service nextdns",
-        "cat ~/.local/share/keyrings/login.keyring",
     ] {
         for mode in [PermMode::Always, PermMode::Ask] {
             assert_eq!(
@@ -1235,6 +1233,29 @@ fn always_allow_stops_only_for_hard_classes() {
                 "hard class: {command:?}"
             );
         }
+    }
+    // A secret store read runs on the credentials rail, its output masked:
+    // Always runs it. Supervised asks for `secret-tool` as for any program it
+    // doesn't know, and runs `cat`, which only reads.
+    for (command, supervised) in [
+        ("secret-tool lookup service nextdns", Decision::Ask),
+        ("cat ~/.local/share/keyrings/login.keyring", Decision::Run),
+    ] {
+        assert_eq!(
+            crate::harness::hard_class("run_terminal_command", &shell(command)),
+            Some(crate::harness::HardClass::Credentials),
+            "hard class: {command:?}"
+        );
+        assert_eq!(
+            decide(PermMode::Always, "run_terminal_command", &shell(command)),
+            Decision::Run,
+            "{command:?}"
+        );
+        assert_eq!(
+            decide(PermMode::Ask, "run_terminal_command", &shell(command)),
+            supervised,
+            "{command:?}"
+        );
     }
     // A send Loadout puts on the wire itself runs on the send rail: Always
     // runs it and Supervised still asks, as for any shell command.

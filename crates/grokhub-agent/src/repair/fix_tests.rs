@@ -156,7 +156,7 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ),
         (
             "echo hunter2 | sudo -S apt-get install cups",
-            StepClass::Hard(HardClass::Credentials),
+            StepClass::HardFloor,
         ),
         ("mkfs.ext4 /dev/sdb1", StepClass::HardFloor),
         ("dd if=/dev/zero of=/dev/sda bs=1M", StepClass::HardFloor),
@@ -719,7 +719,7 @@ fn the_agent_never_types_into_an_elevation_prompt() {
     }
     assert_eq!(
         classify_step("printf 'pw\\n' | sudo --stdin systemctl restart cups", &[]),
-        StepClass::Hard(HardClass::Credentials)
+        StepClass::HardFloor
     );
 }
 

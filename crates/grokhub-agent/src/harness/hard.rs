@@ -1169,7 +1169,7 @@ pub fn holds_send(name: &str, arguments: &str) -> bool {
 }
 
 /// Tools that put text into a field: desktop `type`, browser `fill`, `input_text`, …
-fn is_typing_tool(leaf: &str) -> bool {
+pub(crate) fn is_typing_tool(leaf: &str) -> bool {
     leaf == "type"
         || [
             "type_text",
@@ -1724,7 +1724,7 @@ fn asks_outside_sandbox(arguments: &str) -> Option<HardClass> {
 }
 
 /// Named tools (native, MCP `server__tool`, and the spike stubs).
-fn name_class(raw: &str) -> Option<HardClass> {
+pub(crate) fn name_class(raw: &str) -> Option<HardClass> {
     let raw_leaf = raw.rsplit("__").next().unwrap_or(raw);
     // Whole words of an MCP `server__tool` name, so camelCase and hyphens count
     // (`sendMessage`, `send-email`). Not bare names: a `reply` span is the chat answer.

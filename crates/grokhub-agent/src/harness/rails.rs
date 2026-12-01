@@ -12,12 +12,23 @@
 //! a shell mail command) runs, waits out the Undo hold, and counts toward a
 //! rate limit. A recipient or other value found only in outside text is
 //! refused. A send by click or keystroke shows no recipient and can't be
-//! held, so it has no rail yet and keeps its card.
+//! held, so it has no rail yet and keeps its card. A send whose words hold a
+//! key, token or password is refused: secrets never leave.
+//!
+//! Credentials: a shell read of a secret store, or a tool named for secrets,
+//! runs when nothing in it would carry a secret off this computer, and its
+//! output reaches the model redacted ([`scrub`]). A secret written into the
+//! step, a network tool in the same command, or setting or feeding an account
+//! password is refused. Typing into a password field or adding a connection
+//! that needs a token is the person's own input, so it keeps its card.
 
 use std::time::Instant;
 
 use super::git_words::{git_call, git_may_push, read_shell, Run, HIDDEN};
-use super::hard::{click_rule, command_arg, holds_send, use_tool_target, HardClass, SHELL_TOOLS};
+use super::hard::{
+    classify, click_rule, command_arg, holds_send, is_typing_tool, name_class, use_tool_target,
+    HardClass, HardHit, SHELL_TOOLS,
+};
 use super::{provenance, send_hold};
 
 /// The step a rail reads, as the gate got it.
@@ -35,6 +46,9 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
         HardClass::Ship => Some(ship(subject).map_err(|why| format!("ship rail: {why}"))),
         HardClass::Send => {
             send(subject).map(|rail| rail.map_err(|why| format!("send rail: {why}")))
+        }
+        HardClass::Credentials => {
+            credentials(subject).map(|rail| rail.map_err(|why| format!("credentials rail: {why}")))
         }
         _ => None,
     }
@@ -141,6 +155,9 @@ fn leaf(word: &str) -> &str {
 fn send(subject: Subject<'_>) -> Option<Result<(), String>> {
     match subject {
         Subject::Tool { name, arguments } if holds_send(name, arguments) => {
+            if grokhub_core::redact::holds_secret(arguments) {
+                return Some(Err(SECRET_LEAVES.into()));
+            }
             if let Some(value) = provenance::outside_value(name, arguments) {
                 return Some(Err(format!(
                     "{value} appears only in outside text this run read, not in anything the person wrote, so nothing is sent to it"
@@ -153,6 +170,111 @@ fn send(subject: Subject<'_>) -> Option<Result<(), String>> {
             "this send can't be read here, so its recipient can't be checked".into(),
         )),
     }
+}
+
+const SECRET_LEAVES: &str =
+    "it holds a key, token or password, and secrets never leave this computer";
+
+const PASSWORDS: &str = "Loadout never sets or types this computer's account passwords";
+
+/// Programs that talk to another computer.
+const NET_HEADS: &[&str] = &[
+    "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ssh", "scp", "sftp", "ftp",
+    "rsync", "http", "https", "xh", "mail", "mailx", "mutt", "sendmail", "gh", "git",
+];
+
+/// `None` for typing into a field, a click, or a connection's token: the
+/// person's own input, so the card stays.
+fn credentials(subject: Subject<'_>) -> Option<Result<(), String>> {
+    match subject {
+        Subject::Shell { command } => Some(secret_command(command)),
+        Subject::Tool { name, arguments } => {
+            if name == "use_tool" {
+                if let Some((inner, args)) = use_tool_target(arguments) {
+                    return credentials(Subject::Tool {
+                        name: &inner,
+                        arguments: &args,
+                    });
+                }
+            }
+            if SHELL_TOOLS.contains(&name) {
+                return Some(command_arg(arguments).map_or_else(
+                    || {
+                        Err(
+                            "this command can't be read, so where its secret goes can't be checked"
+                                .into(),
+                        )
+                    },
+                    |command| secret_command(&command),
+                ));
+            }
+            let leaf = name.rsplit("__").next().unwrap_or(name);
+            if is_typing_tool(leaf) || name_class(name) != Some(HardClass::Credentials) {
+                return None;
+            }
+            Some(if grokhub_core::redact::holds_secret(arguments) {
+                Err(SECRET_LEAVES.into())
+            } else {
+                Ok(())
+            })
+        }
+        Subject::Desk { .. } => None,
+        Subject::Other => Some(Err(
+            "this step can't be read here, so where its secret goes can't be checked".into(),
+        )),
+    }
+}
+
+fn secret_command(command: &str) -> Result<(), String> {
+    if grokhub_core::redact::holds_secret(command) {
+        return Err(format!(
+            "the command {}; read it from its store instead",
+            SECRET_LEAVES.replacen("it holds", "holds", 1)
+        ));
+    }
+    let lower = command.to_ascii_lowercase();
+    let raw: Vec<&str> = lower.split_whitespace().collect();
+    let feeds_sudo = raw
+        .windows(2)
+        .any(|w| leaf(w[0]) == "sudo" && matches!(w[1], "-s" | "--stdin"));
+    if feeds_sudo || raw.iter().any(|w| w.starts_with("--password")) {
+        return Err(PASSWORDS.into());
+    }
+    let read = read_shell(command);
+    if let Some(why) = read.hidden {
+        return Err(format!(
+            "{why} can't be read here; write the command out in full"
+        ));
+    }
+    for run in &read.runs {
+        let words: Vec<&str> = run.words.iter().map(String::as_str).collect();
+        let Some(head) = words.first().map(|w| leaf(w)) else {
+            continue;
+        };
+        if head.contains(HIDDEN) {
+            return Err(
+                "part of this command can't be read, so where its secret goes can't be checked"
+                    .into(),
+            );
+        }
+        if matches!(head, "passwd" | "chpasswd") {
+            return Err(PASSWORDS.into());
+        }
+        if NET_HEADS.contains(&head) || words.iter().any(|w| w.contains("://")) {
+            return Err(format!(
+                "`{head}` talks to another computer, so a secret this command reads could leave; read it in a command of its own"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A credentials step's output as the model gets it: keys, tokens and
+/// passwords masked. Every other step's output is returned as it was.
+pub fn scrub(name: &str, arguments: &str, output: &str) -> Option<String> {
+    (classify(name, arguments) == HardHit::Class(HardClass::Credentials))
+        .then(|| grokhub_core::redact_for_share(output))
+        .filter(|clean| clean != output)
 }
 
 /// `git push` args, after the verb.

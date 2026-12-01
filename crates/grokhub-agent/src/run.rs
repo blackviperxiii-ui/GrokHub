@@ -4085,13 +4085,16 @@ fn note_tool(
             on_event,
         ))
     };
-    let (output, usage) = match dispatched {
+    let (mut output, usage) = match dispatched {
         Ok(done) => done,
         Err(output) => {
             emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
             return (output, Usage::default());
         }
     };
+    if let Some(clean) = crate::harness::scrub(&call.name, &call.arguments, &output.text) {
+        output.text = clean;
+    }
     let (mut output, usage) = finish_tool_output(
         input,
         call,
