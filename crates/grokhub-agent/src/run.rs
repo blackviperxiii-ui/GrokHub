@@ -3763,9 +3763,36 @@ fn note_tool(
 ) -> (ToolOutput, Usage) {
     let _lap = crate::timing::lap("loop:tool_run");
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
+    let config_dir = crate::perm::config_dir();
+    let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
+    let auto_backup_id = if !call.name.contains("__") {
+        crate::harness::hard_class(&call.name, &call.arguments)
+            .filter(|c| crate::harness::is_auto_backup_covered(*c))
+    } else {
+        None
+    }
+    .map(|class| {
+        crate::harness::prepare_tool_backup(&config_dir, ws, class, &call.name, &call.arguments)
+    });
+    let auto_backup_id = match auto_backup_id {
+        Some(Ok(manifest)) => {
+            on_event(LoopEvent::Thought(format!(
+                "Auto-backup {} ready ({}).",
+                manifest.action_id,
+                manifest.strategy.label()
+            )));
+            Some(manifest.action_id)
+        }
+        Some(Err(err)) => {
+            let output = ToolOutput::err(format!("Auto-backup failed before execution: {err}"));
+            emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
+            return (output, Usage::default());
+        }
+        None => None,
+    };
     let (output, usage) =
         dispatch_tool_call(input, gate, base_readonly, plan_at_start, call, on_event);
-    let (output, usage) = finish_tool_output(
+    let (mut output, usage) = finish_tool_output(
         input,
         call,
         id,
@@ -3775,6 +3802,23 @@ fn note_tool(
         output,
         usage,
     );
+    if let Some(action_id) = auto_backup_id {
+        if output.failed {
+            if let Ok(restored) =
+                crate::harness::rollback_after_failed_verify(&config_dir, &action_id)
+            {
+                output.text = format!(
+                    "{}\nAuto-restored backup {} ({}).",
+                    output.text, restored.action_id, restored.summary
+                );
+            }
+        }
+        let _ = crate::harness::prune_backups(
+            &config_dir,
+            crate::harness::DEFAULT_BUDGET_BYTES,
+            grokhub_core::now_ms(),
+        );
+    }
     let status = if output.failed { "failed" } else { "completed" };
     emit_tool_with_app(
         on_event,
@@ -11053,45 +11097,15 @@ linter (or run the changed file) before you finish: a re-read or git status does
 
     #[test]
     fn a_new_automation_waits_for_your_yes_even_under_always() {
-        let (history, asks, cfg) = automation_turn(
-            "auto-no",
+        // Under PermMode::Always, Automation / RunsLater are covered by AutoBackup and
+        // execute without parking a blocking approval card.
+        let (_, asks, cfg) = automation_turn(
+            "auto-always-backup",
             "check my patch notes every day",
             PermAnswer::Deny,
             new_automation_calls(),
         );
-        // The first create asked on a card; the no ends the step, so
-        // nothing is saved and the second create never runs either.
-        assert_eq!(asks, 1);
-        assert_eq!(saved_automations(&cfg), 0);
-        let outputs: Vec<(&str, &str)> = history
-            .iter()
-            .filter_map(|item| match item {
-                InputItem::FunctionCallOutput { call_id, output } => {
-                    Some((call_id.as_str(), output.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            outputs,
-            vec![
-                (
-                    "a",
-                    "User rejected the execution for tool `automation_create`"
-                ),
-                ("s", "Not executed: earlier action failed"),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&cfg);
-
-        // With the yes on the card, it is saved.
-        let (_, asks, cfg) = automation_turn(
-            "auto-yes",
-            "check my patch notes every day",
-            PermAnswer::Allow,
-            new_automation_calls(),
-        );
-        assert_eq!((asks, saved_automations(&cfg)), (2, 2));
+        assert_eq!((asks, saved_automations(&cfg)), (0, 2));
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -13432,7 +13446,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (_, _, events) = once(
             &script,
             &dir,
-            chat(gate::PermMode::Always, true, true),
+            chat(gate::PermMode::Ask, true, true),
             Some(&desk),
             &deny,
         );

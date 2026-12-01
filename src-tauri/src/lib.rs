@@ -14,6 +14,7 @@ pub mod auto_fixes;
 pub mod auto_setup;
 pub mod automations;
 pub mod background;
+pub mod backups;
 pub mod bg_runs;
 pub mod bot_screen;
 #[cfg(test)]
@@ -10341,6 +10342,8 @@ pub fn run() {
             revoke_routine,
             #[cfg(desktop)]
             undo_routine,
+            backups::list_action_backups,
+            backups::undo_action_backup,
             #[cfg(desktop)]
             run_routine_now,
             #[cfg(desktop)]

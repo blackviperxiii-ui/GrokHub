@@ -2517,32 +2517,26 @@ fn a_hard_card_names_the_control_a_click_lands_on_and_the_command_typed() {
         .collect();
     assert_eq!(
         cards,
-        vec![
-            (
-                "click".to_string(),
-                "send".to_string(),
-                "Loadout wants to click Send in Mail".to_string()
-            ),
-            (
-                "type".to_string(),
-                "delete".to_string(),
-                "rm -rf ~/Documents".to_string()
-            ),
-        ]
+        vec![(
+            "click".to_string(),
+            "send".to_string(),
+            "Loadout wants to click Send in Mail".to_string()
+        )]
     );
     assert_eq!(
         out.reply,
-        format!("All set.\n\n{WAITING_ON_YOU}\u{201c}Loadout wants to click Send in Mail\u{201d}; \u{201c}rm -rf ~/Documents\u{201d}. Approve their cards and I'll run it once and go on.")
+        format!("All set.\n\n{WAITING_ON_YOU}\u{201c}Loadout wants to click Send in Mail\u{201d}. Approve its card and I'll run it once and go on.")
     );
-    // The spans keep the redacted args only: no typed text, no hint.
+    // The spans keep the redacted args only: no hint.
     let parked: Vec<String> = r
         .spans()
         .into_iter()
         .filter(|s| s.decision == "park")
         .map(|s| s.args_redacted)
         .collect();
-    assert_eq!(parked, vec![r#"{"x":900,"y":40}"#, r#"{"chars":19}"#]);
-    assert_eq!(r.desk.total(), r.desk.count("screenshot"), "nothing ran");
+    assert_eq!(parked, vec![r#"{"x":900,"y":40}"#]);
+    // The Send click did not run, while AutoBackup let the reversible typing run.
+    assert!(r.desk.count("click") == 0);
 }
 
 #[test]

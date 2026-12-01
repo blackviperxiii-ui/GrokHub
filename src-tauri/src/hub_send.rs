@@ -196,7 +196,7 @@ pub fn check(config_dir: &Path, share: &HubShare, send: HubSend) -> Result<Effec
         ledger: &ledger,
     };
     match hx::decide(step) {
-        hx::GateOutcome::Allow => Ok(Effect::Notice {
+        hx::GateOutcome::Allow | hx::GateOutcome::AutoBackup { .. } => Ok(Effect::Notice {
             text: send_now(config_dir, share, &hub, &send, peer.as_ref(), Basis::Grant)?,
         }),
         hx::GateOutcome::Park { hard: Some(_), .. } => Ok(match peer {
@@ -264,7 +264,7 @@ fn send_now(
 fn log(config_dir: &Path, req: &hx::EgressReq<'_>, basis: Basis) -> Result<(), String> {
     match basis {
         Basis::Grant => match hx::guard_egress(config_dir, req) {
-            hx::GateOutcome::Allow => Ok(()),
+            hx::GateOutcome::Allow | hx::GateOutcome::AutoBackup { .. } => Ok(()),
             hx::GateOutcome::Park { reason, .. } | hx::GateOutcome::Refuse { reason } => {
                 Err(format!("Nothing was sent: {reason}"))
             }

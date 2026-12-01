@@ -823,27 +823,18 @@ fn a_card_names_the_control_or_the_typed_command() {
         .collect();
     assert_eq!(
         cards,
-        vec![
-            (
-                "click".to_string(),
-                "send".to_string(),
-                "Loadout wants to click Send in Mail".to_string()
-            ),
-            (
-                "type".to_string(),
-                "delete".to_string(),
-                "rm -rf ~/Documents".to_string()
-            ),
-        ]
+        vec![(
+            "click".to_string(),
+            "send".to_string(),
+            "Loadout wants to click Send in Mail".to_string()
+        )]
     );
     assert_eq!(
         seen.lock().expect("said").concat(),
-        "All set.\n\nWaiting on you: \u{201c}Loadout wants to click Send in Mail\u{201d}; \u{201c}rm -rf ~/Documents\u{201d}. Approve their cards and I'll run it once and go on."
+        "All set.\n\nWaiting on you: \u{201c}Loadout wants to click Send in Mail\u{201d}. Approve its card and I'll run it once and go on."
     );
     assert!(
-        !desk_calls()
-            .iter()
-            .any(|c| c.starts_with("click") || c.starts_with("type")),
+        !desk_calls().iter().any(|c| c.starts_with("click")),
         "{:?}",
         desk_calls()
     );

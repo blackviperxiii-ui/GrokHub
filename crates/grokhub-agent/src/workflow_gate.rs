@@ -168,6 +168,12 @@ pub fn human_proof(outcome: &GateOutcome) -> Option<Proof> {
             "you said yes",
             "you",
         )),
+        GateOutcome::AutoBackup { reason, .. } => Some(Proof::new(
+            GateKind::Human,
+            Verdict::Pass,
+            reason,
+            "auto-backup",
+        )),
         GateOutcome::Refuse { reason } => {
             Some(Proof::new(GateKind::Human, Verdict::Fail, reason, "you"))
         }

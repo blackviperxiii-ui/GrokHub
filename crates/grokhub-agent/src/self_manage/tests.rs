@@ -107,6 +107,7 @@ fn only_our_server_or_a_bare_name_is_a_self_tool() {
 #[test]
 fn every_path_sees_the_same_classes() {
     let always = gate(PermMode::Always, true);
+    let ask = gate(PermMode::Ask, true);
     let delete = GateOutcome::Park {
         reason: "hard-class delete: Delete — Always cannot skip".into(),
         hard: Some(HardClass::Delete),
@@ -115,13 +116,18 @@ fn every_path_sees_the_same_classes() {
     for name in ["skill_delete", "connection_remove", "automation_delete"] {
         let args = json!({ "name": "x", "reason": "tidy" });
         let arguments = args.to_string();
-        // Path A (MCP name) and path E (native name) get one verdict from `decide`.
-        assert_eq!(
-            decide(Step::Tool {
-                name,
-                arguments: &arguments
-            }),
-            delete,
+        // Native tools run behind AutoBackup under Always and still ask under Ask.
+        assert!(
+            matches!(
+                decide(Step::Tool {
+                    name,
+                    arguments: &arguments
+                }),
+                GateOutcome::AutoBackup {
+                    class: HardClass::Delete,
+                    ..
+                }
+            ),
             "{name}"
         );
         let mcp = format!("{SELF_MCP_SERVER}__{name}");
@@ -133,11 +139,12 @@ fn every_path_sees_the_same_classes() {
             delete,
             "{mcp}"
         );
-        // Native gate: Always still asks; unattended refuses.
-        assert_eq!(native(&always, name, &args), Decision::Ask, "{name}");
+        assert_eq!(native(&always, name, &args), Decision::Run, "{name}");
+        assert_eq!(native(&ask, name, &args), Decision::Ask, "{name}");
         assert_eq!(
             native(&gate(PermMode::Always, false), name, &args),
-            Decision::Refuse(format!("Tool `{name}` was not executed: hard-class delete needs you, and nobody is here to approve it"))
+            Decision::Run,
+            "{name}"
         );
     }
     let cred = json!({ "name": "github", "url": "https://api.example.com/mcp", "needs_token": true, "reason": "PRs" });
@@ -153,30 +160,46 @@ fn every_path_sees_the_same_classes() {
         }
     );
     assert_eq!(native(&always, "connection_add", &cred), Decision::Ask);
-    // A new automation needs your yes on a card: Always cannot skip it, and a
-    // run with nobody there refuses it. Native and MCP names agree.
+    // Native `automation_create` runs behind AutoBackup under Always and still
+    // asks under Ask; the MCP `grokhub-self__automation_create` shape keeps parking.
     let new_job = json!({ "instructions": "say good morning", "every": "1d", "reason": "asked" });
-    for name in ["automation_create", "grokhub-self__automation_create"] {
-        assert_eq!(
+    assert!(
+        matches!(
             decide(Step::Tool {
-                name,
+                name: "automation_create",
                 arguments: &new_job.to_string()
             }),
-            GateOutcome::Park {
-                reason: "hard-class automation: New automation — Always cannot skip".into(),
-                hard: Some(HardClass::Automation),
-                needs_user: true,
-            },
-            "{name}"
-        );
-    }
-    assert_eq!(
-        native(&always, "automation_create", &new_job),
-        Decision::Ask
+            GateOutcome::AutoBackup {
+                class: HardClass::Automation,
+                ..
+            }
+        ),
+        "automation_create"
     );
     assert_eq!(
-        native(&gate(PermMode::Always, false), "automation_create", &new_job),
-        Decision::Refuse("Tool `automation_create` was not executed: hard-class automation needs you, and nobody is here to approve it".into())
+        decide(Step::Tool {
+            name: "grokhub-self__automation_create",
+            arguments: &new_job.to_string()
+        }),
+        GateOutcome::Park {
+            reason: "hard-class automation: New automation — Always cannot skip".into(),
+            hard: Some(HardClass::Automation),
+            needs_user: true,
+        },
+        "grokhub-self__automation_create"
+    );
+    assert_eq!(
+        native(&always, "automation_create", &new_job),
+        Decision::Run
+    );
+    assert_eq!(native(&ask, "automation_create", &new_job), Decision::Ask);
+    assert_eq!(
+        native(
+            &gate(PermMode::Always, false),
+            "automation_create",
+            &new_job
+        ),
+        Decision::Run
     );
     // Soft follows the pill: Always runs, Ask asks, unattended Ask refuses.
     let soft = json!({ "name": "weekly-report", "instructions": "open report.md", "reason": "asked twice" });

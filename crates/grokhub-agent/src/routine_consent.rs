@@ -297,6 +297,7 @@ impl Approve for Consented {
                 arguments,
             }),
             crate::harness::GateOutcome::Park { hard: Some(_), .. }
+                | crate::harness::GateOutcome::AutoBackup { .. }
         )
     }
 }

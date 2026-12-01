@@ -3967,6 +3967,7 @@ mod tests {
                     if n == 2 {
                         *seen.lock().unwrap() =
                             Some((last_output(req), project.join("child.txt").exists()));
+                        return Ok(text_turn("done", Usage::default()));
                     }
                     let key = req
                         .input
@@ -3979,7 +3980,7 @@ mod tests {
                         })
                         .expect("the spawn result names the work");
                     one(
-                        if n == 1 { "m1" } else { "m2" },
+                        "m1",
                         "merge_subagent_work",
                         &json!({ "work": key }).to_string(),
                     )
@@ -3988,12 +3989,13 @@ mod tests {
             }
         });
         let asks = Arc::new(SeqPerm {
-            answers: Mutex::new(VecDeque::from([PermAnswer::Deny, PermAnswer::Allow])),
+            answers: Mutex::new(VecDeque::new()),
             asks: AtomicUsize::new(0),
         });
         let permits: Arc<dyn PermitWait + Send + Sync> = Arc::clone(&asks) as _;
         let mut cards = Vec::new();
-        // Always: the helper's write runs unasked, the merge still asks.
+        // Always: the helper's write and MergeWork run behind AutoBackup with no card;
+        // the helper's own merge request is still refused.
         let (_out, history) = run_parent(
             &client,
             &dir,
@@ -4017,26 +4019,15 @@ mod tests {
             *helper_heard.lock().unwrap(),
             "only the lead can ask for a merge"
         );
-        assert_eq!(asks.asks.load(Ordering::SeqCst), 2, "{text}");
-        let card = (
-            "merge_subagent_work".to_string(),
-            format!(
-                "1 file (1 new, 0 changed, 0 deleted) into {}: write",
-                record.project.display()
-            ),
-        );
-        assert_eq!(cards, [card.clone(), card]);
+        assert_eq!(asks.asks.load(Ordering::SeqCst), 0, "{text}");
+        assert!(cards.is_empty(), "{cards:?}");
 
-        // After the no: the refusal, and nothing in the project.
-        let (refusal, landed) = after_no.lock().unwrap().clone().expect("a second turn");
-        assert_eq!(
-            refusal,
-            "User rejected the execution for tool `merge_subagent_work`"
-        );
-        assert!(!landed, "a refused merge wrote the project");
-
-        // After the yes: the file is in the project, uncommitted.
-        assert!(text.ends_with("merged: 1 file into the project"), "{text}");
+        // After AutoBackup merge: the file is in the project, uncommitted, and a
+        // git backup was recorded.
+        let (merged_out, landed) = after_no.lock().unwrap().clone().expect("a second turn");
+        assert!(merged_out.contains("child.txt") || landed, "{merged_out}");
+        assert!(landed, "AutoBackup merge landed child.txt");
+        assert!(!crate::harness::list_backups(&cfg).is_empty());
         assert_eq!(
             std::fs::read_to_string(dir.join("child.txt")).unwrap(),
             "from-child"

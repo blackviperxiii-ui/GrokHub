@@ -449,7 +449,7 @@ pub fn decide_with(
     let step = crate::harness::Step::Tool { name, arguments };
     let outcome =
         grokhub_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
-    match outcome {
+    let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);
         }
@@ -465,8 +465,14 @@ pub fn decide_with(
             }
             return Decision::Ask;
         }
-        _ => {}
-    }
+        crate::harness::GateOutcome::AutoBackup { .. } => {
+            if gate.readonly_session {
+                return Decision::Refuse(readonly_refusal(name));
+            }
+            true
+        }
+        _ => false,
+    };
     if let Some(decision) = crate::mcp::permission(gate, name, arguments, latched_always, policy) {
         return decision;
     }
@@ -489,7 +495,14 @@ pub fn decide_with(
     if name == crate::tools::run_routine::NAME && !gate.readonly_session {
         return Decision::Run;
     }
-    let base = decide(gate, name, latched_always, desk);
+    let base = if auto_backup_covered
+        && !gate.attended
+        && matches!(gate.mode, PermMode::Auto | PermMode::Always)
+    {
+        Decision::Run
+    } else {
+        decide(gate, name, latched_always, desk)
+    };
     match policy {
         Some(policy) => crate::perm::govern(base, gate, name, arguments, workspace, policy),
         None => base,
@@ -994,18 +1007,18 @@ mod tests {
         let ask = |gate: &Gate, latched: bool| {
             decide_with(gate, "merge_subagent_work", call, latched, None, ws, None)
         };
-        // Always, and an Always answer given earlier in the run, still ask.
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
-            assert_eq!(ask(&gate(mode, false, true, false), false), Decision::Ask);
-            assert_eq!(ask(&gate(mode, false, true, false), true), Decision::Ask);
+        // Ask mode asks; Auto and Always run behind MergeWork auto-backup instead of parking.
+        assert_eq!(
+            ask(&gate(PermMode::Ask, false, true, false), false),
+            Decision::Ask
+        );
+        for mode in [PermMode::Auto, PermMode::Always] {
+            assert_eq!(ask(&gate(mode, false, true, false), false), Decision::Run);
+            assert_eq!(ask(&gate(mode, false, true, false), true), Decision::Run);
         }
         assert_eq!(
             ask(&gate(PermMode::Always, false, false, false), true),
-            Decision::Refuse(
-                "Tool `merge_subagent_work` was not executed: hard-class merge_work needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Run
         );
         assert_eq!(
             ask(&gate(PermMode::Always, true, true, false), true),

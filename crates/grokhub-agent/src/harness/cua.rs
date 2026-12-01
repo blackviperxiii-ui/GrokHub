@@ -853,6 +853,20 @@ impl<C: CuaChild> CuaProxy<C> {
             args: &desk,
         }) {
             GateOutcome::Allow => {}
+            GateOutcome::AutoBackup { class, .. } => {
+                if let Err(err) = crate::harness::prepare_tool_backup(
+                    dir,
+                    None,
+                    class,
+                    &desk_tool,
+                    &desk.to_string(),
+                ) {
+                    return refuse(
+                        &format!("Auto-backup failed before execution: {err}"),
+                        Some((class, false)),
+                    );
+                }
+            }
             GateOutcome::Refuse { reason } => return refuse(&reason, None),
             GateOutcome::Park { reason, hard, .. } => {
                 let class = hard.unwrap_or(HardClass::IrreversibleOs);
