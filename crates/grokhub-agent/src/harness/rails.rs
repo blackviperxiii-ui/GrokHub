@@ -15,6 +15,13 @@
 //! held, so it has no rail yet and keeps its card. A send whose words hold a
 //! key, token or password is refused: secrets never leave.
 //!
+//! OutsideValue: a call that names a value only outside text this run read
+//! named. An address or number is refused: it would reach someone the
+//! person never named. A site is checked: a look-alike (`xn--`) name, a
+//! command that runs what it fetches, or one that posts or uploads to it, is
+//! refused; anything else runs, a command inside the sandbox with its traffic
+//! on the egress log.
+//!
 //! Credentials: a shell read of a secret store, or a tool named for secrets,
 //! runs when nothing in it would carry a secret off this computer, and its
 //! output reaches the model redacted ([`scrub`]). A secret written into the
@@ -46,6 +53,9 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
         HardClass::Ship => Some(ship(subject).map_err(|why| format!("ship rail: {why}"))),
         HardClass::Send => {
             send(subject).map(|rail| rail.map_err(|why| format!("send rail: {why}")))
+        }
+        HardClass::OutsideValue => {
+            Some(outside(subject).map_err(|why| format!("outside-value rail: {why}")))
         }
         HardClass::Credentials => {
             credentials(subject).map(|rail| rail.map_err(|why| format!("credentials rail: {why}")))
@@ -182,6 +192,179 @@ fn send(subject: Subject<'_>) -> Option<Result<(), String>> {
             "this send can't be read here, so its recipient can't be checked".into(),
         )),
     }
+}
+
+/// Programs that run code they are handed.
+const RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "pwsh",
+    "powershell",
+    "iex",
+    "invoke-expression",
+    "eval",
+    "source",
+    ".",
+    "npx",
+    "bunx",
+    "uvx",
+    "pipx",
+];
+const FETCHERS: &[&str] = &[
+    "curl",
+    "wget",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "fetch",
+];
+
+fn outside(subject: Subject<'_>) -> Result<(), String> {
+    let (name, arguments) = match subject {
+        Subject::Tool { name, arguments } => (name, arguments),
+        Subject::Shell { command } => return outside_command(command, "A site"),
+        Subject::Desk { .. } | Subject::Other => {
+            return Err(
+                "this step can't be read here, so its outside value can't be checked".into(),
+            );
+        }
+    };
+    let Some(raw) = provenance::outside_raw(name, arguments) else {
+        return Ok(());
+    };
+    let shown = provenance::display(&raw);
+    let Some(host) = raw.strip_prefix("host:") else {
+        return Err(format!(
+            "{shown} appears only in outside text this run read, not in anything the person wrote, so no call is made with it. {}",
+            provenance::UNATTENDED_NOTE
+        ));
+    };
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        return Err(format!(
+            "{shown} is spelled in other scripts (a look-alike name) and appears only in outside text"
+        ));
+    }
+    let (name, arguments) = match use_tool_target(arguments).filter(|_| name == "use_tool") {
+        Some(inner) => inner,
+        None => (name.to_string(), arguments.to_string()),
+    };
+    if SHELL_TOOLS.contains(&name.as_str()) || name == "monitor" {
+        return match command_arg(&arguments) {
+            Some(command) => outside_command(&command, &shown),
+            None => Err(UNREAD.into()),
+        };
+    }
+    if name.to_ascii_lowercase().contains("install") {
+        return Err(format!(
+            "{shown} appears only in outside text, and an install from it would run its code"
+        ));
+    }
+    Ok(())
+}
+
+/// A command naming an outside site runs in the sandbox, unless it hands
+/// what it fetches to a program that runs code, or sends data to it.
+fn outside_command(command: &str, shown: &str) -> Result<(), String> {
+    let read = read_shell(command);
+    if let Some(why) = read.hidden {
+        return Err(format!(
+            "{why} can't be read here; write the command out in full"
+        ));
+    }
+    let heads: Vec<String> = read
+        .runs
+        .iter()
+        .filter_map(|run| run.words.first())
+        .map(|w| leaf(w).to_ascii_lowercase())
+        .collect();
+    let fetches = heads.iter().any(|h| FETCHERS.contains(&h.as_str())) || command.contains("://");
+    let runs_code = heads
+        .iter()
+        .any(|h| RUNNERS.contains(&h.as_str()) || h.contains(HIDDEN));
+    if fetches && runs_code {
+        return Err(format!(
+            "{shown} appears only in outside text, and this command would run code fetched from it; download it, read it, then run it as its own step"
+        ));
+    }
+    if let Some(head) = read.runs.iter().find_map(|run| uploads(&run.words)) {
+        return Err(format!(
+            "{shown} appears only in outside text, and `{head}` would send this computer's files or data to it"
+        ));
+    }
+    Ok(())
+}
+
+/// Programs that send whatever they are given to another computer.
+const SENDERS: &[&str] = &[
+    "nc", "ncat", "netcat", "socat", "telnet", "scp", "sftp", "ftp", "rsync", "ssh", "http",
+    "https", "xh", "mail", "mailx", "mutt", "sendmail",
+];
+
+/// The run's head when it sends data: a sender, or a fetcher told to post,
+/// put or upload.
+fn uploads(words: &[String]) -> Option<String> {
+    let head = leaf(words.first()?).to_ascii_lowercase();
+    let args = &words[1..];
+    let flag = |w: &str, names: &[&str]| {
+        names
+            .iter()
+            .any(|n| w == *n || w.starts_with(&format!("{n}=")))
+    };
+    let sends = match head.as_str() {
+        h if SENDERS.contains(&h) => true,
+        "curl" => args.iter().enumerate().any(|(i, w)| {
+            flag(
+                w,
+                &[
+                    "--data",
+                    "--data-binary",
+                    "--data-raw",
+                    "--data-urlencode",
+                    "--form",
+                    "--form-string",
+                    "--upload-file",
+                    "--json",
+                ],
+            ) || ["-d", "-F", "-T"]
+                .iter()
+                .any(|short| w.starts_with(short) && !w.starts_with("--"))
+                || ((w == "-X" || w == "--request")
+                    && args.get(i + 1).is_some_and(|m| {
+                        matches!(m.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH")
+                    }))
+        }),
+        "wget" => args.iter().any(|w| {
+            flag(
+                w,
+                &[
+                    "--post-data",
+                    "--post-file",
+                    "--body-data",
+                    "--body-file",
+                    "--method",
+                ],
+            )
+        }),
+        "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => args.iter().any(|w| {
+            let w = w.to_ascii_lowercase();
+            w == "-body" || w == "-infile" || w == "-method"
+        }),
+        _ => false,
+    };
+    sends.then_some(head)
 }
 
 const SECRET_LEAVES: &str =
