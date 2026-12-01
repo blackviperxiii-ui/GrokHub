@@ -2535,8 +2535,9 @@ fn a_hard_card_names_the_control_a_click_lands_on_and_the_command_typed() {
         .map(|s| s.args_redacted)
         .collect();
     assert_eq!(parked, vec![r#"{"x":900,"y":40}"#]);
-    // The Send click did not run, while AutoBackup let the reversible typing run.
+    // The Send click parked first; nothing ran while Waiting.
     assert!(r.desk.count("click") == 0);
+    assert_eq!(r.desk.count("type"), 0);
 }
 
 #[test]

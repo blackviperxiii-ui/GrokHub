@@ -1649,15 +1649,10 @@ mod tests {
 
     #[test]
     fn covered_hard_class_returns_auto_backup_without_parking() {
-        let rm = serde_json::json!({ "text": "rm -f scratch.txt" });
         let outcomes = [
             decide(Step::Tool {
                 name: "run_terminal_command",
                 arguments: r#"{"command":"rm -f scratch.txt"}"#,
-            }),
-            decide(Step::Desk {
-                tool: "type",
-                args: &rm,
             }),
             decide(Step::Tool {
                 name: "merge_subagent_work",
@@ -1676,6 +1671,19 @@ mod tests {
             assert!(out.is_allow());
             assert!(!out.needs_user());
         }
+        // Desktop typing of a delete has no local backup target → Park.
+        let typed = serde_json::json!({ "text": "rm -f scratch.txt" });
+        assert!(matches!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &typed,
+            }),
+            GateOutcome::Park {
+                hard: Some(HardClass::Delete),
+                needs_user: true,
+                ..
+            }
+        ));
     }
 
     #[test]
