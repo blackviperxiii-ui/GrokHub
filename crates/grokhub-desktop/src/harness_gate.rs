@@ -83,13 +83,9 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
                                     };
                                 }
                                 Err(err) => {
-                                    let _ = hx::rollback_after_failed_verify(
-                                        dir,
-                                        &manifest.action_id,
-                                    );
-                                    Some(format!(
-                                        "Auto-backup delete failed after snapshot: {err}"
-                                    ))
+                                    let _ =
+                                        hx::rollback_after_failed_verify(dir, &manifest.action_id);
+                                    Some(format!("Auto-backup delete failed after snapshot: {err}"))
                                 }
                             }
                         }

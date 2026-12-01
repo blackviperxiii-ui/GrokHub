@@ -3787,10 +3787,8 @@ fn note_tool(
             if crate::harness::is_typed_delete_tool(&call.name)
                 && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
             {
-                match crate::harness::execute_file_snapshot_delete(
-                    &config_dir,
-                    &manifest.action_id,
-                ) {
+                match crate::harness::execute_file_snapshot_delete(&config_dir, &manifest.action_id)
+                {
                     Ok(msg) => {
                         on_event(LoopEvent::Thought(format!(
                             "Auto-backup {} applied ({})",
@@ -3822,9 +3820,7 @@ fn note_tool(
                         let output = ToolOutput::err(format!(
                             "Auto-backup delete failed after snapshot: {err}"
                         ));
-                        emit_tool_with_app(
-                            on_event, id, call, "failed", &output.text, None, None,
-                        );
+                        emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
                         return (output, Usage::default());
                     }
                 }

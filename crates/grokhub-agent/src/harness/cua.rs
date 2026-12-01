@@ -869,12 +869,11 @@ impl<C: CuaChild> CuaProxy<C> {
                     }
                     Ok(manifest)
                         if crate::harness::is_typed_delete_tool(&desk_tool)
-                            && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot =>
+                            && manifest.strategy
+                                == crate::harness::BackupStrategy::FileSnapshot =>
                     {
-                        match crate::harness::execute_file_snapshot_delete(
-                            dir,
-                            &manifest.action_id,
-                        ) {
+                        match crate::harness::execute_file_snapshot_delete(dir, &manifest.action_id)
+                        {
                             Ok(msg) => {
                                 let call = DeskCall {
                                     tool: &desk_tool,

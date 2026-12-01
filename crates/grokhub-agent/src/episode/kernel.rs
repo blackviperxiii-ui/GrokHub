@@ -1219,9 +1219,8 @@ impl Run<'_, '_> {
                                         &config_dir,
                                         &manifest.action_id,
                                     );
-                                    let reason = format!(
-                                        "Auto-backup delete failed after snapshot: {err}"
-                                    );
+                                    let reason =
+                                        format!("Auto-backup delete failed after snapshot: {err}");
                                     emit(on_event, call, "failed", &reason, None);
                                     self.record(
                                         &shape("deny", None, reason),

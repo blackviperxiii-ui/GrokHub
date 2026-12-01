@@ -505,9 +505,9 @@ fn snapshot_paths_at(
                 }
                 // Keep the requested directory itself so typed-delete execute
                 // (and Undo) can remove/restore the folder, not only its leaves.
-                let root_recorded = dir_items.iter().any(|e| {
-                    e.is_dir && Path::new(&e.original_path) == path.as_path()
-                });
+                let root_recorded = dir_items
+                    .iter()
+                    .any(|e| e.is_dir && Path::new(&e.original_path) == path.as_path());
                 if !root_recorded {
                     entries.push(BackedUpPath {
                         original_path: path.to_string_lossy().to_string(),
@@ -1331,10 +1331,7 @@ pub fn is_typed_delete_tool(tool: &str) -> bool {
 /// targets from disk and verify they are gone. Used when AutoBackup covers a
 /// typed shell delete (`type` of `rm -rf …`): keystrokes alone do not delete,
 /// so the harness executes the remove itself and leaves Undo in Settings.
-pub fn execute_file_snapshot_delete(
-    config_dir: &Path,
-    action_id: &str,
-) -> Result<String, String> {
+pub fn execute_file_snapshot_delete(config_dir: &Path, action_id: &str) -> Result<String, String> {
     let manifest = load_backup(config_dir, action_id)?;
     if manifest.strategy != BackupStrategy::FileSnapshot {
         return Err(format!(
@@ -1362,8 +1359,7 @@ pub fn execute_file_snapshot_delete(
         let meta = fs::symlink_metadata(path)
             .map_err(|e| format!("stat {} before delete: {e}", path.display()))?;
         if meta.is_dir() {
-            fs::remove_dir_all(path)
-                .map_err(|e| format!("remove dir {}: {e}", path.display()))?;
+            fs::remove_dir_all(path).map_err(|e| format!("remove dir {}: {e}", path.display()))?;
         } else {
             fs::remove_file(path).map_err(|e| format!("remove file {}: {e}", path.display()))?;
         }
@@ -1777,14 +1773,14 @@ mod tests {
 
         let msg = execute_file_snapshot_delete(&cfg, &manifest.action_id).unwrap();
         assert!(msg.contains("deleted 1 path"), "{msg}");
-        assert!(!old.exists(), "folder must be gone after AutoBackup execute");
+        assert!(
+            !old.exists(),
+            "folder must be gone after AutoBackup execute"
+        );
 
         let undone = undo_backup(&cfg, &manifest.action_id, UndoAsk::from_click()).unwrap();
         assert!(undone.restored_paths >= 1);
-        assert_eq!(
-            fs::read(old.join("note.txt")).unwrap(),
-            b"smoke old folder"
-        );
+        assert_eq!(fs::read(old.join("note.txt")).unwrap(), b"smoke old folder");
 
         match prev_home {
             Some(v) => unsafe { std::env::set_var("HOME", v) },
