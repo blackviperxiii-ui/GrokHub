@@ -1184,6 +1184,17 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
             paths,
             replaced_text,
         },
+        LoopEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
+        } => AcpEvent::SendHold {
+            id,
+            label,
+            state,
+            seconds,
+        },
         LoopEvent::McpApp { id, app } => AcpEvent::McpApp {
             id,
             app: serde_json::to_value(app).unwrap_or(serde_json::Value::Null),

@@ -1146,6 +1146,25 @@ pub fn credential_field(args: &serde_json::Value) -> bool {
     })
 }
 
+/// A Send that Loadout puts on the wire itself, so it can wait for Undo: a
+/// connector's send tool or a shell mail command. A click, keystroke or
+/// typed text in a browser or desktop app is that app sending; it keeps the
+/// card only.
+pub fn holds_send(name: &str, arguments: &str) -> bool {
+    if hard_class(name, arguments) != Some(HardClass::Send) {
+        return false;
+    }
+    if SHELL_TOOLS.contains(&name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let Some((_, leaf)) = lower.rsplit_once("__") else {
+        return false;
+    };
+    const INPUT_WORDS: &[&str] = &["click", "key", "press", "drag", "computer", "browser"];
+    !(is_typing_tool(leaf) || INPUT_WORDS.iter().any(|w| leaf.contains(w)))
+}
+
 /// Tools that put text into a field: desktop `type`, browser `fill`, `input_text`, …
 fn is_typing_tool(leaf: &str) -> bool {
     leaf == "type"

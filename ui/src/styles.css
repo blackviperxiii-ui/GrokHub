@@ -10111,6 +10111,55 @@ fieldset.channel label {
   font-weight: 600;
 }
 
+/* Undo-send hold: one bar, one Undo, a countdown (0.1173). */
+.send-hold {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+  margin-bottom: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--amber-wash);
+  color: var(--text);
+}
+
+.send-hold.ended {
+  border-color: var(--border);
+  background: transparent;
+  font-size: var(--font-caption);
+}
+
+.send-hold-label {
+  flex: 1 1 12rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.send-hold-what {
+  display: block;
+  font-weight: 400;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.send-hold.ended .send-hold-label {
+  font-weight: 400;
+}
+
+.send-hold-undo {
+  min-width: 6rem;
+  font-weight: 600;
+}
+
+.send-hold-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--warn-text);
+  font-size: var(--font-caption);
+}
+
 /* Order 0.064: shared fluid full-window layout primitives and Core page rules. */
 .views {
   container: views / inline-size;

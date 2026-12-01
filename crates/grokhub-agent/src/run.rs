@@ -262,6 +262,14 @@ pub enum LoopEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
+    /// Undo-send hold on call `id`: `state` is holding, sent, undone or
+    /// stopped; `seconds` is the window the bar counts down.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
+    },
 }
 
 /// Maximum pending mid-turn steering interjections buffered per turn.
@@ -3966,8 +3974,34 @@ fn note_tool(
         }
         None => None,
     };
-    let (output, usage) =
-        dispatch_tool_call(input, gate, base_readonly, plan_at_start, call, on_event);
+    let holds = gate.attended && crate::harness::holds_send(&call.name, &call.arguments);
+    let dispatched = if holds {
+        hold_send(
+            input,
+            gate,
+            base_readonly,
+            plan_at_start,
+            call,
+            id,
+            on_event,
+        )
+    } else {
+        Ok(dispatch_tool_call(
+            input,
+            gate,
+            base_readonly,
+            plan_at_start,
+            call,
+            on_event,
+        ))
+    };
+    let (output, usage) = match dispatched {
+        Ok(done) => done,
+        Err(output) => {
+            emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
+            return (output, Usage::default());
+        }
+    };
     let (mut output, usage) = finish_tool_output(
         input,
         call,
@@ -4455,6 +4489,44 @@ fn dispatch_tool_call(
 /// helper's work, its size and the folder it goes into, read from the
 /// record: the key alone tells the person nothing. Every other call, and a
 /// merge request for work this chat does not have, shows [`action_line`].
+/// Undo-send hold: an approved send Loadout puts on the wire itself waits
+/// [`crate::harness::send_hold::WINDOW`] for the person's Undo first. `Err`
+/// is the result when it never left.
+fn hold_send(
+    input: &LoopIn<'_>,
+    gate: &mut Gate,
+    base_readonly: bool,
+    plan_at_start: bool,
+    call: &FunctionCall,
+    id: &str,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Result<(ToolOutput, Usage), ToolOutput> {
+    use crate::harness::send_hold::{self, HeldSend, HoldState};
+    let held = HeldSend {
+        id: id.to_string(),
+        chat: input.conversation_id.to_string(),
+        label: card_action(input.conversation_id, call),
+        held_ms: grokhub_core::now_ms(),
+    };
+    let event = |state: HoldState| LoopEvent::SendHold {
+        id: held.id.clone(),
+        label: held.label.clone(),
+        state: state.as_str().to_string(),
+        seconds: send_hold::WINDOW.as_secs(),
+    };
+    on_event(event(HoldState::Holding));
+    let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+    let (end, sent) = send_hold::hold_then(
+        &crate::perm::config_dir(),
+        &held,
+        send_hold::WINDOW,
+        &stop,
+        || dispatch_tool_call(input, gate, base_readonly, plan_at_start, call, on_event),
+    );
+    on_event(event(end));
+    sent.ok_or_else(|| ToolOutput::err(send_hold::not_sent_text(end, &call.arguments)))
+}
+
 fn card_action(session: &str, call: &FunctionCall) -> String {
     if call.name == tools::control::MERGE_WORK {
         if let Ok(line) = tools::control::merge_card(session, &call.arguments) {

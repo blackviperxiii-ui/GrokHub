@@ -239,6 +239,13 @@ pub enum AcpEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
+    /// Undo-send hold on call `id`: holding, sent, undone or stopped.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
+    },
     Done {
         stop_reason: String,
     },

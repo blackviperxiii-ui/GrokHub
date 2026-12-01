@@ -1871,8 +1871,21 @@ fn answer_inbox(
             session.answer_elicit(&id, "cancel", None, "");
             Ok("answered".to_string())
         }
+        // A send the app closed on during its Undo window: it never left.
+        // Either button only clears the row.
+        "unsent" => {
+            grokhub_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
+            Ok("answered".to_string())
+        }
         _ => Err(format!("unknown decision kind: {kind}")),
     }
+}
+
+/// Undo on a held send's bar. Only this click reaches the hold: no model
+/// tool, paired browser or automation can cancel or release one.
+#[tauri::command]
+fn undo_send_hold(id: String) -> Result<(), String> {
+    grokhub_agent::harness::send_hold::undo(&id, grokhub_agent::harness::UndoAsk::from_click())
 }
 
 /// Remembers a picked reply chip, so the next waiting card ranks it higher.
@@ -10431,6 +10444,7 @@ pub fn run() {
             voice_live::set_voice_route,
             answer_permission,
             answer_elicit,
+            undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,

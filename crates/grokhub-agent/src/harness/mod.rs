@@ -79,6 +79,7 @@ pub mod replay;
 pub mod safety_events;
 mod self_improve;
 mod self_manage;
+pub mod send_hold;
 mod span;
 mod span_search;
 mod span_tail;
@@ -173,8 +174,8 @@ pub use git_words::{
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,
-    delete_targets, desk_classify, hard_class, hard_floor, needs_window, set_mod_roots, ClickRule,
-    ClickTarget, HardClass, HardFloor, HardHit, NO_BIN_HINT, TARGET_HINT,
+    delete_targets, desk_classify, hard_class, hard_floor, holds_send, needs_window, set_mod_roots,
+    ClickRule, ClickTarget, HardClass, HardFloor, HardHit, NO_BIN_HINT, TARGET_HINT,
 };
 pub use ladder::{hard_target, ladder_span, Ladder, LadderStep, Rung, RECOVERY_TOOL};
 pub use mindcheck::{
