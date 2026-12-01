@@ -1024,8 +1024,15 @@ export function initScript(theme = "ops-dark") {
         case "quick_chips":
           return args.surface === "code" ? fix.codeChips : fix.chips;
         case "get_home":
+        case "get_home_layout":
         case "home_view":
           return fix.home;
+        case "get_home_slot": {
+          const found = fix.home.slots.find((s) => s.module === args.module);
+          return found ? found.tile : null;
+        }
+        case "ui_ready":
+          return null;
         case "get_pc_snapshot": {
           const pc = fix.home.slots.find((s) => s.module === "pc_loadout");
           return pc && pc.tile.kind === "view" ? pc.tile.view : null;

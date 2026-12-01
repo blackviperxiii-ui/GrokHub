@@ -2917,7 +2917,7 @@ export type HomeTile =
 
 export type TileTone = "normal" | "warn" | "alert" | "quiet";
 export type TileState =
-  "ready" | "empty" | "off" | "error" | "offline" | "unsupported";
+  "ready" | "warming" | "empty" | "off" | "error" | "offline" | "unsupported";
 
 /** What a tile, row or button does; Home maps it onto its routes. */
 export type TileAction =
@@ -2990,6 +2990,18 @@ export interface HomePage {
 
 export function getHome(conversationId?: string): Promise<HomePage> {
   return invoke<HomePage>("get_home", { clock: wallClock(), conversationId });
+}
+
+export function getHomeLayout(conversationId?: string): Promise<HomePage> {
+  return invoke<HomePage>("get_home_layout", { clock: wallClock(), conversationId });
+}
+
+export function getHomeSlot(module: string, conversationId?: string): Promise<HomeTile> {
+  return invoke<HomeTile>("get_home_slot", { clock: wallClock(), module, conversationId });
+}
+
+export function uiReady(mark?: string, uiMs?: number): Promise<void> {
+  return invoke<void>("ui_ready", mark ? { mark, uiMs } : undefined);
 }
 
 /** Home's PC Loadout tile on its own, for Chat's side column. Not on the web. */

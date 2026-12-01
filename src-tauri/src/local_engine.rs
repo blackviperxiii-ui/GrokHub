@@ -637,9 +637,10 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             s.engine_error = error.clone();
         }
         drop(busy);
-        let _ = app2.emit(
+        crate::startup_timing::emit_or_queue(
+            &app2,
             ENGINE_EVENT,
-            EngineEvent {
+            &EngineEvent {
                 state: state_name.into(),
                 progress: None,
                 error,

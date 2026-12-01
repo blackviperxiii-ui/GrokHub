@@ -37,6 +37,9 @@ const api = vi.hoisted(() => {
     quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
     chipOutcome: vi.fn(() => Promise.resolve(true)),
     getHome: vi.fn<() => Promise<HomePage>>(),
+    getHomeLayout: vi.fn<() => Promise<HomePage>>(),
+    getHomeSlot: vi.fn<(module: string) => Promise<HomePage["slots"][number]["tile"]>>(),
+    uiReady: vi.fn(() => Promise.resolve()),
     pulseAct: vi.fn(() => Promise.resolve({})),
     homeCatalog: vi.fn(),
     setHomeLayout: vi.fn(),
@@ -131,6 +134,11 @@ describe("where Home and the chat can take you", () => {
   beforeEach(() => {
     api.getCapabilities.mockReset();
     api.getHome.mockReset().mockResolvedValue(PAGE);
+    api.getHomeLayout.mockReset().mockResolvedValue(PAGE);
+    api.getHomeSlot.mockReset().mockImplementation((module) => {
+      const slot = PAGE.slots.find((s) => s.module === module);
+      return slot ? Promise.resolve(slot.tile) : Promise.reject(new Error(`missing ${module}`));
+    });
     api.quickChips.mockReset().mockImplementation((surface) =>
       Promise.resolve(
         surface === "home"

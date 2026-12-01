@@ -55,6 +55,63 @@ function usePoll<T>(active: boolean, load: () => Promise<T>, key: string): T | n
   return value;
 }
 
+const pcListeners = new Set<(next: TileView | null) => void>();
+let pcValue: TileView | null = null;
+let pcInFlight: Promise<void> | null = null;
+let pcTimer: number | undefined;
+
+function readSharedPcSnapshot(): Promise<void> {
+  if (pcInFlight) return pcInFlight;
+  pcInFlight = Promise.resolve()
+    .then(() => getPcSnapshot())
+    .then(
+      (next) => {
+        pcValue = next;
+        for (const fn of pcListeners) fn(pcValue);
+      },
+      () => {
+        pcValue = null;
+        for (const fn of pcListeners) fn(null);
+      },
+    )
+    .finally(() => {
+      pcInFlight = null;
+    });
+  return pcInFlight;
+}
+
+/** Single shared PC snapshot poll shared across ChatSide and ChatSnapshot. */
+function useSharedPcSnapshot(active: boolean): TileView | null {
+  const [value, setValue] = useState<TileView | null>(() => (active ? pcValue : null));
+  useEffect(() => {
+    if (!active) {
+      setValue(null);
+      return;
+    }
+    const listener = (next: TileView | null) => setValue(next);
+    pcListeners.add(listener);
+    if (pcValue !== null) setValue(pcValue);
+    if (pcListeners.size === 1) {
+      void readSharedPcSnapshot();
+      pcTimer = window.setInterval(() => void readSharedPcSnapshot(), POLL_MS);
+    } else if (!pcInFlight && pcValue === null) {
+      void readSharedPcSnapshot();
+    }
+    return () => {
+      pcListeners.delete(listener);
+      if (pcListeners.size === 0) {
+        if (pcTimer !== undefined) {
+          window.clearInterval(pcTimer);
+          pcTimer = undefined;
+        }
+        pcValue = null;
+        pcInFlight = null;
+      }
+    };
+  }, [active]);
+  return value;
+}
+
 function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void }) {
   const mission = page.mission;
   const steps = mission?.steps.filter((step) => step.status !== "cancelled").slice(0, 3) ?? [];
@@ -188,7 +245,7 @@ export function ChatSide({
   const rail = useMaybeRail();
   const id = conversationId ?? "";
   const mission = usePoll(active, () => getMission(conversationId), `mission:${id}`);
-  const snapshot = usePoll(active && !remote, () => getPcSnapshot(), "pc");
+  const snapshot = useSharedPcSnapshot(active && !remote);
   const home = usePoll(active && remote, () => getHome(conversationId), `home:${id}`);
   const feed = usePoll(active && pulse, () => getPulse(), "pulse");
   const slot = home?.slots.find((s) => s.module === "pc_loadout")?.tile;
@@ -297,7 +354,7 @@ export function ChatLeft({
 /** Objectives beside chat, the right column: three readings from this PC's
  * own PC Loadout tile. Phones have none, so it stays out there. */
 export function ChatSnapshot({ active, onOpen }: { active: boolean; onOpen: (view: View) => void }) {
-  const view = usePoll(active, () => getPcSnapshot(), "pc");
+  const view = useSharedPcSnapshot(active);
   if (!view || view.state === "unsupported") return null;
   const tiles = [
     { label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone },

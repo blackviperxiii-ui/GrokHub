@@ -29,23 +29,46 @@ use grokhub_core::local_profile::{
     ThermalProbe,
 };
 
-/// Run a program and return what it printed, or `None` when it's missing or
-/// failed. No console window on Windows.
-pub fn run(cmd: &str, args: &[&str]) -> Option<String> {
+static PROBE_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Count of child OS probe processes started via [`run_with_budget`].
+pub fn probe_spawn_count() -> usize {
+    PROBE_SPAWNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reset [`probe_spawn_count`] to zero (used by cold-start tests).
+pub fn reset_probe_spawn_count() {
+    PROBE_SPAWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn tool_budget(cmd: &str) -> std::time::Duration {
+    let name = Path::new(cmd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd);
+    let ms = match name.to_ascii_lowercase().as_str() {
+        "nvidia-smi" | "nvidia-smi.exe" => 3_000,
+        "vulkaninfo" | "vulkaninfo.exe" => 4_000,
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => 5_000,
+        "reg" | "reg.exe" => 2_000,
+        _ => 5_000,
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+/// Run a program with an explicit ceiling and return its stdout, or `None` when
+/// it is missing, fails, or overruns `budget` (killing the child).
+pub fn run_with_budget(cmd: &str, args: &[&str], budget: std::time::Duration) -> Option<String> {
+    PROBE_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut c = std::process::Command::new(cmd);
-    c.args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = c.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    c.args(args);
+    grokhub_core::proc_util::output_within(&mut c, budget, 256 * 1024)
+}
+
+/// Run a program within its per-tool ceiling and return what it printed, or
+/// `None` when it is missing, fails, or times out. No console window on Windows.
+pub fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    run_with_budget(cmd, args, tool_budget(cmd))
 }
 
 #[cfg(target_os = "linux")]
@@ -833,5 +856,29 @@ mod tests {
         let mut names = vec!["card10", "card2", "card0"];
         names.sort_by_key(|n| card_number(n));
         assert_eq!(names, ["card0", "card2", "card10"]);
+    }
+
+    #[test]
+    fn run_with_budget_kills_slow_child() {
+        let start = std::time::Instant::now();
+        let out = if cfg!(windows) {
+            run_with_budget(
+                "ping",
+                &["-n", "11", "127.0.0.1"],
+                std::time::Duration::from_millis(2_000),
+            )
+        } else {
+            run_with_budget(
+                "sh",
+                &["-c", "sleep 10"],
+                std::time::Duration::from_millis(2_000),
+            )
+        };
+        let elapsed = start.elapsed();
+        assert!(out.is_none(), "timed-out child must return None");
+        assert!(
+            elapsed < std::time::Duration::from_millis(2_500),
+            "bounded run took {elapsed:?}, expected < 2500ms"
+        );
     }
 }
