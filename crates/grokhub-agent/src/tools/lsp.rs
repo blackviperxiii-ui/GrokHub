@@ -490,6 +490,8 @@ fn encode_lsp_message(payload: &Value) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
+const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
     let mut content_length: Option<usize> = None;
     loop {
@@ -511,6 +513,11 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String>
         }
     }
     let len = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(format!(
+            "lsp message too large ({len} bytes, max {MAX_LSP_MESSAGE_BYTES})"
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader
         .read_exact(&mut buf)
@@ -1061,8 +1068,13 @@ fn get_or_spawn(
     }
     let arg_refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
     let client = LspClient::spawn(bin, &arg_refs, workspace, launch, Instant::now())?;
-    let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
-    map.insert(key, Arc::clone(&client));
+    let displaced = {
+        let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
+        map.insert(key, Arc::clone(&client))
+    };
+    if let Some(prev) = displaced {
+        prev.shutdown();
+    }
     Ok(client)
 }
 
