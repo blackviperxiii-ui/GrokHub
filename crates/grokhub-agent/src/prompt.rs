@@ -33,6 +33,8 @@ pub(crate) const AGENTS_CAP: usize = 64 * 1024;
 pub(crate) struct NestedAgents {
     seen: HashSet<PathBuf>,
     used: usize,
+    deferred: Vec<crate::slim_profile::DeferredAgentSection>,
+    deferred_seen: HashSet<String>,
 }
 
 impl NestedAgents {
@@ -45,7 +47,31 @@ impl NestedAgents {
                 seen.insert(canonical_or_owned(&path));
             }
         }
-        Self { seen, used: 0 }
+        Self {
+            seen,
+            used: 0,
+            deferred: Vec::new(),
+            deferred_seen: HashSet::new(),
+        }
+    }
+
+    /// Register root `AGENTS.md`/`CLAUDE.md` sections deferred by the slim local
+    /// profile so they load just-in-time when a matching file path is touched.
+    pub(crate) fn defer_sections(
+        &mut self,
+        sections: Vec<crate::slim_profile::DeferredAgentSection>,
+    ) {
+        for sec in sections {
+            let key = format!("{}::{}", sec.source, sec.heading);
+            if !self.deferred_seen.contains(&key)
+                && !self
+                    .deferred
+                    .iter()
+                    .any(|s| s.source == sec.source && s.heading == sec.heading)
+            {
+                self.deferred.push(sec);
+            }
+        }
     }
 
     /// Walk from `touched`'s folder up to `workspace`. Unseen context files
@@ -66,6 +92,35 @@ impl NestedAgents {
         let home = grokhub_core::user_home().unwrap_or_default();
         let home_s = home.to_string_lossy();
         let mut notes = Vec::new();
+        let touched_canon = canonical_or_owned(touched);
+        let rel_touched = touched_canon
+            .strip_prefix(&ws)
+            .unwrap_or(touched)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !sensitive_path(touched, &home_s) {
+            for sec in &self.deferred {
+                if self.used >= AGENTS_CAP {
+                    break;
+                }
+                let key = format!("{}::{}", sec.source, sec.heading);
+                if self.deferred_seen.contains(&key) || !sec.matches_path(&rel_touched) {
+                    continue;
+                }
+                let header = format!("Deferred rules from {} ({}):\n", sec.source, sec.heading);
+                let room = AGENTS_CAP.saturating_sub(self.used);
+                if room <= header.len() + 8 {
+                    self.used = AGENTS_CAP;
+                    break;
+                }
+                let body_room = room.saturating_sub(header.len()).saturating_sub(8);
+                let body = clip_bytes(&sec.body, body_room);
+                let note = format!("```\n{header}{body}\n```");
+                self.used = self.used.saturating_add(note.len());
+                self.deferred_seen.insert(key);
+                notes.push(note);
+            }
+        }
         let mut cur = start;
         loop {
             if !cur.starts_with(&ws) {

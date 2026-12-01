@@ -89,6 +89,7 @@ pub mod ship_tree;
 pub mod skill_curator;
 pub mod skill_write;
 mod skills;
+pub mod slim_profile;
 mod sse;
 mod stall;
 mod subagent;
