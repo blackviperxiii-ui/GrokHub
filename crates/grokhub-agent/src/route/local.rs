@@ -848,6 +848,10 @@ pub struct LocalGate {
     /// The model loaded now reads pictures: its launch carries its vision
     /// projector, the same launch a step that rides on it uses.
     pub sees_pictures: bool,
+    /// Order 0.119: override for whether the turn asks for a connected MCP service.
+    pub connector_ask: Option<bool>,
+    /// Order 0.119: active local session malformed-tool rate is over threshold.
+    pub connector_malformed: bool,
 }
 
 impl LocalGate {
@@ -867,6 +871,8 @@ impl LocalGate {
             sees_pictures: super::local_sidecar::loaded()
                 .and_then(|l| l.launch)
                 .is_some_and(|l| l.projector.is_some()),
+            connector_ask: None,
+            connector_malformed: false,
         }
     }
 }

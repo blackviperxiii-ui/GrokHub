@@ -551,6 +551,37 @@ fn doctor_tools(def: &ServerDef, listed: &[ToolRec]) -> Vec<DoctorTool> {
         .collect()
 }
 
+/// Names of enabled / active MCP connector services available to turns.
+/// Under test tool overrides, returns only the overridden server names so live
+/// host `mcp.json` entries never leak into isolated tests.
+pub fn connected_service_names() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for t in tools {
+            if !config::is_desktop_server(&t.server) {
+                names.insert(t.server);
+            }
+        }
+        return names.into_iter().collect();
+    }
+    let workspace = {
+        let held = lock_state();
+        workspace_of(&held)
+    };
+    let mut names: std::collections::BTreeSet<String> = config::load_servers_for(&workspace)
+        .into_iter()
+        .filter(|(name, def)| def.enabled && !config::is_desktop_server(name))
+        .map(|(name, _)| name)
+        .collect();
+    for t in model_tools() {
+        if !config::is_desktop_server(&t.server) {
+            names.insert(t.server);
+        }
+    }
+    names.into_iter().collect()
+}
+
 pub fn configured() -> Vec<DoctorRow> {
     let workspace = {
         let held = lock_state();

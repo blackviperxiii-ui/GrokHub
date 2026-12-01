@@ -14752,4 +14752,94 @@ linter (or run the changed file) before you finish: a re-read or git status does
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn scripted_code_turn_use_notion_connection_calls_notion_first_without_read_file() {
+        let dir = workspace("0119-notion-turn");
+        let cfg = dir.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "notion-search",
+            "Search Notion pages and databases",
+            false,
+        )]);
+        let conv = "code-notion-turn-0119";
+        crate::code_guard::set(conv, Some(std::sync::Arc::new(|_, _, _| None)));
+        let _force_lean = crate::tools::coding::ForceGuard::set(Some(true));
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "c1",
+                        "notion__notion-search",
+                        r#"{"query":"Command Center"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Found your Command Center card."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let cancel = CancelToken::new();
+        let steer = SteerQueue::new();
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let mut history = vec![user_message(
+            "use the notion connection to get my card",
+            None,
+        )];
+        let mut called = Vec::new();
+        let out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: &crate::prompt::lean_template_body(),
+                conversation_id: conv,
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &cancel,
+                steer: &steer,
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, false, false),
+                desktop: None,
+                permits: &permits,
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            "use the notion connection to get my card",
+            None,
+            &mut |ev| {
+                if let LoopEvent::Tool { name, .. } = ev {
+                    called.push(name);
+                }
+            },
+        );
+        crate::code_guard::set(conv, None);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            called.first().map(String::as_str),
+            Some("notion__notion-search"),
+            "expected Notion MCP call first, got {called:?}"
+        );
+        assert!(
+            !called.iter().any(|n| n == "read_file"),
+            "expected no read_file calls, got {called:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
