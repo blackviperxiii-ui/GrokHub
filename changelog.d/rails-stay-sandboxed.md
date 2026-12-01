@@ -1,1 +1,0 @@
-- A hard step that its rail lets run (a push to a work branch, a held send, a secret store read) now runs inside the command sandbox. Only a hard step a person approved on a card, or a whole-command privilege raise, runs on the whole machine.

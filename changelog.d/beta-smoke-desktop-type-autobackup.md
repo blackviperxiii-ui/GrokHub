@@ -1,1 +1,0 @@
-- Desktop `type` of a hard delete (`rm -rf ~/old`) runs under AutoBackup FileSnapshot: copy the folder, delete it, verify, one-click Undo — no permission card, no re-plan stall.
