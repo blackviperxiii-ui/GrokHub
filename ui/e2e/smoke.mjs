@@ -1649,8 +1649,8 @@ async function history(s) {
 }
 
 // Code tab: the project bar. The folder the chat worked in is added to the
-// project list and shows that chat as a session; a second project is switched
-// to and back, and each switch moves the app's folder and the editor's files.
+// project list (that chat stays a Chat chat, not a Code session); a second
+// project is switched to and back, and each switch moves the app's folder and the editor's files.
 async function codeProjects(s, config, workspace) {
   const xp = (value) => wd("POST", `${s}/elements`, { using: "xpath", value });
   const press = async (what, value) => {
@@ -1671,8 +1671,10 @@ async function codeProjects(s, config, workspace) {
   await codeSideTab(s, "Projects");
   await press("Add to projects", `${inBar}//button[normalize-space()='Add to projects']`);
   await waitFor("the folder in the project list", () => rows().some((r) => r.kind === "project" && r.path === bound()));
-  await waitFor("the chat as a session of this project", () =>
-    find(s, ".code-sessions ul[aria-label='Sessions'] button"),
+  // The Chat tab's chat shares this folder but is not a Code session, so the
+  // project starts with an empty session list.
+  await waitFor("the project's empty session list", async () =>
+    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
   );
   const first = bound();
 
@@ -1704,8 +1706,8 @@ async function codeProjects(s, config, workspace) {
   await press("the first project's row", `${inBar}//ul[@aria-label='Projects']//button[not(@disabled)]`);
   await waitFor("the app back in the first project", () => bound() === first);
   if (realpathSync(first) !== realpathSync(workspace)) throw new Error(`the first project was ${first}, not ${workspace}`);
-  await waitFor("the first project's session again", () =>
-    find(s, ".code-sessions ul[aria-label='Sessions'] button"),
+  await waitFor("the first project's session list again", async () =>
+    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
   );
   console.log("code tab: added the folder as a project, switched to a second project and back");
 }
