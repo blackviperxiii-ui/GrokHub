@@ -1061,51 +1061,68 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_own_push_always_asks_and_is_refused_when_nobody_can_answer() {
+    fn an_agents_own_push_and_pr_run_on_the_ship_rail_attended_or_not() {
         let ws = Path::new("/home/user/my-app");
         let run = |gate: &Gate, cmd: &str, latched: bool| {
             let call = serde_json::json!({ "command": cmd }).to_string();
             decide_with(gate, "run_terminal_command", &call, latched, None, ws, None)
         };
-        // Always, and an Always answer given earlier in the run, still ask.
+        // A push to a named work branch and a PR carry no hard card: in every
+        // mode, attended or not, each gets what a plain commit gets from the
+        // person's own permission mode, and Always runs them unattended.
         for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
-            for cmd in ["git -C . push origin x", "gh pr create --fill"] {
-                assert_eq!(
-                    run(&gate(mode, false, true, false), cmd, false),
-                    Decision::Ask
-                );
-                assert_eq!(
-                    run(&gate(mode, false, true, false), cmd, true),
-                    Decision::Ask
-                );
+            for attended in [true, false] {
+                for latched in [true, false] {
+                    let commit = run(
+                        &gate(mode, false, attended, false),
+                        "git commit -m x",
+                        latched,
+                    );
+                    for cmd in [
+                        "git -C . push origin x",
+                        "gh pr create --fill",
+                        "gh pr merge 3",
+                    ] {
+                        assert_eq!(
+                            run(&gate(mode, false, attended, false), cmd, latched),
+                            commit,
+                            "{mode:?} attended={attended} latched={latched}: {cmd}"
+                        );
+                    }
+                }
             }
         }
+        for cmd in [
+            "git -C . push origin x",
+            "gh pr create --fill",
+            "gh pr merge 3",
+        ] {
+            assert_eq!(
+                run(&gate(PermMode::Always, false, false, false), cmd, false),
+                Decision::Run,
+                "{cmd}"
+            );
+            assert_eq!(
+                run(&gate(PermMode::Auto, false, true, false), cmd, false),
+                Decision::Run,
+                "{cmd}"
+            );
+        }
+        // A push with no named branch is refused with what to do instead.
         assert_eq!(
             run(
                 &gate(PermMode::Always, false, false, false),
                 "git push",
                 true
             ),
-            Decision::Refuse(
-                "Tool `run_terminal_command` was not executed: hard-class ship needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Refuse("ship rail: name the branch: `git push <remote> <branch>`".into())
         );
         assert_eq!(
             run(
-                &gate(PermMode::Auto, false, false, false),
-                "gh pr merge 3",
-                false
+                &gate(PermMode::Always, true, true, false),
+                "git push origin x",
+                true
             ),
-            Decision::Refuse(
-                "Tool `run_terminal_command` was not executed: hard-class ship needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run(&gate(PermMode::Always, true, true, false), "git push", true),
             Decision::Refuse(
                 "read-only in this phase: `run_terminal_command` is not available. Use \
                  read_file, list_dir, grep, or glob."
