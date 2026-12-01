@@ -673,8 +673,9 @@ jobs:
               npm run lint --prefix ui
               # These tests share the runner with the sidecar's cargo build,
               # which ran one 0.3 s test past vitest's 5 s limit (beta
-              # ac588705). Linux runs the same tests with the 5 s limit.
-              npm test --prefix ui -- --testTimeout=30000
+              # ac588705), and a findBy past its 1 s wait (beta 8dcaebd8).
+              # Linux runs the same tests with the default limits.
+              UI_TEST_SLOW=1 npm test --prefix ui -- --testTimeout=30000
               npm run build --prefix ui
             ) > "$RUNNER_TEMP/ui-pre.log" 2>&1 &
             ui_pid=$!
