@@ -1,7 +1,6 @@
 // Desktop companion window + wardrobe (src-tauri/src/desktop_nyx.rs).
-import type { UnlistenFn } from "@tauri-apps/api/event";
 import { lookArgs } from "./nyx";
-import { call, subscribe } from "./transport";
+import { call, subscribe, type UnlistenFn } from "./transport";
 
 /** What the chat's voice is doing, as her pedestal shows it. */
 export type DesktopNyxLook = "idle" | "listening" | "thinking" | "speaking";

@@ -1,5 +1,4 @@
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { subscribe } from "./transport";
+import { subscribe, type UnlistenFn } from "./transport";
 
 /** The game companion's running or just-closed game changed
  * (src-tauri/src/game_companion.rs `EVENT`): chip rows ask again. */

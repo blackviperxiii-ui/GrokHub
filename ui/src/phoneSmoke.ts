@@ -3,7 +3,7 @@
 // it checks the capability report hides the desktop-only features, sends one
 // chat to the mock model and waits for the reply, then reports through
 // `phone_smoke_report`. ui/e2e/phone.mjs reads the report off the device.
-import { invoke } from "@tauri-apps/api/core";
+import { call } from "./transport";
 import { getCapabilities } from "./api";
 
 export const PHONE_PROMPT = "phone smoke: say hello";
@@ -73,7 +73,7 @@ export async function phoneSmoke(): Promise<string> {
 
 export function runPhoneSmoke() {
   phoneSmoke().then(
-    (text) => invoke("phone_smoke_report", { text }),
-    (err) => invoke("phone_smoke_report", { text: `fail ${String(err)}` }),
+    (text) => call("phone_smoke_report", { text }),
+    (err) => call("phone_smoke_report", { text: `fail ${String(err)}` }),
   );
 }

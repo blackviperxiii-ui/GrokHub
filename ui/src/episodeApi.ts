@@ -1,8 +1,7 @@
 // Desktop episodes (src-tauri/src/episode.rs): the supervised observe, act,
 // verify session the cabin shows in its Work tree. Desktop only: the web app
 // and the tests get nothing and show nothing.
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { call, inShell, subscribe } from "./transport";
+import { call, inShell, subscribe, type UnlistenFn } from "./transport";
 
 export const EPISODE_EVENT = "episode://event";
 

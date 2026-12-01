@@ -7,9 +7,11 @@
 // The pairing code is a secret. It lives in this module's memory only, never
 // in localStorage, sessionStorage, IndexedDB or a cookie, so a reload asks for
 // it again.
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PRODUCT_NAME } from "./brand";
+
+export { convertFileSrc, type UnlistenFn };
 
 export const REMOTE_PREFIX = "/remote/v1";
 export const REMOTE_KIND = "grokhub-remote";
@@ -252,4 +254,10 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): Prom
   return Promise.resolve(() => {
     set.delete(fn);
   });
+}
+
+/** Lazy Tauri webview handle for desktop-only drag/drop events inside the shell. */
+export async function currentWebview() {
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview();
 }
