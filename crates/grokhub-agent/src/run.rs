@@ -4095,6 +4095,9 @@ fn note_tool(
     if let Some(clean) = crate::harness::scrub(&call.name, &call.arguments, &output.text) {
         output.text = clean;
     }
+    if !output.failed {
+        crate::harness::note_spend(&call.name, &call.arguments);
+    }
     let (mut output, usage) = finish_tool_output(
         input,
         call,

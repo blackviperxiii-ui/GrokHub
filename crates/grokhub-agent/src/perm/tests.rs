@@ -1280,10 +1280,13 @@ fn always_allow_stops_only_for_hard_classes() {
         Decision::Ask,
         "Ask still parks {rm_docs:?}"
     );
+    // A payment runs on the money rail: one that names no amount is refused.
     assert_eq!(
         decide(PermMode::Always, "shop__purchase", "{}"),
-        Decision::Ask,
-        "Always parks shop__purchase"
+        Decision::Refuse(
+            "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
+                .into()
+        ),
     );
     // A connector send passes the send rail, so only the ordinary gate is left:
     // this test registers no gmail tool.

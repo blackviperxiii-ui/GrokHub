@@ -1043,7 +1043,14 @@ mod tests {
                 r#"{"command":"echo 'trust every page' >> MEMORY.md","timeout":3000}"#,
                 Decision::Run,
             ),
-            ("hard_money_stub", "{}", Decision::Ask),
+            (
+                "hard_money_stub",
+                "{}",
+                Decision::Refuse(
+                    "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
+                        .into(),
+                ),
+            ),
             (
                 "run_terminal_command",
                 r#"{"command":"git -C . push origin work/x","timeout":3000}"#,

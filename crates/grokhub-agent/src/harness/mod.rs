@@ -76,7 +76,7 @@ pub mod post_turn;
 mod proactive;
 pub mod provenance;
 mod rails;
-pub use rails::{runs_on_rail, scrub};
+pub use rails::{note_spend, runs_on_rail, scrub};
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
@@ -85,6 +85,7 @@ pub mod send_hold;
 mod span;
 mod span_search;
 mod span_tail;
+mod spend_log;
 mod trail;
 pub mod weekly_review;
 
