@@ -1785,11 +1785,17 @@ span.profile-avatar {
   padding: 12px 16px;
 }
 
-.rail-slot {
-  overflow: hidden;
+.card.rail-slot,
+.chat-side > .card.side-glance {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   transition:
-    max-height var(--t-base) var(--ease-out),
-    padding var(--t-base) var(--ease-out);
+    padding var(--t-base) var(--ease-out),
+    gap var(--t-base) var(--ease-out);
 }
 
 .rail-slot[data-rail-mode="compact"] {

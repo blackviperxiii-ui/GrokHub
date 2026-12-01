@@ -134,7 +134,7 @@ export function layoutRail(
     }
   }
 
-  let slack = Math.max(0, bounds.height - usedHeight);
+  const slack = Math.max(0, bounds.height - usedHeight);
   const omitFiller = droppedAny || slack < TIGHT_SLACK_PX;
   const allocated = new Map<string, number>();
   for (const item of kept) {
@@ -147,14 +147,14 @@ export function layoutRail(
     if (target && slack > 0) {
       const grow = Math.min(slack, Math.max(0, target.maxH - target.floorH));
       allocated.set(target.card.id, target.floorH + grow);
-      slack -= grow;
     }
   } else if (slack > 0) {
+    let remaining = slack;
     for (const item of kept) {
-      if (slack <= 0) break;
-      const grow = Math.min(slack, Math.max(0, item.maxH - item.floorH));
+      if (remaining <= 0) break;
+      const grow = Math.min(remaining, Math.max(0, item.maxH - item.floorH));
       allocated.set(item.card.id, item.floorH + grow);
-      slack -= grow;
+      remaining -= grow;
     }
   }
 

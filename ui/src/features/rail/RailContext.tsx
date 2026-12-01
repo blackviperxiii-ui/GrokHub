@@ -25,6 +25,7 @@ export interface RailSlotHandlers {
   "data-rail-card": string;
   "data-rail-mode": RailPlacement["mode"];
   "data-rail-narrow": "true" | "false";
+  "data-rail-height"?: string;
   style: CSSProperties;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
@@ -295,9 +296,9 @@ export function useRailSlot(spec: RailCardSpec): RailSlotState {
       "data-rail-card": spec.id,
       "data-rail-mode": placement.mode,
       "data-rail-narrow": placement.narrow ? "true" : "false",
+      "data-rail-height": placement.visible && ctx ? String(placement.height) : undefined,
       style: {
         order: placement.order,
-        maxHeight: placement.visible && ctx ? `${placement.height}px` : undefined,
       },
       onMouseEnter: () => actions?.onHoverEnter(spec.id),
       onMouseLeave: () => actions?.onHoverLeave(spec.id),
