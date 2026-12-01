@@ -32,7 +32,7 @@ crates/grokhub-agent/src/hooks.rs:1976:unquoted-echo:r#"{"hooks":{"PreToolUse":[
 crates/grokhub-agent/src/hooks.rs:1986:unquoted-echo:("echo after compact".to_string(), HookRun::NeverMatches),
 crates/grokhub-agent/src/hooks.rs:1994:unquoted-echo:("echo project glob".to_string(), HookRun::BadMatcher),
 crates/grokhub-agent/src/perm/tests.rs:135:tmp-path:("ls > /tmp/out", None, false, true),
-crates/grokhub-agent/src/perm/tests.rs:1533:tmp-path:"/tmp/x/timeout 5 ls",
+crates/grokhub-agent/src/perm/tests.rs:1544:tmp-path:"/tmp/x/timeout 5 ls",
 crates/grokhub-agent/src/perm/tests.rs:90:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
 crates/grokhub-agent/src/repair/fix_tests.rs:175:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
 crates/grokhub-agent/src/routine_draft_tests.rs:52:tmp-path:json!({ "command": "rm -rf /tmp/x" }),

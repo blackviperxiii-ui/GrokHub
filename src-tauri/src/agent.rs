@@ -3383,9 +3383,14 @@ mod tests {
             serde_json::json!({"command": "rm notes.txt"}),
         );
         let run2 = start_in(PermMode::Always, Arc::clone(&client2), &ws2, &cfg2);
-        assert_eq!(run2.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert_eq!(
+            run2.result.join().expect("join"),
+            Ok("end_turn".to_string())
+        );
         let events = run2.events.lock().expect("events");
-        assert!(!events.iter().any(|e| matches!(e, UiEvent::Permission { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, UiEvent::Permission { .. })));
         let backups = grokhub_agent::harness::list_backups(&cfg2);
         assert_eq!(backups.len(), 1);
         grokhub_agent::harness::undo_backup(
