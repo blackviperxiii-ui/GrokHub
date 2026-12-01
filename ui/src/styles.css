@@ -10915,6 +10915,29 @@ fieldset.channel label {
   border-top: 1px solid var(--border);
 }
 
+.needs-you-card {
+  border-color: var(--red);
+}
+
+.needs-you-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.needs-you-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  text-align: left;
+  gap: 2px;
+  padding: 4px 8px;
+}
+
 
 
 

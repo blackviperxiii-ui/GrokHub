@@ -93,6 +93,7 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
+import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./useMinWidth";
@@ -1383,6 +1384,7 @@ export function Chat({
   const [pillOpen, setPillOpen] = useState(false);
   const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
+  const needsYou = collectNeedsYou(items);
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
@@ -3283,11 +3285,21 @@ export function Chat({
   // The right column: fluid rail from 900px (compact 180px) to 320px+.
   const cards = side !== undefined && leftWide;
   const railTodos = !remote && todoSummary.total > 0 && leftWide;
+  const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards || railTodos) && (
+      {(nyx || cards || railTodos || railNeedsYou) && (
         <RailProvider className="chat-side">
+          {!remote && needsYou.length > 0 && (
+            <NeedsYouCard
+              notices={needsYou}
+              onJump={(index) => {
+                const target = logRef.current ? findRow(logRef.current, index) : null;
+                target?.scrollIntoView?.({ block: "center" });
+              }}
+            />
+          )}
           {!remote && todoSummary.total > 0 && (
             <RailTodoPlan
               todos={activeTodos}
