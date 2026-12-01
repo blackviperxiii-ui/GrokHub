@@ -598,7 +598,9 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             reason: ask.reason,
             asks_every_time: false,
         },
-        AcpEvent::Err(message) => UiEvent::Error { message },
+        AcpEvent::Err(message) => UiEvent::Error {
+            message: grokhub_agent::credit_guard::sanitize_chat_error(&message),
+        },
         AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
