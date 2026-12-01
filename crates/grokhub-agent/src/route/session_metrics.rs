@@ -281,6 +281,27 @@ pub fn note_local_tool(config_dir: &Path, chat: &str, malformed: bool, now_ms: u
     let _ = write_json(&metrics_path(config_dir), &m);
 }
 
+/// Minimum local tool calls before malformed-rate routing triggers (`2/4`, etc.).
+pub const MALFORMED_MIN_CALLS: u32 = 2;
+
+/// True when local tool calls are unreliable enough to route connector asks
+/// online (`> 25%` malformed with at least [`MALFORMED_MIN_CALLS`] checks).
+pub fn is_malformed_over_threshold(tool_calls: u32, malformed: u32) -> bool {
+    tool_calls >= MALFORMED_MIN_CALLS && malformed.saturating_mul(4) > tool_calls
+}
+
+/// True when `chat` (or `session`) has a recent local malformed-tool rate
+/// strictly over threshold in the saved metrics store.
+pub fn malformed_over_threshold(config_dir: &Path, chat: &str) -> bool {
+    if chat.is_empty() {
+        return false;
+    }
+    let m = load(config_dir);
+    m.chats
+        .get(chat)
+        .is_some_and(|c| is_malformed_over_threshold(c.tool_calls, c.malformed))
+}
+
 /// Fold one repaired tool call into the file. Never fails the call. This
 /// crate's own tests write only into a pinned scratch config folder.
 pub fn note_repair(config_dir: &Path, chat: &str, model: &str, tool: &str, now_ms: u64) {
@@ -455,5 +476,15 @@ mod tests {
             summary(&SessionMetrics::default()),
             SessionSummary::default()
         );
+    }
+
+    #[test]
+    fn malformed_threshold_flags_two_of_four_and_not_one_of_four() {
+        assert!(!is_malformed_over_threshold(0, 0));
+        assert!(!is_malformed_over_threshold(1, 1));
+        assert!(!is_malformed_over_threshold(4, 0));
+        assert!(!is_malformed_over_threshold(4, 1));
+        assert!(is_malformed_over_threshold(4, 2));
+        assert!(is_malformed_over_threshold(2, 1));
     }
 }

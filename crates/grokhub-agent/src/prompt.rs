@@ -680,7 +680,7 @@ fn compose(
 pub(crate) const TEMPLATE_BYTES_BEFORE: usize = 5609;
 
 /// Cap on this change's stable-prefix plus default-voice growth.
-pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1536;
+pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1792;
 
 /// Bytes this charter and the default voice add over [`TEMPLATE_BYTES_BEFORE`].
 pub(crate) fn prompt_prefix_growth() -> usize {
@@ -696,6 +696,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
+- Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
@@ -818,7 +819,8 @@ pub(crate) fn template_body() -> String {
         .and_then(|rest| rest.split_once("-->"))
         .map(|(_, body)| body.trim_start())
         .unwrap_or(text);
-    text.replace("{product}", grokhub_core::brand::product_name())
+    text.replace("\r\n", "\n")
+        .replace("{product}", grokhub_core::brand::product_name())
 }
 
 fn agents_paths(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -1607,5 +1609,20 @@ mod tests {
             _ => panic!("system"),
         };
         assert_eq!(again, text);
+    }
+
+    #[test]
+    fn prompt_and_lean_rules_direct_connector_asks_to_mcp_tools() {
+        let full = template_body();
+        let lean = lean_template_body();
+        let no_tool = no_tool_template_body();
+        let lean_no_tool = lean_template_body_for(false);
+        assert!(full.contains("Connector rule:"));
+        assert!(full.contains("Notion"));
+        assert!(lean.contains("Connector rule:"));
+        assert!(lean.contains("Notion"));
+        assert!(!no_tool.contains("Connector rule:"));
+        assert!(!lean_no_tool.contains("Connector rule:"));
+        assert!(prompt_prefix_growth() <= PROMPT_GROWTH_BUDGET);
     }
 }

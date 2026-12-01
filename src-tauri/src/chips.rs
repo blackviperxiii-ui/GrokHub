@@ -354,6 +354,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         signals: ChipSignals {
             weekday: ask.weekday,
             quiet_hours: ask.quiet_hours,
+            connector_tools_unreachable: grokhub_agent::mcp::connected_service_names().is_empty(),
             ..ChipSignals::default()
         },
         extra: ask.extra,

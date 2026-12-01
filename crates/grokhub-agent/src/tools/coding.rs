@@ -467,4 +467,40 @@ mod tests {
             "coding payload should be less than half of full: full={full_bytes} coding={coding_bytes}"
         );
     }
+
+    #[test]
+    fn local_only_code_session_with_notion_connected_has_notion_tools_in_schema() {
+        use crate::gate::{Gate, PermMode};
+        use crate::tools::schemas_for_job;
+
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let _mcp = crate::mcp::install_test_tools(&[
+            (
+                "notion",
+                "notion-search",
+                "Search Notion pages and databases",
+                false,
+            ),
+            ("notion", "notion-fetch", "Fetch a Notion page", false),
+        ]);
+        crate::code_guard::set(
+            "code-notion-schema",
+            Some(std::sync::Arc::new(|_, _, _| None)),
+        );
+        let gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let mut schemas = schemas_for_job(&gate, &tool_set_for_session("code-notion-schema"));
+        filter_tools_keeping_mcp(&mut schemas, true);
+        crate::code_guard::set("code-notion-schema", None);
+
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            names.contains(&"notion__notion-search") && names.contains(&"notion__notion-fetch"),
+            "expected Notion MCP tools in local-only Code schema list: {names:?}"
+        );
+    }
 }
