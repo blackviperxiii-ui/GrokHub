@@ -2186,18 +2186,24 @@ export function Chat({
     setItems((now) => [...now, { kind: "user", text, steered: true }]);
   }
 
+  const steeringRef = useRef(false);
+
   /** Steer immediately from the active-turn composer without cancelling the turn. */
   async function steerDirect() {
     const typed = draft.trim();
-    if (!typed || !busyHere || isSlashCommand(typed, remote)) return;
+    if (!typed || !busyHere || isSlashCommand(typed, remote) || steeringRef.current) return;
+    const targetConv = conversationId;
+    steeringRef.current = true;
     let took: boolean;
     try {
-      took = await steerChat(conversationId, typed);
+      took = await steerChat(targetConv, typed);
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === targetConv) setError(String(err));
       return;
+    } finally {
+      steeringRef.current = false;
     }
-    if (!took) return;
+    if (!took || openNow.current !== targetConv) return;
     boxUntyped.current = [];
     setDraft("");
     setAck("Steered into running reply");

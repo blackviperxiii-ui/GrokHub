@@ -32,7 +32,9 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(function Menu(
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const items = [
-        ...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+        ...event.currentTarget.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]:not(:disabled):not([aria-disabled="true"])',
+        ),
       ];
       if (items.length === 0) return;
       const at = items.indexOf(document.activeElement as HTMLElement);

@@ -36,4 +36,18 @@ describe("Menu", () => {
     await user.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("skips disabled items during arrow navigation", async () => {
+    const user = userEvent.setup();
+    render(
+      <Menu aria-label="Demo">
+        <MenuItem>Open</MenuItem>
+        <MenuItem disabled>Saved</MenuItem>
+        <MenuItem>Close</MenuItem>
+      </Menu>,
+    );
+    screen.getByRole("menuitem", { name: "Open" }).focus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Close" })).toHaveFocus();
+  });
 });

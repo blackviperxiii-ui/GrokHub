@@ -7,7 +7,7 @@ import {
   type ConnectorsChanged,
 } from "./api";
 import { ConnectorKey } from "./ConnectorKey";
-import { StatusLine, useNote } from "./ui";
+import { ExternalLink, StatusLine, useNote } from "./ui";
 
 export const PASTE_HINT = '{"mcpServers": {"name": {"command": "npx", "args": ["…"]}}}';
 
@@ -157,9 +157,7 @@ export function ConnectorAdd({
           <div className="card-title">Pick tools for {picking.name}</div>
           <div className="card-detail-line">{picking.permissions}</div>
           <div className="card-status">
-            <a href={picking.source} target="_blank" rel="noreferrer">
-              Source
-            </a>
+            <ExternalLink href={picking.source}>Source</ExternalLink>
           </div>
           {picking.tools.length === 0 ? (
             <p className="note">{PICKER_EMPTY}</p>
