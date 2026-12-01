@@ -190,6 +190,17 @@ fn write(p: &Path, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
+fn desktop_app(fx: &Fixture, file: &str, name: &str) {
+    write(
+        &fx.home()
+            .join(".local")
+            .join("share")
+            .join("applications")
+            .join(file),
+        &format!("[Desktop Entry]\nType=Application\nName={name}\n"),
+    );
+}
+
 fn ran(out: &TickOutcome) -> (usize, usize) {
     match out {
         TickOutcome::Ran { written, known, .. } => (*written, *known),
@@ -224,99 +235,63 @@ fn all_scopes_off_on_boot_reads_nothing() {
 /// A `files:<tmp>/Documents` grant indexes only that tree; `.ssh` keys and
 /// `secrets.json` inside it are skipped and appear nowhere.
 #[test]
-fn a_folder_grant_indexes_only_that_tree_and_never_hard_excludes() {
+fn a_folder_grant_writes_no_memories_and_reads_nothing() {
     let fx = Fixture::new("files");
-    let docs = fx.home().join("Documents");
+    let lib = fx.home().join("Library");
+    let subs = ["games", "docs", "notes"];
+    let mut n = 0;
+    for (ext, count) in [
+        ("idx", 50),
+        ("ff", 50),
+        ("md", 50),
+        ("pdf", 25),
+        ("txt", 25),
+    ] {
+        for k in 0..count {
+            let body = if ext == "md" {
+                "# Heading Fixture\n\nbody\n".to_string()
+            } else {
+                format!("fixture {ext} {k}\n")
+            };
+            write(&lib.join(subs[n % 3]).join(format!("f{k}.{ext}")), &body);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 200);
     write(
-        &docs.join("notes.md"),
-        "# Zebra Plan Fixture\n\nbody text\n## Budget Fixture\n",
-    );
-    write(
-        &docs.join("sub").join("todo.txt"),
-        "Groceries fixture\nmilk\n",
-    );
-    write(
-        &docs.join(".ssh").join("id_ed25519"),
+        &lib.join(".ssh").join("id_ed25519"),
         "FIXTURE-PRIVATE-KEY-MATERIAL\n",
     );
-    write(
-        &docs.join("secrets.json"),
-        "{\"token\":\"FIXTURE-SECRET-VALUE\"}\n",
-    );
-    write(&docs.join("vault.kdbx"), "FIXTURE-VAULT\n");
-    write(
-        &fx.home().join("Pictures").join("outside.md"),
-        "# Outside Fixture\n",
-    );
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(fx.home().join("Pictures"), docs.join("pics-link")).unwrap();
-    fx.grant(&Scope::Files(docs.display().to_string()));
+    let scope = Scope::Files(lib.display().to_string());
+    fx.grant(&scope);
 
     let mut sched = Scheduler::default();
     let out = sched.tick(&fx.env(NOW, false, &Power(false)));
-    assert_eq!(ran(&out), (2, 0), "{out:?}");
-
-    let index = ScopeIndex::load(&fx.cfg);
-    let key = Scope::Files(docs.display().to_string()).key();
-    let lines: Vec<&str> = index
-        .for_scope(&key)
-        .iter()
-        .map(|f| f.line.as_str())
-        .collect();
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(lines[0].starts_with("File notes.md · "), "{lines:?}");
-    assert!(
-        lines[0].ends_with(" · title: Zebra Plan Fixture · headings: Budget Fixture"),
-        "{lines:?}"
-    );
-    assert!(lines[1].starts_with("File sub/todo.txt · "), "{lines:?}");
-    assert!(
-        lines[1].ends_with(" · title: Groceries fixture"),
-        "{lines:?}"
-    );
-
-    let touched = fx.fs.touched_text();
-    for never in [
-        ".ssh",
-        "id_ed25519",
-        "secrets.json",
-        "vault.kdbx",
-        "Pictures",
-        "outside.md",
-    ] {
-        assert!(!touched.contains(never), "{never} was read:\n{touched}");
-        assert!(
-            !lines.iter().any(|l| l.contains(never)),
-            "{never} in a fact"
-        );
+    match &out {
+        TickOutcome::Ran { kind, written, .. } => {
+            assert_eq!((*kind, *written), ("files", 0), "{out:?}")
+        }
+        other => panic!("expected Ran, got {other:?}"),
     }
-    // On disk: nodes are sealed, the span holds counts only.
+    assert_eq!(fx.nodes(), 0);
+    assert_eq!(ScopeIndex::load(&fx.cfg).for_scope(&scope.key()).len(), 0);
+    let touched = fx.fs.touched_text();
+    for never in ["Library", ".idx", ".ff", "id_ed25519"] {
+        assert!(!touched.contains(never), "{never} was read:\n{touched}");
+    }
     let disk = fx.config_bytes();
-    for plain in [
-        "Zebra Plan Fixture",
-        "Groceries fixture",
-        "notes.md",
-        "FIXTURE-PRIVATE-KEY",
-        "FIXTURE-SECRET-VALUE",
-        "FIXTURE-VAULT",
-        "Outside Fixture",
-        "id_ed25519",
-        "secrets.json",
-    ] {
-        assert!(!disk.contains(plain), "{plain} is on disk in plain text");
+    for plain in [".idx", ".ff", "Heading", "FIXTURE-PRIVATE-KEY"] {
+        assert!(!disk.contains(plain), "{plain} is on disk");
     }
     let spans = hx::read_spans(&fx.cfg, INDEXER_TRACE).unwrap();
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].args_redacted, r#"{"scope":"files","tables":[]}"#);
-    assert_eq!(spans[0].result, "wrote 2, known 0");
-    assert_eq!(spans[0].decision, "allow");
-    assert_eq!(spans[0].origin, hx::Origin::Proactive);
-    assert!(spans[0].consent_ref.starts_with("g-"));
+    assert_eq!(spans[0].result, "wrote 0, known 0");
     fx.assert_no_egress();
 
-    // The same tree again, past the rescan: nothing new.
     let again = sched.tick(&fx.env(NOW + RESCAN_MS, false, &Power(false)));
-    assert_eq!(ran(&again), (0, 2));
+    assert_eq!(ran(&again), (0, 0));
+    assert_eq!(fx.nodes(), 0);
 }
 
 fn firefox_fixture(db: &Path) {
@@ -488,14 +463,13 @@ fn browser_history_reads_history_tables_from_a_temp_copy_only() {
 #[test]
 fn revoke_means_no_new_nodes_after_one_tick() {
     let fx = Fixture::new("revoke");
-    let docs = fx.home().join("Documents");
-    write(&docs.join("a.md"), "# A\n");
-    let id = fx.grant(&Scope::Files(docs.display().to_string()));
+    desktop_app(&fx, "a.desktop", "Alpha Fixture");
+    let id = fx.grant(&Scope::Apps);
     let mut sched = Scheduler::default();
     let power = Power(false);
     assert_eq!(ran(&sched.tick(&fx.env(NOW, false, &power))), (1, 0));
-    // Control: a new file is picked up on the next due tick while granted.
-    write(&docs.join("b.md"), "# B\n");
+    // Control: a new app is picked up on the next due tick while granted.
+    desktop_app(&fx, "b.desktop", "Beta Fixture");
     assert_eq!(
         ran(&sched.tick(&fx.env(NOW + RESCAN_MS, false, &power))),
         (1, 1)
@@ -503,7 +477,7 @@ fn revoke_means_no_new_nodes_after_one_tick() {
     let before = fx.nodes();
     assert_eq!(before, 2);
 
-    write(&docs.join("c.md"), "# C\n");
+    desktop_app(&fx, "c.desktop", "Gamma Fixture");
     assert_eq!(revoke_grant(&fx.cfg, &id), Ok(true));
     let reads = fx.fs.calls();
     assert_eq!(
@@ -516,12 +490,12 @@ fn revoke_means_no_new_nodes_after_one_tick() {
 }
 
 /// No keyring: Paused, and no node is written (never plaintext).
+
 #[test]
 fn no_keyring_pauses_and_writes_nothing() {
     let fx = Fixture::new("locked");
-    let docs = fx.home().join("Documents");
-    write(&docs.join("a.md"), "# Locked Fixture\n");
-    fx.grant(&Scope::Files(docs.display().to_string()));
+    desktop_app(&fx, "a.desktop", "Locked Fixture");
+    fx.grant(&Scope::Apps);
     fx.keys.set_available(false);
     use_key_store_for(&fx.cfg, fx.keys.clone());
     let mut sched = Scheduler::default();
@@ -595,11 +569,10 @@ fn battery_and_quiet_hours_mean_no_tick_work() {
 #[test]
 fn forget_these_purges_and_stays_forgotten() {
     let fx = Fixture::new("forget");
-    let docs = fx.home().join("Documents");
-    write(&docs.join("a.md"), "# A\n");
-    write(&docs.join("b.md"), "# B\n");
-    fx.grant(&Scope::Files(docs.display().to_string()));
-    let key = Scope::Files(docs.display().to_string()).key();
+    desktop_app(&fx, "a.desktop", "Alpha Fixture");
+    desktop_app(&fx, "b.desktop", "Beta Fixture");
+    fx.grant(&Scope::Apps);
+    let key = Scope::Apps.key();
     let mut sched = Scheduler::default();
     let power = Power(false);
     assert_eq!(ran(&sched.tick(&fx.env(NOW, false, &power))), (2, 0));

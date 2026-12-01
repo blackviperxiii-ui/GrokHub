@@ -298,4 +298,60 @@ mod tests {
             "identity_latency p50 {grown_ms:.3} ms vs baseline {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms samples {SAMPLES}"
         );
     }
+    #[test]
+    fn file_grant_and_system_lines_never_reach_the_user_block() {
+        use grokhub_core::amr::{NodeDraft, NodeType, Sensitivity};
+        let (dir, _guard) = temp_cfg("file-grant");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let seed = |id: &str, source: &str, body: &str| NodeDraft {
+            id: id.into(),
+            node_type: NodeType::Fact,
+            created: "2026-12-01T00:00:00Z".into(),
+            updated: "2026-12-01T00:00:00Z".into(),
+            source: source.into(),
+            confidence: 0.9,
+            tags: vec![],
+            body: format!("{body}\n"),
+            sensitivity: Sensitivity::Plain,
+            consent_ref: String::new(),
+        };
+        for draft in [
+            seed(
+                "scope-file-1",
+                "scope:files:/x",
+                "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
+            ),
+            seed(
+                "scope-file-2",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0001.idx · 8 KB · modified 2026-11-24",
+            ),
+            seed(
+                "scope-file-3",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0002.idx · 8 KB · modified 2026-11-24",
+            ),
+            seed(
+                "scope-system-1",
+                "scope:system_state",
+                "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
+            ),
+            seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
+        ] {
+            store.remember(&draft).unwrap();
+        }
+        let block = identity_blocks(&dir);
+        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        for never in ["SteamLibrary", ".idx", "disk C:"] {
+            assert!(!block.contains(never), "{never} in {block}");
+        }
+        assert_eq!(store.node_file_count(), 5, "hidden, never deleted");
+        let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &ids), Ok(3));
+    }
 }

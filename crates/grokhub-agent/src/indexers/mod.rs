@@ -240,10 +240,8 @@ fn browser_name(id: &str) -> &str {
 /// Read one scope. Only called after `decide` allowed it this tick.
 fn gather(scope: &Scope, env: &TickEnv<'_>) -> (Vec<Fact>, Vec<String>) {
     match scope {
-        Scope::Files(dir) => (
-            files::index_folder(env.fs, Path::new(dir)).facts,
-            Vec::new(),
-        ),
+        // A folder grant is for doing tasks, never for profiling the user.
+        Scope::Files(_) => (Vec::new(), Vec::new()),
         Scope::Apps => (
             apps::index_apps(env.fs, env.dirs, &apps::read_launch_counts(env.config_dir)),
             Vec::new(),

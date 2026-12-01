@@ -1,0 +1,1 @@
+- Folder access no longer turns your files into About you memories; old file entries are hidden and get cleaned up in the next update.
