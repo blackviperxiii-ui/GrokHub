@@ -3,10 +3,10 @@
 //! does nothing while it is off, and none of them runs while the cabin's
 //! scheduler beat is fresh (the cabin runs the same jobs when it is open).
 //!
-//! Downloads tidy only suggests: files move to the Trash after the person
-//! ticks them and approves the exact list. Model drop keeps only names with a
-//! model extension. Printers are only ever asked for their status, and only
-//! when they are on this network.
+//! Downloads tidy only suggests: Loadout moves the chosen files to the Trash
+//! or Recycle Bin when the person says so, and they can restore them from
+//! there. Model drop keeps only names with a model extension. Printers are
+//! only ever asked for their status, and only when they are on this network.
 
 use std::collections::BTreeSet;
 use std::io::Read;

@@ -779,7 +779,7 @@ impl HelperOffer {
                 "Pick how long the PC sits idle before it sleeps. Never during a game, a download or a task."
             }
             HelperOffer::Tidy => {
-                "Once a week I look at Downloads and suggest old installers, big old archives and duplicates. Nothing moves until you approve it."
+                "Once a week I look at Downloads and suggest old installers, big old archives and duplicates. Loadout moves them when you say so, and you can restore them from the Recycle Bin."
             }
         }
     }

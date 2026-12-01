@@ -1658,6 +1658,54 @@ mod tests {
         assert_eq!(card_chat_id(&"x".repeat(80)).len(), 64);
     }
 
+    /// A Downloads tidy card's Discuss carry includes the flagged paths.
+    #[test]
+    fn a_tidy_card_discuss_carries_its_file_list() {
+        use grokhub_core::downloads_tidy::{self as dt, FileInfo, Finding, Kind};
+        const MB: u64 = 1024 * 1024;
+        let found = vec![
+            Finding {
+                file: FileInfo {
+                    path: std::path::PathBuf::from("/home/user/Downloads/OldAppSetup.exe"),
+                    name: "OldAppSetup.exe".into(),
+                    bytes: 120 * MB,
+                    modified_ms: NOW - 20 * 24 * 60 * 60 * 1000,
+                },
+                kind: Kind::Installer,
+                why: "OldApp is already installed".into(),
+            },
+            Finding {
+                file: FileInfo {
+                    path: std::path::PathBuf::from("/home/user/Downloads/ToolInstaller.msi"),
+                    name: "ToolInstaller.msi".into(),
+                    bytes: 47 * MB,
+                    modified_ms: NOW - 12 * 24 * 60 * 60 * 1000,
+                },
+                kind: Kind::Installer,
+                why: "Tool is already installed".into(),
+            },
+        ];
+        let mut card = dt::card(&found, NOW).expect("card");
+        card.id = "tidy-1".into();
+        let d = dirs("tidy-discuss", &[card]);
+        let seed = discuss(&d.config, "tidy-1", NOW).expect("discuss");
+        assert_eq!(seed.text, DISCUSS_ASK);
+        let carry = seed.carry.expect("carry");
+        assert!(
+            carry.contains("/home/user/Downloads/OldAppSetup.exe"),
+            "{carry}"
+        );
+        assert!(
+            carry.contains("/home/user/Downloads/ToolInstaller.msi"),
+            "{carry}"
+        );
+        assert!(carry.contains("Flagged by the weekly Downloads check"), "{carry}");
+        assert!(
+            !carry.starts_with("Let's talk about this post"),
+            "must not fall back to discuss_seed: {carry}"
+        );
+    }
+
     #[test]
     fn ignore_for_now_and_remind_me_later_leave_no_less_of_this() {
         let d = dirs("ignore", &[reported()]);
