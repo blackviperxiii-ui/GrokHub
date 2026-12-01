@@ -1,16 +1,12 @@
-//! Order 0.1195 Slice 1: pure toggle-free `auto_route` decision table,
+//! Order 0.1195: pure toggle-free `auto_route` decision table,
 //! gaming guard, and usage-visibility-only snapshot.
 //!
-//! Behind an internal rollout flag (`auto_route.toml`, default `false` in
-//! Slice 1; removed in Slice 4). `Local first` still wins when enabled.
-
-use std::path::Path;
+//! Default-on whenever `Local first` is off (`is_active(false) == true`).
 
 use serde::{Deserialize, Serialize};
 
 use super::connectivity::NetState;
 
-pub const FLAG_FILE: &str = "auto_route.toml";
 pub const OFFLINE_GAMING_MSG: &str =
     "Offline while gaming — paused so no local model loads onto the GPU.";
 pub const HYBRID_MIN_STEPS: u32 = 3;
@@ -20,15 +16,12 @@ thread_local! {
     static TEST_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Internal Slice 1 rollout flag (default `false`; removed in Slice 4).
-pub fn flag_enabled(config_dir: &Path) -> bool {
+/// Active whenever `Local first` is off (and `#[cfg(test)]` hasn't forced it off).
+pub fn is_active(local_first: bool) -> bool {
     if let Some(v) = TEST_ENABLED.with(std::cell::Cell::get) {
         return v;
     }
-    let Ok(raw) = std::fs::read_to_string(config_dir.join(FLAG_FILE)) else {
-        return false;
-    };
-    crate::config_file::parse(FLAG_FILE, &raw, &["enabled"]).flag("enabled", false)
+    !local_first
 }
 
 #[cfg(test)]

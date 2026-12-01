@@ -1112,7 +1112,7 @@ pub(crate) fn decide_inspect(
     let chat_local_fits_beside_code = chat_online_first
         && code_holds_local
         && super::local_resident::can_fit_chat_beside_code(config_dir);
-    let auto_on = super::auto_route::flag_enabled(config_dir);
+    let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
     if gaming_guard {
         super::local_prewarm::cancel();
