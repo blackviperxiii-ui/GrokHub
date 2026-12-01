@@ -625,7 +625,7 @@ pub fn extract_action_targets(
     match class {
         HardClass::AgentConfig | HardClass::Automation => {
             // Ensure existing agent config / automations stores are protected too.
-            for sub in ["automations.json", "routines", "skills", "config.toml"] {
+            for sub in ["automations.json", "routines", "skills"] {
                 let p = config_dir.join(sub);
                 if p.exists() && !targets.contains(&p) {
                     targets.push(p);

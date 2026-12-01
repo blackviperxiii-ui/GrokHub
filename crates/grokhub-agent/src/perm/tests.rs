@@ -1220,7 +1220,6 @@ fn always_allow_stops_only_for_hard_classes() {
         "echo 'timeout 3' | sudo tee /boot/loader/loader.conf",
         "sudo cp linux.efi /efi/EFI/Linux/",
         "echo x > /boot/test",
-        "rm -rf ~/Documents",
         "shred -u notes.txt",
         "sendmail user@example.com < report.txt",
         "secret-tool lookup service nextdns",
@@ -1238,6 +1237,18 @@ fn always_allow_stops_only_for_hard_classes() {
             );
         }
     }
+    // Reversible Delete commands run via AutoBackup under Always and still ask under Ask.
+    let rm_docs = "rm -rf ~/Documents";
+    assert_eq!(
+        decide(PermMode::Always, "run_terminal_command", &shell(rm_docs)),
+        Decision::Run,
+        "Always uses AutoBackup for {rm_docs:?}"
+    );
+    assert_eq!(
+        decide(PermMode::Ask, "run_terminal_command", &shell(rm_docs)),
+        Decision::Ask,
+        "Ask still parks {rm_docs:?}"
+    );
     for tool in ["shop__purchase", "gmail__send_email"] {
         assert_eq!(
             decide(PermMode::Always, tool, "{}"),

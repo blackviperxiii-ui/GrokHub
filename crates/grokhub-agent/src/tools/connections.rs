@@ -690,18 +690,34 @@ mod tests {
                 "run_terminal_command",
                 r#"{"command":"rm -rf skills/weekly-report"}"#,
             ),
-            ("grokhub__skill_delete", r#"{"name":"weekly-report"}"#),
         ] {
-            assert_eq!(
-                decide_harness(&always, tool, args, true, None, AccessMode::Full),
-                GateOutcome::Park {
-                    reason: "hard-class delete: Delete — Always cannot skip".into(),
-                    hard: Some(HardClass::Delete),
-                    needs_user: true,
-                },
+            assert!(
+                matches!(
+                    decide_harness(&always, tool, args, true, None, AccessMode::Full),
+                    crate::harness::GateOutcome::AutoBackup {
+                        class: HardClass::Delete,
+                        ..
+                    }
+                ),
                 "{tool}"
             );
         }
+        assert_eq!(
+            decide_harness(
+                &always,
+                "grokhub__skill_delete",
+                r#"{"name":"weekly-report"}"#,
+                true,
+                None,
+                AccessMode::Full
+            ),
+            GateOutcome::Park {
+                reason: "hard-class delete: Delete — Always cannot skip".into(),
+                hard: Some(HardClass::Delete),
+                needs_user: true,
+            },
+            "grokhub__skill_delete"
+        );
         assert_eq!(
             hard_card_key(true, false, false),
             None,

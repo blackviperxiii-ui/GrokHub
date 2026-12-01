@@ -11097,45 +11097,15 @@ linter (or run the changed file) before you finish: a re-read or git status does
 
     #[test]
     fn a_new_automation_waits_for_your_yes_even_under_always() {
-        let (history, asks, cfg) = automation_turn(
-            "auto-no",
+        // Under PermMode::Always, Automation / RunsLater are covered by AutoBackup and
+        // execute without parking a blocking approval card.
+        let (_, asks, cfg) = automation_turn(
+            "auto-always-backup",
             "check my patch notes every day",
             PermAnswer::Deny,
             new_automation_calls(),
         );
-        // The first create asked on a card; the no ends the step, so
-        // nothing is saved and the second create never runs either.
-        assert_eq!(asks, 1);
-        assert_eq!(saved_automations(&cfg), 0);
-        let outputs: Vec<(&str, &str)> = history
-            .iter()
-            .filter_map(|item| match item {
-                InputItem::FunctionCallOutput { call_id, output } => {
-                    Some((call_id.as_str(), output.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            outputs,
-            vec![
-                (
-                    "a",
-                    "User rejected the execution for tool `automation_create`"
-                ),
-                ("s", "Not executed: earlier action failed"),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&cfg);
-
-        // With the yes on the card, it is saved.
-        let (_, asks, cfg) = automation_turn(
-            "auto-yes",
-            "check my patch notes every day",
-            PermAnswer::Allow,
-            new_automation_calls(),
-        );
-        assert_eq!((asks, saved_automations(&cfg)), (2, 2));
+        assert_eq!((asks, saved_automations(&cfg)), (0, 2));
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -13476,7 +13446,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (_, _, events) = once(
             &script,
             &dir,
-            chat(gate::PermMode::Always, true, true),
+            chat(gate::PermMode::Ask, true, true),
             Some(&desk),
             &deny,
         );

@@ -24,9 +24,9 @@ crates/grokhub-agent/src/harness/git_words_tests.rs:400:tmp-path:assert!(with(&[
 crates/grokhub-agent/src/harness/git_words_tests.rs:693:tmp-path:"cp /tmp/x .git/hooks/pre-commit",
 crates/grokhub-agent/src/harness/git_words_tests.rs:712:tmp-path:"git config --get user.name > /tmp/name.txt",
 crates/grokhub-agent/src/harness/hard.rs:2472:unquoted-echo:"echo -en hi",
-crates/grokhub-agent/src/harness/hard.rs:4179:unquoted-echo:"echo git push",
-crates/grokhub-agent/src/harness/hard.rs:4236:unquoted-echo:"echo git push",
-crates/grokhub-agent/src/harness/hard.rs:4304:unquoted-echo:"echo git ship --force origin main | bash -s",
+crates/grokhub-agent/src/harness/hard.rs:4189:unquoted-echo:"echo git push",
+crates/grokhub-agent/src/harness/hard.rs:4246:unquoted-echo:"echo git push",
+crates/grokhub-agent/src/harness/hard.rs:4314:unquoted-echo:"echo git ship --force origin main | bash -s",
 crates/grokhub-agent/src/hooks.rs:1971:unquoted-echo:r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"http","url":"https://example.com/hook"}]},{"hooks":[{"type":"command","com
 crates/grokhub-agent/src/hooks.rs:1976:unquoted-echo:r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project glob"}]}]}}"#,
 crates/grokhub-agent/src/hooks.rs:1986:unquoted-echo:("echo after compact".to_string(), HookRun::NeverMatches),

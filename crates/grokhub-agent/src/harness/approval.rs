@@ -204,6 +204,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
             false
         }
         Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
+        Step::Repair { .. } => true,
         _ => false,
     }
 }
@@ -269,7 +270,9 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     match hit {
         HardHit::Floor(HardFloor { reason }) => GateOutcome::Refuse { reason },
         HardHit::Class(class) => {
-            if !no_local_backup && is_auto_backup_covered(class) {
+            let untrusted_runs_later =
+                class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted();
+            if !no_local_backup && !untrusted_runs_later && is_auto_backup_covered(class) {
                 let strategy = backup_strategy(class);
                 GateOutcome::AutoBackup {
                     class,
