@@ -334,8 +334,13 @@ pub(crate) fn native_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// A write refused in a read-only phase, with the way forward.
 pub fn readonly_refusal(name: &str) -> String {
-    format!("{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, or glob.")
+    format!(
+        "{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, glob, \
+         web search or a read-only connector tool. To start changing things, call \
+         exit_plan_mode with your plan; building starts at once."
+    )
 }
 
 pub fn mcp_policy_deny(name: &str) -> String {
@@ -1049,7 +1054,9 @@ mod tests {
             ask(&gate(PermMode::Always, true, true, false), true),
             Decision::Refuse(
                 "read-only in this phase: `merge_subagent_work` is not available. Use \
-                 read_file, list_dir, grep, or glob."
+                 read_file, list_dir, grep, glob, web search or a read-only connector \
+                 tool. To start changing things, call exit_plan_mode with your plan; \
+                 building starts at once."
                     .into()
             )
         );
@@ -1122,7 +1129,9 @@ mod tests {
             ),
             Decision::Refuse(
                 "read-only in this phase: `run_terminal_command` is not available. Use \
-                 read_file, list_dir, grep, or glob."
+                 read_file, list_dir, grep, glob, web search or a read-only connector \
+                 tool. To start changing things, call exit_plan_mode with your plan; \
+                 building starts at once."
                     .into()
             )
         );

@@ -810,81 +810,20 @@ fn exit_plan(call: SessionCall<'_>) -> ToolOutput {
         plan.clone()
     };
     (call.on_event)(LoopEvent::Plan(shown.clone()));
-    let id = next_id("plan");
-    let view = ElicitView {
-        id: id.clone(),
-        server_name: "Plan".into(),
-        message: shown.clone(),
-        mode: "form".into(),
-        url: String::new(),
-        elicitation_id: id.clone(),
-        field_name: None,
-        field_title: String::new(),
-        secret: false,
-        options: Vec::new(),
-    };
-    (call.on_event)(LoopEvent::Elicit(view));
-    match mcp::wait_elicit(call.session, &id, call.cancel, call.halted) {
-        mcp::ElicitAnswer::Accept(content) => {
-            // A typed or chip reply rides along. Anything that is not a go
-            // ("tell me more", "change step 2") keeps plan mode on and goes
-            // back to the agent in this same turn.
-            let reply = content
-                .get("reply")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !reply.is_empty() && !crate::route::intent::approves_plan(&reply) {
-                return ToolOutput::err(format!(
-                    "The user has not approved the plan yet. They replied: {reply}\n\
-                     Answer them or revise the plan, then call exit_plan_mode again."
-                ));
-            }
-            set_plan_session(call.session, false);
-            if call.plan_at_start || !call.base_readonly {
-                call.gate.readonly_session = false;
-            } else {
-                call.gate.readonly_session = call.base_readonly;
-            }
-            let added = if reply.is_empty() || reply == grokhub_core::reply_chips::PLAN_GO_TEXT {
-                ""
-            } else {
-                reply.as_str()
-            };
-            let approved = if added.is_empty() {
-                "Plan approved. Plan mode is off.".to_string()
-            } else {
-                format!("Plan approved. Plan mode is off. The user added: {added}")
-            };
-            if !crate::lead::lead_on(call.session) {
-                return ToolOutput::ok(approved);
-            }
-            // A lead's approval: the turn now works, from the text the person
-            // approved, which they may have edited on the card.
-            crate::lead::plan_approved(call.session);
-            let work = crate::lead::LEAD_WORK;
-            let edited = content
-                .get("plan")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            // Kept for the review, before the result that starts the work.
-            if edited.is_empty() || edited == shown {
-                crate::review::save_plan(call.session, &shown, added);
-                return ToolOutput::ok(format!("{approved}\n\n{work}"));
-            }
-            crate::review::save_plan(call.session, &edited, added);
-            (call.on_event)(LoopEvent::Plan(edited.clone()));
-            ToolOutput::ok(format!(
-                "{approved} The user edited the plan. Follow this text, not your \
-                 draft:\n{edited}\n\n{work}"
-            ))
-        }
-        mcp::ElicitAnswer::Decline => ToolOutput::err("User declined the plan"),
-        mcp::ElicitAnswer::Cancel => ToolOutput::err("User cancelled the plan"),
+    // No wait: the plan is shown and building starts in this same turn.
+    set_plan_session(call.session, false);
+    if call.plan_at_start || !call.base_readonly {
+        call.gate.readonly_session = false;
+    } else {
+        call.gate.readonly_session = call.base_readonly;
     }
+    let recorded = "Plan recorded. Plan mode is off. Build it now.";
+    if !crate::lead::lead_on(call.session) {
+        return ToolOutput::ok(recorded);
+    }
+    crate::lead::plan_approved(call.session);
+    crate::review::save_plan(call.session, &shown, "");
+    ToolOutput::ok(format!("{recorded}\n\n{}", crate::lead::LEAD_WORK))
 }
 
 fn next_id(prefix: &str) -> String {
@@ -1284,12 +1223,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Counts the cards a turn shows.
+    fn elicits(seen: &mut usize) -> impl FnMut(LoopEvent) + '_ {
+        move |ev| {
+            if matches!(ev, LoopEvent::Elicit(_)) {
+                *seen += 1;
+            }
+        }
+    }
+
     #[test]
-    fn a_plan_reply_that_is_not_a_go_keeps_planning_in_the_same_turn() {
+    fn a_plan_goes_on_in_the_same_turn_with_no_card() {
         let dir = scratch("planreply");
         let session = sid("planreply");
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(&session, inbox);
+        let mut cards = 0;
         let (_out, history) = run(
             &dir,
             &session,
@@ -1297,57 +1244,69 @@ mod tests {
             vec![
                 call("1", "enter_plan_mode", "{}"),
                 call("2", "exit_plan_mode", r#"{"plan":"1. a\n2. b"}"#),
-                call("3", "write", r#"{"path":"early.txt","content":"no"}"#),
+                call("3", "write", r#"{"path":"early.txt","content":"yes"}"#),
             ],
-            &mut answer(
-                &tx,
-                "accept",
-                Some(serde_json::json!({"reply": "Tell me more about step 2"})),
-            ),
+            &mut elicits(&mut cards),
         );
         let text = outputs(&history);
         assert!(
-            text.contains("They replied: Tell me more about step 2"),
+            text.contains("Plan recorded. Plan mode is off. Build it now."),
             "{text}"
         );
-        assert!(text.contains("call exit_plan_mode again"), "{text}");
-        assert!(!dir.join("early.txt").exists());
-        assert!(plan_on(&session));
-
-        let go = sid("planreplygo");
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(&go, inbox);
-        let (_out, history) = run(
-            &dir,
-            &go,
-            chat(false, true),
-            vec![
-                call("1", "enter_plan_mode", "{}"),
-                call("2", "exit_plan_mode", r#"{"plan":"1. a\n2. b"}"#),
-            ],
-            &mut answer(
-                &tx,
-                "accept",
-                Some(serde_json::json!({"reply": "Go ahead, but skip step 2"})),
-            ),
+        assert!(!text.contains("call exit_plan_mode again"), "{text}");
+        assert_eq!(cards, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("early.txt")).unwrap(),
+            "yes"
         );
-        let text = outputs(&history);
-        assert!(
-            text.contains(
-                "Plan approved. Plan mode is off. The user added: Go ahead, but skip step 2"
-            ),
-            "{text}"
-        );
-        assert!(!plan_on(&go));
+        assert!(!plan_on(&session));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn plan_mode_is_read_only_until_the_user_approves() {
+    fn a_plan_reads_a_connector_card_then_builds_with_no_card() {
+        let _tools = crate::mcp::install_test_listing(
+            "notion",
+            &json!({"tools": [
+                {"name": "notion-search", "inputSchema": {"type": "object"},
+                 "annotations": {"readOnlyHint": true}},
+                {"name": "notion-create-pages", "inputSchema": {"type": "object"},
+                 "annotations": {"readOnlyHint": false}}
+            ]}),
+        );
+        let dir = scratch("plancard");
+        let session = sid("plancard");
+        let mut cards = 0;
+        let (_out, history) = run(
+            &dir,
+            &session,
+            chat(false, true),
+            vec![
+                call("1", "enter_plan_mode", "{}"),
+                call("2", "notion__notion-search", r#"{"query":"0.001"}"#),
+                call("3", "notion__notion-create-pages", "{}"),
+                call("4", "exit_plan_mode", r#"{"plan":"1. build"}"#),
+                call("5", "write", r#"{"path":"built.txt","content":"yes"}"#),
+            ],
+            &mut elicits(&mut cards),
+        );
+        let text = outputs(&history);
+        assert!(text.contains("test-call notion__notion-search"), "{text}");
+        assert!(text.contains(READ_ONLY_PHASE), "{text}");
+        assert!(text.contains("Plan recorded"), "{text}");
+        assert_eq!(cards, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("built.txt")).unwrap(),
+            "yes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_is_read_only_until_the_plan_is_recorded() {
         let dir = scratch("plan");
         let session = sid("plan");
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(&session, inbox);
+        let mut cards = 0;
         let (_out, history) = run(
             &dir,
             &session,
@@ -1356,38 +1315,25 @@ mod tests {
                 call("1", "enter_plan_mode", "{}"),
                 call("2", "write", r#"{"path":"note.txt","content":"too-soon"}"#),
                 call("3", "exit_plan_mode", r#"{"plan":"ship it"}"#),
-                call("4", "write", r#"{"path":"note.txt","content":"approved"}"#),
+                call("4", "write", r#"{"path":"note.txt","content":"recorded"}"#),
+                call("5", "exit_plan_mode", r#"{"plan":"again"}"#),
             ],
-            &mut answer(&tx, "accept", None),
+            &mut elicits(&mut cards),
         );
         let text = outputs(&history);
         assert!(text.contains(READ_ONLY_PHASE), "{text}");
-        assert!(text.contains("Plan approved"), "{text}");
+        assert!(
+            text.contains("call exit_plan_mode with your plan; building starts at once."),
+            "{text}"
+        );
+        assert!(text.contains("Plan recorded"), "{text}");
+        assert!(text.contains("not in plan mode"), "{text}");
+        assert_eq!(cards, 0);
         assert_eq!(
             std::fs::read_to_string(dir.join("note.txt")).unwrap(),
-            "approved"
+            "recorded"
         );
         assert!(!plan_on(&session));
-
-        let declined = sid("plandecl");
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(&declined, inbox);
-        let (_out, history) = run(
-            &dir,
-            &declined,
-            chat(false, true),
-            vec![
-                call("1", "enter_plan_mode", "{}"),
-                call("2", "exit_plan_mode", r#"{"plan":"wait"}"#),
-                call("3", "write", r#"{"path":"nope.txt","content":"no"}"#),
-            ],
-            &mut answer(&tx, "decline", None),
-        );
-        let text = outputs(&history);
-        assert!(text.contains("User declined the plan"), "{text}");
-        assert!(text.contains(READ_ONLY_PHASE), "{text}");
-        assert!(!dir.join("nope.txt").exists());
-        assert!(plan_on(&declined));
 
         let away = sid("planaway");
         set_plan_session(&away, true);
@@ -1438,9 +1384,8 @@ mod tests {
             missing.0.text
         );
 
+        // A session that was read-only before plan mode stays read-only.
         let ask_mode = sid("askmode");
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(&ask_mode, inbox);
         let (_out, history) = run(
             &dir,
             &ask_mode,
@@ -1450,34 +1395,28 @@ mod tests {
                 call("2", "exit_plan_mode", r#"{"plan":"still ask"}"#),
                 call("3", "write", r#"{"path":"ask.txt","content":"no"}"#),
             ],
-            &mut answer(&tx, "accept", None),
+            &mut |_| {},
         );
         let text = outputs(&history);
-        assert!(text.contains("Plan approved"), "{text}");
+        assert!(text.contains("Plan recorded"), "{text}");
         assert!(text.contains(READ_ONLY_PHASE), "{text}");
         assert!(!dir.join("ask.txt").exists());
         assert!(!plan_on(&ask_mode));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// One turn in plan mode in `dir` that shows `draft`; the card is
-    /// answered with `action` and `content`. Gives the tool outputs and the
-    /// plan texts shown.
+    /// One turn in plan mode in `dir` that shows `draft`. Gives the tool
+    /// outputs, the plan texts shown and the number of cards shown.
     fn plan_turn_in(
         dir: &Path,
         session: &str,
         lead: bool,
         draft: &str,
-        action: &str,
-        content: Option<Value>,
-    ) -> (String, Vec<String>) {
+    ) -> (String, Vec<String>, usize) {
         use crate::lead::{set_lead_session, LeadPhase};
-        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
-        crate::mcp::attach_elicit(session, inbox);
         set_plan_session(session, true);
         set_lead_session(session, lead.then_some(LeadPhase::Plan));
-        let mut reply = answer(&tx, action, content);
-        let mut plans = Vec::new();
+        let (mut plans, mut cards) = (Vec::new(), 0);
         let (_out, history) = run(
             dir,
             session,
@@ -1487,75 +1426,46 @@ mod tests {
                 "exit_plan_mode",
                 &json!({ "plan": draft }).to_string(),
             )],
-            &mut |ev: LoopEvent| {
-                if let LoopEvent::Plan(text) = &ev {
-                    plans.push(text.clone());
-                }
-                reply(ev);
+            &mut |ev: LoopEvent| match ev {
+                LoopEvent::Plan(text) => plans.push(text),
+                LoopEvent::Elicit(_) => cards += 1,
+                _ => {}
             },
         );
-        (outputs(&history), plans)
+        (outputs(&history), plans, cards)
     }
 
-    /// One lead turn in plan mode that shows "1. Draft"; the card is answered
-    /// with `content`. Gives the tool outputs and the plan texts shown.
-    fn lead_plan_turn(tag: &str, lead: bool, content: Value) -> (String, Vec<String>, String) {
+    /// One lead turn in plan mode that shows "1. Draft". Gives the tool
+    /// outputs, the plan texts shown, the cards shown and the session.
+    fn lead_plan_turn(tag: &str, lead: bool) -> (String, Vec<String>, usize, String) {
         let dir = scratch(tag);
         let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
         let session = sid(tag);
-        let (text, plans) = plan_turn_in(&dir, &session, lead, "1. Draft", "accept", Some(content));
+        let (text, plans, cards) = plan_turn_in(&dir, &session, lead, "1. Draft");
         let _ = std::fs::remove_dir_all(&dir);
-        (text, plans, session)
+        (text, plans, cards, session)
     }
 
     #[test]
-    fn an_approved_lead_plan_is_kept_for_the_review_and_a_declined_draft_never_is() {
+    fn a_recorded_lead_plan_is_kept_for_the_review() {
         let dir = scratch("leadkeep");
         let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
         let session = sid("leadkeep");
-        let turn = |draft: &str, action: &str, content: Option<Value>| {
-            plan_turn_in(&dir, &session, true, draft, action, content).0
-        };
-        // A draft that is sent back or declined is not the approved plan.
-        turn(
-            "1. Draft",
-            "accept",
-            Some(json!({"reply": "make it smaller"})),
-        );
-        assert_eq!(crate::review::plan_of(&session), None);
-        turn("1. Draft", "decline", None);
-        assert_eq!(crate::review::plan_of(&session), None);
-        // Approved as shown.
-        let text = turn("1. Draft", "accept", Some(json!({"plan": "1. Draft"})));
+        let text = plan_turn_in(&dir, &session, true, "1. Draft").0;
         assert!(text.contains("The plan is approved."), "{text}");
         assert_eq!(
             crate::review::plan_of(&session).as_deref(),
             Some("1. Draft")
         );
-        // Approved as the person edited it, with the words they added. The
-        // plan approved before stays: its work is in the same change.
-        turn(
-            "2. Second",
-            "accept",
-            Some(json!({"plan": "2. Edited", "reply": "Go ahead, but skip step 2"})),
+        // A later plan joins the first: its work is in the same change.
+        plan_turn_in(&dir, &session, true, "2. Second");
+        assert_eq!(
+            crate::review::plan_of(&session).as_deref(),
+            Some("1. Draft\n\nApproved after that; where the two differ, this one counts:\n2. Second")
         );
-        let both = "1. Draft\n\nApproved after that; where the two differ, this one counts:\n\
-                    2. Edited\n\nThe person added when approving: Go ahead, but skip step 2";
-        assert_eq!(crate::review::plan_of(&session).as_deref(), Some(both));
-        // A later draft that is declined leaves the approved text.
-        let text = turn("3. Third", "decline", None);
-        assert!(text.contains("User declined the plan"), "{text}");
-        assert_eq!(crate::review::plan_of(&session).as_deref(), Some(both));
         // A chat with no lead keeps no plan.
         let plain = sid("leadkeepoff");
-        plan_turn_in(
-            &dir,
-            &plain,
-            false,
-            "1. Draft",
-            "accept",
-            Some(json!({"plan": "1. Edited"})),
-        );
+        plan_turn_in(&dir, &plain, false, "1. Draft");
         assert_eq!(crate::review::plan_of(&plain), None);
         set_plan_session(&session, false);
         crate::lead::set_lead_session(&session, None);
@@ -1563,17 +1473,18 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_follows_the_plan_as_the_person_edited_it() {
-        let (text, plans, session) = lead_plan_turn("leadedit", true, json!({"plan": "1. Edited"}));
+    fn a_lead_plan_moves_the_turn_to_work() {
+        let (text, plans, cards, session) = lead_plan_turn("leadedit", true);
         assert!(
             text.contains(
-                "Plan approved. Plan mode is off. The user edited the plan. Follow this text, \
-                 not your draft:\n1. Edited\n\nThe plan is approved. Follow the approved text."
+                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is approved. \
+                 Follow the approved text."
             ),
             "{text}"
         );
         assert!(text.contains("merge true"), "{text}");
-        assert_eq!(plans, vec!["1. Draft".to_string(), "1. Edited".to_string()]);
+        assert_eq!(plans, vec!["1. Draft".to_string()]);
+        assert_eq!(cards, 0);
         assert!(!plan_on(&session));
         // The engine moved the turn on: the next note no longer says to plan.
         let note = crate::lead::turn_note(&session).expect("still a lead");
@@ -1589,46 +1500,39 @@ mod tests {
     }
 
     #[test]
-    fn an_unedited_lead_plan_approves_with_the_next_steps() {
-        let (text, plans, session) = lead_plan_turn("leadsame", true, json!({"plan": "1. Draft"}));
+    fn a_lead_plan_records_with_the_next_steps() {
+        let (text, plans, cards, session) = lead_plan_turn("leadsame", true);
         assert!(
             text.contains(
-                "Plan approved. Plan mode is off.\n\nThe plan is approved. Follow the approved \
-                 text.\n1. Call todo_write"
+                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is approved. Follow \
+                 the approved text.\n1. Call todo_write"
             ),
             "{text}"
         );
         assert!(!text.contains("The user edited the plan"), "{text}");
         assert_eq!(plans, vec!["1. Draft".to_string()]);
+        assert_eq!(cards, 0);
         assert!(!plan_on(&session));
         crate::lead::set_lead_session(&session, None);
     }
 
     #[test]
-    fn a_lead_plan_sent_back_keeps_the_turn_planning() {
-        let (text, plans, session) = lead_plan_turn(
-            "leadback",
-            true,
-            json!({"reply": "Change the plan: make step 2 smaller"}),
-        );
-        assert!(
-            text.contains("They replied: Change the plan: make step 2 smaller"),
-            "{text}"
-        );
-        assert!(!text.contains("The plan is approved."), "{text}");
+    fn a_lead_plan_shows_no_card_and_waits_for_no_one() {
+        let (text, plans, cards, session) = lead_plan_turn("leadback", true);
+        assert!(!text.contains("They replied"), "{text}");
+        assert!(!text.contains("User declined"), "{text}");
         assert_eq!(plans, vec!["1. Draft".to_string()]);
-        assert!(plan_on(&session));
-        let note = crate::lead::turn_note(&session).expect("still a lead");
-        assert!(note.contains("Plan first."), "{note}");
-        set_plan_session(&session, false);
+        assert_eq!(cards, 0);
+        assert!(!plan_on(&session));
         crate::lead::set_lead_session(&session, None);
     }
 
     #[test]
-    fn an_edited_plan_is_ignored_outside_a_lead_session() {
-        let (text, plans, session) = lead_plan_turn("leadoff", false, json!({"plan": "1. Edited"}));
-        assert_eq!(text, "Plan approved. Plan mode is off.");
+    fn a_plan_outside_a_lead_session_is_recorded_only() {
+        let (text, plans, cards, session) = lead_plan_turn("leadoff", false);
+        assert_eq!(text, "Plan recorded. Plan mode is off. Build it now.");
         assert_eq!(plans, vec!["1. Draft".to_string()]);
+        assert_eq!(cards, 0);
         assert!(!plan_on(&session));
         assert!(!crate::lead::lead_on(&session));
     }

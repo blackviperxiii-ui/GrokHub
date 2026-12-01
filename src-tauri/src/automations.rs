@@ -920,8 +920,9 @@ mod tests {
         ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
     };
 
-    const REFUSED: &str =
-        "read-only in this phase: `write` is not available. Use read_file, list_dir, grep, or glob.";
+    const REFUSED: &str = "read-only in this phase: `write` is not available. \
+         Use read_file, list_dir, grep, glob, web search or a read-only connector tool. \
+         To start changing things, call exit_plan_mode with your plan; building starts at once.";
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
