@@ -353,4 +353,16 @@ describe("Objectives beside chat", () => {
     expect(screen.queryByRole("complementary", { name: "Snapshot" })).toBeNull();
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(2);
   });
+
+  it("mounts ChatSide and ChatSnapshot together with 1 getPcSnapshot call, not 2", async () => {
+    render(
+      <>
+        <ChatSide active conversationId="c1" pulse={false} onOpen={() => {}} />
+        <ChatSnapshot active onOpen={() => {}} />
+      </>,
+    );
+    await screen.findByRole("region", { name: "PC loadout" });
+    await screen.findByRole("complementary", { name: "Snapshot" });
+    expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
+  });
 });

@@ -190,6 +190,7 @@ pub mod skills;
 pub mod slash;
 pub mod slash_ops;
 pub mod spend_cards;
+pub mod startup_timing;
 mod steam_checks;
 pub mod storage;
 mod stt_stream;
@@ -3456,7 +3457,7 @@ fn home_args(
 }
 
 /// Runs `read` off the main thread with the sources `args` names.
-async fn home_read<T: Send + 'static>(
+pub(crate) async fn home_read<T: Send + 'static>(
     args: HomeArgs,
     read: impl FnOnce(&home::Sources<'_>) -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -3496,13 +3497,14 @@ async fn set_home_layout(
 }
 
 /// Home: the cabin's tiles from `home_layout.json`, filled where the shell
-/// can.
+/// can (all reads use local JSON and background snapshots).
 #[tauri::command]
 async fn get_home(
     state: State<'_, ShellState>,
     clock: automations::Clock,
     conversation_id: Option<String>,
 ) -> Result<home::Page, String> {
+    startup_timing::mark_first_invoke("get_home");
     home_read(home_args(&state, clock, conversation_id, None), home::page).await
 }
 
@@ -3511,6 +3513,7 @@ async fn get_home(
 async fn get_pc_snapshot(
     state: State<'_, ShellState>,
 ) -> Result<grokhub_core::home::TileView, String> {
+    startup_timing::mark_first_invoke("get_pc_snapshot");
     let dir = state.config_dir.clone();
     off_main(move || home_tiles::pc_tile(&dir)).await
 }
@@ -9241,19 +9244,30 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             arg(args, "mood")?,
             arg(args, "tool")?,
         )),
-        "get_home" | "get_mission" => {
-            let args = home_args(
+        "get_home" | "get_home_layout" | "get_home_slot" | "get_mission" => {
+            let module: Option<String> = if command == "get_home_slot" {
+                Some(arg(args, "module")?)
+            } else {
+                None
+            };
+            let home = home_args(
                 &state,
                 arg(args, "clock")?,
                 arg(args, "conversationId")?,
                 Some(Arc::clone(&web)),
             );
-            if command == "get_home" {
-                out(block_on(home_read(args, home::page))?)
-            } else {
-                out(block_on(home_read(args, |src| {
+            match command {
+                "get_home" => out(block_on(home_read(home, home::page))?),
+                "get_home_layout" => out(block_on(home_read(home, home::layout_page))?),
+                "get_home_slot" => {
+                    let module = module.unwrap_or_default();
+                    out(block_on(home_read(home, move |src| {
+                        home::slot_tile(&module, src)
+                    }))?)
+                }
+                _ => out(block_on(home_read(home, |src| {
                     home::mission_for(src, src.clock.now_ms)
-                }))?)
+                }))?),
             }
         }
         "get_goals" => out(block_on(get_goals(state, arg(args, "clock")?))?),
@@ -9655,7 +9669,7 @@ fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
             if view.updatable {
                 if let Ok(Some(update)) = shell_update::plugin::check(&app, &config_dir).await {
                     view.available = Some(update.version);
-                    let _ = app.emit(shell_update::UPDATE_EVENT, view);
+                    startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
             }
             tokio::time::sleep(shell_update::CHECK_EVERY).await;
@@ -9945,6 +9959,7 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    startup_timing::mark_process_start();
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
@@ -9960,6 +9975,8 @@ pub fn run() {
             #[cfg(mobile)]
             phone_home(app)?;
             let config_dir = grokhub_agent::perm::config_dir();
+            startup_timing::init_log(&config_dir);
+            startup_timing::mark("setup_begin");
             // One app per profile: the egui cabin may hold this config dir.
             #[cfg(desktop)]
             if !app_guard::take_profile(app.handle(), &config_dir) {
@@ -9983,8 +10000,12 @@ pub fn run() {
                 });
             }
             // Before anything reads the local model catalog.
+            let t_tidy = std::time::Instant::now();
             catalog_refresh::tidy(&config_dir);
+            startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
+            let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
+            startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
                 install_desktop_host();
@@ -10061,11 +10082,19 @@ pub fn run() {
             pc_health::start(config_dir.clone());
             // The learning engine: chips, cards and runs record to it from
             // here on. Memory only, with one small write when one is due.
+            let t_learn = std::time::Instant::now();
             grokhub_core::learn::hub::start(&config_dir);
+            startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
-            os_extras::setup(app.handle(), &loaded);
+            {
+                let t_extras = std::time::Instant::now();
+                os_extras::setup(app.handle(), &loaded);
+                startup_timing::mark_step_if_slow("os_extras_setup", t_extras);
+            }
             let text_size = loaded.text_size;
+            let t_sessions = std::time::Instant::now();
             let code_sessions = code_sessions::Folders::open(config_dir.clone());
+            startup_timing::mark_step_if_slow("code_sessions_open", t_sessions);
             app.manage(ShellState {
                 config_dir,
                 settings: Mutex::new(loaded),
@@ -10086,6 +10115,9 @@ pub fn run() {
                 game_session: Mutex::default(),
                 chat_pick: Mutex::default(),
             });
+            startup_timing::mark("state_managed");
+            #[cfg(desktop)]
+            home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
             skill_install::setup_from_env(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -10261,10 +10293,13 @@ pub fn run() {
             model_wait::start_watch(
                 app.state::<ShellState>().config_dir.clone(),
                 move |resume| {
-                    let _ = told.emit(model_wait::MODEL_BACK_EVENT, resume);
+                    startup_timing::emit_or_queue(&told, model_wait::MODEL_BACK_EVENT, &resume);
                 },
             );
+            let t_window = std::time::Instant::now();
             build_main_window(app)?;
+            startup_timing::mark_step_if_slow("build_main_window", t_window);
+            startup_timing::mark("window_built");
             #[cfg(desktop)]
             {
                 let settings = current(&app.state::<ShellState>());
@@ -10942,7 +10977,10 @@ pub fn run() {
             reveal_saved,
             get_background,
             get_home,
+            home::get_home_layout,
+            home::get_home_slot,
             get_pc_snapshot,
+            startup_timing::ui_ready,
             get_mission,
             set_mission_done,
             get_goals,

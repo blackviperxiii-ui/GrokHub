@@ -2239,7 +2239,51 @@ async function main() {
       wd("POST", `${s}/element`, { using: "css selector", value: "textarea[aria-label='Message']" }),
     );
     await skipFirstRun(s);
-    await typeInto(s, box[ELEMENT], PROMPT);
+
+    // Cold-start Home check: heading and 3 slot frames must render within 1500 ms,
+    // and startup.log must record home_layout_served under 500 ms.
+    const homeClickAt = Date.now();
+    await tab(s, "Home");
+    await waitFor(
+      "Home shell and 3 slot frames within 1500ms",
+      async () => {
+        const heading = await wd("POST", `${s}/elements`, {
+          using: "css selector",
+          value: '[aria-label="Home"] h2',
+        });
+        const slots = await wd("POST", `${s}/elements`, {
+          using: "css selector",
+          value: ".home .home-tile",
+        });
+        if (heading.length > 0 && slots.length === 3) return true;
+        return null;
+      },
+      1500,
+    );
+    const homeVisibleMs = Date.now() - homeClickAt;
+    if (homeVisibleMs > 1500) {
+      throw new Error(`Home shell took ${homeVisibleMs}ms (> 1500ms)`);
+    }
+    const startupLogPath = join(config, "startup.log");
+    const startupLines = existsSync(startupLogPath) ? readFileSync(startupLogPath, "utf8") : "";
+    const layoutMatch = startupLines.match(/home_layout_served\s+ms=(\d+)/);
+    if (!layoutMatch) {
+      throw new Error(`startup.log missing home_layout_served:\n${startupLines}`);
+    }
+    const layoutMs = Number(layoutMatch[1]);
+    if (layoutMs >= 500) {
+      throw new Error(`home_layout_served was ${layoutMs}ms (>= 500ms)`);
+    }
+    const windowBuiltMatch = startupLines.match(/window_built\s+ms=(\d+)/);
+    const windowBuiltMs = windowBuiltMatch ? windowBuiltMatch[1] : "unknown";
+    console.log(
+      `Home cold start ok: visible in ${homeVisibleMs}ms, home_layout_served=${layoutMs}ms, process_start->window_built=${windowBuiltMs}ms`,
+    );
+    await tab(s, "Chat");
+    const chatBox = await waitFor("the message box again", async () =>
+      wd("POST", `${s}/element`, { using: "css selector", value: "textarea[aria-label='Message']" }),
+    );
+    await typeInto(s, chatBox[ELEMENT], PROMPT);
     const send = await wd("POST", `${s}/element`, {
       using: "css selector",
       value: "form.composer button[type='submit']",
