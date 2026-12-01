@@ -24,7 +24,7 @@ export function SendHoldBar({ item }: { item: SendHoldItem }) {
     return () => window.clearInterval(timer);
   }, [holding]);
 
-  if (!holding) {
+  if (item.state !== "holding") {
     return (
       <div className="send-hold ended" role="status" aria-label="Send">
         <span className="send-hold-label">{item.label}</span>
