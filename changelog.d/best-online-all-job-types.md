@@ -1,1 +1,0 @@
-- Router: with local-only off, quality ranking picks the best online card for chat, image, Code, and flagship lanes (plan/design/repair), not only code.

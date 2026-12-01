@@ -1,1 +1,0 @@
-- Code tab board watcher reads an Obsidian Kanban vault and writes status back on the card.

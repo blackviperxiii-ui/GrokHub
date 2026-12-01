@@ -1,1 +1,0 @@
-- Add a bounded per-endpoint circuit breaker across MCP, local LLM, and remote xAI endpoints, plus a bounded mid-turn steering interjection queue and active-turn Steer UI controls.

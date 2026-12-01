@@ -1,1 +1,0 @@
-- Chat and Code: consecutive tool calls fold into one collapsed "Used N tools" row (same deck fold as Thought); Code thoughts stay on ThoughtCard after a run.

@@ -1,1 +1,0 @@
-- `lsp` now works in every folder. In a folder you have not trusted in Hooks it starts the language server sandboxed, with build scripts, proc macros and cargo check off.

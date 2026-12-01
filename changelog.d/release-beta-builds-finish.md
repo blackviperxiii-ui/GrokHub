@@ -1,1 +1,0 @@
-- Beta pre-release builds that have started now finish instead of being cancelled by the next beta merge, so a busy beta still publishes builds.

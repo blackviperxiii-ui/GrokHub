@@ -1,4 +1,0 @@
-- Board watch writes back: a PR its Code session opens is linked on the card, and Started cards in the Code tab have Done and Blocked buttons.
-- GitHub issue boards read every open issue (up to 1,000), and project boards read up to 100 items, so a card past the first 50 is no longer missed.
-- An Obsidian card link opens the note in Obsidian.
-- Outside links open only as web pages or Obsidian notes, checked in the app as well as the page.

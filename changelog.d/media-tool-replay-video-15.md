@@ -1,2 +1,0 @@
-- Added server-side `image_generation` tool configuration (`action: auto|generate|edit`) and `tool_call_id` replay support across multi-turn image edit conversations while preserving Loadout's post-image-generation stop guard.
-- Extended `grok-imagine-image-2.0` and `grok-imagine-video-1.5` request builders and media tools with `last_frame_url`, `last_frame_file_id`, validated `keyframes` (max 4), `reference_audios`, Files API `file_id` inputs, and `storage_options`.

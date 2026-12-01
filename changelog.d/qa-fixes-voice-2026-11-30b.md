@@ -1,2 +1,0 @@
-- Speech to text: Redact PII now also asks xAI to mask card numbers, card expiry dates and security codes, bank account numbers and routing numbers.
-- Settings → Local AI: new Redact PII in dictation switch for push to talk and voice mode. The Meetings switch Redact PII in transcripts now only masks meeting lines. If you had the Meetings switch on, dictation redaction stays on after the update.

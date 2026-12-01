@@ -1,1 +1,0 @@
-- Code tab local-only stays on the Code tab. Chat and Pulse keep their own route, and a one-time migration moves a Code-toggle value off the app-wide switch.

@@ -1,1 +1,0 @@
-- Local Code turns keep going after tool results: llama-server's HTTP error is shown, assistant content is a string, and tool results that overflow the context are shortened and retried once.

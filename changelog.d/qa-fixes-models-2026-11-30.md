@@ -1,2 +1,0 @@
-- The model library lists downloads from before the catalog moved to public mirrors under Older downloads, with a one-press Remove, so about 16 GB of files that no longer run is no longer hidden.
-- Removed the unused hosted image-generation tool declaration.

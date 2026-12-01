@@ -1,1 +1,0 @@
-- Tool output (shell, read, grep, fetch) is capped by a budget from the live context window (10% as tokens, min 1k, max 20k chars); shell keeps head/tail and the spill-file cut. Override with `tool_output_budget.toml` `max_chars`.
