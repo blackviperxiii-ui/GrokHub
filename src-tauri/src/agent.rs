@@ -74,17 +74,20 @@ pub fn system_prompt_for(
     chips: bool,
 ) -> String {
     let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
-    let mut rules = grokhub_core::cabin_rules::cabin_static_rules(desktop);
+    // A Code tab session (its push guard is on) codes with dedicated engineering rules
+    // and bundled skills always loaded, without chat personality or no-code/diff bans.
+    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
+    let mut rules = if code_session {
+        grokhub_core::cabin_rules::cabin_code_rules(desktop)
+    } else {
+        grokhub_core::cabin_rules::cabin_static_rules(desktop)
+    };
     if chips {
         rules.push_str("\n\n");
         rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
     }
-    // A Code tab session (its push guard is on) codes with the bundled
-    // skills always loaded, and never carries the chat personality. They
-    // ride in their own section so a small on-device window can drop them.
     // Identity still names the companion so board cards assigned to them
     // are treated as theirs (Order 0.109).
-    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
     if code_session {
         rules.push_str("\n\n");
         rules.push_str(&crate::code_agent::code_identity_block());
