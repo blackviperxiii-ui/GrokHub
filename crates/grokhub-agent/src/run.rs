@@ -931,6 +931,7 @@ fn run_turn(
     // No token cap: a run goes on until the task is done. A run that stops
     // getting anywhere is caught by the stall check instead.
     let mut stall = crate::stall::Stall::default();
+    let mut stall_tracker = crate::stall::StallTracker::default();
     let code_panel_cfg = crate::code_panel::session_settings(input.conversation_id);
     let code_panel_nonstop = code_panel_cfg
         .as_ref()
@@ -2673,6 +2674,16 @@ fn run_turn(
                             let _ = stop_for_halt(input);
                             return finish(input, StopReason::Halted, usage, compacted_once, true);
                         }
+                        Waited::TimedOut => {
+                            refused = true;
+                            let output = ToolOutput::err(format!(
+                                "[parked] Approval for {} timed out after {}s; parked this step so work can continue on other steps or resume once approved.",
+                                call.name,
+                                crate::gate::APPROVAL_WAIT_TTL.as_secs()
+                            ));
+                            emit_tool(on_event, &id, call, "failed", &output.text, None);
+                            (output, Usage::default())
+                        }
                     }
                 }
                 Decision::Run => {
@@ -2711,6 +2722,12 @@ fn run_turn(
                 did_for_nonstop = did;
                 note_repeat(&mut repeats, input.workspace, call, &output, did);
                 stall.note(did, &output);
+                if let Some(crate::stall::RecoveryStep::Blocked(msg)) =
+                    stall_tracker.note_call(&call.name, &call.arguments, did, &output)
+                {
+                    stop_with_note(history, on_event, msg);
+                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                }
             }
             crate::post_check::note_ran(ran, call, &output);
             if !refused && call.name == "run_terminal_command" {
@@ -2887,13 +2904,48 @@ fn run_turn(
             }
             checkpoint_due = due;
         }
+        let mut step_redirected = false;
+        if let Some(note) = stall_tracker.take_pending_hint() {
+            history.push(cabin_note(&note));
+            step_redirected = true;
+        }
         let calls_ran = u32::try_from(turn.calls.len()).unwrap_or(u32::MAX);
         if let Some(note) = turn_budget.after_steps(calls_ran) {
-            history.push(cabin_note(&note));
+            if !step_redirected {
+                history.push(cabin_note(&note));
+                step_redirected = true;
+            }
+        }
+        let todos_snapshot = crate::session_tools::todos_for(input.conversation_id);
+        let open_todos = todos_snapshot
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+            .count();
+        let completed_todos = todos_snapshot
+            .iter()
+            .filter(|t| t.status == "completed")
+            .count();
+        if let Some(recovery) = stall_tracker.note_round_todos(open_todos, completed_todos) {
+            match recovery {
+                crate::stall::RecoveryStep::Blocked(msg) => {
+                    stop_with_note(history, on_event, msg);
+                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                }
+                step => {
+                    if !step_redirected {
+                        history.push(cabin_note(step.message()));
+                        step_redirected = true;
+                    }
+                }
+            }
         }
         match stall.after_step(turn.calls.len()) {
             crate::stall::Verdict::Go => {}
-            crate::stall::Verdict::Redirect(note) => history.push(cabin_note(note)),
+            crate::stall::Verdict::Redirect(note) => {
+                if !step_redirected {
+                    history.push(cabin_note(note));
+                }
+            }
             crate::stall::Verdict::Stop => {
                 stop_with_note(history, on_event, crate::stall::STOP_NOTE.into());
                 return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
@@ -2913,6 +2965,7 @@ fn run_turn(
         for note in input.steer.drain() {
             note_steer(input, &note);
             repeats.clear();
+            stall_tracker.reset();
             history.push(user_message(&note, None));
         }
     }
@@ -3284,7 +3337,7 @@ fn ask_answer(waited: &Waited) -> Option<safety_events::Answer> {
         Waited::Answer(PermAnswer::Cancel) | Waited::Cancelled => {
             Some(safety_events::Answer::Cancelled)
         }
-        Waited::Halted => None,
+        Waited::Halted | Waited::TimedOut => None,
     }
 }
 

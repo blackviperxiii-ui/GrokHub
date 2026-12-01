@@ -137,11 +137,15 @@ pub enum PermAnswer {
     Cancel,
 }
 
+/// Maximum wait time for a native Chat/Code approval card before parking the step.
+pub const APPROVAL_WAIT_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waited {
     Answer(PermAnswer),
     Cancelled,
     Halted,
+    TimedOut,
 }
 
 pub trait PermitWait: Send {
@@ -162,6 +166,8 @@ pub struct PermitInbox {
     parked: Mutex<Vec<PermitNote>>,
     /// Call ids someone waits on now. `drain` keeps their answers.
     waiting: Mutex<Vec<String>>,
+    /// Maximum wait duration before [`Waited::TimedOut`] parks the step.
+    ttl: Duration,
 }
 
 /// Answers kept for other waiters, at most; the oldest goes first.
@@ -174,8 +180,15 @@ impl PermitInbox {
             rx: Mutex::new(rx),
             parked: Mutex::new(Vec::new()),
             waiting: Mutex::new(Vec::new()),
+            ttl: APPROVAL_WAIT_TTL,
         };
         (tx, inbox)
+    }
+
+    #[cfg(test)]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     fn park(&self, note: PermitNote) {
@@ -227,6 +240,7 @@ impl PermitWait for PermitInbox {
             .unwrap_or_else(|err| err.into_inner())
             .push(call_id.to_string());
         let _waiting = Waiting(self, call_id.to_string());
+        let started = std::time::Instant::now();
         loop {
             if cancel.is_cancelled() {
                 return Waited::Cancelled;
@@ -236,6 +250,9 @@ impl PermitWait for PermitInbox {
             }
             if let Some(answer) = self.take_parked(call_id) {
                 return Waited::Answer(answer);
+            }
+            if started.elapsed() >= self.ttl {
+                return Waited::TimedOut;
             }
             let rx = self.rx.lock().unwrap_or_else(|err| err.into_inner());
             match rx.recv_timeout(Duration::from_millis(30)) {
@@ -998,6 +1015,17 @@ mod tests {
         let tries = std::sync::atomic::AtomicUsize::new(0);
         let gave_up = || tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3;
         assert_eq!(inbox.wait("old-card", &cancel, &gave_up), Waited::Halted);
+    }
+
+    #[test]
+    fn permit_inbox_wait_times_out_at_ttl_instead_of_hanging() {
+        let (_tx, inbox) = PermitInbox::pair();
+        let inbox = inbox.with_ttl(Duration::from_millis(25));
+        let cancel = CancelToken::new();
+        assert_eq!(
+            inbox.wait("pending-card", &cancel, &|| false),
+            Waited::TimedOut
+        );
     }
 
     #[test]
