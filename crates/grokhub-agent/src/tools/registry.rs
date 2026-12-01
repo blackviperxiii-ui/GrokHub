@@ -82,6 +82,37 @@ fn loaded_by_session() -> &'static Mutex<BTreeMap<String, Vec<String>>> {
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+const RECENT_CAP: usize = 16;
+
+fn recent_by_session() -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<Vec<String>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<Vec<String>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record a dispatched tool for this session so the 40-tool ranker keeps active tools warm.
+pub(crate) fn note_tool_used(session: &str, name: &str) {
+    if session.is_empty() || name.is_empty() {
+        return;
+    }
+    let mut map = recent_by_session();
+    let list = map.get_or_insert_with(session, Vec::new);
+    list.retain(|existing| existing != name);
+    list.insert(0, name.to_string());
+    list.truncate(RECENT_CAP);
+}
+
+/// Recently used tool names for `session` (most recent first).
+pub(crate) fn recent_tools(session: &str) -> Vec<String> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    recent_by_session()
+        .get(session)
+        .cloned()
+        .unwrap_or_default()
+}
+
 pub fn config_path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join(CONFIG_NAME)
 }
@@ -273,6 +304,42 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
     if crate::brain::is_video_ask(text) {
         remember_loaded(session, VIDEO_GENERATE);
+    }
+}
+
+const INTENT_MCP_CAP: usize = 12;
+
+/// Pre-load matching connected MCP tools into the session volatile tail when the ask
+/// or active card names a connector. Read-only sessions load only read-only hinted MCP tools.
+pub fn ensure_intent_tools(
+    session: &str,
+    text: &str,
+    card_connector: Option<&str>,
+    readonly: bool,
+) {
+    if session.is_empty() {
+        return;
+    }
+    let connected = crate::mcp::connected_service_names();
+    let intent = crate::route::read_intent(
+        text,
+        &crate::route::IntentCtx {
+            connected_services: &connected,
+            board_connector: card_connector,
+        },
+    );
+    let mut loaded = 0usize;
+    for conn in [intent.named_connector(), card_connector]
+        .into_iter()
+        .flatten()
+    {
+        for name in crate::mcp::matching_tool_names(conn, readonly) {
+            if loaded >= INTENT_MCP_CAP {
+                return;
+            }
+            remember_loaded(session, &name);
+            loaded += 1;
+        }
     }
 }
 
@@ -1447,6 +1514,32 @@ mod tests {
                 search.text
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn readonly_session_loads_only_readonly_mcp_tools_for_named_connector() {
+        let dir = crate::harness::test_dir("registry-intent-ro-mcp");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _mcp = crate::mcp::install_test_tools(&[
+            ("notion", "search", "Search Notion pages", true),
+            ("notion", "update_page", "Update a Notion page", false),
+            ("jira", "get_issue", "Fetch a Jira issue", true),
+        ]);
+        let plan = profile(PermMode::Ask, true, true);
+        let sid = "conv-intent-ro-mcp";
+        begin_turn(sid);
+        ensure_intent_tools(
+            sid,
+            "use the notion connection to get my card",
+            None,
+            plan.readonly_session,
+        );
+        let schemas = schemas_for_settings(&plan, ON);
+        let offered = names(&schemas);
+        assert!(offered.contains(&"notion__search"), "{offered:?}");
+        assert!(!offered.contains(&"notion__update_page"), "{offered:?}");
+        assert!(!offered.contains(&"jira__get_issue"), "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

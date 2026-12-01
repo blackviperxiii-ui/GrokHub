@@ -1376,6 +1376,21 @@ pub(crate) fn index_rows() -> Vec<IndexRow> {
         .collect()
 }
 
+/// Qualified MCP tool names matching `connector` (or any enabled server for `"mcp"`),
+/// restricted to read-only hinted tools when `readonly_only` is true.
+pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<String> {
+    let needle = connector.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    model_tools()
+        .into_iter()
+        .filter(|tool| !readonly_only || tool.hints.read_only)
+        .filter(|tool| needle == "mcp" || tool.server.eq_ignore_ascii_case(&needle))
+        .map(|tool| tool.qualified)
+        .collect()
+}
+
 /// Full schema for one connected model-visible MCP tool by `server__tool`.
 pub(crate) fn find_model_tool(qualified: &str) -> Option<Value> {
     model_tools()

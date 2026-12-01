@@ -1059,6 +1059,229 @@ pub fn person_words(text: &str) -> &str {
         .map_or(text, |(question, _)| question)
 }
 
+/// Runtime context for [`read_intent`]: connected service names and the active board connector.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IntentCtx<'a> {
+    pub connected_services: &'a [String],
+    pub board_connector: Option<&'a str>,
+}
+
+/// Structured user intent used for connector exposure, tool ranking, and clarification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserIntent {
+    CallTool(String),
+    FetchCard(String),
+    CodeEdit,
+    Ambiguous {
+        prompt: String,
+        options: Vec<String>,
+    },
+    General,
+}
+
+impl UserIntent {
+    /// Connector name implied by this intent, when it names a tool or board connector.
+    pub fn named_connector(&self) -> Option<&str> {
+        match self {
+            Self::CallTool(name) | Self::FetchCard(name) => Some(name.as_str()),
+            Self::CodeEdit | Self::Ambiguous { .. } | Self::General => None,
+        }
+    }
+}
+
+const CODE_EDIT_VERBS: &[&str] = &[
+    "fix",
+    "edit",
+    "change",
+    "refactor",
+    "debug",
+    "patch",
+    "rewrite",
+    "implement",
+    "modify",
+];
+const CODE_TARGETS: &[&str] = &[
+    "code", "source", "module", "file", "crate", "repo", "function", "handler", "bug", "impl",
+];
+const BOARD_NOUNS: &[&str] = &[
+    "card",
+    "cards",
+    "command center",
+    "workboard",
+    "board",
+    "ticket",
+    "tickets",
+];
+const CALL_ACTION_VERBS: &[&str] = &[
+    "use", "with", "via", "call", "get", "fetch", "search", "query", "list", "read", "open",
+    "check", "find", "show", "create", "update", "add", "delete", "post", "send", "pull", "lookup",
+    "sync",
+];
+
+fn has_standalone_word(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack[start..].find(phrase) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        let after = abs + phrase.len();
+        let after_ok = after == haystack.len()
+            || haystack[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn matched_service(low: &str, services: &[String]) -> Option<String> {
+    let mut matches: Vec<String> = services
+        .iter()
+        .filter_map(|svc| {
+            let trimmed = svc.trim();
+            let needle = trimmed.to_ascii_lowercase();
+            (!needle.is_empty() && has_standalone_word(low, &needle)).then_some(needle)
+        })
+        .collect();
+    matches.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    matches.into_iter().next()
+}
+
+fn explicit_named_connector_call(words: &[&str], services: &[String]) -> Option<String> {
+    let resolve = |candidate: &str| -> String {
+        services
+            .iter()
+            .find(|s| s.trim().eq_ignore_ascii_case(candidate))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| candidate.to_string())
+    };
+    for w in words.windows(3) {
+        if matches!(w[0], "use" | "with" | "via")
+            && matches!(w[2], "connection" | "connector" | "mcp")
+            && w[1] != "the"
+        {
+            return Some(resolve(w[1]));
+        }
+    }
+    for w in words.windows(4) {
+        if matches!(w[0], "use" | "with" | "via")
+            && w[1] == "the"
+            && matches!(w[3], "connection" | "connector" | "mcp")
+        {
+            return Some(resolve(w[2]));
+        }
+    }
+    for w in words.windows(2) {
+        if matches!(w[0], "use" | "with" | "via" | "call")
+            && services.iter().any(|s| s.trim().eq_ignore_ascii_case(w[1]))
+        {
+            return Some(resolve(w[1]));
+        }
+    }
+    for w in words.windows(3) {
+        if matches!(w[0], "use" | "with" | "via" | "call")
+            && w[1] == "the"
+            && services.iter().any(|s| s.trim().eq_ignore_ascii_case(w[2]))
+        {
+            return Some(resolve(w[2]));
+        }
+    }
+    None
+}
+
+/// Classify user intent purely from `text` and connected/board context.
+pub fn read_intent(text: &str, ctx: &IntentCtx<'_>) -> UserIntent {
+    let low = text.to_ascii_lowercase();
+    let trimmed = low.trim();
+    if trimmed.is_empty() {
+        return UserIntent::General;
+    }
+
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let has_code_verb = CODE_EDIT_VERBS.iter().any(|v| has_standalone_word(&low, v));
+    let has_code_target = CODE_TARGETS.iter().any(|t| has_standalone_word(&low, t))
+        || low.contains(".rs")
+        || low.contains(".ts")
+        || low.contains("src/")
+        || low.contains("src\\");
+    if has_code_verb && has_code_target {
+        return UserIntent::CodeEdit;
+    }
+
+    if let Some(svc) = explicit_named_connector_call(&words, ctx.connected_services) {
+        return UserIntent::CallTool(svc);
+    }
+
+    let generic_connector = [
+        "use mcp",
+        "use the mcp",
+        "mcp connection",
+        "use connection",
+        "use the connection",
+        "use mcp connection",
+    ]
+    .iter()
+    .any(|p| has_standalone_word(&low, p));
+    if generic_connector {
+        let target = if ctx.connected_services.len() == 1 {
+            ctx.connected_services[0].trim().to_ascii_lowercase()
+        } else {
+            "mcp".to_string()
+        };
+        return UserIntent::CallTool(target);
+    }
+
+    let svc = matched_service(&low, ctx.connected_services);
+    let mentions_board = BOARD_NOUNS.iter().any(|b| has_standalone_word(&low, b));
+    if mentions_board {
+        if let Some(svc_name) = svc {
+            return UserIntent::FetchCard(svc_name);
+        }
+        if let Some(board) = ctx.board_connector.map(str::trim).filter(|b| !b.is_empty()) {
+            return UserIntent::FetchCard(board.to_ascii_lowercase());
+        }
+        if has_standalone_word(&low, "command center")
+            && ctx
+                .connected_services
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("notion"))
+        {
+            return UserIntent::FetchCard("notion".to_string());
+        }
+    }
+
+    if let Some(svc_name) = svc {
+        let has_action = CALL_ACTION_VERBS
+            .iter()
+            .any(|v| has_standalone_word(&low, v));
+        if has_action {
+            return UserIntent::CallTool(svc_name);
+        }
+        return UserIntent::Ambiguous {
+            prompt: format!(
+                "Do you want me to use the {svc_name} connector or work on {svc_name} code?"
+            ),
+            options: vec![
+                format!("Use the {svc_name} connector"),
+                format!("Edit {svc_name} connector code"),
+            ],
+        };
+    }
+
+    UserIntent::General
+}
+
 #[cfg(test)]
 #[path = "intent_tests.rs"]
 mod intent_tests;

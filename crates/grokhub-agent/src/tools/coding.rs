@@ -116,25 +116,66 @@ fn is_notion_mcp_tool(name: &str) -> bool {
         || low.contains("notion_query")
 }
 
-/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
-/// ahead of repo file tools so the model's first call is a board lookup.
-pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
-    if !asks_notion_board(ask) || tools.is_empty() {
+/// Prioritize MCP tools matching the ask's connector intent or active board connector ahead
+/// of generic file tools so connector asks call the connector first.
+pub fn prefer_connector_mcp_first(
+    tools: &mut Vec<serde_json::Value>,
+    ask: &str,
+    card_connector: Option<&str>,
+) {
+    if tools.is_empty() {
         return;
     }
-    let mut notion = Vec::new();
+    let services = crate::mcp::connected_service_names();
+    let intent = crate::route::read_intent(
+        ask,
+        &crate::route::IntentCtx {
+            connected_services: &services,
+            board_connector: card_connector,
+        },
+    );
+    let target_conn = intent
+        .named_connector()
+        .map(str::to_string)
+        .or_else(|| card_connector.map(|s| s.trim().to_ascii_lowercase()))
+        .or_else(|| asks_notion_board(ask).then(|| "notion".to_string()));
+    let Some(conn) = target_conn else {
+        return;
+    };
+
+    let matches_target = |name: &str| -> bool {
+        let low = name.to_ascii_lowercase();
+        if conn == "mcp" {
+            low.contains("__")
+        } else if conn == "notion" {
+            is_notion_mcp_tool(name)
+        } else {
+            low.starts_with(&format!("{conn}__")) || low.contains(&format!("{conn}-"))
+        }
+    };
+
+    let mut preferred = Vec::new();
     let mut search = Vec::new();
     let mut rest = Vec::new();
     for tool in tools.drain(..) {
         match tool["name"].as_str() {
-            Some(n) if is_notion_mcp_tool(n) => notion.push(tool),
-            Some("search_tool") | Some("use_tool") => search.push(tool),
+            Some(n) if matches_target(n) => preferred.push(tool),
+            Some("search_tool") | Some("use_tool") | Some("tool_search") => search.push(tool),
             _ => rest.push(tool),
         }
     }
-    tools.extend(notion);
+    tools.extend(preferred);
     tools.extend(search);
     tools.extend(rest);
+}
+
+/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
+/// ahead of repo file tools so the model's first call is a board lookup.
+pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
+    if !asks_notion_board(ask) {
+        return;
+    }
+    prefer_connector_mcp_first(tools, ask, Some("notion"));
 }
 
 /// True when this on-device request is a coding turn (Code tab or Task/Repair).
