@@ -30,7 +30,7 @@ fn native(g: &Gate, name: &str, args: &serde_json::Value) -> Decision {
 #[test]
 fn class_table_names_every_tool_once() {
     let names: Vec<&str> = SELF_TOOLS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     let schema_names: Vec<String> = mcp_tools()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -47,6 +47,7 @@ fn class_table_names_every_tool_once() {
             ("skill_enable", "soft"),
             ("skill_delete", "delete"),
             ("connection_list", "read"),
+            ("connection_reload", "read"),
             ("connection_add", "soft"),
             ("connection_modify", "soft"),
             ("connection_disable", "soft"),
@@ -537,7 +538,7 @@ fn connection_tools_use_the_spike5b_writers_and_never_touch_dot_grok() {
     );
     assert_eq!(
         run_with(&ctx, "connection_list", &json!({})).text,
-        "files: files-mcp"
+        "files: files-mcp · stopped"
     );
     let modify = run_with(
         &ctx,
@@ -564,7 +565,7 @@ fn connection_tools_use_the_spike5b_writers_and_never_touch_dot_grok() {
     );
     assert_eq!(
         run_with(&ctx, "connection_list", &json!({})).text,
-        "files: files-mcp (off)"
+        "files: files-mcp (off) · disabled"
     );
     let gone = run_with(
         &ctx,

@@ -76,6 +76,7 @@ pub const SELF_TOOLS: &[(&str, SelfClass)] = &[
     ("skill_enable", SelfClass::Soft),
     ("skill_delete", SelfClass::Delete),
     ("connection_list", SelfClass::Read),
+    ("connection_reload", SelfClass::Read),
     ("connection_add", SelfClass::Soft),
     ("connection_modify", SelfClass::Soft),
     ("connection_disable", SelfClass::Soft),
@@ -291,6 +292,9 @@ pub fn mcp_tools() -> Vec<Value> {
         tool("skill_enable", grokhub_core::brand::filled("Turn a disabled {product} skill back on. Logged with Undo."), obj(named(json!({})), &["name", "reason"])),
         tool("skill_delete", grokhub_core::brand::filled("Delete a {product} skill. Needs the user's click."), obj(named(json!({})), &["name", "reason"])),
         tool("connection_list", "List connections (MCP servers) in the app's own MCP config.", obj(json!({}), &[])),
+        tool("connection_reload", "Reconnect one named MCP server, or every enabled server when name is omitted, and report live status.", obj(json!({
+            "name": { "type": "string", "description": "Optional MCP server name to reconnect. Omit to reload all enabled servers." }
+        }), &[])),
         tool("connection_add", "Add a connection (MCP server) to the app's own MCP config. Use catalog_id (e.g. notion) to open the same setup card in chat. Logged with Undo. OAuth shows a link the user opens; the app never opens the browser. needs_token / catalog keys take the user's typed secret.", obj(named(conn_body.clone()), &["name", "reason"])),
         tool("connection_modify", "Change a connection; fields left out stay. Logged with Undo. needs_token takes the user's click and their typed token.", obj(named(conn_body), &["name", "reason"])),
         tool("connection_disable", "Turn a connection off. Logged with Undo.", obj(named(json!({})), &["name", "reason"])),

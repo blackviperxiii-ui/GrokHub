@@ -144,8 +144,18 @@ pub(crate) fn modify_with(args: &Value, ask: &mut dyn FnMut(&str) -> Option<Stri
     }
 }
 
-/// The connections in the cabin's MCP config, one line each. A sealed token
-/// shows as `%secret%`.
+fn format_slot_status(summary: &crate::mcp::SlotSummary) -> String {
+    if summary.status == "connected" {
+        format!("connected · {} tools", summary.tool_count)
+    } else if summary.last_error.is_empty() {
+        summary.status.clone()
+    } else {
+        format!("{}: {}", summary.status, summary.last_error)
+    }
+}
+
+/// The connections in the cabin's MCP config, one line each with live status.
+/// A sealed token shows as `%secret%`.
 pub(crate) fn list() -> ToolOutput {
     let path = crate::mcp::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -179,10 +189,29 @@ pub(crate) fn list() -> ToolOutput {
             } else {
                 ""
             };
-            format!("{name}: {target}{off}{token}")
+            let live = crate::mcp::slot_status(name)
+                .map(|s| format!(" · {}", format_slot_status(&s)))
+                .unwrap_or_default();
+            format!("{name}: {target}{off}{token}{live}")
         })
         .collect();
     ToolOutput::ok(grokhub_core::redact_secrets(&rows.join("\n")))
+}
+
+/// Reconnect one named MCP server, or all enabled servers when `name` is empty.
+pub(crate) fn reload(args: &Value) -> ToolOutput {
+    let name = args.get("name").and_then(|v| v.as_str());
+    match crate::mcp::reload(name) {
+        Ok(rows) if rows.is_empty() => ToolOutput::ok("no connections"),
+        Ok(rows) => {
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|s| format!("{}: {}", s.name, format_slot_status(s)))
+                .collect();
+            ToolOutput::ok(grokhub_core::redact_secrets(&lines.join("\n")))
+        }
+        Err(err) => ToolOutput::err(grokhub_core::redact_secrets(&err)),
+    }
 }
 
 /// A bundled catalog entry from `catalog_id` or a matching `name`.
