@@ -692,10 +692,8 @@ fn the_agent_never_types_into_an_elevation_prompt() {
     for args in [&polkit, &uac] {
         assert_eq!(
             decide(Step::Desk { tool: "type", args }),
-            GateOutcome::Park {
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-                hard: Some(HardClass::Credentials),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "credentials rail: typing into a password field, or showing, copying or exporting a password, would hand a secret to a page, and secrets never leave this computer; read secrets from the secret store, which masks them".into(),
             }
         );
         assert!(!credential_action(args).contains("hunter2"));
