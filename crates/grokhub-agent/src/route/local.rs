@@ -1391,7 +1391,14 @@ pub(super) fn serve_request_noting(
     // (the oldest turns first) instead of being refused for its length.
     let n_ctx = rt
         .context_tokens()
+        .or_else(|| {
+            super::local_sidecar::loaded()
+                .and_then(|l| l.launch)
+                .map(|a| u64::from(a.ctx))
+                .filter(|&c| c > 0)
+        })
         .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+    super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
     // Code tab sessions also keep MCP connectors (Notion Command Center).

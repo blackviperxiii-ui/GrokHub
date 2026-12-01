@@ -47,12 +47,17 @@ fn the_weekly_tidy_posts_one_card_then_waits_a_week() {
     assert_eq!(cards[0].title, "200 MB of old installers in Downloads");
     let report = cards[0].pulse.report.as_ref().expect("tidy report");
     assert!(
-        report.summary.contains("Flagged by the weekly Downloads check"),
+        report
+            .summary
+            .contains("Flagged by the weekly Downloads check"),
         "{}",
         report.summary
     );
     assert!(
-        report.evidence.iter().any(|line| line.contains("setup.exe")),
+        report
+            .evidence
+            .iter()
+            .any(|line| line.contains("setup.exe")),
         "{:?}",
         report.evidence
     );

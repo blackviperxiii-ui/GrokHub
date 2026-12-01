@@ -626,7 +626,10 @@ mod tests {
         let posted = card(&found, NOW).expect("card");
         assert_eq!(posted.title, "167 MB of old installers in Downloads");
         let ctx = crate::card_report::card_context(&posted).expect("context");
-        assert!(ctx.contains("/home/user/Downloads/OldAppSetup.exe"), "{ctx}");
+        assert!(
+            ctx.contains("/home/user/Downloads/OldAppSetup.exe"),
+            "{ctx}"
+        );
         assert!(
             ctx.contains("/home/user/Downloads/ToolInstaller.msi"),
             "{ctx}"
