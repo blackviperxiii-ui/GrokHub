@@ -1397,6 +1397,7 @@ export function Chat({
   const busyHere = busy && runIn === conversationId;
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const steeringRef = useRef(false);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
@@ -2186,8 +2187,6 @@ export function Chat({
     setItems((now) => [...now, { kind: "user", text, steered: true }]);
   }
 
-  const steeringRef = useRef(false);
-
   /** Steer immediately from the active-turn composer without cancelling the turn. */
   async function steerDirect() {
     const typed = draft.trim();
@@ -2198,11 +2197,11 @@ export function Chat({
     try {
       took = await steerChat(targetConv, typed);
     } catch (err) {
+      steeringRef.current = false;
       if (openNow.current === targetConv) setError(String(err));
       return;
-    } finally {
-      steeringRef.current = false;
     }
+    steeringRef.current = false;
     if (!took || openNow.current !== targetConv) return;
     boxUntyped.current = [];
     setDraft("");
