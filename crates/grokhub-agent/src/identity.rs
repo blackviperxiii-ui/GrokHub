@@ -299,7 +299,7 @@ mod tests {
         );
     }
     #[test]
-    fn file_grant_and_system_lines_never_reach_the_user_block() {
+    fn file_history_and_system_lines_never_reach_the_user_block() {
         use grokhub_core::amr::{NodeDraft, NodeType, Sensitivity};
         let (dir, _guard) = temp_cfg("file-grant");
         fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
@@ -338,20 +338,41 @@ mod tests {
                 "scope:system_state",
                 "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
             ),
+            seed(
+                "scope-history-1",
+                "scope:browser_history:firefox",
+                "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+            ),
+            seed(
+                "scope-history-2",
+                "scope:browser_history:firefox",
+                "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+            ),
             seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
         ] {
             store.remember(&draft).unwrap();
         }
         let block = identity_blocks(&dir);
         assert!(block.contains("Plays World of Warcraft"), "{block}");
-        for never in ["SteamLibrary", ".idx", "disk C:"] {
+        for never in [
+            "SteamLibrary",
+            ".idx",
+            "disk C:",
+            "Visited",
+            "fixture-docs.test",
+        ] {
             assert!(!block.contains(never), "{never} in {block}");
         }
-        assert_eq!(store.node_file_count(), 5, "hidden, never deleted");
+        assert_eq!(store.node_file_count(), 7, "hidden, never deleted");
         let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert_eq!(crate::indexers::forget_facts(&dir, &ids), Ok(3));
+        let history: Vec<String> = ["scope-history-1", "scope-history-2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &history), Ok(2));
     }
 }

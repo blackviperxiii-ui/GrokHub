@@ -95,10 +95,13 @@ pub use write::{
 pub const SCOPE_SOURCE_PREFIX: &str = "scope:";
 
 /// A node from this source never shows on Personal or reaches the model: a
-/// folder grant's file lines and machine state are not facts about the user.
+/// folder grant's file lines, per-site browsing lines and machine state are
+/// not facts about the user.
 /// Settings > Permissions still lists them and "Forget these" retires them.
 pub fn is_profile_excluded_source(source: &str) -> bool {
-    source.starts_with("scope:files:") || source.starts_with("scope:system_state")
+    source.starts_with("scope:files:")
+        || source.starts_with("scope:browser_history:")
+        || source.starts_with("scope:system_state")
 }
 
 /// Seals and opens personal and sensitive nodes. `aad` binds a node to its id.

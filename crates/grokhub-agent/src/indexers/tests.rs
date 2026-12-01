@@ -329,8 +329,9 @@ fn chromium_fixture(db: &Path) {
     .unwrap();
 }
 
-/// The browser fixture reads `moz_places` / `urls` only, never a cookie or
-/// login table, and only from a temp copy: the original's mtime is unchanged.
+/// The history reader reads `moz_places` only, never a cookie or login
+/// table, and only from a temp copy: the original's mtime is unchanged. The
+/// grant's tick reads nothing and writes no per-site memory.
 #[test]
 fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     let fx = Fixture::new("browser");
@@ -376,50 +377,23 @@ fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     let power = Power(false);
     let first = sched.tick(&fx.env(NOW, false, &power));
     let second = sched.tick(&fx.env(NOW, false, &power));
-    // Sorted by scope key: chrome, then firefox.
-    match (&first, &second) {
-        (
+    // A history grant is for tasks, never for profiling: both ticks read no
+    // table and write no per-site memory.
+    for out in [&first, &second] {
+        match out {
             TickOutcome::Ran {
                 kind: "browser_history",
-                written: 1,
-                tables: t1,
+                written: 0,
+                tables,
                 ..
-            },
-            TickOutcome::Ran {
-                kind: "browser_history",
-                written: 2,
-                tables: t2,
-                ..
-            },
-        ) => {
-            assert_eq!(t1, &vec!["urls".to_string()]);
-            assert_eq!(t2, &vec!["moz_places".to_string()]);
+            } => assert!(tables.is_empty(), "{tables:?}"),
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
     let index = ScopeIndex::load(&fx.cfg);
-    let ff: Vec<&str> = index
-        .for_scope("browser_history:firefox")
-        .iter()
-        .map(|f| f.line.as_str())
-        .collect();
-    assert_eq!(
-        ff,
-        vec![
-            "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
-            "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
-        ]
-    );
-    let ch: Vec<&str> = index
-        .for_scope("browser_history:chrome")
-        .iter()
-        .map(|f| f.line.as_str())
-        .collect();
-    assert_eq!(ch.len(), 1);
-    assert!(
-        ch[0].starts_with("Visited fixture-chat.test 11 times in Chrome, last on "),
-        "{ch:?}"
-    );
+    assert_eq!(index.for_scope("browser_history:firefox").len(), 0);
+    assert_eq!(index.for_scope("browser_history:chrome").len(), 0);
+    assert_eq!(fx.nodes(), 0);
 
     assert_eq!(
         mtime(&places),
@@ -452,10 +426,65 @@ fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     ] {
         assert!(!disk.contains(plain), "{plain} is on disk in plain text");
     }
-    assert!(!ff
-        .iter()
-        .chain(ch.iter())
-        .any(|l| l.contains("private") || l.contains("token") || l.contains("Title")));
+    for never in ["Visited", "fixture-chat.test"] {
+        assert!(!disk.contains(never), "{never} is on disk");
+    }
+    fx.assert_no_egress();
+}
+
+/// AC-6: a history grant over 50 sites writes no per-site memory, now or on
+/// the rescan.
+#[test]
+fn a_history_grant_writes_no_per_site_memories() {
+    let fx = Fixture::new("history-50");
+    let places = fx
+        .home()
+        .join(".mozilla")
+        .join("firefox")
+        .join("abcd.default-release")
+        .join("places.sqlite");
+    std::fs::create_dir_all(places.parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(&places).unwrap();
+    c.execute_batch(
+        "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, hidden INTEGER, last_visit_date INTEGER);",
+    )
+    .unwrap();
+    let hosts: Vec<String> = (0..50)
+        .map(|n| format!("site{n:02}-fixture.test"))
+        .collect();
+    for host in &hosts {
+        c.execute(
+            "INSERT INTO moz_places (url, title, visit_count, hidden, last_visit_date) VALUES (?1, 'Fixture', 1, 0, 1791300000000000)",
+            [format!("https://{host}/")],
+        )
+        .unwrap();
+    }
+    drop(c);
+    fx.grant(&Scope::BrowserHistory("firefox".into()));
+    let mut sched = Scheduler::default();
+    let power = Power(false);
+    for now in [NOW, NOW + RESCAN_MS] {
+        match sched.tick(&fx.env(now, false, &power)) {
+            TickOutcome::Ran {
+                kind: "browser_history",
+                written: 0,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fx.nodes(), 0);
+    }
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg)
+            .for_scope("browser_history:firefox")
+            .len(),
+        0
+    );
+    let disk = fx.config_bytes();
+    assert!(!disk.contains("Visited"));
+    for host in &hosts {
+        assert!(!disk.contains(host.as_str()), "{host} is on disk");
+    }
     fx.assert_no_egress();
 }
 

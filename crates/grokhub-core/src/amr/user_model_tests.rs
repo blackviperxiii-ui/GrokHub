@@ -1034,7 +1034,7 @@ fn wipe_takes_merged_retired_and_proposed_lines_out_of_the_dream_report() {
 /// File-grant and machine-state lines are not about the user: they never show
 /// on Personal or reach recall, yet stay on disk for "Forget these".
 #[test]
-fn file_grant_and_system_lines_stay_off_personal_and_out_of_recall() {
+fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
     let tmp = Tmp::new("file-grant");
     let store = tmp.store();
     let seed = |id: &str, source: &str, body: &str| NodeDraft {
@@ -1070,6 +1070,16 @@ fn file_grant_and_system_lines_stay_off_personal_and_out_of_recall() {
             "scope:system_state",
             "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
         ),
+        seed(
+            "scope-history-1",
+            "scope:browser_history:firefox",
+            "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+        ),
+        seed(
+            "scope-history-2",
+            "scope:browser_history:firefox",
+            "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+        ),
         seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
     ] {
         store.remember(&draft).unwrap();
@@ -1082,6 +1092,8 @@ fn file_grant_and_system_lines_stay_off_personal_and_out_of_recall() {
     let text = memory_text(&store);
     assert!(!text.contains("SteamLibrary"), "{text}");
     assert!(!text.contains("disk C:"), "{text}");
+    assert!(!text.contains("Visited"), "{text}");
+    assert!(!text.contains("fixture-docs.test"), "{text}");
 
     let opts = RecallOpts {
         now_ms: NOW,
@@ -1095,6 +1107,12 @@ fn file_grant_and_system_lines_stay_off_personal_and_out_of_recall() {
             .len(),
         0
     );
+    assert_eq!(
+        store
+            .recall_hybrid(&["fixture".into(), "docs".into()], &opts)
+            .len(),
+        0
+    );
     let wow = store.recall_hybrid(&["warcraft".into()], &opts);
     assert_eq!(
         wow.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
@@ -1104,10 +1122,18 @@ fn file_grant_and_system_lines_stay_off_personal_and_out_of_recall() {
     assert_eq!(store.plain_recallable().len(), 1);
 
     // Hidden, never deleted: Settings > Permissions still sees them.
-    assert_eq!(store.node_file_count(), 5);
+    assert_eq!(store.node_file_count(), 7);
     assert_eq!(store.live_from_source("scope:files:").0.len(), 3);
+    assert_eq!(
+        store
+            .live_from_source("scope:browser_history:firefox")
+            .0
+            .len(),
+        2
+    );
     assert!(is_profile_excluded_source("scope:files:/x"));
     assert!(is_profile_excluded_source("scope:system_state"));
+    assert!(is_profile_excluded_source("scope:browser_history:firefox"));
     assert!(!is_profile_excluded_source("scope:apps"));
     assert!(!is_profile_excluded_source("chat:t1#2"));
 }
