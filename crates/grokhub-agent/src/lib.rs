@@ -218,8 +218,8 @@ pub use session::{
     RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
 };
 pub use session_tools::{
-    match_workflow, plan_on, seed_from_workflow, seed_session_from_workflow, set_plan_session,
-    todos_for, TodoItem,
+    cancel_open_todos, match_workflow, plan_on, seed_from_workflow, seed_session_from_workflow,
+    set_plan_session, set_todo_status, todos_for, TodoItem,
 };
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,

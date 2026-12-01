@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
   claudeSessionsList: vi.fn<() => Promise<import("./api").ClaudeSessionRow[]>>(),
   claudeSessionImport: vi.fn<(path: string) => Promise<import("./api").ClaudeImport>>(),
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
+  workboardAddFromSession: vi.fn<(conversationId: string, title?: string) => Promise<import("./api").BoardPage>>(),
 }));
 
 const sessions = vi.hoisted(() => ({
@@ -41,6 +42,7 @@ import {
   projectRulesLine,
   projectSessions,
   ARCHIVE,
+  ADD_TO_BOARD,
   ARCHIVED_EMPTY,
   DELETE_SESSION,
   IMPORT_CLAUDE,
@@ -136,6 +138,13 @@ describe("CodeProjects", () => {
       context: "## Imported Claude Code session\n\nTitle: Fix the auth bug\n",
     });
     api.claudeSessionPick.mockResolvedValue(null);
+    api.workboardAddFromSession.mockResolvedValue({
+      columns: [],
+      archived: [],
+      stamp: 1,
+      swept: null,
+      queueNote: null,
+    });
   });
 
   it("names the open project and lists only its sessions, newest first", async () => {
@@ -505,5 +514,13 @@ describe("helpers", () => {
         matchesWorkspace: true,
       }),
     ).toBe("3 turns · at 99");
+  });
+
+  it("offers Add to board in session actions and links the session", async () => {
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: ADD_TO_BOARD }));
+    expect(api.workboardAddFromSession).toHaveBeenCalledWith("c", "Chat c");
   });
 });

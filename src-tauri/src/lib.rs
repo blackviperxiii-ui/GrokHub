@@ -1543,6 +1543,7 @@ async fn chat_turn(
             })
         });
         let resume_to = app.clone();
+        let board_dir = config_dir.clone();
         let stop = session.prompt_typed(
             &text,
             typed,
@@ -1552,6 +1553,13 @@ async fn chat_turn(
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
                 os_extras::on_chat_event(&app, &id, &event);
+                if let agent::UiEvent::Todos { todos } = &event {
+                    let rows: Vec<(String, String, Option<String>)> = todos
+                        .iter()
+                        .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+                        .collect();
+                    let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                }
                 let _ = app.emit(
                     CHAT_EVENT,
                     ChatEvent {
@@ -5418,9 +5426,10 @@ async fn workboard_act(
 async fn workboard_work(
     state: State<'_, ShellState>,
     id: String,
+    conversation_id: Option<String>,
 ) -> Result<workboard::Work, String> {
     let dir = state.config_dir.clone();
-    off_main(move || workboard::work(&dir, &id)).await?
+    off_main(move || workboard::work_in(&dir, &id, conversation_id.as_deref())).await?
 }
 
 /// Delete every archived card archived `days` ago or more (0: all of them),
@@ -9299,7 +9308,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                 workboard::act_by(&dir, &id, act, by)
             }))??)
         }
-        "workboard_work" => out(block_on(workboard_work(state, arg(args, "id")?))?),
+        "workboard_work" => out(block_on(workboard_work(state, arg(args, "id")?, None))?),
         "workboard_recur" => {
             let (dir, clock) = (state.config_dir.clone(), now_clock(arg(args, "clock")?));
             let (id, choice): (String, usize) = (arg(args, "id")?, arg(args, "choice")?);
@@ -10836,6 +10845,8 @@ pub fn run() {
             get_task_detail,
             get_workboard,
             workboard_add,
+            workboard::workboard_add_from_session,
+            workboard::session_toggle_todo,
             workboard_act,
             workboard_say,
             workboard_work,

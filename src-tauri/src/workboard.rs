@@ -94,6 +94,9 @@ pub struct Step {
     pub text: String,
     /// planned, doing, done, skipped or failed.
     pub status: &'static str,
+    /// Optional brief note explaining how this step is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
     /// A workflow step's check; a plain step has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<StepCheck>,
@@ -270,6 +273,15 @@ pub enum Act {
     Steps {
         text: String,
     },
+    /// Flip step `index` between done and open, syncing any linked chat.
+    ToggleStep {
+        index: usize,
+        done: bool,
+    },
+    /// Cancel open work on the card (and open rows on any linked chat).
+    Cancel,
+    /// Unlink the card from its conversation, leaving both copies intact.
+    Unlink,
     /// Into `to`, just above `before` (a card there), or at its end.
     Place {
         to: Lane,
@@ -394,6 +406,7 @@ fn card(c: &BoardCard, all: &[BoardCard], outcomes: &crate::mission::Outcomes) -
             .map(|s| Step {
                 text: s.text.clone(),
                 status: step_status(s.status),
+                how: (!s.how.is_empty()).then(|| s.how.clone()),
                 check: s.gate.as_ref().map(|g| StepCheck {
                     kind: g.kind(),
                     needs_you: g.needs_you(),
@@ -774,6 +787,30 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
         Act::Block { reason } => wt::block_card(cards, id, reason, now)?,
         Act::Unblock => wt::unblock_card(cards, id, now),
         Act::Steps { text } => wt::edit_steps(&mut cards[i], text, now),
+        Act::ToggleStep { index, done } => wt::toggle_step(&mut cards[i], *index, *done, now)?,
+        Act::Cancel => {
+            let mut changed = wt::cancel_open_steps(&mut cards[i], now);
+            if wt::unqueue_card(cards, id) {
+                changed = true;
+            }
+            let c = &mut cards[i];
+            if c.run {
+                c.run = false;
+                changed = true;
+            }
+            if c.status == BoardStatus::InProgress {
+                c.status = BoardStatus::Todo;
+                changed = true;
+            }
+            changed
+        }
+        Act::Unlink => {
+            let c = &mut cards[i];
+            let had = c.thread_id.is_some() || c.run;
+            c.thread_id = None;
+            c.run = false;
+            had
+        }
         Act::Due { due_at } => {
             let changed = cards[i].due_at != *due_at;
             cards[i].due_at = *due_at;
@@ -832,6 +869,9 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             | Act::Block { .. }
             | Act::Unblock
             | Act::Steps { .. }
+            | Act::ToggleStep { .. }
+            | Act::Cancel
+            | Act::Unlink
             | Act::Due { .. }
     );
     if changed && yours {
@@ -862,7 +902,11 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
         }
     };
     let now = grokhub_core::now_ms();
-    let ((changed, seen), page) = change(config_dir, |cards| {
+    let ((changed, seen, pre_thread, post_thread), page) = change(config_dir, |cards| {
+        let pre_thread = cards
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.thread_id.clone());
         let seen = saves.and_then(|part| web_origin::card_seen(config_dir, id, part));
         let changed = apply(cards, id, &act, now)?;
         if let (Some(part), Some(_)) = (saves, seen) {
@@ -871,11 +915,35 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
         if let (RunOrigin::Browser, Some(part), true) = (by, writes(&act), changed) {
             web_origin::mark_card(config_dir, id, &[part])?;
         }
-        Ok((changed, seen))
+        let post_thread = cards
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.thread_id.clone());
+        Ok((changed, seen, pre_thread, post_thread))
     })?;
     if let Some(part) = saves {
         // A mark that can't be taken off leaves the card a browser's: the safe side.
         let _ = web_origin::card_saved_here(config_dir, id, part, seen);
+    }
+    match &act {
+        Act::ToggleStep { index, done } if changed => {
+            if let Some(conv) = post_thread.as_deref() {
+                let status = if *done { "completed" } else { "pending" };
+                let _ = grokhub_agent::set_todo_status(conv, *index, status);
+            }
+        }
+        Act::Cancel => {
+            if let Some(conv) = pre_thread.as_deref() {
+                grokhub_agent::cancel_session(conv);
+                let _ = grokhub_agent::cancel_open_todos(conv);
+            }
+        }
+        Act::Archive | Act::Delete => {
+            if let Some(conv) = pre_thread.as_deref() {
+                let _ = grokhub_agent::cancel_open_todos(conv);
+            }
+        }
+        _ => {}
     }
     if changed && matches!(act, Act::Delete) {
         remove_work_log(&work_dir(config_dir), id);
@@ -883,12 +951,18 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
     Ok(page)
 }
 
-/// The card's first message for the main chat, with its notes. As the
-/// cabin's Work on it does, the card moves to the end of Doing unless it is
-/// done or an automation's Follow up, and stops being new. The chat is the
-/// shell's own, so the card is not linked to a cabin chat.
-pub fn work(config_dir: &Path, id: &str) -> Result<Work, String> {
+/// Like [`work`], optionally binding the card to `conversation_id` so the run's
+/// todos mirror onto the card automatically.
+pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Result<Work, String> {
     let now = grokhub_core::now_ms();
+    let bind = conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let session_rows = bind
+        .as_deref()
+        .map(grokhub_agent::todos_for)
+        .unwrap_or_default();
     let (prompt, page) = change(config_dir, |cards| {
         let i = find(cards, id)?;
         // Agent: do this → Now. A card in Done or Blocked still opens its chat.
@@ -901,6 +975,18 @@ pub fn work(config_dir: &Path, id: &str) -> Result<Work, String> {
             && cards[i].status.column() != Some(KanbanColumn::Doing);
         let rank = end_rank(cards, KanbanColumn::Doing);
         let c = &mut cards[i];
+        if let Some(ref conv) = bind {
+            if c.thread_id.is_none() {
+                c.thread_id = Some(conv.clone());
+            }
+        }
+        if !session_rows.is_empty() && c.thread_id.as_deref() == bind.as_deref() {
+            let pairs: Vec<(String, String, Option<String>)> = session_rows
+                .iter()
+                .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+                .collect();
+            grokhub_core::work_run::mirror_todo_rows(c, &pairs, now);
+        }
         if to_doing {
             c.status = BoardStatus::InProgress;
             c.rank = rank;
@@ -909,6 +995,155 @@ pub fn work(config_dir: &Path, id: &str) -> Result<Work, String> {
         Ok(prompt)
     })?;
     Ok(Work { prompt, page })
+}
+
+/// Mirror a session's todo list onto every non-dismissed board card linked to
+/// `conversation_id`. Returns true if any card changed.
+pub fn sync_session_todos(
+    config_dir: &Path,
+    conversation_id: &str,
+    todos: &[(String, String, Option<String>)],
+) -> Result<bool, String> {
+    let conv = conversation_id.trim();
+    if conv.is_empty() {
+        return Ok(false);
+    }
+    let now = grokhub_core::now_ms();
+    let (changed, _) = change(config_dir, |cards| {
+        let mut any = false;
+        for c in cards
+            .iter_mut()
+            .filter(|c| c.status != BoardStatus::Dismissed && c.thread_id.as_deref() == Some(conv))
+        {
+            if grokhub_core::work_run::mirror_todo_rows(c, todos, now) {
+                any = true;
+            }
+        }
+        Ok(any)
+    })?;
+    Ok(changed)
+}
+
+/// Create (or refresh) a Workboard card linked to `conversation_id` from its to-do list.
+pub fn add_from_session(
+    config_dir: &Path,
+    conversation_id: &str,
+    title: Option<&str>,
+) -> Result<Page, String> {
+    let conv = conversation_id.trim();
+    if conv.is_empty() {
+        return Err("Conversation id is required.".into());
+    }
+    let todos = grokhub_agent::todos_for(conv);
+    if todos.is_empty() {
+        return Err("This session has no to-dos to add yet.".into());
+    }
+    let session_title = grokhub_agent::load_session(conv)
+        .ok()
+        .map(|info| info.title)
+        .filter(|t| !t.trim().is_empty());
+    let chosen_title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or(session_title)
+        .unwrap_or_else(|| todos[0].content.clone());
+    let card_title = clip(&chosen_title, TITLE_MAX);
+    let pairs: Vec<(String, String, Option<String>)> = todos
+        .iter()
+        .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+        .collect();
+    let in_progress = todos.iter().any(|t| t.status == "in_progress");
+    let all_done = todos
+        .iter()
+        .all(|t| matches!(t.status.as_str(), "completed" | "cancelled"));
+    let now = grokhub_core::now_ms();
+    let (_, page) = change(config_dir, |cards| {
+        if let Some(existing) = cards
+            .iter_mut()
+            .find(|c| c.status != BoardStatus::Dismissed && c.thread_id.as_deref() == Some(conv))
+        {
+            grokhub_core::work_run::mirror_todo_rows(existing, &pairs, now);
+            existing.touched = true;
+            return Ok(());
+        }
+        let (target_col, target_status) = if all_done {
+            (KanbanColumn::Done, BoardStatus::Done)
+        } else if in_progress {
+            (KanbanColumn::Doing, BoardStatus::InProgress)
+        } else {
+            (KanbanColumn::Todo, BoardStatus::Todo)
+        };
+        let mut new = BoardCard::new(&card_title, "", "");
+        new.origin = Some(WorkOrigin::User);
+        new.touched = true;
+        new.created_ms = now;
+        new.active_ms = now;
+        new.thread_id = Some(conv.to_string());
+        new.status = target_status;
+        new.rank = end_rank(cards, target_col);
+        grokhub_core::work_run::mirror_todo_rows(&mut new, &pairs, now);
+        cards.push(new);
+        Ok(())
+    })?;
+    Ok(page)
+}
+
+#[tauri::command]
+pub(crate) async fn workboard_add_from_session(
+    state: tauri::State<'_, crate::ShellState>,
+    conversation_id: String,
+    title: Option<String>,
+) -> Result<Page, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || add_from_session(&dir, &conversation_id, title.as_deref())).await?
+}
+
+#[tauri::command]
+pub(crate) async fn session_toggle_todo(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::ShellState>,
+    conversation_id: String,
+    index: usize,
+    done: bool,
+) -> Result<Vec<grokhub_agent::TodoItem>, String> {
+    use tauri::Emitter as _;
+    let dir = state.config_dir.clone();
+    let conv = conversation_id.clone();
+    let rows = crate::off_main(move || {
+        let status = if done { "completed" } else { "pending" };
+        let rows = grokhub_agent::set_todo_status(&conv, index, status)?;
+        let pairs: Vec<(String, String, Option<String>)> = rows
+            .iter()
+            .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+            .collect();
+        let _ = sync_session_todos(&dir, &conv, &pairs);
+        Ok::<_, String>(rows)
+    })
+    .await??;
+    let wire: Vec<grokhub_core::wire::TodoWire> = rows
+        .iter()
+        .map(|t| grokhub_core::wire::TodoWire {
+            id: t.id.clone(),
+            content: t.content.clone(),
+            status: t.status.clone(),
+            how: t.how.clone(),
+            source: t.source.clone(),
+        })
+        .collect();
+    let event = crate::agent::UiEvent::Todos { todos: wire };
+    let _ = app.emit(
+        crate::CHAT_EVENT,
+        crate::ChatEvent {
+            conversation_id: &conversation_id,
+            event: &event,
+        },
+    );
+    Ok(rows)
+}
+
+pub fn work(config_dir: &Path, id: &str) -> Result<Work, String> {
+    work_in(config_dir, id, None)
 }
 
 /// Start a playbook on the card: the card links it, then it starts as Work
@@ -2251,5 +2486,231 @@ mod tests {
         let card = &lane(&page, Lane::Doing)[0];
         let json = serde_json::to_value(card).unwrap();
         assert!(json.get("workflow").is_none(), "{json}");
+    }
+
+    fn seed_session_todos(cfg: &Path, session: &str, items: &[(&str, &str, &str, &str)]) {
+        let json_rows: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(id, content, status, how)| {
+                serde_json::json!({
+                    "id": id,
+                    "content": content,
+                    "status": status,
+                    "how": how,
+                })
+            })
+            .collect();
+        let args = serde_json::json!({ "merge": false, "todos": json_rows }).to_string();
+        grokhub_agent::record_turn(
+            session,
+            &cfg.display().to_string(),
+            "grok-4.7",
+            &[grokhub_agent::InputItem::FunctionCall {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                arguments: args,
+            }],
+            &grokhub_agent::Usage::default(),
+            "API credits",
+            "seed todos",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn slice2_linked_conversation_shows_5_titles_and_2_of_5_progress() {
+        let dir = temp_dir("s2-5titles");
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let page = add(&dir, "Ship todos sync", "").unwrap();
+        let card_id = lane(&page, Lane::Todo)[0].id.clone();
+        let conv = format!("shell-s2-{}", grokhub_core::now_ms());
+        let worked = work_in(&dir, &card_id, Some(&conv)).unwrap();
+        assert_eq!(
+            lane(&worked.page, Lane::Doing)[0].chat.as_deref(),
+            Some(conv.as_str())
+        );
+
+        let rows = vec![
+            (
+                "Read config".into(),
+                "completed".into(),
+                Some("read".into()),
+            ),
+            (
+                "Update model".into(),
+                "completed".into(),
+                Some("edit".into()),
+            ),
+            (
+                "Wire events".into(),
+                "in_progress".into(),
+                Some("patch".into()),
+            ),
+            (
+                "Run tests".into(),
+                "pending".into(),
+                Some("cargo test".into()),
+            ),
+            (
+                "Open PR".into(),
+                "pending".into(),
+                Some("gh pr create".into()),
+            ),
+        ];
+        assert!(sync_session_todos(&dir, &conv, &rows).unwrap());
+        let after = load(&dir).unwrap();
+        let card = lane(&after, Lane::Doing)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert_eq!(card.progress, [2, 5]);
+        let titles: Vec<&str> = card.steps.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Read config",
+                "Update model",
+                "Wire events",
+                "Run tests",
+                "Open PR"
+            ]
+        );
+        assert_eq!(card.steps[0].how.as_deref(), Some("read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice2_checking_row_on_card_flips_session_and_session_flips_card() {
+        let dir = temp_dir("s2-bidir");
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-bidir-{}", grokhub_core::now_ms());
+        seed_session_todos(
+            &dir,
+            &conv,
+            &[
+                ("1", "Step one", "completed", "h1"),
+                ("2", "Step two", "completed", "h2"),
+                ("3", "Step three", "in_progress", "h3"),
+                ("4", "Step four", "pending", "h4"),
+                ("5", "Step five", "pending", "h5"),
+            ],
+        );
+
+        let page = add_from_session(&dir, &conv, Some("Bidirectional")).unwrap();
+        let card = lane(&page, Lane::Doing)
+            .iter()
+            .find(|c| c.chat.as_deref() == Some(conv.as_str()))
+            .expect("linked card");
+        let card_id = card.id.clone();
+        assert_eq!(card.progress, [2, 5]);
+
+        // Checking row 3 (index 2) on the board flips session row 2 to completed.
+        let page = act(
+            &dir,
+            &card_id,
+            Act::ToggleStep {
+                index: 2,
+                done: true,
+            },
+        )
+        .unwrap();
+        let updated = lane(&page, Lane::Doing)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert_eq!(updated.progress, [3, 5]);
+        let sess_rows = grokhub_agent::todos_for(&conv);
+        assert_eq!(sess_rows[2].status, "completed");
+
+        // Flipping row 4 (index 3) in the session flips the linked card step to done.
+        let sess_rows = grokhub_agent::set_todo_status(&conv, 3, "completed").unwrap();
+        let pairs: Vec<(String, String, Option<String>)> = sess_rows
+            .iter()
+            .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
+            .collect();
+        sync_session_todos(&dir, &conv, &pairs).unwrap();
+        let after = load(&dir).unwrap();
+        let card = lane(&after, Lane::Doing)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert_eq!(card.progress, [4, 5]);
+        assert_eq!(card.steps[3].status, "done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice2_cancelling_card_cancels_open_session_rows() {
+        let dir = temp_dir("s2-cancel");
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-cancel-{}", grokhub_core::now_ms());
+        seed_session_todos(
+            &dir,
+            &conv,
+            &[
+                ("1", "Done step", "completed", "h1"),
+                ("2", "Active step", "in_progress", "h2"),
+                ("3", "Queued step", "pending", "h3"),
+            ],
+        );
+        let page = add_from_session(&dir, &conv, Some("Cancelable")).unwrap();
+        let card_id = lane(&page, Lane::Doing)[0].id.clone();
+
+        let page = act(&dir, &card_id, Act::Cancel).unwrap();
+        let card = lane(&page, Lane::Todo)
+            .iter()
+            .find(|c| c.id == card_id)
+            .expect("moved back to todo");
+        assert_eq!(card.steps[0].status, "done");
+        assert_eq!(card.steps[1].status, "skipped");
+        assert_eq!(card.steps[2].status, "skipped");
+
+        let sess = grokhub_agent::todos_for(&conv);
+        assert_eq!(sess[0].status, "completed");
+        assert_eq!(sess[1].status, "cancelled");
+        assert_eq!(sess[2].status, "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice2_unlinking_card_leaves_both_copies_intact() {
+        let dir = temp_dir("s2-unlink");
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-unlink-{}", grokhub_core::now_ms());
+        seed_session_todos(
+            &dir,
+            &conv,
+            &[
+                ("1", "One", "completed", "h1"),
+                ("2", "Two", "completed", "h2"),
+                ("3", "Three", "pending", "h3"),
+                ("4", "Four", "pending", "h4"),
+                ("5", "Five", "pending", "h5"),
+            ],
+        );
+        let page = add_from_session(&dir, &conv, Some("Independent")).unwrap();
+        let card_id = lane(&page, Lane::Todo)[0].id.clone();
+
+        let page = act(&dir, &card_id, Act::Unlink).unwrap();
+        let card = lane(&page, Lane::Todo)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert!(card.chat.is_none());
+        assert_eq!(card.steps.len(), 5);
+        assert_eq!(grokhub_agent::todos_for(&conv).len(), 5);
+
+        // Checking row 5 on the unlinked card no longer flips the session row.
+        act(
+            &dir,
+            &card_id,
+            Act::ToggleStep {
+                index: 4,
+                done: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(grokhub_agent::todos_for(&conv)[4].status, "pending");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

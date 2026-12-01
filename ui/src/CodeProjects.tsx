@@ -9,6 +9,7 @@ import {
   codeProjectPick,
   codeProjectSetBranch,
   codeProjects,
+  workboardAddFromSession,
   type ChatRow,
   type ClaudeSessionRow,
   type CodeProject,
@@ -36,6 +37,7 @@ export const SESSIONS_TITLE = "Sessions";
 export const SESSIONS_EMPTY = "No sessions in this project yet.";
 export const ARCHIVED_EMPTY = "No archived sessions.";
 export const ARCHIVE = "Archive";
+export const ADD_TO_BOARD = "Add to board";
 export const RESTORE = "Restore";
 export const DELETE_SESSION = "Delete";
 export const CANCEL_DELETE = "Cancel";
@@ -321,6 +323,17 @@ export function CodeProjects({
     } catch (err) {
       setNote(String(err));
       setReload((n) => n + 1);
+    }
+  }
+
+  async function addToBoard(row: ProjectSession) {
+    setMenu(null);
+    setNote(null);
+    try {
+      await workboardAddFromSession(row.id, row.title || undefined);
+      setNote("Added session to Workboard.");
+    } catch (err) {
+      setNote(String(err));
     }
   }
 
@@ -643,6 +656,7 @@ export function CodeProjects({
           at={menu.at}
           archived={menu.archived}
           onClose={() => setMenu(null)}
+          onAddToBoard={() => void addToBoard(menuRow)}
           onArchive={() => void archive(menuRow)}
           onRestore={() => void restore(menuRow)}
           onDelete={() => {
@@ -662,6 +676,7 @@ function SessionMenu({
   at,
   archived,
   onClose,
+  onAddToBoard,
   onArchive,
   onRestore,
   onDelete,
@@ -669,6 +684,7 @@ function SessionMenu({
   at: { x: number; y: number };
   archived: boolean;
   onClose: () => void;
+  onAddToBoard: () => void;
   onArchive: () => void;
   onRestore: () => void;
   onDelete: () => void;
@@ -711,15 +727,25 @@ function SessionMenu({
           {RESTORE}
         </MenuItem>
       ) : (
-        <MenuItem
-          ref={first}
-          onClick={() => {
-            onClose();
-            onArchive();
-          }}
-        >
-          {ARCHIVE}
-        </MenuItem>
+        <>
+          <MenuItem
+            ref={first}
+            onClick={() => {
+              onClose();
+              onArchive();
+            }}
+          >
+            {ARCHIVE}
+          </MenuItem>
+          <MenuItem
+            onClick={() => {
+              onClose();
+              onAddToBoard();
+            }}
+          >
+            {ADD_TO_BOARD}
+          </MenuItem>
+        </>
       )}
       <MenuItem
         className="danger"

@@ -4270,6 +4270,40 @@ textarea.code {
   color: var(--muted);
 }
 
+.work-step-check {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.work-step-how {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  margin-left: 8px;
+}
+
+.todo-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-progress-count {
+  font-size: var(--font-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.todo-progress-bar {
+  width: 72px;
+  margin-top: 0;
+}
+
+.glow-bar--progress .glow-bar-fill {
+  background: var(--accent);
+}
+
 .work-mark {
   display: inline-block;
   width: 1em;

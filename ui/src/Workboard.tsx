@@ -26,7 +26,7 @@ import {
 } from "./api";
 import { cardsByChat } from "./activity";
 import { newConversationId } from "./Chat";
-import { StatusTracker, statusFromLane } from "./Progress";
+import { StatusTracker, TodoProgress, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
@@ -678,17 +678,42 @@ function CardDetail({
           onError={onError}
         />
       ) : card.steps.length > 0 && (
-        <ol className="work-steps" aria-label="Steps">
-          {card.steps.map((step, i) => (
-            <li key={i} className={`work-step ${step.status}`}>
-              <span className="work-mark" aria-hidden="true">
-                {STEP_MARK[step.status]}
-              </span>{" "}
-              {step.text}
-              <span className="sr-only"> ({step.status})</span>
-            </li>
-          ))}
-        </ol>
+        <>
+          <TodoProgress
+            done={card.progress[0]}
+            total={card.steps.length}
+            label={`${card.title} progress`}
+            className="work-detail-progress"
+          />
+          <ol className="work-steps" aria-label="Steps">
+            {card.steps.map((step, i) => {
+              const checked = step.status === "done";
+              return (
+                <li key={i} className={`work-step ${step.status}`}>
+                  <label className="work-step-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      aria-label={step.text}
+                      onChange={() =>
+                        void onAct({ kind: "toggleStep", index: i, done: !checked })
+                      }
+                    />
+                    <span className="work-mark" aria-hidden="true">
+                      {STEP_MARK[step.status]}
+                    </span>{" "}
+                    <span>
+                      {step.text}
+                      {step.how && <span className="work-step-how"> — {step.how}</span>}
+                    </span>
+                    <span className="sr-only"> ({step.status})</span>
+                  </label>
+                </li>
+              );
+            })}
+          </ol>
+        </>
       )}
       {card.checkpoint && (
         <dl className="work-checkpoint" aria-label="Where it left off">
@@ -922,6 +947,14 @@ function BoardCardRow({
             <span className="card-title">{card.title}</span>
             {card.fresh && <span className="card-status"> · new</span>}
           </button>
+          {card.steps.length > 0 && (
+            <TodoProgress
+              done={done}
+              total={card.steps.length}
+              label={`${card.title} steps`}
+              className="work-card-progress"
+            />
+          )}
           <div className="work-meta">
             <span className={`work-badge ${card.owner === "Agent" ? "agent" : "you"}`}>{card.owner}</span>
             {card.kind && <span className="work-badge kind">{card.kind}</span>}
@@ -1025,6 +1058,28 @@ function BoardCardRow({
             busy={busy}
             onMove={(to) => void onAct({ kind: "move", to })}
           />
+          {card.chat && (
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy}
+              onClick={() => void onAct({ kind: "unlink" }, `Unlinked ${card.title}.`)}
+            >
+              Unlink
+            </button>
+          )}
+          {(card.running ||
+            card.steps.some((s) => s.status === "planned" || s.status === "doing")) &&
+            lane !== "done" && (
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => void onAct({ kind: "cancel" }, `Cancelled ${card.title}.`)}
+              >
+                Cancel
+              </button>
+            )}
           <button
             type="button"
             className="quiet"

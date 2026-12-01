@@ -102,21 +102,30 @@ export function UsageRing({
   );
 }
 
-/** Horizontal glow bar for subscription usage. */
+/** Horizontal glow bar for subscription usage or step progress. */
 export function GlowBar({
   frac,
   label,
   hot = false,
+  tone = "usage",
   className = "",
 }: {
   frac: number;
   label: string;
   hot?: boolean;
+  tone?: "usage" | "progress";
   className?: string;
 }) {
   const pct = pctOf(frac);
-  const isHot = hot || pct >= 90;
-  const classes = ["glow-bar", isHot ? "glow-bar--hot" : "", className].filter(Boolean).join(" ");
+  const isHot = tone === "usage" && (hot || pct >= 90);
+  const classes = [
+    "glow-bar",
+    isHot ? "glow-bar--hot" : "",
+    tone === "progress" ? "glow-bar--progress" : "",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
     <span
       className={classes}
@@ -127,6 +136,27 @@ export function GlowBar({
       aria-valuenow={pct}
     >
       <span className="glow-bar-fill" style={{ width: `${pct}%` }} />
+    </span>
+  );
+}
+
+/** Step progress bar + `done/total` readout powered by `GlowBar`. */
+export function TodoProgress({
+  done,
+  total,
+  label,
+  className = "",
+}: {
+  done: number;
+  total: number;
+  label: string;
+  className?: string;
+}) {
+  const frac = total > 0 ? clampFrac(done / total) : 0;
+  return (
+    <span className={`todo-progress${className ? ` ${className}` : ""}`}>
+      <span className="todo-progress-count">{`${done}/${total}`}</span>
+      <GlowBar frac={frac} label={label} tone="progress" className="todo-progress-bar" />
     </span>
   );
 }
