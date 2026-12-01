@@ -40,8 +40,8 @@ pub fn evidence_image(config_dir: &Path, id: &str, path: &str) -> Result<String,
     if !listed {
         return Err("That file is not proof on this card.".into());
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("The screenshot won't open: {e}"))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
     if !meta.file_type().is_file() {
         return Err("That proof is not a regular file.".into());
     }
@@ -152,13 +152,10 @@ mod tests {
         let evidence = shot.display().to_string();
         let (id, _) = workboard::change(&dir, |cards| {
             let mut step = WorkStep::new("File", grokhub_core::StepStatus::Done);
-            step.proof = vec![Proof::new(
-                GateKind::FileExists,
-                Verdict::Pass,
-                "found",
-                "file",
-            )
-            .with_evidence(vec![evidence])];
+            step.proof = vec![
+                Proof::new(GateKind::FileExists, Verdict::Pass, "found", "file")
+                    .with_evidence(vec![evidence]),
+            ];
             cards[0].steps = vec![step];
             Ok(cards[0].id.clone())
         })
