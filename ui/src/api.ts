@@ -149,6 +149,14 @@ export interface Decision {
   hard: boolean;
 }
 
+export interface TodoWire {
+  id: string;
+  content: string;
+  status: string;
+  how?: string;
+  source?: string;
+}
+
 export type ChatEvent =
   | { kind: "text"; text: string }
   /** The model's thinking as it streams; never part of the reply. */
@@ -270,6 +278,10 @@ export type ChatEvent =
       reason: string;
       cloudModel?: string | null;
       prompt: string;
+    }
+  | {
+      kind: "todos";
+      todos: TodoWire[];
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -2484,6 +2496,8 @@ export interface StepCheck {
 export interface WorkStepView {
   text: string;
   status: WorkStepStatus;
+  /** Optional brief note explaining how this step is done. */
+  how?: string;
   /** A workflow step's check; a plain step has none. */
   check?: StepCheck;
 }
@@ -2588,6 +2602,9 @@ export type BoardAct =
   | { kind: "block"; reason: string }
   | { kind: "unblock" }
   | { kind: "steps"; text: string }
+  | { kind: "toggleStep"; index: number; done: boolean }
+  | { kind: "cancel" }
+  | { kind: "unlink" }
   | { kind: "place"; to: BoardLane; before: string | null }
   | { kind: "due"; dueAt: number | null };
 
@@ -2736,8 +2753,35 @@ export function workboardSay(
   return invoke<BoardSay>("workboard_say", { id, text, conversationId });
 }
 
-export function workboardWork(id: string): Promise<BoardWork> {
-  return invoke<BoardWork>("workboard_work", { id });
+export function workboardWork(id: string, conversationId?: string): Promise<BoardWork> {
+  return invoke<BoardWork>(
+    "workboard_work",
+    conversationId ? { id, conversationId } : { id },
+  );
+}
+
+/** Create or update a Workboard card linked to `conversationId` from its to-dos. */
+export function workboardAddFromSession(
+  conversationId: string,
+  title?: string,
+): Promise<BoardPage> {
+  return invoke<BoardPage>("workboard_add_from_session", {
+    conversationId,
+    title: title ?? null,
+  });
+}
+
+/** Toggle row `index` on a session's to-do list and sync any linked board card. */
+export function sessionToggleTodo(
+  conversationId: string,
+  index: number,
+  done: boolean,
+): Promise<{ id: string; content: string; status: string; how?: string; source?: string }[]> {
+  return invoke("session_toggle_todo", {
+    conversationId,
+    index,
+    done,
+  });
 }
 
 /** Start a playbook on a card: it links the playbook, then starts as Work. */
@@ -4651,6 +4695,8 @@ export interface QueueTodo {
   id: string;
   content: string;
   status: string;
+  how?: string;
+  source?: string;
   /** The helper that has the task, by its task id ("s3"); none before one starts. */
   owner?: string;
   /** Where the task stands, from its status and its helper. */

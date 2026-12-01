@@ -233,7 +233,33 @@ pub(crate) fn invalidate_todos(session: &str) {
         .remove(session);
 }
 
+fn todos_sidecar_path(session: &str) -> Option<std::path::PathBuf> {
+    let file = crate::session::session_file(session).ok()?;
+    Some(file.with_extension("todos.json"))
+}
+
+fn persist_todos(session: &str, items: &[TodoItem]) {
+    let Some(path) = todos_sidecar_path(session) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(items) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn read_sidecar_todos(session: &str) -> Option<Vec<TodoItem>> {
+    let path = todos_sidecar_path(session)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Vec<TodoItem>>(&raw).ok()
+}
+
 fn load_todos(session: &str) -> Vec<TodoItem> {
+    if let Some(sidecar) = read_sidecar_todos(session) {
+        return sidecar;
+    }
     let Ok(info) = crate::session::load_session(session) else {
         return Vec::new();
     };
@@ -273,9 +299,61 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .insert(session.to_string(), current.clone());
+    persist_todos(session, &current);
     crate::tasks::mark_changed(session);
     on_event(LoopEvent::Todos(current.clone()));
     ToolOutput::ok(render_todos(&current))
+}
+
+/// Flip the status of todo row `index` for `session` and persist it.
+pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<TodoItem>, String> {
+    if !matches!(
+        status,
+        "pending" | "in_progress" | "completed" | "cancelled"
+    ) {
+        return Err(format!("unknown todo status `{status}`"));
+    }
+    if session.trim().is_empty() {
+        return Err("conversation id is required".into());
+    }
+    let mut rows = todos_for(session);
+    let Some(row) = rows.get_mut(index) else {
+        return Err("that to-do item is gone".into());
+    };
+    if row.status != status {
+        row.status = status.to_string();
+        todo_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.to_string(), rows.clone());
+        persist_todos(session, &rows);
+        crate::tasks::mark_changed(session);
+    }
+    Ok(rows)
+}
+
+/// Mark every open (`pending` / `in_progress`) todo row for `session` as `cancelled`.
+pub fn cancel_open_todos(session: &str) -> Vec<TodoItem> {
+    if session.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut rows = todos_for(session);
+    let mut changed = false;
+    for row in &mut rows {
+        if matches!(row.status.as_str(), "pending" | "in_progress") {
+            row.status = "cancelled".to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        todo_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.to_string(), rows.clone());
+        persist_todos(session, &rows);
+        crate::tasks::mark_changed(session);
+    }
+    rows
 }
 
 /// Seed todo items from a matched workflow template, storing step titles and
@@ -327,6 +405,7 @@ pub fn seed_session_from_workflow(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .insert(session.to_string(), items.clone());
+        persist_todos(session, &items);
         crate::tasks::mark_changed(session);
     }
     if let Some(cb) = on_event {

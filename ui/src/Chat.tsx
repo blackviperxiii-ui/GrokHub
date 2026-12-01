@@ -28,6 +28,7 @@ import {
   downloadModels,
   getBehavior,
   getHangoutMode,
+  getQueue,
   getStartChat,
   getSettings,
   helperQuestions,
@@ -37,6 +38,7 @@ import {
   loadChat,
   onChatEvent,
   onEventGap,
+  onTasksChanged,
   readTurn,
   replyPick,
   commandBoxApprove,
@@ -49,6 +51,7 @@ import {
   sideChat,
   steerChat,
   tellMain,
+  workboardAddFromSession,
   type Answer,
   type ChatEvent,
   type ElicitAction,
@@ -62,6 +65,7 @@ import {
   type SlashEffect,
   type SlashHit,
   type QuickChip,
+  type TodoWire,
   type Transcript,
   type TurnRead,
 } from "./api";
@@ -1371,6 +1375,9 @@ export function Chat({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
+  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
+  const [boardSent, setBoardSent] = useState<string | null>(null);
+  const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
@@ -1852,6 +1859,10 @@ export function Chat({
         if (id === conversationId) setItems((now) => withHelperEvent(now, event));
         return;
       }
+      if (id === conversationId && event.kind === "todos") {
+        setSessionTodos({ chat: conversationId, todos: event.todos });
+        return;
+      }
       // An event that lands after the turn ended must not reopen it.
       if (id !== conversationId || !busyRef.current) return;
       if (event.kind === "error") setError(event.message);
@@ -1884,10 +1895,34 @@ export function Chat({
       if (dropped) unlisten();
       else stopGap = unlisten;
     });
+    let stopTasks: (() => void) | undefined;
+    const loadTodos = () => {
+      getQueue?.(conversationId)?.then(
+        (q) => {
+          if (dropped || !q) return;
+          setSessionTodos({
+            chat: conversationId,
+            todos: q.todos.map((t) => ({ id: t.id, content: t.content, status: t.status, how: t.how, source: t.source })),
+          });
+        },
+        () => {},
+      );
+    };
+    onTasksChanged?.((changed) => {
+      if (changed === conversationId) loadTodos();
+    })?.then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stopTasks = unlisten;
+        loadTodos();
+      },
+      () => loadTodos(),
+    );
     return () => {
       dropped = true;
       stop?.();
       stopGap?.();
+      stopTasks?.();
     };
   }, [conversationId, voiceSession]);
 
@@ -3089,6 +3124,22 @@ export function Chat({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
+      {!remote && activeTodos.length > 0 && (
+        <div className="chat-board-action">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              void workboardAddFromSession(conversationId).then(
+                () => setBoardSent(conversationId),
+                (err) => setError(String(err)),
+              );
+            }}
+          >
+            {boardSent === conversationId ? "On board ✓" : "Add to board"}
+          </button>
+        </div>
+      )}
       {!remote && <HelperStrip conversationId={conversationId} />}
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (

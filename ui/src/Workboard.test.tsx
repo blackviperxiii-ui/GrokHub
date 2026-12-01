@@ -1009,4 +1009,44 @@ describe("Workboard", () => {
       screen.getByRole("group", { name: "Make it recurring" }),
     ).toBeVisible();
   });
+
+  it("shows 2/5 progress, 5 step checkboxes, toggles a step, and unlinks cleanly", async () => {
+    const linked = board({
+      todo: [
+        card({
+          id: "w-linked",
+          title: "Linked mission",
+          chat: "shell-chat-5",
+          progress: [2, 5],
+          steps: [
+            { text: "One", status: "done", how: "read" },
+            { text: "Two", status: "done", how: "edit" },
+            { text: "Three", status: "doing", how: "build" },
+            { text: "Four", status: "planned", how: "test" },
+            { text: "Five", status: "planned", how: "ship" },
+          ],
+        }),
+      ],
+    });
+    api.getWorkboard.mockResolvedValue(linked);
+    api.workboardAct.mockResolvedValue(linked);
+    render(<Workboard onWork={() => {}} onResume={() => {}} />);
+
+    expect(await screen.findByText("2/5")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /Linked mission/ }));
+    expect(screen.getAllByText("2/5").length).toBeGreaterThanOrEqual(2);
+    for (const label of ["One", "Two", "Three", "Four", "Five"]) {
+      expect(screen.getByRole("checkbox", { name: label })).toBeInTheDocument();
+    }
+    await userEvent.click(screen.getByRole("checkbox", { name: "Three" }));
+    expect(api.workboardAct).toHaveBeenCalledWith("w-linked", {
+      kind: "toggleStep",
+      index: 2,
+      done: true,
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Unlink" }));
+    expect(api.workboardAct).toHaveBeenCalledWith("w-linked", {
+      kind: "unlink",
+    });
+  });
 });
