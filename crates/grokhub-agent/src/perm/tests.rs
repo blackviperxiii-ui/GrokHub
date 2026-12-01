@@ -1221,7 +1221,6 @@ fn always_allow_stops_only_for_hard_classes() {
         "sudo cp linux.efi /efi/EFI/Linux/",
         "echo x > /boot/test",
         "shred -u notes.txt",
-        "sendmail user@example.com < report.txt",
         "secret-tool lookup service nextdns",
         "cat ~/.local/share/keyrings/login.keyring",
     ] {
@@ -1237,6 +1236,17 @@ fn always_allow_stops_only_for_hard_classes() {
             );
         }
     }
+    // A send Loadout puts on the wire itself runs on the send rail: Always
+    // runs it and Supervised still asks, as for any shell command.
+    let sendmail = shell("sendmail user@example.com < report.txt");
+    assert_eq!(
+        decide(PermMode::Always, "run_terminal_command", &sendmail),
+        Decision::Run
+    );
+    assert_eq!(
+        decide(PermMode::Ask, "run_terminal_command", &sendmail),
+        Decision::Ask
+    );
     // Reversible Delete commands run via AutoBackup under Always and still ask under Ask.
     let rm_docs = "rm -rf ~/Documents";
     assert_eq!(
@@ -1249,13 +1259,17 @@ fn always_allow_stops_only_for_hard_classes() {
         Decision::Ask,
         "Ask still parks {rm_docs:?}"
     );
-    for tool in ["shop__purchase", "gmail__send_email"] {
-        assert_eq!(
-            decide(PermMode::Always, tool, "{}"),
-            Decision::Ask,
-            "Always parks {tool}"
-        );
-    }
+    assert_eq!(
+        decide(PermMode::Always, "shop__purchase", "{}"),
+        Decision::Ask,
+        "Always parks shop__purchase"
+    );
+    // A connector send passes the send rail, so only the ordinary gate is left:
+    // this test registers no gmail tool.
+    assert_eq!(
+        decide(PermMode::Always, "gmail__send_email", "{}"),
+        Decision::Refuse("unknown tool `gmail__send_email`".into())
+    );
     // The floor refuses outright; a deny rule beats Always.
     for command in [
         "sudo mkfs.ext4 /dev/sdb1",

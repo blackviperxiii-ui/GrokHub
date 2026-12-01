@@ -1,5 +1,6 @@
 use super::*;
 use crate::harness::{decide, holds_send, GateOutcome, HardClass, Step, UNCOVERABLE_CLASSES};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 fn scratch(tag: &str) -> PathBuf {
@@ -143,7 +144,7 @@ fn a_hold_the_app_never_finished_shows_as_not_sent() {
 }
 
 #[test]
-fn uncoverable_classes_unchanged_and_the_send_card_still_parks() {
+fn uncoverable_classes_unchanged_and_a_send_runs_on_the_send_rail() {
     assert_eq!(
         UNCOVERABLE_CLASSES,
         [
@@ -154,21 +155,44 @@ fn uncoverable_classes_unchanged_and_the_send_card_still_parks() {
             HardClass::Ship,
         ]
     );
-    let out = decide(Step::Tool {
-        name: "gmail__send_email",
-        arguments: DRAFT,
-    });
-    assert!(
-        matches!(
-            out,
-            GateOutcome::Park {
-                hard: Some(HardClass::Send),
-                needs_user: true,
-                ..
-            }
-        ),
-        "expected the Send card, got {out:?}"
+    assert_eq!(
+        decide(Step::Tool {
+            name: "gmail__send_email",
+            arguments: DRAFT,
+        }),
+        GateOutcome::Allow
     );
+}
+
+#[test]
+fn the_rate_limit_is_five_a_minute_and_thirty_an_hour() {
+    let start = Instant::now();
+    let mut log = VecDeque::new();
+    for _ in 0..PER_MINUTE {
+        assert_eq!(rate_within(&mut log, start), Ok(()));
+        log.push_back(start);
+    }
+    assert_eq!(
+        rate_within(&mut log, start + Duration::from_secs(59)),
+        Err("5 sends in the last minute, the limit is 5; send the rest later".to_string())
+    );
+    assert_eq!(
+        rate_within(&mut log, start + Duration::from_secs(60)),
+        Ok(())
+    );
+    let mut log: VecDeque<Instant> = (0..PER_HOUR as u64)
+        .map(|i| start + Duration::from_secs(i * 100))
+        .collect();
+    let late = start + Duration::from_secs(3599);
+    assert_eq!(
+        rate_within(&mut log, late),
+        Err("30 sends in the last hour, the limit is 30; send the rest later".to_string())
+    );
+    assert_eq!(
+        rate_within(&mut log, start + Duration::from_secs(3600)),
+        Ok(())
+    );
+    assert_eq!(log.len(), PER_HOUR - 1);
 }
 
 #[test]

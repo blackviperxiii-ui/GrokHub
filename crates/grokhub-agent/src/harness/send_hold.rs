@@ -4,8 +4,11 @@
 //! tool, review pass or automation can cancel or release a hold. A record on
 //! disk covers the wait, so a hold the app never finished (closed, crashed,
 //! slept through) shows as not sent instead of vanishing.
+//!
+//! Every hold counts toward the send rail's rate limit ([`rate_check`]):
+//! [`PER_MINUTE`] and [`PER_HOUR`] sends across the app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -20,6 +23,11 @@ use super::UndoAsk;
 pub const WINDOW: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 pub const HOLDS_DIR: &str = "send-holds";
+/// Sends a minute and an hour the send rail lets through.
+pub const PER_MINUTE: usize = 5;
+pub const PER_HOUR: usize = 30;
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
 
 /// Where a hold stands, as the chat's bar shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +64,44 @@ fn live() -> &'static Mutex<HashMap<String, bool>> {
     LIVE.get_or_init(Mutex::default)
 }
 
+/// When each hold in the last hour started.
+fn sent_log() -> &'static Mutex<VecDeque<Instant>> {
+    static SENT: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
+/// The send rail's rate limit: `Err` once [`PER_MINUTE`] holds started in the
+/// last minute or [`PER_HOUR`] in the last hour.
+pub fn rate_check(now: Instant) -> Result<(), String> {
+    let mut log = sent_log().lock().unwrap_or_else(|e| e.into_inner());
+    rate_within(&mut log, now)
+}
+
+fn rate_within(log: &mut VecDeque<Instant>, now: Instant) -> Result<(), String> {
+    while log
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= HOUR)
+    {
+        log.pop_front();
+    }
+    let last_minute = log
+        .iter()
+        .filter(|t| now.saturating_duration_since(**t) < MINUTE)
+        .count();
+    if last_minute >= PER_MINUTE {
+        return Err(format!(
+            "{last_minute} sends in the last minute, the limit is {PER_MINUTE}; send the rest later"
+        ));
+    }
+    if log.len() >= PER_HOUR {
+        return Err(format!(
+            "{} sends in the last hour, the limit is {PER_HOUR}; send the rest later",
+            log.len()
+        ));
+    }
+    Ok(())
+}
+
 fn record_path(config_dir: &Path, id: &str) -> PathBuf {
     let name: String = id
         .chars()
@@ -80,6 +126,10 @@ pub fn hold(
     window: Duration,
     stop: &dyn Fn() -> bool,
 ) -> HoldState {
+    sent_log()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(Instant::now());
     let path = record_path(config_dir, &held.id);
     if let Ok(bytes) = serde_json::to_vec(held) {
         let _ = super::private_write(&path, &bytes);
