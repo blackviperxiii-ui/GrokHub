@@ -111,7 +111,7 @@ fn a_container_plan_is_enforced_and_skips_host_confinement() {
     }
     assert_eq!(
         network_note(Some(&plan), true, "curl: (6) Could not resolve host: example.com"),
-        Some("[sandbox] This command ran in a container with no network, so nothing it starts can reach a host. If it needs the network, rerun with outside_sandbox (asks the user).")
+        Some("[sandbox] This command ran in a container with no network, so nothing it starts can reach a host. If it needs the network, rerun with outside_sandbox.")
     );
     // With the relay, a refused host names the proxy's list, and a lookup
     // that fails names what the relay doesn't carry.
@@ -125,11 +125,11 @@ fn a_container_plan_is_enforced_and_skips_host_confinement() {
     assert!(relayed.enforced());
     assert_eq!(
         network_note(Some(&relayed), true, "curl: (56) CONNECT tunnel failed, response 403"),
-        Some("[sandbox] The proxy only lets sandboxed commands reach package registries, code hosts, model hosts and hosts your WebFetch allow rules name. For another host, rerun with outside_sandbox (asks the user).")
+        Some("[sandbox] The proxy only lets sandboxed commands reach package registries, code hosts, model hosts and hosts your WebFetch allow rules name. For another host, rerun with outside_sandbox.")
     );
     assert_eq!(
         network_note(Some(&relayed), true, "ssh: Could not resolve hostname github.com"),
-        Some("[sandbox] This command ran in a container whose only way out is HTTP(S) through the proxy, so SSH, DNS lookups, raw sockets and services on this computer don't reach. If it needs them, rerun with outside_sandbox (asks the user).")
+        Some("[sandbox] This command ran in a container whose only way out is HTTP(S) through the proxy, so SSH, DNS lookups, raw sockets and services on this computer don't reach. If it needs them, rerun with outside_sandbox.")
     );
 }
 
@@ -1023,7 +1023,7 @@ fn a_refused_privilege_raise_gets_a_note_to_run_it_alone() {
         "sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.";
     assert_eq!(
         network_note(Some(&plan), true, refused),
-        Some("[sandbox] sudo (or pkexec, doas, su, run0) can't raise privileges inside the sandbox. It runs outside only as a command of its own that starts with it, with nothing set, wrapped or chained around it (`sudo apt update`). Run it that way (the password dialog asks), or rerun with outside_sandbox (asks the user).")
+        Some("[sandbox] sudo (or pkexec, doas, su, run0) can't raise privileges inside the sandbox. It runs outside only as a command of its own that starts with it, with nothing set, wrapped or chained around it (`sudo apt update`). Run it that way (the password dialog asks), or rerun with outside_sandbox.")
     );
     assert_eq!(network_note(Some(&plan), false, refused), None);
     assert_eq!(network_note(None, true, refused), None);

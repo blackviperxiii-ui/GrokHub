@@ -372,11 +372,11 @@ fn isolation(_: &Path, _: &Path, _: Option<&Path>, _: Option<&str>) -> Option<Is
 }
 
 /// The note for a host the proxy refused.
-const PROXY_ONLY: &str = "[sandbox] The proxy only lets sandboxed commands reach package registries, code hosts, model hosts and hosts your WebFetch allow rules name. For another host, rerun with outside_sandbox (asks the user).";
+const PROXY_ONLY: &str = "[sandbox] The proxy only lets sandboxed commands reach package registries, code hosts, model hosts and hosts your WebFetch allow rules name. For another host, rerun with outside_sandbox.";
 
 /// The note for a privilege raise that ran inside the sandbox, because it
 /// was not a command of its own (see [`raises_privileges`]).
-const RAISE_ALONE: &str = "[sandbox] sudo (or pkexec, doas, su, run0) can't raise privileges inside the sandbox. It runs outside only as a command of its own that starts with it, with nothing set, wrapped or chained around it (`sudo apt update`). Run it that way (the password dialog asks), or rerun with outside_sandbox (asks the user).";
+const RAISE_ALONE: &str = "[sandbox] sudo (or pkexec, doas, su, run0) can't raise privileges inside the sandbox. It runs outside only as a command of its own that starts with it, with nothing set, wrapped or chained around it (`sudo apt update`). Run it that way (the password dialog asks), or rerun with outside_sandbox.";
 
 /// After a failed sandboxed command: when a privilege raise was refused, a
 /// note to run it on its own; when the output reads like a connection that
@@ -422,11 +422,11 @@ pub fn network_note(plan: Option<&Plan>, failed: bool, output: &str) -> Option<&
                 return Some(PROXY_ONLY);
             }
             return SIGNS.iter().any(|s| output.contains(s)).then_some(
-                "[sandbox] This command ran in a container whose only way out is HTTP(S) through the proxy, so SSH, DNS lookups, raw sockets and services on this computer don't reach. If it needs them, rerun with outside_sandbox (asks the user).",
+                "[sandbox] This command ran in a container whose only way out is HTTP(S) through the proxy, so SSH, DNS lookups, raw sockets and services on this computer don't reach. If it needs them, rerun with outside_sandbox.",
             );
         }
         return SIGNS.iter().any(|s| output.contains(s)).then_some(
-            "[sandbox] This command ran in a container with no network, so nothing it starts can reach a host. If it needs the network, rerun with outside_sandbox (asks the user).",
+            "[sandbox] This command ran in a container with no network, so nothing it starts can reach a host. If it needs the network, rerun with outside_sandbox.",
         );
     }
     if plan.proxy.is_some() && REFUSED.iter().any(|s| output.contains(s)) {
@@ -434,7 +434,7 @@ pub fn network_note(plan: Option<&Plan>, failed: bool, output: &str) -> Option<&
     }
     let isolated = plan.isolation.as_ref().is_some_and(|i| i.net_confined);
     (isolated && SIGNS.iter().any(|s| output.contains(s))).then_some(
-        "[sandbox] This command's network is fenced in: only HTTP(S) through the proxy gets out, so SSH, DNS lookups, raw sockets and host services such as Docker or an SSH agent don't. If it needs them, rerun with outside_sandbox (asks the user).",
+        "[sandbox] This command's network is fenced in: only HTTP(S) through the proxy gets out, so SSH, DNS lookups, raw sockets and host services such as Docker or an SSH agent don't. If it needs them, rerun with outside_sandbox.",
     )
 }
 
