@@ -1699,7 +1699,10 @@ mod tests {
             carry.contains("/home/user/Downloads/ToolInstaller.msi"),
             "{carry}"
         );
-        assert!(carry.contains("Flagged by the weekly Downloads check"), "{carry}");
+        assert!(
+            carry.contains("Flagged by the weekly Downloads check"),
+            "{carry}"
+        );
         assert!(
             !carry.starts_with("Let's talk about this post"),
             "must not fall back to discuss_seed: {carry}"
