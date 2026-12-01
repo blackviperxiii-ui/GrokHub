@@ -37,7 +37,6 @@ export function chatTabApiStubs() {
           quietStart: "",
           quietEnd: "",
           dailyTokenBudget: 0,
-          pauseOverBudget: false,
           lane: "coding",
         },
         budgets: [] as { value: number; label: string }[],
@@ -54,5 +53,7 @@ export function chatTabApiStubs() {
     // Settings → Account: off / missing command unless a suite turns it on.
     getPriorityServiceTier: () => Promise.reject("unknown command get_priority_service_tier"),
     setPriorityServiceTier: () => Promise.reject("unknown command set_priority_service_tier"),
+    uiReady: () => Promise.resolve(),
+    getHomeSlot: () => Promise.reject(new Error("get_home_slot not mocked")),
   };
 }

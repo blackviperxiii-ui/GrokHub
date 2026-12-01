@@ -87,9 +87,15 @@ impl HttpLocalRuntime {
         self.busy.is_none().then(super::local_sidecar::busy)
     }
 
-    /// One busy slot's part of `n_ctx`: the whole of it, or with a unified
-    /// pool an equal share among the requests running now (at most one per slot).
+    /// One busy slot's part of `n_ctx` for interactive chat (slot 0 keeps the
+    /// full launched context even when background calls are in-flight).
     fn share_of(&self, n_ctx: u64) -> u64 {
+        n_ctx
+    }
+
+    /// Equal share among active requests on a unified pool for background calls.
+    #[cfg(test)]
+    fn background_share_of(&self, n_ctx: u64) -> u64 {
         if !self.unified || self.slots <= 1 {
             return n_ctx;
         }
@@ -1389,13 +1395,17 @@ mod tests {
     fn busy_slots_in_one_pool_split_its_context_and_separate_slots_keep_theirs() {
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rt = HttpLocalRuntime::new("http://127.0.0.1:9", "t").with_slots(4, true, n.clone());
-        assert_eq!(rt.share_of(32_768), 32_768, "nothing running yet");
-        n.store(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 32_768);
-        n.store(2, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 16_384);
+        assert_eq!(rt.share_of(16_384), 16_384, "nothing running yet");
+        n.store(3, std::sync::atomic::Ordering::SeqCst);
+        // Interactive chat (slot 0) keeps the full unified context even with 3 background calls.
+        assert_eq!(rt.share_of(16_384), 16_384);
+        assert_eq!(rt.background_share_of(32_768), 10_922);
         n.store(9, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 8_192, "at most one request per slot");
+        assert_eq!(
+            rt.background_share_of(32_768),
+            8_192,
+            "at most one request per slot"
+        );
         let own = HttpLocalRuntime::new("http://127.0.0.1:9", "t").with_slots(4, false, n.clone());
         assert_eq!(own.share_of(8_192), 8_192);
         let plain = HttpLocalRuntime::new("http://127.0.0.1:9", "t");

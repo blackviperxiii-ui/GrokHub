@@ -28,6 +28,7 @@ import {
   downloadModels,
   getBehavior,
   getHangoutMode,
+  getQueue,
   getStartChat,
   getSettings,
   helperQuestions,
@@ -37,6 +38,7 @@ import {
   loadChat,
   onChatEvent,
   onEventGap,
+  onTasksChanged,
   readTurn,
   replyPick,
   commandBoxApprove,
@@ -49,6 +51,8 @@ import {
   sideChat,
   steerChat,
   tellMain,
+  toggleMessageReaction,
+  workboardAddFromSession,
   type Answer,
   type ChatEvent,
   type ElicitAction,
@@ -56,12 +60,15 @@ import {
   type HubSend,
   type ImagineKind,
   type ImagineTile,
+  type ReactionEntry,
+  type ReplyRef,
   type SavedFile,
   type SessionMode,
   type Settings,
   type SlashEffect,
   type SlashHit,
   type QuickChip,
+  type TodoWire,
   type Transcript,
   type TurnRead,
 } from "./api";
@@ -88,6 +95,10 @@ import { useVoiceMode, VoiceButton, VoiceCaption, VoiceLine } from "./VoiceMode"
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
+import { RailProvider } from "./features/rail/RailContext";
+import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
+import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
@@ -109,6 +120,7 @@ import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
 import { ScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
+import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
@@ -148,12 +160,30 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
+import { MessageActionBar, ReactionPills } from "./EmojiPicker";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
-  | { kind: "user"; text: string; sent?: string; steered?: boolean }
-  | { kind: "assistant"; text: string; streaming: boolean; unverified?: string[] }
+  | {
+      kind: "user";
+      text: string;
+      sent?: string;
+      steered?: boolean;
+      localOnly?: true;
+      msgId?: string;
+      replyTo?: ReplyRef;
+      reactions?: ReactionEntry[];
+    }
+  | {
+      kind: "assistant";
+      text: string;
+      streaming: boolean;
+      unverified?: string[];
+      localOnly?: true;
+      msgId?: string;
+      reactions?: ReactionEntry[];
+    }
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
@@ -221,6 +251,9 @@ export type Item =
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
+  /** An approved send waiting out its Undo window. `since` is when the bar
+   * appeared, for the countdown. */
+  | SendHoldItem
   | ElicitItem;
 
 type Ended = "ended" | "halted";
@@ -242,7 +275,25 @@ export interface QueueAct {
 function findRow(log: HTMLElement, i: number): Element | null {
   let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
   while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
+  if (next?.classList.contains("msg-block")) {
+    return next.querySelector(".bubble") ?? next;
+  }
   return next;
+}
+
+function computeRowMsgIds(items: Item[]): (string | undefined)[] {
+  let nextIdx = 0;
+  return items.map((it) => {
+    if ((it.kind !== "user" && it.kind !== "assistant") || it.localOnly) return undefined;
+    if (it.msgId) {
+      const matched = /^m-(\d+)$/.exec(it.msgId);
+      if (matched) nextIdx = Math.max(nextIdx, Number(matched[1]) + 1);
+      return it.msgId;
+    }
+    const id = `m-${nextIdx}`;
+    nextIdx += 1;
+    return id;
+  });
 }
 
 function withQueued(draft: string, texts: readonly string[]): string {
@@ -323,7 +374,15 @@ function SignedOut({
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
   return transcript.lines.map((line): Item => {
-    if (line.role === "user") return { kind: "user", text: line.text };
+    if (line.role === "user") {
+      return {
+        kind: "user",
+        text: line.text,
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      };
+    }
     if (line.role === "tools") return { kind: "tools", text: line.text };
     if (line.role === "thought") return { kind: "thought", text: line.text };
     return {
@@ -331,6 +390,8 @@ export function itemsFrom(transcript: Transcript): Item[] {
       text: line.text,
       streaming: false,
       ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+      ...(line.id ? { msgId: line.id } : {}),
+      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
     };
   });
 }
@@ -466,7 +527,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     // text becomes the reply without the block.
     case "recap": {
       let at = -1;
-      for (let i = items.length - 1; i >= 0; i--) {
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
           at = i;
           break;
@@ -513,6 +574,12 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     }
     case "heavySkillConfirm":
       return [...items, { ...event }];
+    case "sendHold":
+      return items.some((it) => it.kind === "sendHold" && it.id === event.id)
+        ? items.map((it) =>
+            it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
+          )
+        : [...items, { ...event, since: Date.now() }];
     // A reply's follow-ups join the chip row under the box (`useChipRow`).
     default:
       return items;
@@ -609,20 +676,100 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   );
 }
 
+function useLongPressReveal() {
+  const [open, setOpen] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    };
+  }, []);
+
+  function onPointerDown(event: React.PointerEvent) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      setOpen((was) => !was);
+      timer.current = null;
+    }, 450);
+  }
+
+  function clear() {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }
+
+  return { open, onPointerDown, onPointerUp: clear, onPointerCancel: clear, onPointerLeave: clear };
+}
+
 const UserBubble = memo(function UserBubble({
   text,
   steered,
+  msgId,
+  replyTo,
+  reactions,
+  highlighted,
   onMenu,
+  onReply,
+  onJumpReply,
+  onToggleReaction,
 }: {
   text: string;
   steered?: boolean;
+  msgId?: string;
+  replyTo?: ReplyRef;
+  reactions?: ReactionEntry[];
+  highlighted?: boolean;
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onJumpReply?: (id: string) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  const longPress = useLongPressReveal();
+  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   return (
-    <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
-      {steered && <span className="steer-badge">Steered</span>}
-      {text}
-      {onMenu && <MoreButton onMenu={onMenu} />}
+    <div
+      className={`msg-block user${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
+      data-msg-id={msgId}
+      onPointerDown={longPress.onPointerDown}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+      onPointerLeave={longPress.onPointerLeave}
+    >
+      {replyTo && (
+        <button
+          type="button"
+          className="reply-quote"
+          aria-label={`Jump to quoted message: ${replyTo.text}`}
+          onClick={() => onJumpReply?.(replyTo.id)}
+        >
+          <span className="reply-quote-role">{replyTo.role === "assistant" ? "Assistant" : "You"}</span>
+          <span className="reply-quote-text">{replyTo.text}</span>
+        </button>
+      )}
+      <div className="msg-row">
+        <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
+          {steered && <span className="steer-badge">Steered</span>}
+          {text}
+          {onMenu && <MoreButton onMenu={onMenu} />}
+        </div>
+        {msgId && onReply && onToggleReaction && (
+          <MessageActionBar
+            activeEmojis={activeEmojis}
+            onReply={() => onReply({ id: msgId, role: "user", text })}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        )}
+      </div>
+      {msgId && onToggleReaction && (
+        <ReactionPills
+          reactions={reactions}
+          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+        />
+      )}
     </div>
   );
 });
@@ -631,38 +778,74 @@ const AssistantBubble = memo(function AssistantBubble({
   text,
   streaming,
   unverified,
+  msgId,
+  reactions,
+  highlighted,
   onMenu,
+  onReply,
+  onToggleReaction,
 }: {
   text: string;
   streaming: boolean;
   unverified?: string[];
+  msgId?: string;
+  reactions?: ReactionEntry[];
+  highlighted?: boolean;
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  const longPress = useLongPressReveal();
+  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
   const shown = displayText(text);
   // A list is only trailing once the reply stops, so it splits after the stream.
   const split = streaming ? null : splitSources(shown);
   return (
     <div
-      className={`bubble assistant${streaming ? " streaming" : ""}`}
-      data-role="assistant"
-      onContextMenu={contextMenuAt(onMenu)}
+      className={`msg-block assistant${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
+      data-msg-id={msgId}
+      onPointerDown={longPress.onPointerDown}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+      onPointerLeave={longPress.onPointerLeave}
     >
-      {unverified && unverified.length > 0 && (
-        <div className="unverified-banner" role="status" aria-label="Unverified paths">
-          <strong>Unverified</strong>
-          <span> — unverified repo refs: {unverified.join(", ")}</span>
+      <div className="msg-row">
+        <div
+          className={`bubble assistant${streaming ? " streaming" : ""}`}
+          data-role="assistant"
+          onContextMenu={contextMenuAt(onMenu)}
+        >
+          {unverified && unverified.length > 0 && (
+            <div className="unverified-banner" role="status" aria-label="Unverified paths">
+              <strong>Unverified</strong>
+              <span> — unverified repo refs: {unverified.join(", ")}</span>
+            </div>
+          )}
+          {split ? (
+            <>
+              {split.answer && <Markdown text={split.answer} />}
+              <SourceChips sources={split.sources} />
+            </>
+          ) : (
+            <Markdown text={shown} />
+          )}
+          {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
+        {!streaming && msgId && onReply && onToggleReaction && (
+          <MessageActionBar
+            activeEmojis={activeEmojis}
+            onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        )}
+      </div>
+      {msgId && onToggleReaction && (
+        <ReactionPills
+          reactions={reactions}
+          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+        />
       )}
-      {split ? (
-        <>
-          {split.answer && <Markdown text={split.answer} />}
-          <SourceChips sources={split.sources} />
-        </>
-      ) : (
-        <Markdown text={shown} />
-      )}
-      {onMenu && <MoreButton onMenu={onMenu} />}
     </div>
   );
 });
@@ -1011,8 +1194,13 @@ function PermissionCard({
  * transition and fade in where the webview has view transitions. */
 function LogItem({
   item,
+  msgId,
+  highlighted,
   busy,
   onMenu,
+  onReply,
+  onJumpReply,
+  onToggleReaction,
   onAnswer,
   onAnswerCard,
   onConfirm,
@@ -1028,6 +1216,8 @@ function LogItem({
   onFold,
 }: {
   item: Item;
+  msgId?: string;
+  highlighted?: boolean;
   busy: boolean;
   /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
@@ -1037,6 +1227,9 @@ function LogItem({
   editable: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
+  onReply?: (ref: ReplyRef) => void;
+  onJumpReply?: (id: string) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   /** The reply's follow-ups / heavy-skill confirmation. */
@@ -1063,7 +1256,20 @@ function LogItem({
   "use memo";
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} steered={item.steered} onMenu={busy ? undefined : onMenu} />;
+      return (
+        <UserBubble
+          text={item.text}
+          steered={item.steered}
+          msgId={msgId}
+          replyTo={item.replyTo}
+          reactions={item.reactions}
+          highlighted={highlighted}
+          onMenu={busy ? undefined : onMenu}
+          onReply={busy ? undefined : onReply}
+          onJumpReply={onJumpReply}
+          onToggleReaction={onToggleReaction}
+        />
+      );
     case "assistant": {
       const menu = busy || item.streaming ? undefined : onMenu;
       if (nyxUrl)
@@ -1074,7 +1280,12 @@ function LogItem({
               text={item.text}
               streaming={Boolean(item.streaming)}
               unverified={item.unverified}
+              msgId={msgId}
+              reactions={item.reactions}
+              highlighted={highlighted}
               onMenu={menu}
+              onReply={busy || item.streaming ? undefined : onReply}
+              onToggleReaction={item.streaming ? undefined : onToggleReaction}
             />
           </div>
         );
@@ -1083,7 +1294,12 @@ function LogItem({
           text={item.text}
           streaming={Boolean(item.streaming)}
           unverified={item.unverified}
+          msgId={msgId}
+          reactions={item.reactions}
+          highlighted={highlighted}
           onMenu={menu}
+          onReply={busy || item.streaming ? undefined : onReply}
+          onToggleReaction={item.streaming ? undefined : onToggleReaction}
         />
       );
     }
@@ -1203,6 +1419,8 @@ function LogItem({
           </div>
         </div>
       );
+    case "sendHold":
+      return <SendHoldBar item={item} />;
     case "heavySkillConfirm":
       return (
         <div
@@ -1282,6 +1500,14 @@ function wasInView(row: Element, log: Element, shrunk: number): boolean {
 /** Whether the log is scrolled to (within a few pixels of) its end. */
 function atLogEnd(log: HTMLElement): boolean {
   return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+}
+
+/** Snap the conversation log and end marker to the real bottom edge. */
+export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | null): void {
+  if (log) {
+    log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
+  }
+  endEl?.scrollIntoView?.({ block: "end" });
 }
 
 /** `prefill`: text another page put in the box (Pulse's Run, Journal's To
@@ -1371,6 +1597,12 @@ export function Chat({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
+  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
+  const [boardSent, setBoardSent] = useState<string | null>(null);
+  const [pillOpen, setPillOpen] = useState(false);
+  const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
+  const todoSummary = summarizeTodos(activeTodos);
+  const needsYou = collectNeedsYou(items);
   /** The chat whose thoughts were collapsed: its new thoughts start folded.
    * Another chat starts open again; nothing of this is saved. */
   const [foldedChat, setFoldedChat] = useState<string | null>(null);
@@ -1579,6 +1811,76 @@ export function Chat({
   /** A bubble's open menu, and the delete waiting on its confirm. */
   const [msgMenu, setMsgMenu] = useState<{ i: number; at: { x: number; y: number } } | null>(null);
   const [askDelete, setAskDelete] = useState<Cut | null>(null);
+  const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReplyTo(null);
+    setHighlightedMsgId(null);
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (!highlightedMsgId) return;
+    const t = window.setTimeout(() => setHighlightedMsgId(null), 1600);
+    return () => window.clearTimeout(t);
+  }, [highlightedMsgId]);
+
+  function startReply(ref: ReplyRef) {
+    setReplyTo(ref);
+    composerRef.current?.focus();
+  }
+
+  function jumpToMessage(targetId: string) {
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = logRef.current?.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    setHighlightedMsgId(targetId);
+  }
+
+  const reactionSeqRef = useRef<Map<string, number>>(new Map());
+
+  async function handleToggleReaction(msgId: string, emoji: string) {
+    const targetConv = conversationId;
+    const key = `${targetConv}:${msgId}`;
+    const seq = (reactionSeqRef.current.get(key) ?? 0) + 1;
+    reactionSeqRef.current.set(key, seq);
+    const toggleItems = (list: Item[]): Item[] =>
+      list.map((it, rowIdx) => {
+        if (rowMsgIds[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+          return it;
+        }
+        const prev = it.reactions ?? [];
+        const has = prev.some((r) => r.emoji === emoji);
+        const nextReactions = has
+          ? prev.filter((r) => r.emoji !== emoji)
+          : [...prev, { messageId: msgId, emoji, tsMs: Date.now() }];
+        return { ...it, msgId, reactions: nextReactions };
+      });
+    setItems(toggleItems);
+    if (remote) return;
+    try {
+      const saved = await toggleMessageReaction(targetConv, msgId, emoji);
+      if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
+      setItems((list) => {
+        const ids = computeRowMsgIds(list);
+        return list.map((it, rowIdx) => {
+          if (ids[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+            return it;
+          }
+          return { ...it, msgId, reactions: saved };
+        });
+      });
+    } catch (err) {
+      if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
+      setItems(toggleItems);
+      setError(String(err));
+    }
+  }
 
   function pickDelete(i: number) {
     const cut = cutFor(items, i, earlier);
@@ -1852,6 +2154,10 @@ export function Chat({
         if (id === conversationId) setItems((now) => withHelperEvent(now, event));
         return;
       }
+      if (id === conversationId && event.kind === "todos") {
+        setSessionTodos({ chat: conversationId, todos: event.todos });
+        return;
+      }
       // An event that lands after the turn ended must not reopen it.
       if (id !== conversationId || !busyRef.current) return;
       if (event.kind === "error") setError(event.message);
@@ -1884,10 +2190,34 @@ export function Chat({
       if (dropped) unlisten();
       else stopGap = unlisten;
     });
+    let stopTasks: (() => void) | undefined;
+    const loadTodos = () => {
+      getQueue?.(conversationId)?.then(
+        (q) => {
+          if (dropped || !q) return;
+          setSessionTodos({
+            chat: conversationId,
+            todos: q.todos.map((t) => ({ id: t.id, content: t.content, status: t.status, how: t.how, source: t.source })),
+          });
+        },
+        () => {},
+      );
+    };
+    onTasksChanged?.((changed) => {
+      if (changed === conversationId) loadTodos();
+    })?.then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stopTasks = unlisten;
+        loadTodos();
+      },
+      () => loadTodos(),
+    );
     return () => {
       dropped = true;
       stop?.();
       stopGap?.();
+      stopTasks?.();
     };
   }, [conversationId, voiceSession]);
 
@@ -1961,24 +2291,87 @@ export function Chat({
     if (seek > 0) centreMatch();
   }, [seek]);
 
-  // The log follows new rows to the end. Folding a thought adds nothing at
-  // the end, so the view stays on it; while find is open the log stays put,
-  // and closing find leaves the view on the match.
+  // The log follows new rows and late layout changes to the real bottom edge
+  // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
+  // thought or finding in chat keeps the view where the person left it.
   const scrolledFor = useRef<Item[]>([]);
-  // Whether the log was at its end when last looked at.
   const logAtEnd = useRef(true);
-  const followEnd = useEffectEvent((before: Item[]) => {
-    if (!findOpen && !(items.length > 0 && onlyFoldsChanged(before, items))) {
-      endRef.current?.scrollIntoView?.({ block: "end" });
-    }
-    // New rows below a view that stayed put leave it short of the end.
-    if (logRef.current) logAtEnd.current = atLogEnd(logRef.current);
+  const snapping = useRef(false);
+  const skipNextResize = useRef(false);
+  const snapToEnd = useEffectEvent(() => {
+    snapping.current = true;
+    scrollLogToBottom(logRef.current, endRef.current);
+    snapping.current = false;
   });
-  useEffect(() => {
+  useLayoutEffect(() => {
+    logAtEnd.current = true;
+    skipNextResize.current = false;
+    if (!findOpen) snapToEnd();
+  }, [conversationId]);
+  const followEnd = useEffectEvent((before: Item[]) => {
+    if (findOpen) return;
+    if (items.length > 0 && onlyFoldsChanged(before, items)) {
+      skipNextResize.current = true;
+      return;
+    }
+    skipNextResize.current = false;
+    if (logAtEnd.current) snapToEnd();
+  });
+  useLayoutEffect(() => {
     const before = scrolledFor.current;
     scrolledFor.current = items;
     followEnd(before);
   }, [items]);
+  const wasActive = useRef(active);
+  useLayoutEffect(() => {
+    const resumed = !wasActive.current && active;
+    wasActive.current = active;
+    if (!resumed || findOpen || !logAtEnd.current) return;
+    snapToEnd();
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (!findOpen && logAtEnd.current) snapToEnd();
+          })
+        : 0;
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
+  }, [active]);
+  useEffect(() => {
+    const log = logRef.current;
+    if (!log || !active) return;
+    const onLateLayout = () => {
+      if (skipNextResize.current) {
+        skipNextResize.current = false;
+        return;
+      }
+      if (!findOpen && logAtEnd.current) snapToEnd();
+    };
+    log.addEventListener("load", onLateLayout, true);
+    if (typeof ResizeObserver === "undefined") {
+      return () => log.removeEventListener("load", onLateLayout, true);
+    }
+    const ro = new ResizeObserver(() => onLateLayout());
+    ro.observe(log);
+    for (const child of Array.from(log.children)) ro.observe(child);
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver((records) => {
+            for (const rec of records) {
+              for (const node of Array.from(rec.addedNodes)) {
+                if (node instanceof Element) ro.observe(node);
+              }
+            }
+          })
+        : null;
+    mo?.observe(log, { childList: true });
+    return () => {
+      log.removeEventListener("load", onLateLayout, true);
+      mo?.disconnect();
+      ro.disconnect();
+    };
+  }, [active, conversationId]);
   // Voice mode's caption above the composer grows as they talk and makes
   // the log shorter: a log that was at its end stays there. With find open
   // a match that was in view stays in view instead; one they scrolled away
@@ -1992,7 +2385,7 @@ export function Chat({
       const row = log && findRow(log, current);
       if (row && log && wasInView(row, log, shrunk)) row.scrollIntoView?.({ block: "nearest" });
     } else if (logAtEnd.current) {
-      endRef.current?.scrollIntoView?.({ block: "end" });
+      snapToEnd();
     }
   });
   // What shows: a caption appears and goes with listening, too.
@@ -2021,6 +2414,7 @@ export function Chat({
     again = false,
     /** The bubble's text when it isn't `text`. */
     shown?: string,
+    quote?: ReplyRef | null,
   ) {
     if ((!text && files.length === 0) || busy) return;
     touched.current = true;
@@ -2030,12 +2424,21 @@ export function Chat({
       setError(`${unread.name}: ${unread.status}`);
       return;
     }
+    const activeReply = quote ?? null;
     const said = [shown ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
-    if (!again) setItems((now) => [...now, shown ? { kind: "user", text: said, sent: text } : { kind: "user", text: said }]);
+    if (!again) {
+      setItems((now) => [
+        ...now,
+        shown
+          ? { kind: "user", text: said, sent: text, ...(activeReply ? { replyTo: activeReply } : {}) }
+          : { kind: "user", text: said, ...(activeReply ? { replyTo: activeReply } : {}) },
+      ]);
+    }
     if (fromDraft) {
       if (fromDraft === true) {
         setDraft("");
         boxUntyped.current = [];
+        if (activeReply) setReplyTo(null);
       }
       attach.clear();
     }
@@ -2053,11 +2456,13 @@ export function Chat({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (untyped.length
-        ? sendChat(conversationId, text, runs, paths, untyped)
-        : paths.length
-          ? sendChat(conversationId, text, runs, paths)
-          : sendChat(conversationId, text, runs));
+      stop = await (activeReply
+        ? sendChat(conversationId, text, runs, paths, untyped, activeReply)
+        : untyped.length
+          ? sendChat(conversationId, text, runs, paths, untyped)
+          : paths.length
+            ? sendChat(conversationId, text, runs, paths)
+            : sendChat(conversationId, text, runs));
     } catch (err) {
       setError(String(err));
     }
@@ -2205,6 +2610,7 @@ export function Chat({
     if (!took || openNow.current !== targetConv) return;
     boxUntyped.current = [];
     setDraft("");
+    setReplyTo(null);
     setAck("Steered into running reply");
     setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
   }
@@ -2703,6 +3109,7 @@ export function Chat({
       }
       setDraft("");
       boxUntyped.current = [];
+      setReplyTo(null);
       // The web app lines messages up behind the reply, as before. In a chat
       // opened while another chat's reply ends, the message waits for it.
       if (remote || !busyHere) {
@@ -2731,10 +3138,14 @@ export function Chat({
       // "undo that" may have put back a setting this chat lays out by.
       getSettings().then(setSettings, () => {});
       setDraft("");
-      setItems((now) => [...now, { kind: "user", text }, { kind: "assistant", text: said, streaming: false }]);
+      setItems((now) => [
+        ...now,
+        { kind: "user", text, localOnly: true },
+        { kind: "assistant", text: said, streaming: false, localOnly: true },
+      ]);
       return;
     }
-    await deliver(text, files, true);
+    await deliver(text, files, true, undefined, false, undefined, replyTo);
   }
 
   /** One tap rule per chip (`grokhub_core::ChipAction`): Go opens its page;
@@ -2869,6 +3280,8 @@ export function Chat({
     return () => window.clearTimeout(timer);
   }, [queueAct]);
 
+  const rowMsgIds = computeRowMsgIds(items);
+
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
   const lane = (
@@ -2926,7 +3339,9 @@ export function Chat({
         aria-live="polite"
         tabIndex={0}
         onScroll={(e) => {
-          logAtEnd.current = atLogEnd(e.currentTarget);
+          const el = e.currentTarget;
+          if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+          logAtEnd.current = atLogEnd(el);
         }}
       >
         {items.length === 0 && !busy && settings && !settings.hasApiKey && !settings.signedIn ? (
@@ -2995,10 +3410,15 @@ export function Chat({
               <span hidden data-row={i} />
               <LogItem
                 item={item}
+                msgId={rowMsgIds[i]}
+                highlighted={Boolean(rowMsgIds[i] && rowMsgIds[i] === highlightedMsgId)}
                 busy={busy}
                 thoughtsFolded={thoughtsFolded}
                 onFold={(fold) => foldThought(i, fold)}
                 onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
+                onReply={remote ? undefined : startReply}
+                onJumpReply={jumpToMessage}
+                onToggleReaction={remote ? undefined : handleToggleReaction}
                 nyxUrl={nyx?.url}
                 onAnswer={answer}
                 onAnswerCard={answerCard}
@@ -3089,7 +3509,55 @@ export function Chat({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
+      {!remote && !leftWide && todoSummary.total > 0 && (
+        <div className="todo-pill-wrap">
+          <button
+            type="button"
+            className="quiet todo-plan-pill"
+            aria-expanded={pillOpen}
+            onClick={() => setPillOpen((open) => !open)}
+          >
+            <TodoProgress done={todoSummary.done} total={todoSummary.total} label="Agent plan" />
+          </button>
+          {pillOpen && (
+            <div className="card side-glance todo-pill-card">
+              <TodoPlan
+                todos={activeTodos}
+                conversationId={conversationId}
+                surface="pill"
+                linked={boardSent === conversationId}
+                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+                onAddToBoard={() => {
+                  void workboardAddFromSession(conversationId).then(
+                    () => setBoardSent(conversationId),
+                    (err) => setError(String(err)),
+                  );
+                }}
+                onError={setError}
+              />
+            </div>
+          )}
+        </div>
+      )}
       {!remote && <HelperStrip conversationId={conversationId} />}
+      {replyTo && (
+        <div className="reply-banner" role="region" aria-label="Replying to message">
+          <div className="reply-banner-body">
+            <span className="reply-banner-role">
+              Replying to {replyTo.role === "assistant" ? "Assistant" : "You"}
+            </span>
+            <span className="reply-banner-text">{replyTo.text}</span>
+          </div>
+          <button
+            type="button"
+            className="reply-banner-cancel"
+            aria-label="Cancel reply"
+            onClick={() => setReplyTo(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -3210,17 +3678,42 @@ export function Chat({
       </div>
     );
   }
-  // The right column: the docked companion from 900px, and the side cards
-  // under it from SIDE_MIN_WIDTH (slides 02 and 20).
-  const cards = side !== undefined && sideWide;
+  // The right column: fluid rail from 900px (compact 180px) to 320px+.
+  const cards = side !== undefined && leftWide;
+  const railTodos = !remote && todoSummary.total > 0 && leftWide;
+  const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards) && (
-        <div className="chat-side">
+      {(nyx || cards || railTodos || railNeedsYou) && (
+        <RailProvider className="chat-side">
+          {!remote && needsYou.length > 0 && (
+            <NeedsYouCard
+              notices={needsYou}
+              onJump={(index) => {
+                const target = logRef.current ? findRow(logRef.current, index) : null;
+                target?.scrollIntoView?.({ block: "center" });
+              }}
+            />
+          )}
+          {!remote && todoSummary.total > 0 && (
+            <RailTodoPlan
+              todos={activeTodos}
+              conversationId={conversationId}
+              linked={boardSent === conversationId}
+              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+              onAddToBoard={() => {
+                void workboardAddFromSession(conversationId).then(
+                  () => setBoardSent(conversationId),
+                  (err) => setError(String(err)),
+                );
+              }}
+              onError={setError}
+            />
+          )}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
-        </div>
+        </RailProvider>
       )}
     </div>
   );

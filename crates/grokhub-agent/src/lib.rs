@@ -21,6 +21,7 @@ pub mod code_guard;
 pub mod code_panel;
 mod compact;
 mod config_file;
+pub mod credit_guard;
 mod denials;
 pub mod device;
 mod diet;
@@ -63,6 +64,7 @@ mod post_check;
 mod prefix_cache;
 pub mod prefix_guard;
 mod prompt;
+pub mod providers;
 pub mod repair;
 pub mod repo_map;
 mod repo_rules;
@@ -89,6 +91,7 @@ pub mod ship_tree;
 pub mod skill_curator;
 pub mod skill_write;
 mod skills;
+pub mod slim_profile;
 mod sse;
 mod stall;
 mod subagent;
@@ -127,15 +130,16 @@ pub use eval::effort_sweep::{
     parse_efforts, render_markdown as render_effort_sweep, write_results as write_effort_sweep,
     EffortArmMetrics, EffortSweepReport,
 };
+pub use eval::harness_behavior::{run_harness_behavior_eval, CaseResult, HarnessBehaviorReport};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed,
-    check_tool_calls as check_live_tool_calls, dream_lessons_passed,
-    parse_budget as parse_live_budget, read_progress as read_live_progress, render_live, run_live,
-    run_live_with, write_atomic as write_live_atomic, write_coding_results,
-    write_progress as write_live_progress, EvalSuite, LiveOpts, LiveReport,
+    check_tool_calls as check_live_tool_calls, compare_rt05_arms, dream_lessons_passed,
+    parse_budget as parse_live_budget, read_progress as read_live_progress, render_live,
+    render_rt05_comparison, run_live, run_live_with, write_atomic as write_live_atomic,
+    write_coding_results, write_progress as write_live_progress, EvalSuite, LiveOpts, LiveReport,
     LocalClient as LiveLocalClient, OpenRouterClient as LiveOpenRouterClient,
-    Provider as LiveProvider, RetryPolicy as LiveRetryPolicy, AB_FLAGS as LIVE_AB_FLAGS,
-    DEFAULT_K as LIVE_DEFAULT_K,
+    Provider as LiveProvider, RetryPolicy as LiveRetryPolicy, RoutingArm, Rt05ArmComparison,
+    AB_FLAGS as LIVE_AB_FLAGS, DEFAULT_K as LIVE_DEFAULT_K,
 };
 pub use eval::memory_index::{render_memory_index_bench, run_memory_index_bench, MemoryIndexBench};
 pub use eval::skills::{
@@ -210,14 +214,19 @@ pub use run::{
     LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
-    attach_run, cancel_session, compacted_messages, delete_forks_of, delete_session,
-    export_markdown, forget_message, fork_session, format_cost_ticks, history_generation,
-    list_session_heads, list_sessions, load_session, local_title, merge_history, message_pairs,
-    record_compaction, record_turn, rename_session, resume_input, session_file, session_intact,
-    shown_pairs, transcript_pairs, usage_label, user_lines, Forget, Forgotten, HistoryRow,
-    RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
+    active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
+    cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
+    forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
+    list_sessions, load_session, local_title, merge_history, message_pairs, record_compaction,
+    record_turn, rename_session, reply_links, resume_input, session_file, session_intact,
+    shown_pairs, transcript_pairs, turn_routes, usage_label, user_lines, Forget, Forgotten,
+    HistoryRow, RunGuard, SessionHead, SessionInfo, TurnThought, UserKind, UserLine, FORGET_BUSY,
 };
-pub use session_tools::{plan_on, set_plan_session, todos_for, TodoItem};
+pub use session_tools::{
+    cancel_open_todos, match_workflow, plan_on, seed_from_card, seed_from_workflow,
+    seed_session_from_card, seed_session_from_workflow, set_plan_session, set_todo_status,
+    todos_for, TodoItem,
+};
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills, heavy_skill_in_prompt,

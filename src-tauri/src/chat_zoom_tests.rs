@@ -63,7 +63,7 @@ fn line(role: Role, text: &str) -> Line {
     Line {
         role,
         text: text.into(),
-        unverified: Vec::new(),
+        ..Line::default()
     }
 }
 

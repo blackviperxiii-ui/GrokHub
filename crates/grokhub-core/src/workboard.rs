@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::uid;
-use crate::work_item::{Checkpoint, WorkKind, WorkOrigin, WorkStep};
+use crate::work_item::{Checkpoint, StepStatus, WorkKind, WorkOrigin, WorkStep};
 use crate::work_resume::{interrupt_card, InterruptCause, RunState};
 use crate::work_triage::CardFlow;
 
@@ -246,6 +246,63 @@ pub fn card_work_prompt(card: &BoardCard) -> String {
     }
     out.push_str("\n\nWhen it is done, say so in one line.");
     out
+}
+
+/// Active unarchived, unfinished workboard card linked to `thread_id`.
+/// Prefers the card marked `run == true`, falling back to the first matching card.
+pub fn active_card_for_thread<'a>(
+    cards: &'a [BoardCard],
+    thread_id: &str,
+) -> Option<&'a BoardCard> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let matches = || {
+        cards.iter().filter(|c| {
+            c.thread_id.as_deref() == Some(tid)
+                && !matches!(c.status, BoardStatus::Done | BoardStatus::Dismissed)
+                && c.archived_ms == 0
+        })
+    };
+    matches().find(|c| c.run).or_else(|| matches().next())
+}
+
+/// Volatile-tail pin for an active card run: title, acceptance criterion, and current step,
+/// plus the stay-on-card redirect instruction (without touching `cabin_rules`).
+pub fn card_pin_block(card: &BoardCard) -> String {
+    let current = card
+        .steps
+        .iter()
+        .find(|s| s.status == StepStatus::Doing)
+        .or_else(|| card.steps.iter().find(|s| s.status == StepStatus::Planned));
+    let acceptance = current
+        .map(|s| s.done_when.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            card.steps
+                .iter()
+                .map(|s| s.done_when.trim())
+                .find(|s| !s.is_empty())
+        })
+        .or_else(|| card.notes.lines().map(str::trim).find(|l| !l.is_empty()))
+        .or_else(|| card.detail.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("Complete all steps and confirm done.");
+    let step_line = current
+        .map(|s| s.text.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Check card steps and complete the goal");
+    format!(
+        "## Active Card Pin\n\
+         Card: {}\n\
+         Acceptance: {acceptance}\n\
+         Current step: {step_line}\n\
+         Before each tool round, check whether the call moves the current step forward. \
+         If the person asks an off-goal question, answer briefly and immediately return to the current step above. \
+         Capture scope creep as a new todo or card rather than taking a silent detour. \
+         Use work_get/work_update to inspect or update card status when needed.",
+        card.title.trim()
+    )
 }
 
 /// Notes on cards linked to `thread_id` that changed since the chat last saw them,
@@ -1408,5 +1465,56 @@ mod tests {
         assert_eq!(BoardStatus::parse("follow-up"), Some(BoardStatus::FollowUp));
         let json = serde_json::to_string(&cards[1]).unwrap();
         assert!(json.contains("\"status\":\"follow_up\""), "{json}");
+    }
+
+    #[test]
+    fn card_pin_block_contains_title_acceptance_and_current_step() {
+        let mut step1 = WorkStep::new("Inspect intent.rs", StepStatus::Done);
+        step1.done_when = "All call sites mapped".into();
+        let mut step2 = WorkStep::new("Wire tool ranker", StepStatus::Doing);
+        step2.done_when = "60-tool test keeps 40".into();
+        let mut card = BoardCard::new(
+            "Order 0.1197 harness rewrite",
+            "Rewrite harness autonomy",
+            "High",
+        );
+        card.id = "c-pin".into();
+        card.status = BoardStatus::InProgress;
+        card.thread_id = Some("chat-pin-1".into());
+        card.run = true;
+        card.steps = vec![step1, step2];
+        let pin = card_pin_block(&card);
+        assert!(pin.contains("Card: Order 0.1197 harness rewrite"), "{pin}");
+        assert!(pin.contains("Acceptance: 60-tool test keeps 40"), "{pin}");
+        assert!(pin.contains("Current step: Wire tool ranker"), "{pin}");
+        assert!(
+            pin.contains("immediately return to the current step"),
+            "{pin}"
+        );
+    }
+
+    #[test]
+    fn active_card_for_thread_prefers_active_run_card_and_skips_done() {
+        let mut done_card = BoardCard::new("Done Card", "", "");
+        done_card.id = "done-1".into();
+        done_card.thread_id = Some("t-1".into());
+        done_card.status = BoardStatus::Done;
+        done_card.run = true;
+
+        let mut linked = BoardCard::new("Linked Card", "", "");
+        linked.id = "linked-1".into();
+        linked.thread_id = Some("t-1".into());
+        linked.status = BoardStatus::Todo;
+
+        let mut active_run = BoardCard::new("Run Card", "", "");
+        active_run.id = "run-1".into();
+        active_run.thread_id = Some("t-1".into());
+        active_run.status = BoardStatus::InProgress;
+        active_run.run = true;
+
+        let cards = vec![done_card, linked, active_run];
+        let picked = active_card_for_thread(&cards, "t-1").unwrap();
+        assert_eq!(picked.id, "run-1");
+        assert!(active_card_for_thread(&cards, "").is_none());
     }
 }

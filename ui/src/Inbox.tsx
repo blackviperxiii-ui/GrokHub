@@ -84,7 +84,11 @@ export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) 
                 <span className="inbox-chat">{chatLabel(row)}</span>
               </button>
               <span className="inbox-buttons">
-                {row.kind === "elicit" ? (
+                {row.kind === "unsent" ? (
+                  <button type="button" onClick={() => void answer(row, true)}>
+                    Dismiss
+                  </button>
+                ) : row.kind === "elicit" ? (
                   <>
                     <button type="button" onClick={() => onOpenChat(row.chatId)}>
                       Open

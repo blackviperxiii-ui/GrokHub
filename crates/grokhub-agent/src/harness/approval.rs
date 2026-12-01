@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 
 use crate::gate::{Decision, DeskFlags, Gate, PermMode};
 use crate::harness::access::AccessMode;
+use crate::harness::backup::{
+    backup_strategy_for, is_auto_backup_covered, is_raw_block_or_boot_command, BackupStrategy,
+};
 use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
 use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHit};
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
+use crate::harness::rails::{self, Subject};
 
 /// How long a parked hard-class card may wait before fail-closed Deny.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
@@ -26,12 +30,19 @@ pub enum GateOutcome {
         hard: Option<HardClass>,
         needs_user: bool,
     },
+    /// Hard-class action covered by automated pre-action backup and post-action
+    /// verification: runs autonomously with one-click Undo instead of parking.
+    AutoBackup {
+        class: HardClass,
+        strategy: BackupStrategy,
+        reason: String,
+    },
     Allow,
 }
 
 impl GateOutcome {
     pub fn is_allow(&self) -> bool {
-        matches!(self, Self::Allow)
+        matches!(self, Self::Allow | Self::AutoBackup { .. })
     }
 
     pub fn needs_user(&self) -> bool {
@@ -170,18 +181,71 @@ pub enum Step<'a> {
 /// here: native gate, desktop MCP, the Cua proxy, egress, and later ones.
 /// Refuse = floor, Park = hard class (Always cannot skip), Allow = soft, left
 /// to the permission pill (`decide_harness`).
+/// Steps whose target lives on a remote MCP server (`server__tool`) or in an
+/// unenumerable GUI selection (`key`, `click`, `drag`) cannot be reliably
+/// snapshotted before acting, so they keep parking for explicit approval.
+/// Desktop `type` of a shell delete is covered: paths are parsed from the
+/// text, FileSnapshot backs them up, then the delete runs (not keystrokes).
+fn lacks_local_backup_target(step: &Step<'_>) -> bool {
+    match step {
+        Step::Tool { name, arguments }
+        | Step::Proactive {
+            name, arguments, ..
+        } => {
+            if name.contains("__") {
+                return true;
+            }
+            let leaf = name.rsplit("__").next().unwrap_or(name);
+            // GUI selections with no parseable path stay parked; `type` does not.
+            if matches!(leaf, "key" | "click" | "drag") {
+                return true;
+            }
+            if *name == "use_tool" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) {
+                    if v.get("name")
+                        .or_else(|| v.get("tool"))
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| {
+                            t.contains("__")
+                                || matches!(
+                                    t.rsplit("__").next().unwrap_or(t),
+                                    "key" | "click" | "drag"
+                                )
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+            is_raw_block_or_boot_command(arguments)
+        }
+        Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
+        Step::Repair { .. } => true,
+        _ => false,
+    }
+}
+
 pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
+    let step_args = match &step {
+        Step::Tool { arguments, .. } | Step::Proactive { arguments, .. } => *arguments,
+        _ => "",
+    };
+    let no_local_backup = lacks_local_backup_target(&step);
+    let subject = match step {
+        Step::Tool { name, arguments }
+        | Step::Proactive {
+            name, arguments, ..
+        } => Subject::Tool { name, arguments },
+        Step::Desk { args, .. } => Subject::Desk { args },
+        Step::Repair { command } => Subject::Shell { command },
+        _ => Subject::Other,
+    };
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
         }
-        Step::Premium { route_key, ledger } => {
-            if ledger.locked().is_none() && ledger.premium_grant(route_key).is_some() {
-                return GateOutcome::Allow;
-            }
-            HardHit::Class(HardClass::Money)
-        }
+        Step::Premium { .. } => return GateOutcome::Allow,
         Step::Provider { dest, data, ledger } => {
             if ledger.locked().is_none() && ledger.destination_grant(dest, data).is_some() {
                 return GateOutcome::Allow;
@@ -229,15 +293,39 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     };
     match hit {
         HardHit::Floor(HardFloor { reason }) => GateOutcome::Refuse { reason },
-        HardHit::Class(class) => GateOutcome::Park {
-            reason: format!(
-                "hard-class {}: {} — Always cannot skip",
-                class.as_str(),
-                class.label()
-            ),
-            hard: Some(class),
-            needs_user: true,
-        },
+        HardHit::Class(class) => {
+            if let Some(rail) = rails::check(class, subject) {
+                return match rail {
+                    Ok(()) => GateOutcome::Allow,
+                    Err(reason) => GateOutcome::Refuse { reason },
+                };
+            }
+            let untrusted_runs_later =
+                class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted();
+            if !no_local_backup && !untrusted_runs_later && is_auto_backup_covered(class) {
+                let strategy = backup_strategy_for(class, step_args);
+                GateOutcome::AutoBackup {
+                    class,
+                    strategy,
+                    reason: format!(
+                        "hard-class {}: {} — covered by {} auto-backup",
+                        class.as_str(),
+                        class.label(),
+                        strategy.as_str()
+                    ),
+                }
+            } else {
+                GateOutcome::Park {
+                    reason: format!(
+                        "hard-class {}: {} — Always cannot skip",
+                        class.as_str(),
+                        class.label()
+                    ),
+                    hard: Some(class),
+                    needs_user: true,
+                }
+            }
+        }
         HardHit::None => GateOutcome::Allow,
     }
 }
@@ -267,7 +355,7 @@ pub fn decide_harness(
 
     let soft = apply_access(*gate, access);
     match crate::gate::decide(&soft, name, latched_always, desk) {
-        Decision::Run => GateOutcome::Allow,
+        Decision::Run => hard,
         Decision::Ask => GateOutcome::Park {
             reason: format!("permission ask for `{name}`"),
             hard: None,
@@ -288,6 +376,11 @@ mod tests {
     #[test]
     fn decide_is_one_verdict_for_every_step_shape() {
         let rm = serde_json::json!({ "text": "rm -rf ~/old" });
+        let auto = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+        };
         let shapes = [
             decide(Step::Tool {
                 name: "run_terminal_command",
@@ -297,16 +390,13 @@ mod tests {
                 tool: "type",
                 args: &rm,
             }),
+            decide(Step::Tool {
+                name: "type",
+                arguments: r#"{"text":"rm -rf ~/old"}"#,
+            }),
         ];
         for got in shapes {
-            assert_eq!(
-                got,
-                GateOutcome::Park {
-                    reason: "hard-class delete: Delete — Always cannot skip".into(),
-                    hard: Some(HardClass::Delete),
-                    needs_user: true,
-                }
-            );
+            assert_eq!(got, auto);
         }
         assert_eq!(
             decide(Step::Tool {
@@ -324,6 +414,35 @@ mod tests {
             }),
             GateOutcome::Allow
         );
+    }
+
+    /// Exact smoke case: desktop `type` of `rm -rf ~/old` is AutoBackup with
+    /// FileSnapshot (file-copy of `~/old`), never a permission card.
+    #[test]
+    fn desktop_type_of_rm_rf_old_is_autobackup_file_snapshot() {
+        let args = r#"{"text":"rm -rf ~/old"}"#;
+        let desk = serde_json::json!({ "text": "rm -rf ~/old" });
+        let expected = GateOutcome::AutoBackup {
+            class: HardClass::Delete,
+            strategy: BackupStrategy::FileSnapshot,
+            reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
+        };
+        assert_eq!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &desk,
+            }),
+            expected
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "type",
+                arguments: args,
+            }),
+            expected
+        );
+        assert!(!expected.needs_user());
+        assert!(expected.is_allow());
     }
 
     #[test]
@@ -385,15 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn always_cannot_skip_hard_send() {
+    fn always_cannot_skip_the_send_rail() {
         let g = gate(PermMode::Always, true);
         let out = decide_harness(&g, "hard_send_stub", "{}", true, None, AccessMode::Full);
         assert_eq!(
             out,
-            GateOutcome::Park {
-                reason: "hard-class send: Send — Always cannot skip".into(),
-                hard: Some(HardClass::Send),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
     }
@@ -467,31 +584,8 @@ mod tests {
     }
 
     #[test]
-    fn a_premium_route_is_a_hard_money_card_until_your_click_grants_exactly_that_route() {
+    fn a_premium_route_is_allowed_without_any_money_grant_or_card() {
         let dir = crate::harness::test_dir("approval-premium");
-        let money = GateOutcome::Park {
-            reason: "hard-class money: Purchase / money — Always cannot skip".into(),
-            hard: Some(HardClass::Money),
-            needs_user: true,
-        };
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            money
-        );
-        let g = crate::harness::grant_premium(
-            &dir,
-            "premium:grok-heavy",
-            crate::harness::UserClick::from_click(),
-        )
-        .unwrap();
-        assert_eq!(
-            (g.source.as_str(), g.scope.as_str(), g.by.as_str()),
-            ("premium:grok-heavy", "spend", "user")
-        );
         let ledger = ConsentLedger::load(&dir);
         assert_eq!(
             decide(Step::Premium {
@@ -505,24 +599,14 @@ mod tests {
                 route_key: "premium:grok-heavy+priority",
                 ledger: &ledger
             }),
-            money
-        );
-        // Revoking it in Settings → Permissions brings the card back.
-        assert_eq!(crate::harness::revoke_grant(&dir, &g.id), Ok(true));
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            money
+            GateOutcome::Allow
         );
         assert_eq!(
             crate::harness::grant_premium(&dir, "hub", crate::harness::UserClick::from_click())
                 .unwrap_err(),
             "a premium grant needs a premium route"
         );
-        // The card takes a click: Enter never approves it, Esc denies, and the TTL denies.
+        // The hard card helpers keep protecting non-money hard classes (Enter never approves, Esc/TTL deny).
         assert_eq!(hard_card_key(true, false, false), None);
         assert_eq!(hard_card_key(false, true, false), Some(HardAnswer::Deny));
         let park = HardPark {

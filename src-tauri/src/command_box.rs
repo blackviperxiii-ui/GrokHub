@@ -116,29 +116,41 @@ struct Push {
     words: Vec<String>,
 }
 
+fn is_git_cmd(word: &str) -> bool {
+    let w = word.trim_matches(['"', '\'']);
+    let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+    base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
+}
+
 /// Every `git push` in `command`, across `&&`, `||`, `;` and `|`.
 fn pushes(command: &str) -> Vec<Push> {
     let mut out = Vec::new();
     for seg in command.split(['&', '|', ';']) {
         let words: Vec<&str> = seg.split_whitespace().collect();
-        let Some(git) = words
-            .iter()
-            .position(|w| *w == "git" || w.ends_with("/git") || w.ends_with("\\git.exe"))
-        else {
+        let Some(git) = words.iter().position(|w| is_git_cmd(w)) else {
             continue;
         };
-        // `git -C dir -c k=v push`: skip git's own options to the subcommand.
+        // `git -C dir -c k=v --work-tree . push`: skip git's own options to the subcommand.
         let mut i = git + 1;
         while let Some(w) = words.get(i) {
-            if *w == "-C" || *w == "-c" {
+            let flag = w.trim_matches(['"', '\'']);
+            if matches!(
+                flag,
+                "-C" | "-c"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--super-prefix"
+                    | "--config-env"
+            ) {
                 i += 2;
-            } else if w.starts_with('-') {
+            } else if flag.starts_with('-') {
                 i += 1;
             } else {
                 break;
             }
         }
-        if words.get(i) != Some(&"push") {
+        if words.get(i).map(|w| w.trim_matches(['"', '\''])) != Some("push") {
             continue;
         }
         let mut push = Push::default();

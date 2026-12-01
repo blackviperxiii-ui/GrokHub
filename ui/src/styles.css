@@ -1706,6 +1706,8 @@ span.profile-avatar {
     width: 180px;
     min-height: 0;
     gap: 12px;
+    container: chat-rail / inline-size;
+    overflow-y: auto;
   }
 
   .chat-side:empty {
@@ -1781,6 +1783,55 @@ span.profile-avatar {
   align-items: stretch;
   gap: 8px;
   padding: 12px 16px;
+}
+
+.card.rail-slot,
+.chat-side > .card.side-glance {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  transition:
+    padding var(--t-base) var(--ease-out),
+    gap var(--t-base) var(--ease-out);
+}
+
+.rail-slot[data-rail-mode="compact"] {
+  gap: 4px;
+}
+
+.rail-slot[data-rail-mode="compact"] .side-pairs,
+.rail-slot[data-rail-mode="compact"] .side-steps,
+.rail-slot[data-rail-mode="compact"] .side-posts {
+  gap: 2px;
+}
+
+@container chat-rail (max-width: 259px) {
+  .side-glance {
+    padding: 8px 12px;
+    gap: 4px;
+  }
+
+  .side-pairs li {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .nyx-dock .note {
+    font-size: var(--font-caption);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-slot {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .rail-slot {
+  transition: none;
 }
 
 .side-glance > button {
@@ -4270,6 +4321,40 @@ textarea.code {
   color: var(--muted);
 }
 
+.work-step-check {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.work-step-how {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  margin-left: 8px;
+}
+
+.todo-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-progress-count {
+  font-size: var(--font-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.todo-progress-bar {
+  width: 72px;
+  margin-top: 0;
+}
+
+.glow-bar--progress .glow-bar-fill {
+  background: var(--accent);
+}
+
 .work-mark {
   display: inline-block;
   width: 1em;
@@ -6102,13 +6187,13 @@ button.primary:not(.quick-chip) {
 
 /* A reply beside Nyx's face is marked on its bubble, not the whole row. */
 .log [data-find]:not(.nyx-row),
-.log .nyx-row[data-find] > .bubble {
+.log .nyx-row[data-find] .bubble {
   outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   outline-offset: 2px;
 }
 
 .log [data-find="current"]:not(.nyx-row),
-.log .nyx-row[data-find="current"] > .bubble {
+.log .nyx-row[data-find="current"] .bubble {
   outline: 2px solid var(--accent);
   box-shadow: var(--ring);
 }
@@ -8191,6 +8276,7 @@ button.primary:not(.quick-chip) {
 
 .code-session-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -10025,6 +10111,55 @@ fieldset.channel label {
   font-weight: 600;
 }
 
+/* Undo-send hold: one bar, one Undo, a countdown (0.1173). */
+.send-hold {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+  margin-bottom: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--amber-wash);
+  color: var(--text);
+}
+
+.send-hold.ended {
+  border-color: var(--border);
+  background: transparent;
+  font-size: var(--font-caption);
+}
+
+.send-hold-label {
+  flex: 1 1 12rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.send-hold-what {
+  display: block;
+  font-weight: 400;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.send-hold.ended .send-hold-label {
+  font-weight: 400;
+}
+
+.send-hold-undo {
+  min-width: 6rem;
+  font-weight: 600;
+}
+
+.send-hold-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--warn-text);
+  font-size: var(--font-caption);
+}
+
 /* Order 0.064: shared fluid full-window layout primitives and Core page rules. */
 .views {
   container: views / inline-size;
@@ -10745,6 +10880,360 @@ fieldset.channel label {
 :root[data-reduce-motion="true"] .library.page-shell .library-tile:hover:not(:disabled) {
   transform: none;
 }
+
+.todo-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.todo-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.todo-plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.todo-plan-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.todo-plan-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.todo-plan-row.is-done .todo-plan-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.todo-plan-row.is-active .todo-plan-text {
+  font-weight: 600;
+}
+
+.todo-plan-how {
+  padding-left: 24px;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-pill-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.todo-plan-pill {
+  padding: 2px 8px;
+  font-size: var(--font-caption);
+}
+
+.todo-pill-card {
+  width: 100%;
+  max-width: none;
+}
+
+.code-session-todos {
+  flex: 1 0 100%;
+  width: 100%;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.needs-you-card {
+  border-color: var(--red);
+}
+
+.needs-you-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.needs-you-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  text-align: left;
+  gap: 2px;
+  padding: 4px 8px;
+}
+
+/* Order 0.122: quoted replies and emoji reactions */
+.msg-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(80%, 70ch);
+  position: relative;
+}
+
+.msg-block.user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.msg-block.assistant {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.nyx-row .msg-block.assistant {
+  align-self: auto;
+}
+
+.msg-block .bubble {
+  max-width: 100%;
+}
+
+.msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+  max-width: 100%;
+}
+
+.msg-block.user .msg-row {
+  flex-direction: row-reverse;
+}
+
+.msg-actions {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-1);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-fast) var(--ease-out);
+  flex: none;
+}
+
+.msg-block:hover .msg-actions,
+.msg-block:focus-within .msg-actions,
+.msg-block.actions-open .msg-actions,
+.msg-actions.picker-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.msg-action-btn,
+.msg-emoji-quick,
+.msg-emoji-more {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.msg-action-btn:hover,
+.msg-emoji-quick:hover,
+.msg-emoji-more:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.msg-emoji-quick.active {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.msg-quick-emojis {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.emoji-picker-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  width: 240px;
+  padding: var(--space-8);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-2, var(--elev-1));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.emoji-picker-search {
+  width: 100%;
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--font-caption);
+}
+
+.emoji-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: var(--space-2);
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.emoji-picker-item {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: var(--space-4);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-prose);
+  line-height: 1;
+}
+
+.emoji-picker-item:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.emoji-picker-empty {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  padding: var(--space-4) var(--space-2);
+}
+
+.reaction-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.reaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-8);
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-caption);
+  cursor: pointer;
+}
+
+.reaction-pill:hover {
+  border-color: var(--accent);
+}
+
+.reply-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8);
+  margin-bottom: var(--space-8);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: var(--font-caption);
+}
+
+.reply-banner-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.reply-banner-role,
+.reply-quote-role {
+  font-weight: 600;
+  font-size: var(--font-badge);
+  color: var(--muted);
+}
+
+.reply-banner-text,
+.reply-quote-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 56ch;
+}
+
+.reply-banner-cancel {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-prose);
+  line-height: 1;
+  cursor: pointer;
+  padding: var(--space-2) var(--space-4);
+}
+
+.reply-quote {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  max-width: 100%;
+  padding: var(--space-4) var(--space-8);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel) 85%, transparent);
+  color: var(--text);
+  font-size: var(--font-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.reply-quote:hover {
+  border-color: var(--accent);
+}
+
+.msg-jump-highlight .bubble {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 
 
 

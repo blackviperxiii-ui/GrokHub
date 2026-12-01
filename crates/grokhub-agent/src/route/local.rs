@@ -848,6 +848,10 @@ pub struct LocalGate {
     /// The model loaded now reads pictures: its launch carries its vision
     /// projector, the same launch a step that rides on it uses.
     pub sees_pictures: bool,
+    /// Order 0.119: override for whether the turn asks for a connected MCP service.
+    pub connector_ask: Option<bool>,
+    /// Order 0.119: active local session malformed-tool rate is over threshold.
+    pub connector_malformed: bool,
 }
 
 impl LocalGate {
@@ -867,6 +871,8 @@ impl LocalGate {
             sees_pictures: super::local_sidecar::loaded()
                 .and_then(|l| l.launch)
                 .is_some_and(|l| l.projector.is_some()),
+            connector_ask: None,
+            connector_malformed: false,
         }
     }
 }
@@ -1357,6 +1363,13 @@ pub(super) fn serve_request_noting(
     let Some(rt) = runtime() else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
+    if crate::code_guard::is_set(&req.conversation_id)
+        || crate::code_panel::call_code_local_only(&req.conversation_id, "")
+    {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Code);
+    } else if class_norm == super::ask::CHAT_CLASS && !super::local_sidecar::code_holds_sidecar() {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Chat);
+    }
     // The prompt calls the assistant Grok: the device is told which model it
     // is (the file the running sidecar loaded), so it says so when asked.
     let mut req = req.clone();
@@ -1378,18 +1391,35 @@ pub(super) fn serve_request_noting(
     // (the oldest turns first) instead of being refused for its length.
     let n_ctx = rt
         .context_tokens()
+        .or_else(|| {
+            super::local_sidecar::loaded()
+                .and_then(|l| l.launch)
+                .map(|a| u64::from(a.ctx))
+                .filter(|&c| c > 0)
+        })
         .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+    super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
     // Code tab sessions also keep MCP connectors (Notion Command Center).
     // Order 0.109: a Command Center ask puts Notion MCP tools first.
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
-        let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
-        crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
-        if keep_mcp {
-            crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
+        if crate::slim_profile::should_apply(
+            &crate::perm::config_dir(),
+            &req.conversation_id,
+            live_tier(),
+        ) {
+            crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
+            super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
+            crate::slim_profile::apply_slim_local_profile(&mut req.input, &text);
+        } else {
+            let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
+            crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
+            if keep_mcp {
+                crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
+            }
+            crate::tools::coding::apply_lean_prompt(&mut req.input);
         }
-        crate::tools::coding::apply_lean_prompt(&mut req.input);
     }
     // A picture ask, or a computer that can draw, keeps the picture tool
     // even on a small window, and the device is told it can draw.

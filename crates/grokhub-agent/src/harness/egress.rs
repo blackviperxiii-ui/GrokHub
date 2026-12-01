@@ -423,7 +423,7 @@ pub fn record_approved_once(config_dir: &Path, req: &EgressReq<'_>) -> Result<()
 /// on Allow, else nothing is sent and the reason comes back.
 pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String> {
     match guard_egress(config_dir, req) {
-        GateOutcome::Allow => Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(()),
         GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } => Err(reason),
     }
 }
@@ -527,7 +527,7 @@ fn park_unless_allowed(
     // The card goes to the app's inbox, where the person sees it.
     let config_dir = &shared_dir(config_dir);
     let (reason, class) = match outcome {
-        GateOutcome::Allow => return Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => return Ok(()),
         GateOutcome::Refuse { reason } => return Err(reason),
         GateOutcome::Park { reason, hard, .. } => (reason, hard.unwrap_or(HardClass::Send)),
     };

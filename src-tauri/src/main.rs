@@ -17,6 +17,7 @@ fn main() {
         print!("{text}");
         return;
     }
+    grokhub_shell::startup_timing::mark_process_start();
     #[cfg(desktop)]
     match std::env::args().nth(1).as_deref() {
         Some(grokhub_shell::AUTOMATIONS_ARG) => grokhub_shell::run_automations(),

@@ -20,9 +20,10 @@ const GOAL: &str = "Turn on Wi-Fi in Settings";
 enum Act {
     Click,
     Send,
-    /// A click at the Send button's point with no label of the model's own:
+    Delete,
+    /// A click at the Delete button's point with no label of the model's own:
     /// only the driver's hint says what is there.
-    BareSend,
+    BareDelete,
     /// Types a delete command and Enter.
     TypeRm,
     Done,
@@ -88,8 +89,12 @@ impl ModelClient for Model {
                 calls: vec![call("click", json!({"x": 900, "y": 40, "label": "Send"}))],
                 ..TurnOutput::default()
             },
-            Act::BareSend => TurnOutput {
-                calls: vec![call("click", json!({"x": 900, "y": 40}))],
+            Act::Delete => TurnOutput {
+                calls: vec![call("click", json!({"x": 901, "y": 40, "label": "Delete"}))],
+                ..TurnOutput::default()
+            },
+            Act::BareDelete => TurnOutput {
+                calls: vec![call("click", json!({"x": 901, "y": 40}))],
                 ..TurnOutput::default()
             },
             Act::TypeRm => TurnOutput {
@@ -141,6 +146,10 @@ impl DesktopOps for Fixture {
             "click" if args["x"] == json!(900) => {
                 hinted["_target"] =
                     json!({"label": "Send", "role": "push button", "window": "Mail"});
+            }
+            "click" if args["x"] == json!(901) => {
+                hinted["_target"] =
+                    json!({"label": "Delete", "role": "push button", "window": "Files"});
             }
             "type" => hinted["window"] = json!("Terminal"),
             _ => {}
@@ -312,55 +321,37 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
     let first = session.prompt(
         GOAL,
         Vec::new(),
-        route(Arc::clone(&model), PermMode::Always),
+        route(model, PermMode::Always),
         Box::new(|_| {}),
     );
     assert_eq!(
         first,
-        Ok("end_turn".to_string()),
-        "the turn waits, it does not end"
+        Ok("episode_verified".to_string()),
+        "the send rail refuses without parking a card"
     );
-    let open = session
-        .episode()
-        .expect("the episode stays open on the card");
-    let panel = crate::episode::panel(
-        &cfg,
-        CHAT,
-        &open.id,
-        open.started_ms,
-        open.started_ms,
-        None,
-        false,
-        false,
-    );
-    assert_eq!(panel.parks.len(), 1, "{panel:?}");
-    assert_eq!(panel.parks[0].tool, "click");
-    assert_eq!(panel.parks[0].class, "send");
+    assert!(grokhub_agent::harness::pending_parks(&cfg).is_empty());
     assert!(
         !desk_calls().iter().any(|c| c == "click Send"),
-        "nothing was sent while it waited: {:?}",
+        "nothing was sent by click Send: {:?}",
         desk_calls()
     );
-    crate::episode::answer(&cfg, &open.id, &panel.parks[0].id, false).expect("deny");
-    let second = session.prompt(
-        "Continue",
-        Vec::new(),
-        route(model, PermMode::Always),
-        Box::new(|_| {}),
-    );
-    assert_eq!(second, Ok("episode_verified".to_string()));
-    assert!(
-        !desk_calls().iter().any(|c| c == "click Send"),
-        "{:?}",
-        desk_calls()
-    );
-    let denied: Vec<String> = spans(&cfg, &open.id)
+    let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+    let id = all
+        .iter()
+        .find(|s| !s.episode.is_empty())
+        .expect("episode id")
+        .episode
+        .clone();
+    let denied: Vec<String> = spans(&cfg, &id)
         .into_iter()
         .filter(|s| s.decision == "deny" && s.tool == "click")
         .map(|s| s.result)
         .collect();
-    assert!(denied.contains(&"denied".to_string()), "{denied:?}");
-    assert!(crate::episode::answer(&cfg, &open.id, "epk-nope", true).is_err());
+    assert!(
+        denied.iter().any(|r| r.contains("send rail:")),
+        "{denied:?}"
+    );
+    assert!(crate::episode::answer(&cfg, &id, "epk-nope", true).is_err());
 }
 
 #[cfg(desktop)]
@@ -528,7 +519,7 @@ fn allow_with_nothing_running_resumes_and_runs_the_step_once_with_the_goal_kept(
     session.arm_episode(true);
     let model = Model::new(vec![
         Act::Click,
-        Act::Send,
+        Act::Delete,
         Act::Done,
         Act::Click,
         Act::Done,
@@ -544,7 +535,7 @@ fn allow_with_nothing_running_resumes_and_runs_the_step_once_with_the_goal_kept(
     let card = panel_of(&cfg, &open).parks[0].id.clone();
     // Allow, with no reply running: the window is told to send the resume.
     assert_eq!(session.answer_episode(&card, true), Ok(true));
-    assert!(!desk_calls().iter().any(|c| c == "click Send"));
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     let second = session.prompt(
         RESUME_TEXT,
         Vec::new(),
@@ -552,8 +543,8 @@ fn allow_with_nothing_running_resumes_and_runs_the_step_once_with_the_goal_kept(
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let sends = desk_calls().iter().filter(|c| *c == "click Send").count();
-    assert_eq!(sends, 1, "{:?}", desk_calls());
+    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
+    assert_eq!(deletes, 1, "{:?}", desk_calls());
     // "Continue" is not a goal: every step, the one after the resume too,
     // ran under the goal the person gave.
     let step =
@@ -583,7 +574,7 @@ fn after_an_allow_a_message_that_is_not_the_resume_still_steers() {
     let cfg = config("allow-steer");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Send, Act::Done, Act::Click, Act::Done]);
+    let model = Model::new(vec![Act::Delete, Act::Done, Act::Click, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -627,7 +618,7 @@ fn allow_then_idle_halt_then_a_message_sends_nothing() {
     let cfg = config("allow-halt");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Send, Act::Done, Act::Done]);
+    let model = Model::new(vec![Act::Delete, Act::Done, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -687,7 +678,7 @@ fn an_allow_after_halt_is_refused_and_a_deny_still_answers() {
     // A session armed after the Halt still parks its hard step.
     std::thread::sleep(std::time::Duration::from_millis(5));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Send, Act::Done]);
+    let model = Model::new(vec![Act::Delete, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -718,7 +709,7 @@ fn pause_then_continue_keeps_the_goal_and_the_cards() {
     // The Send parks; Pause lands while the next step is being thought up.
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Send, Act::Click, Act::Click, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Click, Act::Click, Act::Done, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -801,7 +792,7 @@ fn a_card_names_the_control_or_the_typed_command() {
     let cfg = config("card-text");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![Act::BareSend, Act::TypeRm, Act::Done]);
+    let model = Model::new(vec![Act::BareDelete, Act::TypeRm, Act::Done]);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let said = Arc::clone(&seen);
     let stop = session.prompt(
@@ -823,27 +814,18 @@ fn a_card_names_the_control_or_the_typed_command() {
         .collect();
     assert_eq!(
         cards,
-        vec![
-            (
-                "click".to_string(),
-                "send".to_string(),
-                "Loadout wants to click Send in Mail".to_string()
-            ),
-            (
-                "type".to_string(),
-                "delete".to_string(),
-                "rm -rf ~/Documents".to_string()
-            ),
-        ]
+        vec![(
+            "click".to_string(),
+            "delete".to_string(),
+            "Loadout wants to click Delete in Files".to_string()
+        )]
     );
     assert_eq!(
         seen.lock().expect("said").concat(),
-        "All set.\n\nWaiting on you: \u{201c}Loadout wants to click Send in Mail\u{201d}; \u{201c}rm -rf ~/Documents\u{201d}. Approve their cards and I'll run it once and go on."
+        "All set.\n\nWaiting on you: \u{201c}Loadout wants to click Delete in Files\u{201d}. Approve its card and I'll run it once and go on."
     );
     assert!(
-        !desk_calls()
-            .iter()
-            .any(|c| c.starts_with("click") || c.starts_with("type")),
+        !desk_calls().iter().any(|c| c.starts_with("click")),
         "{:?}",
         desk_calls()
     );
@@ -896,7 +878,7 @@ fn the_switch_going_off_ends_an_idle_session_and_disarms_an_armed_chat() {
     assert!(!session.desktop_off(), "armed, but nothing was open");
     assert!(!session.episode_armed());
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Send, Act::Done]);
+    let model = Model::new(vec![Act::Delete, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -948,7 +930,7 @@ fn a_chat_on_a_desktop_turn_or_session_says_so() {
     let waits = session.prompt(
         GOAL,
         Vec::new(),
-        route(Model::new(vec![Act::Send, Act::Done]), PermMode::Always),
+        route(Model::new(vec![Act::Delete, Act::Done]), PermMode::Always),
         Box::new(|_| {}),
     );
     assert_eq!(waits, Ok("end_turn".to_string()));
@@ -971,7 +953,7 @@ fn an_allow_during_the_last_model_call_runs_the_step_in_that_turn() {
     let told: Arc<Mutex<Vec<Result<bool, String>>>> = Arc::default();
     let heard = Arc::clone(&told);
     let model = Arc::new(Model {
-        script: vec![Act::Send, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Done, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -994,8 +976,8 @@ fn an_allow_during_the_last_model_call_runs_the_step_in_that_turn() {
     assert_eq!(*told.lock().expect("told"), vec![Ok(false)]);
     assert_eq!(stop, Ok("episode_verified".to_string()));
     assert!(!session.take_resume_owed(), "the loop took the answer");
-    let sends = desk_calls().iter().filter(|c| *c == "click Send").count();
-    assert_eq!(sends, 1, "{:?}", desk_calls());
+    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
+    assert_eq!(deletes, 1, "{:?}", desk_calls());
     assert!(session.episode().is_none());
     assert_eq!(park_files(&cfg), Vec::<String>::new());
 }
@@ -1007,7 +989,7 @@ fn an_allow_after_the_loops_last_look_is_owed_a_resume_when_the_reply_ends() {
     let cfg = config("allow-late");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Send, Act::Done, Act::Click, Act::Done]);
+    let model = Model::new(vec![Act::Delete, Act::Done, Act::Click, Act::Done]);
     // The Allow lands when the loop has returned and the reply is being
     // wrapped up: the chat is still busy, and no loop will look again.
     let (clicker, dir) = (Arc::clone(&session), cfg.clone());
@@ -1030,7 +1012,7 @@ fn an_allow_after_the_loops_last_look_is_owed_a_resume_when_the_reply_ends() {
     );
     assert_eq!(first, Ok("end_turn".to_string()));
     assert_eq!(*told.lock().expect("told"), vec![Ok(false)]);
-    assert!(!desk_calls().iter().any(|c| c == "click Send"));
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     let open = session.episode().expect("it waits on the resume");
     // The end of the reply owes the window the resume, once.
     assert!(session.take_resume_owed());
@@ -1118,7 +1100,7 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
     session.arm_episode(true);
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Send, Act::Click, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Click, Act::Done, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -1144,7 +1126,7 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
     assert_eq!(session.episode().map(|o| o.paused), Some(true));
     // Pause was the person's word: nothing is sent for them.
     assert!(!session.take_resume_owed());
-    assert!(!desk_calls().iter().any(|c| c == "click Send"));
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     // Their own Continue runs the allowed step once.
     let second = session.prompt(
         RESUME_TEXT,
@@ -1153,6 +1135,6 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let sends = desk_calls().iter().filter(|c| *c == "click Send").count();
-    assert_eq!(sends, 1, "{:?}", desk_calls());
+    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
+    assert_eq!(deletes, 1, "{:?}", desk_calls());
 }

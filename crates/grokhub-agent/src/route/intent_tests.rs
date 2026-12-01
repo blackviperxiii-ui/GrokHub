@@ -398,3 +398,36 @@ fn a_go_after_a_plan_is_told_apart_from_a_change() {
         assert!(!approves_plan(not_go), "{not_go}");
     }
 }
+
+#[test]
+fn read_intent_table() {
+    let services = vec!["notion".to_string(), "github".to_string()];
+    let ctx = IntentCtx {
+        connected_services: &services,
+        board_connector: Some("notion"),
+    };
+    assert_eq!(
+        read_intent("use the notion connection to get my card", &ctx),
+        UserIntent::CallTool("notion".into())
+    );
+    assert_eq!(
+        read_intent("fix the notion connector's code", &ctx),
+        UserIntent::CodeEdit
+    );
+    assert_eq!(
+        read_intent("you have a card in the notion command center", &ctx),
+        UserIntent::FetchCard("notion".into())
+    );
+    assert_eq!(
+        read_intent("use mcp connection", &ctx),
+        UserIntent::CallTool("mcp".into())
+    );
+    assert!(matches!(
+        read_intent("notion stuff", &ctx),
+        UserIntent::Ambiguous { options, .. } if options.len() == 2
+    ));
+    assert_eq!(
+        read_intent("what is the capital of Texas?", &ctx),
+        UserIntent::General
+    );
+}

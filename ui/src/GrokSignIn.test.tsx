@@ -519,4 +519,27 @@ describe("Sign in with Grok", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(onChange).toHaveBeenCalledWith(SETTINGS));
   });
+
+  it("shows CLI proxy toggle on by default, unofficial note, billing note, and paused line", async () => {
+    const onToggle = vi.fn();
+    render(
+      <GrokSignIn
+        signedIn={{ name: "Sam", email: "sam@example.com" }}
+        billingNote="API team: Personal (spending limit $0, blocked)"
+        grokCliProxyPaused
+        onToggleCliProxy={onToggle}
+      />,
+    );
+    const toggle = screen.getByRole("checkbox", {
+      name: "Grok subscription (CLI proxy, unofficial)",
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(screen.getByText(/Unofficial: uses the Grok CLI's endpoint/)).toBeInTheDocument();
+    expect(
+      screen.getByText("API team: Personal (spending limit $0, blocked)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Grok CLI route paused: xAI changed something")).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(onToggle).toHaveBeenCalledWith(false);
+  });
 });

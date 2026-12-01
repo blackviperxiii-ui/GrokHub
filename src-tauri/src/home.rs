@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::capabilities::Capabilities;
 use crate::settings::ShellSettings;
-use crate::{automations, connectors, history, library, memory, nyx, personality, pulse};
+use crate::{automations, connectors, history, memory, nyx, personality, pulse};
 
 /// A layout file past this is not a layout; Home shows the default.
 const LAYOUT_CAP: u64 = 1024 * 1024;
@@ -706,7 +706,11 @@ fn up_next_tile(src: &Sources<'_>) -> Tile {
             view: TileView::unsupported(&crate::home_tiles::on_pc()),
         };
     }
-    let page = library::page(grokhub_core::steam::detect_root().as_deref());
+    let Some(page) = crate::home_tiles::steam_library_snapshot() else {
+        return Tile::View {
+            view: grokhub_core::home::TileView::warming("Scanning Steam library…"),
+        };
+    };
     Tile::UpNext {
         games: page
             .games
@@ -720,25 +724,82 @@ fn up_next_tile(src: &Sources<'_>) -> Tile {
     }
 }
 
-fn glance(src: &Sources<'_>) -> Glance {
-    let notes = memory::load(src.workspace).ok();
-    let rows = connectors::list(src.workspace);
-    let on: Vec<_> = rows.iter().filter(|r| r.enabled).collect();
-    Glance {
-        memories: notes
-            .as_ref()
-            .map(|n| n.rows.iter().filter(|r| !r.proposed).count()),
-        proposed: notes
-            .as_ref()
-            .map_or(0, |n| n.rows.iter().filter(|r| r.proposed).count()),
-        connectors: on.len(),
-        connected: on.iter().filter(|r| r.status == "connected").count(),
-        failing: on.iter().filter(|r| r.status == "error").count(),
+/// Modules whose live PC/OS probes live in the background warmer rather than
+/// cheap local JSON reads.
+pub fn is_slow_module(module: &str) -> bool {
+    matches!(
+        module,
+        "pc_loadout"
+            | "up_next"
+            | "now_playing"
+            | "game_library"
+            | "what_to_play"
+            | "storage"
+            | "frame_rate"
+            | "audio_check"
+            | "stream_check"
+            | "squad"
+            | "clips"
+            | "systems_brief"
+            | "coach_tip"
+            | "local_ai"
+            | "connection"
+            | "game_mode"
+    )
+}
+
+fn build_slot_tile(
+    module: &str,
+    objectives: Option<&MissionPage>,
+    src: &Sources<'_>,
+    now: u64,
+) -> Tile {
+    match module {
+        "objectives" => {
+            let owned;
+            let obj = match objectives {
+                Some(o) => o,
+                None => {
+                    owned = mission_for(src, now);
+                    &owned
+                }
+            };
+            Tile::Objectives {
+                mission: obj.mission.clone(),
+                xp: obj.xp.clone(),
+                follow_up: crate::goals::follow_up(src.config_dir, now),
+            }
+        }
+        "streak" => {
+            let owned;
+            let obj = match objectives {
+                Some(o) => o,
+                None => {
+                    owned = mission_for(src, now);
+                    &owned
+                }
+            };
+            Tile::Streak { xp: obj.xp.clone() }
+        }
+        "recent_chats" => recent_chats(src),
+        "automations" => automations_tile(src),
+        "pulse" => pulse_tile(src),
+        "personality" => personality_tile(src),
+        "up_next" => up_next_tile(src),
+        other => Tile::View {
+            view: module_view(other, src, now),
+        },
     }
 }
 
-/// Home: the layout's visible slots, every one filled.
-pub fn page(src: &Sources<'_>) -> Page {
+/// Read one Home slot tile on demand (from local JSON or warmer snapshots).
+pub fn slot_tile(module: &str, src: &Sources<'_>) -> Tile {
+    build_slot_tile(module, None, src, src.clock.now_ms)
+}
+
+/// Fast shell-first Home page: layout, slot names, cheap local tiles, and
+/// snapshot/warming slow tiles without spawning any OS probe or disk scan.
+pub fn layout_page(src: &Sources<'_>) -> Page {
     let layout = load_layout(src.config_dir);
     let now = src.clock.now_ms;
     let objectives = mission_for(src, now);
@@ -746,24 +807,7 @@ pub fn page(src: &Sources<'_>) -> Page {
         .into_iter()
         .map(|(slot, module)| {
             let entry = lookup(&module);
-            let tile = match module.as_str() {
-                "objectives" => Tile::Objectives {
-                    mission: objectives.mission.clone(),
-                    xp: objectives.xp.clone(),
-                    follow_up: crate::goals::follow_up(src.config_dir, now),
-                },
-                "streak" => Tile::Streak {
-                    xp: objectives.xp.clone(),
-                },
-                "recent_chats" => recent_chats(src),
-                "automations" => automations_tile(src),
-                "pulse" => pulse_tile(src),
-                "personality" => personality_tile(src),
-                "up_next" => up_next_tile(src),
-                other => Tile::View {
-                    view: module_view(other, src, now),
-                },
-            };
+            let tile = build_slot_tile(&module, Some(&objectives), src, now);
             Slot {
                 slot: slot_key(slot),
                 size: size_key(slot.size()),
@@ -782,6 +826,70 @@ pub fn page(src: &Sources<'_>) -> Page {
         xp: objectives.xp,
         glance: glance(src),
     }
+}
+
+fn glance(src: &Sources<'_>) -> Glance {
+    let _config = grokhub_agent::perm::ConfigGuard::set(src.config_dir);
+    let notes = memory::load(src.workspace).ok();
+    let rows = connectors::list(src.workspace);
+    let on: Vec<_> = rows.iter().filter(|r| r.enabled).collect();
+    Glance {
+        memories: notes
+            .as_ref()
+            .map(|n| n.rows.iter().filter(|r| !r.proposed).count()),
+        proposed: notes
+            .as_ref()
+            .map_or(0, |n| n.rows.iter().filter(|r| r.proposed).count()),
+        connectors: on.len(),
+        connected: on.iter().filter(|r| r.status == "connected").count(),
+        failing: on.iter().filter(|r| r.status == "error").count(),
+    }
+}
+
+/// Home: the layout's visible slots, every one filled from local JSON and
+/// warmed snapshots.
+pub fn page(src: &Sources<'_>) -> Page {
+    layout_page(src)
+}
+
+/// Home shell-first layout: returns slots, layout metadata and cheap local
+/// tiles immediately without spawning any probe.
+#[tauri::command]
+pub(crate) async fn get_home_layout(
+    state: tauri::State<'_, crate::ShellState>,
+    clock: crate::automations::Clock,
+    conversation_id: Option<String>,
+) -> Result<Page, String> {
+    crate::startup_timing::mark_first_invoke("get_home_layout");
+    let t0 = std::time::Instant::now();
+    let page = crate::home_read(
+        crate::home_args(&state, clock, conversation_id, None),
+        layout_page,
+    )
+    .await?;
+    crate::startup_timing::mark_home_layout(t0.elapsed().as_millis());
+    Ok(page)
+}
+
+/// Home single slot read: returns one module's tile from local JSON or
+/// background snapshots (never spawns an OS probe inline).
+#[tauri::command]
+pub(crate) async fn get_home_slot(
+    state: tauri::State<'_, crate::ShellState>,
+    clock: crate::automations::Clock,
+    module: String,
+    conversation_id: Option<String>,
+) -> Result<Tile, String> {
+    crate::startup_timing::mark_first_invoke("get_home_slot");
+    let t0 = std::time::Instant::now();
+    let name = module.clone();
+    let tile = crate::home_read(
+        crate::home_args(&state, clock, conversation_id, None),
+        move |src| slot_tile(&name, src),
+    )
+    .await?;
+    crate::startup_timing::mark_home_slot(&module, t0.elapsed().as_millis());
+    Ok(tile)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
+import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
 
@@ -19,7 +20,6 @@ const LANES: { value: Lane; label: string }[] = [
 const laneLabel = (lane: Lane) => LANES.find((l) => l.value === lane)?.label ?? "Coding";
 export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE = `Automations run on their schedule while ${PRODUCT_NAME} is open or in the tray. Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead, and the daily budget doesn't hold an automation back yet.`;
-export const PAUSE_NOTE = "Saved for later: scheduled work doesn't wait on the budget yet. Chat still sends.";
 export const DOCK_NOTE =
   "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. The layout is kept in shell.json.";
 
@@ -183,6 +183,7 @@ export function Behavior({
       <p className="note">{SCHEDULE_NOTE}</p>
       <SelfImprove />
       <ChangeRows />
+      <BackupsPanel />
       {note && (
         <p className="note" role="status">
           {note}

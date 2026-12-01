@@ -424,7 +424,7 @@ impl ClaudePlanEngine {
                 halted.load(Ordering::SeqCst)
             }) {
             Waited::Answer(answer) => answer,
-            Waited::Cancelled | Waited::Halted => PermAnswer::Cancel,
+            Waited::Cancelled | Waited::Halted | Waited::TimedOut => PermAnswer::Cancel,
         }
     }
 

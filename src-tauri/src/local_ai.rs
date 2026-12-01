@@ -639,20 +639,7 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut c = std::process::Command::new(cmd);
-    c.args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = c.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    grokhub_agent::device::run(cmd, args)
 }
 
 fn read_gpus() -> (Vec<Gpu>, GpuReader) {
@@ -678,17 +665,6 @@ fn read_gpus() -> (Vec<Gpu>, GpuReader) {
     }
 }
 
-#[cfg(windows)]
-fn powershell_number(script: &str) -> Option<u64> {
-    run(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-    )?
-    .trim()
-    .parse()
-    .ok()
-}
-
 #[cfg(target_os = "linux")]
 fn ram_mb() -> Option<u64> {
     ls::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
@@ -701,8 +677,7 @@ fn ram_mb() -> Option<u64> {
 
 #[cfg(windows)]
 fn ram_mb() -> Option<u64> {
-    powershell_number("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory")
-        .map(|b| b / (1_024 * 1_024))
+    grokhub_agent::device::ram_mb()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -717,11 +692,7 @@ pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
-    let quoted = dir.display().to_string().replace('\'', "''");
-    powershell_number(&format!(
-        "([System.IO.DriveInfo]::new('{quoted}')).AvailableFreeSpace"
-    ))
-    .map(|b| b / (1_024 * 1_024))
+    grokhub_agent::device::free_disk_mb(dir)
 }
 
 #[cfg(not(any(unix, windows)))]

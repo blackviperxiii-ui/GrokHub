@@ -524,6 +524,51 @@ pub fn agent_onto_user_plan(c: &mut BoardCard, agent: &[WorkStep]) -> bool {
     changed
 }
 
+/// Flip step `index` between Done and Planned, updating the checkpoint `next`.
+pub fn toggle_step(c: &mut BoardCard, index: usize, done: bool, now: u64) -> Result<bool, String> {
+    if c.workflow.is_some() {
+        return Err("Workflow steps move only when their checks pass.".into());
+    }
+    let Some(step) = c.steps.get_mut(index) else {
+        return Err("That step is gone.".into());
+    };
+    let next_status = if done {
+        StepStatus::Done
+    } else {
+        StepStatus::Planned
+    };
+    if step.status == next_status {
+        return Ok(false);
+    }
+    step.status = next_status;
+    let next = next_step(&c.steps);
+    let cp = checkpoint(c);
+    cp.next = next;
+    cp.at_ms = now;
+    clean_card(c);
+    Ok(true)
+}
+
+/// Mark every open (Planned / Doing) step on `c` as Skipped. True if any changed.
+pub fn cancel_open_steps(c: &mut BoardCard, now: u64) -> bool {
+    let mut changed = false;
+    for step in c.steps.iter_mut() {
+        if matches!(step.status, StepStatus::Planned | StepStatus::Doing) {
+            step.status = StepStatus::Skipped;
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let next = next_step(&c.steps);
+    let cp = checkpoint(c);
+    cp.next = next;
+    cp.at_ms = now;
+    clean_card(c);
+    true
+}
+
 /// Link a flow you started on the card. The card is yours.
 pub fn link_flow(cards: &mut [BoardCard], id: &str, flow: CardFlow) -> bool {
     let Some(c) = cards.iter_mut().find(|c| c.id == id) else {

@@ -773,13 +773,16 @@ impl HelperOffer {
         }
     }
 
-    fn hint(self) -> &'static str {
+    fn hint(self) -> String {
         match self {
             HelperOffer::WindDown => {
-                "Pick how long the PC sits idle before it sleeps. Never during a game, a download or a task."
+                "Pick how long the PC sits idle before it sleeps. Never during a game, a download or a task.".into()
             }
             HelperOffer::Tidy => {
-                "Once a week I look at Downloads and suggest old installers, big old archives and duplicates. Nothing moves until you approve it."
+                format!(
+                    "Once a week I look at Downloads and suggest old installers, big old archives and duplicates. {} moves them when you say so, and you can restore them from the Recycle Bin.",
+                    grokhub_core::brand::product_name()
+                )
             }
         }
     }

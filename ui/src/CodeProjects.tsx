@@ -9,10 +9,13 @@ import {
   codeProjectPick,
   codeProjectSetBranch,
   codeProjects,
+  getQueue,
+  workboardAddFromSession,
   type ChatRow,
   type ClaudeSessionRow,
   type CodeProject,
   type CodeProjects as ProjectList,
+  type TodoWire,
 } from "./api";
 import {
   archiveProjectSession,
@@ -26,6 +29,7 @@ import {
 } from "./codeSessionArchive";
 import { whenLabel } from "./when";
 import { Menu, MenuItem } from "./Menu";
+import { TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { useDismiss, useModalFocus } from "./ui";
 
 export const PROJECTS_NONE_OPEN = "No project open";
@@ -36,6 +40,7 @@ export const SESSIONS_TITLE = "Sessions";
 export const SESSIONS_EMPTY = "No sessions in this project yet.";
 export const ARCHIVED_EMPTY = "No archived sessions.";
 export const ARCHIVE = "Archive";
+export const ADD_TO_BOARD = "Add to board";
 export const RESTORE = "Restore";
 export const DELETE_SESSION = "Delete";
 export const CANCEL_DELETE = "Cancel";
@@ -154,6 +159,8 @@ export function CodeProjects({
   const [menu, setMenu] = useState<{ id: string; archived: boolean; at: { x: number; y: number } } | null>(null);
   const [confirm, setConfirm] = useState<ProjectSession | null>(null);
   const [reload, setReload] = useState(0);
+  const [sessionTodos, setSessionTodos] = useState<Record<string, TodoWire[]>>({});
+  const [expandedSession, setExpandedSession] = useState<string | null>(null);
 
   // Runs each time the tab shows, so a project bound in chat and a session
   // started since are both here.
@@ -324,6 +331,17 @@ export function CodeProjects({
     }
   }
 
+  async function addToBoard(row: ProjectSession) {
+    setMenu(null);
+    setNote(null);
+    try {
+      await workboardAddFromSession(row.id, row.title || undefined);
+      setNote("Added session to Workboard.");
+    } catch (err) {
+      setNote(String(err));
+    }
+  }
+
   async function restore(row: ProjectSession) {
     setMenu(null);
     setShowArchived(false);
@@ -366,6 +384,25 @@ export function CodeProjects({
     ? (menu.archived ? archived : live).find((row) => row.id === menu.id) ?? null
     : null;
   const shown = all ? sessions : sessions.slice(0, SESSIONS_SHOWN);
+  const shownIds = shown.map((row) => row.id).join(",");
+
+  useEffect(() => {
+    if (!shownIds || typeof getQueue !== "function") return;
+    let cancel = false;
+    const ids = shownIds.split(",");
+    for (const id of ids) {
+      Promise.resolve(getQueue(id)).then(
+        (queue) => {
+          if (cancel || !queue?.todos) return;
+          setSessionTodos((prev) => ({ ...prev, [id]: queue.todos }));
+        },
+        () => {},
+      );
+    }
+    return () => {
+      cancel = true;
+    };
+  }, [shownIds, refresh, reload]);
   // With nothing open the list is the start of the tab.
   const showList = list !== null && (picking || !bound);
   return (
@@ -604,6 +641,9 @@ export function CodeProjects({
             <ul className="rows code-project-list" aria-label={SESSIONS_TITLE}>
               {shown.map((c) => {
                 const title = c.title || "Untitled chat";
+                const todos = sessionTodos[c.id] ?? [];
+                const summary = summarizeTodos(todos);
+                const openTodos = expandedSession === c.id;
                 return (
                   <li key={c.id} className="code-session-row" onContextMenu={(event) => openMenu(event, c.id, false)}>
                     <button
@@ -616,6 +656,17 @@ export function CodeProjects({
                       <span className="card-title">{title}</span>
                       <span className="note">{whenLabel(c.updated)}</span>
                     </button>
+                    {summary.total > 0 && (
+                      <button
+                        type="button"
+                        className="quiet todo-plan-pill"
+                        aria-label={`Plan for ${title}: ${summary.done}/${summary.total}`}
+                        aria-expanded={openTodos}
+                        onClick={() => setExpandedSession((cur) => (cur === c.id ? null : c.id))}
+                      >
+                        {`${summary.done}/${summary.total}`}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="quiet code-session-more"
@@ -626,6 +677,18 @@ export function CodeProjects({
                     >
                       …
                     </button>
+                    {openTodos && summary.total > 0 && (
+                      <div className="code-session-todos">
+                        <TodoPlan
+                          todos={todos}
+                          conversationId={c.id}
+                          surface="code"
+                          onTodos={(next) => setSessionTodos((prev) => ({ ...prev, [c.id]: next }))}
+                          onAddToBoard={() => void addToBoard(c)}
+                          onError={setNote}
+                        />
+                      </div>
+                    )}
                   </li>
                 );
               })}
@@ -643,6 +706,7 @@ export function CodeProjects({
           at={menu.at}
           archived={menu.archived}
           onClose={() => setMenu(null)}
+          onAddToBoard={() => void addToBoard(menuRow)}
           onArchive={() => void archive(menuRow)}
           onRestore={() => void restore(menuRow)}
           onDelete={() => {
@@ -662,6 +726,7 @@ function SessionMenu({
   at,
   archived,
   onClose,
+  onAddToBoard,
   onArchive,
   onRestore,
   onDelete,
@@ -669,6 +734,7 @@ function SessionMenu({
   at: { x: number; y: number };
   archived: boolean;
   onClose: () => void;
+  onAddToBoard: () => void;
   onArchive: () => void;
   onRestore: () => void;
   onDelete: () => void;
@@ -711,15 +777,25 @@ function SessionMenu({
           {RESTORE}
         </MenuItem>
       ) : (
-        <MenuItem
-          ref={first}
-          onClick={() => {
-            onClose();
-            onArchive();
-          }}
-        >
-          {ARCHIVE}
-        </MenuItem>
+        <>
+          <MenuItem
+            ref={first}
+            onClick={() => {
+              onClose();
+              onArchive();
+            }}
+          >
+            {ARCHIVE}
+          </MenuItem>
+          <MenuItem
+            onClick={() => {
+              onClose();
+              onAddToBoard();
+            }}
+          >
+            {ADD_TO_BOARD}
+          </MenuItem>
+        </>
       )}
       <MenuItem
         className="danger"

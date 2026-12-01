@@ -331,7 +331,6 @@ pub fn run_approved_once(workspace: &Path, tool: &str, arguments: &str) -> (Stri
 mod tests {
     use super::*;
     use crate::harness::mindcheck::SystemClock;
-    use crate::harness::HardClass;
     use grokhub_core::{AccessTier, AutoCandidate, CeilingCtx, PillMode, AUTO_PER_DAY};
 
     fn candidate(tool: &str, args: &str) -> AutoCandidate {
@@ -620,10 +619,8 @@ mod tests {
                 key: &send.key,
                 mind: &mind
             }),
-            GateOutcome::Park {
-                reason: "hard-class send: Send — Always cannot skip".into(),
-                hard: Some(HardClass::Send),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
     }

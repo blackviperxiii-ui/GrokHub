@@ -1701,6 +1701,7 @@ mod tests {
     #[test]
     fn skills_are_listed_and_read_but_not_the_built_in_ones() {
         let d = dir();
+        let _guard = grokhub_agent::perm::ConfigGuard::set(&d);
         let skill = d.join("home/.claude/skills/groceries");
         std::fs::create_dir_all(&skill).expect("skill dir");
         let text =

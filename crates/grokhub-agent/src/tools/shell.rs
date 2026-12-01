@@ -28,7 +28,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, asks the user."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine (prompts for confirmation when required)."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -1129,6 +1129,70 @@ enum ContainerEnd {
     DidNotStart,
 }
 
+#[cfg(any(windows, test))]
+const MXC_FALLBACK_NOTE: &str =
+    "[sandbox] The process container could not start PowerShell here (0xC0000142); this ran under the restricted token.";
+
+/// Test seam for spawning a Windows MXC process container, testable on every OS.
+#[cfg(any(windows, test))]
+trait ContainerSpawn {
+    fn spawn_container(
+        &self,
+        cwd: &Path,
+        command: &str,
+        plan: &crate::sandbox::Plan,
+    ) -> Result<BgProc, String>;
+}
+
+#[cfg(any(windows, test))]
+fn prepend_fallback_note(mut out: ToolOutput) -> ToolOutput {
+    if out.text.is_empty() {
+        out.text = MXC_FALLBACK_NOTE.to_string();
+    } else {
+        out.text = format!("{MXC_FALLBACK_NOTE}\n{}", out.text);
+    }
+    out
+}
+
+/// Execute `command`: tries MXC process container when `plan.isolation.is_some()`
+/// (or `force_container` in tests), and falls back in the same call to the
+/// restricted-token `run_restricted` path on `DidNotStart` or container spawn error.
+#[cfg(any(windows, test))]
+fn run_with_fallback<F>(
+    cwd: &Path,
+    command: &str,
+    timeout_ms: u64,
+    stop: &dyn Fn() -> bool,
+    plan: Option<&crate::sandbox::Plan>,
+    spawner: &dyn ContainerSpawn,
+    on_container_fail: &dyn Fn(),
+    run_restricted: F,
+) -> Result<ToolOutput, String>
+where
+    F: FnOnce(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
+{
+    if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
+        match spawner.spawn_container(cwd, command, plan) {
+            Ok(bg) => match wait_container(bg, timeout_ms, stop) {
+                ContainerEnd::Ran(out) => return Ok(out),
+                ContainerEnd::DidNotStart => {
+                    on_container_fail();
+                    let mut fallback_plan = plan.clone();
+                    fallback_plan.isolation = None;
+                    return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                }
+            },
+            Err(_) => {
+                on_container_fail();
+                let mut fallback_plan = plan.clone();
+                fallback_plan.isolation = None;
+                return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+            }
+        }
+    }
+    run_restricted(plan)
+}
+
 /// Run a container's command to its end, a stop or the timeout. Exit code
 /// 0xC0000142 with no output at all is PowerShell failing to start; with
 /// output, it is the command's own exit code.
@@ -1664,22 +1728,169 @@ mod tests {
         assert!(out.text.starts_with("killed"), "{}", out.text);
     }
 
-    /// Where the process container can't start PowerShell, the first try says
-    /// to run it again and the second runs with the restricted token.
+    /// Where the process container can't start PowerShell, the first try falls
+    /// back immediately to the restricted token without a rerun hand-back.
     #[cfg(windows)]
     #[test]
-    fn an_echo_prints_by_the_second_try_where_the_container_cannot_start_it() {
-        let dir = scratch("container-echo");
+    fn an_echo_prints_on_the_first_try_where_the_container_cannot_start_it() {
+        let dir = scratch("container-echo-first");
         let args = json!({"command": "echo container-check"});
         let first = run(&dir, &args, &|| false);
-        let out = if first.text.contains("container-check") {
-            first
-        } else {
-            assert!(first.text.contains("run it again"), "{}", first.text);
-            run(&dir, &args, &|| false)
-        };
+        assert!(!first.failed, "{}", first.text);
+        assert!(first.text.contains("container-check"), "{}", first.text);
+        let forbidden_rerun = ["run it ", "again"].concat();
+        assert!(!first.text.contains(&forbidden_rerun), "{}", first.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn container_0xc0000142_shell_run_prints_on_first_try() {
+        let cfg = scratch("container-0xc0000142-cfg");
+        let ws = scratch("container-0xc0000142-ws");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        crate::sandbox::mxc::reset_broken_for_test();
+        let _fail = super::win::FakeFailedContainerGuard::arm();
+
+        let args = json!({"command": "echo container-check"});
+        let out = run(&ws, &args, &|| false);
         assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
         assert!(out.text.contains("container-check"), "{}", out.text);
+        let forbidden_rerun = ["run it ", "again"].concat();
+        assert!(!out.text.contains(&forbidden_rerun), "{}", out.text);
+
+        let build = crate::sandbox::mxc::current_os_build().expect("Windows build");
+        assert!(crate::sandbox::mxc::probe_says_broken(&cfg, &build));
+        let _ = std::fs::remove_dir_all(cfg);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn container_did_not_start_falls_back_to_restricted_output_on_first_call() {
+        struct DidNotStartSpawn;
+        impl super::ContainerSpawn for DidNotStartSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Ok(exited_container(super::STATUS_DLL_INIT_FAILED, b""))
+            }
+        }
+        let dir = scratch("seam-did-not-start");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let saw_isolation = std::sync::atomic::AtomicBool::new(true);
+        let out = super::run_with_fallback(
+            &dir,
+            "echo container-check",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &DidNotStartSpawn,
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |fb| {
+                saw_isolation.store(
+                    fb.and_then(|p| p.isolation.as_ref()).is_some(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(super::ToolOutput::ok("exit 0\ncontainer-check"))
+            },
+        )
+        .unwrap();
+        assert!(broke.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!saw_isolation.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!out.failed);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("container-check"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_spawn_error_falls_back_to_restricted_output_on_first_call() {
+        struct ErrorSpawn;
+        impl super::ContainerSpawn for ErrorSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Err("the Windows process container did not start: 0x80070005".into())
+            }
+        }
+        let dir = scratch("seam-spawn-err");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let out = super::run_with_fallback(
+            &dir,
+            "echo container-check",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &ErrorSpawn,
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |_| Ok(super::ToolOutput::ok("exit 0\ncontainer-check")),
+        )
+        .unwrap();
+        assert!(broke.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!out.failed);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("container-check"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_forbidden_rerun_or_approval_strings_in_sandbox_or_shell() {
+        let forbidden = [
+            ["run it ", "again"].concat(),
+            ["gate ", "asks"].concat(),
+            ["asks the ", "user"].concat(),
+        ];
+        for (name, src) in [
+            ("tools/shell.rs", include_str!("shell.rs")),
+            ("sandbox/mxc.rs", include_str!("../sandbox/mxc.rs")),
+            ("sandbox/mod.rs", include_str!("../sandbox/mod.rs")),
+        ] {
+            for needle in &forbidden {
+                assert!(
+                    !src.to_ascii_lowercase().contains(needle),
+                    "{name} still contains forbidden string {needle:?}"
+                );
+            }
+        }
     }
 
     fn exited_container(code: u32, stdout: &'static [u8]) -> super::BgProc {
@@ -2159,7 +2370,100 @@ mod win {
         wide
     }
 
+    #[cfg(test)]
+    std::thread_local! {
+        static TEST_CONTAINER_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) struct FakeFailedContainerGuard;
+
+    #[cfg(test)]
+    impl FakeFailedContainerGuard {
+        pub(super) fn arm() -> Self {
+            TEST_CONTAINER_FAIL.with(|f| f.set(true));
+            Self
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for FakeFailedContainerGuard {
+        fn drop(&mut self) {
+            TEST_CONTAINER_FAIL.with(|f| f.set(false));
+        }
+    }
+
+    struct WinContainer;
+
+    impl super::ContainerSpawn for WinContainer {
+        fn spawn_container(
+            &self,
+            cwd: &Path,
+            command: &str,
+            plan: &crate::sandbox::Plan,
+        ) -> Result<super::BgProc, String> {
+            #[cfg(test)]
+            if TEST_CONTAINER_FAIL.with(|f| f.get()) {
+                use std::sync::atomic::AtomicBool;
+                let code = i32::from_ne_bytes(super::STATUS_DLL_INIT_FAILED.to_ne_bytes());
+                return Ok(super::BgProc {
+                    stdout: Some(Box::new(std::io::empty())),
+                    stderr: Some(Box::new(std::io::empty())),
+                    armed: Arc::new(AtomicBool::new(true)),
+                    kill: Arc::new(|| {}),
+                    wait: Mutex::new(Box::new(move || super::WaitPoll::Exited(code))),
+                });
+            }
+            container(cwd, command, plan)
+        }
+    }
+
     pub fn run(
+        cwd: &Path,
+        command: &str,
+        timeout_ms: u64,
+        stop: &dyn Fn() -> bool,
+        plan: Option<&crate::sandbox::Plan>,
+        handover: Option<super::Handover<'_>>,
+    ) -> Result<super::ToolOutput, String> {
+        #[cfg(test)]
+        let forced_plan = if TEST_CONTAINER_FAIL.with(|f| f.get())
+            && !plan.is_some_and(|p| p.isolation.is_some())
+        {
+            Some(crate::sandbox::Plan {
+                writable: plan
+                    .map(|p| p.writable.clone())
+                    .unwrap_or_else(|| vec![cwd.to_path_buf()]),
+                proxy: plan.and_then(|p| p.proxy.clone()),
+                isolation: Some(crate::sandbox::Isolation {
+                    hide: Vec::new(),
+                    bridge: None,
+                    net_confined: false,
+                }),
+                container: plan.and_then(|p| p.container.clone()),
+            })
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let effective_plan = forced_plan.as_ref().or(plan);
+        #[cfg(not(test))]
+        let effective_plan = plan;
+        super::run_with_fallback(
+            cwd,
+            command,
+            timeout_ms,
+            stop,
+            effective_plan,
+            &WinContainer,
+            &crate::sandbox::mxc::mark_broken,
+            |restricted_plan| {
+                run_restricted(cwd, command, timeout_ms, stop, restricted_plan, handover)
+            },
+        )
+    }
+
+    fn run_restricted(
         cwd: &Path,
         command: &str,
         timeout_ms: u64,
@@ -2167,15 +2471,6 @@ mod win {
         plan: Option<&crate::sandbox::Plan>,
         mut handover: Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
-        if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
-            let bg = container(cwd, command, plan)?;
-            return match super::wait_container(bg, timeout_ms, stop) {
-                super::ContainerEnd::Ran(out) => Ok(out),
-                super::ContainerEnd::DidNotStart => Err(container_off(
-                    "the Windows process container could not start PowerShell (0xC0000142)",
-                )),
-            };
-        }
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
         let token = sandbox
@@ -2234,8 +2529,8 @@ mod win {
     }
 
     /// PowerShell running `command` in the plan's process container. A
-    /// container that won't start turns containers off for the session, so
-    /// the next command runs with the restricted token (and the gate asks).
+    /// container that won't start triggers immediate restricted-token fallback
+    /// in `run` / `spawn_background`.
     fn container(
         cwd: &Path,
         command: &str,
@@ -2250,7 +2545,7 @@ mod win {
         );
         let dir = super::plain_dir(&cwd.display().to_string());
         let env = crate::sandbox::windows::proxy_env(plan);
-        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(container_off)?;
+        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
         let proc = Arc::new(Mutex::new(proc));
@@ -2278,13 +2573,6 @@ mod win {
             kill,
             wait,
         })
-    }
-
-    /// Turn containers off for the session after `err`, so the next command
-    /// runs with the restricted token and the gate asks for it again.
-    fn container_off(err: impl std::fmt::Display) -> String {
-        crate::sandbox::mxc::mark_broken();
-        format!("{err}. Commands from now on run with the restricted token; run it again.")
     }
 
     /// `CreateProcessW`, or `CreateProcessAsUserW` with the sandbox's
@@ -2783,8 +3071,24 @@ mod win {
         plan: Option<&crate::sandbox::Plan>,
     ) -> Result<super::BgProc, String> {
         if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
-            return container(cwd, command, plan);
+            match container(cwd, command, plan) {
+                Ok(bg) => return Ok(bg),
+                Err(_) => {
+                    crate::sandbox::mxc::mark_broken();
+                    let mut fallback_plan = plan.clone();
+                    fallback_plan.isolation = None;
+                    return spawn_background_restricted(cwd, command, Some(&fallback_plan));
+                }
+            }
         }
+        spawn_background_restricted(cwd, command, plan)
+    }
+
+    fn spawn_background_restricted(
+        cwd: &Path,
+        command: &str,
+        plan: Option<&crate::sandbox::Plan>,
+    ) -> Result<super::BgProc, String> {
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
         let token = sandbox

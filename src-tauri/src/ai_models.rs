@@ -23,11 +23,6 @@ use grokhub_agent::route::spend::{self, PREMIUM_PREFIX};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Weekly caps offered, USD. 0 is off. Same list as the cabin.
-pub const CAPS: &[u32] = &[0, 5, 10, 25, 50, 100];
-/// Price limits offered, USD per million output tokens. Same list as the cabin.
-pub const CEILINGS: &[u32] = &[5, 15, 30, 60];
-
 const CAP_KEY: &str = "weeklySpendCapUsd";
 const CEILING_KEY: &str = "priceCeilingUsdPerM";
 const APP_JSON: &str = "app.json";
@@ -53,14 +48,9 @@ pub struct ProviderRow {
     pub ready: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Spend {
-    pub weekly_cap_usd: u32,
-    pub price_ceiling_usd_per_m: u32,
-    pub caps: Vec<u32>,
-    pub ceilings: Vec<u32>,
-}
+pub struct Spend {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +222,7 @@ fn app_json_path(config_dir: &Path) -> PathBuf {
     config_dir.join(APP_JSON)
 }
 
+#[cfg(test)]
 fn read_app_json(config_dir: &Path) -> Value {
     let path = app_json_path(config_dir);
     if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= APP_JSON_CAP) {
@@ -244,50 +235,14 @@ fn read_app_json(config_dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// A stored dollar amount as the whole dollars the page shows, rounded up, so
-/// a limit the router enforces never reads as a smaller one or as off. The
-/// router reads the same keys the same way (`route::host::read`).
-fn shown_usd(app: &Value, key: &str) -> Option<u32> {
-    app.get(key)
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| v.ceil().min(f64::from(u32::MAX)) as u32)
+/// Spend caps and price ceilings were removed; legacy keys in `app.json` are ignored.
+pub fn load_spend(_config_dir: &Path) -> Spend {
+    Spend::default()
 }
 
-/// The values offered, with the stored one added when it is not among them.
-fn offered(listed: &[u32], stored: u32) -> Vec<u32> {
-    let mut all = listed.to_vec();
-    if !all.contains(&stored) {
-        all.push(stored);
-        all.sort_unstable();
-    }
-    all
-}
-
-/// The spend settings in `app.json`, the cabin's own keys. A stored value that
-/// is not on its list (an older or hand-edited file) is shown and offered too.
-pub fn load_spend(config_dir: &Path) -> Spend {
-    let app = read_app_json(config_dir);
-    let ceiling = shown_usd(&app, CEILING_KEY).unwrap_or(spend_default_ceiling());
-    Spend {
-        weekly_cap_usd: 0,
-        price_ceiling_usd_per_m: ceiling,
-        caps: offered(CAPS, 0),
-        ceilings: offered(CEILINGS, ceiling),
-    }
-}
-
-fn spend_default_ceiling() -> u32 {
-    grokhub_core::model_registry::cost_class::DEFAULT_CEILING_USD_PER_M as u32
-}
-
-/// Save the price limit into `app.json`, keeping every other key as it is and
-/// clearing any legacy weekly spend cap key so no app-side cap throttles calls.
-pub fn save_spend(config_dir: &Path, _cap: u32, ceiling: u32) -> Result<Spend, String> {
-    let shown = load_spend(config_dir);
-    if !shown.ceilings.contains(&ceiling) {
-        return Err("Pick one of the price limits listed.".into());
-    }
+/// Clear any legacy weekly spend cap or price ceiling keys from `app.json`,
+/// keeping every other setting untouched.
+pub fn save_spend(config_dir: &Path, _cap: u32, _ceiling: u32) -> Result<Spend, String> {
     let path = app_json_path(config_dir);
     let mut app = match std::fs::read_to_string(&path) {
         Ok(raw) if raw.len() as u64 > APP_JSON_CAP => {
@@ -302,21 +257,18 @@ pub fn save_spend(config_dir: &Path, _cap: u32, ceiling: u32) -> Result<Spend, S
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(e.to_string()),
     };
-    let keep_ceiling = shown_usd(&app, CEILING_KEY) == Some(ceiling);
     let map = app
         .as_object_mut()
         .ok_or("The settings file isn't an object.")?;
     map.remove(CAP_KEY);
-    if !keep_ceiling {
-        map.insert(CEILING_KEY.into(), json!(ceiling));
-    }
+    map.remove(CEILING_KEY);
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let tmp = config_dir.join("app.json.tmp");
     let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     spend::set_spend(grokhub_agent::route::host::read(config_dir).spend);
-    Ok(load_spend(config_dir))
+    Ok(Spend::default())
 }
 
 fn table_view(config_dir: &Path) -> (Vec<ClassView>, u64) {
@@ -779,25 +731,27 @@ mod tests {
     }
 
     #[test]
-    fn the_price_limit_round_trips_through_app_json_without_weekly_cap_blocking() {
+    fn legacy_cap_and_price_limit_keys_are_ignored_and_cleared_on_save() {
         let config = dir("spend");
         std::fs::write(
             config.join("app.json"),
-            r#"{"quietStart":"22:00","weeklySpendCapUsd":5}"#,
+            r#"{"quietStart":"22:00","weeklySpendCapUsd":25,"priceCeilingUsdPerM":12}"#,
         )
         .expect("write");
-        assert_eq!(load_spend(&config).weekly_cap_usd, 0);
-        assert_eq!(load_spend(&config).price_ceiling_usd_per_m, 15);
+        assert_eq!(load_spend(&config), Spend::default());
+        assert_eq!(
+            grokhub_agent::route::host::read(&config).spend,
+            spend::SpendSettings::default()
+        );
 
         let s = save_spend(&config, 25, 30).expect("saved");
-        assert_eq!((s.weekly_cap_usd, s.price_ceiling_usd_per_m), (0, 30));
+        assert_eq!(s, Spend::default());
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
                 .expect("json");
         assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert_eq!(raw["priceCeilingUsdPerM"], 30);
+        assert!(raw.get("priceCeilingUsdPerM").is_none());
         assert_eq!(raw["quietStart"], "22:00");
-        assert_eq!(load_spend(&config).weekly_cap_usd, 0);
     }
 
     #[test]
@@ -827,13 +781,14 @@ mod tests {
     }
 
     #[test]
-    fn a_price_limit_that_is_not_offered_is_refused_and_nothing_is_written() {
-        let config = dir("spend-bad");
-        assert_eq!(
-            save_spend(&config, 5, 7).unwrap_err(),
-            "Pick one of the price limits listed."
-        );
-        assert!(!config.join("app.json").exists());
+    fn saving_spend_without_app_json_writes_no_cap_or_ceiling_keys() {
+        let config = dir("spend-fresh");
+        assert_eq!(save_spend(&config, 5, 7).expect("saved"), Spend::default());
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
+                .expect("json");
+        assert!(raw.get("weeklySpendCapUsd").is_none());
+        assert!(raw.get("priceCeilingUsdPerM").is_none());
     }
 
     #[test]
@@ -892,7 +847,7 @@ mod tests {
         let v = view(&config, "");
         assert_eq!(v.table_built_at, 0);
         assert!(v.table.is_empty());
-        assert_eq!(v.spend.caps, vec![0, 5, 10, 25, 50, 100]);
+        assert_eq!(v.spend, Spend::default());
     }
 
     #[test]
@@ -1038,45 +993,31 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_price_limit_that_is_not_offered_is_shown_and_can_be_kept() {
+    fn legacy_stored_price_limit_and_weekly_cap_have_no_effect_and_are_cleared() {
         let config = dir("spend-old");
         std::fs::write(
             config.join("app.json"),
             r#"{"priceCeilingUsdPerM":20,"weeklySpendCapUsd":5}"#,
         )
         .expect("write");
-        let s = load_spend(&config);
-        assert_eq!((s.weekly_cap_usd, s.price_ceiling_usd_per_m), (0, 20));
-        assert_eq!(s.caps, vec![0, 5, 10, 25, 50, 100]);
-        assert_eq!(s.ceilings, vec![5, 15, 20, 30, 60]);
-
-        let s = save_spend(&config, 25, 20).expect("saved");
-        assert_eq!((s.weekly_cap_usd, s.price_ceiling_usd_per_m), (0, 20));
-        assert_eq!(s.ceilings, vec![5, 15, 20, 30, 60]);
-        // A price ceiling that is neither offered nor stored is still refused.
-        assert_eq!(
-            save_spend(&config, 25, 7).unwrap_err(),
-            "Pick one of the price limits listed."
-        );
+        assert_eq!(load_spend(&config), Spend::default());
+        assert_eq!(save_spend(&config, 25, 20).expect("saved"), Spend::default());
+        let raw = read_app_json(&config);
+        assert!(raw.get("weeklySpendCapUsd").is_none());
+        assert!(raw.get("priceCeilingUsdPerM").is_none());
     }
 
     #[test]
-    fn legacy_weekly_cap_with_cents_does_not_block_and_price_limit_saves() {
+    fn legacy_weekly_cap_with_cents_does_not_block_and_clears_cleanly() {
         let config = dir("spend-cents");
         std::fs::write(config.join("app.json"), r#"{"weeklySpendCapUsd":12.5}"#).expect("write");
-        let s = load_spend(&config);
-        assert_eq!(s.weekly_cap_usd, 0);
-        assert_eq!(s.caps, vec![0, 5, 10, 25, 50, 100]);
-
-        // Changing price limit saves `priceCeilingUsdPerM` and strips any legacy weekly cap.
-        let s = save_spend(&config, 0, 30).expect("saved");
-        assert_eq!((s.weekly_cap_usd, s.price_ceiling_usd_per_m), (0, 30));
+        assert_eq!(load_spend(&config), Spend::default());
+        assert_eq!(save_spend(&config, 0, 30).expect("saved"), Spend::default());
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
                 .expect("json");
         assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert_eq!(raw["priceCeilingUsdPerM"], 30);
-        assert_eq!(spend::spend_settings().ceiling_usd_per_m, 30.0);
+        assert!(raw.get("priceCeilingUsdPerM").is_none());
     }
 
     #[test]
@@ -1136,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_searxng_writes_app_json_and_keeps_price_limit_without_weekly_cap() {
+    fn saving_searxng_writes_app_json_without_spend_caps() {
         let config = dir("web-searx");
         save_spend(&config, 0, 30).unwrap();
         let v = save_web_search(&config, "searxng", "  https://searx.example  ").unwrap();
@@ -1148,7 +1089,7 @@ mod tests {
             app["webSearch"],
             json!({ "backend": "searxng", "searxngUrl": "https://searx.example" })
         );
-        assert_eq!(app["priceCeilingUsdPerM"], json!(30));
+        assert!(app.get("priceCeilingUsdPerM").is_none());
         assert!(app.get("weeklySpendCapUsd").is_none());
     }
 

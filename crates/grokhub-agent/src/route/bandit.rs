@@ -662,7 +662,7 @@ pub fn arms(
             && reg.get(m).is_some_and(|r| r.state != ModelState::Degraded)
             && fast_base(reg, m).is_none()
             && !super::is_multi_agent(m)
-            && super::in_auto_pool(reg, m, spend.settings.ceiling_usd_per_m)
+            && super::in_auto_pool(reg, m)
             && if theirs(m) {
                 reg.get(m)
                     .is_some_and(|r| providers::takes_reasoning(m, &r.meta))

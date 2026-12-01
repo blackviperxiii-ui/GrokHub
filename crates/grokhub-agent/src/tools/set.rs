@@ -185,7 +185,13 @@ pub fn tool_set_refusal(name: &str) -> String {
 }
 
 fn is_mcp_name(name: &str) -> bool {
-    name == "search_tool" || name == "use_tool" || name.contains("__")
+    name == "search_tool"
+        || name == "use_tool"
+        || name == super::registry::TOOL_SEARCH
+        || name == super::registry::LOAD_TOOL_SCHEMA
+        || name == "connection_list"
+        || name == "connection_reload"
+        || name.contains("__")
 }
 
 fn insert_alias(allow: &mut BTreeSet<String>, raw: String) {
@@ -203,6 +209,8 @@ fn insert_alias(allow: &mut BTreeSet<String>, raw: String) {
     if MCP_ALIASES.iter().any(|a| a.eq_ignore_ascii_case(name)) {
         allow.insert("search_tool".into());
         allow.insert("use_tool".into());
+        allow.insert(super::registry::TOOL_SEARCH.into());
+        allow.insert(super::registry::LOAD_TOOL_SCHEMA.into());
         return;
     }
     allow.insert(name.to_string());
@@ -234,6 +242,7 @@ const BACKGROUND_TOOLS: &[&str] = &[
     // Self-manage reads only; writes stay behind TOOLS: declarations.
     "skill_list",
     "connection_list",
+    "connection_reload",
     "automation_list",
     "know_me_tags",
 ];

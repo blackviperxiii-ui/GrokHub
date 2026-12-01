@@ -76,7 +76,7 @@ fn a_refusal_wins_even_over_always() {
 }
 
 #[test]
-fn an_allowed_call_runs_without_a_card_a_push_still_asks_and_others_ask() {
+fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
     set("cg-run", Some(pushes()));
     let ok = shell("git fetch origin code/fix");
     assert_eq!(
@@ -90,7 +90,7 @@ fn an_allowed_call_runs_without_a_card_a_push_still_asks_and_others_ask() {
         ),
         Decision::Run
     );
-    // A push is hard class `ship`: the guard can't skip its card.
+    // A push to the allowed branch passes the ship rail, so it runs too.
     let push = shell("git push origin code/fix");
     assert_eq!(
         apply(
@@ -101,7 +101,7 @@ fn an_allowed_call_runs_without_a_card_a_push_still_asks_and_others_ask() {
             None,
             Decision::Ask
         ),
-        Decision::Ask
+        Decision::Run
     );
     let other = shell("git push origin code/other");
     assert_eq!(

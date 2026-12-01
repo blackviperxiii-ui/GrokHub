@@ -117,4 +117,35 @@ describe("McpAppHost", () => {
       ],
     ]);
   });
+
+  it("rejects unknown and prototype methods with -32601 and ignores other sources", () => {
+    const { container } = render(<McpAppHost id="call-1" app={APP} />);
+    const frame = container.querySelector("iframe.mcp-app-frame") as HTMLIFrameElement;
+    const win = frame.contentWindow as Window;
+    const post = vi.spyOn(win, "postMessage").mockImplementation(() => {});
+
+    for (const [idx, method] of ["evil/method", "__proto__", "constructor"].entries()) {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { jsonrpc: "2.0", id: idx + 10, method, params: {} },
+          source: win,
+        }),
+      );
+    }
+
+    // Wrong source must be ignored without replying.
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        data: { jsonrpc: "2.0", id: 99, method: "ui/initialize", params: {} },
+        source: window,
+      }),
+    );
+
+    expect(invoke).not.toHaveBeenCalled();
+    expect(post.mock.calls).toEqual([
+      [{ jsonrpc: "2.0", id: 10, error: { code: -32601, message: "method not supported: evil/method" } }, "*"],
+      [{ jsonrpc: "2.0", id: 11, error: { code: -32601, message: "method not supported: __proto__" } }, "*"],
+      [{ jsonrpc: "2.0", id: 12, error: { code: -32601, message: "method not supported: constructor" } }, "*"],
+    ]);
+  });
 });

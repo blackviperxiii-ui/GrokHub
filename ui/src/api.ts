@@ -50,6 +50,12 @@ export interface Settings {
   dockPanels: boolean;
   /** The dock's pane layout, kept in shell.json. */
   dockLayout: DockLayout;
+  /** Settings → Account → unofficial Grok CLI proxy toggle (on by default). */
+  grokCliProxy?: boolean;
+  /** True while the unofficial Grok CLI proxy is auto-paused for 24h. */
+  grokCliProxyPaused?: boolean;
+  /** Billing team / blocked status line from returned xAI metadata only. */
+  billingNote?: string | null;
 }
 
 /** One pane of the dock (src-tauri/src/settings.rs `DockPane`). */
@@ -142,11 +148,20 @@ export interface ReplyChipData {
 /** One decision waiting in the decision inbox (Order 733). */
 export interface Decision {
   id: string;
-  kind: "permission" | "elicit" | "park";
+  /** "unsent": a held send the app closed on; it never left. */
+  kind: "permission" | "elicit" | "park" | "unsent";
   /** The chat the ask belongs to; empty for a harness park. */
   chatId: string;
   what: string;
   hard: boolean;
+}
+
+export interface TodoWire {
+  id: string;
+  content: string;
+  status: string;
+  how?: string;
+  source?: string;
 }
 
 export type ChatEvent =
@@ -261,6 +276,15 @@ export type ChatEvent =
       paths: string[];
       replacedText?: string;
     }
+  /** Undo-send hold on an approved send: the bar counts `seconds` down
+   * while it is holding, then reads sent, undone or stopped. */
+  | {
+      kind: "sendHold";
+      id: string;
+      label: string;
+      state: "holding" | "sent" | "undone" | "stopped";
+      seconds: number;
+    }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
@@ -270,6 +294,10 @@ export type ChatEvent =
       reason: string;
       cloudModel?: string | null;
       prompt: string;
+    }
+  | {
+      kind: "todos";
+      todos: TodoWire[];
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -429,6 +457,10 @@ export function setDockPanels(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_dock_panels", { on });
 }
 
+export function setGrokCliProxy(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_grok_cli_proxy", { on });
+}
+
 export function saveDockLayout(layout: DockLayout): Promise<Settings> {
   return invoke<Settings>("save_dock_layout", { layout });
 }
@@ -443,6 +475,20 @@ export function clearApiKey(): Promise<Settings> {
 
 /** Runs one prompt through the agent loop; resolves with the stop reason.
  * `attachments`: paths from `stageAttachment`, in the chips' order. */
+export interface ReplyRef {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface ReactionEntry {
+  messageId: string;
+  emoji: string;
+  tsMs: number;
+  model?: string;
+  route?: string;
+}
+
 /** Sends one message. With no `mode` the app reads the message and picks:
  * a big multi-step job plans first, anything else is answered. `untyped`:
  * texts the window put in its box for the app, a card or a model (a fix
@@ -454,6 +500,7 @@ export function sendChat(
   mode?: SessionMode,
   attachments: string[] = [],
   untyped: string[] = [],
+  replyTo?: ReplyRef | null,
 ): Promise<string> {
   return invoke<string>("send_chat", {
     conversationId,
@@ -462,6 +509,19 @@ export function sendChat(
     attachments,
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
+    ...(replyTo ? { replyTo } : {}),
+  });
+}
+
+export function toggleMessageReaction(
+  conversationId: string,
+  messageId: string,
+  emoji: string,
+): Promise<ReactionEntry[]> {
+  return invoke<ReactionEntry[]>("toggle_message_reaction", {
+    conversationId,
+    messageId,
+    emoji,
   });
 }
 
@@ -809,6 +869,11 @@ export function answerInbox(
   return invoke<string>("answer_inbox", { conversationId, id, kind, approve });
 }
 
+/** Undo on a held send's bar. Errs once the send has left or stopped. */
+export function undoSendHold(id: string): Promise<void> {
+  return invoke<void>("undo_send_hold", { id });
+}
+
 /** Remembers a picked reply chip, so the next waiting card ranks it higher. */
 export function replyPick(key: string): Promise<void> {
   return invoke<void>("reply_pick", { key });
@@ -886,6 +951,11 @@ export interface TranscriptLine {
   role: LineRole;
   text: string;
   unverified?: string[];
+  id?: string;
+  replyTo?: ReplyRef;
+  reactions?: ReactionEntry[];
+  model?: string;
+  route?: string;
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */
@@ -2484,6 +2554,8 @@ export interface StepCheck {
 export interface WorkStepView {
   text: string;
   status: WorkStepStatus;
+  /** Optional brief note explaining how this step is done. */
+  how?: string;
   /** A workflow step's check; a plain step has none. */
   check?: StepCheck;
 }
@@ -2588,6 +2660,9 @@ export type BoardAct =
   | { kind: "block"; reason: string }
   | { kind: "unblock" }
   | { kind: "steps"; text: string }
+  | { kind: "toggleStep"; index: number; done: boolean }
+  | { kind: "cancel" }
+  | { kind: "unlink" }
   | { kind: "place"; to: BoardLane; before: string | null }
   | { kind: "due"; dueAt: number | null };
 
@@ -2736,8 +2811,35 @@ export function workboardSay(
   return invoke<BoardSay>("workboard_say", { id, text, conversationId });
 }
 
-export function workboardWork(id: string): Promise<BoardWork> {
-  return invoke<BoardWork>("workboard_work", { id });
+export function workboardWork(id: string, conversationId?: string): Promise<BoardWork> {
+  return invoke<BoardWork>(
+    "workboard_work",
+    conversationId ? { id, conversationId } : { id },
+  );
+}
+
+/** Create or update a Workboard card linked to `conversationId` from its to-dos. */
+export function workboardAddFromSession(
+  conversationId: string,
+  title?: string,
+): Promise<BoardPage> {
+  return invoke<BoardPage>("workboard_add_from_session", {
+    conversationId,
+    title: title ?? null,
+  });
+}
+
+/** Toggle row `index` on a session's to-do list and sync any linked board card. */
+export function sessionToggleTodo(
+  conversationId: string,
+  index: number,
+  done: boolean,
+): Promise<{ id: string; content: string; status: string; how?: string; source?: string }[]> {
+  return invoke("session_toggle_todo", {
+    conversationId,
+    index,
+    done,
+  });
 }
 
 /** Start a playbook on a card: it links the playbook, then starts as Work. */
@@ -2873,7 +2975,7 @@ export type HomeTile =
 
 export type TileTone = "normal" | "warn" | "alert" | "quiet";
 export type TileState =
-  "ready" | "empty" | "off" | "error" | "offline" | "unsupported";
+  "ready" | "warming" | "empty" | "off" | "error" | "offline" | "unsupported";
 
 /** What a tile, row or button does; Home maps it onto its routes. */
 export type TileAction =
@@ -2946,6 +3048,18 @@ export interface HomePage {
 
 export function getHome(conversationId?: string): Promise<HomePage> {
   return invoke<HomePage>("get_home", { clock: wallClock(), conversationId });
+}
+
+export function getHomeLayout(conversationId?: string): Promise<HomePage> {
+  return invoke<HomePage>("get_home_layout", { clock: wallClock(), conversationId });
+}
+
+export function getHomeSlot(module: string, conversationId?: string): Promise<HomeTile> {
+  return invoke<HomeTile>("get_home_slot", { clock: wallClock(), module, conversationId });
+}
+
+export function uiReady(mark?: string, uiMs?: number): Promise<void> {
+  return invoke<void>("ui_ready", mark ? { mark, uiMs } : undefined);
 }
 
 /** Home's PC Loadout tile on its own, for Chat's side column. Not on the web. */
@@ -4651,6 +4765,8 @@ export interface QueueTodo {
   id: string;
   content: string;
   status: string;
+  how?: string;
+  source?: string;
   /** The helper that has the task, by its task id ("s3"); none before one starts. */
   owner?: string;
   /** Where the task stands, from its status and its helper. */
@@ -4936,7 +5052,6 @@ export interface Behavior {
   quietEnd: string;
   /** Tokens a day, one of `budgets`; 0 is off. */
   dailyTokenBudget: number;
-  pauseOverBudget: boolean;
   /** Which way the composer's near-tied suggestions lean. */
   lane: Lane;
 }
@@ -6448,12 +6563,7 @@ export interface AiProviderRow {
   ready: boolean;
 }
 
-export interface AiSpend {
-  weeklyCapUsd: number;
-  priceCeilingUsdPerM: number;
-  caps: number[];
-  ceilings: number[];
-}
+export interface AiSpend {}
 
 export interface AiPremiumRow {
   id: string;

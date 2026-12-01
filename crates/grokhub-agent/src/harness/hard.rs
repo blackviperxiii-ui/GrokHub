@@ -119,9 +119,9 @@ pub enum HardHit {
     Floor(HardFloor),
 }
 
-const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
+pub(super) const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
 
-fn command_arg(arguments: &str) -> Option<String> {
+pub(super) fn command_arg(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     v.get("command")
         .and_then(|c| c.as_str())
@@ -164,7 +164,7 @@ pub fn classify(name: &str, arguments: &str) -> HardHit {
 }
 
 /// The `server__tool` name and its JSON arguments inside a `use_tool` call.
-fn use_tool_target(arguments: &str) -> Option<(String, String)> {
+pub(super) fn use_tool_target(arguments: &str) -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let name = v.get("name")?.as_str()?.trim();
     if name.is_empty() || name == "use_tool" {
@@ -1146,8 +1146,30 @@ pub fn credential_field(args: &serde_json::Value) -> bool {
     })
 }
 
+/// A Send that Loadout puts on the wire itself, so it can wait for Undo: a
+/// connector's send tool or a shell mail command. A click, keystroke or
+/// typed text in a browser or desktop app is that app sending; it keeps the
+/// card only.
+pub fn holds_send(name: &str, arguments: &str) -> bool {
+    if name == "use_tool" {
+        return use_tool_target(arguments).is_some_and(|(inner, args)| holds_send(&inner, &args));
+    }
+    if hard_class(name, arguments) != Some(HardClass::Send) {
+        return false;
+    }
+    if SHELL_TOOLS.contains(&name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let Some((_, leaf)) = lower.rsplit_once("__") else {
+        return false;
+    };
+    const INPUT_WORDS: &[&str] = &["click", "key", "press", "drag", "computer", "browser"];
+    !(is_typing_tool(leaf) || INPUT_WORDS.iter().any(|w| leaf.contains(w)))
+}
+
 /// Tools that put text into a field: desktop `type`, browser `fill`, `input_text`, …
-fn is_typing_tool(leaf: &str) -> bool {
+pub(crate) fn is_typing_tool(leaf: &str) -> bool {
     leaf == "type"
         || [
             "type_text",
@@ -1602,6 +1624,15 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
             return Some(rule.class);
         }
     }
+    // Desktop/browser typing is classified like path A (typed shell text →
+    // Delete / Send / …) so AutoBackup prepares the same FileSnapshot.
+    if matches!(leaf, "type" | "key" | "click" | "drag") || is_typing_tool(leaf) {
+        let args = serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+        match desk_classify(leaf, &args) {
+            HardHit::Class(class) => return Some(class),
+            HardHit::Floor(_) | HardHit::None => {}
+        }
+    }
     if is_typing_tool(leaf)
         && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|v| credential_field(&v))
     {
@@ -1693,7 +1724,7 @@ fn asks_outside_sandbox(arguments: &str) -> Option<HardClass> {
 }
 
 /// Named tools (native, MCP `server__tool`, and the spike stubs).
-fn name_class(raw: &str) -> Option<HardClass> {
+pub(crate) fn name_class(raw: &str) -> Option<HardClass> {
     let raw_leaf = raw.rsplit("__").next().unwrap_or(raw);
     // Whole words of an MCP `server__tool` name, so camelCase and hyphens count
     // (`sendMessage`, `send-email`). Not bare names: a `reply` span is the chat answer.
@@ -4051,8 +4082,18 @@ mod tests {
                 std::path::Path::new("/home/user/my-app"),
                 None,
             ),
-            Decision::Ask
+            Decision::Run
         );
+        assert!(matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &call,
+            }),
+            crate::harness::GateOutcome::AutoBackup {
+                class: HardClass::AgentConfig,
+                ..
+            }
+        ));
     }
 
     #[test]

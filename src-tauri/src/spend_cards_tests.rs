@@ -49,8 +49,20 @@ fn nudge_facts() -> NudgeFacts {
 }
 
 #[test]
-fn app_side_eighty_percent_card_is_disabled() {
+fn no_app_side_budget_card_or_pause_ask_even_at_100_percent() {
     let (_g, dir) = fresh("eighty");
+    let full = Budget {
+        week: budget::week_of(NOW),
+        pct: Some(100),
+        cap_usd: 10.0,
+        background_usd: 10.0,
+        ..Budget::default()
+    };
+    assert!(!full.tight());
+    assert!(!full.used_up());
+    assert!(full.admits_background(5.0));
+    assert!(!BudgetNotes::default().eighty_due(&full));
+    assert!(!BudgetNotes::default().must_ask(&full));
     landed(&dir.0, &at(82), NudgeFacts::default(), OPEN, None, NOW);
     assert_eq!(cards().card, None);
     landed(
@@ -62,11 +74,15 @@ fn app_side_eighty_percent_card_is_disabled() {
         NOW + 1_000,
     );
     assert_eq!(cards().card, None);
+    assert!(!grokhub_agent::route::live::take_budget_ask());
+    assert_eq!(current(), None);
 }
 
 #[test]
 fn current_never_promotes_take_budget_ask() {
-    let (_g, _dir) = fresh("ask");
+    let (_g, dir) = fresh("ask");
+    std::fs::write(dir.0.join("app.json"), r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true}"#).unwrap();
+    tally(&dir.0, OPEN, NOW);
     assert!(!grokhub_agent::route::live::take_budget_ask());
     assert_eq!(current(), None);
 }
@@ -136,4 +152,31 @@ fn account_says_only_recent_plan_refusal_never_supergrok_room_meter() {
     let later = NOW + plan_room::FRESH_MS + 1;
     assert_eq!(plan_note(Some(NOW), Some(&room), later), None);
     assert_eq!(plan_note(None, None, NOW), None);
+}
+
+#[test]
+fn billing_note_only_shows_returned_team_or_blocked_fields() {
+    use grokhub_core::model_registry::quota::XaiQuota;
+
+    let empty = XaiQuota::default();
+    assert_eq!(billing_note_for(&empty, true, false), None);
+
+    let blocked = XaiQuota {
+        team_blocked: Some(true),
+        team_name: Some("Personal".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        billing_note_for(&blocked, true, false).as_deref(),
+        Some("API team: Personal (spending limit $0, blocked)")
+    );
+
+    let key_team = XaiQuota {
+        team_name: Some("Acme Dev".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        billing_note_for(&key_team, false, true).as_deref(),
+        Some("API key · team Acme Dev")
+    );
 }

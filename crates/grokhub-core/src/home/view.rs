@@ -82,6 +82,8 @@ pub enum TileState {
     /// Real data to show.
     #[default]
     Ready,
+    /// Initial probe hasn't landed yet; frame shows with a short warming line.
+    Warming,
     /// Nothing yet: one sentence and one button that fills it.
     Empty,
     /// The feature behind it is switched off; the button turns it on.
@@ -247,6 +249,15 @@ impl TileView {
         Self {
             state: TileState::Unsupported,
             text: TileText::new("—", sentence, Tone::Quiet),
+            ..Self::default()
+        }
+    }
+
+    /// Cold-start snapshot not yet populated; tile is warming in background.
+    pub fn warming(sentence: &str) -> Self {
+        Self {
+            state: TileState::Warming,
+            text: TileText::new("…", sentence, Tone::Quiet),
             ..Self::default()
         }
     }
