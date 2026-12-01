@@ -26,6 +26,45 @@ const AGENTS_CLOSE: &str = "</agents>";
 const SLIM_SKILLS_MARKER: &str = "Bundled skills not matched to this ask are deferred";
 const COMPACT_IDENTITY_PREFIX: &str = "You are ";
 
+/// Target token ceiling aligned with the Order 0.1195 Slice 2 slim profile budget.
+pub const SLIM_LOCAL_TOKEN_TARGET: u64 = 2_500;
+
+/// Prompt size profile selected automatically from the routed model (never toggled by UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSizeProfile {
+    Small,
+    Mid,
+    Large,
+}
+
+/// Select the prompt profile from the routed model identifier.
+pub fn pick_model_size_profile(model: &str) -> ModelSizeProfile {
+    let low = model.trim().to_ascii_lowercase();
+    let is_local_hint = crate::route::local::is_local(model)
+        || [
+            ":7b", "-7b", "30b-a3b", "32b", "14b", "8b", "9b", "4b", "3b", "70b", "72b", "120b",
+            "235b", "405b", "ollama/", "local/", "gguf",
+        ]
+        .iter()
+        .any(|pat| low.contains(pat));
+    if !is_local_hint {
+        return ModelSizeProfile::Large;
+    }
+    if ["70b", "72b", "120b", "235b", "405b"]
+        .iter()
+        .any(|pat| low.contains(pat))
+    {
+        ModelSizeProfile::Mid
+    } else {
+        ModelSizeProfile::Small
+    }
+}
+
+/// Terse 2-example intent & tool-calling block for small local models.
+pub const SMALL_TOOL_EXAMPLES: &str = "## Tool Examples\n\
+- \"use notion for card\" -> call `notion__notion-search`\n\
+- \"fix src/lib.rs\" -> `read_file`, `search_replace`, test";
+
 /// One deferred section from `<agents>` delivered just-in-time by [`crate::prompt::NestedAgents`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeferredAgentSection {
@@ -600,8 +639,11 @@ pub(crate) fn apply_slim_local_profile(input: &mut [InputItem], ask: &str) -> Sl
             }
             // 2. Cabin Hangout/game-goal rules -> compact coding safety/host rules.
             let full_cabin: &str = &grokhub_core::cabin_rules::CABIN_DESKTOP_RULES;
+            let code_cabin: &str = &grokhub_core::cabin_rules::CABIN_CODE_RULES;
             if out.contains(full_cabin) {
                 out = out.replacen(full_cabin, &slim_cabin_core(), 1);
+            } else if out.contains(code_cabin) {
+                out = out.replacen(code_cabin, &slim_cabin_core(), 1);
             }
             if !sig.has_desktop {
                 out = out.replace(grokhub_core::cabin_rules::DESKTOP_CABIN_LINE, "");
@@ -654,6 +696,35 @@ pub(crate) fn filter_tools(tools: &mut Vec<Value>, conversation_id: &str, ask: &
     }
 }
 
+/// Apply the intent/path-matched slim local profile, appending terse tool examples
+/// when [`ModelSizeProfile::Small`] is selected for `model`.
+pub(crate) fn apply_slim_local_profile_for_model(
+    input: &mut [InputItem],
+    ask: &str,
+    model: &str,
+) -> SlimReport {
+    let mut report = apply_slim_local_profile(input, ask);
+    if pick_model_size_profile(model) == ModelSizeProfile::Small {
+        for item in input.iter_mut() {
+            let InputItem::Message { role, content } = item else {
+                continue;
+            };
+            if role != "system" {
+                continue;
+            }
+            if let Some(ContentPart::InputText(text)) = content.first_mut() {
+                if !text.contains("## Tool Examples") {
+                    text.push_str("\n\n");
+                    text.push_str(SMALL_TOOL_EXAMPLES);
+                }
+            }
+            break;
+        }
+        report.after_tokens = crate::compact::estimate_input_tokens(input);
+    }
+    report
+}
+
 /// Apply slim local profile when `Local first` is off, else Order 27 lean prompt,
 /// and append the repo map when enabled.
 pub(crate) fn apply_coding_prompt(
@@ -666,7 +737,7 @@ pub(crate) fn apply_coding_prompt(
     context_length: u64,
 ) {
     if should_apply(&crate::perm::config_dir(), conversation_id, model) {
-        let report = apply_slim_local_profile(wire, user_text);
+        let report = apply_slim_local_profile_for_model(wire, user_text, model);
         nested.defer_sections(report.deferred_agents);
     } else {
         crate::tools::coding::apply_lean_prompt(wire);
@@ -951,5 +1022,51 @@ Push with `git push origin <branch>` on its own.",
         };
         assert_eq!(once, twice);
         assert_eq!(r1.after_tokens, r2.before_tokens);
+    }
+
+    #[test]
+    fn model_size_profile_picker_and_small_token_budget() {
+        assert_eq!(
+            pick_model_size_profile("local/qwen2.5-coder-7b"),
+            ModelSizeProfile::Small
+        );
+        assert_eq!(
+            pick_model_size_profile("local/qwen3-30b-a3b"),
+            ModelSizeProfile::Small
+        );
+        assert_eq!(
+            pick_model_size_profile("local/qwen2.5-72b"),
+            ModelSizeProfile::Mid
+        );
+        assert_eq!(pick_model_size_profile("grok-4"), ModelSizeProfile::Large);
+        assert_eq!(
+            pick_model_size_profile("claude-sonnet-4"),
+            ModelSizeProfile::Large
+        );
+
+        let prompt = full_code_system_prompt();
+        let mut input = vec![InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText(prompt)],
+        }];
+        let report = apply_slim_local_profile_for_model(
+            &mut input,
+            "rename parse_line in src/lib.rs",
+            "local/qwen2.5-coder-7b",
+        );
+        let after_text = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert!(after_text.contains("## Tool Examples"));
+        assert!(
+            report.after_tokens <= SLIM_LOCAL_TOKEN_TARGET,
+            "small profile tokens={} exceeded target={}",
+            report.after_tokens,
+            SLIM_LOCAL_TOKEN_TARGET
+        );
     }
 }

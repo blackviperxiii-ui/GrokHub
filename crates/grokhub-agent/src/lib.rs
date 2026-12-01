@@ -128,6 +128,7 @@ pub use eval::effort_sweep::{
     parse_efforts, render_markdown as render_effort_sweep, write_results as write_effort_sweep,
     EffortArmMetrics, EffortSweepReport,
 };
+pub use eval::harness_behavior::{run_harness_behavior_eval, CaseResult, HarnessBehaviorReport};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed,
     check_tool_calls as check_live_tool_calls, compare_rt05_arms, dream_lessons_passed,

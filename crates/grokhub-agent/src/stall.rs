@@ -255,7 +255,6 @@ pub struct StallTracker {
 }
 
 impl StallTracker {
-    #[cfg(test)]
     pub fn rung(&self) -> u8 {
         self.ladder_rung
     }
