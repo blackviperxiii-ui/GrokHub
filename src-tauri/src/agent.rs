@@ -112,6 +112,9 @@ pub fn system_prompt_for(
 /// present only when that tail has something to outrank.
 fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String {
     let mut parts = Vec::new();
+    if let Some(pin) = crate::workboard::active_card_pin(config_dir, conversation_id) {
+        parts.push(pin);
+    }
     // A scratch chat reads none of SOUL.md, USER.md or the user model.
     if !grokhub_agent::scratch::is_scratch(conversation_id) {
         let identity = grokhub_agent::identity_blocks(config_dir);

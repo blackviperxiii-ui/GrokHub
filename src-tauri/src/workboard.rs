@@ -648,6 +648,20 @@ pub fn load(config_dir: &Path) -> Result<Page, String> {
     Ok(page(config_dir, &cards, board_stamp(&path)))
 }
 
+/// Formatted active-card pin for `conversation_id` so the harness volatile tail
+/// keeps the card title, acceptance line, and current step across compactions and off-goal asks.
+pub fn active_card_pin(config_dir: &Path, conversation_id: &str) -> Option<String> {
+    if conversation_id.trim().is_empty() {
+        return None;
+    }
+    let board_path = path(config_dir);
+    if !board_path.exists() {
+        return None;
+    }
+    let cards = read_board(&board_path).ok()?;
+    grokhub_core::active_card_for_thread(&cards, conversation_id).map(grokhub_core::card_pin_block)
+}
+
 /// The file's mtime, so the view reloads only after a save.
 pub fn stamp(config_dir: &Path) -> u64 {
     board_stamp(&path(config_dir))
@@ -963,7 +977,7 @@ pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Re
         .as_deref()
         .map(grokhub_agent::todos_for)
         .unwrap_or_default();
-    let (prompt, page) = change(config_dir, |cards| {
+    let ((prompt, card_snapshot), page) = change(config_dir, |cards| {
         let i = find(cards, id)?;
         // Agent: do this → Now. A card in Done or Blocked still opens its chat.
         if wt::assign_now(cards, id).is_ok() {
@@ -992,8 +1006,15 @@ pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Re
             c.rank = rank;
         }
         c.fresh = false;
-        Ok(prompt)
+        Ok((prompt, c.clone()))
     })?;
+    if session_rows.is_empty() && !card_snapshot.steps.is_empty() {
+        if let Some(ref conv) = bind {
+            if card_snapshot.thread_id.as_deref() == Some(conv.as_str()) {
+                grokhub_agent::seed_session_from_card(conv, &card_snapshot);
+            }
+        }
+    }
     Ok(Work { prompt, page })
 }
 
@@ -1246,39 +1267,50 @@ pub fn resume(
 ) -> Result<Resume, String> {
     use grokhub_core::work_run as wr;
     let now = grokhub_core::now_ms();
-    let ((conversation_id, prompt, same, attempt, kept), page) = change(config_dir, |cards| {
-        let i = find(cards, id)?;
-        if !can_resume(&cards[i]) {
-            return Err("Only a paused or interrupted run can resume.".into());
-        }
-        let own = cards[i]
-            .thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| crate::card_chat::ours(t))
-            .map(str::to_string);
-        let conversation = match &own {
-            Some(chat) => chat.clone(),
-            None if crate::card_chat::ours(new_conversation.trim()) => {
-                new_conversation.trim().to_string()
+    let ((conversation_id, prompt, same, attempt, kept, card_snapshot), page) =
+        change(config_dir, |cards| {
+            let i = find(cards, id)?;
+            if !can_resume(&cards[i]) {
+                return Err("Only a paused or interrupted run can resume.".into());
             }
-            None => return Err("That chat isn't one of this app's chats.".into()),
-        };
-        // A card a browser wrote resumes in its chat as a browser's run.
-        start_card_run(config_dir, cards, id, &conversation)?;
-        // The block names the cut, so it is built before the resume clears it.
-        let prompt = res::resume_block(&cards[i]);
-        grokhub_core::mark_touched(cards, id, now);
-        grokhub_core::resume_inflight_card(cards, id, &conversation);
-        let c = &mut cards[i];
-        let kept = res::resume_mode(&c.run_state.mode, mode);
-        res::begin_resume(c, now);
-        let kind = c.kind;
-        wr::begin_run(c, kind, &conversation, "", now);
-        res::claim_run(c, res::HOST_SHELL, kept);
-        let attempt = c.checkpoint.as_ref().map(|cp| cp.attempt).unwrap_or(1);
-        Ok((conversation, prompt, own.is_some(), attempt, kept))
-    })?;
+            let own = cards[i]
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| crate::card_chat::ours(t))
+                .map(str::to_string);
+            let conversation = match &own {
+                Some(chat) => chat.clone(),
+                None if crate::card_chat::ours(new_conversation.trim()) => {
+                    new_conversation.trim().to_string()
+                }
+                None => return Err("That chat isn't one of this app's chats.".into()),
+            };
+            // A card a browser wrote resumes in its chat as a browser's run.
+            start_card_run(config_dir, cards, id, &conversation)?;
+            // The block names the cut, so it is built before the resume clears it.
+            let prompt = res::resume_block(&cards[i]);
+            grokhub_core::mark_touched(cards, id, now);
+            grokhub_core::resume_inflight_card(cards, id, &conversation);
+            let c = &mut cards[i];
+            let kept = res::resume_mode(&c.run_state.mode, mode);
+            res::begin_resume(c, now);
+            let kind = c.kind;
+            wr::begin_run(c, kind, &conversation, "", now);
+            res::claim_run(c, res::HOST_SHELL, kept);
+            let attempt = c.checkpoint.as_ref().map(|cp| cp.attempt).unwrap_or(1);
+            Ok((
+                conversation,
+                prompt,
+                own.is_some(),
+                attempt,
+                kept,
+                c.clone(),
+            ))
+        })?;
+    if !card_snapshot.steps.is_empty() && grokhub_agent::todos_for(&conversation_id).is_empty() {
+        grokhub_agent::seed_session_from_card(&conversation_id, &card_snapshot);
+    }
     // Its turn's end settles the card, and that turn runs no looser than kept.
     crate::card_chat::note_card_chat(&conversation_id);
     crate::card_chat::keep_mode(&conversation_id, kept);
@@ -2711,6 +2743,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(grokhub_agent::todos_for(&conv)[4].status, "pending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_run_system_prompt_pins_title_and_acceptance_across_off_goal_turn() {
+        let dir = temp_dir("card-pin-prompt");
+        let _cfg = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let conv = "chat-card-pin-1";
+        let page = add(&dir, "Ship Order 0.1197 Slice 2", "Keep the agent on the card").unwrap();
+        let card_id = lane(&page, Lane::Todo)[0].id.clone();
+        change(&dir, |cards| {
+            let i = find(cards, &card_id)?;
+            let mut s1 = WorkStep::new("Pin active card", StepStatus::Doing);
+            s1.done_when = "System prompt shows card title and acceptance".into();
+            cards[i].steps = vec![s1];
+            cards[i].thread_id = Some(conv.into());
+            cards[i].run = true;
+            Ok(())
+        })
+        .unwrap();
+
+        let first = crate::agent::system_prompt_for(&dir, false, "", conv, false);
+        assert!(first.contains("Card: Ship Order 0.1197 Slice 2"), "{first}");
+        assert!(
+            first.contains("Acceptance: System prompt shows card title and acceptance"),
+            "{first}"
+        );
+        assert!(first.contains("Current step: Pin active card"), "{first}");
+
+        let next_turn = crate::agent::system_prompt_for(&dir, false, "", conv, false);
+        assert!(next_turn.contains("Card: Ship Order 0.1197 Slice 2"));
+        assert!(next_turn.contains("immediately return to the current step"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_in_seeds_session_todos_from_card_steps() {
+        let dir = temp_dir("work-in-seeds-todos");
+        let conv = format!("chat-seed-{}", grokhub_core::now_ms());
+        let page = add(&dir, "Seeded Card", "").unwrap();
+        let card_id = lane(&page, Lane::Todo)[0].id.clone();
+        change(&dir, |cards| {
+            let i = find(cards, &card_id)?;
+            cards[i].steps = vec![
+                WorkStep::new("Step 1", StepStatus::Planned),
+                WorkStep::new("Step 2", StepStatus::Planned),
+                WorkStep::new("Step 3", StepStatus::Planned),
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+        let _work = work_in(&dir, &card_id, Some(&conv)).unwrap();
+        let todos = grokhub_agent::todos_for(&conv);
+        assert_eq!(todos.len(), 3, "{todos:?}");
+        assert_eq!(todos[0].content, "Step 1");
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+        assert_eq!(todos[2].status, "pending");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
