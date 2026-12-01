@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::gate::{Decision, DeskFlags, Gate, PermMode};
 use crate::harness::access::AccessMode;
-use crate::harness::backup::{backup_strategy, is_auto_backup_covered, BackupStrategy};
+use crate::harness::backup::{
+    backup_strategy_for, is_auto_backup_covered, is_raw_block_or_boot_command, BackupStrategy,
+};
 use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
 use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHit};
@@ -201,7 +203,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
                     }
                 }
             }
-            false
+            is_raw_block_or_boot_command(arguments)
         }
         Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
         Step::Repair { .. } => true,
@@ -211,6 +213,10 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
 
 pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
+    let step_args = match &step {
+        Step::Tool { arguments, .. } | Step::Proactive { arguments, .. } => *arguments,
+        _ => "",
+    };
     let no_local_backup = lacks_local_backup_target(&step);
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
@@ -273,7 +279,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             let untrusted_runs_later =
                 class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted();
             if !no_local_backup && !untrusted_runs_later && is_auto_backup_covered(class) {
-                let strategy = backup_strategy(class);
+                let strategy = backup_strategy_for(class, step_args);
                 GateOutcome::AutoBackup {
                     class,
                     strategy,

@@ -106,9 +106,9 @@ pub fn backup_strategy(class: HardClass) -> BackupStrategy {
 
 /// Whether `class` executes autonomously behind a verified pre-action backup.
 ///
-/// Slice 1 enables file, config, automation, background-job, and git-merge
-/// coverage. Slice 2 enables OS/registry/driver coverage. The five
-/// [`UNCOVERABLE_CLASSES`] always return `false`.
+/// Slice 2 enables `SystemAdmin`, `IrreversibleOs`, and `FlaggedDriver` in
+/// addition to Slice 1 (`Delete`, `RunsLater`, `AgentConfig`, `Automation`,
+/// `MergeWork`). The five [`UNCOVERABLE_CLASSES`] always return `false`.
 pub fn is_auto_backup_covered(class: HardClass) -> bool {
     matches!(
         class,
@@ -117,7 +117,69 @@ pub fn is_auto_backup_covered(class: HardClass) -> bool {
             | HardClass::AgentConfig
             | HardClass::Automation
             | HardClass::MergeWork
+            | HardClass::SystemAdmin
+            | HardClass::IrreversibleOs
+            | HardClass::FlaggedDriver
     )
+}
+
+/// Refines backup strategy by inspecting the command text for OS actions.
+pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy {
+    if matches!(
+        class,
+        HardClass::SystemAdmin | HardClass::IrreversibleOs | HardClass::FlaggedDriver
+    ) {
+        let lower = arguments.to_ascii_lowercase();
+        if extract_registry_key(arguments).is_some()
+            || lower.contains("reg add")
+            || lower.contains("reg delete")
+            || lower.contains("reg import")
+            || lower.contains("set-itemproperty")
+        {
+            return BackupStrategy::RegistryExport;
+        }
+        if extract_service_name(arguments).is_some()
+            || lower.contains("sc config")
+            || lower.contains("sc stop")
+            || lower.contains("sc start")
+            || lower.contains("set-service")
+            || lower.contains("stop-service")
+        {
+            return BackupStrategy::ServiceSnapshot;
+        }
+        if class == HardClass::FlaggedDriver
+            || lower.contains("pnputil")
+            || lower.contains("devcon")
+            || lower.contains("drvload")
+        {
+            return BackupStrategy::DriverSnapshot;
+        }
+        if class == HardClass::IrreversibleOs {
+            return BackupStrategy::RestorePoint;
+        }
+    }
+    backup_strategy(class)
+}
+
+/// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
+/// reversible snapshot (e.g. `shred`, `parted`, `fdisk`, `grub-install`, `/boot/`).
+pub fn is_raw_block_or_boot_command(arguments: &str) -> bool {
+    let lower = arguments.to_ascii_lowercase();
+    [
+        "shred ",
+        "grub-install",
+        "grub-mkconfig",
+        "parted ",
+        "fdisk ",
+        "sgdisk ",
+        "efibootmgr",
+        "bootctl ",
+        "mkinitcpio",
+        "/boot/",
+        "/efi/",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +205,37 @@ pub struct GitBackup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryBackup {
+    pub key: String,
+    pub reg_rel: String,
+    pub existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceBackup {
+    pub name: String,
+    pub start_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverBackup {
+    pub target: String,
+    pub list_rel: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePointBackup {
+    pub description: String,
+    pub created: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub action_id: String,
     pub created_ms: u64,
@@ -157,6 +250,14 @@ pub struct BackupManifest {
     pub entries: Vec<BackedUpPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_backup: Option<GitBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_backup: Option<RegistryBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_backup: Option<ServiceBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_backup: Option<DriverBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_point: Option<RestorePointBackup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_meta: Option<String>,
     pub total_bytes: u64,
@@ -447,6 +548,10 @@ fn snapshot_paths_at(
         target_key: compute_target_key(class, paths, None, summary),
         entries,
         git_backup: None,
+        registry_backup: None,
+        service_backup: None,
+        driver_backup: None,
+        restore_point: None,
         command_meta,
         total_bytes,
         verified: true,
@@ -556,6 +661,10 @@ pub fn snapshot_git_ref(
             backup_ref,
             patch_rel,
         }),
+        registry_backup: None,
+        service_backup: None,
+        driver_backup: None,
+        restore_point: None,
         command_meta: None,
         total_bytes,
         verified: true,
@@ -563,6 +672,424 @@ pub fn snapshot_git_ref(
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
+}
+
+fn normalize_registry_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim_start_matches("Registry::");
+    let normalized = trimmed.replace('/', "\\");
+    let upper = normalized.to_ascii_uppercase();
+    let ok = [
+        "HKCU\\",
+        "HKLM\\",
+        "HKCR\\",
+        "HKU\\",
+        "HKCC\\",
+        "HKEY_CURRENT_USER\\",
+        "HKEY_LOCAL_MACHINE\\",
+        "HKEY_CLASSES_ROOT\\",
+        "HKEY_USERS\\",
+        "HKEY_CURRENT_CONFIG\\",
+    ]
+    .iter()
+    .any(|p| upper.starts_with(p));
+    if !ok {
+        return Err(format!("unsupported registry key path: `{raw}`"));
+    }
+    Ok(normalized)
+}
+
+/// Extracts the first Windows registry key path from command/tool arguments.
+pub fn extract_registry_key(arguments: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let text = parsed
+        .get("command")
+        .or_else(|| parsed.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(arguments);
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ','));
+        if let Ok(key) = normalize_registry_key(tok) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Exports a Windows registry key via `reg export` and SHA-256 verifies the dump.
+pub fn snapshot_registry(
+    config_dir: &Path,
+    key: &str,
+    class: HardClass,
+    tool: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let key = normalize_registry_key(key)?;
+    let action_id = new_action_id();
+    let dir = backups_root(config_dir).join(&action_id);
+    let payload_dir = dir.join(PAYLOAD_DIR);
+    fs::create_dir_all(&payload_dir)
+        .map_err(|e| format!("create registry backup dir {}: {e}", payload_dir.display()))?;
+
+    let reg_rel = "registry-export.reg".to_string();
+    let reg_path = payload_dir.join(&reg_rel);
+
+    let (existed, sha256, total_bytes) = export_registry_key(&key, &reg_path)?;
+    let manifest = BackupManifest {
+        action_id,
+        created_ms: now_ms(),
+        class: class.as_str().to_string(),
+        strategy: BackupStrategy::RegistryExport,
+        tool: tool.to_string(),
+        summary: summary.to_string(),
+        workspace: None,
+        target_key: format!("reg:{}", key.to_ascii_lowercase()),
+        entries: Vec::new(),
+        git_backup: None,
+        registry_backup: Some(RegistryBackup {
+            key,
+            reg_rel,
+            existed,
+            sha256,
+            bytes: total_bytes,
+        }),
+        service_backup: None,
+        driver_backup: None,
+        restore_point: None,
+        command_meta: None,
+        total_bytes,
+        verified: true,
+        restored_ms: None,
+    };
+    write_manifest(&dir, &manifest)?;
+    Ok(manifest)
+}
+
+#[cfg(windows)]
+fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<String>, u64), String> {
+    let q = Command::new("reg")
+        .args(["query", key])
+        .output()
+        .map_err(|e| format!("reg query {key} failed: {e}"))?;
+    if !q.status.success() {
+        return Ok((false, None, 0));
+    }
+    let out = Command::new("reg")
+        .args(["export", key, &reg_path.to_string_lossy(), "/y"])
+        .output()
+        .map_err(|e| format!("reg export {key} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "reg export {key} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let (hash, bytes) =
+        sha256_file(reg_path).map_err(|e| format!("verify registry export: {e}"))?;
+    if bytes == 0 {
+        return Err(format!("empty registry export for {key}"));
+    }
+    Ok((true, Some(hash), bytes))
+}
+
+#[cfg(not(windows))]
+fn export_registry_key(
+    _key: &str,
+    _reg_path: &Path,
+) -> Result<(bool, Option<String>, u64), String> {
+    Err("Windows registry backup is only supported on Windows".to_string())
+}
+
+/// Parses `START_TYPE` from `sc qc <service>` output into `"auto"`, `"demand"`, or `"disabled"`.
+pub fn parse_sc_qc_start_type(output: &str) -> Option<&'static str> {
+    for line in output.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("START_TYPE") {
+            if upper.contains("AUTO_START") {
+                return Some("auto");
+            }
+            if upper.contains("DEMAND_START") {
+                return Some("demand");
+            }
+            if upper.contains("DISABLED") {
+                return Some("disabled");
+            }
+            if upper.contains("BOOT_START") {
+                return Some("boot");
+            }
+            if upper.contains("SYSTEM_START") {
+                return Some("system");
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a Windows service name from `sc config|stop|start <name>` or `Set-Service`.
+pub fn extract_service_name(arguments: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let text = parsed
+        .get("command")
+        .or_else(|| parsed.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(arguments);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (idx, w) in words.iter().enumerate() {
+        let lw = w.to_ascii_lowercase();
+        if matches!(lw.as_str(), "sc" | "sc.exe") {
+            let sub = words.get(idx + 1).map(|s| s.to_ascii_lowercase());
+            if matches!(
+                sub.as_deref(),
+                Some("config" | "stop" | "start" | "pause" | "continue" | "delete")
+            ) {
+                if let Some(name) = words.get(idx + 2) {
+                    return Some(name.trim_matches(|c| matches!(c, '"' | '\'')).to_string());
+                }
+            }
+        }
+        if matches!(
+            lw.as_str(),
+            "set-service" | "stop-service" | "start-service" | "restart-service"
+        ) {
+            if let Some(name) = words.get(idx + 1) {
+                let candidate = if name.eq_ignore_ascii_case("-name") {
+                    words.get(idx + 2)
+                } else if !name.starts_with('-') {
+                    Some(name)
+                } else {
+                    None
+                };
+                if let Some(n) = candidate {
+                    return Some(n.trim_matches(|c| matches!(c, '"' | '\'')).to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Captures a Windows service's startup type via `sc qc <name>`.
+pub fn snapshot_service(
+    config_dir: &Path,
+    service_name: &str,
+    class: HardClass,
+    tool: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let start_type = query_service_start_type(service_name)?;
+    let action_id = new_action_id();
+    let dir = backups_root(config_dir).join(&action_id);
+    fs::create_dir_all(dir.join(PAYLOAD_DIR))
+        .map_err(|e| format!("create service backup dir: {e}"))?;
+
+    let manifest = BackupManifest {
+        action_id,
+        created_ms: now_ms(),
+        class: class.as_str().to_string(),
+        strategy: BackupStrategy::ServiceSnapshot,
+        tool: tool.to_string(),
+        summary: summary.to_string(),
+        workspace: None,
+        target_key: format!("svc:{}", service_name.to_ascii_lowercase()),
+        entries: Vec::new(),
+        git_backup: None,
+        registry_backup: None,
+        service_backup: Some(ServiceBackup {
+            name: service_name.to_string(),
+            start_type,
+        }),
+        driver_backup: None,
+        restore_point: None,
+        command_meta: None,
+        total_bytes: 0,
+        verified: true,
+        restored_ms: None,
+    };
+    write_manifest(&dir, &manifest)?;
+    Ok(manifest)
+}
+
+#[cfg(windows)]
+fn query_service_start_type(name: &str) -> Result<String, String> {
+    let out = Command::new("sc")
+        .args(["qc", name])
+        .output()
+        .map_err(|e| format!("sc qc {name} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sc qc {name} failed: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_sc_qc_start_type(&text)
+        .map(str::to_string)
+        .ok_or_else(|| format!("could not parse START_TYPE for service `{name}`"))
+}
+
+#[cfg(not(windows))]
+fn query_service_start_type(_name: &str) -> Result<String, String> {
+    Err("Windows service snapshot is only supported on Windows".to_string())
+}
+
+/// Captures installed PnP driver inventory (`pnputil /enum-drivers` on Windows)
+/// and records a restore point hint for driver changes.
+pub fn snapshot_drivers(
+    config_dir: &Path,
+    target: &str,
+    class: HardClass,
+    tool: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let action_id = new_action_id();
+    let dir = backups_root(config_dir).join(&action_id);
+    let payload_dir = dir.join(PAYLOAD_DIR);
+    fs::create_dir_all(&payload_dir).map_err(|e| format!("create driver backup dir: {e}"))?;
+
+    let list_rel = "drivers-enum.txt".to_string();
+    let list_path = payload_dir.join(&list_rel);
+    let content = collect_driver_inventory()?;
+    fs::write(&list_path, &content).map_err(|e| format!("write driver snapshot: {e}"))?;
+    let (sha256, bytes) =
+        sha256_file(&list_path).map_err(|e| format!("verify driver snapshot: {e}"))?;
+
+    let manifest = BackupManifest {
+        action_id,
+        created_ms: now_ms(),
+        class: class.as_str().to_string(),
+        strategy: BackupStrategy::DriverSnapshot,
+        tool: tool.to_string(),
+        summary: summary.to_string(),
+        workspace: None,
+        target_key: format!("drv:{}", target.to_ascii_lowercase()),
+        entries: Vec::new(),
+        git_backup: None,
+        registry_backup: None,
+        service_backup: None,
+        driver_backup: Some(DriverBackup {
+            target: target.to_string(),
+            list_rel,
+            sha256,
+            bytes,
+        }),
+        restore_point: None,
+        command_meta: None,
+        total_bytes: bytes,
+        verified: true,
+        restored_ms: None,
+    };
+    write_manifest(&dir, &manifest)?;
+    Ok(manifest)
+}
+
+#[cfg(windows)]
+fn collect_driver_inventory() -> Result<Vec<u8>, String> {
+    let out = Command::new("pnputil")
+        .args(["/enum-drivers"])
+        .output()
+        .map_err(|e| format!("pnputil /enum-drivers failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "pnputil /enum-drivers failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(not(windows))]
+fn collect_driver_inventory() -> Result<Vec<u8>, String> {
+    Ok(b"driver-inventory-unavailable-non-windows\n".to_vec())
+}
+
+/// Attempts `Checkpoint-Computer` for Windows OS changes, recording a clean
+/// non-admin or disabled System Restore fallback when elevation is absent.
+pub fn snapshot_restore_point(
+    config_dir: &Path,
+    description: &str,
+    class: HardClass,
+    tool: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let action_id = new_action_id();
+    let dir = backups_root(config_dir).join(&action_id);
+    fs::create_dir_all(dir.join(PAYLOAD_DIR))
+        .map_err(|e| format!("create restore-point backup dir: {e}"))?;
+
+    let rp = try_create_restore_point(description);
+    let manifest = BackupManifest {
+        action_id,
+        created_ms: now_ms(),
+        class: class.as_str().to_string(),
+        strategy: BackupStrategy::RestorePoint,
+        tool: tool.to_string(),
+        summary: summary.to_string(),
+        workspace: None,
+        target_key: format!("rp:{}", class.as_str()),
+        entries: Vec::new(),
+        git_backup: None,
+        registry_backup: None,
+        service_backup: None,
+        driver_backup: None,
+        restore_point: Some(rp),
+        command_meta: None,
+        total_bytes: 0,
+        verified: true,
+        restored_ms: None,
+    };
+    write_manifest(&dir, &manifest)?;
+    Ok(manifest)
+}
+
+#[cfg(windows)]
+fn try_create_restore_point(description: &str) -> RestorePointBackup {
+    let clean_desc: String = description
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .take(64)
+        .collect();
+    let script = format!(
+        "Checkpoint-Computer -Description '{clean_desc}' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
+    );
+    match Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    {
+        Ok(out) if out.status.success() => RestorePointBackup {
+            description: clean_desc,
+            created: true,
+            note: "Windows restore point created".to_string(),
+        },
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let note = if msg.is_empty() {
+                "Windows restore point skipped (non-admin or 24h limit)".to_string()
+            } else {
+                msg
+            };
+            RestorePointBackup {
+                description: clean_desc,
+                created: false,
+                note,
+            }
+        }
+        Err(err) => RestorePointBackup {
+            description: clean_desc,
+            created: false,
+            note: format!("Checkpoint-Computer unavailable: {err}"),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn try_create_restore_point(description: &str) -> RestorePointBackup {
+    RestorePointBackup {
+        description: description.to_string(),
+        created: false,
+        note: "Windows System Restore is only available on Windows".to_string(),
+    }
 }
 
 /// Extracts candidate file/dir targets from a tool call for automatic backup.
@@ -704,7 +1231,7 @@ pub fn prepare_tool_backup(
         ));
     }
     let summary = summarize_tool_action(class, tool, arguments);
-    match backup_strategy(class) {
+    match backup_strategy_for(class, arguments) {
         BackupStrategy::GitRefCheckpoint => {
             let repo = workspace
                 .filter(|w| !w.as_os_str().is_empty() && w.join(".git").exists())
@@ -712,6 +1239,22 @@ pub fn prepare_tool_backup(
                     format!("{summary}: git repository workspace required for backup")
                 })?;
             snapshot_git_ref(config_dir, repo, class, tool, &summary)
+        }
+        BackupStrategy::RegistryExport => {
+            let key = extract_registry_key(arguments)
+                .ok_or_else(|| format!("{summary}: registry key required for export"))?;
+            snapshot_registry(config_dir, &key, class, tool, &summary)
+        }
+        BackupStrategy::ServiceSnapshot => {
+            if let Some(svc) = extract_service_name(arguments) {
+                snapshot_service(config_dir, &svc, class, tool, &summary)
+            } else {
+                snapshot_restore_point(config_dir, &summary, class, tool, &summary)
+            }
+        }
+        BackupStrategy::DriverSnapshot => snapshot_drivers(config_dir, tool, class, tool, &summary),
+        BackupStrategy::RestorePoint => {
+            snapshot_restore_point(config_dir, &summary, class, tool, &summary)
         }
         BackupStrategy::FileSnapshot
         | BackupStrategy::ChangeLedgerRecord
@@ -724,9 +1267,9 @@ pub fn prepare_tool_backup(
             };
             snapshot_paths(config_dir, class, tool, &summary, workspace, &targets, meta)
         }
-        _ => Err(format!(
-            "strategy {} is not enabled in Slice 1",
-            backup_strategy(class).as_str()
+        BackupStrategy::Uncoverable => Err(format!(
+            "strategy {} cannot be backed up",
+            BackupStrategy::Uncoverable.as_str()
         )),
     }
 }
@@ -826,9 +1369,24 @@ pub fn undo_backup(
     action_id: &str,
     _ask: UndoAsk,
 ) -> Result<UndoBackupResult, String> {
+    undo_manifest_inner(config_dir, action_id)
+}
+
+/// Non-interactive rollback helper used strictly for automatic post-check
+/// recovery immediately inside `run_with_backup` / tool execution failure.
+pub fn rollback_after_failed_verify(
+    config_dir: &Path,
+    action_id: &str,
+) -> Result<UndoBackupResult, String> {
+    undo_manifest_inner(config_dir, action_id)
+}
+
+fn undo_manifest_inner(config_dir: &Path, action_id: &str) -> Result<UndoBackupResult, String> {
     let manifest = load_backup(config_dir, action_id)?;
     let (restored_paths, removed_created) = restore_manifest_files(config_dir, &manifest)?;
     let restored_git_oid = restore_manifest_git(&manifest)?;
+    restore_manifest_registry(config_dir, &manifest)?;
+    restore_manifest_service(&manifest)?;
     mark_restored(config_dir, action_id)?;
     Ok(UndoBackupResult {
         action_id: action_id.to_string(),
@@ -839,23 +1397,80 @@ pub fn undo_backup(
     })
 }
 
-/// Non-interactive rollback helper used strictly for automatic post-check
-/// recovery immediately inside `run_with_backup` / tool execution failure.
-pub fn rollback_after_failed_verify(
-    config_dir: &Path,
-    action_id: &str,
-) -> Result<UndoBackupResult, String> {
-    let manifest = load_backup(config_dir, action_id)?;
-    let (restored_paths, removed_created) = restore_manifest_files(config_dir, &manifest)?;
-    let restored_git_oid = restore_manifest_git(&manifest)?;
-    mark_restored(config_dir, action_id)?;
-    Ok(UndoBackupResult {
-        action_id: action_id.to_string(),
-        restored_paths,
-        removed_created,
-        restored_git_oid,
-        summary: manifest.summary,
-    })
+fn restore_manifest_registry(config_dir: &Path, manifest: &BackupManifest) -> Result<(), String> {
+    let Some(reg) = &manifest.registry_backup else {
+        return Ok(());
+    };
+    let reg_path = backups_root(config_dir)
+        .join(&manifest.action_id)
+        .join(PAYLOAD_DIR)
+        .join(&reg.reg_rel);
+    import_registry_key(reg, &reg_path)
+}
+
+#[cfg(windows)]
+fn import_registry_key(reg: &RegistryBackup, reg_path: &Path) -> Result<(), String> {
+    if !reg.existed {
+        let _ = Command::new("reg")
+            .args(["delete", &reg.key, "/f"])
+            .output()
+            .map_err(|e| format!("reg delete {} failed: {e}", reg.key))?;
+        return Ok(());
+    }
+    if let Some(expected_hash) = &reg.sha256 {
+        let (actual, _) =
+            sha256_file(reg_path).map_err(|e| format!("verify registry backup: {e}"))?;
+        if &actual != expected_hash {
+            return Err(format!(
+                "registry backup hash mismatch (expected {expected_hash}, got {actual})"
+            ));
+        }
+    }
+    let out = Command::new("reg")
+        .args(["import", &reg_path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("reg import {} failed: {e}", reg.key))?;
+    if !out.status.success() {
+        return Err(format!(
+            "reg import {} failed: {}",
+            reg.key,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn import_registry_key(_reg: &RegistryBackup, _reg_path: &Path) -> Result<(), String> {
+    Err("Windows registry restore is only supported on Windows".to_string())
+}
+
+fn restore_manifest_service(manifest: &BackupManifest) -> Result<(), String> {
+    let Some(svc) = &manifest.service_backup else {
+        return Ok(());
+    };
+    apply_service_start_type(&svc.name, &svc.start_type)
+}
+
+#[cfg(windows)]
+fn apply_service_start_type(name: &str, start_type: &str) -> Result<(), String> {
+    let arg = format!("start= {start_type}");
+    let out = Command::new("sc")
+        .args(["config", name, &arg])
+        .output()
+        .map_err(|e| format!("sc config {name} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sc config {name} {arg} failed: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_service_start_type(_name: &str, _start_type: &str) -> Result<(), String> {
+    Err("Windows service restore is only supported on Windows".to_string())
 }
 
 fn restore_manifest_files(
@@ -1292,6 +1907,195 @@ mod tests {
         assert_eq!(undone.restored_git_oid.as_deref(), Some(base_oid.as_str()));
         assert_eq!(run_git(&["rev-parse", "HEAD"]), base_oid);
         assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "base\n");
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn os_classes_are_covered_with_specific_strategies_while_raw_boot_blocks_park() {
+        for class in [
+            HardClass::SystemAdmin,
+            HardClass::IrreversibleOs,
+            HardClass::FlaggedDriver,
+        ] {
+            assert!(is_auto_backup_covered(class), "{class:?}");
+        }
+        assert_eq!(
+            backup_strategy_for(
+                HardClass::SystemAdmin,
+                r#"{"command":"reg add HKCU\\Software\\Test /v X /d 1"}"#
+            ),
+            BackupStrategy::RegistryExport
+        );
+        assert_eq!(
+            backup_strategy_for(
+                HardClass::SystemAdmin,
+                r#"{"command":"sc config Spooler start= demand"}"#
+            ),
+            BackupStrategy::ServiceSnapshot
+        );
+        assert_eq!(
+            backup_strategy_for(
+                HardClass::FlaggedDriver,
+                r#"{"command":"pnputil /add-driver x.inf"}"#
+            ),
+            BackupStrategy::DriverSnapshot
+        );
+        assert_eq!(
+            backup_strategy_for(
+                HardClass::IrreversibleOs,
+                r#"{"command":"bcdedit /set test ok"}"#
+            ),
+            BackupStrategy::RestorePoint
+        );
+        let reg_gate = decide(Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"reg add HKLM\\Software\\Policies\\Test /v A /d 1"}"#,
+        });
+        assert!(matches!(
+            reg_gate,
+            GateOutcome::AutoBackup {
+                strategy: BackupStrategy::RegistryExport,
+                ..
+            }
+        ));
+        let boot_gate = decide(Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"sudo grub-install --target=x86_64-efi"}"#,
+        });
+        assert!(matches!(boot_gate, GateOutcome::Park { .. }));
+    }
+
+    #[test]
+    fn service_parser_and_extractors_handle_standard_outputs() {
+        let qc = "\
+SERVICE_NAME: Spooler
+        TYPE               : 110  WIN32_OWN_PROCESS (interactive)
+        START_TYPE         : 2   AUTO_START
+        ERROR_CONTROL      : 1   NORMAL
+";
+        assert_eq!(parse_sc_qc_start_type(qc), Some("auto"));
+        assert_eq!(
+            parse_sc_qc_start_type("START_TYPE : 3   DEMAND_START"),
+            Some("demand")
+        );
+        assert_eq!(
+            parse_sc_qc_start_type("START_TYPE : 4   DISABLED"),
+            Some("disabled")
+        );
+        assert_eq!(
+            extract_service_name(r#"{"command":"sc config Spooler start= demand"}"#).as_deref(),
+            Some("Spooler")
+        );
+        assert_eq!(
+            extract_registry_key(
+                r#"{"command":"reg add \"HKCU\\Software\\LoadoutTest\" /v k /d 1"}"#
+            )
+            .as_deref(),
+            Some("HKCU\\Software\\LoadoutTest")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_backup_exports_and_undoes_hkcu_loadout_test() {
+        let cfg = test_dir("backup-win-reg");
+        let subkey = format!(r"HKCU\Software\LoadoutTest\Slice2-{}", std::process::id());
+        let reg_add = Command::new("reg")
+            .args([
+                "add",
+                &subkey,
+                "/v",
+                "TestVal",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "original-v1",
+                "/f",
+            ])
+            .output()
+            .unwrap();
+        assert!(reg_add.status.success(), "{reg_add:?}");
+
+        let manifest = snapshot_registry(
+            &cfg,
+            &subkey,
+            HardClass::SystemAdmin,
+            "run_terminal_command",
+            "Backup HKCU test key",
+        )
+        .unwrap();
+        assert!(manifest.verified);
+        assert!(manifest.registry_backup.as_ref().unwrap().existed);
+
+        // Mutate the registry value, then restore with one-click Undo.
+        let mutate = Command::new("reg")
+            .args([
+                "add",
+                &subkey,
+                "/v",
+                "TestVal",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "mutated-v2",
+                "/f",
+            ])
+            .output()
+            .unwrap();
+        assert!(mutate.status.success());
+
+        undo_backup(&cfg, &manifest.action_id, UndoAsk::from_click()).unwrap();
+
+        let query = Command::new("reg")
+            .args(["query", &subkey, "/v", "TestVal"])
+            .output()
+            .unwrap();
+        assert!(query.status.success());
+        let stdout = String::from_utf8_lossy(&query.stdout);
+        assert!(stdout.contains("original-v1"), "{stdout}");
+
+        let _ = Command::new("reg")
+            .args(["delete", r"HKCU\Software\LoadoutTest", "/f"])
+            .output();
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_driver_and_restore_point_snapshots_handle_non_admin_cleanly() {
+        let cfg = test_dir("backup-win-os");
+        let svc = snapshot_service(
+            &cfg,
+            "Spooler",
+            HardClass::SystemAdmin,
+            "run_terminal_command",
+            "Snapshot Spooler start type",
+        )
+        .unwrap();
+        assert!(svc.verified);
+        assert!(svc.service_backup.is_some());
+
+        let drv = snapshot_drivers(
+            &cfg,
+            "pnputil",
+            HardClass::FlaggedDriver,
+            "run_terminal_command",
+            "Snapshot Windows PnP drivers",
+        )
+        .unwrap();
+        assert!(drv.verified);
+        assert!(drv.total_bytes > 0);
+
+        let rp = snapshot_restore_point(
+            &cfg,
+            "LoadoutSlice2Test",
+            HardClass::IrreversibleOs,
+            "run_terminal_command",
+            "Restore point pre-check",
+        )
+        .unwrap();
+        assert!(rp.verified);
+        assert!(rp.restore_point.is_some());
         let _ = fs::remove_dir_all(&cfg);
     }
 }

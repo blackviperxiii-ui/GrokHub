@@ -40,7 +40,12 @@ pub fn rows(config_dir: &Path) -> Vec<ActionBackupRow> {
     list_backups(config_dir)
         .into_iter()
         .map(|m| {
-            let target_count = m.entries.len() + usize::from(m.git_backup.is_some());
+            let target_count = m.entries.len()
+                + usize::from(m.git_backup.is_some())
+                + usize::from(m.registry_backup.is_some())
+                + usize::from(m.service_backup.is_some())
+                + usize::from(m.driver_backup.is_some())
+                + usize::from(m.restore_point.is_some());
             ActionBackupRow {
                 action_id: m.action_id,
                 created_ms: m.created_ms,
