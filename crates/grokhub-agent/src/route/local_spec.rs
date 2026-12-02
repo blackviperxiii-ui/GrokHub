@@ -87,7 +87,8 @@ pub fn fits(
     }
     let (on_gpu, in_ram) = autoconfig::launch_need_mb(meta, a);
     let experts_fit = a.n_cpu_moe.is_none() || in_ram <= ram;
-    (experts_fit && on_gpu + own_need_mb(drafter, a) <= gpu).then_some(true)
+    let proj_mb = a.projector.as_ref().map_or(0, |v| v.mb);
+    (experts_fit && on_gpu + own_need_mb(drafter, a) + proj_mb <= gpu).then_some(true)
 }
 
 /// One launch's draft plan.

@@ -379,15 +379,28 @@ pub fn make(
 /// Wait for a child, killing it on `stop` or after `limit`. A failed exit
 /// names the last line it printed.
 fn wait(mut child: Child, limit: Duration, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    // Drain stderr concurrently so verbose engine logs cannot fill the OS pipe
+    // and deadlock `try_wait()`.
+    let stderr_reader = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = e.read_to_string(&mut buf);
+            buf
+        })
+    });
     let end = Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
+            Ok(Some(status)) if status.success() => {
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
                 }
+                return Ok(());
+            }
+            Ok(Some(status)) => {
+                let err = stderr_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 let last = err.lines().rev().find(|l| !l.trim().is_empty());
                 return Err(format!(
                     "The picture engine stopped ({status}){}",
@@ -397,15 +410,28 @@ fn wait(mut child: Child, limit: Duration, stop: &dyn Fn() -> bool) -> Result<()
             Ok(None) if stop() => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
                 return Err("cancelled".into());
             }
             Ok(None) if Instant::now() >= end => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
                 return Err("The picture took too long and was stopped.".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
+                return Err(e.to_string());
+            }
         }
     }
 }
