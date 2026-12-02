@@ -459,7 +459,8 @@ fn project_id_for_workspace(config_dir: &Path, workspace: &Path) -> Option<Strin
 }
 
 fn has_word(low: &str, word: &str) -> bool {
-    low.split(|c: char| !c.is_ascii_alphanumeric())
+    low.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '\\' | '.')))
+        .map(|part| part.trim_matches('.'))
         .any(|part| part == word)
 }
 
@@ -697,8 +698,16 @@ mod tests {
         ));
         assert!(names_board_card("the board card 0.09"));
         assert!(names_board_card("work order 0.09"));
+        assert!(names_board_card("check the board. which card is ready?"));
+        assert!(names_board_card("my board's card"));
         assert!(!names_board_card("fix the typo in README"));
         assert!(!names_board_card("cardboard box"));
+        assert!(!names_board_card(
+            "Work on this workboard card: Tidy up\nRead @file:/tmp/grokhub-shell-board-at-1/private-notes.txt first"
+        ));
+        assert!(!names_board_card("update board_cards.rs for card sorting"));
+        assert!(!names_board_card("edit board.rs and card.rs"));
+        assert!(!names_board_card(r"see @file:C:\board\card.md"));
     }
 
     #[test]
