@@ -1,7 +1,8 @@
 //! Code tab Settings panel: per-project toggles for local-only nonstop coding
-//! and pre-action backups before risky actions.
+//! and thresholds. Risky actions always take a backup first; there is no
+//! setting for it.
 //!
-//! Both toggles are off by default and saved per project in the app config
+//! The toggles are off by default and saved per project in the app config
 //! folder (never inside the user's repo).
 //!
 //! Safety invariants enforced unconditionally:
@@ -9,7 +10,7 @@
 //!   and never force-push.
 //! - Backups are never auto-deleted; exceeding the retention threshold only
 //!   surfaces a warning.
-//! - Hard-class and dangerous commands still ask even when both toggles and
+//! - Hard-class and dangerous commands still ask even when nonstop and
 //!   Allow always are on.
 
 use std::cell::RefCell;
@@ -127,7 +128,7 @@ const PACKAGE_INSTALLERS: &[(&str, &[&str])] = &[
     ("winget", &["install", "uninstall", "upgrade"]),
 ];
 
-/// Per-project Code tab panel settings. Both toggles default to `false`.
+/// Per-project Code tab panel settings. The toggles default to `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PanelSettings {
@@ -138,9 +139,6 @@ pub struct PanelSettings {
     /// Code tab only. When set, Code-tab conversations for this project route
     /// to local models. App-wide local-only is a separate setting.
     pub code_local_only: bool,
-    /// When Allow always is on, back up before risky-looking actions and
-    /// continue without prompting (hard-class and dangerous commands still ask).
-    pub backup_before_risky: bool,
     /// Stop nonstop coding after this many repeated failures of the same step.
     pub max_repeated_failures: u32,
     /// Stop nonstop coding after this many minutes with no real progress.
@@ -154,7 +152,6 @@ impl Default for PanelSettings {
         Self {
             local_only_nonstop: false,
             code_local_only: false,
-            backup_before_risky: false,
             max_repeated_failures: DEFAULT_MAX_REPEATED_FAILURES,
             stall_timeout_mins: DEFAULT_STALL_TIMEOUT_MINS,
             backup_retention_warn: DEFAULT_BACKUP_RETENTION_WARN,
@@ -531,7 +528,7 @@ fn episode_follows_code_session(session: &str, episode: &str) -> bool {
 }
 
 /// Load a project's panel settings. Missing files or projects return defaults
-/// (both toggles off).
+/// (toggles off).
 pub fn load_settings(config_dir: &Path, workspace: &Path) -> PanelSettings {
     let _ = migrate_local_only_scope(config_dir);
     let key = project_key(workspace);
@@ -774,8 +771,8 @@ pub fn retention_warning_for(count: usize, limit: usize) -> Option<String> {
 // ---- AC-7: Hard-class and dangerous commands still ask ----
 
 /// True when `name`/`arguments` is hard-class or a dangerous/unsplittable
-/// shell command that must still prompt even when both Code tab toggles and
-/// Allow always are enabled (AC-7).
+/// shell command that must still prompt even when nonstop and Allow always
+/// are enabled (AC-7).
 pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bool {
     let hard = grokhub_core::host_safety::in_workspace(workspace, || {
         !crate::harness::decide(crate::harness::Step::Tool { name, arguments }).is_allow()
@@ -794,9 +791,9 @@ pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bo
     false
 }
 
-/// Enforcement hook called from [`crate::code_guard::apply`]: when either Code
-/// tab Settings toggle is on for `session`, hard-class and dangerous commands
-/// always ask (never downgraded to `Run` by Allow always or either toggle).
+/// Enforcement hook called from [`crate::code_guard::apply`]: when nonstop is
+/// on for `session`, hard-class and dangerous commands always ask (never
+/// downgraded to `Run` by Allow always or nonstop).
 pub fn enforce_hard_and_dangerous(
     session: &str,
     name: &str,
@@ -810,7 +807,7 @@ pub fn enforce_hard_and_dangerous(
     let Some((_, _, settings)) = session_settings(session) else {
         return base;
     };
-    if !settings.local_only_nonstop && !settings.backup_before_risky {
+    if !settings.local_only_nonstop {
         return base;
     }
     if is_hard_or_dangerous(name, arguments, workspace) {

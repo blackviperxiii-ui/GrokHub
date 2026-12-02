@@ -2731,7 +2731,6 @@ fn run_turn(
                             prepare_code_panel_backup(
                                 input,
                                 call,
-                                always || gate.mode == gate::PermMode::Always,
                                 &mut edited_files_in_turn,
                                 on_event,
                             );
@@ -2779,7 +2778,6 @@ fn run_turn(
                             prepare_code_panel_backup(
                                 input,
                                 call,
-                                always || gate.mode == gate::PermMode::Always,
                                 &mut edited_files_in_turn,
                                 on_event,
                             );
@@ -2836,13 +2834,7 @@ fn run_turn(
                     }
                 }
                 Decision::Run => {
-                    prepare_code_panel_backup(
-                        input,
-                        call,
-                        always || gate.mode == gate::PermMode::Always,
-                        &mut edited_files_in_turn,
-                        on_event,
-                    );
+                    prepare_code_panel_backup(input, call, &mut edited_files_in_turn, on_event);
                     note_tool(
                         input,
                         &mut gate,
@@ -4114,13 +4106,12 @@ fn current_nonstop_where(conversation_id: &str) -> String {
     "active coding step".to_string()
 }
 
-/// Before a tool call executes in a Code tab session, take a backup (AC-5) or
-/// pre-step work-branch checkpoint (AC-3) when the project's Code Settings
-/// toggles call for one.
+/// Before a tool call executes in a Code tab session, back up whenever the call
+/// is a risky-looking action. Nonstop sessions take their work-branch
+/// checkpoint instead, which is the same kind of saved backup.
 fn prepare_code_panel_backup(
     input: &LoopIn<'_>,
     call: &FunctionCall,
-    allow_always: bool,
     edited_files: &mut std::collections::HashSet<String>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
@@ -4141,18 +4132,7 @@ fn prepare_code_panel_backup(
         edited_files,
     ) {
         let label = crate::code_panel::action_label(kind, &call.name, &call.arguments);
-        if settings.backup_before_risky && allow_always {
-            if let Ok(entry) =
-                crate::code_panel::create_backup(&cfg_dir, effective_ws, kind, &label)
-            {
-                on_event(LoopEvent::Thought(format!(
-                    "Saved backup {} before {} ({}).",
-                    entry.id,
-                    kind.label(),
-                    entry.ref_value
-                )));
-            }
-        } else if settings.local_only_nonstop {
+        if settings.local_only_nonstop {
             if let Ok(entry) = crate::code_panel::checkpoint_before_risky_step(
                 &cfg_dir,
                 effective_ws,
@@ -4166,6 +4146,15 @@ fn prepare_code_panel_backup(
                     entry.ref_value
                 )));
             }
+        } else if let Ok(entry) =
+            crate::code_panel::create_backup(&cfg_dir, effective_ws, kind, &label)
+        {
+            on_event(LoopEvent::Thought(format!(
+                "Saved backup {} before {} ({}).",
+                entry.id,
+                kind.label(),
+                entry.ref_value
+            )));
         }
     }
     if matches!(call.name.as_str(), "write" | "search_replace") {
@@ -9644,6 +9633,133 @@ linter (or run the changed file) before you finish: a re-read or git status does
         );
         assert!(outputs[0].1.contains("Pick a folder"), "{}", outputs[0].1);
         crate::perm::clear_conversation(conv);
+    }
+
+    fn git_repo_workspace(tag: &str) -> std::path::PathBuf {
+        let dir = workspace(tag);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "work/feature"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        std::fs::write(dir.join("note.txt"), "edited\n").unwrap();
+        dir
+    }
+
+    fn code_panel_backup_run(
+        tag: &str,
+        legacy_settings: Option<&str>,
+        calls: Vec<FunctionCall>,
+    ) -> (usize, Vec<String>) {
+        let _scope = crate::code_panel::TestSessionScope::enter();
+        let ws = git_repo_workspace(tag);
+        let cfg = std::env::temp_dir().join(format!("gh-loop-cfg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        if let Some(entry) = legacy_settings {
+            let store = format!(
+                r#"{{"entries":[{{"projectKey":{},{entry}}}]}}"#,
+                serde_json::to_string(&crate::code_panel::project_key(&ws)).unwrap()
+            );
+            std::fs::write(cfg.join(crate::code_panel::SETTINGS_FILE), store).unwrap();
+        }
+        let conv = format!("code-panel-backup-{tag}");
+        crate::code_panel::bind_session(&conv, &cfg, Some(&ws));
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _, events) = drive(
+            &script_calls(vec![calls]),
+            &ws,
+            &conv,
+            "do the step",
+            chat(gate::PermMode::Ask, true, false),
+            None,
+            &permits,
+            None,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let count = crate::code_panel::list_backups(&cfg, &ws).backups.len();
+        let thoughts = events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                LoopEvent::Thought(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cfg);
+        (count, thoughts)
+    }
+
+    #[test]
+    fn code_panel_risky_step_backs_up_with_default_settings() {
+        let (count, thoughts) = code_panel_backup_run(
+            "default",
+            None,
+            vec![call(
+                "r1",
+                "run_terminal_command",
+                r#"{"command":"git reset --hard"}"#,
+            )],
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            thoughts
+                .iter()
+                .filter(|t| t.starts_with("Saved backup "))
+                .count(),
+            1,
+            "{thoughts:?}"
+        );
+    }
+
+    #[test]
+    fn code_panel_risky_step_backs_up_when_an_old_settings_file_says_off() {
+        let (count, thoughts) = code_panel_backup_run(
+            "legacy-off",
+            Some(
+                r#""localOnlyNonstop":false,"codeLocalOnly":false,"backupBeforeRisky":false,"maxRepeatedFailures":3,"stallTimeoutMins":15,"backupRetentionWarn":20"#,
+            ),
+            vec![call(
+                "r2",
+                "run_terminal_command",
+                r#"{"command":"git reset --hard"}"#,
+            )],
+        );
+        assert_eq!(count, 1);
+        assert!(
+            thoughts.iter().any(|t| t.starts_with("Saved backup ")),
+            "{thoughts:?}"
+        );
+    }
+
+    #[test]
+    fn code_panel_read_file_takes_no_backup() {
+        let (count, thoughts) = code_panel_backup_run(
+            "read",
+            None,
+            vec![call("r3", "read_file", r#"{"target_file":"note.txt"}"#)],
+        );
+        assert_eq!(count, 0);
+        assert!(
+            !thoughts.iter().any(|t| t.starts_with("Saved backup ")),
+            "{thoughts:?}"
+        );
     }
 
     #[test]
