@@ -118,7 +118,7 @@ fn prune_backups(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
 /// A node the cleanup deletes: from an excluded grant, or a user-model line
 /// that is not a fact about the user and that the user did not say.
 fn should_purge(node: &Node) -> bool {
-    super::is_profile_excluded_source(&node.source)
+    super::is_raw_grant_source(&node.source)
         || (node.node_type.is_user_model() && admit(&node.source, &node.tags, &node.body).is_err())
 }
 

@@ -114,8 +114,14 @@ pub const SCOPE_SOURCE_PREFIX: &str = "scope:";
 /// Settings > Permissions still lists them ("Forget these" retires them)
 /// and on-demand library queries still read `ScopeIndex::recallable`.
 pub fn is_profile_excluded_source(source: &str) -> bool {
-    source.starts_with("scope:apps")
-        || source.starts_with("scope:files:")
+    source.starts_with("scope:apps") || is_raw_grant_source(source)
+}
+
+/// A grant whose lines are never stored as memory: folder files, per-site
+/// browsing and machine state. Installed apps are stored (library queries
+/// read them) but kept off the profile by [`is_profile_excluded_source`].
+pub fn is_raw_grant_source(source: &str) -> bool {
+    source.starts_with("scope:files:")
         || source.starts_with("scope:browser_history:")
         || source.starts_with("scope:system_state")
 }
