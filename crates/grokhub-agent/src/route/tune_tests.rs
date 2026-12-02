@@ -11,6 +11,7 @@ fn snap(n: u32, pass_pct: f64, rework_pct: f64, cost: f64, p50: u64) -> Snap {
     Snap {
         n,
         pass_pct,
+        judged_n: n,
         rework_pct,
         cost_per_step: cost,
         p50_ms: p50,
@@ -636,4 +637,53 @@ fn the_live_table_merges_tuned_orders_and_a_rebuild_cannot_drop_them() {
         "a",
         "the saved table is untouched"
     );
+}
+
+#[test]
+fn unjudged_snapshots_do_not_trigger_pass_drop_or_pricier_promotion() {
+    let judged = Snap::of(&[Step {
+        at: 1,
+        class: "chat:default".into(),
+        model: "m1".into(),
+        pass: Some(true),
+        ..Default::default()
+    }]);
+    let unjudged = Snap::of(&[Step {
+        at: 2,
+        class: "chat:default".into(),
+        model: "m2".into(),
+        pass: None,
+        ..Default::default()
+    }]);
+    assert_eq!(judged.judged_n, 1);
+    assert_eq!(unjudged.judged_n, 0);
+    assert!(!unjudged.quality_fell(&judged));
+
+    let mut cand = Candidate::default();
+    cand.class = "chat:default".into();
+    cand.stage = Stage::Canary;
+    cand.cost_rise_pct = Some(10.0);
+    let mut canary_steps = vec![
+        Step {
+            at: 3,
+            class: "chat:default".into(),
+            model: "m2".into(),
+            pass: None,
+            ..Default::default()
+        };
+        CANARY_MIN_N as usize
+    ];
+    let ev = Evidence {
+        live: judged,
+        canary: Snap::of(&canary_steps),
+        ..Default::default()
+    };
+    let _ = canary_steps.pop();
+    assert!(matches!(
+        judge(&cand, &ev, 0, NOW),
+        Verdict::Reject {
+            rollback: false,
+            ..
+        }
+    ));
 }

@@ -79,6 +79,8 @@ const FAILURES: &[&str] = &[
     "start_failed",
 ];
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 /// Append one event under `config_dir`.
 pub fn log_to(config_dir: &Path, event: &str, detail: Option<&str>, ms: Option<u64>) {
     let detail = detail.map(tidy);
@@ -90,6 +92,7 @@ pub fn log_to(config_dir: &Path, event: &str, detail: Option<&str>, ms: Option<u
         }
         *last = Some(key);
     }
+    let _log = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = path(config_dir);
     if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_BYTES) {
         let _ = std::fs::rename(&file, file.with_extension("jsonl.1"));
@@ -194,6 +197,31 @@ mod tests {
         );
         let text = std::fs::read_to_string(path(&dir)).unwrap();
         assert!(text.lines().all(|l| l.starts_with("{\"ts_ms\":")), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_log_to_writes_valid_jsonl_under_lock() {
+        let dir = crate::harness::test_dir("local-health-concurrent");
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        log_to(&d, &format!("ev-{t}-{i}"), Some("detail"), Some(i));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(path(&dir)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 100);
+        assert!(lines
+            .iter()
+            .all(|l| serde_json::from_str::<Event>(l).is_ok()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

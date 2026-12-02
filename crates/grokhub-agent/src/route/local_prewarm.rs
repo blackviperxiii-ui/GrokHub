@@ -9,7 +9,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ const IO_WAITS: u32 = 30;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static RUN_GEN: AtomicU64 = AtomicU64::new(0);
 /// Files warmed: path, size, when (unix seconds).
 static WARMED: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
 
@@ -74,7 +75,6 @@ pub fn busy() -> bool {
 /// Cancel any active or queued model prewarm (e.g. while gaming).
 pub fn cancel() {
     CANCELLED.store(true, Ordering::SeqCst);
-    BUSY.store(false, Ordering::SeqCst);
 }
 
 /// True when prewarm was cancelled by the gaming guard.
@@ -109,6 +109,7 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
     if files.is_empty() || BUSY.swap(true, Ordering::SeqCst) {
         return false;
     }
+    let run_gen = RUN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     CANCELLED.store(false, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("model-prewarm".into())
@@ -120,10 +121,14 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
                 }
                 warm_one(&f, gaming);
             }
-            BUSY.store(false, Ordering::SeqCst);
+            if RUN_GEN.load(Ordering::SeqCst) == run_gen {
+                BUSY.store(false, Ordering::SeqCst);
+            }
         });
     if spawned.is_err() {
-        BUSY.store(false, Ordering::SeqCst);
+        if RUN_GEN.load(Ordering::SeqCst) == run_gen {
+            BUSY.store(false, Ordering::SeqCst);
+        }
         return false;
     }
     true
@@ -317,5 +322,17 @@ mod tests {
             due(&warmed, Path::new("/m/b.gguf"), 100, 1_001),
             "never warmed"
         );
+    }
+
+    #[test]
+    fn cancel_marks_cancelled_without_clearing_busy_worker() {
+        let _one = RUN_GEN.fetch_add(1, Ordering::SeqCst);
+        BUSY.store(true, Ordering::SeqCst);
+        CANCELLED.store(false, Ordering::SeqCst);
+        cancel();
+        assert!(cancelled());
+        assert!(busy(), "cancel must let the running worker clear BUSY");
+        BUSY.store(false, Ordering::SeqCst);
+        CANCELLED.store(false, Ordering::SeqCst);
     }
 }

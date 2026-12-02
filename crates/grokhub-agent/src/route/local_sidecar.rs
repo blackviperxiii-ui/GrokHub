@@ -2055,6 +2055,7 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
         }
         Relaunch::Warm => {
             local_gov::clear_restart();
+            let sees_pictures = side.sees_pictures();
             let paths = SidecarPaths {
                 binary: side.binary.clone(),
                 model: side.model.clone(),
@@ -2064,6 +2065,7 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
                 side.port,
                 (side.stand_in, side.refused.clone()),
                 side.idle_unload_secs,
+                sees_pictures,
             );
         }
         Relaunch::Cold if in_flight() == 0 => {
@@ -2090,15 +2092,20 @@ fn relaunch_warm(
         super::local_swap::Refusals,
     ),
     idle: u64,
+    sees_pictures: bool,
 ) {
     if RELAUNCHING.swap(true, Ordering::SeqCst) {
         return;
     }
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
-        let started =
-            autoconfig::launch_with(&paths.binary, &paths.model, Some(autoconfig::replan_free()))
-                .and_then(|planned| start_planned(&paths, planned));
+        let free = Some(autoconfig::replan_free());
+        let planned = if sees_pictures {
+            autoconfig::vision_launch_with(&paths.binary, &paths.model, free)
+        } else {
+            autoconfig::launch_with(&paths.binary, &paths.model, free)
+        };
+        let started = planned.and_then(|planned| start_planned(&paths, planned));
         let mut slot = global_slot().lock().expect("sidecar global");
         match started {
             Ok(mut new) => {
