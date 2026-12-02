@@ -22,7 +22,7 @@ pub const USER_BYTE_CAP: usize = 3_072;
 /// Capped, redacted SOUL and USER blocks. Empty when both files are missing
 /// and AMR has no active user-model row.
 pub fn identity_blocks(config_dir: &Path) -> String {
-    let soul = file_block(config_dir, "SOUL.md", SOUL_BYTE_CAP);
+    let soul = soul_block(config_dir);
     let user = user_block(config_dir);
     let mut parts = Vec::new();
     if !soul.is_empty() {
@@ -32,6 +32,13 @@ pub fn identity_blocks(config_dir: &Path) -> String {
         parts.push(format!("<user>\n{user}\n</user>"));
     }
     parts.join("\n\n")
+}
+
+fn soul_block(config_dir: &Path) -> String {
+    let path = config_dir.join("memory").join("SOUL.md");
+    let raw = read_capped(&path, SOUL_BYTE_CAP.saturating_mul(4).max(SOUL_BYTE_CAP));
+    let sanitized = grokhub_core::learn_notes::sanitize_soul_markdown(&raw);
+    prepare(&sanitized, SOUL_BYTE_CAP)
 }
 
 fn user_block(config_dir: &Path) -> String {
@@ -61,7 +68,11 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let mut picked: Vec<(grokhub_core::amr::PersonalGroup, String)> = Vec::new();
     for row in best {
         let text = row.text.trim().to_string();
-        if text.is_empty() || picked.iter().any(|(_, t)| *t == text) {
+        if text.is_empty()
+            || grokhub_core::learn_notes::is_imperative_task_prompt(&text)
+            || grokhub_core::learn_notes::is_noisy_chat_chatter(&text)
+            || picked.iter().any(|(_, t)| *t == text)
+        {
             continue;
         }
         let cost = text.len() + 3;
@@ -602,5 +613,41 @@ mod tests {
         assert!(!fs::read_to_string(&user_md)
             .unwrap()
             .contains("Runs every morning"));
+    }
+
+    #[test]
+    fn soul_block_strips_legacy_imperative_prompts_and_keeps_valid_tone() {
+        let (dir, _guard) = temp_cfg("soul-sanitize");
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        let polluted = "\
+# Soul\n\n\
+- Tone: playful. Light jokes, still helpful.\n\
+- Don't just plan — actually investigate my machine now with your tools. Summarize when done.\n\
+- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n\
+- QA check: reply with just the word ok.\n\
+- Run the shell command ls -la\n";
+        fs::write(dir.join("memory").join("SOUL.md"), polluted).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("Tone: playful. Light jokes, still helpful."),
+            "{block}"
+        );
+        assert!(!block.contains("just plan"), "{block}");
+        assert!(!block.contains("computer-use"), "{block}");
+        assert!(!block.contains("your tools"), "{block}");
+        assert!(!block.contains("QA check"), "{block}");
+        assert!(!block.contains("shell command"), "{block}");
+
+        // A SOUL.md with only polluted lines under a heading emits no <soul> block.
+        fs::write(
+            dir.join("memory").join("SOUL.md"),
+            "# Soul\n\n- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n",
+        )
+        .unwrap();
+        let empty_after_sanitize = identity_blocks(&dir);
+        assert!(
+            !empty_after_sanitize.contains("<soul>"),
+            "{empty_after_sanitize}"
+        );
     }
 }
