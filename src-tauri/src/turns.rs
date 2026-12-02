@@ -280,7 +280,7 @@ pub fn pick_mode(state: &ShellState, conversation_id: &str, text: &str) -> agent
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnReadView {
-    /// "side", "steer", "queue" or "stop".
+    /// "side", "steer" or "stop".
     pub route: &'static str,
     /// The words to act on, with a typed `/btw` or `btw` lead taken off.
     pub text: String,
@@ -289,8 +289,8 @@ pub struct TurnReadView {
 }
 
 /// Reads a message typed while `conversation_id`'s reply runs. Pure and
-/// instant: no model call. When that reply answers casual talk, every
-/// message waits as its own turn (see [`TurnCx::casual`]).
+/// instant: no model call. Nothing waits behind the reply: a new job steers
+/// in too, and in casual talk every message does (see [`TurnCx::casual`]).
 pub fn read_running(state: &ShellState, conversation_id: &str, text: &str) -> TurnReadView {
     let casual = state.turn_reads.casual_running(conversation_id);
     let cx = TurnCx {
@@ -299,11 +299,11 @@ pub fn read_running(state: &ShellState, conversation_id: &str, text: &str) -> Tu
         casual,
     };
     let read = intent::read_turn_learned(&state.config_dir, text, &cx);
-    // Chat and Plan only fit an idle chat; while running, a new job waits.
+    // Chat and Plan only fit an idle chat; while running, a new job steers in.
     let route = if read.route.fits(true) {
         read.route
     } else {
-        TurnRoute::Queue
+        TurnRoute::Steer
     };
     TurnReadView {
         route: route.id(),

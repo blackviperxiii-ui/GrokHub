@@ -5309,6 +5309,18 @@ mod tests {
         steer: &SteerQueue,
         halt: &dyn HaltCheck,
     ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        run_prompt(client, dir, max_turns, cancel, steer, halt, "read the note")
+    }
+
+    fn run_prompt(
+        client: &dyn ModelClient,
+        dir: &std::path::Path,
+        max_turns: u32,
+        cancel: &CancelToken,
+        steer: &SteerQueue,
+        halt: &dyn HaltCheck,
+        prompt: &str,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
         let input = LoopIn {
             client,
             workspace: dir,
@@ -5336,7 +5348,7 @@ mod tests {
         let mut history = Vec::new();
         let mut events = Vec::new();
         crate::perm::clear_conversation("conv");
-        let out = run_loop(&input, &mut history, "read the note", None, &mut |ev| {
+        let out = run_loop(&input, &mut history, prompt, None, &mut |ev| {
             events.push(ev)
         });
         (out, history, events)
@@ -11536,6 +11548,174 @@ linter (or run the changed file) before you finish: a re-read or git status does
             format!("msg-{}", MAX_STEER_QUEUE + 2)
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plays its turns in order and, while the first one streams, the person
+    /// types `note` into the running reply. A turn whose text is `None`
+    /// answers from what it was sent: `with` when the note reached it.
+    struct TypedMidTurn {
+        turns: Mutex<Vec<(Vec<FunctionCall>, Option<String>)>>,
+        seen: Mutex<Vec<Vec<InputItem>>>,
+        steer: SteerQueue,
+        note: &'static str,
+        with: &'static str,
+        without: &'static str,
+    }
+
+    impl ModelClient for TypedMidTurn {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let first = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.input.clone());
+                seen.len() == 1
+            };
+            if first {
+                assert!(self.steer.try_push(self.note));
+            }
+            let (calls, text) = {
+                let mut turns = self.turns.lock().unwrap();
+                if turns.is_empty() {
+                    (Vec::new(), None)
+                } else {
+                    turns.remove(0)
+                }
+            };
+            let text = text.unwrap_or_else(|| {
+                let sent = format!("{:?}", req.input);
+                if sent.contains(self.note) {
+                    self.with
+                } else {
+                    self.without
+                }
+                .to_string()
+            });
+            if !text.is_empty() {
+                sink(StreamEvent::TextDelta(text.clone()));
+            }
+            Ok(crate::TurnOutput {
+                text,
+                calls,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn typed_mid_turn(
+        turns: Vec<(Vec<FunctionCall>, Option<String>)>,
+        steer: &SteerQueue,
+        note: &'static str,
+    ) -> TypedMidTurn {
+        TypedMidTurn {
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+            steer: steer.clone(),
+            note,
+            with: "src-tauri/src/main.rs, src-tauri/src/lib.rs",
+            without: "src/main.rs",
+        }
+    }
+
+    /// AC-1: a message typed mid-turn lands after the running tool's output
+    /// and before the next tool call, in the same reply.
+    #[test]
+    fn a_mid_turn_message_lands_between_the_tool_output_and_the_next_call() {
+        let dir = workspace("steer-step-order");
+        std::fs::write(dir.join("note.txt"), "tool-out-alpha").unwrap();
+        let steer = SteerQueue::new();
+        let client = typed_mid_turn(
+            vec![
+                (
+                    vec![call(
+                        "tool-call-alpha",
+                        "read_file",
+                        r#"{"target_file":"note.txt"}"#,
+                    )],
+                    Some(String::new()),
+                ),
+                (
+                    vec![call(
+                        "tool-call-beta",
+                        "read_file",
+                        r#"{"target_file":"note.txt"}"#,
+                    )],
+                    Some(String::new()),
+                ),
+                (Vec::new(), Some("formatted with rustfmt".into())),
+            ],
+            &steer,
+            "use rustfmt instead",
+        );
+        let (out, history, _events) =
+            run_with(&client, &dir, 6, &CancelToken::new(), &steer, &NeverHalt);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(steer.is_empty());
+        let at = |want: &dyn Fn(&InputItem) -> bool| {
+            history
+                .iter()
+                .position(want)
+                .unwrap_or_else(|| panic!("{history:?}"))
+        };
+        let alpha_out = at(&|i| {
+            matches!(i, InputItem::FunctionCallOutput { call_id, output }
+                if call_id == "tool-call-alpha" && output.contains("tool-out-alpha"))
+        });
+        let typed = at(&|i| {
+            matches!(i, InputItem::Message { role, .. } if role == "user")
+                && crate::compact::message_text(i).contains("use rustfmt instead")
+        });
+        let beta = at(
+            &|i| matches!(i, InputItem::FunctionCall { call_id, .. } if call_id == "tool-call-beta"),
+        );
+        assert!(alpha_out < typed, "{history:?}");
+        assert!(typed < beta, "{history:?}");
+        assert_eq!(client.seen.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-3: the narrowing typed mid-turn reaches the very next model call,
+    /// and the reply it ends with follows it.
+    #[test]
+    fn a_narrowing_typed_mid_turn_shapes_the_same_reply() {
+        let dir = workspace("steer-narrow");
+        let steer = SteerQueue::new();
+        let client = typed_mid_turn(
+            vec![
+                (
+                    vec![call("ls", "list_dir", r#"{"path":"."}"#)],
+                    Some(String::new()),
+                ),
+                (Vec::new(), None),
+            ],
+            &steer,
+            "only list files under src-tauri",
+        );
+        let (out, history, _events) = run_prompt(
+            &client,
+            &dir,
+            4,
+            &CancelToken::new(),
+            &steer,
+            &NeverHalt,
+            "list the rust files",
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(!format!("{:?}", seen[0]).contains("only list files under src-tauri"));
+        assert!(format!("{:?}", seen[1]).contains("only list files under src-tauri"));
+        let last = history
+            .iter()
+            .rev()
+            .find(|i| matches!(i, InputItem::Message { role, .. } if role == "assistant"))
+            .map(crate::compact::message_text)
+            .unwrap_or_else(|| panic!("{history:?}"));
+        assert_eq!(last, "src-tauri/src/main.rs, src-tauri/src/lib.rs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
