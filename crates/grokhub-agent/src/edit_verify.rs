@@ -514,7 +514,23 @@ fn has_ruff_config(workspace: &Path) -> bool {
     })
 }
 
+/// Quote a path for the active platform shell (`powershell` on Windows, POSIX `bash` elsewhere).
+#[cfg(windows)]
+fn shell_single_arg(path: &str) -> String {
+    if path.is_empty() {
+        return "''".to_string();
+    }
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'))
+    {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "''"))
+}
+
 /// Quote a path for a POSIX-ish shell so spaces and special characters stay one arg.
+#[cfg(not(windows))]
 fn shell_single_arg(path: &str) -> String {
     if path.is_empty() {
         return "''".to_string();
@@ -982,5 +998,16 @@ mod tests {
         st.reset_attempts_for_escalation();
         assert_eq!(st.attempts(), 0);
         assert!(st.needs_verify());
+    }
+
+    #[test]
+    fn shell_single_arg_escapes_quotes_for_platform() {
+        assert_eq!(shell_single_arg(""), "''");
+        assert_eq!(shell_single_arg("src/lib.rs"), "src/lib.rs");
+        let quoted = shell_single_arg("src/it's file.ts");
+        #[cfg(windows)]
+        assert_eq!(quoted, "'src/it''s file.ts'");
+        #[cfg(not(windows))]
+        assert_eq!(quoted, "'src/it'\\''s file.ts'");
     }
 }

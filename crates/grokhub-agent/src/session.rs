@@ -928,6 +928,15 @@ pub fn reaction_rows(info: &SessionInfo) -> Vec<ReactionRow> {
     rows
 }
 
+/// Whether `emoji` was ever added to `message_id` in this chat, even if it
+/// was taken back or a compaction came after.
+pub fn reacted_before(info: &SessionInfo, message_id: &str, emoji: &str) -> bool {
+    info.records.iter().any(|record| {
+        matches!(record, Record::Reaction { entry, removed: false }
+            if entry.message_id == message_id && entry.emoji == emoji)
+    })
+}
+
 /// Reply-to links persisted on a session keyed by message id.
 pub fn reply_links(info: &SessionInfo) -> BTreeMap<String, ReplyRef> {
     let mut out = BTreeMap::new();

@@ -65,7 +65,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };
-    if let Some(why) = super::person_only_file(&grokhub_core::paths::config_dir(), &path) {
+    if let Some(why) = super::person_only_file(&crate::perm::config_dir(), &path) {
         return ToolOutput::err(why);
     }
     let redacted = crate::memory::redact_model_text(&path, &replacement);

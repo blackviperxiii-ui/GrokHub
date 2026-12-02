@@ -366,7 +366,8 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
 /// assistant messages carry producing `model` and `route` when known, and the
 /// learner's task type and arm when it saw the turn. Every entry carries the
 /// emoji's rating, and the message's vote nudges the router's score for that
-/// arm. Nothing here leaves the machine.
+/// arm. A reaction on an answer also teaches tone from the answer's shape
+/// tags. Nothing here leaves the machine.
 pub fn toggle_reaction(
     config_dir: &Path,
     id: &str,
@@ -383,8 +384,13 @@ pub fn toggle_reaction(
         .get(message_id)
         .is_some_and(|list| list.iter().any(|entry| entry.emoji == emoji));
     let rating = grokhub_core::chat_meta::sentiment_of(emoji).1;
-    let entry = signal_entry(&info, message_id, emoji, rating);
+    let answer = answer_text(&info, message_id);
+    let entry = signal_entry(&info, message_id, emoji, rating, answer.is_some());
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone =
+        grokhub_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
     let updated = grokhub_agent::route::reactions::record(config_dir, &info, entry, already)?;
+    grokhub_core::learn::hub::note_all(tone);
     let mut list = grokhub_agent::active_reactions(&updated)
         .remove(message_id)
         .unwrap_or_default();
@@ -395,8 +401,9 @@ pub fn toggle_reaction(
 const NOT_A_REACTION: &str = "That isn't a reaction.";
 
 /// A quoted reply to an answer: its words' praise or correction is that
-/// answer's vote at half an emoji's weight. Other replies, and a chat with
-/// no file yet, record nothing. Nothing here leaves the machine.
+/// answer's vote at half an emoji's weight, and teaches tone the same way.
+/// Other replies, and a chat with no file yet, record nothing. Nothing here
+/// leaves the machine.
 pub fn note_quoted_reply(
     config_dir: &Path,
     id: &str,
@@ -416,13 +423,27 @@ pub fn note_quoted_reply(
     let Ok(info) = grokhub_agent::load_session(id) else {
         return;
     };
+    let answer = answer_text(&info, &reply.id);
     let entry = signal_entry(
         &info,
         &reply.id,
         grokhub_core::chat_meta::REPLY_SIGNAL,
         rating,
+        answer.is_some(),
     );
-    let _ = grokhub_agent::route::reactions::record(config_dir, &info, entry, false);
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone = grokhub_agent::route::reactions::tone_signals(&info, &entry, false, tags.as_deref());
+    if grokhub_agent::route::reactions::record(config_dir, &info, entry, false).is_ok() {
+        grokhub_core::learn::hub::note_all(tone);
+    }
+}
+
+/// `message_id`'s text when it is an answer in chat `info`.
+fn answer_text(info: &grokhub_agent::SessionInfo, message_id: &str) -> Option<String> {
+    lines(info)
+        .into_iter()
+        .find(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant)
+        .map(|l| l.text)
 }
 
 /// A signal on `message_id` now: the producing model, route, task type and
@@ -432,16 +453,12 @@ fn signal_entry(
     message_id: &str,
     emoji: &str,
     rating: i8,
+    is_answer: bool,
 ) -> grokhub_core::chat_meta::ReactionEntry {
     let origin = grokhub_agent::turn_routes(info).remove(message_id);
     let model = match &origin {
         Some(o) => Some(o.model.clone()),
-        None => {
-            let is_assistant = lines(info)
-                .into_iter()
-                .any(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant);
-            (is_assistant && !info.model.is_empty()).then(|| info.model.clone())
-        }
+        None => (is_answer && !info.model.is_empty()).then(|| info.model.clone()),
     };
     grokhub_core::chat_meta::ReactionEntry {
         message_id: message_id.to_string(),

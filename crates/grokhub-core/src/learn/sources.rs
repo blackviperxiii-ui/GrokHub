@@ -21,6 +21,37 @@ fn push(out: &mut Vec<Signal>, at_ms: u64, kind: Kind, area: &str, id: &str) {
     }
 }
 
+/// A chat reaction or a quoted reply on an answer, as tone signals for the
+/// answer's shape tags ([`crate::chat_meta::tone_features`]): praise likes
+/// each tag (`tone:short`), a thumbs-down dislikes it, a laugh likes
+/// `tone:fun` and a puzzled face corrects `tone:clarity`. A strong signal
+/// (`strength`, its rating's size times its source's weight, 2 or more)
+/// counts twice. The tags are ids the app made, so no word of the answer
+/// reaches the engine. Tone beliefs never switch the personality preset.
+pub fn reaction(
+    tags: &[&str],
+    sentiment: crate::chat_meta::Sentiment,
+    strength: f64,
+    at_ms: u64,
+) -> Vec<Signal> {
+    use crate::chat_meta::Sentiment;
+    let (kind, ids): (Kind, &[&str]) = match sentiment {
+        Sentiment::Positive => (Kind::Liked, tags),
+        Sentiment::Negative => (Kind::Disliked, tags),
+        Sentiment::Fun => (Kind::Liked, &["fun"]),
+        Sentiment::Unclear => (Kind::Corrected, &["clarity"]),
+        Sentiment::Neutral => return Vec::new(),
+    };
+    let times = if strength >= 2.0 { 2 } else { 1 };
+    let mut out = Vec::new();
+    for id in ids {
+        for _ in 0..times {
+            push(&mut out, at_ms, kind, "tone", id);
+        }
+    }
+    out
+}
+
 /// A Pulse card reaction, one signal per card trait (`trait:topic/3f9c…`).
 /// The trait's words are hashed: a writer's tag can carry words from the
 /// web, so only its kind stays readable. Dismiss is never recorded.
