@@ -10,7 +10,7 @@ import {
 } from "./transport";
 
 /** How chat handles tools that change things (the cabin's permission mode). */
-export type Approvals = "ask" | "auto" | "always";
+export type Approvals = "auto" | "always";
 
 export interface SignedIn {
   name: string | null;
@@ -213,7 +213,7 @@ export type ChatEvent =
   | {
       kind: "elicit";
       id: string;
-      /** "Plan" for a plan to approve, "Question" for the agent's question, or the connector. */
+      /** "Question" for the agent's question, or the connector. */
       server: string;
       message: string;
       mode: "form" | "url";
@@ -845,14 +845,6 @@ export function answerElicit(
     field,
     value,
   });
-}
-
-export function answerPermission(
-  conversationId: string,
-  callId: string,
-  answer: Answer,
-): Promise<void> {
-  return invoke<void>("answer_permission", { conversationId, callId, answer });
 }
 
 /** Helper questions this chat still waits on, for when it opens. */

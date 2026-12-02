@@ -602,7 +602,7 @@ reached that id. So a turn's text is on screen before `send_chat` returns,
 even if the stream dropped during the turn.
 
 The desktop answers only the web app's commands: chat (`send_chat`,
-`answer_permission`, `cancel_chat`, `close_chat`), `get_settings`,
+`cancel_chat`, `close_chat`), `get_settings`,
 automations, memory, connectors and Pulse (`get_pulse`, `pulse_act`,
 `pulse_discuss`, `pulse_why`, `get_feed_prompt`, `save_feed_prompt`,
 `pulse_image`) and Nyx's picture (`nyx_look`, gated by the desktop's

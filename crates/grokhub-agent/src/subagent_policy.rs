@@ -695,7 +695,7 @@ mod tests {
             };
             drop(admit(&explore).expect("within the lead turn's ten"));
         }
-        crate::lead::plan_approved(session);
+        crate::lead::plan_recorded(session);
         assert_eq!(
             admit(&Ask {
                 session,

@@ -12,7 +12,6 @@ src-tauri/src/lib.rs:allow_routine # todo(io-batch-2): routine permission write
 src-tauri/src/lib.rs:answer_elicit # in-memory: delivers reply over oneshot channel
 src-tauri/src/lib.rs:answer_heavy_skill_confirm # in-memory: delivers confirmation to waiting run
 src-tauri/src/lib.rs:answer_inbox # in-memory: resolves inbox prompt channel
-src-tauri/src/lib.rs:answer_permission # in-memory: delivers approval decision to waiting run
 src-tauri/src/lib.rs:apply_memory_raw_tidy # todo(io-batch-2): memory raw tidy file write
 src-tauri/src/lib.rs:apply_routine_fix # todo(io-batch-2): routine fix file write
 src-tauri/src/lib.rs:approve_channel_code # todo(io-batch-2): channel pairing file write

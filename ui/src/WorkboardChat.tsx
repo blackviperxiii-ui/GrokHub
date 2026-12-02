@@ -1,12 +1,10 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
-  answerPermission,
   cancelChat,
   loadChat,
   onChatEvent,
   sendChat,
   workboardSay,
-  type Answer,
   type BoardCard,
   type BoardPage,
   type TranscriptLine,
@@ -30,9 +28,8 @@ export function chatHint(linked: boolean, done: boolean): string {
 
 /**
  * A card's own chat: its newest lines, the reply as it streams, Say (Send, or
- * Work on it for a card with no chat yet) and Stop while its turn runs. An
- * ask for your OK shows here with Allow and Deny. Enter sends; Shift+Enter is
- * a new line.
+ * Work on it for a card with no chat yet) and Stop while its turn runs. Nothing
+ * here waits for your OK. Enter sends; Shift+Enter is a new line.
  */
 export function CardChat({
   card,
@@ -53,7 +50,6 @@ export function CardChat({
   const [draft, setDraft] = useState("");
   /** What you just said, until the saved chat has it. */
   const [said, setSaid] = useState<string | null>(null);
-  const [ask, setAsk] = useState<{ id: string; title: string } | null>(null);
   const [reload, setReload] = useState(0);
   const running = sending || card.running;
 
@@ -92,14 +88,11 @@ export function CardChat({
         fold.text = fold.text.slice(0, fold.mark);
         fold.afterTool = false;
         setLive(fold.text);
-      } else if (event.kind === "permission") setAsk({ id: event.id, title: event.title });
-      else if (event.kind === "answered") setAsk((a) => (a?.id === event.id ? null : a));
-      else if (event.kind === "done" || event.kind === "error") {
+      } else if (event.kind === "done" || event.kind === "error") {
         fold.text = "";
         fold.mark = 0;
         fold.afterTool = false;
         setLive("");
-        setAsk(null);
         setReload((n) => n + 1);
       }
     }).then((off) => {
@@ -142,16 +135,6 @@ export function CardChat({
     }
   }
 
-  async function answer(how: Answer) {
-    if (!chat || !ask) return;
-    try {
-      await answerPermission(chat, ask.id, how);
-      setAsk(null);
-    } catch (err) {
-      onError(err);
-    }
-  }
-
   return (
     <section className="work-chat" aria-label="Card chat">
       {(lines.length > 0 || said || live) && (
@@ -165,20 +148,7 @@ export function CardChat({
           {live && <li className="work-chat-line assistant">{live}</li>}
         </ol>
       )}
-      {running && !live && !ask && <p className="card-status">Working…</p>}
-      {ask && (
-        <div className="work-chat-ask" role="group" aria-label="Needs your OK">
-          <p>Needs your OK: {ask.title}</p>
-          <div className="card-buttons">
-            <button type="button" onClick={() => void answer("allow")}>
-              Allow
-            </button>
-            <button type="button" className="quiet" onClick={() => void answer("deny")}>
-              Deny
-            </button>
-          </div>
-        </div>
-      )}
+      {running && !live && <p className="card-status">Working…</p>}
       <form className="work-chat-say" onSubmit={(e) => void say(e)}>
         <textarea
           aria-label="Message the card's agent"
