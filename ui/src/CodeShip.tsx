@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   codeActivity,
   codeNewBranch,
@@ -64,6 +64,7 @@ export function CodeShip({
   const [output, setOutput] = useState("");
   const [activity, setActivity] = useState<CodeActivityEntry[]>([]);
   const cancel = useCardFocus<HTMLButtonElement>(confirming);
+  const planningRef = useRef(false);
   const session = forSession(conversationId);
 
   const show = useCallback((nextPush: CodeShipPlan, nextPr: CodeShipPlan, log: CodeActivityEntry[]) => {
@@ -91,20 +92,31 @@ export function CodeShip({
   // Runs each time the tab shows, so a card left open for another branch's command goes too,
   // and when something else on the tab (a deploy) added to the activity list.
   useEffect(() => {
+    let live = true;
     Promise.all([
       codeShipPlan("push", ...forSession(conversationId)),
       codeShipPlan("pr", ...forSession(conversationId)),
       codeActivity(...forSession(conversationId)),
     ]).then(
-      ([nextPush, nextPr, log]) => show(nextPush, nextPr, log),
-      (err) => setNote(String(err)),
+      ([nextPush, nextPr, log]) => {
+        if (live) show(nextPush, nextPr, log);
+      },
+      (err) => {
+        if (live) setNote(String(err));
+      },
     );
+    return () => {
+      live = false;
+    };
   }, [show, refreshKey, conversationId]);
 
   async function start(action: CodeShipAction) {
-    if (busy) return;
+    if (busy || planningRef.current) return;
+    planningRef.current = true;
+    setBusy(true);
     setNote(null);
     setOutput("");
+    let handoff = false;
     try {
       const plans = await refresh();
       const plan = action === "push" ? plans.push : plans.pr;
@@ -117,9 +129,14 @@ export function CodeShip({
         setConfirming(plan);
         return;
       }
+      handoff = true;
+      planningRef.current = false;
       await run(action);
     } catch (err) {
       setNote(String(err));
+    } finally {
+      planningRef.current = false;
+      if (!handoff) setBusy(false);
     }
   }
 

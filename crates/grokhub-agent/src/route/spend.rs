@@ -261,8 +261,10 @@ mod tests {
             CostClass::Unknown,
             CostClass::AutonomousPremium,
         ] {
-            let mut with_grant = Spend::default();
-            with_grant.grants = vec![c.as_str().into(), "premium:grok-heavy".into()];
+            let with_grant = Spend {
+                grants: vec![c.as_str().into(), "premium:grok-heavy".into()],
+                ..Spend::default()
+            };
             assert!(!allowed(c, c.as_str(), &with_grant), "{c:?}");
         }
     }

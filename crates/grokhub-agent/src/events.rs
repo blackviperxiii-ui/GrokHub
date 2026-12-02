@@ -265,6 +265,8 @@ impl NativeEngine {
             background,
             anchor: anchor.as_deref(),
         };
+        // "keep going" after a stall: the earlier real ask this turn picks back up.
+        let go_on = crate::brain::carried_ask(&input);
         let mut ask = |t: &str| -> Result<String, String> {
             let call = crate::route::ModelCall::xai(
                 &self.model,
@@ -328,6 +330,7 @@ impl NativeEngine {
                 mood: &brief.mood,
                 background,
                 hour: None,
+                carried: go_on,
             },
         );
         // An unclear ask (no rule, no sure local sort, no model) is only a
@@ -1142,6 +1145,7 @@ impl NativeEngine {
 fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -> Option<AcpEvent> {
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
+        LoopEvent::DraftDropped => AcpEvent::DraftDropped,
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
             id,
@@ -1501,13 +1505,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let _guard = crate::perm::ConfigGuard::set(&dir);
+        let cid = format!("eng-acp-{}", std::process::id());
         let mut engine = NativeEngine::new(EngineParts {
             client: Arc::new(Speak),
             workspace: dir.clone(),
             model: "grok-4.7".into(),
             effort: None,
             system: "sys".into(),
-            conversation_id: "c".into(),
+            conversation_id: cid.clone(),
             auth_kind: AuthKind::OAuth,
             max_turns: 2,
             cancel: CancelToken::new(),
@@ -1528,7 +1533,7 @@ mod tests {
         assert!(events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Text(t) if t == "hello")));
-        let saved = crate::session::shown_pairs(&crate::session::load_session("c").unwrap());
+        let saved = crate::session::shown_pairs(&crate::session::load_session(&cid).unwrap());
         let said = |role: &str, text: &str| (role.to_string(), text.to_string());
         assert_eq!(
             saved,
@@ -1552,7 +1557,7 @@ mod tests {
         assert!(!events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Permission(_))));
-        let loaded = crate::session::load_session("c").expect("turn is on disk");
+        let loaded = crate::session::load_session(&cid).expect("turn is on disk");
         let resumed = loaded.input();
         assert!(
             resumed.iter().any(|item| matches!(
@@ -1567,7 +1572,7 @@ mod tests {
             "{resumed:?}"
         );
         assert_eq!(loaded.usage.cost_in_usd_ticks, 9);
-        assert_eq!(crate::session::resume_input("c").unwrap(), resumed);
+        assert_eq!(crate::session::resume_input(&cid).unwrap(), resumed);
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

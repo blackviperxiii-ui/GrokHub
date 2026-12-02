@@ -958,6 +958,52 @@ fn echo_spans(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// The reply the host shows, with a failed attempt cut back to the length
+/// before that attempt. Text before a tool stays: the next text after a tool
+/// starts a new attempt, and a drop removes only that attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplyAccum {
+    reply: String,
+    /// Length kept when the current attempt is dropped.
+    mark: usize,
+    /// A tool was seen; the next text starts a new attempt.
+    after_tool: bool,
+}
+
+impl ReplyAccum {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.reply
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        if self.after_tool {
+            self.mark = self.reply.len();
+            self.after_tool = false;
+        }
+        self.reply.push_str(text);
+    }
+
+    pub fn saw_tool(&mut self) {
+        self.after_tool = true;
+    }
+
+    pub fn drop_draft(&mut self) {
+        self.reply.truncate(self.mark);
+        self.after_tool = false;
+    }
+
+    /// Swap the whole reply (a heavy-skill replacement) and treat it as kept.
+    pub fn replace(&mut self, text: impl Into<String>) {
+        self.reply = text.into();
+        self.mark = self.reply.len();
+        self.after_tool = false;
+    }
+}
+
 /// A reply that is the same sentence twice (`Hey there.Hey there.`) keeps one.
 pub fn collapse_exact_repeat(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
