@@ -1094,6 +1094,7 @@ mod tests {
         let h = home("learn");
         assert_eq!(text(go(&h, "/learn")), "Reflect: nothing new");
         assert_eq!(text(go(&h, "/learn reflect")), "Reflect: nothing new");
+        assert_eq!(text(go(&h, "/reflect")), "Reflect: nothing new");
     }
 
     #[test]
