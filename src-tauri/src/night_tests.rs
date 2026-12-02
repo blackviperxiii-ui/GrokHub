@@ -527,12 +527,12 @@ fn files_holding(root: &Path, needle: &str) -> Vec<String> {
     found
 }
 
-/// The morning card counts the line the model pass proposed and quotes
-/// none of it, so the proposal's words live only in its node, and
-/// Personal's Wipe leaves no byte of them in the config folder, the
-/// card included: Wipe takes the memory dream's cards off Pulse.
+/// The model pass's insight is a guess under the calibrated bar, so it is
+/// not written: the morning card says "Proposed nothing" and quotes nothing,
+/// no file in the config folder holds the insight's words, and Personal's
+/// Wipe takes the memory dream's card off Pulse.
 #[test]
-fn the_model_dreams_card_quotes_no_proposal_and_wipe_takes_it_off() {
+fn the_model_dreams_under_bar_guess_writes_nothing_and_wipe_takes_the_card_off() {
     let d = temp_dir("model-wipe");
     app_json(&d, "{\"memory_backend\":\"amr\",\"dream_model\":true}\n");
     let store = repeat_notes(&d);
@@ -564,26 +564,19 @@ fn the_model_dreams_card_quotes_no_proposal_and_wipe_takes_it_off() {
         cards(&d),
         [(
             "Memory dream".to_string(),
-            Some("Proposed 1. no lesson applied. reflect_min_confidence 0.70".to_string())
+            Some("Proposed nothing. no lesson applied. reflect_min_confidence 0.70".to_string())
         )]
     );
     let _config = grokhub_agent::perm::ConfigGuard::set(&d);
-    let proposed = grokhub_core::amr::memory_rows(&store)
+    assert!(grokhub_core::amr::memory_rows(&store)
         .0
-        .into_iter()
-        .find(|row| row.proposed)
-        .map(|row| (row.id, row.text))
-        .unwrap();
-    assert_eq!(proposed.1, "I keep a pet tortoise named Quillfeather");
-    assert_eq!(
-        files_holding(&d, "quillfeather"),
-        [format!("amr/nodes/{}.md", proposed.0)]
-    );
+        .iter()
+        .all(|row| !row.proposed && !row.text.contains("Quillfeather")));
+    assert_eq!(files_holding(&d, "quillfeather"), Vec::<String>::new());
     let ws = d.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
-    assert_eq!(crate::memory::wipe(&ws).unwrap().removed, 3);
+    assert_eq!(crate::memory::wipe(&ws).unwrap().removed, 2);
     assert_eq!(cards(&d), Vec::new());
-    assert_eq!(files_holding(&d, "quillfeather"), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -3,7 +3,7 @@
 use super::AmrError;
 
 /// `amr_schema` written into `amr/README.md`.
-pub const AMR_SCHEMA: u32 = 1;
+pub const AMR_SCHEMA: u32 = 2;
 
 /// The node kinds. Files use the lowercase names. Spike-5a added the user
 /// model kinds (`routine`, `need`, `mind_prior`) after the first six.
@@ -75,6 +75,147 @@ pub struct Node {
     pub consent_ref: String,
     /// Written only when not plain. A `.md` file is always plain.
     pub sensitivity: Sensitivity,
+    /// Schema 2 keys (category, evidence, ...). Each is written only when
+    /// set, so a schema 1 file reads back unchanged.
+    pub profile: Profile,
+}
+
+/// What a fact about the user is about. Older nodes read back as `about`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Category {
+    Games,
+    Hardware,
+    Preferences,
+    Goals,
+    Habits,
+    People,
+    Work,
+    HowToHelp,
+    About,
+}
+
+impl Category {
+    pub const ALL: [Self; 9] = [
+        Self::Games,
+        Self::Hardware,
+        Self::Preferences,
+        Self::Goals,
+        Self::Habits,
+        Self::People,
+        Self::Work,
+        Self::HowToHelp,
+        Self::About,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Games => "games",
+            Self::Hardware => "hardware",
+            Self::Preferences => "preferences",
+            Self::Goals => "goals",
+            Self::Habits => "habits",
+            Self::People => "people",
+            Self::Work => "work",
+            Self::HowToHelp => "how_to_help",
+            Self::About => "about",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, AmrError> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.as_str() == raw)
+            .ok_or_else(|| AmrError::BadFrontmatter(format!("category {raw}")))
+    }
+
+    /// Days after `last_seen` a fact goes stale when it sets no `expires`.
+    /// Hardware, people and goals never go stale by time.
+    pub fn stale_after_days(self) -> Option<u64> {
+        match self {
+            Self::Habits => Some(180),
+            Self::Games => Some(365),
+            _ => None,
+        }
+    }
+}
+
+/// The schema 2 frontmatter of a node. Empty strings, `None` and an
+/// `evidence` of 0 mean unset: the key is not written.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Profile {
+    pub category: Option<Category>,
+    /// One short line on why or where, never a path.
+    pub context: String,
+    /// First seen. Unset reads as `created`.
+    pub observed: String,
+    /// Last seen. Unset reads as `updated`.
+    pub last_seen: String,
+    /// How many times the fact was seen. Unset reads as 1.
+    pub evidence: u32,
+    /// An optional date after which the fact is stale.
+    pub expires: String,
+}
+
+impl Profile {
+    pub fn category(&self) -> Category {
+        self.category.unwrap_or(Category::About)
+    }
+
+    pub fn evidence(&self) -> u32 {
+        self.evidence.max(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Confidence a fact gains each time it is seen again.
+pub const EVIDENCE_STEP: f32 = 0.05;
+/// Seeing a fact again never lifts its confidence past this.
+pub const EVIDENCE_CAP: f32 = 0.95;
+
+impl Node {
+    /// Count `seen` more sightings: `evidence` goes up by `seen`, and
+    /// confidence by [`EVIDENCE_STEP`] each, up to [`EVIDENCE_CAP`]. A
+    /// confidence already over the cap is kept, never lowered.
+    pub fn add_evidence(&mut self, seen: u32) {
+        self.profile.evidence = self.profile.evidence() + seen;
+        let lifted = (self.confidence + EVIDENCE_STEP * seen as f32).min(EVIDENCE_CAP);
+        let lifted = (lifted * 100.0).round() / 100.0;
+        self.confidence = self.confidence.max(lifted);
+    }
+
+    /// When this fact was last seen: `last_seen`, else `updated`.
+    pub fn last_seen(&self) -> &str {
+        if self.profile.last_seen.is_empty() {
+            &self.updated
+        } else {
+            &self.profile.last_seen
+        }
+    }
+
+    /// Stale: past `expires`, else past its category's age since it was
+    /// last seen. A stale fact stays on disk; recall and the USER block
+    /// skip it. A date that won't parse never makes a fact stale.
+    pub fn is_stale(&self, now_ms: u64) -> bool {
+        let parse = |raw: &str| {
+            let raw = raw.trim();
+            if raw.len() == 10 {
+                crate::pulse_sources::parse_date_ms(&format!("{raw}T00:00:00Z"))
+            } else {
+                crate::pulse_sources::parse_date_ms(raw)
+            }
+        };
+        if !self.profile.expires.is_empty() {
+            return parse(&self.profile.expires).is_some_and(|at| now_ms >= at);
+        }
+        let Some(days) = self.profile.category().stale_after_days() else {
+            return false;
+        };
+        parse(self.last_seen())
+            .is_some_and(|seen| now_ms.saturating_sub(seen) > days * 24 * 60 * 60 * 1000)
+    }
 }
 
 /// A node to write. `remember` redacts `source`, `tags`, and `body`.
@@ -197,6 +338,25 @@ impl Node {
         if self.sensitivity.sealed() {
             extra.push_str(&format!("sensitivity: {}\n", self.sensitivity.as_str()));
         }
+        let p = &self.profile;
+        if let Some(category) = p.category {
+            extra.push_str(&format!("category: {}\n", category.as_str()));
+        }
+        for (key, value) in [
+            ("context", &p.context),
+            ("observed", &p.observed),
+            ("last_seen", &p.last_seen),
+        ] {
+            if !value.is_empty() {
+                extra.push_str(&format!("{key}: {value}\n"));
+            }
+        }
+        if p.evidence > 0 {
+            extra.push_str(&format!("evidence: {}\n", p.evidence));
+        }
+        if !p.expires.is_empty() {
+            extra.push_str(&format!("expires: {}\n", p.expires));
+        }
         format!(
             "---\nid: {id}\ntype: {ty}\ncreated: {created}\nupdated: {updated}\nsource: {source}\nconfidence: {confidence}\ntags: {tags}\n{extra}---\n{body}",
             id = self.id,
@@ -289,6 +449,12 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
     let mut tags = None;
     let mut consent_ref = None;
     let mut sensitivity = None;
+    let mut category = None;
+    let mut context = None;
+    let mut observed = None;
+    let mut last_seen = None;
+    let mut evidence = None;
+    let mut expires = None;
     for line in front.lines() {
         if line.trim().is_empty() {
             continue;
@@ -308,6 +474,17 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
             "tags" => set_once(&mut tags, parse_tags(value)?)?,
             "consent_ref" => set_once(&mut consent_ref, value.to_string())?,
             "sensitivity" => set_once(&mut sensitivity, Sensitivity::parse(value)?)?,
+            "category" => set_once(&mut category, Category::parse(value)?)?,
+            "context" => set_once(&mut context, value.to_string())?,
+            "observed" => set_once(&mut observed, value.to_string())?,
+            "last_seen" => set_once(&mut last_seen, value.to_string())?,
+            "evidence" => set_once(
+                &mut evidence,
+                value
+                    .parse::<u32>()
+                    .map_err(|_| AmrError::BadFrontmatter("evidence".into()))?,
+            )?,
+            "expires" => set_once(&mut expires, value.to_string())?,
             other => return Err(AmrError::BadFrontmatter(other.to_string())),
         }
     }
@@ -324,6 +501,14 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
         body: body.to_string(),
         consent_ref: consent_ref.unwrap_or_default(),
         sensitivity: sensitivity.unwrap_or(Sensitivity::Plain),
+        profile: Profile {
+            category,
+            context: context.unwrap_or_default(),
+            observed: observed.unwrap_or_default(),
+            last_seen: last_seen.unwrap_or_default(),
+            evidence: evidence.unwrap_or(0),
+            expires: expires.unwrap_or_default(),
+        },
     })
 }
 

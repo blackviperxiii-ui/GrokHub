@@ -14,7 +14,7 @@ use std::io::Write;
 
 use crate::hub_sync::HubMemoryFile;
 
-use super::schema::{EdgeRel, Node, NodeDraft, NodeType, Sensitivity};
+use super::schema::{Category, EdgeRel, Node, NodeDraft, NodeType, Sensitivity};
 use super::store::AmrStore;
 use super::write::line_id;
 use super::AmrError;
@@ -22,8 +22,13 @@ use super::AmrError;
 /// Lowest confidence reflect proposes for USER.md.
 pub const REFLECT_MIN_CONFIDENCE: f32 = 0.7;
 
-/// A background guess. Recall skips it until [`approve_node`].
+/// An older build's background guess, waiting for an approve that no longer
+/// exists. Recall still skips it. Nothing new is written with this tag: a
+/// guess goes live at or over the calibrated threshold or is not written.
 pub const PROPOSED_TAG: &str = "proposed";
+
+/// Two facts in one category whose lines encode this close are one fact.
+pub const NEAR_DUP_COSINE: f32 = 0.92;
 
 /// Set when a person approves a proposed line.
 const APPROVED_TAG: &str = "approved";
@@ -189,6 +194,12 @@ pub struct MemoryRow {
     pub paused: bool,
     /// Claims this row corrects or contradicts, in edge order.
     pub beside: Vec<String>,
+    /// What the fact is about (`about` for older nodes).
+    pub category: Category,
+    /// How many times it was seen.
+    pub evidence: u32,
+    /// When it was last seen.
+    pub last_seen: String,
 }
 
 impl MemoryRow {
@@ -411,9 +422,24 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
 }
 
 /// Learned user-model rows (fact, preference, routine, need, mind prior),
-/// newest first. Forgotten and superseded nodes are left out; sealed ones
-/// show only while they open. The count is sealed nodes that stayed shut.
+/// newest first. Forgotten, superseded and stale nodes are left out; sealed
+/// ones show only while they open. The count is sealed nodes that stayed shut.
 pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    rows_where(store, &|n| !n.is_stale(now))
+}
+
+/// The Stale filter: rows [`memory_rows`] leaves out because they went
+/// stale by `now_ms` (past `expires`, or long unseen for their category).
+/// Nothing is deleted by going stale.
+pub fn stale_rows(store: &AmrStore, now_ms: u64) -> Vec<MemoryRow> {
+    rows_where(store, &|n| n.is_stale(now_ms)).0
+}
+
+fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>, usize) {
     let loaded = store.load_live();
     let superseded = store.superseded_ids();
     let edges = store.edges().unwrap_or_default();
@@ -432,6 +458,7 @@ pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
             n.node_type.is_user_model()
                 && !superseded.contains(&n.id)
                 && !super::is_profile_excluded_source(&n.source)
+                && keep(n)
         })
         .map(|n| {
             let mut beside = Vec::new();
@@ -454,6 +481,9 @@ pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
                 proposed: n.tags.iter().any(|t| t == PROPOSED_TAG),
                 paused: store.is_paused(&n.id),
                 beside,
+                category: n.profile.category(),
+                evidence: n.profile.evidence(),
+                last_seen: n.last_seen().to_string(),
             }
         })
         .collect();
@@ -586,28 +616,39 @@ pub fn reject_node(
     forget_node(store, id, ask, now_ms)
 }
 
-/// One active user-model line per topic. `new_id` supersedes every other
-/// active line whose [`topic_slug`] matches and whose text differs.
-/// Returns the ids it superseded.
+/// One active user-model line per fact. `new_id` supersedes every other
+/// active line in its category that is the same fact in other words: the
+/// same [`canonical_topic`] (`WoW` and `World of Warcraft` match), or, while
+/// the store has an encoder, a cosine at or over [`NEAR_DUP_COSINE`]. The
+/// newer text wins and keeps the sum of the evidence and the higher
+/// confidence. Returns the ids it superseded.
 pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String>, AmrError> {
     let (nodes, _) = store.recallable();
     let Some(new_node) = nodes.iter().find(|n| n.id == new_id) else {
         return Ok(Vec::new());
     };
-    let topic = topic_slug(&new_node.body);
-    if topic.is_empty() {
-        return Ok(Vec::new());
-    }
+    let topic = canonical_topic(&new_node.body);
     let new_body = norm_line(&new_node.body);
+    let category = new_node.profile.category();
+    let encode = |text: &str| store.encoder().and_then(|e| e(first_line(text).as_str()));
+    let new_vec = encode(&new_node.body);
+    let same_fact = |other: &Node| {
+        (!topic.is_empty() && canonical_topic(&other.body) == topic)
+            || new_vec.as_ref().is_some_and(|v| {
+                encode(&other.body)
+                    .is_some_and(|o| crate::static_embed::cosine(v, &o) >= NEAR_DUP_COSINE)
+            })
+    };
     let edges = store.edges().unwrap_or_default();
+    let mut merged = new_node.clone();
     let mut out = Vec::new();
-    for other in nodes
-        .iter()
-        .filter(|n| n.id != new_id && n.node_type.is_user_model() && topic_slug(&n.body) == topic)
-    {
-        if norm_line(&other.body) == new_body {
-            continue;
-        }
+    for other in nodes.iter().filter(|n| {
+        n.id != new_id
+            && n.node_type.is_user_model()
+            && n.profile.category() == category
+            && norm_line(&n.body) != new_body
+            && same_fact(n)
+    }) {
         let already = edges
             .iter()
             .any(|e| e.from == new_id && e.to == other.id && e.rel == EdgeRel::Supersedes);
@@ -615,9 +656,42 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
             continue;
         }
         store.link(new_id, &other.id, EdgeRel::Supersedes)?;
+        merged.confidence = merged.confidence.max(other.confidence);
+        merged.add_evidence(other.profile.evidence());
         out.push(other.id.clone());
     }
+    if merged != *new_node {
+        store.rewrite(&merged)?;
+    }
     Ok(out)
+}
+
+/// Short names a user says for a longer one. Matching is per whole word.
+const ALIASES: &[(&str, &str)] = &[
+    ("wow", "world of warcraft"),
+    ("cod", "call of duty"),
+    ("ffxiv", "final fantasy xiv"),
+    ("gta", "grand theft auto"),
+    ("poe", "path of exile"),
+    ("d4", "diablo iv"),
+];
+
+/// [`topic_slug`] after known short names are spelled out, so "Plays WoW"
+/// and "Plays World of Warcraft" share a topic.
+pub fn canonical_topic(text: &str) -> String {
+    let spelled: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            ALIASES
+                .iter()
+                .find(|(short, _)| *short == w)
+                .map(|(_, long)| long.to_string())
+                .unwrap_or_else(|| w.to_string())
+        })
+        .collect();
+    topic_slug(&spelled.join(" "))
 }
 
 /// Topic key for a line. Times, weekdays and stopwords drop out, so

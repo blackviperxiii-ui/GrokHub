@@ -4,7 +4,7 @@
 //! write a lesson, and even then the lesson goes through the replay gate.
 
 use super::dream::DreamReport;
-use super::signal::{propose_line, Noted};
+use super::signal::{guess_line, Noted};
 use super::store::AmrStore;
 use super::write::{remember_line, LineWrite, Remembered};
 use super::AmrError;
@@ -146,7 +146,9 @@ pub fn allows_lesson_write(dream_model: bool, writer: CoreWriter) -> bool {
 /// A core line after the sleep-time rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedCore {
-    Proposed(Noted),
+    /// Written as a background guess ([`guess_line`]): live at or over the
+    /// calibrated threshold, else skipped.
+    Guessed(Noted),
     Remembered(Remembered),
 }
 
@@ -160,7 +162,8 @@ pub fn stage_core_line(
     if allows_direct_core_write(dream_model, writer) {
         remember_line(store, write, now_ms).map(StagedCore::Remembered)
     } else {
-        propose_line(store, write.text, write.source, now_ms).map(StagedCore::Proposed)
+        guess_line(store, write.text, write.source, write.confidence, now_ms)
+            .map(StagedCore::Guessed)
     }
 }
 
@@ -280,11 +283,13 @@ mod tests {
         assert_eq!(MODEL_DREAM_OUTPUT_TOKEN_CAP, 4096);
     }
 
+    /// AC-9: a guess at or over the calibrated bar goes live at once, one
+    /// under it is not written, and nothing is ever tagged `proposed`.
     #[test]
-    fn flag_on_proposes_and_flag_off_remembers() {
+    fn flag_on_guesses_go_live_over_the_bar_and_drop_under_it() {
         let tmp = Tmp::new("stage");
         let store = tmp.store();
-        let proposed = stage_core_line(
+        let live = stage_core_line(
             &store,
             &write("prefers quiet mornings"),
             1,
@@ -292,18 +297,24 @@ mod tests {
             CoreWriter::InTurn,
         )
         .unwrap();
-        assert!(matches!(proposed, StagedCore::Proposed(Noted::New(_))));
-        assert!(store.recall("quiet").is_empty());
-        let dream = stage_core_line(
-            &store,
-            &write("speaks in short lines"),
-            2,
-            true,
-            CoreWriter::DreamPass,
-        )
-        .unwrap();
-        assert!(matches!(dream, StagedCore::Proposed(Noted::New(_))));
+        assert!(matches!(live, StagedCore::Guessed(Noted::New(_))));
+        assert_eq!(store.recall("quiet").len(), 1);
+        let low = LineWrite {
+            confidence: 0.4,
+            ..write("speaks in short lines")
+        };
+        let dream = stage_core_line(&store, &low, 2, true, CoreWriter::DreamPass).unwrap();
+        assert_eq!(
+            dream,
+            StagedCore::Guessed(Noted::Skipped("below the confidence bar"))
+        );
         assert!(store.recall("short").is_empty());
+        assert_eq!(store.node_file_count(), 1);
+        assert!(store
+            .load_live()
+            .nodes
+            .iter()
+            .all(|n| !n.tags.iter().any(|t| t == super::super::PROPOSED_TAG)));
         let kept = stage_core_line(
             &store,
             &write("keeps a slate board"),
