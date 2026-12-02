@@ -1,8 +1,6 @@
 import { useEffect, useState, type MouseEvent } from "react";
 import { listActionBackups, undoActionBackup, type ActionBackupRow } from "./backupsApi";
 
-const ROWS = { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 8 } as const;
-
 /** Only genuine pointer clicks trigger one-click Undo. */
 function pointer(e: MouseEvent) {
   return e.detail > 0;
@@ -46,16 +44,16 @@ export function BackupsPanel() {
   if (!rows) return null;
 
   return (
-    <section aria-label="Action backups">
+    <section className="backups-section" aria-label="Action backups">
       <h2>Action backups</h2>
       {rows.length === 0 ? (
         <p className="note">
           No automatic action backups yet. Reversible destructive actions create a snapshot here for one-click Undo.
         </p>
       ) : (
-        <ul style={ROWS} aria-label="Recent action backups">
+        <ul className="backups-rows" aria-label="Recent action backups">
           {rows.map((r) => (
-            <li key={r.actionId} aria-label={r.summary}>
+            <li key={r.actionId} className="backups-row" aria-label={r.summary}>
               <p className="card-status">
                 {r.summary} ({r.strategyLabel})
               </p>

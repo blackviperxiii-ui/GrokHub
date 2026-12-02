@@ -100,4 +100,17 @@ describe("Diagnostics", () => {
     await userEvent.click(screen.getByRole("button", { name: "Make a bundle" }));
     expect(await screen.findByText("No turns to export")).toBeVisible();
   });
+
+  it("announces loading before diagnostics arrive and error if loading fails", async () => {
+    api.getDiagnostics.mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(<Diagnostics />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading diagnostics…");
+    unmount();
+
+    api.getDiagnostics.mockRejectedValue("Diagnostics unavailable");
+    render(<Diagnostics />);
+    const err = await screen.findByText("Diagnostics unavailable");
+    expect(err).toHaveAttribute("role", "status");
+    expect(err).toHaveClass("status--error");
+  });
 });

@@ -156,6 +156,9 @@ impl SourceLink {
             Self::Pulse(_) => "from a card you reacted to".into(),
             Self::Scope(grant) => format!("read under your grant {grant}"),
             Self::User => "you wrote it".into(),
+            Self::Other(source) if source == super::REACTIONS_ROLLUP_SOURCE => {
+                "from how you reacted to replies".into()
+            }
             Self::Other(source) => format!("imported from {source}"),
         }
     }
@@ -196,12 +199,20 @@ pub struct MemoryRow {
     pub beside: Vec<String>,
     /// What the fact is about (`about` for older nodes).
     pub category: Category,
+    /// Preserved category string (e.g. `"games"`, `"workflow"`, `"preferences"`).
+    pub category_label: String,
     /// How many times it was seen.
     pub evidence: u32,
     /// When it was last seen.
     pub last_seen: String,
     /// Other names search finds it by ("wow" for "World of Warcraft").
     pub aliases: Vec<String>,
+    /// Why this contextual insight was saved (distinct from SOUL/MEMORY/USER).
+    pub why_saved: String,
+    /// What was learned about the user, workflow, or environment.
+    pub learned: String,
+    /// What to keep watching, validating, or improving going forward.
+    pub continue_learning: String,
 }
 
 impl MemoryRow {
@@ -393,14 +404,47 @@ pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
 pub const USER_MD_HEAD: &str =
     "Generated from About you. Change a fact on Personal; edits here are replaced.";
 
+/// True when text looks like an assistant persona/SOUL/MEMORY directive or
+/// steering prompt rather than a fact about the user.
+fn is_soul_or_memory_directive(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let stripped = lower.trim_start_matches(['-', '*', ' ']);
+    stripped.starts_with("tone:")
+        || stripped.starts_with("persona:")
+        || stripped.starts_with("identity:")
+        || stripped.starts_with("voice:")
+        || stripped.starts_with("soul:")
+        || stripped.starts_with("memory:")
+        || lower.contains("soul.md")
+        || lower.contains("memory.md")
+        || lower.contains("don't just plan")
+        || lower.contains("dont just plan")
+        || lower.contains("do not just plan")
+        || lower.contains("summarize when done")
+        || lower.contains("drive the desktop")
+        || lower.contains("actually investigate")
+}
+
+fn is_user_md_row_safe(row: &MemoryRow) -> bool {
+    let text = row.text.trim();
+    if text.is_empty() || is_soul_or_memory_directive(text) {
+        return false;
+    }
+    if row.source == SourceLink::User {
+        return true;
+    }
+    super::admit::is_clean_fact_body(text)
+}
+
 /// USER.md as a read-only view of the facts: [`USER_MD_HEAD`], then each
 /// category's facts under its heading, in [`Category::ALL`] order. Only rows
 /// in use go in, and never a sealed one: the file is plain text on disk.
+/// Assistant SOUL/MEMORY directives and raw chat noise are kept out.
 pub fn user_md_view(rows: &[MemoryRow]) -> String {
     let mut out = format!("{USER_MD_HEAD}\n\n# User\n");
     let shown: Vec<&MemoryRow> = rows
         .iter()
-        .filter(|r| r.in_use() && !r.sensitivity.sealed() && !r.text.trim().is_empty())
+        .filter(|r| r.in_use() && !r.sensitivity.sealed() && is_user_md_row_safe(r))
         .collect();
     for category in Category::ALL {
         let mut lines: Vec<&str> = Vec::new();
@@ -521,9 +565,13 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 paused: store.is_paused(&n.id),
                 beside,
                 category: n.category(),
+                category_label: n.category_name().to_string(),
                 evidence: n.profile.evidence(),
                 last_seen: n.last_seen().to_string(),
                 aliases: n.profile.aliases.clone(),
+                why_saved: n.why_saved.clone(),
+                learned: n.learned.clone(),
+                continue_learning: n.continue_learning.clone(),
             }
         })
         .collect();
@@ -1051,4 +1099,199 @@ fn proposable(node: &Node) -> bool {
     ) && !node.sensitivity.sealed()
         && node.confidence >= REFLECT_MIN_CONFIDENCE
         && !node.source.starts_with("pulse:")
+        && !is_soul_or_memory_directive(&node.body)
+        && (node.source == "user" || super::admit::is_clean_fact_body(&node.body))
+}
+
+const NOISE_RECORD: &str = "noise_cleanup.json";
+const NOISE_BACKUP_PREFIX: &str = "noise-";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct NoiseCleanupRecord {
+    backup: String,
+    done_ms: Option<u64>,
+    archived_ids: Vec<String>,
+    undone_ms: Option<u64>,
+}
+
+/// Outcome of [`purge_raw_chat_noise`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NoiseCleanupReport {
+    /// Node ids archived/tombstoned by this cleanup pass.
+    pub archived_ids: Vec<String>,
+    /// Number of noisy nodes archived.
+    pub cleaned: usize,
+    /// Sealed nodes that could not be opened and were left untouched.
+    pub locked: usize,
+    /// Timestamp of the pre-cleanup backup under `{config}/backups/noise-<ms>`.
+    pub backup_ms: Option<u64>,
+}
+
+fn noise_record_path(store: &AmrStore) -> std::path::PathBuf {
+    store.root().join(NOISE_RECORD)
+}
+
+fn read_noise_record(store: &AmrStore) -> Option<NoiseCleanupRecord> {
+    let text = fs::read_to_string(noise_record_path(store)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_noise_record(store: &AmrStore, record: &NoiseCleanupRecord) -> Result<(), AmrError> {
+    let text = serde_json::to_string_pretty(record).map_err(|e| AmrError::Io(e.to_string()))?;
+    let path = noise_record_path(store);
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{text}\n")).map_err(|e| AmrError::Io(e.to_string()))?;
+    fs::rename(&tmp, &path).map_err(|e| AmrError::Io(e.to_string()))
+}
+
+/// True when `node` is a legacy verbatim chat/command/chitchat card that does
+/// not belong in Personal memory. Explicit user-authored nodes (`source == "user"`
+/// or tagged `explicit`/`added`/`edited`) and structured internal scope/pulse
+/// nodes are never flagged.
+pub fn is_raw_chat_noise_node(node: &Node) -> bool {
+    if !node.node_type.is_user_model() || super::is_profile_excluded_source(&node.source) {
+        return false;
+    }
+    if node.source == "user"
+        || node
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "explicit" | "added" | "edited"))
+    {
+        return false;
+    }
+    if node.source.starts_with("scope-summary:")
+        || node.source.starts_with("pulse:")
+        || node.source.starts_with("span:")
+        || node.source == "chips"
+    {
+        return false;
+    }
+    if is_soul_or_memory_directive(&node.body) {
+        return true;
+    }
+    super::admit::admit(&node.source, &node.tags, &node.body).is_err()
+}
+
+/// Safely archive (tombstone) legacy verbatim chat, chitchat, QA check, and
+/// imperative command cards from `store`, writing a backup first so
+/// [`undo_raw_chat_noise_cleanup`] can restore them cleanly.
+pub fn purge_raw_chat_noise(store: &AmrStore, now_ms: u64) -> Result<NoiseCleanupReport, AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    super::migrate::prune_backups_with_prefix(store, NOISE_BACKUP_PREFIX, now_ms)?;
+    if !store.is_initialized() {
+        return Ok(NoiseCleanupReport::default());
+    }
+    let _held = store.hold_reports()?;
+    let loaded = store.load_live();
+    let mut doomed: Vec<Node> = loaded
+        .nodes
+        .into_iter()
+        .filter(is_raw_chat_noise_node)
+        .collect();
+    if doomed.is_empty() {
+        return Ok(NoiseCleanupReport {
+            archived_ids: Vec::new(),
+            cleaned: 0,
+            locked: loaded.locked,
+            backup_ms: None,
+        });
+    }
+    doomed.sort_by(|a, b| a.id.cmp(&b.id));
+    let backup_name = format!("{NOISE_BACKUP_PREFIX}{now_ms}");
+    let backup_dir = super::migrate::backups_dir(store)
+        .ok_or_else(|| AmrError::Io("no folder for the backup".into()))?
+        .join(&backup_name);
+    if !backup_dir.is_dir() {
+        super::migrate::write_backup(store.root(), &backup_dir)?;
+    }
+
+    let date: String = crate::oauth::unix_ms_to_rfc3339(now_ms)
+        .chars()
+        .take(10)
+        .collect();
+    let mut archived_ids = Vec::with_capacity(doomed.len());
+    let mut quotes = std::collections::BTreeSet::new();
+    for node in &doomed {
+        let id = super::schema::NodeId::parse(&node.id)?;
+        if !node.sensitivity.sealed() {
+            quotes.insert(super::dream::report_quote(node));
+        }
+        store.write_tombstone(
+            &id,
+            now_ms,
+            &format!("by: noise_cleanup {date}\nreason: raw_chat_noise\n"),
+        )?;
+        archived_ids.push(node.id.clone());
+    }
+    let archived_set: std::collections::BTreeSet<&str> =
+        archived_ids.iter().map(String::as_str).collect();
+    store.drop_dream_lines(&|id| archived_set.contains(id), &|line| {
+        quotes.contains(line)
+    })?;
+    store.start_index_over()?;
+    write_noise_record(
+        store,
+        &NoiseCleanupRecord {
+            backup: backup_name,
+            done_ms: Some(now_ms),
+            archived_ids: archived_ids.clone(),
+            undone_ms: None,
+        },
+    )?;
+    let cleaned = archived_ids.len();
+    Ok(NoiseCleanupReport {
+        archived_ids,
+        cleaned,
+        locked: loaded.locked,
+        backup_ms: Some(now_ms),
+    })
+}
+
+/// Undo the most recent [`purge_raw_chat_noise`] run within
+/// [`super::BACKUP_KEEP_DAYS`], lifting its tombstones and rebuilding the index.
+pub fn undo_raw_chat_noise_cleanup(store: &AmrStore, now_ms: u64) -> Result<bool, AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    let Some(mut record) = read_noise_record(store) else {
+        return Ok(false);
+    };
+    let Some(done_ms) = record.done_ms else {
+        return Ok(false);
+    };
+    if record.undone_ms.is_some()
+        || record.archived_ids.is_empty()
+        || now_ms >= done_ms + super::BACKUP_KEEP_DAYS * DAY_MS
+    {
+        return Ok(false);
+    }
+    let _held = store.hold_reports()?;
+    if let Some(backup_dir) = super::migrate::backups_dir(store).map(|d| d.join(&record.backup)) {
+        if backup_dir.join("nodes").is_dir() {
+            for id in &record.archived_ids {
+                for ext in ["md", "sealed"] {
+                    let src = backup_dir.join("nodes").join(format!("{id}.{ext}"));
+                    let dst = store.root().join("nodes").join(format!("{id}.{ext}"));
+                    if src.is_file() && !dst.is_file() {
+                        fs::copy(&src, &dst).map_err(|e| AmrError::Io(e.to_string()))?;
+                    }
+                }
+            }
+        }
+    }
+    for id in &record.archived_ids {
+        store.revive(id)?;
+    }
+    if store.index_path().is_file() {
+        store.start_index_over()?;
+    }
+    record.undone_ms = Some(now_ms);
+    write_noise_record(store, &record)?;
+    Ok(true)
 }

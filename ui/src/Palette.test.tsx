@@ -83,6 +83,7 @@ describe("paletteRows", () => {
       "Settings: AI models",
       "Settings: Web access",
       "Settings: Labs",
+      "Settings: Error reports",
       "Settings: About",
     ]);
     expect(labels(PHONE, "")).toEqual([
@@ -111,6 +112,7 @@ describe("paletteRows", () => {
       "Settings: Permissions",
       "Settings: Privacy & data",
       "Settings: Background",
+      "Settings: Error reports",
       "Settings: About",
     ]);
     expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "MCPs & Connectors", "Workboard", "Settings"]);
@@ -511,8 +513,8 @@ describe("Palette", () => {
     it("wrapping up to the last row lands at the bottom, instantly with reduced motion", async () => {
       const { scrollTo } = layout(true);
       await userEvent.keyboard("{ArrowUp}");
-      // Row 25, the last, ends at 1036.
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 936, behavior: "auto" });
+      // Row 26, the last, ends at 1076.
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 976, behavior: "auto" });
     });
 
     it("a hover picks without scrolling", async () => {

@@ -746,9 +746,17 @@ fn search_brave(
     if !(200..300).contains(&resp.status()) {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let body = resp
-        .into_string()
+    use std::io::Read as _;
+    const BRAVE_BODY_CAP: usize = 2 * 1024 * 1024;
+    let mut raw = Vec::new();
+    resp.into_reader()
+        .take((BRAVE_BODY_CAP + 1) as u64)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("read failed: {e}"))?;
+    if raw.len() > BRAVE_BODY_CAP {
+        return Err("Brave Search response exceeded 2 MiB".into());
+    }
+    let body = String::from_utf8(raw).map_err(|e| format!("read failed: {e}"))?;
     parse_brave_json(&body)
 }
 

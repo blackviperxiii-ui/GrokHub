@@ -2238,13 +2238,16 @@ export function Chat({
   // thought or finding in chat keeps the view where the person left it.
   const scrolledFor = useRef<Item[]>([]);
   const logAtEnd = useRef(true);
+  const lastLogHeight = useRef(0);
   const snapping = useRef(false);
   const skipNextResize = useRef(false);
-  const snapToEnd = useEffectEvent(() => {
+  function runSnap() {
     snapping.current = true;
     scrollLogToBottom(logRef.current, endRef.current);
+    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
     snapping.current = false;
-  });
+  }
+  const snapToEnd = useEffectEvent(runSnap);
   const snapIfNotFinding = useEffectEvent(() => {
     if (!findOpen) snapToEnd();
   });
@@ -3197,6 +3200,12 @@ export function Chat({
         onScroll={(e) => {
           const el = e.currentTarget;
           if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+          const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
+          lastLogHeight.current = el.clientHeight;
+          if (shrank && logAtEnd.current) {
+            runSnap();
+            return;
+          }
           logAtEnd.current = atLogEnd(el);
         }}
       >
@@ -3208,6 +3217,11 @@ export function Chat({
             <div className="nyx-empty">
               {nyx && <NyxFace url={nyx.url} size={96} />}
               <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
+              <p className="empty-hint">
+                {embedded
+                  ? "Type below or press / for project commands."
+                  : "Type below, tap a starter chip, or press / for commands."}
+              </p>
               {!embedded && !remote && onOpenView && (
                 <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
               )}

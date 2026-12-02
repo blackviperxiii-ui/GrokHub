@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import "./Settings.css";
 import { answerBudgetCard, budgetCard, type BudgetCardData } from "./spendApi";
 
 /** How often an idle chat looks for a new budget card. */
@@ -70,16 +71,19 @@ export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSett
   if (!card) return null;
   return (
     <div className="goal-ask budget-card" role="group" aria-label={card.eyebrow}>
-      <span>
-        <small className="home-muted">{card.eyebrow}</small> <strong>{card.title}</strong>{" "}
+      <div className="budget-card-copy">
+        <small className="budget-card-eyebrow">{card.eyebrow}</small>
+        <strong>{card.title}</strong>
         <small className="home-muted">{card.note}</small>
-      </span>
-      <button type="button" disabled={pressing} onClick={() => void press(true)}>
-        {card.primary}
-      </button>
-      <button type="button" className="quiet" disabled={pressing} onClick={() => void press(false)}>
-        {card.secondary}
-      </button>
+      </div>
+      <div className="budget-card-actions">
+        <button type="button" disabled={pressing} onClick={() => void press(true)}>
+          {card.primary}
+        </button>
+        <button type="button" className="quiet" disabled={pressing} onClick={() => void press(false)}>
+          {card.secondary}
+        </button>
+      </div>
     </div>
   );
 }

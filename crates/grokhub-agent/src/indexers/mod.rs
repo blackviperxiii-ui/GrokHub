@@ -43,7 +43,8 @@ use std::sync::Arc;
 use grokhub_core::amr::{
     migrate_profile, scope_node_id, write_rollups, AmrError, AmrStore, Node, NodeDraft, NodeType,
     RollupFact, RollupWrite, Sensitivity, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE,
-    LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, ROLLUP_SLOTS, SCOPE_SOURCE_PREFIX,
+    LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, REACTIONS_ROLLUP_KEY, REACTIONS_ROLLUP_SOURCE,
+    ROLLUP_SLOTS, SCOPE_SOURCE_PREFIX,
 };
 
 /// Every rollup `source` starts with this ([`FILES_ROLLUP_SOURCE`],
@@ -198,6 +199,8 @@ pub struct TickEnv<'a> {
 pub struct Scheduler {
     cursor: usize,
     last_run: BTreeMap<String, u64>,
+    /// When the reaction How to help lines were last written.
+    reactions_run: Option<u64>,
     pub rescan_ms: u64,
 }
 
@@ -206,6 +209,7 @@ impl Default for Scheduler {
         Self {
             cursor: 0,
             last_run: BTreeMap::new(),
+            reactions_run: None,
             rescan_ms: RESCAN_MS,
         }
     }
@@ -339,6 +343,7 @@ impl Scheduler {
         // The one-time "About you" cleanup. A locked store waits for unlock
         // and is retried on a later tick; nothing is touched until then.
         let _ = migrate_profile(&scope_store(env.config_dir), env.now_ms);
+        self.reaction_facts(env);
         let granted = granted(&ledger);
         self.last_run
             .retain(|k, _| granted.iter().any(|(s, _)| s.key() == *k));
@@ -395,6 +400,29 @@ impl Scheduler {
             );
         }
         out
+    }
+}
+
+impl Scheduler {
+    /// The How to help lines from chat reactions, once a rescan: none while
+    /// learning is paused or the learn engine isn't running. A failed write
+    /// (a locked store) is tried again on the next tick.
+    fn reaction_facts(&mut self, env: &TickEnv<'_>) {
+        if self
+            .reactions_run
+            .is_some_and(|at| env.now_ms.saturating_sub(at) < self.rescan_ms)
+            || grokhub_core::learn::hub::paused()
+        {
+            return;
+        }
+        let Some(facts) = grokhub_core::learn::hub::read(|e| {
+            grokhub_core::amr::reactions_rollup(e.beliefs().iter(), env.now_ms)
+        }) else {
+            return;
+        };
+        if write_reaction_facts(env.config_dir, &facts, env.now_ms).is_ok() {
+            self.reactions_run = Some(env.now_ms);
+        }
     }
 }
 
@@ -648,6 +676,31 @@ pub fn write_library_facts(
         LIBRARY_ROLLUP_KEY,
         LIBRARY_ROLLUP_SOURCE,
         &facts,
+        "",
+        now_ms,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The reaction How to help lines ([`grokhub_core::amr::reactions_rollup`])
+/// in their rollup slots, sealed like every scope fact: a seen line gains
+/// evidence, a slot with no line left is deleted, a slot the user forgot
+/// stays forgotten, and a store never made stays unmade with nothing to write.
+pub fn write_reaction_facts(
+    config_dir: &Path,
+    facts: &[RollupFact],
+    now_ms: u64,
+) -> Result<RollupWrite, String> {
+    let store = scope_store(config_dir);
+    if facts.is_empty() && !store.is_initialized() {
+        return Ok(RollupWrite::default());
+    }
+    store.init().map_err(|e| e.to_string())?;
+    write_rollups(
+        &store,
+        REACTIONS_ROLLUP_KEY,
+        REACTIONS_ROLLUP_SOURCE,
+        facts,
         "",
         now_ms,
     )

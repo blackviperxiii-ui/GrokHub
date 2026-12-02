@@ -89,22 +89,20 @@ fn defaults_are_off_and_saved_independently_per_project() {
     fs::create_dir_all(&proj_a).unwrap();
     fs::create_dir_all(&proj_b).unwrap();
 
-    // Both toggles are off by default for every project.
+    // The nonstop toggle is off by default for every project.
     let def_a = load_settings(&cfg, &proj_a);
     assert!(!def_a.local_only_nonstop);
-    assert!(!def_a.backup_before_risky);
     assert_eq!(def_a.max_repeated_failures, 3);
     assert_eq!(def_a.stall_timeout_mins, 15);
     assert_eq!(def_a.backup_retention_warn, 20);
 
-    // Turning both on for project A leaves project B untouched.
+    // Turning nonstop on for project A leaves project B untouched.
     let saved = save_settings(
         &cfg,
         &proj_a,
         PanelSettings {
             local_only_nonstop: true,
             code_local_only: true,
-            backup_before_risky: true,
             max_repeated_failures: 4,
             stall_timeout_mins: 10,
             backup_retention_warn: 5,
@@ -112,7 +110,6 @@ fn defaults_are_off_and_saved_independently_per_project() {
     )
     .unwrap();
     assert!(saved.local_only_nonstop);
-    assert!(saved.backup_before_risky);
     assert_eq!(load_settings(&cfg, &proj_a), saved);
     assert_eq!(load_settings(&cfg, &proj_b), PanelSettings::default());
 }
@@ -616,7 +613,6 @@ fn ac6_retention_limit_only_warns_and_never_auto_deletes_backups() {
         &cfg,
         &folder,
         PanelSettings {
-            backup_before_risky: true,
             backup_retention_warn: 2,
             ..PanelSettings::default()
         },
@@ -657,7 +653,6 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
         &ws,
         PanelSettings {
             local_only_nonstop: true,
-            backup_before_risky: true,
             ..PanelSettings::default()
         },
     )

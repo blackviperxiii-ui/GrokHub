@@ -265,7 +265,6 @@ describe("Code tab", () => {
       settings: {
         localOnlyNonstop: false,
         codeLocalOnly: false,
-        backupBeforeRisky: false,
         maxRepeatedFailures: 3,
         stallTimeoutMins: 15,
         backupRetentionWarn: 20,
@@ -1176,7 +1175,6 @@ describe("Code tab", () => {
       settings: {
         localOnlyNonstop: true,
         codeLocalOnly: true,
-        backupBeforeRisky: false,
         maxRepeatedFailures: 3,
         stallTimeoutMins: 15,
         backupRetentionWarn: 20,
@@ -1406,5 +1404,35 @@ describe("Code tab", () => {
     await settle();
     expect(screen.queryByText(CODE_REVIEW_FALLBACK)).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Code review" })).not.toBeInTheDocument();
+  });
+
+  it("navigates side tabs with ArrowRight, ArrowLeft, End, and Home", async () => {
+    localStorage.removeItem(CODE_SIDE_TAB_KEY);
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    render(<Code shown onOpenSettings={() => {}} />);
+    const projectsTab = screen.getByRole("tab", { name: "Projects" });
+    projectsTab.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Editor" })).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Editor" }));
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(screen.getByRole("tab", { name: "Helpers" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.keyboard("{Home}");
+    expect(projectsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("keeps only one primary CTA in Tests while confirming", async () => {
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", needsConfirm: true, remembered: null });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await openSideTab("Tests");
+    const runBtn = await screen.findByRole("button", { name: "Run tests" });
+    expect(runBtn).toHaveClass("cta");
+    await userEvent.click(runBtn);
+    const confirm = await screen.findByRole("group", { name: CODE_CONFIRM });
+    expect(runBtn).not.toHaveClass("cta");
+    expect(within(confirm).getByRole("button", { name: "Run tests" })).toHaveClass("cta");
   });
 });

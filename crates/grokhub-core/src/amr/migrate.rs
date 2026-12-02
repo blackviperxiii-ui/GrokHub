@@ -70,7 +70,7 @@ pub struct CleanupNotice {
     pub undo_until_ms: u64,
 }
 
-fn backups_dir(store: &AmrStore) -> Option<PathBuf> {
+pub(super) fn backups_dir(store: &AmrStore) -> Option<PathBuf> {
     store.root().parent().map(|config| config.join("backups"))
 }
 
@@ -91,12 +91,20 @@ fn write_record(store: &AmrStore, record: &Record) -> Result<(), AmrError> {
     fs::rename(&tmp, &path).map_err(io_err)
 }
 
-fn backup_ms(name: &str) -> Option<u64> {
-    name.strip_prefix(BACKUP_PREFIX)?.parse().ok()
+fn backup_ms_for(name: &str, prefix: &str) -> Option<u64> {
+    name.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Delete `amr-<ms>` backups older than [`BACKUP_KEEP_DAYS`].
-fn prune_backups(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
+fn backup_ms(name: &str) -> Option<u64> {
+    backup_ms_for(name, BACKUP_PREFIX)
+}
+
+/// Delete `<prefix><ms>` backups older than [`BACKUP_KEEP_DAYS`].
+pub(super) fn prune_backups_with_prefix(
+    store: &AmrStore,
+    prefix: &str,
+    now_ms: u64,
+) -> Result<(), AmrError> {
     let Some(dir) = backups_dir(store) else {
         return Ok(());
     };
@@ -105,7 +113,7 @@ fn prune_backups(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
     };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(at) = backup_ms(&name) else {
+        let Some(at) = backup_ms_for(&name, prefix) else {
             continue;
         };
         if now_ms.saturating_sub(at) > BACKUP_KEEP_DAYS * DAY_MS {
@@ -113,6 +121,11 @@ fn prune_backups(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
         }
     }
     Ok(())
+}
+
+/// Delete `amr-<ms>` backups older than [`BACKUP_KEEP_DAYS`].
+fn prune_backups(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
+    prune_backups_with_prefix(store, BACKUP_PREFIX, now_ms)
 }
 
 /// A node the cleanup deletes: from an excluded grant, or a user-model line
@@ -263,7 +276,7 @@ pub fn undo_profile_migration(store: &AmrStore, now_ms: u64) -> Result<bool, Amr
 /// Copy the store's nodes, edges, index files and README into `dir`,
 /// through `<dir>.partial` so a cut-short copy is never taken for a backup.
 /// Sealed files are copied as they are: never opened.
-fn write_backup(root: &Path, dir: &Path) -> Result<(), AmrError> {
+pub(super) fn write_backup(root: &Path, dir: &Path) -> Result<(), AmrError> {
     let mut partial = dir.as_os_str().to_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
@@ -291,7 +304,7 @@ fn write_backup(root: &Path, dir: &Path) -> Result<(), AmrError> {
 }
 
 /// Copy every file in `from` (not recursive) into `to`, replacing any there.
-fn copy_dir(from: &Path, to: &Path) -> Result<(), AmrError> {
+pub(super) fn copy_dir(from: &Path, to: &Path) -> Result<(), AmrError> {
     fs::create_dir_all(to).map_err(io_err)?;
     let Ok(read) = fs::read_dir(from) else {
         return Ok(());

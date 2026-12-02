@@ -1706,6 +1706,15 @@ fn normalize_args(value: Option<&Value>) -> Value {
 }
 
 fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
+    call_qualified_inner(rec, args, stop, true)
+}
+
+fn call_qualified_inner(
+    rec: &ToolRec,
+    args: &Value,
+    stop: &dyn Fn() -> bool,
+    allow_relaunch: bool,
+) -> ToolOutput {
     // The user's own browser opens only the sites they allowed.
     if let Some(why) = browser::navigate_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
@@ -1757,7 +1766,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         Err(err) => browser::launch_died(err).then(|| err.clone()),
         Ok(_) => None,
     };
-    if let Some(text) = died.filter(|_| playwright) {
+    if let Some(text) = died.filter(|_| playwright && allow_relaunch) {
         eprintln!("grokhub mcp `{}` browser launch died: {text}", rec.server);
         // The dead launch's text passes the same page check as any answer,
         // here and when the next call shows it as the server's error.
@@ -1766,7 +1775,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         drop(conn);
         lock_slot(&slot).forget_conn(&shared, &text, false);
         if browser::isolate(&rec.server) && restart(&rec.server).is_ok() {
-            return call_qualified(rec, args, stop);
+            return call_qualified_inner(rec, args, stop, false);
         }
         let mut out = fenced_error(&text);
         out.text = format!("{}\n{}", browser::CANT_START, out.text);

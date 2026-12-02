@@ -14,6 +14,8 @@ import {
   type WorkflowLibraryRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { StatusLine, useNote } from "./ui";
+import "./Workboard.css";
 
 export const WORKFLOWS_NOTE =
   "Workflows put checked steps on a Workboard card: a step is done only when its check passes. Build your own, edit a copy of a built-in one, or share one as a file.";
@@ -25,6 +27,12 @@ const SOURCE_LABEL: Record<WorkflowLibraryRow["source"], string> = {
   shipped: "Built in",
   edited: "Edited",
   yours: "Yours",
+};
+
+const SOURCE_PILL: Record<WorkflowLibraryRow["source"], string> = {
+  shipped: "wb-pill",
+  edited: "wb-pill wb-pill--warn",
+  yours: "wb-pill wb-pill--accent",
 };
 
 type GateKind = WorkflowGate["kind"];
@@ -254,7 +262,7 @@ function Editor(props: {
       </button>
       {props.error && <p className="note warn">{props.error}</p>}
       <div className="card-buttons">
-        <button type="submit" disabled={props.busy}>
+        <button type="submit" className="wb-primary-btn" disabled={props.busy}>
           Save
         </button>
         <button type="button" className="quiet" onClick={props.onCancel}>
@@ -355,7 +363,7 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
             </label>
           )}
           <div className="card-buttons">
-            <button type="button" disabled={props.busy || (needsYes && !yes)} onClick={() => void bring()}>
+            <button type="button" className="wb-primary-btn" disabled={props.busy || (needsYes && !yes)} onClick={() => void bring()}>
               Import
             </button>
           </div>
@@ -372,19 +380,19 @@ export function Workflows() {
   const [page, setPage] = useState<WorkflowLibrary | null>(null);
   const [draft, setDraft] = useState<{ def: WorkflowDef; isNew: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getWorkflowLibrary().then(setPage, (err) => setNote(String(err)));
-  }, []);
+    getWorkflowLibrary().then(setPage, fail);
+  }, [fail]);
 
   async function act(run: () => Promise<void>) {
     setBusy(true);
     try {
       await run();
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -395,7 +403,7 @@ export function Workflows() {
     setBusy(true);
     try {
       setPage(await saveWorkflow(draft.def));
-      setNote(`Saved workflow ${draft.def.name}.`);
+      ok(`Saved workflow ${draft.def.name}.`);
       setDraft(null);
     } catch (err) {
       setError(String(err));
@@ -406,12 +414,12 @@ export function Workflows() {
 
   return (
     <div className="workflows" role="group" aria-label="Workflows">
+      <div className="wb-section-head">
+        <h2>Workflows</h2>
+        {page && <span className="wb-section-meta">{page.rows.length}</span>}
+      </div>
       <p className="note">{WORKFLOWS_NOTE}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+      <StatusLine note={note} />
       {draft ? (
         <Editor
           draft={draft.def}
@@ -426,6 +434,7 @@ export function Workflows() {
         <div className="card-buttons">
           <button
             type="button"
+            className="wb-primary-btn"
             onClick={() => {
               setError(null);
               setDraft({ def: blankWorkflow(), isNew: true });
@@ -440,13 +449,31 @@ export function Workflows() {
           Skipped {problem}
         </p>
       ))}
-      {page === null && !note && <p className="empty">Loading workflows…</p>}
-      {page && (
+      {page === null && !note && (
+        <div className="wb-skel-grid" aria-busy="true">
+          <span className="sr-only">Loading workflows…</span>
+          {[0, 1].map((i) => (
+            <div key={i} className="wb-skel-card" aria-hidden="true">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </div>
+      )}
+      {page && page.rows.length === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">No workflows yet. Select New workflow above or paste a .workflow.toml file below to start.</p>
+        </div>
+      )}
+      {page && page.rows.length > 0 && (
         <ul className="rows" aria-label="All workflows">
           {page.rows.map(({ template: t, source }) => (
             <li key={t.id} className="card" aria-label={t.name}>
-              <div className="card-status">{SOURCE_LABEL[source]}</div>
-              <div className="card-title">{t.name}</div>
+              <div className="wb-card-head">
+                <div className="card-title">{t.name}</div>
+                <span className={SOURCE_PILL[source]}>{SOURCE_LABEL[source]}</span>
+              </div>
               <p className="card-detail-line">{t.summary}</p>
               <p className="card-detail-line">
                 {t.step.length} steps · Blocked after {t.retry.max} failed checks
@@ -467,7 +494,7 @@ export function Workflows() {
                   type="button"
                   className="quiet"
                   disabled={busy}
-                  onClick={() => void act(async () => setNote(`Saved ${await exportWorkflow(t.id)}.`))}
+                  onClick={() => void act(async () => ok(`Saved ${await exportWorkflow(t.id)}.`))}
                 >
                   Export
                 </button>
@@ -479,7 +506,7 @@ export function Workflows() {
                     onClick={() =>
                       void act(async () => {
                         setPage(await resetWorkflow(t.id));
-                        setNote(source === "yours" ? `Removed ${t.name}.` : `${t.name} is back to the built-in one.`);
+                        ok(source === "yours" ? `Removed ${t.name}.` : `${t.name} is back to the built-in one.`);
                       })
                     }
                   >
@@ -495,7 +522,7 @@ export function Workflows() {
         busy={busy}
         onImported={(next, name) => {
           setPage(next);
-          setNote(`Imported workflow ${name}.`);
+          ok(`Imported workflow ${name}.`);
         }}
       />
     </div>

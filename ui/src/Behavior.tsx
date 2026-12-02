@@ -169,14 +169,16 @@ export function Behavior({
       )}
       <h2>Automations &amp; limits</h2>
       <form onSubmit={saveQuiet}>
-        <label>
-          Quiet hours start
-          <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
-        </label>
-        <label>
-          Quiet hours end
-          <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
-        </label>
+        <div className="behavior-quiet-grid">
+          <label>
+            Quiet hours start
+            <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
+          </label>
+          <label>
+            Quiet hours end
+            <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
+          </label>
+        </div>
         <p className="note">{QUIET_NOTE}</p>
         <button type="submit">Save quiet hours</button>
       </form>
