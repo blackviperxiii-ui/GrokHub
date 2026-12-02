@@ -2975,6 +2975,7 @@ describe("Chat steering", () => {
 
   it("words the reply turns away go one by one once it ends, never shown as waiting", async () => {
     const ends = turns();
+    api.steerChat.mockResolvedValue(false);
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
@@ -2982,9 +2983,12 @@ describe("Chat steering", () => {
     await userEvent.type(box, "then deploy{Enter}");
     await userEvent.type(box, "and tell me{Enter}");
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledTimes(2));
+    expect(api.steerChat.mock.calls[0][1]).toBe("then deploy");
+    expect(api.steerChat.mock.calls[1][1]).toBe("and tell me");
     expect(box).toHaveValue("");
     expect(api.sendChat).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
+    expect(screen.queryByText("Queued for after this reply")).toBeNull();
     await act(async () => ends[0]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
