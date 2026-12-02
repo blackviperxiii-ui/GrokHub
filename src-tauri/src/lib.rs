@@ -1326,6 +1326,9 @@ async fn send_chat(
     // words it had.
     let untyped = untyped.unwrap_or_default();
     let typed = turns::typed_of(&state.config_dir, &conversation_id, &text, &untyped);
+    if let Some(ref reply) = reply_to {
+        history::note_quoted_reply(&state.config_dir, &conversation_id, reply, typed.as_str());
+    }
     // A chat opened from a Pulse card: its first message carries the card.
     let carry = state
         .card_carry
