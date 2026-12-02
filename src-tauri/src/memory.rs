@@ -1208,8 +1208,11 @@ pub struct ReflectResult {
     pub files: MemoryFiles,
 }
 
-/// Reflect over recent user lines in `chat_id` (or the last open chat): durable
-/// facts become AMR nodes when the memory repo is on, else learn_notes lines.
+/// Reflect over every saved chat, oldest first: each durable fact the user
+/// stated is written, a later line corrects an earlier one (forgetting the
+/// new line undoes it), and scratch chats are skipped. Run from a scratch
+/// chat (`chat_id`), it refuses. With the notes backend on, rule-matched
+/// facts also go into the note files, as before.
 pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult, String> {
     if !grokhub_agent::memory_writes_enabled() {
         return Ok(ReflectResult {
@@ -1218,71 +1221,38 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
             files: load_files()?,
         });
     }
-    let id = chat_id
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let chat = crate::settings::load(config_dir).last_chat;
-            (!chat.is_empty()).then_some(chat)
-        });
-    if id
-        .as_deref()
-        .is_some_and(grokhub_agent::scratch::is_scratch)
-    {
+    if chat_id.is_some_and(grokhub_agent::scratch::is_scratch) {
         return Ok(ReflectResult {
             status: "Scratch — no reflect".into(),
             diff: String::new(),
             files: load_files()?,
         });
     }
-    let pairs: Vec<(String, String)> = match &id {
-        Some(id) => crate::history::saved(config_dir, id)
-            .map(|info| grokhub_agent::transcript_pairs(&info))
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let facts = grokhub_core::reflect::fact_candidates(&pairs);
-    if facts.is_empty() {
-        return Ok(ReflectResult {
-            status: "Reflect: nothing new".into(),
-            diff: String::new(),
-            files: load_files()?,
-        });
-    }
-    if grokhub_agent::amr_enabled() {
-        let store = open_store()?;
-        let now = grokhub_core::now_ms();
-        let mut added = Vec::new();
-        for fact in &facts {
-            let write = grokhub_core::amr::LineWrite {
-                text: fact,
-                source: "reflect",
-                tags: Vec::new(),
-                confidence: 0.7,
-                revive: false,
-            };
-            if let Ok(grokhub_core::amr::Remembered::New(_)) =
-                grokhub_core::amr::remember_line(&store, &write, now)
-            {
-                added.push(format!("+ {fact}"));
-            }
+    let sessions = crate::history::all_saved(config_dir);
+    let store = open_store()?;
+    let pass = grokhub_agent::reflect_sessions(&store, &sessions, grokhub_core::now_ms())
+        .map_err(|err| err.to_string())?;
+    let mut diff = pass.diff();
+    if !grokhub_agent::amr_enabled() {
+        let notes_diff = reflect_into_notes(&pass.facts)?;
+        if !notes_diff.is_empty() {
+            diff = [diff, notes_diff]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        let diff = added.join("\n");
-        let status = if diff.is_empty() {
-            "Reflect: nothing new".into()
-        } else {
-            format!(
-                "Reflect: {} new {}",
-                added.len(),
-                if added.len() == 1 { "note" } else { "notes" }
-            )
-        };
-        return Ok(ReflectResult {
-            status,
-            diff,
-            files: load_files()?,
-        });
     }
+    Ok(ReflectResult {
+        status: pass.status(),
+        diff,
+        files: load_files()?,
+    })
+}
+
+/// The notes backend's copy of Reflect: rule-matched `facts` into USER.md,
+/// SOUL.md and MEMORY.md. Returns the files' diff.
+fn reflect_into_notes(facts: &[String]) -> Result<String, String> {
     let day: String = grokhub_core::oauth::unix_ms_to_rfc3339(grokhub_core::now_ms())
         .chars()
         .take(10)
@@ -1292,11 +1262,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
         .filter_map(|m| grokhub_core::learn_notes::note_from_message(m))
         .collect();
     if notes.is_empty() {
-        return Ok(ReflectResult {
-            status: "Reflect: nothing new".into(),
-            diff: String::new(),
-            files: load_files()?,
-        });
+        return Ok(String::new());
     }
     let mut diffs = Vec::new();
     let held = grokhub_agent::lock_notes()?;
@@ -1319,16 +1285,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
         diffs.push(edit.diff);
     }
     drop(held);
-    let diff = diffs.join("\n");
-    Ok(ReflectResult {
-        status: if diff.is_empty() {
-            "Reflect: nothing new".into()
-        } else {
-            "Reflect: notes updated".into()
-        },
-        diff,
-        files: load_files()?,
-    })
+    Ok(diffs.join("\n"))
 }
 
 const PRUNE_OFF: &str = "Memory retention runs in memory repo mode only.";
@@ -2608,31 +2565,55 @@ mod tests {
     }
 
     #[test]
-    fn reflect_with_no_chat_reports_nothing_new() {
+    fn reflect_with_no_saved_chat_says_there_is_nothing_to_read() {
         let _d = dirs("reflect");
         let done = reflect(&grokhub_agent::perm::config_dir(), None).unwrap();
-        assert_eq!(done.status, "Reflect: nothing new");
+        assert_eq!(done.status, "Reflect: no saved chats to read yet");
         assert!(done.diff.is_empty());
     }
 
-    #[test]
-    fn reflect_refuses_a_scratch_chat() {
-        let _d = dirs("reflect-scratch");
-        let done = reflect(
-            &grokhub_agent::perm::config_dir(),
-            Some("shell-scratch-a-b"),
+    fn said(id: &str, text: &str) {
+        let item = |role: &str, text: &str| grokhub_agent::InputItem::Message {
+            role: role.into(),
+            content: vec![grokhub_agent::ContentPart::InputText(text.into())],
+        };
+        grokhub_agent::record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[item("user", text), item("assistant", "Okay.")],
+            &grokhub_agent::Usage::default(),
+            "pool",
+            text,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn reflect_refuses_a_scratch_chat_and_skips_scratch_when_reading_every_chat() {
+        let d = dirs("reflect-scratch");
+        let dir = grokhub_agent::perm::config_dir();
+        let done = reflect(&dir, Some("shell-scratch-a-b")).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
-        // Reflect with no chat named falls back to the last chat: a scratch
-        // one is refused the same way.
-        let dir = grokhub_agent::perm::config_dir();
+        // The notes backend (an app.json with no memory_backend) and a
+        // scratch last chat: Reflect still reads every other chat, and the
+        // fact shows on Personal.
+        std::fs::write(dir.join("app.json"), "{}").unwrap();
+        said("shell-scratch-c-d", "I live on Mars");
+        said("shell-b", "I play after the kids are in bed");
         let mut saved = crate::settings::load(&dir);
         saved.last_chat = "shell-scratch-c-d".into();
         crate::settings::save(&dir, &saved).unwrap();
-        let fallback = reflect(&dir, None).unwrap();
-        assert_eq!(fallback.status, "Scratch — no reflect");
+        let done = reflect(&dir, None).unwrap();
+        assert_eq!(done.status, "Reflect: checked 1 chat, added 1");
+        let rows: Vec<String> = load(&d.workspace)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(rows, vec!["I play after the kids are in bed".to_string()]);
     }
 
     #[test]

@@ -176,7 +176,26 @@ pub fn detect_correction(text: &str) -> Option<Correction> {
             });
         }
     }
-    None
+    switched(trimmed, &lower)
+}
+
+/// "I switched from Firefox to Zen": the whole line is the fix, and the value
+/// after "from" is the one it replaces.
+fn switched(trimmed: &str, lower: &str) -> Option<Correction> {
+    const VERBS: [&str; 3] = ["switched from ", "moved from ", "changed from "];
+    let (at, verb) = VERBS
+        .iter()
+        .find_map(|verb| lower.find(verb).map(|at| (at, *verb)))?;
+    let from = at + verb.len();
+    let to = from + lower[from..].find(" to ")?;
+    let old = trimmed[from..to].trim();
+    let new = trimmed[to + " to ".len()..].trim();
+    (!old.is_empty() && !new.is_empty() && old.split_whitespace().count() <= 4).then(|| {
+        Correction {
+            fixed: trimmed.to_string(),
+            old_value: Some(old.to_string()),
+        }
+    })
 }
 
 fn split_not(rest: &str) -> Correction {
@@ -314,8 +333,9 @@ fn note_correction(
     } else {
         EdgeRel::Contradicts
     };
+    // Once per pair: a Reflect rerun must not re-hide a line the user put back.
     for target in targets.iter().filter(|id| id.as_str() != new_id) {
-        store.link(new_id, target, rel)?;
+        store.link_once(new_id, target, rel)?;
     }
     Ok(noted)
 }
