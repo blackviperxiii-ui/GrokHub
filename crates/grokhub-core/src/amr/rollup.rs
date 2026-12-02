@@ -18,6 +18,14 @@ pub const ROLLUP_SLOTS: usize = 3;
 pub const FILES_ROLLUP_SOURCE: &str = "scope-summary:files";
 /// `source` of a browsing-history grant's rollup. Not hidden on Personal.
 pub const HISTORY_ROLLUP_SOURCE: &str = "scope-summary:browser_history";
+/// `source` of the game library's playtime rollup. Not hidden on Personal.
+pub const LIBRARY_ROLLUP_SOURCE: &str = "scope-summary:library";
+/// The scope key the library rollup's slots are named by.
+pub const LIBRARY_ROLLUP_KEY: &str = "library";
+/// Minutes played that make a library game one the user plays.
+const PLAYED_MINUTES: u64 = 10 * 60;
+/// A game not played for this long is left out, as a games fact goes stale.
+const PLAYED_WITHIN_DAYS: u64 = 365;
 /// Visits to one topic's sites that make it "often".
 const OFTEN_VISITS: u64 = 10;
 /// Most game titles one files rollup names.
@@ -116,6 +124,37 @@ pub struct RollupFact {
     /// Names the line may leave out (every game title a folder holds, past
     /// the six the line names), kept as the fact's aliases.
     pub aliases: Vec<String>,
+}
+
+/// At most [`ROLLUP_SLOTS`] "Plays <title>" facts (games) from the game
+/// library: titles with at least 10 hours played and last played within a
+/// year of `now_ms`, most played first. The hours stay out of the line, so
+/// more play never rewrites it; a game with no last-played time is left out.
+pub fn library_rollup(games: &[crate::steam::SteamGame], now_ms: u64) -> Vec<RollupFact> {
+    let now_s = now_ms / 1000;
+    let mut played: Vec<(&str, u64)> = games
+        .iter()
+        .filter(|g| {
+            g.playtime_min >= PLAYED_MINUTES
+                && g.last_played > 0
+                && now_s.saturating_sub(g.last_played) <= PLAYED_WITHIN_DAYS * 86_400
+        })
+        .map(|g| (g.name.trim(), g.playtime_min))
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    played.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut out: Vec<RollupFact> = Vec::new();
+    for (name, _) in played {
+        let line = format!("Plays {name}");
+        if out.len() < ROLLUP_SLOTS && out.iter().all(|f| f.line != line) {
+            out.push(RollupFact {
+                line,
+                category: Category::Games,
+                aliases: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 /// Site topics by a host label. Only the topic ever reaches a fact.

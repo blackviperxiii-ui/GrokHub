@@ -188,7 +188,7 @@ pub struct MemoryRow {
     pub confidence: f32,
     pub sensitivity: Sensitivity,
     pub updated: String,
-    /// Waiting in the approval queue. Recall skips it.
+    /// A guess an older build left unapproved. Recall skips it.
     pub proposed: bool,
     /// The user paused it on Personal. Recall, the USER block and dreams skip it.
     pub paused: bool,
@@ -200,11 +200,14 @@ pub struct MemoryRow {
     pub evidence: u32,
     /// When it was last seen.
     pub last_seen: String,
+    /// Other names search finds it by ("wow" for "World of Warcraft").
+    pub aliases: Vec<String>,
 }
 
 impl MemoryRow {
     /// `- <text> · why: [<label>](<target>) · <updated>`.
-    /// A correction adds `· corrects: …`. A proposal adds `· waiting for approval`.
+    /// A correction adds `· corrects: …`. A guess an older build left
+    /// unapproved adds `· a guess, not used`.
     pub fn line(&self) -> String {
         let mut out = format!(
             "- {} · why: [{}]({}) · {}",
@@ -218,7 +221,7 @@ impl MemoryRow {
             out.push_str(&self.beside.join("; "));
         }
         if self.proposed {
-            out.push_str(" · waiting for approval");
+            out.push_str(" · a guess, not used");
         }
         if self.paused {
             out.push_str(" · paused");
@@ -233,9 +236,6 @@ impl MemoryRow {
 
     /// Which Personal group the row shows under.
     pub fn group(&self) -> PersonalGroup {
-        if self.proposed {
-            return PersonalGroup::Waiting;
-        }
         match self.node_type {
             NodeType::Preference => PersonalGroup::Likes,
             NodeType::Routine => PersonalGroup::Routines,
@@ -254,17 +254,15 @@ pub enum PersonalGroup {
     Routines,
     Needs,
     Thinking,
-    Waiting,
 }
 
 impl PersonalGroup {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::About,
         Self::Likes,
         Self::Routines,
         Self::Needs,
         Self::Thinking,
-        Self::Waiting,
     ];
 
     /// The heading Personal shows.
@@ -275,7 +273,6 @@ impl PersonalGroup {
             Self::Routines => "Your routines",
             Self::Needs => "What you need",
             Self::Thinking => "How you like things done",
-            Self::Waiting => "Waiting for your OK",
         }
     }
 
@@ -286,7 +283,7 @@ impl PersonalGroup {
             Self::Routines => NodeType::Routine,
             Self::Needs => NodeType::Need,
             Self::Thinking => NodeType::MindPrior,
-            Self::About | Self::Waiting => NodeType::Fact,
+            Self::About => NodeType::Fact,
         }
     }
 }
@@ -365,7 +362,13 @@ pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
         }
         out.push_str(&format!("\n## {}\n\n", group.label()));
         for r in mine {
-            let paused = if r.paused { " (paused)" } else { "" };
+            let paused = if r.paused {
+                " (paused)"
+            } else if r.proposed {
+                " (a guess, not used)"
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "- {}{paused} · {} · {}\n",
                 r.text,
@@ -381,6 +384,42 @@ pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
         out.push_str(&format!(
             "\n{locked} private notes are locked and not listed.\n"
         ));
+    }
+    out
+}
+
+/// The first line of the generated USER.md. A USER.md that starts with it
+/// was written by [`user_md_view`]; any other was written by hand.
+pub const USER_MD_HEAD: &str =
+    "Generated from About you. Change a fact on Personal; edits here are replaced.";
+
+/// USER.md as a read-only view of the facts: [`USER_MD_HEAD`], then each
+/// category's facts under its heading, in [`Category::ALL`] order. Only rows
+/// in use go in, and never a sealed one: the file is plain text on disk.
+pub fn user_md_view(rows: &[MemoryRow]) -> String {
+    let mut out = format!("{USER_MD_HEAD}\n\n# User\n");
+    let shown: Vec<&MemoryRow> = rows
+        .iter()
+        .filter(|r| r.in_use() && !r.sensitivity.sealed() && !r.text.trim().is_empty())
+        .collect();
+    for category in Category::ALL {
+        let mut lines: Vec<&str> = Vec::new();
+        for row in shown.iter().filter(|r| r.category == category) {
+            let text = row.text.trim();
+            if !lines.contains(&text) {
+                lines.push(text);
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {}\n\n", category.label()));
+        for line in lines {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if shown.is_empty() {
+        out.push_str("\nNothing learned yet.\n");
     }
     out
 }
@@ -484,6 +523,7 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 category: n.category(),
                 evidence: n.profile.evidence(),
                 last_seen: n.last_seen().to_string(),
+                aliases: n.profile.aliases.clone(),
             }
         })
         .collect();

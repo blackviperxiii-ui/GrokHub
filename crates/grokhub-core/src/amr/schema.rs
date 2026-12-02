@@ -121,6 +121,21 @@ impl Category {
         }
     }
 
+    /// The heading Personal and USER.md show.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Games => "Games",
+            Self::Hardware => "Hardware",
+            Self::Preferences => "Preferences",
+            Self::Goals => "Goals",
+            Self::Habits => "Habits",
+            Self::People => "People",
+            Self::Work => "Work",
+            Self::HowToHelp => "How to help",
+            Self::About => "About you",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, AmrError> {
         Self::ALL
             .into_iter()

@@ -259,7 +259,7 @@ export function MemoryMap({
         ))}
         <label className="memory-map-filter">
           <input type="checkbox" checked={onlyProposed} onChange={(e) => setOnlyProposed(e.target.checked)} />
-          Only lines waiting for your OK
+          Only guesses not used
         </label>
       </div>
       {graph.truncated && <p className="note">The map shows the newest {graph.nodes.length} lines.</p>}
@@ -304,7 +304,7 @@ export function MemoryMap({
             {layout.placed.map(({ node, x, y }) => {
               const name = nodeLabel(node);
               const state = [
-                node.proposed ? "waiting for your OK" : "",
+                node.proposed ? "a guess, not used" : "",
                 node.paused ? "not used" : "",
                 node.superseded ? "replaced" : "",
               ].filter(Boolean);

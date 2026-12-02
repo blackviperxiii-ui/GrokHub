@@ -171,12 +171,14 @@ pub fn stage_core_line(
 /// cards an earlier build posted, which quoted the line it proposed.
 pub const MORNING_CARD_SOURCE: &str = "dream-model";
 
-/// The morning line. It counts the proposals and quotes none: the line goes on
-/// a Pulse card, and a card keeps it after the proposal is paused or wiped.
-pub fn morning_text(proposed: &[String], lesson_applied: bool, threshold_log: &str) -> String {
-    let head = match proposed.len() {
-        0 => "Proposed nothing".to_string(),
-        n => format!("Proposed {n}"),
+/// The morning line. It counts the guesses that went live (at or over the
+/// calibrated bar) and quotes none: the line goes on a Pulse card, and a card
+/// keeps it after the fact is paused or wiped.
+pub fn morning_text(guessed: &[String], lesson_applied: bool, threshold_log: &str) -> String {
+    let head = match guessed.len() {
+        0 => "No new guesses".to_string(),
+        1 => "1 new guess in use".to_string(),
+        n => format!("{n} new guesses in use"),
     };
     let lesson = if lesson_applied {
         "applied dream-lessons"
@@ -258,7 +260,7 @@ mod tests {
         assert_eq!(morning.name(), "morning_summary");
         assert_eq!(
             morning.summary(),
-            Some("Proposed nothing. no lesson applied. reflect_min_confidence 0.70")
+            Some("No new guesses. no lesson applied. reflect_min_confidence 0.70")
         );
     }
 
@@ -269,7 +271,7 @@ mod tests {
         assert_eq!(queued.name(), "proposals_queued");
         let morning = queued
             .advance(DreamStep::Summarize {
-                text: "Proposed nothing. no lesson applied. reflect_min_confidence 0.70".into(),
+                text: "No new guesses. no lesson applied. reflect_min_confidence 0.70".into(),
             })
             .unwrap();
         assert_eq!(morning.name(), "morning_summary");
@@ -339,14 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn morning_line_counts_the_proposals_and_quotes_none() {
+    fn morning_line_counts_the_live_guesses_and_quotes_none() {
         assert_eq!(
             morning_text(
                 &["prefers quiet mornings".into()],
                 true,
                 "reflect_min_confidence 0.70"
             ),
-            "Proposed 1. applied dream-lessons. reflect_min_confidence 0.70"
+            "1 new guess in use. applied dream-lessons. reflect_min_confidence 0.70"
         );
         assert_eq!(
             morning_text(
@@ -357,7 +359,7 @@ mod tests {
                 false,
                 "reflect_min_confidence 0.75"
             ),
-            "Proposed 2. no lesson applied. reflect_min_confidence 0.75"
+            "2 new guesses in use. no lesson applied. reflect_min_confidence 0.75"
         );
     }
 }

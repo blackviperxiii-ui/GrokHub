@@ -167,7 +167,7 @@ pub use hooks::{
     discover_hooks, folder_trusted, hooks_by_trust, on_subagent_start, on_subagent_stop,
     set_folder_trust, HookInfo, HookOrigin, HookRun,
 };
-pub use identity::{identity_blocks, SOUL_BYTE_CAP, USER_BYTE_CAP};
+pub use identity::{identity_blocks, write_user_md, SOUL_BYTE_CAP, USER_BYTE_CAP};
 pub use lead::{lead_on, set_lead_session, LeadPhase};
 pub use mcp::{
     alias_elicit, app_call_tool, app_host_initialize, attach_elicit, configured, detach_elicit,

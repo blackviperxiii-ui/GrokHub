@@ -19,10 +19,23 @@ pub struct Notes {
     pub workspace_path: String,
     /// The cabin's AMR store is on, so these files are not what recall reads.
     pub amr: bool,
-    /// Learned-memory writes. Off stops notes, proposals and edits.
+    /// Learned-memory writes. Off stops notes, guesses and edits.
     pub writes_on: bool,
-    /// User-model rows, proposed ones included, newest first.
+    /// User-model rows, newest first. A guess an older build left
+    /// unapproved is one, marked `proposed`.
     pub rows: Vec<Row>,
+    /// The one-time "About you" cleanup, while its Undo lasts.
+    pub cleanup: Option<Cleanup>,
+}
+
+/// "Cleaned up N old entries. Undo" on About you, for 30 days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cleanup {
+    /// Old file, browsing and machine lines the cleanup took out.
+    pub cleaned: usize,
+    /// The last day Undo works, `YYYY-MM-DD` (UTC).
+    pub undo_until: String,
 }
 
 /// One learned line for the memory panel.
@@ -35,6 +48,7 @@ pub struct Row {
     pub source: String,
     /// When the line was written or last changed.
     pub updated: String,
+    /// A guess an older build left unapproved: not used until "Use it".
     pub proposed: bool,
     /// Kept, but chat, the profile block and the nightly review skip it.
     pub paused: bool,
@@ -42,10 +56,13 @@ pub struct Row {
     pub group: String,
     /// Claims this line corrects, joined for the panel.
     pub corrects: String,
+    /// What the fact is about: `games`, `hardware`, … `about`.
+    pub category: String,
+    /// Other names search finds it by ("wow").
+    pub aliases: Vec<String>,
 }
 
 /// The groups a line can be added to, as (key the page sends, name it shows).
-/// "Waiting for your OK" is not one: only learning puts a line there.
 pub const ADD_GROUPS: [(&str, PersonalGroup); 5] = [
     ("about", PersonalGroup::About),
     ("likes", PersonalGroup::Likes),
@@ -82,6 +99,8 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 pub fn load(workspace: &Path) -> Result<Notes, String> {
+    // Every Personal change ends here: USER.md follows the facts.
+    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
     let global = grokhub_agent::global_memory_path();
     let local = grokhub_agent::workspace_memory_path(workspace);
     Ok(Notes {
@@ -92,7 +111,40 @@ pub fn load(workspace: &Path) -> Result<Notes, String> {
         amr: grokhub_agent::amr_enabled(),
         writes_on: grokhub_agent::memory_writes_enabled(),
         rows: learned_rows(),
+        cleanup: cleanup_notice(),
     })
+}
+
+fn cleanup_notice() -> Option<Cleanup> {
+    let notice =
+        grokhub_core::amr::migration_notice(&grokhub_agent::amr_store(), grokhub_core::now_ms())?;
+    Some(Cleanup {
+        cleaned: notice.cleaned,
+        undo_until: grokhub_core::oauth::unix_ms_to_rfc3339(notice.undo_until_ms)
+            .chars()
+            .take(10)
+            .collect(),
+    })
+}
+
+/// Undo the one-time "About you" cleanup: every old line comes back byte
+/// for byte and its summaries go. Only this click undoes it; it is not a web
+/// command.
+#[tauri::command]
+pub(crate) async fn undo_profile_cleanup(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<Notes, String> {
+    let work = crate::workspace(&state);
+    crate::off_main(move || {
+        let store = open_store()?;
+        if !grokhub_core::amr::undo_profile_migration(&store, grokhub_core::now_ms())
+            .map_err(|err| err.to_string())?
+        {
+            return Err("The cleanup can't be undone any more.".into());
+        }
+        load(&work)
+    })
+    .await?
 }
 
 fn learned_rows() -> Vec<Row> {
@@ -108,6 +160,8 @@ fn learned_rows() -> Vec<Row> {
             updated: row.updated,
             proposed: row.proposed,
             corrects: row.beside.join("; "),
+            category: row.category.as_str().to_string(),
+            aliases: row.aliases,
         })
         .collect()
 }
@@ -344,6 +398,10 @@ pub fn set_writes(workspace: &Path, on: bool) -> Result<Notes, String> {
     grokhub_agent::set_memory_writes(on)?;
     load(workspace)
 }
+
+/// A save over the generated USER.md is refused: it follows the facts.
+pub const GENERATED: &str =
+    "USER.md is generated from About you. Change a fact on Personal instead.";
 
 pub const CHANGED: &str =
     "This file changed since you opened it, maybe from chat. Your edit was not saved; the page now shows the new text.";
@@ -998,6 +1056,8 @@ fn prev_exists(name: &str) -> bool {
 }
 
 pub fn load_files() -> Result<MemoryFiles, String> {
+    // The USER.md tab shows the facts as they are now.
+    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
     let soul = tab_path("SOUL.md")?;
     let user = tab_path("USER.md")?;
     let memory = tab_path("MEMORY.md")?;
@@ -1032,7 +1092,11 @@ pub fn load_files() -> Result<MemoryFiles, String> {
 pub fn save_file(name: &str, text: &str, base: &str) -> Result<(MemoryFiles, bool), String> {
     let path = tab_path(name)?;
     let _held = grokhub_agent::lock_notes()?;
-    if read(&path)? != base {
+    let now = read(&path)?;
+    if name == "USER.md" && now.starts_with(grokhub_core::amr::USER_MD_HEAD) {
+        return Err(GENERATED.into());
+    }
+    if now != base {
         return Err(CHANGED.into());
     }
     let stored = grokhub_core::redact_secrets(text);
@@ -1614,42 +1678,54 @@ mod tests {
         assert!(!grokhub_agent::workspace_memory_path(&d.workspace).exists());
     }
 
+    /// A row shows its source, date and category. Nothing writes a proposal
+    /// any more, so the guess an older build left unapproved is seeded as a
+    /// node file; OK makes it a fact in use, and USER.md then lists it.
     #[test]
-    fn a_learned_row_shows_source_and_date_and_approve_activates_it() {
+    fn a_learned_row_shows_source_date_and_category_and_ok_uses_an_old_guess() {
         let d = dirs("rows");
         let store = grokhub_agent::amr_store();
         store.init().unwrap();
-        let noted = grokhub_core::amr::propose_line(
-            &store,
-            "Lunch is at noon on Friday",
-            "chat:t-standup#2",
-            1_791_374_400_000,
+        let at = grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000);
+        std::fs::write(
+            store.root().join("nodes").join("fact-legacy-guess.md"),
+            format!(
+                "---\nid: fact-legacy-guess\ntype: fact\ncreated: {at}\nupdated: {at}\nsource: chat:t-standup#2\nconfidence: 0.4\ntags: [proposed]\n---\nLunch is at noon on Friday\n"
+            ),
         )
         .unwrap();
-        let id = noted.id().unwrap().to_string();
+        let id = "fact-legacy-guess";
         let notes = load(&d.workspace).unwrap();
         assert!(notes.writes_on);
+        assert_eq!(notes.cleanup, None);
         assert_eq!(notes.rows.len(), 1);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
         assert_eq!(notes.rows[0].source, "you said it in chat (turn 2)");
-        assert_eq!(
-            notes.rows[0].updated,
-            grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000)
-        );
+        assert_eq!(notes.rows[0].updated, at);
+        assert_eq!(notes.rows[0].group, "About you");
+        assert_eq!(notes.rows[0].category, "about");
         assert!(notes.rows[0].proposed);
-        let notes = approve_row(&d.workspace, &id).unwrap();
+        let notes = approve_row(&d.workspace, id).unwrap();
         assert_eq!(notes.rows.len(), 1);
         assert!(!notes.rows[0].proposed);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
+        let user_md = grokhub_agent::global_memory_path().with_file_name("USER.md");
+        assert_eq!(
+            std::fs::read_to_string(&user_md).unwrap(),
+            format!(
+                "{}\n\n# User\n\n## About you\n\n- Lunch is at noon on Friday\n",
+                grokhub_core::amr::USER_MD_HEAD
+            )
+        );
         let notes = set_writes(&d.workspace, false).unwrap();
         assert!(!notes.writes_on);
         assert_eq!(
-            edit_row(&d.workspace, &id, "Lunch is at 1")
+            edit_row(&d.workspace, id, "Lunch is at 1")
                 .unwrap_err()
                 .as_str(),
             "memory writes are off"
         );
-        let notes = forget_row(&d.workspace, &id).unwrap();
+        let notes = forget_row(&d.workspace, id).unwrap();
         assert!(notes.rows.is_empty());
         assert!(!notes.writes_on);
     }
@@ -1861,9 +1937,14 @@ mod tests {
             found.sort();
             found
         };
+        // USER.md is the generated view of the facts.
         assert_eq!(
             holding("quillfeather"),
-            ["amr/index.sqlite".to_string(), format!("amr/nodes/{id}.md")]
+            [
+                "amr/index.sqlite".to_string(),
+                format!("amr/nodes/{id}.md"),
+                "memory/USER.md".to_string()
+            ]
         );
         assert_eq!(
             holding("brambleton"),
@@ -2300,9 +2381,11 @@ mod tests {
             [
                 format!("amr/nodes/{stamps}.md"),
                 "amr/wiki/index.md".to_string(),
-                format!("amr/wiki/{stamps}.md")
+                format!("amr/wiki/{stamps}.md"),
+                "memory/USER.md".to_string()
             ]
         );
+        // A paused line also leaves the generated USER.md.
         pause_row(&d.workspace, &stamps, true).unwrap();
         assert_eq!(
             files_holding(&config, "brambleton"),
