@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -534,7 +535,9 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_file_name(format!(".webhooks.json.{}.tmp", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".webhooks.json.{}.{seq}.tmp", std::process::id()));
     crate::state::write_private_synced(&tmp, text.as_bytes()).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
