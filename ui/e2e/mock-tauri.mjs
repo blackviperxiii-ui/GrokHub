@@ -1080,7 +1080,6 @@ export function initScript(theme = "ops-dark") {
             settings: args?.settings ?? {
               localOnlyNonstop: false,
               codeLocalOnly: false,
-              backupBeforeRisky: false,
               maxRepeatedFailures: 3,
               stallTimeoutMins: 15,
               backupRetentionWarn: 20,
