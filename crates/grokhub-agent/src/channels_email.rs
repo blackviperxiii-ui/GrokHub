@@ -31,6 +31,10 @@ const MAX_FETCH: usize = 20;
 const MAX_SIZE: usize = 2 * 1024 * 1024;
 /// The longest line a server may send outside a literal.
 const MAX_LINE: usize = 64 * 1024;
+/// Maximum untagged IMAP responses buffered per command.
+const MAX_UNTAGGED: usize = 4096;
+/// Maximum continuation lines in one SMTP reply.
+const MAX_SMTP_LINES: usize = 128;
 
 /// The person's own mailbox.
 pub struct EmailLink {
@@ -373,6 +377,7 @@ impl<S: Read + Write> Imap<S> {
     /// One line, with any literals it announces read in full.
     fn response(&mut self) -> Result<Response, String> {
         let mut out = Response::default();
+        let mut total_literals: usize = 0;
         loop {
             let mut line = Vec::new();
             let n = (&mut self.io)
@@ -384,13 +389,20 @@ impl<S: Read + Write> Imap<S> {
             }
             let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\r', '\n']);
+            if out.text.len().saturating_add(line.len()) > MAX_LINE {
+                return Err("The IMAP server sent a response that is too long.".into());
+            }
             out.text.push_str(line);
             let Some(size) = literal_size(line) else {
                 return Ok(out);
             };
-            if size > MAX_SIZE + MAX_LINE {
+            let Some(next_total) = total_literals.checked_add(size) else {
+                return Err("The IMAP server sent more than this channel reads.".into());
+            };
+            if next_total > MAX_SIZE + MAX_LINE {
                 return Err("The IMAP server sent more than this channel reads.".into());
             }
+            total_literals = next_total;
             let mut bytes = vec![0; size];
             self.io
                 .read_exact(&mut bytes)
@@ -413,6 +425,9 @@ impl<S: Read + Write> Imap<S> {
         loop {
             let response = self.response()?;
             let Some(rest) = response.text.strip_prefix(&format!("{tag} ")) else {
+                if untagged.len() >= MAX_UNTAGGED {
+                    return Err("The IMAP server sent too many untagged responses.".into());
+                }
                 untagged.push(response);
                 continue;
             };
@@ -540,7 +555,12 @@ impl<S: Read + Write> Smtp<S> {
     /// One reply, joining `250-` continuation lines: its code and its text.
     fn reply(&mut self) -> Result<(u16, String), String> {
         let mut text = String::new();
+        let mut lines = 0usize;
         loop {
+            lines += 1;
+            if lines > MAX_SMTP_LINES {
+                return Err("The SMTP server sent too many continuation lines.".into());
+            }
             let mut line = Vec::new();
             let n = (&mut self.io)
                 .take(MAX_LINE as u64)
@@ -555,7 +575,11 @@ impl<S: Read + Write> Smtp<S> {
                 .get(..3)
                 .and_then(|c| c.parse().ok())
                 .ok_or("The SMTP server answered in a way this channel can't read.")?;
-            text.push_str(line.get(4..).unwrap_or(""));
+            let chunk = line.get(4..).unwrap_or("");
+            if text.len().saturating_add(chunk.len()) > MAX_LINE {
+                return Err("The SMTP server sent a reply that is too long.".into());
+            }
+            text.push_str(chunk);
             if line.as_bytes().get(3) != Some(&b'-') {
                 return Ok((code, text));
             }
