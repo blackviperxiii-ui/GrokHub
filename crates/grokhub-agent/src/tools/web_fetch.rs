@@ -453,7 +453,8 @@ pub(crate) fn parse_public_url(raw: &str) -> Result<UrlParts, String> {
     if scheme != "http" && scheme != "https" {
         return Err("only http and https urls are allowed".into());
     }
-    if rest.contains('@') {
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
         return Err("urls with userinfo are not allowed".into());
     }
     let (host, port, path_src) = split_host(rest)?;
@@ -1669,5 +1670,13 @@ mod tests {
             "{opened}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_public_url_allows_at_sign_in_path_or_query_but_refuses_userinfo() {
+        assert!(parse_public_url("http://user:pass@example.com/a").is_err());
+        let parts = parse_public_url("https://example.com/@alice?email=a@b.com").unwrap();
+        assert_eq!(parts.host, "example.com");
+        assert_eq!(parts.path, "/@alice?email=a@b.com");
     }
 }
