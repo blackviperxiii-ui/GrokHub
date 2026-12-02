@@ -10,7 +10,6 @@ const api = vi.hoisted(() => ({
   sendChat: vi.fn<(id: string, text: string) => Promise<string>>(),
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   loadChat: vi.fn<(id: string, limit?: number) => Promise<Transcript>>(),
-  answerPermission: vi.fn<(id: string, call: string, answer: string) => Promise<void>>(),
   onChatEvent: vi.fn<(h: (e: ChatEnvelope) => void) => Promise<() => void>>(),
 }));
 
@@ -60,7 +59,6 @@ beforeEach(() => {
     return () => {};
   });
   api.cancelChat.mockResolvedValue();
-  api.answerPermission.mockResolvedValue();
 });
 
 describe("ownChat and chatHint", () => {
@@ -96,7 +94,7 @@ describe("CardChat", () => {
     expect(await screen.findByRole("button", { name: "Send" })).toBeDisabled();
   });
 
-  it("streams the reply, asks for an OK and answers it, and Enter sends", async () => {
+  it("streams the reply, draws no OK card for a permission event, and Enter sends", async () => {
     api.loadChat.mockResolvedValue({
       id: "shell-1",
       title: "",
@@ -124,9 +122,9 @@ describe("CardChat", () => {
         event: { kind: "permission", id: "c1", title: "Run the installer", action: "", reason: "" },
       }),
     );
-    await userEvent.click(screen.getByRole("button", { name: "Allow" }));
-    expect(api.answerPermission).toHaveBeenCalledWith("shell-1", "c1", "allow");
     expect(screen.queryByText(/Run the installer/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Needs your OK" })).not.toBeInTheDocument();
   });
 
   it("Enter sends a reply on a linked card and Shift+Enter does not", async () => {

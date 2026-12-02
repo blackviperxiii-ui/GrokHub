@@ -145,10 +145,10 @@ fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
 
 /// Said when the GitHub MCP turns a request away and no token was found.
 const GITHUB_NEEDS_TOKEN: &str =
-    "GitHub needs the user's token: save it under Settings > Connectors > GitHub.";
+    "GitHub needs a sign-in: use Sign in on its row under MCPs & Connectors, or save a token under Settings > Connectors > GitHub.";
 
-/// The catalog's GitHub MCP address. GitHub's MCP takes a token only, so an
-/// entry at this address borrows the token saved under Connectors > GitHub.
+/// The catalog's GitHub MCP address. An entry at this address signs in in the
+/// browser, or borrows the token saved under Connectors > GitHub.
 fn catalog_github_url() -> &'static str {
     static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     URL.get_or_init(|| {
@@ -890,6 +890,24 @@ pub fn browser_attach_changed() -> Vec<String> {
         .collect()
 }
 
+/// The OAuth client id the bundled catalog carries for the server at `url`,
+/// used when its sign-in has no dynamic client registration.
+fn catalog_client_id(url: &str) -> Option<String> {
+    client_id_in(&grokhub_core::mcp_catalog::bundled().entries, url)
+}
+
+fn client_id_in(entries: &[grokhub_core::mcp_catalog::CatalogEntry], url: &str) -> Option<String> {
+    let wanted = url.trim_end_matches('/');
+    entries
+        .iter()
+        .find(|e| {
+            e.transport == "http"
+                && !e.oauth_client_id.trim().is_empty()
+                && e.url.trim_end_matches('/') == wanted
+        })
+        .map(|e| e.oauth_client_id.clone())
+}
+
 /// Sign in to an HTTP server in the browser `open` launches, then reconnect
 /// it with the new token. Returns the line naming the account.
 pub fn sign_in(name: &str, open: &dyn Fn(&str) -> Result<(), String>) -> Result<String, String> {
@@ -922,6 +940,7 @@ pub fn sign_in_until(
         std::time::Duration::from_secs(oauth::LOOPBACK_SECS),
         stop,
         oauth::Seal::UserFinished,
+        catalog_client_id(&url).as_deref(),
     )?;
     restart(name)?;
     Ok(line)
@@ -2482,10 +2501,10 @@ fn install_test_recs(tools: Vec<ToolRec>) -> TestGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_schema_named_in, begin_turn, chat_schema_tools, connect_in_background, doctor,
-        import_documents, install_test_listing, install_test_tools, invalidate, lock_slot, oauth,
-        read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now, tool_list,
-        try_dispatch, ForceCallError,
+        bare_schema_named_in, begin_turn, chat_schema_tools, client_id_in, connect_in_background,
+        doctor, import_documents, install_test_listing, install_test_tools, invalidate, lock_slot,
+        oauth, read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now,
+        tool_list, try_dispatch, ForceCallError,
     };
     use crate::gate::{decide, decide_with, mcp_policy_deny, Decision, Gate, PermMode};
     use crate::perm::ConfigGuard;
@@ -3909,6 +3928,176 @@ mod tests {
         shutdown_all();
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signed-out HTTP server `name` at a mock OAuth server shaped by `fixture`.
+    fn named_oauth_fixture(
+        label: &str,
+        name: &str,
+        fixture: oauth::tests::Fixture,
+    ) -> (std::path::PathBuf, oauth::tests::AuthMcp) {
+        let dir = crate::harness::test_dir(label);
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start_with(fixture);
+        let doc = format!(
+            r#"{{"mcpServers": {{"{name}": {{"url": "{}", "type": "http"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        (dir, server)
+    }
+
+    /// One browser sign-in, the provider's literal authorize page and
+    /// callback, and the connected row with its tools. Returns the link the
+    /// opener got and the sealed access token.
+    fn provider_sign_in(
+        name: &str,
+        authorize: &str,
+        client_id: &str,
+        state: &str,
+        code: &'static str,
+        access_token: &str,
+        tools: &[&str],
+    ) -> (String, String) {
+        let (dir, server) = named_oauth_fixture(
+            &format!("mcp-oauth-{name}"),
+            name,
+            oauth::tests::Fixture {
+                client_id: client_id.into(),
+                code: code.into(),
+                authorize: Some(authorize.into()),
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+                access_token: access_token.into(),
+                ..Default::default()
+            },
+        );
+        let _guard = ConfigGuard::set(&dir);
+        let _state = oauth::tests::FixedState::set(state);
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = opened.clone();
+        let approve = oauth::tests::approving_browser(code);
+        let line = sign_in(name, &move |link| {
+            *seen.lock().unwrap() = link.to_string();
+            approve(link)
+        })
+        .unwrap();
+        assert_eq!(line, format!("Signed in to {name}"));
+        let row = doctor().into_iter().find(|r| r.name == name).unwrap();
+        assert_eq!(row.status, "connected", "{row:?}");
+        assert_eq!(
+            row.sign_in,
+            super::SignIn::SignedIn(format!("Signed in to {name}"))
+        );
+        assert_eq!(
+            row.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            tools
+        );
+        let token = oauth::load(name).expect("sealed sign-in").access_token;
+        assert!(
+            !line.contains(&token),
+            "the status line never carries the token"
+        );
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = opened.lock().unwrap().clone();
+        (link, token)
+    }
+
+    fn query_value(link: &str, key: &str) -> Option<String> {
+        link.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")).map(str::to_string))
+    }
+
+    #[test]
+    fn github_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "github",
+            "https://github.com/login/oauth/authorize",
+            "test-client",
+            "abc123",
+            "test-code",
+            "tok-github-mock-0123456789",
+            &["list_issues", "list_repos"],
+        );
+        assert!(
+            link.starts_with("https://github.com/login/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("abc123"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-github-"));
+    }
+
+    #[test]
+    fn notion_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "notion",
+            "https://api.notion.com/v1/oauth/authorize",
+            "test-client",
+            "def456",
+            "test-code-n",
+            "tok-notion-mock-0123456789",
+            &["notion-fetch", "notion-search"],
+        );
+        assert!(
+            link.starts_with("https://api.notion.com/v1/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("def456"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-notion-"));
+    }
+
+    #[test]
+    fn a_third_catalog_oauth_server_signs_in_through_the_same_path() {
+        let (link, token) = provider_sign_in(
+            "slack",
+            "https://slack.com/oauth/v2/authorize",
+            "test-client",
+            "ghi789",
+            "test-code-s",
+            "tok-slack-mock-0123456789",
+            &["slack_search"],
+        );
+        assert!(
+            link.starts_with("https://slack.com/oauth/v2/authorize?"),
+            "{link}"
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("ghi789"));
+        assert_eq!((token.len(), &token[..10]), (25, "tok-slack-"));
+    }
+
+    #[test]
+    fn the_catalog_client_id_is_used_only_for_its_own_http_server() {
+        let mut entry = grokhub_core::mcp_catalog::bundled()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        entry.oauth_client_id = "test-client".into();
+        let entries = vec![entry.clone()];
+        assert_eq!(
+            client_id_in(&entries, "https://api.githubcopilot.com/mcp").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(client_id_in(&entries, "https://mcp.example.com/mcp"), None);
+        entry.oauth_client_id = "  ".into();
+        assert_eq!(
+            client_id_in(&[entry], "https://api.githubcopilot.com/mcp/"),
+            None
+        );
     }
 
     #[test]

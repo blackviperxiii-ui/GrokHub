@@ -95,22 +95,22 @@ describe("chatActivity", () => {
     expect(fold([{ kind: "done", stop: "halted" }], running)).toMatchObject({ status: "done", detail: "Halted" });
   });
 
-  it("a permission ask or a plan waits on the user", () => {
+  it("a permission ask or the agent's question waits on the user", () => {
     expect(
       fold([{ kind: "permission", id: "p1", title: "Run npm test", action: "run", reason: "" }]),
     ).toMatchObject({ status: "waiting", detail: "Needs your OK: Run npm test" });
     const plan: ChatEvent = {
       kind: "elicit",
       id: "e1",
-      server: "Plan",
-      message: "Step 1",
+      server: "Question",
+      message: "Which branch?",
       mode: "form",
       url: "",
       fieldName: null,
       fieldTitle: "",
       secret: false,
     };
-    expect(fold([plan])).toMatchObject({ status: "waiting", detail: "Plan ready for your OK" });
+    expect(fold([plan])).toMatchObject({ status: "waiting", detail: "Asks: Which branch?" });
   });
 
   it("a Deny from a notification puts the waiting turn back to running", () => {

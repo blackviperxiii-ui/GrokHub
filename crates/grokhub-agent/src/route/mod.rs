@@ -72,6 +72,7 @@ pub mod match_ask;
 pub mod policy;
 pub mod providers;
 pub mod quota;
+pub mod reactions;
 pub mod refresh;
 pub mod score;
 pub mod session_metrics;

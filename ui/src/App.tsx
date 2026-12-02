@@ -186,11 +186,6 @@ function Page({ shown, children }: { shown: boolean; children: ReactNode }) {
 /** How much of a run's reply its notification shows; Automations has the rest. */
 export const NOTICE_CHARS = 200;
 
-/** "your chat" -> "Your chat"; a quoted name stays as it is. */
-function capital(name: string): string {
-  return name.charAt(0).toUpperCase() + name.slice(1);
-}
-
 export function runNoticeText(run: RunNotice): string {
   const text = run.text.length > NOTICE_CHARS ? `${run.text.slice(0, NOTICE_CHARS).trimEnd()}…` : run.text;
   return `${run.name} ${run.ok ? "finished" : "failed"}${text ? `: ${text}` : ""}`;
@@ -449,8 +444,6 @@ export function App() {
         const id = envelope.conversationId;
         if (event.kind === "done" && event.stop !== "halted" && event.stop !== "cancelled")
           notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
-        else if (event.kind === "permission")
-          notifyChat("info", id, (name) => `${capital(name)} needs your OK: ${event.title}`, "Review");
         else if (event.kind === "error")
           notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
       }

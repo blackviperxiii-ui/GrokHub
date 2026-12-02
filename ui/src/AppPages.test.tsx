@@ -94,7 +94,7 @@ function settings(over: Partial<Settings> = {}): Settings {
     hasApiKey: true,
     workspace: "",
     workspacePath: "/home/user/work",
-    approvals: "ask",
+    approvals: "always",
     desktopControl: false,
     theme: "system",
     version: "3.1.0",
