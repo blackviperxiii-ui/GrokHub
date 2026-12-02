@@ -98,10 +98,13 @@ pub fn call_cost(ts_ms: u64, rec: &RouteRecord, reg: &Registry) -> CallCost {
         reg.get(&rec.used.model).map_or(0.0, |r| {
             let p = &r.meta.prices;
             let t = &out.tokens;
+            let (prompt, cached, completion) = p.rates_at(t.input).unwrap_or((
+                p.prompt.unwrap_or(0),
+                p.cached.or(p.prompt).unwrap_or(0),
+                p.completion.unwrap_or(0),
+            ));
             let fresh = t.input.saturating_sub(t.cached);
-            let cents = fresh * p.prompt.unwrap_or(0)
-                + t.cached * p.cached.or(p.prompt).unwrap_or(0)
-                + (t.out + t.reasoning) * p.completion.unwrap_or(0);
+            let cents = fresh * prompt + t.cached * cached + (t.out + t.reasoning) * completion;
             cents as f64 / 100_000_000.0 / 100.0
         })
     };
@@ -626,5 +629,37 @@ mod tests {
         assert_eq!((c.usd, c.background), (want, true));
         r.outcome.as_mut().unwrap().cost_usd = 0.25;
         assert_eq!(call_cost(5, &r, &reg).usd, 0.25);
+    }
+
+    #[test]
+    fn call_cost_uses_long_context_rates_past_threshold() {
+        use grokhub_core::model_registry::{Listing, ModelMeta, Prices, SourceKind};
+        let mut reg = Registry::default();
+        let meta = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(1_000_000),
+            prices: Prices {
+                prompt: Some(20_000),
+                cached: Some(5_000),
+                completion: Some(100_000),
+                long_context_threshold: Some(200_000),
+                prompt_long: Some(40_000),
+                completion_long: Some(200_000),
+                ..Prices::default()
+            },
+            ..ModelMeta::default()
+        };
+        reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, vec![meta])], &[], 1);
+        let mut r = rec("e", &[], None, false);
+        r.used.model = "grok-4.7".into();
+        r.outcome.as_mut().unwrap().tokens = RouteTokens {
+            input: 250_000,
+            cached: 200_000,
+            out: 1_000,
+            reasoning: 0,
+        };
+        let c = call_cost(5, &r, &reg);
+        let want = (50_000.0 * 40_000.0 + 200_000.0 * 10_000.0 + 1_000.0 * 200_000.0) / 1e8 / 100.0;
+        assert!((c.usd - want).abs() < 1e-12, "got {} want {}", c.usd, want);
     }
 }
