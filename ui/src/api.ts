@@ -30,6 +30,9 @@ export interface Settings {
   /** Settings → Defaults → Always collapse: thoughts start folded in every
    * chat. Missing from a desktop older than the setting. */
   alwaysCollapseThoughts?: boolean;
+  /** Settings → Defaults → Show thinking. Off hides Hangout thought cards.
+   * Missing from a desktop older than the setting, which reads as off. */
+  showThinking?: boolean;
   /** Settings → Let the app control the desktop. */
   desktopControl: boolean;
   /** Settings → Appearance. */
@@ -5119,8 +5122,14 @@ export function saveDefaults(
   workspace: string,
   approvals: Approvals,
   alwaysCollapseThoughts: boolean,
+  showThinking: boolean,
 ): Promise<Settings> {
-  return invoke<Settings>("save_defaults", { workspace, approvals, alwaysCollapseThoughts });
+  return invoke<Settings>("save_defaults", {
+    workspace,
+    approvals,
+    alwaysCollapseThoughts,
+    showThinking,
+  });
 }
 
 /** Settings → Privacy & data (src-tauri/src/privacy.rs). */

@@ -431,14 +431,23 @@ mod tests {
     #[test]
     fn sanitize_chat_error_strips_http_status_and_raw_json() {
         let s = sanitize_chat_error(r#"HTTP 500: {"error":"x"}"#);
-        assert!(!s.contains('{'), "{s}");
+        assert!(
+            !s.contains('{'),
+            "sanitized error must not contain raw json"
+        );
         assert_eq!(s, "x");
 
         let s2 = sanitize_chat_error(
             r#"HTTP 402: {"code":"personal-team-blocked:spending-limit","error":"You have run out of credits or need a Grok subscription."}"#,
         );
-        assert!(!s2.contains('{'), "{s2}");
-        assert!(s2.contains("$0 spending limit"), "{s2}");
+        assert!(
+            !s2.contains('{'),
+            "sanitized 402 error must not contain raw json"
+        );
+        assert!(
+            s2.contains("$0 spending limit"),
+            "expected spending limit hint"
+        );
 
         assert_eq!(sanitize_chat_error("boom"), "boom");
     }

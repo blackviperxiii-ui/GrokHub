@@ -450,13 +450,36 @@ export function isScratchChat(conversationId: string): boolean {
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
+/** `Hey there.` emitted twice in one bubble stays one copy. `haha` stays. */
+export function collapseExactRepeat(text: string): string {
+  const chars = [...text];
+  if (chars.length < 2 || chars.length % 2 !== 0) return text;
+  const mid = chars.length / 2;
+  const unit = chars.slice(0, mid).join("");
+  if (unit !== chars.slice(mid).join("")) return text;
+  return /[.!?]$/.test(unit.trimEnd()) ? unit : text;
+}
+
+function sameTurnReply(items: Item[], text: string): boolean {
+  if (!/[.!?]$/.test(text.trimEnd())) return false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user") return false;
+    if (item.kind === "assistant" && item.text === text) return true;
+  }
+  return false;
+}
+
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
   switch (event.kind) {
     case "text": {
       const last = items[items.length - 1];
       if (last?.kind === "assistant" && last.streaming) {
-        return [...items.slice(0, -1), { ...last, text: last.text + event.text }];
+        if (event.text === last.text && /[.!?]$/.test(last.text.trimEnd())) return items;
+        const joined = collapseExactRepeat(last.text + event.text);
+        return [...items.slice(0, -1), { ...last, text: joined }];
       }
+      if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
     // Thinking streams into the thought just above, until a tool card or
@@ -2303,10 +2326,17 @@ export function Chat({
     scrollLogToBottom(logRef.current, endRef.current);
     snapping.current = false;
   });
+  const snapIfNotFinding = useEffectEvent(() => {
+    if (!findOpen) snapToEnd();
+  });
+  const snapIfPinnedAndNotFinding = useEffectEvent(() => {
+    if (!findOpen && logAtEnd.current) snapToEnd();
+  });
+  const shouldSnapOnResume = useEffectEvent(() => !findOpen && logAtEnd.current);
   useLayoutEffect(() => {
     logAtEnd.current = true;
     skipNextResize.current = false;
-    if (!findOpen) snapToEnd();
+    snapIfNotFinding();
   }, [conversationId]);
   const followEnd = useEffectEvent((before: Item[]) => {
     if (findOpen) return;
@@ -2326,12 +2356,12 @@ export function Chat({
   useLayoutEffect(() => {
     const resumed = !wasActive.current && active;
     wasActive.current = active;
-    if (!resumed || findOpen || !logAtEnd.current) return;
+    if (!resumed || !shouldSnapOnResume()) return;
     snapToEnd();
     const raf =
       typeof requestAnimationFrame === "function"
         ? requestAnimationFrame(() => {
-            if (!findOpen && logAtEnd.current) snapToEnd();
+            snapIfPinnedAndNotFinding();
           })
         : 0;
     return () => {
@@ -2346,7 +2376,7 @@ export function Chat({
         skipNextResize.current = false;
         return;
       }
-      if (!findOpen && logAtEnd.current) snapToEnd();
+      snapIfPinnedAndNotFinding();
     };
     log.addEventListener("load", onLateLayout, true);
     if (typeof ResizeObserver === "undefined") {
@@ -3391,6 +3421,13 @@ export function Chat({
           }
           const i = row.index;
           const item = items[i];
+          if (item.kind === "thought" && settings?.showThinking === false && !embedded) {
+            return (
+              <Fragment key={i}>
+                <span hidden data-row={i} />
+              </Fragment>
+            );
+          }
           if (item.kind === "tools") {
             const key = `saved-${i}-${item.text}`;
             return (

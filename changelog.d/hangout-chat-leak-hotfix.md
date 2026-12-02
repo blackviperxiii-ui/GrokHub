@@ -1,0 +1,1 @@
+- Hangout chat hides reasoning unless Show thinking is on, strips echoed prompt text, keeps one reply and the selected personality, and skips chips while hanging out.

@@ -338,6 +338,9 @@ impl Session {
         if moved.switched {
             lines.push(voice_flow::handoff_line(voice.name.trim()));
         }
+        if low_mood {
+            lines.push(voice_flow::LOW_MOOD_TONE.to_string());
+        }
         lines.push(voice_flow::depth_note(&voice));
         let serious = view.intent == "repair"
             || view.care == "critical"
@@ -425,6 +428,25 @@ mod tests {
         assert!(!fix.contains("Quip slot"), "no jokes while fixing: {fix}");
         forget(id);
         assert_eq!(active_voice(id), None);
+    }
+
+    #[test]
+    fn a_low_mood_stays_sarcastic_sidekick() {
+        let id = "vs-low-sidekick";
+        register(id, cfg("sarcastic-sidekick", None));
+        let home = step(id, view("hey, what's up", "chat", "calm"));
+        assert!(home.contains("Stay in voice: Sarcastic Sidekick"), "{home}");
+        assert!(!home.contains("speak as Gentle Listener"), "{home}");
+        let note = step(id, view("been sick since friday", "chat", "low"));
+        assert_eq!(active_voice(id).as_deref(), Some("sarcastic-sidekick"));
+        assert!(note.contains("Stay in voice: Sarcastic Sidekick"), "{note}");
+        assert!(
+            note.contains("They sound low or unwell: be gentler inside your own voice; no jokes at their expense; keep your usual style."),
+            "{note}"
+        );
+        assert!(!note.contains("speak as Gentle Listener"), "{note}");
+        assert!(!note.contains("Follow only these"), "{note}");
+        forget(id);
     }
 
     #[test]

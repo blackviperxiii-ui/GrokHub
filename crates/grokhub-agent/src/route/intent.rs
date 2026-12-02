@@ -598,6 +598,27 @@ fn one_reply_each(mut read: TurnRead, cx: &TurnCx) -> TurnRead {
     read
 }
 
+/// Small talk, a feeling, or hanging out: no next-step chips. A question or a
+/// task still can.
+pub fn small_talk_turn(ask: &str) -> bool {
+    use crate::brain::{BriefInput, Intent};
+    let own = ask::own_words(ask).trim();
+    if own.is_empty() {
+        return false;
+    }
+    let low = own.to_ascii_lowercase();
+    if low.contains("been sick") || low.contains("what's up") || low.contains("whats up") {
+        return true;
+    }
+    match crate::brain::rules(&BriefInput {
+        text: own,
+        ..Default::default()
+    }) {
+        Some(brief) => brief.intent == Intent::Chat,
+        None => false,
+    }
+}
+
 /// The running turn's ask is casual talk, not work: small talk, a feeling, a
 /// quick question. A task, a repair, research, something to make or a
 /// background job is work.
