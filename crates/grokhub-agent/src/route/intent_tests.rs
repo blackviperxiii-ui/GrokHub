@@ -482,3 +482,17 @@ fn read_running_does_not_panic_when_unicode_lowercase_changes_byte_length() {
     let read = read_turn("btw: \u{0130} fix the bug", &RUNNING);
     assert!(matches!(read.route, TurnRoute::Side | TurnRoute::Steer));
 }
+
+#[test]
+fn read_intent_handles_multibyte_utf8_services_without_panicking() {
+    let services = vec!["über".to_string(), "".to_string()];
+    let ctx = IntentCtx {
+        connected_services: &services,
+        board_connector: None,
+    };
+    assert_eq!(read_intent("überx", &ctx), UserIntent::General);
+    assert_eq!(
+        read_intent("use über", &ctx),
+        UserIntent::CallTool("über".into())
+    );
+}

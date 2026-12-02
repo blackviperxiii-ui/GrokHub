@@ -132,15 +132,43 @@ pub struct HybridRunOutcome {
     pub todos: Vec<TodoItem>,
 }
 
+fn is_windows_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn strip_workspace_prefix<'a>(s: &'a str, ws_trimmed: &str) -> Option<&'a str> {
+    if ws_trimmed.is_empty() || s.len() < ws_trimmed.len() || !s.is_char_boundary(ws_trimmed.len())
+    {
+        return None;
+    }
+    let head = &s[..ws_trimmed.len()];
+    let matched = if cfg!(windows) || is_windows_drive_abs(ws_trimmed) {
+        head.eq_ignore_ascii_case(ws_trimmed)
+    } else {
+        head == ws_trimmed
+    };
+    if !matched {
+        return None;
+    }
+    let rest = &s[ws_trimmed.len()..];
+    (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+}
+
 fn norm_rel(raw: &str, workspace: &Path) -> Option<String> {
     let ws_norm = workspace.to_string_lossy().replace('\\', "/");
     let ws_trimmed = ws_norm.trim_end_matches('/');
     let mut s = raw.trim().replace('\\', "/");
-    if !ws_trimmed.is_empty()
-        && let Some(stripped) = s.strip_prefix(ws_trimmed)
-        && (stripped.is_empty() || stripped.starts_with('/'))
-    {
-        s = stripped.trim_start_matches('/').to_string();
+    if ws_norm == "/" {
+        if let Some(stripped) = s.strip_prefix('/') {
+            s = stripped.trim_start_matches('/').to_string();
+        } else if is_windows_drive_abs(&s) {
+            return None;
+        }
+    } else if let Some(stripped) = strip_workspace_prefix(&s, ws_trimmed) {
+        s = stripped.to_string();
+    } else if s.starts_with('/') || is_windows_drive_abs(&s) {
+        return None;
     }
     let trailing_slash = s.ends_with('/') && s.len() > 1;
     let mut parts = Vec::new();
@@ -318,6 +346,8 @@ where
                 if let Some(item) = todos.get_mut(idx) {
                     item.status = "completed".to_string();
                 }
+            } else if let Some(item) = todos.get_mut(idx) {
+                item.status = "cancelled".to_string();
             }
             escalated.push(reason);
             continue;
@@ -688,5 +718,57 @@ mod tests {
         assert!(!path_in_scope("src/../../etc/passwd", &["src/".into()], ws));
         assert!(!path_in_scope("../secret", &["src/".into()], ws));
         assert!(path_in_scope("src/nested/../main.rs", &["src/".into()], ws));
+    }
+
+    #[test]
+    fn path_in_scope_rejects_outside_absolute_paths_and_accepts_windows_workspace_prefix() {
+        let unix_ws = Path::new("/repo");
+        assert!(!path_in_scope("/src/main.rs", &["src/".into()], unix_ws));
+        assert!(!path_in_scope("/etc/passwd", &["etc/".into()], unix_ws));
+        assert!(path_in_scope(
+            "/repo/src/main.rs",
+            &["src/".into()],
+            unix_ws
+        ));
+
+        let win_ws = Path::new("C:\\Repo");
+        assert!(path_in_scope(
+            "c:\\repo\\src\\main.rs",
+            &["src/".into()],
+            win_ws
+        ));
+        assert!(!path_in_scope(
+            "D:\\repo\\src\\main.rs",
+            &["src/".into()],
+            win_ws
+        ));
+        assert!(!path_in_scope("/src/main.rs", &["src/".into()], win_ws));
+    }
+
+    #[test]
+    fn code_holds_sidecar_failed_online_marks_todo_cancelled() {
+        let ws = Path::new("C:/repo");
+        let steps = vec![sample_steps()[0].clone()];
+        let all_tools = all_coding_tools();
+        let prev = super::super::local_sidecar::holder();
+        super::super::local_sidecar::set_holder(super::super::local_sidecar::SidecarHolder::Code);
+
+        let out = execute_hybrid_plan(
+            false,
+            ws,
+            "System intro.",
+            &all_tools,
+            &steps,
+            |_step, _input, _tools, _attempt| unreachable!("must not run locally"),
+            |_step, _reason| Err("online failed".into()),
+        );
+
+        match prev {
+            Some(h) => super::super::local_sidecar::set_holder(h),
+            None => super::super::local_sidecar::clear_holder(),
+        }
+
+        assert!(out.completed_steps.is_empty());
+        assert_eq!(out.todos[0].status, "cancelled");
     }
 }

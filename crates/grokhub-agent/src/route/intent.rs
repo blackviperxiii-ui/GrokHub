@@ -896,6 +896,9 @@ const CALL_ACTION_VERBS: &[&str] = &[
 ];
 
 fn has_standalone_word(haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(idx) = haystack[start..].find(phrase) {
         let abs = start + idx;
@@ -913,7 +916,8 @@ fn has_standalone_word(haystack: &str, phrase: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
