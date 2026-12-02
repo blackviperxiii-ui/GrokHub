@@ -1,0 +1,1 @@
+- `/queue` and the waiting list above the composer are gone: every message typed while a reply runs steers it, and Activity no longer lists queued messages.

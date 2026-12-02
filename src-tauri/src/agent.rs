@@ -161,6 +161,9 @@ pub enum UiEvent {
     Text {
         text: String,
     },
+    /// The current attempt's text is dropped. The page cuts the streaming
+    /// bubble back to the text from before that attempt.
+    DraftDropped,
     /// The model's thinking as it streams: shown above the reply, open or
     /// folded, and never part of the reply. The chat saves it for the chat
     /// view only (`history::Role::Thought`).
@@ -291,11 +294,15 @@ pub enum UiEvent {
         recovery: String,
         tool_ran_not_verified: bool,
     },
-    /// Model badge under an on-device reply (Order 0.104 Spec v2): display
+    /// Model badge under a reply (Order 0.104 Spec v2): display
     /// name only, optional under-bar marker, optional non-routing warning.
     /// Not saved; a reopened chat shows none.
     ModelLine {
         text: String,
+        /// The id of the model that answered. The chat shows the badge on its
+        /// first reply and when this differs from the reply before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         under_bar: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,6 +588,7 @@ fn made_video(tool: &str, status: &str, detail: &str) -> Option<String> {
 pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
+        AcpEvent::DraftDropped => UiEvent::DraftDropped,
         AcpEvent::Thought(text) => UiEvent::Thought { text },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),
@@ -1429,11 +1437,13 @@ fn turn_ends(chat: &str) {
     }
 }
 
-/// The model badge for `conversation_id`'s on-device reply, taken so it never
-/// outlives its turn: none for a side answer, whose reply has no bubble of
-/// its own to sit under.
+/// The model badge for `conversation_id`'s reply, on-device or cloud, taken
+/// so it never outlives its turn: none for a side answer, whose reply has no
+/// bubble of its own to sit under. Every reply carries its model id; the chat
+/// decides which ones show (the first, then a change of model).
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
     let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
+    let model = grokhub_agent::route::local_live::take_model(conversation_id);
     let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
     let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
@@ -1442,6 +1452,7 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     }
     (session != SessionMode::Btw).then_some(UiEvent::ModelLine {
         text,
+        model,
         under_bar,
         warning,
     })
@@ -1709,6 +1720,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         };
         let mut stop = String::new();
         let mut error = None;
+        let mut reply_fold = grokhub_core::chat_view::ReplyAccum::new();
         let mut reply = String::new();
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
@@ -1791,7 +1803,12 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     if text.is_empty() {
                         return;
                     }
-                    reply.push_str(text);
+                    reply_fold.push_text(text);
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::DraftDropped => {
+                    reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
                 // the saved chat never see it. Strip chip trailers so raw
@@ -1822,6 +1839,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                         Some((_, kept)) => *kept = row,
                         None => tool_rows.push((id.clone(), row)),
                     }
+                    reply_fold.saw_tool();
                 }
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
@@ -1841,11 +1859,13 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     if !tail.is_empty() {
                         let tail = grokhub_core::strip_prompt_echo(&tail, &echo);
                         if !tail.is_empty() {
-                            reply.push_str(&tail);
+                            reply_fold.push_text(&tail);
+                            reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
                     reply = grokhub_core::collapse_exact_repeat(&reply);
+                    reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // evidence receipt the harness recorded for it, then the
@@ -1916,7 +1936,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     replaced_text,
                 } => {
                     if let Some(t) = replaced_text {
-                        reply = t.clone();
+                        reply_fold.replace(t.clone());
+                        reply = reply_fold.text().to_string();
                     }
                     if !paths.is_empty() && !reply.trim().is_empty() {
                         grokhub_agent::grounding::note_unverified(
@@ -2008,6 +2029,22 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
+    #[test]
+    fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
+        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        fold.push_text("A");
+        fold.drop_draft();
+        fold.push_text("B");
+        assert_eq!(fold.text(), "B");
+
+        let mut kept = grokhub_core::chat_view::ReplyAccum::new();
+        kept.push_text("A");
+        kept.saw_tool();
+        kept.push_text("B");
+        assert_eq!(kept.text(), "AB");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3012,6 +3049,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Gemma 4 E2B".into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3021,6 +3059,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Qwen3-Coder 14B".into(),
+                model: Some("qwen3-coder-14b-heretic-q4_k_m".into()),
                 under_bar: true,
                 warning: None,
             })
@@ -3028,6 +3067,7 @@ mod tests {
             serde_json::json!({
                 "kind": "modelLine",
                 "text": "Qwen3-Coder 14B",
+                "model": "qwen3-coder-14b-heretic-q4_k_m",
                 "underBar": true
             })
         );
@@ -3035,7 +3075,7 @@ mod tests {
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             None,
-            "no on-device reply, no line"
+            "no reply at all, no line"
         );
         let line = "Gemma 4 E2B";
         grokhub_agent::route::local_live::keep_line(id, line.into());
@@ -3043,6 +3083,7 @@ mod tests {
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
                 text: line.into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3052,6 +3093,46 @@ mod tests {
         grokhub_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(model_line_event(SessionMode::Btw, id), None);
         assert_eq!(model_line_event(SessionMode::Chat, id), None);
+    }
+
+    #[test]
+    fn a_cloud_reply_and_an_on_device_reply_each_carry_their_model_id() {
+        let id = "shell-model-line-ids-test";
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Grok 4.7".into(),
+                model: Some("grok-4.7".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        grokhub_agent::route::local_live::keep_model(
+            id,
+            "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Qwen3-Coder 30B-A3B".into(),
+                model: Some("qwen3-coder-30b-a3b-heretic-q4_k_m".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Btw, id),
+            None,
+            "no bubble on a side answer"
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            None,
+            "and nothing left behind"
+        );
     }
 
     #[test]

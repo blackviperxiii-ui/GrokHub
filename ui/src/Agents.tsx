@@ -542,6 +542,10 @@ export function Agents({
     setBranchName("");
     setCommitAsk(null);
     setCommitSaid(null);
+    setBusy(null);
+    setStarted([]);
+    setSteering(null);
+    setSteerText("");
   }
   /** The chat on screen now, for a call that answers after a switch. */
   const onScreen = useRef(conversationId);
@@ -571,16 +575,18 @@ export function Agents({
     if (!conversationId || !active || live) return;
     const id = conversationId;
     let gone = false;
+    let asked = 0;
     function read() {
       if (document.hidden) return;
+      const mine = ++asked;
       getQueue(id).then(
         (next) => {
-          if (gone) return;
+          if (gone || mine !== asked) return;
           setQueue(next);
           setNote(null);
         },
         (err) => {
-          if (!gone) setNote(String(err));
+          if (!gone && mine === asked) setNote(String(err));
         },
       );
     }
@@ -789,30 +795,36 @@ export function Agents({
 
   async function stop(taskId?: string) {
     if (!conversationId) return;
+    const id = conversationId;
     setBusy(taskId ?? "*");
     try {
-      setQueue(await stopTask(conversationId, taskId));
+      const next = await stopTask(id, taskId);
+      if (onScreen.current !== id) return;
+      setQueue(next);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      if (onScreen.current === id) setNote(String(err));
     } finally {
-      setBusy(null);
+      if (onScreen.current === id) setBusy(null);
     }
   }
 
   async function steer(taskId: string) {
     const words = steerText.trim();
     if (!conversationId || !words) return;
+    const id = conversationId;
     setBusy(`steer:${taskId}`);
     try {
-      setQueue(await steerTask(conversationId, taskId, words));
+      const next = await steerTask(id, taskId, words);
+      if (onScreen.current !== id) return;
+      setQueue(next);
       setSteering(null);
       setSteerText("");
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      if (onScreen.current === id) setNote(String(err));
     } finally {
-      setBusy(null);
+      if (onScreen.current === id) setBusy(null);
     }
   }
 

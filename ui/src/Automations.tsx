@@ -23,6 +23,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead } from "./ui";
+import "./Automations.css";
 
 export function resultLine(result: RunResult): string {
   if (result.error) return result.error;
@@ -95,7 +96,19 @@ export function Automations({
   const [keepBusy, setKeepBusy] = useState(false);
 
   useEffect(() => {
-    if (active) listAutomations().then(setRows, (err) => setNote(String(err)));
+    if (!active) return;
+    let stale = false;
+    listAutomations().then(
+      (got) => {
+        if (!stale) setRows(got);
+      },
+      (err) => {
+        if (!stale) setNote(String(err));
+      },
+    );
+    return () => {
+      stale = true;
+    };
   }, [active]);
 
   // Desktop only: a phone or web remote without the command hides the switch.
@@ -143,12 +156,23 @@ export function Automations({
     let stop: (() => void) | undefined;
     let dropped = false;
     void onAutomationRan(({ id, result }) => {
+      if (dropped) return;
       setResults((now) => ({ ...now, [id]: resultLine(result) }));
-      listAutomations().then(setRows, (err) => setNote(String(err)));
-    }).then((unlisten) => {
-      if (dropped) unlisten();
-      else stop = unlisten;
-    });
+      listAutomations().then(
+        (got) => {
+          if (!dropped) setRows(got);
+        },
+        (err) => {
+          if (!dropped) setNote(String(err));
+        },
+      );
+    }).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
     return () => {
       dropped = true;
       stop?.();
@@ -255,26 +279,29 @@ export function Automations({
     }
   }
 
+  const activeCount = rows?.filter((r) => r.enabled).length ?? 0;
+
   return (
     <PageShell className="automations" aria-label="Automations">
-      <PageHead title="Automations" />
-      <form className="add" onSubmit={add}>
-        <input
-          aria-label="New automation"
-          placeholder="every weekday at 9am summarize my inbox"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-        <button type="submit" disabled={!draft.trim()}>
-          Add
-        </button>
-      </form>
-      <p className="note">
+      <PageHead title="Automations">
         {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run follows your
         Approvals setting, and anything that would need your OK is skipped.
-      </p>
+      </PageHead>
+      <div className="auto-composer">
+        <form className="add" onSubmit={add}>
+          <input
+            aria-label="New automation"
+            placeholder="every weekday at 9am summarize my inbox"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          <button type="submit" className="cta" disabled={!draft.trim()}>
+            Add
+          </button>
+        </form>
+      </div>
       {keepRunning !== null && (
-        <div className="keep-running" role="group" aria-label={KEEP_RUNNING}>
+        <div className="keep-running auto-service" role="group" aria-label={KEEP_RUNNING}>
           <Toggle
             checked={keepRunning}
             disabled={keepBusy}
@@ -290,96 +317,149 @@ export function Automations({
           {note}
         </p>
       )}
-      {rows === null && !note && <p className="empty">Loading automations…</p>}
-      {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
-      <ul className="rows">
-        {rows?.map((row) => {
-          const check = checkLine(row);
-          const wait = waitLine(row);
-          const life = lifecycleLine(row);
-          return (
-          <li key={row.id} className="card automation" aria-label={row.name}>
-            <div className="card-title">{row.name}</div>
-            <div className="card-status">{row.summary}</div>
-            {check && <div className="card-check">{check}</div>}
-            {wait && <div className="card-check">{wait}</div>}
-            {life && <div className="card-status">{life}</div>}
-            {row.health && <div className="card-health">{row.health}</div>}
-            {results[row.id] && <pre className="card-detail">{results[row.id]}</pre>}
-            {editing?.id === row.id && (
-              <form className="add" onSubmit={saveEdit}>
-                <input
-                  aria-label={`Edit ${row.name}`}
-                  value={editing.text}
-                  onChange={(e) => setEditing({ id: row.id, text: e.target.value })}
-                />
-                <button type="submit" disabled={!editing.text.trim()}>
-                  Save
-                </button>
-                <button type="button" className="quiet" onClick={() => setEditing(null)}>
-                  Cancel
-                </button>
-              </form>
-            )}
-            {asking === row.id ? (
-              <ConfirmRow
-                question={`Remove ${row.name}?`}
-                detail="It won't run again."
-                action="Remove"
-                onConfirm={() => {
-                  setAsking(null);
-                  void act(() => removeAutomation(row.id));
-                }}
-                onCancel={() => setAsking(null)}
-              />
-            ) : (
-            <div className="card-buttons">
-              <button
-                type="button"
-                disabled={running !== null}
-                onClick={() => void run(row.id)}
-              >
-                {running === row.id ? "Running…" : "Run now"}
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => void act(() => setAutomationEnabled(row.id, !row.enabled))}
-              >
-                {row.enabled ? "Pause" : "Resume"}
-              </button>
-              {row.describe !== null && (
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={editing?.id === row.id}
-                  onClick={() => setEditing({ id: row.id, text: row.describe ?? "" })}
-                >
-                  Edit
-                </button>
-              )}
-              <button
-                type="button"
-                className="quiet danger"
-                onClick={() => setAsking(row.id)}
-              >
-                Remove…
-              </button>
+      <section className="auto-section" aria-label="Scheduled">
+        <div className="auto-section-head">
+          <h3>Scheduled</h3>
+          {rows !== null && (
+            <span className="auto-section-meta">
+              {activeCount} active · {rows.length} total
+            </span>
+          )}
+        </div>
+        {rows === null && !note && (
+          <div className="auto-skel-grid" aria-busy="true">
+            <div className="card automation">
+              <p className="empty">Loading automations…</p>
+              <div className="auto-skel" aria-hidden="true" />
+              <div className="auto-skel auto-skel--short" aria-hidden="true" />
             </div>
-            )}
-          </li>
-          );
-        })}
-      </ul>
+          </div>
+        )}
+        {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
+        <ul className="rows">
+          {rows?.map((row) => {
+            const check = checkLine(row);
+            const wait = waitLine(row);
+            const life = lifecycleLine(row);
+            const isRunning = running === row.id;
+            const pillClass = isRunning
+              ? " auto-pill--running"
+              : row.enabled
+                ? " auto-pill--active"
+                : "";
+            const pillLabel = isRunning ? "Running" : row.enabled ? "Active" : "Paused";
+            return (
+              <li
+                key={row.id}
+                className={`card automation${row.enabled ? "" : " auto-card--paused"}`}
+                aria-label={row.name}
+              >
+                <div className="auto-card-head">
+                  <div className="card-title">{row.name}</div>
+                  <span className={`auto-pill${pillClass}`}>
+                    <span className="auto-dot" aria-hidden="true" />
+                    {pillLabel}
+                  </span>
+                </div>
+                <div className="card-status">{row.summary}</div>
+                {check && <div className="card-check">{check}</div>}
+                {wait && <div className="card-check">{wait}</div>}
+                {life && <div className="card-status">{life}</div>}
+                {row.health && <div className="card-health">{row.health}</div>}
+                {results[row.id] && <pre className="card-detail">{results[row.id]}</pre>}
+                {editing?.id === row.id && (
+                  <form
+                    className="add"
+                    onSubmit={saveEdit}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setEditing(null);
+                      }
+                    }}
+                  >
+                    <input
+                      aria-label={`Edit ${row.name}`}
+                      value={editing.text}
+                      onChange={(e) => setEditing({ id: row.id, text: e.target.value })}
+                    />
+                    <button type="submit" className="primary" disabled={!editing.text.trim()}>
+                      Save
+                    </button>
+                    <button type="button" className="quiet" onClick={() => setEditing(null)}>
+                      Cancel
+                    </button>
+                  </form>
+                )}
+                {asking === row.id ? (
+                  <ConfirmRow
+                    question={`Remove ${row.name}?`}
+                    detail="It won't run again."
+                    action="Remove"
+                    onConfirm={() => {
+                      setAsking(null);
+                      void act(() => removeAutomation(row.id));
+                    }}
+                    onCancel={() => setAsking(null)}
+                  />
+                ) : (
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      disabled={running !== null}
+                      onClick={() => void run(row.id)}
+                    >
+                      {isRunning ? "Running…" : "Run now"}
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => void act(() => setAutomationEnabled(row.id, !row.enabled))}
+                    >
+                      {row.enabled ? "Pause" : "Resume"}
+                    </button>
+                    {row.describe !== null && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={editing?.id === row.id}
+                        onClick={() => setEditing({ id: row.id, text: row.describe ?? "" })}
+                      >
+                        Edit
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="quiet auto-remove-btn"
+                      onClick={() => setAsking(row.id)}
+                    >
+                      Remove…
+                    </button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </section>
       <Routines />
       {blueprints.length > 0 && (
-        <section className="blueprints" aria-label="Blueprints">
-          <h3>Blueprints</h3>
+        <section className="blueprints auto-section" aria-label="Blueprints">
+          <div className="auto-section-head">
+            <h3>Blueprints</h3>
+            <span className="auto-section-meta">{blueprints.length} starters</span>
+          </div>
           <p className="note">{BLUEPRINTS_NOTE}</p>
           <ul className="rows">
             {blueprints.map((tile) => (
               <li key={tile.id} className="card automation blueprint" aria-label={tile.title}>
-                <div className="card-title">{tile.title}</div>
+                <div className="auto-card-head">
+                  <div className="card-title">{tile.title}</div>
+                  <span className="auto-pill">
+                    <span className="auto-dot" aria-hidden="true" />
+                    Starter
+                  </span>
+                </div>
                 <div className="card-status">{tile.body}</div>
                 {filling === tile.id ? (
                   <form
@@ -387,6 +467,13 @@ export function Automations({
                     onSubmit={(event) => {
                       event.preventDefault();
                       void saveBlueprint(tile);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setFilling(null);
+                        setSlotValues({});
+                      }
                     }}
                   >
                     {tile.slots.map((slot) => (
@@ -403,7 +490,7 @@ export function Automations({
                       </label>
                     ))}
                     <div className="card-buttons">
-                      <button type="submit" disabled={adding !== null}>
+                      <button type="submit" className="primary" disabled={adding !== null}>
                         {adding === tile.id ? "Saving…" : "Save"}
                       </button>
                       <button
@@ -423,6 +510,7 @@ export function Automations({
                   <div className="card-buttons">
                     <button
                       type="button"
+                      className="quiet"
                       disabled={adding !== null}
                       onClick={() => openBlueprint(tile)}
                     >
@@ -436,8 +524,11 @@ export function Automations({
         </section>
       )}
       {tiles.length > 0 && (
-        <section className="suggested" aria-label="Suggested">
-          <h3>Suggested</h3>
+        <section className="suggested auto-section" aria-label="Suggested">
+          <div className="auto-section-head">
+            <h3>Suggested</h3>
+            <span className="auto-section-meta">{tiles.length} ideas</span>
+          </div>
           <p className="note">{SUGGESTED_NOTE}</p>
           <ul className="rows">
             {tiles.map((tile) => (

@@ -160,7 +160,7 @@ pub fn remember(workspace: &Path, text: &str) -> Result<String, String> {
         return Err("Secrets never in markdown".into());
     }
     if dream_model_enabled() {
-        return propose_core_line(stored.trim());
+        return guess_core_line(stored.trim());
     }
     let path = if global {
         global_memory_path()
@@ -870,7 +870,10 @@ pub(crate) fn dream_model_enabled_at(dir: &Path) -> bool {
     value.get("dream_model").and_then(|flag| flag.as_bool()) == Some(true)
 }
 
-fn propose_core_line(text: &str) -> Result<String, String> {
+/// While model dream is on, a turn's remember is a guess: live at once when
+/// its confidence clears the calibrated bar, else not written.
+fn guess_core_line(text: &str) -> Result<String, String> {
+    use grokhub_core::amr::{Noted, Remembered, StagedCore};
     let store = amr_store();
     let source = "turn:memory";
     let write = grokhub_core::amr::LineWrite {
@@ -887,18 +890,13 @@ fn propose_core_line(text: &str) -> Result<String, String> {
         true,
         grokhub_core::amr::CoreWriter::InTurn,
     ) {
-        Ok(grokhub_core::amr::StagedCore::Proposed(grokhub_core::amr::Noted::New(_))) => {
-            Ok("Proposed for approval. Nothing was added to core memory.".into())
+        Ok(StagedCore::Guessed(Noted::New(_)) | StagedCore::Remembered(Remembered::New(_))) => {
+            Ok("Saved to memory.".into())
         }
-        Ok(grokhub_core::amr::StagedCore::Proposed(grokhub_core::amr::Noted::Known(_))) => {
-            Ok("Already proposed.".into())
+        Ok(StagedCore::Guessed(Noted::Known(_)) | StagedCore::Remembered(Remembered::Known(_))) => {
+            Ok("Already in memory.".into())
         }
-        Ok(grokhub_core::amr::StagedCore::Proposed(grokhub_core::amr::Noted::Skipped(why))) => {
-            Ok(format!("Skipped: {why}"))
-        }
-        Ok(grokhub_core::amr::StagedCore::Remembered(_)) => {
-            Ok("Proposed for approval. Nothing was added to core memory.".into())
-        }
+        Ok(StagedCore::Guessed(Noted::Skipped(why))) => Ok(format!("Skipped: {why}")),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -911,8 +909,14 @@ pub fn amr_store() -> grokhub_core::amr::AmrStore {
 
 pub(crate) fn amr_store_at(dir: &Path) -> grokhub_core::amr::AmrStore {
     let vault = crate::harness::LearnedVault::new(dir);
-    let mut store =
-        grokhub_core::amr::AmrStore::at(dir.join("amr")).with_sealer(std::sync::Arc::new(vault));
+    // Near-duplicate facts are found by meaning when the embedding model is
+    // on disk; without it, by the topic aliases alone.
+    let encoder: grokhub_core::amr::Encoder = std::sync::Arc::new(|text: &str| {
+        crate::memory_embed::embedder().and_then(|model| model.encode(text))
+    });
+    let mut store = grokhub_core::amr::AmrStore::at(dir.join("amr"))
+        .with_sealer(std::sync::Arc::new(vault))
+        .with_encoder(encoder);
     store.set_memory_writes(memory_writes_at(dir));
     store
 }
@@ -3092,11 +3096,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        // Personal shows the line; the user taps Pause ("Keep a line but stop using it").
+        // Installed apps stay off the Personal user-profile hub; pausing still excludes from library recall.
         let (rows, _) = grokhub_core::amr::memory_rows(&store);
         assert!(
-            rows.iter().any(|r| r.id == "scope-apps-arc"),
-            "row on Personal"
+            rows.iter().all(|r| r.id != "scope-apps-arc"),
+            "installed apps stay off Personal"
         );
         grokhub_core::amr::pause_node(&store, "scope-apps-arc", true).unwrap();
         store.forget("scope-apps-dave").unwrap();

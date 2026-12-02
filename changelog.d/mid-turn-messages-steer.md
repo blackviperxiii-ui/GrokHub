@@ -1,0 +1,1 @@
+- A message typed while a reply runs now steers that reply instead of waiting for it to finish: a new job, a casual follow-up and a typed `/plan` all land at the next tool step.

@@ -45,11 +45,32 @@ fn user_block(config_dir: &Path) -> String {
 fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let store = user_store(config_dir);
     let (rows, _) = memory_rows(&store);
-    rows.into_iter()
-        .filter(|row| row.in_use())
-        .map(|row| row.text)
-        .filter(|text| !text.trim().is_empty())
-        .collect()
+    let active: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.in_use() && !row.text.trim().is_empty())
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for group in grokhub_core::amr::PersonalGroup::ALL {
+        let items: Vec<&str> = active
+            .iter()
+            .filter(|row| row.group() == group)
+            .map(|row| row.text.trim())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("{}:", group.label()));
+        for item in items {
+            out.push(format!("- {item}"));
+        }
+    }
+    out
 }
 
 fn user_store(config_dir: &Path) -> AmrStore {
@@ -89,7 +110,7 @@ fn clip_str(text: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use crate::perm::ConfigGuard;
-    use grokhub_core::amr::{propose_line, remember_line, EdgeRel, LineWrite};
+    use grokhub_core::amr::{propose_line, remember_line, EdgeRel, LineWrite, Noted};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,6 +124,26 @@ mod tests {
         fs::create_dir_all(dir.join("memory")).unwrap();
         let guard = ConfigGuard::set(&dir);
         (dir, guard)
+    }
+
+    /// A node file as an older build left it on disk, written straight to
+    /// `nodes/` (the collection gate refuses these lines today). `extra` is
+    /// more frontmatter, each line ending in a newline.
+    fn raw_node(dir: &Path, id: &str, source: &str, tags: &str, extra: &str, body: &str) {
+        let text = format!(
+            "---\nid: {id}\ntype: fact\ncreated: 2026-12-01T00:00:00Z\nupdated: 2026-12-01T00:00:00Z\nsource: {source}\nconfidence: 0.9\ntags: [{tags}]\n{extra}---\n{body}\n"
+        );
+        fs::write(dir.join("amr").join("nodes").join(format!("{id}.md")), text).unwrap();
+    }
+
+    /// A row an older build left `proposed`; and a guess under the bar now
+    /// writes nothing.
+    fn legacy_proposed(dir: &Path, store: &AmrStore, text: &str) {
+        assert_eq!(
+            propose_line(store, text, "chat:t", 1),
+            Ok(Noted::Skipped("below the confidence bar"))
+        );
+        raw_node(dir, "fact-legacy-proposed", "chat:t", "proposed", "", text);
     }
 
     fn line<'a>(text: &'a str) -> LineWrite<'a> {
@@ -163,11 +204,7 @@ mod tests {
         .unwrap();
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
-        let proposed = propose_line(&store, "prefers secret triangles", "chat:t", 1).unwrap();
-        assert!(
-            proposed.id().is_some(),
-            "the proposed row must be stored: {proposed:?}"
-        );
+        legacy_proposed(&dir, &store, "prefers secret triangles");
         let old = remember_line(&store, &line("keeps a paper notebook"), 1).unwrap();
         let new = remember_line(&store, &line("keeps a slate board"), 2).unwrap();
         store.link(new.id(), old.id(), EdgeRel::Supersedes).unwrap();
@@ -201,11 +238,7 @@ mod tests {
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
         remember_line(&store, &line("keeps a slate board"), 1).unwrap();
-        let proposed = propose_line(&store, "prefers secret triangles", "chat:t", 2).unwrap();
-        assert!(
-            proposed.id().is_some(),
-            "the proposed row must be stored: {proposed:?}"
-        );
+        legacy_proposed(&dir, &store, "prefers secret triangles");
         crate::memory::set_memory_writes(false).unwrap();
         let block = identity_blocks(&dir);
         assert!(block.contains("keeps a slate board"), "{block}");
@@ -300,62 +333,56 @@ mod tests {
     }
     #[test]
     fn file_history_and_system_lines_never_reach_the_user_block() {
-        use grokhub_core::amr::{NodeDraft, NodeType, Sensitivity};
         let (dir, _guard) = temp_cfg("file-grant");
         fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
-        let seed = |id: &str, source: &str, body: &str| NodeDraft {
-            id: id.into(),
-            node_type: NodeType::Fact,
-            created: "2026-12-01T00:00:00Z".into(),
-            updated: "2026-12-01T00:00:00Z".into(),
-            source: source.into(),
-            confidence: 0.9,
-            tags: vec![],
-            body: format!("{body}\n"),
-            sensitivity: Sensitivity::Plain,
-            consent_ref: String::new(),
-        };
-        for draft in [
-            seed(
+        // Lines an older build wrote: the gate refuses them now, so they go
+        // straight to disk, as a store from before the cleanup holds them.
+        for (id, source, body) in [
+            (
                 "scope-file-1",
                 "scope:files:/x",
                 "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
             ),
-            seed(
+            (
                 "scope-file-2",
                 "scope:files:/x",
                 "File Games/World of Warcraft/Data/0001.idx · 8 KB · modified 2026-11-24",
             ),
-            seed(
+            (
                 "scope-file-3",
                 "scope:files:/x",
                 "File Games/World of Warcraft/Data/0002.idx · 8 KB · modified 2026-11-24",
             ),
-            seed(
+            (
                 "scope-system-1",
                 "scope:system_state",
                 "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
             ),
-            seed(
+            (
                 "scope-history-1",
                 "scope:browser_history:firefox",
                 "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
             ),
-            seed(
+            (
                 "scope-history-2",
                 "scope:browser_history:firefox",
                 "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
             ),
-            seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
+            ("scope-apps-1", "scope:apps", "Installed app: Steam"),
         ] {
-            store.remember(&draft).unwrap();
+            raw_node(&dir, id, source, "", "", body);
         }
+        remember_line(&store, &line("Plays World of Warcraft"), 1).unwrap();
         let block = identity_blocks(&dir);
-        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(
+            block.contains("About you:\n- Plays World of Warcraft"),
+            "{block}"
+        );
         for never in [
             "SteamLibrary",
+            "Installed app: Steam",
             ".idx",
             "disk C:",
             "Visited",
@@ -363,7 +390,7 @@ mod tests {
         ] {
             assert!(!block.contains(never), "{never} in {block}");
         }
-        assert_eq!(store.node_file_count(), 7, "hidden, never deleted");
+        assert_eq!(store.node_file_count(), 8, "hidden, never deleted");
         let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
             .iter()
             .map(|s| s.to_string())
@@ -374,5 +401,47 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(crate::indexers::forget_facts(&dir, &history), Ok(2));
+    }
+
+    /// AC-5: a fact superseded by a near-duplicate and a habit unseen for
+    /// 181 days leave the USER block; a habit seen 179 days ago stays.
+    #[test]
+    fn superseded_and_stale_facts_leave_the_user_block() {
+        let (dir, _guard) = temp_cfg("stale");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = grokhub_core::now_ms();
+        remember_line(&store, &line("Plays WoW"), now).unwrap();
+        remember_line(&store, &line("Plays World of Warcraft"), now + 1).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let seen = |days: u64| {
+            format!(
+                "category: habits\nlast_seen: {}\n",
+                grokhub_core::oauth::unix_ms_to_rfc3339(now - days * day)
+            )
+        };
+        raw_node(
+            &dir,
+            "fact-chess",
+            "chat:t",
+            "",
+            &seen(181),
+            "Plays chess on Sundays",
+        );
+        raw_node(
+            &dir,
+            "fact-run",
+            "chat:t",
+            "",
+            &seen(179),
+            "Runs every morning",
+        );
+        let block = identity_blocks(&dir);
+        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(block.contains("Runs every morning"), "{block}");
+        assert!(!block.contains("Plays WoW"), "{block}");
+        assert!(!block.contains("chess"), "{block}");
+        assert_eq!(store.node_file_count(), 4, "hidden, never deleted");
     }
 }

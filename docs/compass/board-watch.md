@@ -13,7 +13,7 @@
 - `crates/grokhub-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
 - `crates/grokhub-agent/src/board_notion.rs` (`NotionBoard`), `crates/grokhub-agent/src/board_github.rs` (`GithubBoard`), and `crates/grokhub-agent/src/board_obsidian.rs` (`ObsidianBoard`).
 - `crates/grokhub-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
-- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it.
+- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it. The Code agent reads that same `ProjectBoard` with `board_cards` (`crates/grokhub-agent/src/tools/board_cards.rs`); it does not write the board.
 
 ## Change recipe
 - New provider: implement `BoardProvider`, `registry.insert`, and run `exercise_contract`.

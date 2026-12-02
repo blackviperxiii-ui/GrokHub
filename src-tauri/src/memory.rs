@@ -1615,41 +1615,41 @@ mod tests {
     }
 
     #[test]
-    fn a_learned_row_shows_source_and_date_and_approve_activates_it() {
+    fn a_learned_row_shows_source_and_date_and_ok_uses_an_old_guess() {
         let d = dirs("rows");
         let store = grokhub_agent::amr_store();
         store.init().unwrap();
-        let noted = grokhub_core::amr::propose_line(
-            &store,
-            "Lunch is at noon on Friday",
-            "chat:t-standup#2",
-            1_791_374_400_000,
+        // Nothing writes a waiting guess any more, so an old one is seeded
+        // on disk the way the removed approval queue left it.
+        let at = grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000);
+        std::fs::write(
+            store.root().join("nodes").join("fact-legacy-guess.md"),
+            format!(
+                "---\nid: fact-legacy-guess\ntype: fact\ncreated: {at}\nupdated: {at}\nsource: chat:t-standup#2\nconfidence: 0.4\ntags: [proposed]\n---\nLunch is at noon on Friday\n"
+            ),
         )
         .unwrap();
-        let id = noted.id().unwrap().to_string();
+        let id = "fact-legacy-guess";
         let notes = load(&d.workspace).unwrap();
         assert!(notes.writes_on);
         assert_eq!(notes.rows.len(), 1);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
         assert_eq!(notes.rows[0].source, "you said it in chat (turn 2)");
-        assert_eq!(
-            notes.rows[0].updated,
-            grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000)
-        );
+        assert_eq!(notes.rows[0].updated, at);
         assert!(notes.rows[0].proposed);
-        let notes = approve_row(&d.workspace, &id).unwrap();
+        let notes = approve_row(&d.workspace, id).unwrap();
         assert_eq!(notes.rows.len(), 1);
         assert!(!notes.rows[0].proposed);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
         let notes = set_writes(&d.workspace, false).unwrap();
         assert!(!notes.writes_on);
         assert_eq!(
-            edit_row(&d.workspace, &id, "Lunch is at 1")
+            edit_row(&d.workspace, id, "Lunch is at 1")
                 .unwrap_err()
                 .as_str(),
             "memory writes are off"
         );
-        let notes = forget_row(&d.workspace, &id).unwrap();
+        let notes = forget_row(&d.workspace, id).unwrap();
         assert!(notes.rows.is_empty());
         assert!(!notes.writes_on);
     }

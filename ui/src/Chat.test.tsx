@@ -53,7 +53,9 @@ const api = vi.hoisted(() => ({
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
   steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
-  readTurn: vi.fn((text: string) => Promise.resolve({ route: "queue", text, ack: "Queued for after this reply" })),
+  readTurn: vi.fn((text: string) =>
+    Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
+  ),
   sideChat:
     vi.fn<(id: string, sideId: string, question: string, ask: string, soFar: string) => Promise<string>>(),
   tellMain: vi.fn<(id: string, question: string, answer: string) => Promise<{ text: string; steered: boolean }>>(),
@@ -208,8 +210,6 @@ import {
   PLAN_NEXT,
   STOP_ASKING_DONE,
   type Item,
-  waitingLine,
-  type QueueAct,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 
@@ -1554,7 +1554,7 @@ describe("Chat", () => {
   });
 
   it("/deep-research sends the line as typed and runs no second command", async () => {
-    api.runSlash.mockReset().mockResolvedValue({ kind: "queue", text: "/deep-research harbor tides" });
+    api.runSlash.mockReset().mockResolvedValue({ kind: "turn", text: "/deep-research harbor tides" });
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "/deep-research harbor tides{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
@@ -2094,6 +2094,76 @@ describe("Chat", () => {
     screen.getByRole("log").focus();
     expect(screen.getByRole("log")).toHaveFocus();
   });
+
+  describe("model badge on the page", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    /** What the page shows: replies and badges, in document order. */
+    const onPage = () =>
+      Array.from(document.querySelectorAll('.bubble.assistant, [data-role="model-badge"]')).map(
+        (el) =>
+          el.matches('[data-role="model-badge"]')
+            ? `badge:${el.textContent}`
+            : `reply:${el.textContent}`,
+      );
+
+    const answer = async (label: string, ask: string, n: number, who: { model: string; text: string }) => {
+      const finish = holdTurn();
+      await userEvent.type(screen.getByLabelText(label), `${ask}{Enter}`);
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+      emit(id, { kind: "text", text: `Reply ${n}.` });
+      emit(id, { kind: "modelLine", text: who.text, model: who.model });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      return id as string;
+    };
+
+    const FIVE = [QWEN, QWEN, GROK, GROK, QWEN];
+    const FIVE_ON_PAGE = [
+      "reply:Reply 1.",
+      "badge:Qwen3-Coder 30B-A3B",
+      "reply:Reply 2.",
+      "reply:Reply 3.",
+      "badge:Grok 4.7",
+      "reply:Reply 4.",
+      "reply:Reply 5.",
+      "badge:Qwen3-Coder 30B-A3B",
+    ];
+
+    it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer("Message", `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+      const badge = document.querySelector('[data-role="model-badge"]');
+      expect(badge?.tagName).toBe("SPAN");
+      expect(badge).toHaveClass("badge", "model-badge");
+      expect(badge?.closest(".model-badge-wrap")).not.toBeNull();
+    });
+
+    it("Code (embedded) shows the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} embedded />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer(AGENT_PLACEHOLDER, `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+    });
+
+    it("a new chat starts over: its first reply shows the badge again", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const first = await answer("Message", "one", 1, QWEN);
+      await answer("Message", "two", 2, QWEN);
+      expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
+      await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
+      await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+      const next = await answer("Message", "three", 3, QWEN);
+      expect(next).not.toBe(first);
+      expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+  });
 });
 
 describe("applyEvent", () => {
@@ -2116,6 +2186,51 @@ describe("applyEvent", () => {
     ]);
   });
 
+  it("drops a failed draft so one bubble shows only the final attempt", () => {
+    let items: Item[] = [{ kind: "user", text: "what is the card?" }];
+    items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });
+    items = applyEvent(items, { kind: "draftDropped" });
+    items = applyEvent(items, { kind: "text", text: "Final answer: the card is 0.09." });
+    const bubbles = items.filter((item) => item.kind === "assistant");
+    expect(bubbles).toEqual([
+      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("Draft one");
+  });
+
+  it("keeps narration that came before a tool, and a drop removes only the attempt after it", () => {
+    let kept: Item[] = [];
+    kept = applyEvent(kept, { kind: "text", text: "I'll look that up." });
+    kept = applyEvent(kept, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    kept = applyEvent(kept, { kind: "text", text: "Done: probe.txt has 3 lines." });
+    expect(kept.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+      "Done: probe.txt has 3 lines.",
+    ]);
+
+    let dropped: Item[] = [];
+    dropped = applyEvent(dropped, { kind: "text", text: "I'll look that up." });
+    dropped = applyEvent(dropped, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    dropped = applyEvent(dropped, { kind: "text", text: "Let me check the card." });
+    dropped = applyEvent(dropped, { kind: "draftDropped" });
+    expect(dropped.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+    ]);
+    expect(JSON.stringify(dropped)).not.toContain("Let me check the card.");
+  });
+
   it("puts the model line right under the reply it names, above the turn's cards", () => {
     let items: Item[] = [{ kind: "user", text: "be quick: what's DNS?" }];
     items = applyEvent(items, { kind: "text", text: "It maps names to addresses." });
@@ -2136,6 +2251,100 @@ describe("applyEvent", () => {
       { kind: "findings", items: [], fixes: [], doAll: null },
     ]);
     expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
+  });
+
+  describe("model badge: the first reply, then only a change of model", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
+      let next = applyEvent([...items, { kind: "user", text: `ask ${n}` }], {
+        kind: "text",
+        text: `Reply ${n}.`,
+      });
+      next = applyEvent(next, { kind: "modelLine", text: who.text, model: who.model });
+      return applyEvent(next, { kind: "done", stop: "end_turn" });
+    };
+
+    /** The replies and badges in the order they sit in the list. */
+    const sequence = (items: Item[]) =>
+      items.flatMap((item) =>
+        item.kind === "assistant"
+          ? [`reply:${item.text}`]
+          : item.kind === "modelLine"
+            ? [`badge:${item.text}`]
+            : [],
+      );
+
+    it("three replies on one on-device model: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("A, A, B, B, A: badges under replies 1, 3 and 5 only", () => {
+      let items: Item[] = [];
+      [QWEN, QWEN, GROK, GROK, QWEN].forEach((who, i) => {
+        items = reply(items, i + 1, who);
+      });
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+        "badge:Grok 4.7",
+        "reply:Reply 4.",
+        "reply:Reply 5.",
+        "badge:Qwen3-Coder 30B-A3B",
+      ]);
+    });
+
+    it("three replies on grok-4.7: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, GROK);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Grok 4.7",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("a fresh chat's first reply shows the badge even when the last chat ended on that model", () => {
+      let before: Item[] = [];
+      for (const n of [1, 2]) before = reply(before, n, QWEN);
+      const fresh = reply([], 1, QWEN);
+      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
+      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+
+    it("a hidden repeat takes its under-bar marker and warning with it", () => {
+      let items = reply([], 1, QWEN);
+      items = applyEvent(items, { kind: "text", text: "Reply 2." });
+      const again = applyEvent(items, {
+        kind: "modelLine",
+        text: QWEN.text,
+        model: QWEN.model,
+        underBar: true,
+        warning: "The picture wasn't read.",
+      });
+      expect(again).toEqual(items);
+      const switched = applyEvent(items, {
+        kind: "modelLine",
+        text: GROK.text,
+        model: GROK.model,
+        underBar: true,
+      });
+      expect(switched.filter((item) => item.kind === "modelLine")).toEqual([
+        { kind: "modelLine", text: QWEN.text, model: QWEN.model },
+        { kind: "modelLine", text: GROK.text, model: GROK.model, underBar: true },
+      ]);
+    });
   });
 
   it("joins text, starts a new bubble after a tool, and updates a tool card in place", () => {
@@ -2570,7 +2779,7 @@ describe("Chat history", () => {
     expect(screen.queryByText(/The model stopped answering/)).toBeNull();
   });
 
-  it("a message queued after the pick goes in the reply's chat, and the pick is dropped", async () => {
+  it("a message held after the pick goes in the reply's chat, and the pick is dropped", async () => {
     const ends = (() => {
       const all: ((stop: string) => void)[] = [];
       api.sendChat.mockReset().mockImplementation(() => new Promise<string>((resolve) => all.push(resolve)));
@@ -2632,7 +2841,7 @@ describe("Chat history", () => {
     expect(screen.queryByText(OPEN_BUSY)).toBeNull();
   });
 
-  it("a reply past its done still holds the chat while a queued message waits", async () => {
+  it("a reply past its done still holds the chat while a held message waits", async () => {
     const finish = holdTurn();
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("first");
@@ -2852,7 +3061,7 @@ describe("Chat history", () => {
   });
 });
 
-describe("Chat queue", () => {
+describe("Chat steering", () => {
   /** Each sendChat waits until its `end(stop)` is called. */
   function turns() {
     const ends: ((stop: string) => void)[] = [];
@@ -2866,29 +3075,28 @@ describe("Chat queue", () => {
     api.chipOutcome.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.cancelChat.mockReset().mockResolvedValue();
-    api.steerChat.mockReset();
+    // The reply turns words away unless a test says it takes them, as one
+    // that already ended or a research command would.
+    api.steerChat.mockReset().mockResolvedValue(false);
     api.sideChat.mockReset();
     api.tellMain.mockReset();
     api.readTurn.mockReset().mockImplementation((text: string) =>
-      Promise.resolve({ route: "queue", text, ack: "Queued for after this reply" }),
+      Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
     );
   });
 
-  it("/deep-research typed while a reply runs waits its turn, then goes as typed", async () => {
+  it("/deep-research typed while a reply runs waits in the box with a note, and nothing is lined up", async () => {
     const ends = turns();
-    api.runSlash.mockReset().mockResolvedValue({ kind: "queue", text: "/deep-research harbor tides" });
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "hello{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     await userEvent.type(screen.getByLabelText("Message"), "/deep-research harbor tides{Enter}");
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledTimes(1));
-    expect(api.runSlash.mock.calls[0][0]).toBe("/deep-research harbor tides");
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText("Message")).toHaveValue("");
+    expect(await screen.findByRole("alert")).toHaveTextContent("That command waits for the reply. /stop ends it.");
+    expect(screen.getByLabelText("Message")).toHaveValue("/deep-research harbor tides");
+    expect(api.runSlash).not.toHaveBeenCalled();
+    expect(api.steerChat).not.toHaveBeenCalled();
     await act(async () => ends[0]("end_turn"));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1][1]).toBe("/deep-research harbor tides");
-    expect(api.runSlash).toHaveBeenCalledTimes(1);
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
   it("a side question gets its own answer beside the reply, never in the chat", async () => {
@@ -2934,32 +3142,69 @@ describe("Chat queue", () => {
     await waitFor(() => expect(api.cancelChat).toHaveBeenCalledWith(id));
   });
 
-  it("lines up messages sent during a reply, reports them, and sends the next when it ends", async () => {
+  /** Sends `first`, then `typed` while that reply runs, on one surface. */
+  async function steerMidTurn(box: string, typed: string, ack: string) {
     const ends = turns();
-    const onQueue = vi.fn();
-    render(<Chat onOpenSettings={() => {}} onQueue={onQueue} />);
+    api.steerChat.mockResolvedValue(true);
+    api.readTurn.mockResolvedValue({ route: "steer", text: typed, ack });
+    await userEvent.type(screen.getByLabelText(box), "first{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await userEvent.type(screen.getByLabelText(box), `${typed}{Enter}`);
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, typed));
+    expect(api.steerChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText(box)).toHaveValue("");
+    expect(screen.getByText(typed)).toBeVisible();
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
+    expect(screen.queryByText("Queued for after this reply")).toBeNull();
+    await act(async () => ends[0]("end_turn"));
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    expect(api.sendChat.mock.calls[0][1]).toBe("first");
+  }
+
+  it("in Chat a new job typed during a reply steers it, shows as sent, and nothing waits", async () => {
+    render(<Chat onOpenSettings={() => {}} embedded={false} />);
+    await steerMidTurn("Message", "then deploy", "Got it, I'll fold that in after this step");
+  });
+
+  it("in a casual Hangout chat a follow-up typed during a reply steers that same reply", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
+    await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
+  });
+
+  it("in the Code agent window a message typed during a reply steers it with no waiting line", async () => {
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await steerMidTurn(
+      AGENT_PLACEHOLDER,
+      "only list files under src-tauri",
+      "Got it, I'll fold that in after this step",
+    );
+  });
+
+  it("words the reply turns away go one by one once it ends, never shown as waiting", async () => {
+    const ends = turns();
+    api.steerChat.mockResolvedValue(false);
+    render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const box = screen.getByLabelText("Message");
-    await userEvent.type(box, "then deploy");
-    expect(screen.getByRole("button", { name: "Send" })).toBeVisible();
-    await userEvent.type(box, "{Enter}");
+    await userEvent.type(box, "then deploy{Enter}");
     await userEvent.type(box, "and tell me{Enter}");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledTimes(2));
+    expect(api.steerChat.mock.calls[0][1]).toBe("then deploy");
+    expect(api.steerChat.mock.calls[1][1]).toBe("and tell me");
     expect(box).toHaveValue("");
     expect(api.sendChat).toHaveBeenCalledTimes(1);
-    // Queued messages are not in the chat log until they send.
-    expect(screen.queryByText("then deploy")).toBeNull();
-    const id = api.sendChat.mock.calls[0][0];
-    expect(onQueue).toHaveBeenLastCalledWith(id, ["then deploy", "and tell me"]);
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
+    expect(screen.queryByText("Queued for after this reply")).toBeNull();
     await act(async () => ends[0]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
-    expect(onQueue).toHaveBeenLastCalledWith(id, ["and tell me"]);
     await act(async () => ends[1]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(3));
     expect(api.sendChat.mock.calls[2][1]).toBe("and tell me");
     await act(async () => ends[2]("end_turn"));
-    expect(onQueue).toHaveBeenLastCalledWith(id, []);
   });
 
   it("Clear chat mid-reply opens a chat that shows Send, and the old chat's waiting words go back in the box", async () => {
@@ -3063,31 +3308,7 @@ describe("Chat queue", () => {
     );
   });
 
-  it("Remove puts the words back in an empty box; Steer now hands them to the reply", async () => {
-    const ends = turns();
-    api.steerChat.mockResolvedValue(true);
-    const onQueue = vi.fn();
-    const chat = (queueAct?: QueueAct) => <Chat onOpenSettings={() => {}} onQueue={onQueue} queueAct={queueAct} />;
-    const { rerender } = render(chat());
-    await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    const id = api.sendChat.mock.calls[0][0];
-    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
-    await userEvent.type(screen.getByLabelText("Message"), "use staging{Enter}");
-    rerender(chat({ op: "remove", index: 0, n: 1 }));
-    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("then deploy"));
-    // The queue is reported from an effect, which can run after the box shows the words.
-    await waitFor(() => expect(onQueue).toHaveBeenLastCalledWith(id, ["use staging"]));
-    rerender(chat({ op: "steer", index: 0, n: 2 }));
-    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "use staging"));
-    await waitFor(() => expect(onQueue).toHaveBeenLastCalledWith(id, []));
-    // Steered words show as sent; nothing more goes when the reply ends.
-    expect(screen.getByText("use staging")).toBeVisible();
-    await act(async () => ends[0]("end_turn"));
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-  });
-
-  it("a Halt puts the queue back in the box", async () => {
+  it("a Halt puts words the reply turned away back in the box", async () => {
     const ends = turns();
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
@@ -3115,16 +3336,16 @@ describe("Chat queue", () => {
     expect(first).toMatch(/^shell-/);
     expect(onBusy).toHaveBeenLastCalledWith(false);
 
-    // A reply reports busy while it runs; a message typed meanwhile waits in sight.
+    // A reply reports busy while it runs; a message typed meanwhile steers it.
     const finish = holdTurn();
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledWith(first, "add a health check", undefined));
     expect(onBusy).toHaveBeenLastCalledWith(true);
-    api.readTurn.mockResolvedValue({ route: "queue", text: "then deploy", ack: "" });
+    api.steerChat.mockResolvedValue(true);
+    api.readTurn.mockResolvedValue({ route: "steer", text: "then deploy", ack: "" });
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "then deploy{Enter}");
-    expect(await screen.findByText(waitingLine(1))).toBeInTheDocument();
-    expect(waitingLine(1)).toBe("1 message waits for this reply to end.");
-    expect(waitingLine(3)).toBe("3 messages wait for this reply to end.");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(first, "then deploy"));
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
     api.sendChat.mockResolvedValue("end_turn");
     await act(async () => finish());
     await waitFor(() => expect(onBusy).toHaveBeenLastCalledWith(false));
@@ -3167,14 +3388,14 @@ describe("Chat queue", () => {
     expect(api.quickChips.mock.calls.every(([surface]) => surface === "composer")).toBe(true);
   });
 
-  it("in the agent window a queued message is sent with no mode when the reply ends", async () => {
+  it("in the agent window words the reply turned away are sent with no mode when it ends", async () => {
     const ends = turns();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.sendChat.mock.calls[0][0];
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "then deploy{Enter}");
-    expect(await screen.findByText("1 message waits for this reply to end.")).toBeInTheDocument();
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "then deploy"));
     await act(async () => ends[0]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls).toEqual([

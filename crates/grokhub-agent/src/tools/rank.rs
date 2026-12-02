@@ -60,6 +60,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "get_command_or_subagent_output",
     "repo_map",
     "todo_write",
+    "board_cards",
     "tool_search",
     "load_tool_schema",
     "search_tool",
