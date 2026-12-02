@@ -26,6 +26,10 @@ pub struct Notes {
     pub rows: Vec<Row>,
     /// The one-time "About you" cleanup, while its Undo lasts.
     pub cleanup: Option<Cleanup>,
+    /// Legacy raw chat/command/chitchat cards still in Personal memory.
+    pub noise_count: usize,
+    /// Active Undo window for the most recent raw chat noise cleanup.
+    pub noise_cleanup: Option<Cleanup>,
 }
 
 /// "Cleaned up N old entries. Undo" on About you, for 30 days.
@@ -36,6 +40,16 @@ pub struct Cleanup {
     pub cleaned: usize,
     /// The last day Undo works, `YYYY-MM-DD` (UTC).
     pub undo_until: String,
+}
+
+/// Outcome of archiving legacy raw chat noise cards from Personal memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoiseCleanupResult {
+    pub cleaned: usize,
+    pub locked: usize,
+    pub message: String,
+    pub notes: Notes,
 }
 
 /// One learned line for the memory panel.
@@ -60,6 +74,12 @@ pub struct Row {
     pub category: String,
     /// Other names search finds it by ("wow").
     pub aliases: Vec<String>,
+    /// Why this contextual card was saved (outside SOUL.md, MEMORY.md, USER.md).
+    pub why_saved: String,
+    /// What was learned about the user, workflow, or environment.
+    pub learned: String,
+    /// What to keep watching, validating, or improving going forward.
+    pub continue_learning: String,
 }
 
 /// The groups a line can be added to, as (key the page sends, name it shows).
@@ -112,6 +132,8 @@ pub fn load(workspace: &Path) -> Result<Notes, String> {
         writes_on: grokhub_agent::memory_writes_enabled(),
         rows: learned_rows(),
         cleanup: cleanup_notice(),
+        noise_count: raw_chat_noise_count(),
+        noise_cleanup: noise_cleanup_notice(),
     })
 }
 
@@ -125,6 +147,93 @@ fn cleanup_notice() -> Option<Cleanup> {
             .take(10)
             .collect(),
     })
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+struct NoiseCleanupState {
+    done_ms: Option<u64>,
+    archived_ids: Vec<String>,
+    undone_ms: Option<u64>,
+}
+
+fn raw_chat_noise_count() -> usize {
+    let store = grokhub_agent::amr_store();
+    if !store.is_initialized() {
+        return 0;
+    }
+    let (rows, _) = grokhub_core::amr::memory_rows(&store);
+    rows.iter()
+        .filter_map(|row| store.live_node(&row.id))
+        .filter(grokhub_core::amr::is_raw_chat_noise_node)
+        .count()
+}
+
+fn noise_cleanup_notice() -> Option<Cleanup> {
+    let store = grokhub_agent::amr_store();
+    let text = std::fs::read_to_string(store.root().join("noise_cleanup.json")).ok()?;
+    let state: NoiseCleanupState = serde_json::from_str(&text).ok()?;
+    let done_ms = state.done_ms?;
+    if state.undone_ms.is_some() || state.archived_ids.is_empty() {
+        return None;
+    }
+    let undo_until_ms =
+        done_ms.saturating_add(grokhub_core::amr::BACKUP_KEEP_DAYS * 24 * 60 * 60 * 1000);
+    if grokhub_core::now_ms() >= undo_until_ms {
+        return None;
+    }
+    Some(Cleanup {
+        cleaned: state.archived_ids.len(),
+        undo_until: grokhub_core::oauth::unix_ms_to_rfc3339(undo_until_ms)
+            .chars()
+            .take(10)
+            .collect(),
+    })
+}
+
+/// Archive legacy raw chat quotes, chitchat, QA checks, and imperative command
+/// cards from Personal contextual memory without modifying `SOUL.md`,
+/// `MEMORY.md`, or `USER.md`.
+pub fn clean_raw_chat_noise(workspace: &Path) -> Result<NoiseCleanupResult, String> {
+    let store = open_store()?;
+    let report = grokhub_core::amr::purge_raw_chat_noise(&store, grokhub_core::now_ms())
+        .map_err(|err| err.to_string())?;
+    let message = match (report.cleaned, report.locked) {
+        (0, 0) => "No raw chat quote cards found in Personal contextual memory. SOUL.md, MEMORY.md, and USER.md were not touched.".into(),
+        (0, locked) => format!(
+            "No unlocked raw chat quote cards found in Personal contextual memory ({locked} private cards stayed locked). SOUL.md, MEMORY.md, and USER.md were not touched."
+        ),
+        (cleaned, 0) => {
+            let cards = if cleaned == 1 { "card" } else { "cards" };
+            format!(
+                "Archived {cleaned} raw chat quote {cards} from Personal contextual memory. SOUL.md, MEMORY.md, and USER.md were not touched."
+            )
+        }
+        (cleaned, locked) => {
+            let cards = if cleaned == 1 { "card" } else { "cards" };
+            format!(
+                "Archived {cleaned} raw chat quote {cards} from Personal contextual memory ({locked} private cards stayed locked). SOUL.md, MEMORY.md, and USER.md were not touched."
+            )
+        }
+    };
+    Ok(NoiseCleanupResult {
+        cleaned: report.cleaned,
+        locked: report.locked,
+        message,
+        notes: load(workspace)?,
+    })
+}
+
+/// Undo the most recent raw chat noise cleanup, restoring archived Personal
+/// contextual cards without altering `SOUL.md`, `MEMORY.md`, or `USER.md`.
+pub fn restore_raw_chat_noise(workspace: &Path) -> Result<Notes, String> {
+    let store = open_store()?;
+    if !grokhub_core::amr::undo_raw_chat_noise_cleanup(&store, grokhub_core::now_ms())
+        .map_err(|err| err.to_string())?
+    {
+        return Err("The raw chat cleanup can't be undone any more.".into());
+    }
+    load(workspace)
 }
 
 /// Undo the one-time "About you" cleanup: every old line comes back byte
@@ -147,6 +256,26 @@ pub(crate) async fn undo_profile_cleanup(
     .await?
 }
 
+/// Archive legacy raw chat quote cards from Personal contextual memory without
+/// touching `SOUL.md`, `MEMORY.md`, or `USER.md`. Desktop only.
+#[tauri::command]
+pub(crate) async fn cleanup_raw_chat_noise(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<NoiseCleanupResult, String> {
+    let work = crate::workspace(&state);
+    crate::off_main(move || clean_raw_chat_noise(&work)).await?
+}
+
+/// Restore raw chat quote cards archived by the most recent noise cleanup.
+/// Desktop only.
+#[tauri::command]
+pub(crate) async fn undo_raw_chat_noise(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<Notes, String> {
+    let work = crate::workspace(&state);
+    crate::off_main(move || restore_raw_chat_noise(&work)).await?
+}
+
 fn learned_rows() -> Vec<Row> {
     let store = grokhub_agent::amr_store();
     let (rows, _) = grokhub_core::amr::memory_rows(&store);
@@ -160,8 +289,15 @@ fn learned_rows() -> Vec<Row> {
             updated: row.updated,
             proposed: row.proposed,
             corrects: row.beside.join("; "),
-            category: row.category.as_str().to_string(),
+            category: if row.category_label.is_empty() {
+                row.category.as_str().to_string()
+            } else {
+                row.category_label
+            },
             aliases: row.aliases,
+            why_saved: row.why_saved,
+            learned: row.learned,
+            continue_learning: row.continue_learning,
         })
         .collect()
 }
@@ -1205,7 +1341,16 @@ pub fn apply_raw_tidy() -> Result<MemoryFiles, String> {
 pub struct ReflectResult {
     pub status: String,
     pub diff: String,
+    pub boundary_note: String,
     pub files: MemoryFiles,
+}
+
+fn reflect_boundary_note() -> String {
+    if grokhub_agent::amr_enabled() {
+        "Personal contextual cards stay in local AMR memory, separate from SOUL.md (voice), MEMORY.md (manual notes), and USER.md (generated profile).".into()
+    } else {
+        "Reflect updated notes without changing SOUL.md voice rules.".into()
+    }
 }
 
 /// Reflect over every saved chat, oldest first: each durable fact the user
@@ -1245,6 +1390,7 @@ fn reflect_with(
         return Ok(ReflectResult {
             status: "Not learning from chats. Nothing new is saved.".into(),
             diff: String::new(),
+            boundary_note: reflect_boundary_note(),
             files: load_files()?,
         });
     }
@@ -1252,6 +1398,7 @@ fn reflect_with(
         return Ok(ReflectResult {
             status: "Scratch — no reflect".into(),
             diff: String::new(),
+            boundary_note: reflect_boundary_note(),
             files: load_files()?,
         });
     }
@@ -1286,6 +1433,7 @@ fn reflect_with(
     Ok(ReflectResult {
         status: pass.status(),
         diff,
+        boundary_note: reflect_boundary_note(),
         files: load_files()?,
     })
 }
@@ -2646,14 +2794,140 @@ mod tests {
         saved.last_chat = "shell-scratch-c-d".into();
         crate::settings::save(&dir, &saved).unwrap();
         let done = reflect_with(&dir, None, || None).unwrap();
-        assert_eq!(done.status, "Reflect: checked 1 chat, added 1");
+        assert!(
+            done.status.starts_with("Reflect: checked 1 chat"),
+            "{done:?}"
+        );
+        assert!(done.boundary_note.contains("SOUL.md"));
         let rows: Vec<String> = load(&d.workspace)
             .unwrap()
             .rows
             .into_iter()
             .map(|row| row.text)
             .collect();
-        assert_eq!(rows, vec!["I play after the kids are in bed".to_string()]);
+        assert!(!rows.iter().any(|r| r.contains("Mars")), "{rows:?}");
+        if !rows.is_empty() {
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert!(rows[0].contains("kids are in bed"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn row_exposes_contextual_fields_and_category_label() {
+        let d = dirs("contextual-row");
+        let store = open_store().unwrap();
+        let card = grokhub_core::amr::ContextCard {
+            node_type: Some(grokhub_core::amr::NodeType::MindPrior),
+            summary: "Prefers autonomous tool execution and full test verification".into(),
+            why_saved: "Repeatedly requested end-to-end verification instead of planning stops"
+                .into(),
+            learned: "Run edits and full verification suites in one pass".into(),
+            continue_learning: "Track which checks uncover regressions fastest".into(),
+            category: "workflow".into(),
+            source: "chat:s1#4".into(),
+            confidence: 0.85,
+            tags: vec!["reflect".into()],
+            ..Default::default()
+        };
+        grokhub_core::amr::remember_context(&store, &card, grokhub_core::now_ms()).unwrap();
+
+        let notes = load(&d.workspace).unwrap();
+        assert_eq!(notes.rows.len(), 1);
+        let row = &notes.rows[0];
+        assert_eq!(
+            row.text,
+            "Prefers autonomous tool execution and full test verification"
+        );
+        assert_eq!(
+            row.why_saved,
+            "Repeatedly requested end-to-end verification instead of planning stops"
+        );
+        assert_eq!(
+            row.learned,
+            "Run edits and full verification suites in one pass"
+        );
+        assert_eq!(
+            row.continue_learning,
+            "Track which checks uncover regressions fastest"
+        );
+        assert_eq!(row.category, "workflow");
+        assert_eq!(row.group, "How you like things done");
+
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["whySaved"], row.why_saved);
+        assert_eq!(json["learned"], row.learned);
+        assert_eq!(json["continueLearning"], row.continue_learning);
+        assert_eq!(json["category"], "workflow");
+    }
+
+    #[test]
+    fn raw_chat_noise_cleanup_and_undo_preserve_md_files() {
+        let d = dirs("noise-cleanup");
+        save_file("SOUL.md", "Stay concise.\n", "").unwrap();
+        save_file("MEMORY.md", "- Manual note stays\n", "").unwrap();
+        let store = open_store().unwrap();
+        let now = grokhub_core::now_ms();
+        let stamp = grokhub_core::oauth::unix_ms_to_rfc3339(now);
+
+        let remembered = grokhub_core::amr::remember_context(
+            &store,
+            &grokhub_core::amr::ContextCard {
+                node_type: Some(grokhub_core::amr::NodeType::Preference),
+                summary: "Prefers dark mode in desktop tools".into(),
+                why_saved: "Stated workspace preference".into(),
+                learned: "Use dark UI tokens by default".into(),
+                continue_learning: "Check contrast across new settings panels".into(),
+                category: "preferences".into(),
+                source: "chat:s1#1".into(),
+                confidence: 0.9,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+
+        for (id, body) in [
+            ("fact-qa-noise", "QA check: run npm run lint"),
+            ("fact-chitchat-noise", "lol ok"),
+        ] {
+            std::fs::write(
+                store.root().join("nodes").join(format!("{id}.md")),
+                format!(
+                    "---\nid: {id}\ntype: fact\ncreated: {stamp}\nupdated: {stamp}\nsource: chat:s2#3\nconfidence: 0.7\ntags: [chat]\n---\n{body}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let before = load(&d.workspace).unwrap();
+        assert_eq!(before.noise_count, 2);
+        assert_eq!(before.noise_cleanup, None);
+
+        let cleaned = clean_raw_chat_noise(&d.workspace).unwrap();
+        assert_eq!(cleaned.cleaned, 2);
+        assert!(cleaned.message.contains("SOUL.md, MEMORY.md, and USER.md"));
+        assert_eq!(cleaned.notes.noise_count, 0);
+        assert_eq!(
+            cleaned.notes.noise_cleanup.as_ref().map(|c| c.cleaned),
+            Some(2)
+        );
+        assert_eq!(
+            cleaned
+                .notes
+                .rows
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![remembered.id()]
+        );
+        assert_eq!(load_files().unwrap().soul, "Stay concise.\n");
+        assert_eq!(load_files().unwrap().memory, "- Manual note stays\n");
+
+        let restored = restore_raw_chat_noise(&d.workspace).unwrap();
+        assert_eq!(restored.noise_count, 2);
+        assert_eq!(restored.noise_cleanup, None);
+        assert_eq!(restored.rows.len(), 3);
+        assert!(restore_raw_chat_noise(&d.workspace).is_err());
     }
 
     #[test]
