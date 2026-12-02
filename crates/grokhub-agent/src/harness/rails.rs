@@ -776,7 +776,9 @@ fn gh(words: &[String]) -> Result<(), String> {
     let sub = skip(group + 1);
     match (at(group), at(sub)) {
         (Some("pr"), Some("merge")) => {
-            if words[sub..].iter().any(|w| w == "--admin") {
+            if words[sub..].iter().any(|w| {
+                w.eq_ignore_ascii_case("--admin") || w.to_ascii_lowercase().starts_with("--admin=")
+            }) {
                 Err("a merge never bypasses the repo's protection (`--admin`)".into())
             } else {
                 Ok(())
@@ -824,13 +826,29 @@ fn gh_api(args: &[String]) -> Result<(), String> {
                     return Err("no force update of a ref".into());
                 }
             }
+            _ if (name.starts_with("-f") || name.starts_with("-F")) && name.len() > 2 => {
+                let value = match inline {
+                    Some(v) => format!("{}={v}", &name[2..]),
+                    None => name[2..].to_string(),
+                };
+                if value.replace(' ', "").eq_ignore_ascii_case("force=true") {
+                    return Err("no force update of a ref".into());
+                }
+            }
+            "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "-p" | "--preview"
+            | "--cache" | "--hostname" | "--input"
+                if inline.is_none() =>
+            {
+                let _ = it.next();
+            }
             _ => {}
         }
     }
-    let path = format!("/{}", endpoint.trim_start_matches('/'));
-    if path.contains(HIDDEN) {
+    let raw_path = format!("/{}", endpoint.trim_start_matches('/'));
+    if raw_path.contains(HIDDEN) {
         return Err(UNREAD.into());
     }
+    let path = raw_path.to_ascii_lowercase();
     if let Some(hit) = API_BLOCKED.iter().find(|b| path.contains(*b)) {
         return Err(format!("a GitHub write to `{hit}` is not allowed"));
     }
