@@ -219,7 +219,16 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
             }
             is_raw_block_or_boot_command(arguments)
         }
-        Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
+        Step::Desk { tool, args } => {
+            if matches!(*tool, "key" | "click" | "drag") {
+                return true;
+            }
+            if *tool == "type" {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                return is_raw_block_or_boot_command(text);
+            }
+            false
+        }
         Step::Repair { .. } => true,
         _ => false,
     }
@@ -229,6 +238,9 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
     let step_args = match &step {
         Step::Tool { arguments, .. } | Step::Proactive { arguments, .. } => *arguments,
+        Step::Desk { tool: "type", args } => {
+            args.get("text").and_then(|v| v.as_str()).unwrap_or("")
+        }
         _ => "",
     };
     let no_local_backup = lacks_local_backup_target(&step);
@@ -622,5 +634,32 @@ mod tests {
             GateOutcome::Refuse { .. }
         ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn desk_type_routes_raw_disk_commands_to_park_and_registry_edits_to_registry_backup() {
+        let shred = serde_json::json!({ "text": "shred -u /dev/sda\n" });
+        assert!(matches!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &shred,
+            }),
+            GateOutcome::Park {
+                hard: Some(HardClass::IrreversibleOs),
+                ..
+            }
+        ));
+        let reg = serde_json::json!({ "text": "reg add HKLM\\SOFTWARE\\Demo /v k /d 1\n" });
+        assert!(matches!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &reg,
+            }),
+            GateOutcome::AutoBackup {
+                class: HardClass::SystemAdmin,
+                strategy: BackupStrategy::RegistryExport,
+                ..
+            }
+        ));
     }
 }

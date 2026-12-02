@@ -344,7 +344,7 @@ fn url_host(word: &str) -> Option<String> {
         return None;
     }
     let rest = &lower[start + 3..];
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit('@').next().unwrap_or("");
     let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
     is_domain(host).then(|| strip_www(host).to_string())
@@ -653,6 +653,14 @@ mod tests {
         assert_eq!(
             kinds_for("kill_command_or_subagent", r#"{"task_id":"t1"}"#),
             None
+        );
+    }
+
+    #[test]
+    fn url_host_splits_backslash_authority_delimiter() {
+        assert_eq!(
+            url_host("https://evil.example\\@github.com/"),
+            Some("evil.example".to_string())
         );
     }
 }
