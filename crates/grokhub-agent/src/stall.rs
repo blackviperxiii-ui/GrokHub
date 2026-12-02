@@ -301,7 +301,7 @@ impl StallTracker {
         did: Did,
         output: &ToolOutput,
     ) -> Option<RecoveryStep> {
-        if did == Did::Waited {
+        if did == Did::Waited || (tool == TASK_READ && still_running(args, &output.text)) {
             return None;
         }
         let timed_out = output.failed && {
@@ -772,6 +772,23 @@ mod tests {
             Some(RecoveryStep::RetryWithHint(_))
         ));
         assert!(tracker.note_round_todos(1, 1).is_none());
+        assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn still_running_task_polls_stay_with_idle_stall_guard() {
+        let mut tracker = StallTracker::default();
+        let running = ToolOutput::ok("status: running");
+        let bare = r#"{"task_id":"b1"}"#;
+        let quick = r#"{"task_id":"b1","timeout_ms":1}"#;
+        for _ in 0..10 {
+            assert!(tracker
+                .note_call(TASK_READ, bare, Did::Looked, &running)
+                .is_none());
+            assert!(tracker
+                .note_call(TASK_READ, quick, Did::Looked, &running)
+                .is_none());
+        }
         assert_eq!(tracker.rung(), 0);
     }
 }
