@@ -45,7 +45,7 @@ vi.mock("./api", async () => {
   answerPermission: vi.fn(),
   cancelChat: vi.fn(() => Promise.resolve()),
   steerChat: vi.fn(() => Promise.resolve(false)),
-  readTurn: vi.fn((text: string) => Promise.resolve({ route: "queue", text, ack: "" })),
+  readTurn: vi.fn((text: string) => Promise.resolve({ route: "steer", text, ack: "" })),
   sideChat: vi.fn(),
   tellMain: vi.fn(),
   closeChat: vi.fn(() => Promise.resolve()),

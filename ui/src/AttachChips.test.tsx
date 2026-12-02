@@ -9,7 +9,7 @@ const api = vi.hoisted(() => ({
   stageAttachmentPaths: vi.fn<(id: string, paths: string[]) => Promise<StageOutcome[]>>(),
   pickAttachments: vi.fn<(id: string) => Promise<StageOutcome[]>>(),
   removeAttachment: vi.fn<(id: string, path: string) => Promise<void>>(),
-  runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "queue"; text: string }>>(),
+  runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "turn"; text: string }>>(),
   drop: null as ((paths: string[]) => void) | null,
 }));
 
@@ -130,7 +130,7 @@ describe("composer attachments", () => {
   it("/deep-research takes the chips with the line as typed, then clears them", async () => {
     const paper = staged("paper.md");
     api.stageAttachment.mockResolvedValue(paper);
-    api.runSlash.mockResolvedValue({ kind: "queue", text: "/deep-research check its claims" });
+    api.runSlash.mockResolvedValue({ kind: "turn", text: "/deep-research check its claims" });
     render(<Chat onOpenSettings={() => {}} />);
     paste([new File(["claims"], "paper.md")]);
     await screen.findByText("File paper.md");

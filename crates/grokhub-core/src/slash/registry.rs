@@ -51,7 +51,6 @@ pub const SLASH_REGISTRY: &[SlashEntry] = &[
     cmds::actions::RECORD,
     cmds::chat::BTW,
     cmds::chat::BG,
-    cmds::chat::QUEUE,
     cmds::chat::VIEW_PLAN,
     cmds::chat::TITLE,
     cmds::chat::COMPACT,

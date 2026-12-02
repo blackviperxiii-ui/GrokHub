@@ -32,8 +32,6 @@ import {
   cardsByChat,
   chatActivity,
   pruneActivity,
-  queuedItems,
-  queueSpot,
   routineFinished,
   routineStarted,
   type ActivityItem,
@@ -54,7 +52,7 @@ import {
   type NoticeKind,
   type Notices,
 } from "./notices";
-import { Chat, newConversationId, type Prefill, type QueueAct } from "./Chat";
+import { Chat, newConversationId, type Prefill } from "./Chat";
 import { useChipRow } from "./Chips";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
@@ -266,16 +264,6 @@ export function App() {
   const [clear, setClear] = useState<{ n: number }>();
   const [skillInstall, setSkillInstall] = useState<SkillInstallPreview | null>(null);
   const [activity, setActivity] = useState<Record<string, ActivityItem>>({});
-  // Messages lined up behind the open chat's reply, as the chat reports them.
-  const [queued, setQueued] = useState<{ conversationId: string; texts: string[] }>();
-  const [queueAct, setQueueAct] = useState<QueueAct>();
-  const onQueue = useCallback((conversationId: string, texts: string[]) => {
-    setQueued((now) =>
-      now && now.conversationId === conversationId && now.texts.join("\u0000") === texts.join("\u0000")
-        ? now
-        : { conversationId, texts },
-    );
-  }, []);
   // Which work card each chat works, from the Workboard's last load.
   const [cardChats, setCardChats] = useState<Record<string, string>>({});
   const [openCard, setOpenCard] = useState<{ id: string; n: number }>();
@@ -809,8 +797,6 @@ export function App() {
                 section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
               }
               onOpenPalette={() => setPalette("all")}
-              onQueue={onQueue}
-              queueAct={queueAct}
               prefill={prefill}
               open={open}
               deleted={deleted}
@@ -1076,22 +1062,7 @@ export function App() {
         />
         {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
         <ActivityDock
-          items={[
-            ...Object.values(activity),
-            ...(queued ? queuedItems(queued.conversationId, queued.texts) : []),
-          ]}
-          canSteer={(item) => {
-            const spot = queueSpot(item.key);
-            return Boolean(spot && activity[`chat:${spot.conversationId}`]?.status === "running");
-          }}
-          onSteer={(item) => {
-            const spot = queueSpot(item.key);
-            if (spot) setQueueAct((now) => ({ op: "steer", index: spot.index, n: (now?.n ?? 0) + 1 }));
-          }}
-          onRemove={(item) => {
-            const spot = queueSpot(item.key);
-            if (spot) setQueueAct((now) => ({ op: "remove", index: spot.index, n: (now?.n ?? 0) + 1 }));
-          }}
+          items={Object.values(activity)}
           onOpenChat={() => setView("chat")}
           onOpenAutomations={() => setView("automations")}
           cardFor={(chat) => cardChats[chat]}

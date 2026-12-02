@@ -276,7 +276,6 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         desktop_only: true,
         ..row("/bg", "Run a task in the background, or list them…", "/bg ")
     },
-    row("/queue", "Send after the live reply ends…", "/queue "),
     row("/loop", "Schedule a repeating job…", "/loop "),
     row("/board", "Open Workboards", "/board"),
     ShellCmd {
@@ -442,8 +441,8 @@ pub enum Effect {
     Confirm { prompt: String, yes: String },
     /// `/delete yes` removed this chat.
     Deleted { id: String, title: String },
-    /// `/queue <message>`: held until the live reply ends, or sent at once.
-    Queue { text: String },
+    /// `/deep-research <topic>`: the line goes to the agent as a turn of its own.
+    Turn { text: String },
     /// `/palette`: open the command palette.
     Palette,
     /// `/view-plan`: show the latest plan from Plan mode.
@@ -938,16 +937,12 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
         }
         // A normal turn: the engine reads the line and works to its research
         // recipe, and the chat shows the line as typed.
-        "/deep-research" => fx(Effect::Queue {
+        "/deep-research" => fx(Effect::Turn {
             text: format!("{word} {rest}"),
         }),
         "/send" if rest.is_empty() => Some(Err("Type the task after /send.".into())),
         "/send" => mine(Op::Send(rest.to_string())),
         "/bg" => mine(Op::Bg(rest.to_string())),
-        "/queue" if rest.is_empty() => Some(Err("Type the message after /queue.".into())),
-        "/queue" => fx(Effect::Queue {
-            text: rest.to_string(),
-        }),
         "/loop" if rest.is_empty() => open("automations"),
         "/loop" => fx(Effect::Loop {
             seed: rest.to_string(),
@@ -1327,13 +1322,13 @@ mod tests {
     fn deep_research_sends_the_line_as_typed() {
         assert_eq!(
             parse("/deep-research  why is the sky blue ", false),
-            Ok(Action::Effect(Effect::Queue {
+            Ok(Action::Effect(Effect::Turn {
                 text: "/deep-research why is the sky blue".into()
             }))
         );
         assert_eq!(
             parse("/Deep-Research cats", true),
-            Ok(Action::Effect(Effect::Queue {
+            Ok(Action::Effect(Effect::Turn {
                 text: "/deep-research cats".into()
             }))
         );
@@ -1748,16 +1743,6 @@ mod tests {
             Err("/bg works on your computer.".into())
         );
         assert_eq!(
-            parse("/queue", false),
-            Err("Type the message after /queue.".into())
-        );
-        assert_eq!(
-            parse("/queue then run the tests", true),
-            Ok(Action::Effect(Effect::Queue {
-                text: "then run the tests".into()
-            }))
-        );
-        assert_eq!(
             parse("/loop every day at 9 summarize my inbox", false),
             Ok(Action::Effect(Effect::Loop {
                 seed: "every day at 9 summarize my inbox".into()
@@ -1832,13 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn the_browser_schedules_and_queues_and_is_refused_the_desktop_only_commands() {
-        assert_eq!(
-            parse("/queue then run the tests", true),
-            Ok(Action::Effect(Effect::Queue {
-                text: "then run the tests".into()
-            }))
-        );
+    fn the_browser_schedules_and_is_refused_the_desktop_only_commands() {
         assert_eq!(
             parse("/loop every day at 9 summarize my inbox", true),
             Ok(Action::Effect(Effect::Loop {
@@ -2008,7 +1987,6 @@ mod tests {
         for cmd in [
             "/send",
             "/bg",
-            "/queue",
             "/loop",
             "/board",
             "/goal",

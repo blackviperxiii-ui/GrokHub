@@ -155,8 +155,6 @@ pub enum Slash {
     /// `/bg <task>` runs a task beside this chat. Bare `/bg` lists the
     /// background runs; `/bg stop` stops every one.
     Background(String),
-    /// `/queue <message>` holds the message until the live reply ends instead of steering it.
-    Queue(String),
 }
 
 /// Retired cabin-only slashes. The router alone picks the model and effort, so
@@ -313,7 +311,6 @@ pub fn slash_kind(s: &Slash) -> &'static str {
         Slash::Btw => "btw",
         Slash::ViewPlan => "view_plan",
         Slash::Background(_) => "background",
-        Slash::Queue(_) => "queue",
     }
 }
 
@@ -624,12 +621,6 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
         cmd: "/bg",
         hint: "Run a task in the background…",
         insert: "/bg ",
-        run_on_pick: false,
-    },
-    SlashDef {
-        cmd: "/queue",
-        hint: "Send after the live reply…",
-        insert: "/queue ",
         run_on_pick: false,
     },
     SlashDef {
@@ -950,10 +941,8 @@ mod tests {
             parse_slash("/background stop"),
             Some(Slash::Background("stop".into()))
         );
-        assert_eq!(
-            parse_slash("/queue then deploy"),
-            Some(Slash::Queue("then deploy".into()))
-        );
+        // Every message typed mid-reply steers, so there is no /queue.
+        assert_eq!(parse_slash("/queue then deploy"), None);
         assert_eq!(parse_slash("/queue"), None);
         assert_eq!(parse_slash("/view-plan"), Some(Slash::ViewPlan));
         assert_eq!(parse_slash("/show-plan"), Some(Slash::ViewPlan));

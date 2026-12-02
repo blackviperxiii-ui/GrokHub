@@ -98,8 +98,8 @@ pub fn approved(config_dir: &Path, conversation_id: &str) -> bool {
 }
 
 /// The mode of a lead session's message. Until its first plan is approved
-/// every message plans, whatever the page asked for (an explicit `/chat` or
-/// `/queue` too); a side answer stays a side answer.
+/// every message plans, whatever the page asked for (an explicit `/chat`
+/// too); a side answer stays a side answer.
 pub fn first_mode(asked: Option<SessionMode>, lead: bool, approved: bool) -> Option<SessionMode> {
     if lead && !approved && asked != Some(SessionMode::Btw) {
         Some(SessionMode::Plan)
@@ -227,7 +227,7 @@ mod tests {
     fn a_lead_plans_until_its_first_approval() {
         use SessionMode::{Btw, Chat, Plan};
         assert_eq!(first_mode(None, true, false), Some(Plan));
-        // An explicit /chat or /queue choice plans too.
+        // An explicit /chat choice plans too.
         assert_eq!(first_mode(Some(Chat), true, false), Some(Plan));
         assert_eq!(first_mode(Some(Btw), true, false), Some(Btw));
         assert_eq!(first_mode(None, true, true), None);
