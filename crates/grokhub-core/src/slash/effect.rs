@@ -28,7 +28,6 @@ pub fn slash_effect(s: &Slash) -> SlashEffect {
         | Slash::Update => Action,
         Slash::Retry
         | Slash::Skill(_)
-        | Slash::Queue(_)
         | Slash::Send(_)
         | Slash::Background(_)
         | Slash::Consult(_)
@@ -196,7 +195,6 @@ pub const SLASH_SAMPLES: &[&str] = &[
     "/btw",
     "/view-plan",
     "/bg tidy the docs",
-    "/queue and then this",
 ];
 
 #[cfg(test)]
