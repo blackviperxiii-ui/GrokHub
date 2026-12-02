@@ -22,15 +22,6 @@ register_slash! {
 }
 
 register_slash! {
-    QUEUE {
-        names: ["/queue"],
-        effect: AgentTurn,
-        sample: "/queue and then this",
-        parse: |rest| (!rest.is_empty()).then(|| Slash::Queue(rest.to_string())),
-    }
-}
-
-register_slash! {
     VIEW_PLAN {
         names: ["/view-plan", "/show-plan", "/plan-view"],
         effect: Local,

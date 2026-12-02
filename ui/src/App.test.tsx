@@ -89,11 +89,7 @@ vi.mock("./Chat", () => ({
     deleted,
     clear,
     onSignIn,
-    onQueue,
-    queueAct,
   }: {
-    onQueue?: (conversationId: string, texts: string[]) => void;
-    queueAct?: { op: string; index: number; n: number };
     prefill?: { text: string; n: number; conversationId?: string; send?: boolean };
     open?: { id: string; n: number };
     deleted?: { id: string; ids?: string[]; n: number };
@@ -107,14 +103,6 @@ vi.mock("./Chat", () => ({
       {deleted && <p>Deleted {deleted.id}</p>}
       {deleted && <p>Every deleted chat: {(deleted.ids ?? []).join(", ")}</p>}
       {clear && <p>Cleared {clear.n}</p>}
-      {queueAct && (
-        <p>
-          Act {queueAct.op} {queueAct.index}
-        </p>
-      )}
-      <button type="button" onClick={() => onQueue?.("shell-c1", ["then deploy", "and tell me"])}>
-        Line up two
-      </button>
       <button type="button" onClick={onSignIn}>
         Sign in
       </button>
@@ -1248,7 +1236,7 @@ describe("App", () => {
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
   });
 
-  it("lists messages queued behind a reply in Activity, reading 1 of 3 running, with Steer now and Remove", async () => {
+  it("a running reply shows in Activity as running, with no queued rows", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     chatHandlers.length = 0;
     render(<App />);
@@ -1256,20 +1244,11 @@ describe("App", () => {
     act(() => {
       for (const h of chatHandlers) h({ conversationId: "shell-c1", event: { kind: "tool", title: "Reading notes.md", status: "in_progress" } });
     });
-    await userEvent.click(screen.getByRole("button", { name: "Line up two" }));
     const dock = screen.getByRole("complementary", { name: "Activity" });
-    const toggle = within(dock).getByRole("button", { name: "Activity, 1 of 3 running" });
-    expect(toggle).toHaveTextContent("1 of 3 running");
+    const toggle = within(dock).getByRole("button", { name: "Activity, 1 running" });
     await userEvent.click(toggle);
-    const next = within(dock).getByRole("listitem", { name: "then deploy" });
-    expect(next).toHaveTextContent("Next up");
-    expect(within(dock).getByRole("listitem", { name: "and tell me" })).toHaveTextContent("2nd in line");
-    await userEvent.click(within(next).getByRole("button", { name: "Steer now" }));
-    expect(screen.getByText("Act steer 0")).toBeVisible();
-    await userEvent.click(
-      within(within(dock).getByRole("listitem", { name: "and tell me" })).getByRole("button", { name: "Remove" }),
-    );
-    expect(screen.getByText("Act remove 1")).toBeVisible();
+    expect(within(dock).getAllByRole("listitem")).toHaveLength(1);
+    expect(dock).not.toHaveTextContent(/queued|Next up|in line/i);
   });
 
   it("catches a render throw in a tab and recovers on Try again without unmounting the shell", async () => {
