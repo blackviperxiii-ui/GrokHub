@@ -791,6 +791,12 @@ pub(crate) fn run_loop_from(
         on_event,
     );
     skill_track.flush(&crate::perm::config_dir(), &out);
+    if input.depth == 0
+        && matches!(out.stop, StopReason::EndTurn)
+        && !crate::scratch::is_scratch(input.conversation_id)
+    {
+        crate::memory::note_recall_used(history);
+    }
     out.kept = kept;
     crate::client::pair_orphan_calls(history);
     out

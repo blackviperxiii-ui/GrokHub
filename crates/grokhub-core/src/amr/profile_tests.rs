@@ -265,7 +265,14 @@ fn superseded_and_stale_facts_leave_recall_and_stale_lists_the_expired_one() {
     };
     let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
     assert_eq!(store.recall_hybrid(&words(&["chess"]), &opts), Vec::new());
-    assert_eq!(store.recall_hybrid(&words(&["wow"]), &opts), Vec::new());
+    // The superseded "Plays WoW" never comes back; its survivor carries the
+    // alias, so "wow" finds the survivor.
+    let wow: Vec<String> = store
+        .recall_hybrid(&words(&["wow"]), &opts)
+        .into_iter()
+        .map(|h| h.line)
+        .collect();
+    assert_eq!(wow, vec!["Plays World of Warcraft".to_string()]);
     let plays: Vec<String> = store
         .recall_hybrid(&words(&["plays"]), &opts)
         .into_iter()

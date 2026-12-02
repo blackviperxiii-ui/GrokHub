@@ -103,6 +103,7 @@ where
     let config = crate::perm::pinned_config();
     let origin = crate::harness::current_origin();
     let recall = crate::harness::current_recall();
+    let context_length = super::output_budget::current_context_length();
     let fence_state = super::fence::capture();
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -110,6 +111,7 @@ where
                 let _config = config.clone().map(crate::perm::ConfigGuard::set);
                 let _origin = crate::harness::OriginScope::enter(origin);
                 let _recall = crate::harness::RecallScope::enter(recall.clone());
+                let _budget = super::output_budget::bind(context_length);
                 let _trace = super::fence::enter(&fence_state);
                 loop {
                     let slot = next.fetch_add(1, Ordering::SeqCst);
@@ -386,5 +388,15 @@ mod tests {
         }
         let sequential_ms = start.elapsed().as_millis();
         assert!(parallel_ms < sequential_ms);
+    }
+
+    #[test]
+    fn parallel_workers_inherit_output_budget() {
+        let _budget = super::super::output_budget::bind(8_192);
+        let indices: Vec<usize> = vec![0, 1];
+        let outs = run_parallel(&indices, None, &|| false, |_| {
+            ToolOutput::ok(super::super::output_budget::current_chars().to_string())
+        });
+        assert!(outs.iter().all(|o| o.text == "4000"), "{outs:?}");
     }
 }

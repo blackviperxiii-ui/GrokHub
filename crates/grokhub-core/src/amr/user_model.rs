@@ -481,7 +481,7 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 proposed: n.tags.iter().any(|t| t == PROPOSED_TAG),
                 paused: store.is_paused(&n.id),
                 beside,
-                category: n.profile.category(),
+                category: n.category(),
                 evidence: n.profile.evidence(),
                 last_seen: n.last_seen().to_string(),
             }
@@ -616,20 +616,22 @@ pub fn reject_node(
     forget_node(store, id, ask, now_ms)
 }
 
-/// One active user-model line per fact. `new_id` supersedes every other
+/// One active user-model line per fact. The user's nicknames are given to
+/// the new line first (see `apply_nicknames`). Then `new_id` supersedes every other
 /// active line in its category that is the same fact in other words: the
 /// same [`canonical_topic`] (`WoW` and `World of Warcraft` match), or, while
 /// the store has an encoder, a cosine at or over [`NEAR_DUP_COSINE`]. The
 /// newer text wins and keeps the sum of the evidence and the higher
 /// confidence. Returns the ids it superseded.
 pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String>, AmrError> {
+    apply_nicknames(store, new_id);
     let (nodes, _) = store.recallable();
     let Some(new_node) = nodes.iter().find(|n| n.id == new_id) else {
         return Ok(Vec::new());
     };
     let topic = canonical_topic(&new_node.body);
     let new_body = norm_line(&new_node.body);
-    let category = new_node.profile.category();
+    let category = new_node.category();
     let encode = |text: &str| store.encoder().and_then(|e| e(first_line(text).as_str()));
     let new_vec = encode(&new_node.body);
     let same_fact = |other: &Node| {
@@ -645,7 +647,7 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
     for other in nodes.iter().filter(|n| {
         n.id != new_id
             && n.node_type.is_user_model()
-            && n.profile.category() == category
+            && n.category() == category
             && norm_line(&n.body) != new_body
             && same_fact(n)
     }) {
@@ -666,16 +668,6 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
     Ok(out)
 }
 
-/// Short names a user says for a longer one. Matching is per whole word.
-const ALIASES: &[(&str, &str)] = &[
-    ("wow", "world of warcraft"),
-    ("cod", "call of duty"),
-    ("ffxiv", "final fantasy xiv"),
-    ("gta", "grand theft auto"),
-    ("poe", "path of exile"),
-    ("d4", "diablo iv"),
-];
-
 /// [`topic_slug`] after known short names are spelled out, so "Plays WoW"
 /// and "Plays World of Warcraft" share a topic.
 pub fn canonical_topic(text: &str) -> String {
@@ -684,14 +676,142 @@ pub fn canonical_topic(text: &str) -> String {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
-            ALIASES
-                .iter()
-                .find(|(short, _)| *short == w)
-                .map(|(_, long)| long.to_string())
+            super::lexicon::spelled_out(w)
+                .map(str::to_string)
                 .unwrap_or_else(|| w.to_string())
         })
         .collect();
     topic_slug(&spelled.join(" "))
+}
+
+/// The user's own names ("X is my name for Y") as aliases. A new nickname
+/// line gives X to every live fact that says Y; any other new fact gets the
+/// nicknames for what it says. Runs on every user-model write that goes
+/// through [`supersede_same_topic`]. Best effort: a fact that can't be
+/// rewritten (a locked keyring) keeps the aliases it had.
+fn apply_nicknames(store: &AmrStore, new_id: &str) {
+    let (nodes, _) = store.recallable();
+    let Some(new_node) = nodes.iter().find(|n| n.id == new_id) else {
+        return;
+    };
+    if !new_node.node_type.is_user_model() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = nodes
+        .iter()
+        .filter(|n| n.node_type.is_user_model())
+        .filter_map(|n| super::lexicon::nickname(&n.body))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let targets: Vec<&Node> = match super::lexicon::nickname(&new_node.body) {
+        Some(_) => nodes
+            .iter()
+            .filter(|n| n.id != new_id && n.node_type.is_user_model())
+            .collect(),
+        None => vec![new_node],
+    };
+    for node in targets {
+        if super::lexicon::nickname(&node.body).is_some() {
+            continue;
+        }
+        let mut profile = node.profile.clone();
+        super::lexicon::fill(&mut profile, &node.body, &pairs);
+        if profile != node.profile {
+            let mut node = node.clone();
+            node.profile = profile;
+            let _ = store.rewrite(&node);
+        }
+    }
+}
+
+/// Facts recalled into a turn that its reply used ([`super::reply_uses`]):
+/// each one's `last_seen` moves to `now_ms`, so a fact in use never goes
+/// stale. `injected` is the recalled lines; a fact counts when one of its
+/// body lines is among them. Best effort per fact (a locked keyring leaves
+/// that one). Returns the ids it marked.
+pub fn mark_recall_used(
+    store: &AmrStore,
+    injected: &[String],
+    reply: &str,
+    now_ms: u64,
+) -> Vec<String> {
+    if reply.trim().is_empty() || injected.is_empty() || !store.memory_writes() {
+        return Vec::new();
+    }
+    let injected: Vec<String> = injected.iter().map(|l| norm_line(l)).collect();
+    let (nodes, _) = store.recallable();
+    let mut out = Vec::new();
+    for node in nodes.iter().filter(|n| n.node_type.is_user_model()) {
+        let recalled = node
+            .body
+            .lines()
+            .map(norm_line)
+            .any(|line| !line.is_empty() && injected.contains(&line));
+        let mut aliases = node.profile.aliases.clone();
+        aliases.extend(super::lexicon::aliases_for(&node.body));
+        if recalled
+            && super::lexicon::reply_uses(&node.body, &aliases, reply)
+            && store.mark_seen(&node.id, now_ms).is_ok()
+        {
+            out.push(node.id.clone());
+        }
+    }
+    out
+}
+
+/// Most facts of one category the USER block holds.
+pub const USER_PER_CATEGORY: usize = 5;
+
+/// The USER block's facts: in each category the best `per_category` rows by
+/// confidence × recency (recency halves every `half_life_secs` since the row
+/// was last seen), then taken round robin across categories, best first, so
+/// one busy category never crowds the others out. Rows not in use are left
+/// out.
+pub fn best_per_category(
+    rows: Vec<MemoryRow>,
+    now_ms: u64,
+    half_life_secs: f64,
+    per_category: usize,
+) -> Vec<MemoryRow> {
+    let score = |row: &MemoryRow| {
+        let seen = crate::pulse_sources::parse_date_ms(&row.last_seen).unwrap_or(0);
+        let age = now_ms.saturating_sub(seen) as f64 / 1000.0;
+        let recency = if half_life_secs > 0.0 {
+            0.5f64.powf(age / half_life_secs)
+        } else {
+            1.0
+        };
+        f64::from(row.confidence) * recency
+    };
+    let mut by_category: Vec<Vec<(f64, MemoryRow)>> = Category::ALL
+        .iter()
+        .map(|category| {
+            let mut group: Vec<(f64, MemoryRow)> = rows
+                .iter()
+                .filter(|r| r.in_use() && r.category == *category)
+                .map(|r| (score(r), r.clone()))
+                .collect();
+            group.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+            });
+            group.truncate(per_category);
+            group
+        })
+        .collect();
+    let mut out = Vec::new();
+    for round in 0..per_category {
+        let mut this_round: Vec<(f64, MemoryRow)> = by_category
+            .iter_mut()
+            .filter_map(|group| group.get(round).cloned())
+            .collect();
+        this_round.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.extend(this_round.into_iter().map(|(_, row)| row));
+    }
+    out
 }
 
 /// Topic key for a line. Times, weekdays and stopwords drop out, so

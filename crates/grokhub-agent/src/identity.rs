@@ -1,15 +1,15 @@
 //! SOUL and USER for the volatile prompt tail.
 //!
 //! The stable cabin rules stay byte-stable for the prefix cache. These blocks
-//! sit after voice and notes and before the safety closer. USER is approved
-//! active user-model rows when AMR is on, otherwise USER.md. A `proposed` tag
+//! sit after voice and notes and before the safety closer. USER is the best
+//! active user-model rows per category when AMR is on, otherwise USER.md. A `proposed` tag
 //! and a superseded row stay out. Every byte is redacted before the cap.
 
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use grokhub_core::amr::{memory_rows, AmrStore};
+use grokhub_core::amr::{best_per_category, memory_rows, AmrStore, USER_PER_CATEGORY};
 
 /// SOUL.md after redaction, about 1.5 KB.
 pub const SOUL_BYTE_CAP: usize = 1_536;
@@ -42,22 +42,39 @@ fn user_block(config_dir: &Path) -> String {
     file_block(config_dir, "USER.md", USER_BYTE_CAP)
 }
 
+/// The best facts per category ([`best_per_category`]: confidence ×
+/// recency, at most [`USER_PER_CATEGORY`] each, round robin), whole lines
+/// only, until the next would pass [`USER_BYTE_CAP`], then listed under
+/// their Personal group headings. Not every row.
 fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let store = user_store(config_dir);
     let (rows, _) = memory_rows(&store);
-    let active: Vec<_> = rows
-        .into_iter()
-        .filter(|row| row.in_use() && !row.text.trim().is_empty())
-        .collect();
-    if active.is_empty() {
-        return Vec::new();
+    let best = best_per_category(
+        rows,
+        grokhub_core::now_ms(),
+        crate::memory::HALF_LIFE_SECS,
+        USER_PER_CATEGORY,
+    );
+    let mut used = 0usize;
+    let mut picked: Vec<(grokhub_core::amr::PersonalGroup, String)> = Vec::new();
+    for row in best {
+        let text = row.text.trim().to_string();
+        if text.is_empty() || picked.iter().any(|(_, t)| *t == text) {
+            continue;
+        }
+        let cost = text.len() + 3;
+        if used + cost > USER_BYTE_CAP {
+            continue;
+        }
+        used += cost;
+        picked.push((row.group(), text));
     }
     let mut out = Vec::new();
     for group in grokhub_core::amr::PersonalGroup::ALL {
-        let items: Vec<&str> = active
+        let items: Vec<&str> = picked
             .iter()
-            .filter(|row| row.group() == group)
-            .map(|row| row.text.trim())
+            .filter(|(g, _)| *g == group)
+            .map(|(_, t)| t.as_str())
             .collect();
         if items.is_empty() {
             continue;
@@ -374,7 +391,9 @@ mod tests {
         ] {
             raw_node(&dir, id, source, "", "", body);
         }
-        remember_line(&store, &line("Plays World of Warcraft"), 1).unwrap();
+        // A games fact now, not at the epoch: games go stale a year unseen.
+        let now = grokhub_core::now_ms();
+        remember_line(&store, &line("Plays World of Warcraft"), now).unwrap();
         let block = identity_blocks(&dir);
         assert!(
             block.contains("About you:\n- Plays World of Warcraft"),
@@ -401,6 +420,64 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(crate::indexers::forget_facts(&dir, &history), Ok(2));
+    }
+
+    /// The USER block holds the best facts per category by confidence ×
+    /// recency, not every row: eight facts about the user give their five
+    /// most confident, and the one games fact still gets its place.
+    #[test]
+    fn the_user_block_keeps_the_best_facts_per_category_not_every_row() {
+        let (dir, _guard) = temp_cfg("best");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = grokhub_core::now_ms();
+        let facts = [
+            ("Keeps a slate board", 0.95),
+            ("Rides a blue bike", 0.9),
+            ("Drinks oolong tea", 0.85),
+            ("Bakes sourdough bread", 0.8),
+            ("Grows basil indoors", 0.75),
+            ("Collects brass compasses", 0.6),
+            ("Sketches lighthouses", 0.55),
+            ("Knits wool scarves", 0.5),
+        ];
+        for (text, confidence) in facts {
+            let w = LineWrite {
+                confidence,
+                ..line(text)
+            };
+            remember_line(&store, &w, now).unwrap();
+        }
+        let low = LineWrite {
+            confidence: 0.5,
+            ..line("Plays World of Warcraft")
+        };
+        remember_line(&store, &low, now).unwrap();
+        let block = identity_blocks(&dir);
+        for kept in [
+            "Keeps a slate board",
+            "Rides a blue bike",
+            "Drinks oolong tea",
+            "Bakes sourdough bread",
+            "Grows basil indoors",
+            "Plays World of Warcraft",
+        ] {
+            assert!(block.contains(kept), "{kept} missing from {block}");
+        }
+        for dropped in [
+            "Collects brass compasses",
+            "Sketches lighthouses",
+            "Knits wool scarves",
+        ] {
+            assert!(!block.contains(dropped), "{dropped} in {block}");
+        }
+        let user = block.split("<user>\n").nth(1).unwrap();
+        assert!(
+            user.len() <= USER_BYTE_CAP + "\n</user>".len(),
+            "{}",
+            user.len()
+        );
     }
 
     /// AC-5: a fact superseded by a near-duplicate and a habit unseen for

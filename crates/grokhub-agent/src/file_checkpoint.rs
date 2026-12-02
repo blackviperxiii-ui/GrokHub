@@ -15,6 +15,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -891,14 +892,17 @@ fn load_index(conv: &str) -> std::collections::HashMap<String, IndexEntry> {
 
 fn save_index(conv: &str, index: &std::collections::HashMap<String, IndexEntry>) {
     if let Ok(raw) = serde_json::to_vec(index) {
-        let _ = fs::write(index_path(conv), raw);
+        let _ = write_object(&index_path(conv), &raw);
     }
 }
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Write an object whole or not at all, so a crash can't leave a torn one
 /// under its hash.
 fn write_object(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -1142,7 +1146,7 @@ fn next_step_id(dir: &Path) -> u64 {
 }
 
 fn sanitize_id(raw: &str) -> String {
-    let s: String = raw
+    let mut s: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -1151,8 +1155,15 @@ fn sanitize_id(raw: &str) -> String {
                 '_'
             }
         })
+        .take(120)
         .collect();
-    s.chars().take(120).collect()
+    while s.contains("..") {
+        s = s.replace("..", "__");
+    }
+    if s.is_empty() || s == "." {
+        return "_".to_string();
+    }
+    s
 }
 
 fn path_key(path: &Path) -> String {
@@ -1223,7 +1234,7 @@ fn load_manifest(step_dir: &Path) -> Option<Manifest> {
 
 fn save_manifest(step_dir: &Path, manifest: &Manifest) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    fs::write(manifest_path(step_dir), raw).map_err(|e| e.to_string())
+    write_object(&manifest_path(step_dir), &raw)
 }
 
 fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
@@ -1783,5 +1794,28 @@ mod tests {
         assert!(!snapshot_root_ok("//?/C:/Users/V/.ssh", "C:/Users/v"));
         assert!(snapshot_root_ok("/home/v/code/app", "/home/v"));
         assert!(snapshot_root_ok("//?/C:/Users/v/code", "C:/Users/v"));
+    }
+
+    #[test]
+    fn sanitize_id_blocks_dot_traversal_and_save_manifest_is_atomic() {
+        assert_eq!(sanitize_id(""), "_");
+        assert_eq!(sanitize_id("."), "_");
+        assert!(!sanitize_id("..").contains(".."));
+        assert!(!sanitize_id("../etc/passwd").contains(".."));
+        assert_eq!(sanitize_id("conv-1.2_ok"), "conv-1.2_ok");
+
+        let (base, _ws, _guard) = scratch("manifest-atomic");
+        let step_dir = base.join("step1");
+        fs::create_dir_all(&step_dir).unwrap();
+        let m = Manifest {
+            step: 1,
+            created_at: 0,
+            files: Vec::new(),
+            snapshot: None,
+        };
+        save_manifest(&step_dir, &m).unwrap();
+        assert!(manifest_path(&step_dir).is_file());
+        assert!(load_manifest(&step_dir).is_some());
+        let _ = fs::remove_dir_all(&base);
     }
 }

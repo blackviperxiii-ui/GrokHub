@@ -113,6 +113,9 @@ pub fn files_rollup_line(titles: &BTreeSet<String>, label: &str) -> Option<Strin
 pub struct RollupFact {
     pub line: String,
     pub category: Category,
+    /// Names the line may leave out (every game title a folder holds, past
+    /// the six the line names), kept as the fact's aliases.
+    pub aliases: Vec<String>,
 }
 
 /// Site topics by a host label. Only the topic ever reaches a fact.
@@ -184,11 +187,13 @@ pub fn history_rollup(browser: &str, hosts: &[(String, u64)]) -> Vec<RollupFact>
         .map(|(topic, _)| RollupFact {
             line: format!("Often reads {topic}"),
             category: Category::Habits,
+            aliases: Vec::new(),
         })
         .collect();
     out.push(RollupFact {
         line: format!("Uses {browser}"),
         category: Category::About,
+        aliases: Vec::new(),
     });
     out
 }
@@ -240,6 +245,8 @@ pub fn write_rollups(
             node.body = format!("{}\n", fact.line);
             node.updated = stamp.clone();
             node.profile.category = Some(fact.category);
+            node.profile.aliases = fact.aliases.clone();
+            super::lexicon::fill(&mut node.profile, &node.body, &[]);
             node.add_evidence(1);
             node.profile.last_seen = stamp.clone();
             store.rewrite(&node)?;
@@ -260,6 +267,7 @@ pub fn write_rollups(
         };
         let profile = Profile {
             category: Some(fact.category),
+            aliases: fact.aliases.clone(),
             ..Profile::default()
         };
         store.remember_profile(&draft, &profile)?;
