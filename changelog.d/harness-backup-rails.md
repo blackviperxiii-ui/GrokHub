@@ -1,0 +1,1 @@
+- Auto-backup safety: local desktop and typed risky actions now get a verified backup before they run, with no prompt; failed auto-rollbacks show a warning; registry, service and git rollbacks restore more exactly; sealed-file migration handles multi-byte text; deleting a session clears its todos and lead entry, and a full lead map drops only its oldest entry.
