@@ -7302,26 +7302,26 @@ async fn pulse_live_current() -> Result<Option<pulse_live::LiveView>, String> {
     pulse_live::current()
 }
 
-/// Start the live checklist, or Allow the step waiting for an OK.
+/// Start the live checklist: every step runs with no OK asked per step.
 #[tauri::command]
 async fn pulse_live_allow(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::start_or_allow(&dir, grokhub_core::now_ms())).await?
+    off_main(move || pulse_live::start(&dir, grokhub_core::now_ms())).await?
 }
 
+/// Kept for the page: no step of a live fix waits for an OK.
 #[tauri::command]
-async fn pulse_live_deny(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
+async fn pulse_live_deny() -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || pulse_live::deny(&dir, grokhub_core::now_ms())).await?
+    pulse_live::deny()
 }
 
+/// Kept for the page: Start finishes before it returns, so nothing runs.
 #[tauri::command]
-async fn pulse_live_stop(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
+async fn pulse_live_stop() -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || pulse_live::stop(&dir, grokhub_core::now_ms())).await?
+    pulse_live::stop()
 }
 
 #[tauri::command]
@@ -9189,8 +9189,8 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
         ))?),
         "pulse_live_current" => out(block_on(pulse_live_current())?),
         "pulse_live_allow" => out(block_on(pulse_live_allow(state))?),
-        "pulse_live_deny" => out(block_on(pulse_live_deny(state))?),
-        "pulse_live_stop" => out(block_on(pulse_live_stop(state))?),
+        "pulse_live_deny" => out(block_on(pulse_live_deny())?),
+        "pulse_live_stop" => out(block_on(pulse_live_stop())?),
         "pulse_live_undo" => out(block_on(pulse_live_undo(state))?),
         "pulse_live_close" => out(block_on(pulse_live_close())?),
         "pulse_remind" => out(block_on(pulse_remind(

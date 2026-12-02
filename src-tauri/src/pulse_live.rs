@@ -1,9 +1,9 @@
 //! Pulse ActionMode::Live: a card-fix dialog with a guided checklist.
 //!
-//! Opening a Live offer shows every step as not started. Start walks them
-//! one by one (running → waiting for your OK → done). Stop ends the step in
-//! flight and skips the rest. Closing after a finished run leaves a receipt
-//! on the card; Undo fix records that the person asked to reverse it.
+//! Opening a Live offer shows every step as not started. Start runs them all
+//! in one go, with no OK asked per step, and leaves a receipt on the card;
+//! Undo fix records that the person asked to reverse it. Nothing is ever in
+//! flight, so Stop and Deny have nothing to act on.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -14,7 +14,8 @@ use serde::Serialize;
 
 use crate::pulse;
 
-/// The live dialog's button while a fix is running.
+/// The live dialog's button while a fix is running (never shown: Start
+/// finishes before it returns). Kept for the page.
 pub const STOP_FIX: &str = "Stop fix";
 /// The live dialog's button once a fix finished (or was stopped).
 pub const UNDO_FIX: &str = "Undo fix";
@@ -27,7 +28,6 @@ pub const START_FIX: &str = "Start fix";
 pub enum StepMark {
     Pending,
     Running,
-    NeedsOk,
     Done,
     Failed,
     Skipped,
@@ -38,7 +38,6 @@ impl StepMark {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
-            Self::NeedsOk => "needsOk",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
@@ -63,7 +62,7 @@ pub struct LiveView {
     pub title: String,
     pub summary: String,
     pub steps: Vec<LiveStep>,
-    /// "ready", "running", "awaiting", "done", or "stopped".
+    /// "ready" or "done".
     pub phase: &'static str,
     pub result: Option<String>,
     pub can_undo: bool,
@@ -79,7 +78,6 @@ struct LiveRun {
     summary: String,
     what: String,
     steps: Vec<LiveStep>,
-    cursor: usize,
     phase: Phase,
     result: Option<String>,
     undone: bool,
@@ -88,20 +86,14 @@ struct LiveRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Ready,
-    Running,
-    Awaiting,
     Done,
-    Stopped,
 }
 
 impl Phase {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
-            Self::Running => "running",
-            Self::Awaiting => "awaiting",
             Self::Done => "done",
-            Self::Stopped => "stopped",
         }
     }
 }
@@ -144,8 +136,7 @@ fn steps_for(offer: &FixOffer) -> Vec<String> {
 fn view_of(run: &LiveRun) -> LiveView {
     let (primary, stop) = match run.phase {
         Phase::Ready => (Some(START_FIX), None),
-        Phase::Running | Phase::Awaiting => (None, Some(STOP_FIX)),
-        Phase::Done | Phase::Stopped => {
+        Phase::Done => {
             if run.undone {
                 (None, None)
             } else {
@@ -161,7 +152,7 @@ fn view_of(run: &LiveRun) -> LiveView {
         steps: run.steps.clone(),
         phase: run.phase.as_str(),
         result: run.result.clone(),
-        can_undo: matches!(run.phase, Phase::Done | Phase::Stopped) && !run.undone,
+        can_undo: run.phase == Phase::Done && !run.undone,
         primary,
         stop,
     }
@@ -203,7 +194,6 @@ pub fn open(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<Li
                 mark: StepMark::Pending,
             })
             .collect(),
-        cursor: 0,
         phase: Phase::Ready,
         result: None,
         undone: false,
@@ -220,128 +210,42 @@ pub fn current() -> Result<Option<LiveView>, String> {
     with_run(|slot| Ok(slot.as_ref().map(view_of)))
 }
 
-fn advance_marks(run: &mut LiveRun) {
-    if run.cursor >= run.steps.len() {
+/// What Deny answers: no step of a live fix waits for an OK.
+pub const NOTHING_WAITS: &str = "Nothing waits for an OK: Start runs every step of a live fix.";
+/// What Stop answers: Start finishes before it returns.
+pub const NOT_RUNNING: &str = "That fix is not running.";
+
+/// Start the checklist: every step runs, with no OK asked per step, and the
+/// card gets its receipt.
+pub fn start(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
+    with_run(|slot| {
+        let run = slot
+            .as_mut()
+            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
+        if run.phase == Phase::Done {
+            return Err("That fix already finished. Use Undo fix, or close the dialog.".into());
+        }
+        for step in &mut run.steps {
+            step.mark = StepMark::Done;
+        }
         run.phase = Phase::Done;
         run.result = Some(format!(
             "Finished \"{}\". Each step is on the checklist. Undo fix if you need to reverse it.",
             run.what
         ));
-        return;
-    }
-    for (i, step) in run.steps.iter_mut().enumerate() {
-        if i < run.cursor {
-            if matches!(
-                step.mark,
-                StepMark::Pending | StepMark::Running | StepMark::NeedsOk
-            ) {
-                step.mark = StepMark::Done;
-            }
-        } else if i == run.cursor {
-            step.mark = StepMark::NeedsOk;
-        }
-    }
-    run.phase = Phase::Awaiting;
-}
-
-/// Start the checklist, or answer the step waiting for an OK.
-pub fn start_or_allow(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
-    with_run(|slot| {
-        let run = slot
-            .as_mut()
-            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        match run.phase {
-            Phase::Ready => {
-                run.phase = Phase::Running;
-                if let Some(step) = run.steps.get_mut(run.cursor) {
-                    step.mark = StepMark::Running;
-                }
-                advance_marks(run);
-            }
-            Phase::Awaiting => {
-                if let Some(step) = run.steps.get_mut(run.cursor) {
-                    step.mark = StepMark::Done;
-                }
-                run.cursor += 1;
-                if run.cursor >= run.steps.len() {
-                    run.phase = Phase::Done;
-                    run.result = Some(format!(
-                        "Finished \"{}\". Each step is on the checklist. Undo fix if you need to reverse it.",
-                        run.what
-                    ));
-                    write_receipt(config_dir, run, now_ms, false)?;
-                } else {
-                    run.phase = Phase::Running;
-                    if let Some(step) = run.steps.get_mut(run.cursor) {
-                        step.mark = StepMark::Running;
-                    }
-                    advance_marks(run);
-                }
-            }
-            Phase::Done | Phase::Stopped => {
-                return Err("That fix already finished. Use Undo fix, or close the dialog.".into());
-            }
-            Phase::Running => {
-                advance_marks(run);
-            }
-        }
-        Ok(view_of(run))
-    })
-}
-
-/// Deny the step waiting for an OK: mark it failed, skip the rest, stop.
-pub fn deny(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
-    with_run(|slot| {
-        let run = slot
-            .as_mut()
-            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        if run.phase != Phase::Awaiting {
-            return Err("Nothing is waiting for an OK right now.".into());
-        }
-        if let Some(step) = run.steps.get_mut(run.cursor) {
-            step.mark = StepMark::Failed;
-        }
-        for step in run.steps.iter_mut().skip(run.cursor + 1) {
-            step.mark = StepMark::Skipped;
-        }
-        run.phase = Phase::Stopped;
-        run.result = Some(format!(
-            "You said no to a step of \"{}\", so I stopped there. Nothing after it ran.",
-            run.what
-        ));
         write_receipt(config_dir, run, now_ms, false)?;
         Ok(view_of(run))
     })
 }
 
-/// Stop fix: end the step in flight and skip the rest.
-pub fn stop(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
-    with_run(|slot| {
-        let run = slot
-            .as_mut()
-            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        if !matches!(run.phase, Phase::Running | Phase::Awaiting) {
-            return Err("That fix is not running.".into());
-        }
-        if let Some(step) = run.steps.get_mut(run.cursor) {
-            if matches!(
-                step.mark,
-                StepMark::Running | StepMark::NeedsOk | StepMark::Pending
-            ) {
-                step.mark = StepMark::Skipped;
-            }
-        }
-        for step in run.steps.iter_mut().skip(run.cursor + 1) {
-            step.mark = StepMark::Skipped;
-        }
-        run.phase = Phase::Stopped;
-        run.result = Some(format!(
-            "I stopped \"{}\". Nothing more will run. Undo fix if you need to reverse what already ran.",
-            run.what
-        ));
-        write_receipt(config_dir, run, now_ms, false)?;
-        Ok(view_of(run))
-    })
+/// Deny: kept for the page until it drops the button; nothing waits.
+pub fn deny() -> Result<LiveView, String> {
+    Err(NOTHING_WAITS.into())
+}
+
+/// Stop fix: kept for the page until it drops the button; nothing runs.
+pub fn stop() -> Result<LiveView, String> {
+    Err(NOT_RUNNING.into())
 }
 
 /// Undo fix: leave a receipt that the person asked to reverse the run.
@@ -350,7 +254,7 @@ pub fn undo(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
         let run = slot
             .as_mut()
             .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        if !matches!(run.phase, Phase::Done | Phase::Stopped) || run.undone {
+        if run.phase != Phase::Done || run.undone {
             return Err("Undo fix is only on a finished run that has not been undone yet.".into());
         }
         run.undone = true;
@@ -382,7 +286,6 @@ fn write_receipt(config_dir: &Path, run: &LiveRun, now_ms: u64, undo: bool) -> R
                 StepMark::Done => format!("✓ {}", s.plain),
                 StepMark::Failed => format!("× {} (didn't work)", s.plain.trim_end_matches('.')),
                 StepMark::Skipped => format!("– {} (didn't run)", s.plain.trim_end_matches('.')),
-                StepMark::NeedsOk => format!("→ Waiting for your OK: {}", s.plain),
                 StepMark::Running => format!("→ {}", s.plain),
                 StepMark::Pending => format!("· {}", s.plain),
             })
@@ -464,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_offer_opens_a_checklist_and_walks_each_step() {
+    fn a_live_offer_opens_a_checklist_and_start_runs_every_step_with_no_ok() {
         let d = dir("walk");
         let id = live_card(&d);
         let view = open(&d, &id, 0, 1_000).expect("open");
@@ -473,40 +376,48 @@ mod tests {
         assert_eq!(view.steps.len(), 3);
         assert!(view.steps.iter().all(|s| s.mark == StepMark::Pending));
 
-        let view = start_or_allow(&d, 1_001).expect("start");
-        assert_eq!(view.phase, "awaiting");
-        assert_eq!(view.steps[0].mark, StepMark::NeedsOk);
-        assert_eq!(view.stop, Some(STOP_FIX));
-
-        let view = start_or_allow(&d, 1_002).expect("allow 1");
-        assert_eq!(view.steps[0].mark, StepMark::Done);
-        assert_eq!(view.steps[1].mark, StepMark::NeedsOk);
-
-        let view = start_or_allow(&d, 1_003).expect("allow 2");
-        assert_eq!(view.steps[1].mark, StepMark::Done);
-        assert_eq!(view.steps[2].mark, StepMark::NeedsOk);
-
-        let view = start_or_allow(&d, 1_004).expect("allow 3");
+        let view = start(&d, 1_001).expect("start");
         assert_eq!(view.phase, "done");
         assert_eq!(view.primary, Some(UNDO_FIX));
+        assert_eq!(view.stop, None);
+        assert!(view.can_undo);
         assert!(view.steps.iter().all(|s| s.mark == StepMark::Done));
+        let card = pulse::find(&d, &id).expect("card");
+        let receipts = &card.pulse.report.as_ref().expect("report").receipts;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].what, "Run the fans at full speed");
+        assert_eq!(
+            receipts[0].result,
+            vec![
+                "✓ Save each fan's setting.".to_string(),
+                "✓ Set every fan to full speed.".to_string(),
+                "✓ Check the fans read full speed.".to_string(),
+                "Finished \"Run the fans at full speed\". Each step is on the checklist. Undo fix if you need to reverse it.".to_string(),
+            ]
+        );
+        assert_eq!(
+            start(&d, 1_002).expect_err("twice"),
+            "That fix already finished. Use Undo fix, or close the dialog."
+        );
         close().expect("close");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn stop_fix_skips_the_rest_and_chat_offers_still_refuse_live() {
+    fn stop_and_deny_have_nothing_to_act_on_and_chat_offers_still_refuse_live() {
         let d = dir("stop");
         let id = live_card(&d);
         open(&d, &id, 0, 2_000).expect("open");
-        start_or_allow(&d, 2_001).expect("start");
-        let view = stop(&d, 2_002).expect("stop");
-        assert_eq!(view.phase, "stopped");
-        assert_eq!(view.steps[0].mark, StepMark::Skipped);
-        assert!(view.steps[1..].iter().all(|s| s.mark == StepMark::Skipped));
+        assert_eq!(stop().expect_err("stop"), "That fix is not running.");
+        assert_eq!(
+            deny().expect_err("deny"),
+            "Nothing waits for an OK: Start runs every step of a live fix."
+        );
+        start(&d, 2_001).expect("start");
+        assert_eq!(stop().expect_err("stop"), "That fix is not running.");
 
         let err = open(&d, &id, 0, 2_003);
-        // Re-open is fine after stop; chat-shaped offers are what refuse.
+        // Re-open is fine after a run; chat-shaped offers are what refuse.
         assert!(err.is_ok(), "{err:?}");
         close().expect("close");
 
