@@ -1573,8 +1573,7 @@ fn child_text(history: &[InputItem]) -> String {
                     || output.contains("Denied by permission policy")
                     || output.contains("depth limit")
                     || output.contains("User rejected")
-                    || output.contains("User cancelled")
-                    || output.contains("not in plan mode") =>
+                    || output.contains("User cancelled") =>
             {
                 notes.push(output.trim().to_string());
             }
@@ -4199,13 +4198,13 @@ mod tests {
         for kept in [
             "todo_write",
             "ask_user_question",
-            "enter_plan_mode",
-            "exit_plan_mode",
             "spawn_subagent",
             "read_file",
         ] {
             assert!(names.contains(&kept), "{names:?}");
         }
+        assert!(!names.contains(&"enter_plan_mode"));
+        assert!(!names.contains(&"exit_plan_mode"));
         assert!(!names.contains(&"send_subagent_message"));
         assert!(!names.contains(&"write"));
         assert!(tools::schemas_for(&chat(PermMode::Always, false, true))
@@ -6467,8 +6466,7 @@ mod tests {
         let script = &outputs["run_tool_script"];
         let read_only = "read-only in this phase: `run_tool_script` is not available. \
                          Use read_file, list_dir, grep, glob, web search or a read-only \
-                         connector tool. To start changing things, call exit_plan_mode with \
-                         your plan; building starts at once.";
+                         connector tool.";
         assert!(
             script.contains(read_only)
                 || script.contains(&crate::tools::tool_set_refusal("run_tool_script")),

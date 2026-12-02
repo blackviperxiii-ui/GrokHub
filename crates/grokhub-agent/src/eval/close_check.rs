@@ -1,8 +1,8 @@
 //! Dry-run close-check fixtures.
 //!
 //! A single reply with nothing open makes one model call. An open intention
-//! or a plan-mode todo spends one extra low-effort call, then at most one
-//! continuation. Depth above 0 never checks.
+//! spends one extra low-effort call, then at most one continuation. A todo
+//! list the turn left untouched spends none. Depth above 0 never checks.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use crate::perm::ConfigGuard;
 use crate::run::{HaltCheck, LoopEvent, LoopIn, StopReason};
 use crate::{run_loop, CancelToken, SteerQueue, Usage};
 
-const EXPECTED_CALLS: u32 = 10;
+const EXPECTED_CALLS: u32 = 8;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -45,7 +45,6 @@ impl Pin {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        crate::session_tools::set_plan_session(&self.id, false);
         #[cfg(test)]
         crate::session_tools::invalidate_todos(&self.id);
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -367,27 +366,28 @@ fn depth_skips() -> Result<u32, &'static str> {
     Ok(passed.calls as u32)
 }
 
-fn plan_todo_checks_once() -> Result<u32, &'static str> {
-    let pin = Pin::new("plan")?;
+/// A todo left open by an earlier run, untouched by this read-only turn,
+/// spends no check: the checklist pusher owns it, and a list the turn never
+/// changed is not this turn's work.
+fn untouched_todo_spends_no_check() -> Result<u32, &'static str> {
+    let pin = Pin::new("todo")?;
     seed_pending_todo(&pin)?;
-    crate::session_tools::set_plan_session(&pin.id, true);
     let script = Script::new(
         &["All done.", "Still going."],
         r#"{"need_met":true,"open":[],"next_steps":["finish the checklist"],"status_updates":[{"id":"notes","text":"stolen","status":"done"}]}"#,
     );
     let passed = drive(&pin, &script, 0, "finish the list")?;
-    if passed.calls != 3 {
-        return Err("failed: plan todo call count");
+    if passed.calls != 1 || !passed.checks.is_empty() {
+        return Err("failed: untouched todo call count");
     }
-    assert_low_check(&passed.checks)?;
     let todos = crate::session_tools::todos_for(&pin.id);
     if todos.len() != 1 || todos[0].id != "notes" || todos[0].status != "pending" {
-        return Err("failed: plan todo status");
+        return Err("failed: untouched todo status");
     }
-    let history = history_text(&passed.history);
-    let card = passed.findings.join("\n");
-    if !history.contains("finish the checklist") || !card.contains("finish the checklist") {
-        return Err("failed: plan todo steps");
+    if history_text(&passed.history) != "finish the list\nAll done.\n"
+        || !passed.findings.is_empty()
+    {
+        return Err("failed: untouched todo steps");
     }
     Ok(passed.calls as u32)
 }
@@ -401,7 +401,7 @@ pub fn run_fixtures() -> (&'static str, u32) {
         finished_intention,
         open_intention_continues_once,
         depth_skips,
-        plan_todo_checks_once,
+        untouched_todo_spends_no_check,
     ] {
         match case() {
             Ok(calls) => turns = turns.saturating_add(calls),

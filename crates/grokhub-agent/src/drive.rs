@@ -19,13 +19,7 @@ use crate::session_tools::TodoItem;
 pub const STALL_LIMIT: u32 = 3;
 
 /// Tools that change the checklist or the session, not the task.
-const SESSION_TOOLS: &[&str] = &[
-    "todo_write",
-    "ask_user_question",
-    "report_findings",
-    "enter_plan_mode",
-    "exit_plan_mode",
-];
+const SESSION_TOOLS: &[&str] = &["todo_write", "ask_user_question", "report_findings"];
 
 pub fn is_session_tool(name: &str) -> bool {
     SESSION_TOOLS.contains(&name)
@@ -849,7 +843,9 @@ mod tests {
     #[test]
     fn only_task_tools_count_as_evidence() {
         assert!(is_session_tool("todo_write"));
-        assert!(is_session_tool("exit_plan_mode"));
+        assert!(is_session_tool("report_findings"));
+        assert!(!is_session_tool("exit_plan_mode"));
+        assert!(!is_session_tool("enter_plan_mode"));
         assert!(!is_session_tool("shell"));
         assert!(!is_session_tool("read_file"));
     }

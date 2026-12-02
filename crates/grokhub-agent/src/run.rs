@@ -946,12 +946,7 @@ fn run_turn(
     let _recall = crate::harness::RecallScope::enter(recall_lines);
     input.permits.drain();
     let mut usage = input.usage_base.clone();
-    let base_readonly = input.gate.readonly_session;
-    let plan_at_start = crate::session_tools::plan_on(input.conversation_id);
     let mut gate = input.gate;
-    if plan_at_start {
-        gate.readonly_session = true;
-    }
     // Where this turn's own items start: its ask, until a compaction moves
     // them, and then where they went (also the sign that it compacted).
     let ask_at = history.len().saturating_sub(1);
@@ -987,19 +982,18 @@ fn run_turn(
         .map(|(_, _, s)| crate::code_panel::NonstopGuard::new(s, grokhub_core::now_ms()));
     let mut edited_files_in_turn: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    // A subagent's checklist belongs to its parent; plan mode can't do the work.
+    // A subagent's checklist belongs to its parent.
     // "continue" (not a bare "ok") — or Code tab nonstop mode, or pushback —
     // carries on the checklist an earlier run left open without pausing.
     let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
-    let mut drive =
-        (input.depth == 0 && !plan_at_start && !input.conversation_id.is_empty()).then(|| {
-            let todos = crate::session_tools::todos_for(input.conversation_id);
-            if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
-                crate::drive::Drive::resumed(&todos)
-            } else {
-                crate::drive::Drive::new(&todos)
-            }
-        });
+    let mut drive = (input.depth == 0 && !input.conversation_id.is_empty()).then(|| {
+        let todos = crate::session_tools::todos_for(input.conversation_id);
+        if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
+            crate::drive::Drive::resumed(&todos)
+        } else {
+            crate::drive::Drive::new(&todos)
+        }
+    });
     let mut evidence = 0usize;
     // The chat's last turn came up empty, and whether this run's reply was
     // already sent back for taking thanks anyway.
@@ -1797,11 +1791,7 @@ fn run_turn(
                 }
             }
             if notes.is_empty() {
-                if input.depth == 0
-                    && !gate.readonly_session
-                    && !crate::session_tools::plan_on(input.conversation_id)
-                    && edit_verify.needs_verify()
-                {
+                if input.depth == 0 && !gate.readonly_session && edit_verify.needs_verify() {
                     // Order 0.13: auto-lint before the test/check step.
                     let lint_cmd = crate::edit_verify::detect_lint(input.workspace, modified_paths);
                     let mut skip_test_after_lint = false;
@@ -2096,10 +2086,7 @@ fn run_turn(
                     continue;
                 }
                 let mut drive_blocked = false;
-                if let Some(drive) = drive
-                    .as_mut()
-                    .filter(|_| !crate::session_tools::plan_on(input.conversation_id))
-                {
+                if let Some(drive) = drive.as_mut() {
                     let todos = crate::session_tools::todos_for(input.conversation_id);
                     let gaps = crate::checkpoint::Gaps::of(brief.as_ref(), &todos, evidence, fresh);
                     match drive.check_with(&todos, evidence, &gaps) {
@@ -2751,8 +2738,6 @@ fn run_turn(
                             note_tool(
                                 input,
                                 &mut gate,
-                                base_readonly,
-                                plan_at_start,
                                 call,
                                 &id,
                                 on_event,
@@ -2801,8 +2786,6 @@ fn run_turn(
                             note_tool(
                                 input,
                                 &mut gate,
-                                base_readonly,
-                                plan_at_start,
                                 call,
                                 &id,
                                 on_event,
@@ -2863,8 +2846,6 @@ fn run_turn(
                     note_tool(
                         input,
                         &mut gate,
-                        base_readonly,
-                        plan_at_start,
                         call,
                         &id,
                         on_event,
@@ -4203,8 +4184,6 @@ fn prepare_code_panel_backup(
 fn note_tool(
     input: &LoopIn<'_>,
     gate: &mut Gate,
-    base_readonly: bool,
-    plan_at_start: bool,
     call: &FunctionCall,
     id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
@@ -4286,24 +4265,9 @@ fn note_tool(
     };
     let holds = crate::harness::holds_send(&call.name, &call.arguments);
     let dispatched = if holds {
-        hold_send(
-            input,
-            gate,
-            base_readonly,
-            plan_at_start,
-            call,
-            id,
-            on_event,
-        )
+        hold_send(input, gate, call, id, on_event)
     } else {
-        Ok(dispatch_tool_call(
-            input,
-            gate,
-            base_readonly,
-            plan_at_start,
-            call,
-            on_event,
-        ))
+        Ok(dispatch_tool_call(input, gate, call, on_event))
     };
     let (mut output, usage) = match dispatched {
         Ok(done) => done,
@@ -4723,8 +4687,6 @@ fn run_readonly_tool_batch(
 fn dispatch_tool_call(
     input: &LoopIn<'_>,
     gate: &mut Gate,
-    base_readonly: bool,
-    plan_at_start: bool,
     call: &FunctionCall,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> (ToolOutput, Usage) {
@@ -4757,13 +4719,10 @@ fn dispatch_tool_call(
     if let Some(done) = crate::session_tools::try_run(crate::session_tools::SessionCall {
         name: &call.name,
         arguments: &call.arguments,
-        gate,
         session: &session,
         attended,
         cancel: &cancel,
         halted: &halted,
-        base_readonly,
-        plan_at_start,
         on_event,
     }) {
         return done;
@@ -4813,8 +4772,6 @@ fn dispatch_tool_call(
 fn hold_send(
     input: &LoopIn<'_>,
     gate: &mut Gate,
-    base_readonly: bool,
-    plan_at_start: bool,
     call: &FunctionCall,
     id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
@@ -4839,7 +4796,7 @@ fn hold_send(
         &held,
         send_hold::WINDOW,
         &stop,
-        || dispatch_tool_call(input, gate, base_readonly, plan_at_start, call, on_event),
+        || dispatch_tool_call(input, gate, call, on_event),
     );
     on_event(event(end));
     sent.ok_or_else(|| ToolOutput::err(send_hold::not_sent_text(end, &call.arguments)))
@@ -8786,7 +8743,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
-    fn hosted_search_is_off_in_plan_read_only_and_unattended_sessions() {
+    fn hosted_search_is_off_in_read_only_and_unattended_sessions() {
         let _online = grokhub_core::offline::force_for_thread(false);
         let run_with = |tag: &str, gate: Gate| {
             let dir = workspace(tag);
@@ -8857,10 +8814,10 @@ linter (or run the changed file) before you finish: a re-read or git status does
             vec![true],
             "a read-only session still looks things up with the cabin tool, under the gate's checks"
         );
-        crate::session_tools::set_plan_session("hosted-plan", true);
+        // No session flag makes a turn read-only: only the gate does, so a
+        // chat named for a plan keeps hosted search like any other.
         let (hosted, _) = run_with("hosted-plan", chat(gate::PermMode::Ask, true, false));
-        crate::session_tools::set_plan_session("hosted-plan", false);
-        assert_eq!(hosted, vec![false]);
+        assert_eq!(hosted, vec![true]);
         let (hosted, cabin) =
             run_with("hosted-unattended", chat(gate::PermMode::Ask, false, false));
         assert_eq!(hosted, vec![false]);
@@ -14271,12 +14228,6 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 ALL,
             ),
             ("report_findings", r#"{"findings":[],"text":"hello"}"#, ALL),
-            ("enter_plan_mode", "{}", ALL),
-            (
-                "exit_plan_mode",
-                r#"{"plan":"ship it","path":"README.md"}"#,
-                ALL,
-            ),
             ("diagnose", r#"{"probes":["disk"],"command":"df -h"}"#, ALL),
             ("local_ai_status", "{}", ALL),
             (
@@ -14593,7 +14544,9 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 86);
+        assert_eq!(native.len(), 84);
+        assert!(!native.contains(&"enter_plan_mode"));
+        assert!(!native.contains(&"exit_plan_mode"));
     }
 
     #[test]

@@ -30,8 +30,6 @@ const READONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
-    "enter_plan_mode",
-    "exit_plan_mode",
     "diagnose",
     "local_ai_status",
     "models_check",
@@ -365,8 +363,7 @@ pub(crate) fn native_names() -> Vec<&'static str> {
 pub fn readonly_refusal(name: &str) -> String {
     format!(
         "{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, glob, \
-         web search or a read-only connector tool. To start changing things, call \
-         exit_plan_mode with your plan; building starts at once."
+         web search or a read-only connector tool."
     )
 }
 
@@ -1117,8 +1114,7 @@ mod tests {
             Decision::Refuse(
                 "read-only in this phase: `merge_subagent_work` is not available. Use \
                  read_file, list_dir, grep, glob, web search or a read-only connector \
-                 tool. To start changing things, call exit_plan_mode with your plan; \
-                 building starts at once."
+                 tool."
                     .into()
             )
         );
@@ -1192,8 +1188,7 @@ mod tests {
             Decision::Refuse(
                 "read-only in this phase: `run_terminal_command` is not available. Use \
                  read_file, list_dir, grep, glob, web search or a read-only connector \
-                 tool. To start changing things, call exit_plan_mode with your plan; \
-                 building starts at once."
+                 tool."
                     .into()
             )
         );

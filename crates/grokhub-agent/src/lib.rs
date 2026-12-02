@@ -228,9 +228,8 @@ pub use session::{
     UserLine, FORGET_BUSY,
 };
 pub use session_tools::{
-    cancel_open_todos, match_workflow, plan_on, seed_from_card, seed_from_workflow,
-    seed_session_from_card, seed_session_from_workflow, set_plan_session, set_todo_status,
-    todos_for, TodoItem,
+    cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
+    seed_session_from_workflow, set_todo_status, todos_for, TodoItem,
 };
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
