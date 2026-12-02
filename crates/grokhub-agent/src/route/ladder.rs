@@ -369,10 +369,16 @@ pub fn advance_holding(
     };
     let mut digest = false;
     let steered = rules.iter().any(|r| r.starts_with("steer:"));
-    if let Some(r) = obs
-        .routine
-        .filter(|r| fresh && user && !hard && !st.hold && !steered && !hold_drops && *r < st.rung)
-    {
+    if let Some(r) = obs.routine.filter(|r| {
+        fresh
+            && user
+            && !hard
+            && !obs.correction
+            && !st.hold
+            && !steered
+            && !hold_drops
+            && *r < st.rung
+    }) {
         st.rung = r.max(band.floor);
         st.moved = Move::Down;
         rules.push("DE2".into());
@@ -2047,5 +2053,23 @@ mod tests {
         // And forgot the turn: the same call is no loop now.
         note_tool_run("read_file", r#"{"path":"a.rs"}"#, false);
         assert!(!take_stage(false).looped);
+    }
+
+    #[test]
+    fn correction_skips_de2_routine_drop_so_e3_escalates() {
+        let (_, pick) = advance(
+            None,
+            "chat:default",
+            band("chat:default"),
+            (rung("medium").unwrap(), Vec::new()),
+            &Obs {
+                new_turn: true,
+                correction: true,
+                routine: Some(rung("low").unwrap()),
+                ..Obs::default()
+            },
+        );
+        assert_eq!(pick.rung, rung("high").unwrap());
+        assert_eq!(pick.rules, vec!["E3"]);
     }
 }

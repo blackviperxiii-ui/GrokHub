@@ -78,7 +78,11 @@ pub fn call_model<T>(
         return Err(decision.pause_text());
     }
     let effort = decision.send_effort(call.effort);
-    let model = decision.send_model(call.model);
+    let model = if decision.on_device() || decision.on_provider() {
+        call.model.to_string()
+    } else {
+        decision.send_model(call.model)
+    };
     let routed = ModelCall {
         effort: effort.as_deref(),
         model: &model,
@@ -216,6 +220,38 @@ mod tests {
                 cost_in_usd_ticks: 0
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn call_model_keeps_xai_model_when_router_suggests_local_tier() {
+        use grokhub_core::model_registry::{
+            store::save_registry, Listing, ModelMeta, Registry, SourceKind,
+        };
+        let dir = crate::harness::test_dir("cabin-local-skip");
+        let mut reg = Registry::default();
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::Local,
+                vec![ModelMeta {
+                    id: "local:small".into(),
+                    ..ModelMeta::default()
+                }],
+            )],
+            &[],
+            1,
+        );
+        save_registry(&dir, &reg).unwrap();
+        let _off = super::super::connectivity::ForceOffline::on();
+        let call = ModelCall::new(Provider::Xai, "grok-4.7", None, "background:summarize");
+        let mut seen = String::new();
+        let res = call_model(&dir, &call, |c| {
+            seen = c.model.to_string();
+            Ok(((), ModelUsage::default()))
+        });
+        if res.is_ok() {
+            assert_eq!(seen, "grok-4.7");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

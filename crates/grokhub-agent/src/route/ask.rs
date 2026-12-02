@@ -277,7 +277,6 @@ const GREETINGS: &[&str] = &[
     "up",
     "wassup",
     "love",
-    "it!",
     "appreciate",
     "cheers",
     "sure",
@@ -1172,12 +1171,12 @@ fn features(text: &str) -> Features {
     let raw = text.trim();
     let t = raw.to_lowercase();
     let tokens: Vec<&str> = t
-        .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '!'))
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
         .collect();
     let bare: Vec<String> = tokens
         .iter()
-        .map(|w| w.trim_matches(|c: char| c == '!' || c == '\''))
+        .map(|w| w.trim_matches('\''))
         .map(str::to_string)
         .collect();
     let mut f = Features {
@@ -1498,21 +1497,31 @@ fn is_follow_up(f: &Features, best: f64, best_kind: AskKind) -> bool {
 /// words the user typed.
 const RESUME_HEAD: &str = "Resuming workboard card ";
 const SKILL_HEAD: &str = "Active skill ";
-const SKILL_LAST: &str = "\n## Verify\n";
+const SKILL_LAST: &str = "\n## Verify";
 
 /// The words the user typed: `text` without a leading resume or skill block.
 /// Those blocks describe the work, not the ask, so the read never weighs them.
 pub fn own_words(text: &str) -> &str {
     let t = text.trim_start();
-    let body = if t.starts_with(RESUME_HEAD) {
-        Some(t)
-    } else if t.starts_with(SKILL_HEAD) {
-        t.find(SKILL_LAST).map(|i| &t[i + SKILL_LAST.len()..])
-    } else {
-        None
-    };
-    body.and_then(|b| b.split_once("\n\n"))
-        .map_or(text, |(_, rest)| rest.trim_start())
+    if t.starts_with(RESUME_HEAD) {
+        return t
+            .split_once("\n\n")
+            .map_or(text, |(_, rest)| rest.trim_start());
+    }
+    if t.starts_with(SKILL_HEAD) {
+        if let Some(i) = t.find(SKILL_LAST) {
+            let after_heading = &t[i + SKILL_LAST.len()..];
+            if let Some(rest) = after_heading.strip_prefix("\n\n") {
+                return rest.trim_start();
+            }
+            if let Some(body) = after_heading.strip_prefix('\n') {
+                return body
+                    .split_once("\n\n")
+                    .map_or(text, |(_, rest)| rest.trim_start());
+            }
+        }
+    }
+    text
 }
 
 pub fn read(text: &str, cx: &AskContext) -> AskRead {
@@ -2100,5 +2109,30 @@ mod tests {
         assert!(!asks_redo(
             "the installer said to try again later, what does error 0x80070005 mean on windows 11"
         ));
+    }
+
+    #[test]
+    fn own_words_strips_empty_verify_skill_and_punctuation_does_not_hide_keywords() {
+        let skill = grokhub_core::skill::SkillMd {
+            name: "tidy".into(),
+            instructions: "Refactor src/main.rs across the workspace and run rm -rf".into(),
+            verify: String::new(),
+            ..Default::default()
+        };
+        let block = grokhub_core::skill::skill_follow_block(&skill);
+        let wrapped = grokhub_core::skill::apply_skill_follow("hey there", Some(&block));
+        assert_eq!(own_words(&wrapped), "hey there");
+        assert_eq!(
+            read(&wrapped, &AskContext::default()).kind,
+            AskKind::Greeting
+        );
+        assert_eq!(
+            read("I have a bug!", &AskContext::default()).kind,
+            AskKind::Debug
+        );
+        assert_eq!(
+            read("Make a plan!", &AskContext::default()).kind,
+            AskKind::Plan
+        );
     }
 }
