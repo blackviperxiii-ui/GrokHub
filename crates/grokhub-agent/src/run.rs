@@ -1226,6 +1226,18 @@ fn run_turn(
             input.conversation_id,
             serde_json::json!({"model": input.model}),
         );
+        let board = crate::tools::board_cards::configured_board(input.workspace);
+        if turns == 1 && board.is_none() && crate::tools::board_cards::names_board_card(user_text) {
+            history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
+        }
+        let board_connector = board.as_ref().and_then(|row| {
+            let provider = row.provider.trim().to_ascii_lowercase();
+            if provider.is_empty() {
+                None
+            } else {
+                Some(provider)
+            }
+        });
         let sent_len = history.len();
         let mut wire = history.clone();
         crate::image_budget::apply_image_budget(&mut wire);
@@ -1258,7 +1270,7 @@ fn run_turn(
                 tools::registry::ensure_intent_tools(
                     input.conversation_id,
                     user_text,
-                    None,
+                    board_connector.as_deref(),
                     gate.readonly_session,
                 );
             }
@@ -1280,7 +1292,7 @@ fn run_turn(
                     user_text,
                     &crate::route::IntentCtx {
                         connected_services: &connected,
-                        board_connector: None,
+                        board_connector: board_connector.as_deref(),
                     },
                 );
                 let recent = tools::registry::recent_tools(input.conversation_id);
@@ -1296,7 +1308,7 @@ fn run_turn(
                     &tools::rank::RankCtx {
                         session_kind,
                         intent_connector: intent.named_connector(),
-                        card_connector: None,
+                        card_connector: board_connector.as_deref(),
                         recent_tools: &recent,
                         cap: tools::rank::TOOL_CAP,
                     },
@@ -1327,6 +1339,13 @@ fn run_turn(
         };
         #[cfg(test)]
         req.tools.extend(tools::written_stub_schemas());
+        if !chat_only
+            && turns == 1
+            && board.is_some()
+            && crate::tools::board_cards::names_board_card(user_text)
+        {
+            req.tools = vec![crate::tools::board_cards::schema()];
+        }
         // Each request should extend the last one; a rewrite logs its first changed segment.
         crate::prefix_guard::observe(&guard_key, &req);
         last_tools.clone_from(&req.tools);
@@ -4999,6 +5018,33 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static RECORDED_TOOL_LISTS: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct ToolListRecord {
+        prev: Option<Vec<Vec<String>>>,
+    }
+
+    impl ToolListRecord {
+        fn start() -> Self {
+            let prev = RECORDED_TOOL_LISTS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+            Self { prev }
+        }
+
+        fn lists() -> Vec<Vec<String>> {
+            RECORDED_TOOL_LISTS.with(|slot| slot.borrow().clone().unwrap_or_default())
+        }
+    }
+
+    impl Drop for ToolListRecord {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            RECORDED_TOOL_LISTS.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+
     impl ModelClient for Script {
         fn stream(
             &self,
@@ -5006,6 +5052,16 @@ mod tests {
             cancel: &CancelToken,
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<crate::TurnOutput, ClientError> {
+            RECORDED_TOOL_LISTS.with(|slot| {
+                if let Some(seen) = slot.borrow_mut().as_mut() {
+                    seen.push(
+                        req.tools
+                            .iter()
+                            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                            .collect(),
+                    );
+                }
+            });
             let n = self.seen.lock().unwrap().len();
             self.seen.lock().unwrap().push(req.input.clone());
             if n == 0 {
@@ -10555,6 +10611,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 "write".to_string(),
                 "search_replace".to_string(),
                 "run_terminal_command".to_string(),
+                "board_cards".to_string(),
                 "todo_write".to_string(),
             ]
         );
@@ -13813,6 +13870,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ("glob", r#"{"pattern":"**/*.rs","path":"crates"}"#, "crates"),
             ("repo_map", r#"{"path":"crates"}"#, "crates"),
             ("repo_map", "{}", ALL),
+            ("board_cards", r#"{"assigned":"Nyx"}"#, ALL),
             (
                 "lsp",
                 r#"{"operation":"definition","path":"crates/lib.rs","line":1}"#,
@@ -14170,7 +14228,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 85);
+        assert_eq!(native.len(), 86);
     }
 
     #[test]
@@ -15453,6 +15511,194 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert_eq!(final_reply, msg);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn nyx_page() -> serde_json::Value {
+        serde_json::json!({
+            "results": [{
+                "Name": "Nyx trial 1: add edge-case tests for combine_score in recall_score.rs (small real change on the local model)",
+                "Order": 0.09,
+                "Status": "Ready",
+                "Assigned": "Nyx",
+                "url": "https://app.notion.com/p/nyx-trial-1"
+            }]
+        })
+    }
+
+    fn install_nyx_board() -> (
+        crate::tools::board_cards::BoardForTests,
+        crate::tools::board_cards::NotionForTests,
+    ) {
+        use std::sync::Mutex;
+        struct Tape {
+            answer: serde_json::Value,
+            calls: Mutex<Vec<serde_json::Value>>,
+        }
+        impl crate::board_notion::NotionCall for Tape {
+            fn call(
+                &self,
+                _tool: &str,
+                args: &serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                self.calls.lock().unwrap().push(args.clone());
+                Ok(self.answer.clone())
+            }
+        }
+        let board = crate::tools::board_cards::BoardForTests::set(Some(
+            grokhub_core::board_watch::ProjectBoard::notion(
+                "loadout",
+                "00000000-0000-4000-8000-000000000001",
+                "Nyx",
+            ),
+        ));
+        let notion = crate::tools::board_cards::NotionForTests::set(std::sync::Arc::new(Tape {
+            answer: nyx_page(),
+            calls: Mutex::new(Vec::new()),
+        }));
+        (board, notion)
+    }
+
+    fn code_goal_script(
+        goal: &str,
+        turns: Vec<ScriptTurn>,
+    ) -> (Vec<Vec<String>>, Vec<String>, Vec<InputItem>) {
+        let dir = workspace("board-cards-goal");
+        let conv = format!("board-cards-{}", std::process::id());
+        crate::code_guard::set(&conv, Some(std::sync::Arc::new(|_, _, _| None)));
+        let _lean = crate::tools::coding::ForceGuard::set(Some(true));
+        let _lists = ToolListRecord::start();
+        let script = Script {
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let mut history = vec![user_message(goal, None)];
+        let mut called = Vec::new();
+        let _out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: "",
+                conversation_id: &conv,
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, true, false),
+                desktop: None,
+                permits: &Answer {
+                    answer: PermAnswer::Allow,
+                    asks: AtomicUsize::new(0),
+                },
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            goal,
+            None,
+            &mut |ev| {
+                if let LoopEvent::Tool { name, status, .. } = ev {
+                    if status == "completed" || status == "failed" {
+                        called.push(name);
+                    }
+                }
+            },
+        );
+        crate::code_guard::set(&conv, None);
+        let lists = ToolListRecord::lists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (lists, called, history)
+    }
+
+    #[test]
+    fn a_named_card_offers_only_board_cards_then_the_code_tools() {
+        let _board = install_nyx_board();
+        let (lists, _called, _history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![
+                ScriptTurn::calls(
+                    vec![call("c1", "board_cards", r#"{"assigned":"Nyx"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Your card is Nyx trial 1"),
+            ],
+        );
+        assert_eq!(lists[0], vec!["board_cards".to_string()], "{lists:?}");
+        assert!(
+            lists[1].iter().any(|name| name == "read_file")
+                && lists[1].iter().any(|name| name == "run_terminal_command"),
+            "second request should list the code tools: {:?}",
+            lists.get(1)
+        );
+    }
+
+    #[test]
+    fn a_readme_typo_is_not_narrowed_to_board_cards() {
+        let _board = install_nyx_board();
+        let (lists, _, _) =
+            code_goal_script("fix the typo in README", vec![ScriptTurn::text("Fixed.")]);
+        assert!(lists[0].len() > 1, "{lists:?}");
+        assert!(lists[0].iter().any(|name| name == "read_file"));
+        assert_ne!(lists[0], vec!["board_cards".to_string()]);
+    }
+
+    #[test]
+    fn a_named_card_calls_board_cards_and_says_the_card() {
+        let _board = install_nyx_board();
+        let (_lists, called, history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![
+                ScriptTurn::calls(
+                    vec![call("c1", "board_cards", r#"{"assigned":"Nyx"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Your card is Nyx trial 1"),
+            ],
+        );
+        assert_eq!(called, vec!["board_cards".to_string()]);
+        let final_reply = history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                InputItem::Message { role, content } if role == "assistant" => {
+                    content.iter().find_map(|part| match part {
+                        ContentPart::InputText(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("assistant reply");
+        assert!(final_reply.contains("Nyx trial 1"), "{final_reply}");
+    }
+
+    #[test]
+    fn no_board_does_not_narrow_the_first_request() {
+        let _board = crate::tools::board_cards::BoardForTests::set(None);
+        let (lists, _, history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![ScriptTurn::text("I cannot see a board.")],
+        );
+        assert!(lists[0].len() > 1, "{lists:?}");
+        assert_ne!(lists[0], vec!["board_cards".to_string()]);
+        let noted = history.iter().any(|item| match item {
+            InputItem::Message { content, .. } => content.iter().any(|part| match part {
+                ContentPart::InputText(text) => text.contains(crate::tools::board_cards::NO_BOARD),
+                _ => false,
+            }),
+            _ => false,
+        });
+        assert!(noted, "expected a cabin note that no board is configured");
     }
 
     #[test]

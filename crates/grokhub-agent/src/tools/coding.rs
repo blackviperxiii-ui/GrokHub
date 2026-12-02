@@ -54,6 +54,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "search_replace",
     "run_terminal_command",
     "todo_write",
+    "board_cards",
 ];
 
 /// How many of [`CODING_TOOLS`] are registered today.
@@ -298,9 +299,10 @@ mod tests {
                 "search_replace",
                 "run_terminal_command",
                 "todo_write",
+                "board_cards",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 10);
+        assert_eq!(CODING_TOOLS_LIVE, 11);
         assert!(CODING_TOOLS.contains(&"repo_map"));
     }
 
@@ -502,10 +504,26 @@ mod tests {
                 "write",
                 "search_replace",
                 "run_terminal_command",
+                "board_cards",
                 "todo_write",
             ]
         );
         assert_eq!(names.len(), CODING_TOOLS_LIVE);
+        let board = coding
+            .iter()
+            .find(|tool| tool["name"] == "board_cards")
+            .expect("board_cards");
+        let mut keys: Vec<&str> = board["parameters"]["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["assigned", "order", "status", "with_body"]);
+        let raw = board.to_string();
+        assert!(!raw.contains("database_id"));
+        assert!(!raw.contains("data_source_id"));
         let full_bytes = serde_json::to_vec(&full).unwrap().len();
         let coding_bytes = serde_json::to_vec(&coding).unwrap().len();
         assert!(

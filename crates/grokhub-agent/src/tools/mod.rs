@@ -1,6 +1,7 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
 pub(crate) mod batch;
+pub(crate) mod board_cards;
 pub(crate) mod coding;
 pub(crate) mod connections;
 pub(crate) mod control;
@@ -387,6 +388,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     }
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
+        board_cards::NAME => board_cards::run(ctx.workspace, args),
         "list_dir" => list_dir::run(ctx.workspace, args),
         // A scratch chat's search skips every MEMORY.md.
         "grep" if ctx.session.is_some_and(crate::scratch::is_scratch) => {
