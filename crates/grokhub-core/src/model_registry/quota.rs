@@ -94,6 +94,7 @@ fn openrouter_state_of(
 ) -> OpenRouterState {
     match (is_free_tier, limit_remaining) {
         (Some(true), _) => OpenRouterState::FreeOnly,
+        (_, Some(rem)) if rem < 0.0 => OpenRouterState::Negative,
         (_, Some(rem)) if rem <= PAID_LOW_FLOOR_USD => OpenRouterState::PaidLow,
         (Some(false), _) => OpenRouterState::Paid,
         (_, Some(_)) => OpenRouterState::Paid,
@@ -135,9 +136,12 @@ impl OpenRouterQuota {
     /// its remaining credit). `Unknown` permits both: detection simply
     /// hasn't run yet, and an unchecked account is not a closed one.
     pub fn permits(&self, free: bool) -> bool {
+        if free && self.free_daily_remaining.is_some_and(|r| r == 0) {
+            return false;
+        }
         match self.state {
             OpenRouterState::Negative => false,
-            OpenRouterState::FreeOnly => free && self.free_daily_remaining.is_none_or(|r| r > 0),
+            OpenRouterState::FreeOnly => free,
             OpenRouterState::PaidLow => free || self.limit_remaining_usd.is_none_or(|r| r > 0.0),
             OpenRouterState::Paid | OpenRouterState::Unknown => true,
         }
@@ -800,5 +804,12 @@ mod tests {
         // Negative: even free models error until a re-read shows recovery.
         assert!(!q(OpenRouterState::Negative, Some(9.0), Some(9)).permits(true));
         assert!(!q(OpenRouterState::Negative, Some(9.0), Some(9)).permits(false));
+        // Paid and PaidLow still obey free_daily_remaining == Some(0) for :free models.
+        assert!(!q(OpenRouterState::Paid, Some(5.0), Some(0)).permits(true));
+        assert!(!q(OpenRouterState::PaidLow, Some(0.2), Some(0)).permits(true));
+        assert_eq!(
+            openrouter_state_of(Some(false), Some(-0.25)),
+            OpenRouterState::Negative
+        );
     }
 }

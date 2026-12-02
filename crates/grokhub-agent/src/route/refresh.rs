@@ -158,9 +158,10 @@ fn onboard(
         }
     }
     // A quarantined model whose backoff ran out gets its one half-open check
-    // here: a probe on a plan, its next real call on an API key (no paid check).
+    // here: a probe when it belongs to the plan's included pool, or its next
+    // real call otherwise (API key, provider models, Fast, GrokBuild-only).
     for id in reg.half_open_due(now_ms) {
-        if cred != Credential::Plan {
+        if probe_class(reg, cred, &id) != CostClass::Included {
             if let Some(ev) = reg.start_trial(&id, now_ms) {
                 let _ = append_span(config_dir, &event_span(&ev));
             }
@@ -642,6 +643,109 @@ mod tests {
         assert_eq!(
             probe_next(&dir, Credential::ApiKey, 2, &mut |_, _| panic!("no probe")),
             None
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quarantined_plan_model_recovers_via_run_probe_and_provider_model_uses_trial() {
+        use grokhub_core::model_registry::{
+            probe::{
+                run_probe, ProbeCall, ProbeEnv, ProbeKind, ProbeReply, ProbeTransport,
+                PROBE_TOOL_NAME,
+            },
+            CallStatus, ModelState, Observation,
+        };
+        struct OkTransport;
+        impl ProbeTransport for OkTransport {
+            fn send(&mut self, call: &ProbeCall) -> Result<ProbeReply, String> {
+                let text = match call.kind {
+                    ProbeKind::Json => r#"{"a":"ok","b":3,"c":true}"#,
+                    ProbeKind::Cache => "7",
+                    ProbeKind::Speed => "1 2 3 4 5 6 7 8 9 10",
+                    _ => "",
+                };
+                let tool_calls = if call.kind == ProbeKind::Tool {
+                    vec![(PROBE_TOOL_NAME.into(), r#"{"word":"ping"}"#.into())]
+                } else {
+                    Vec::new()
+                };
+                Ok(ProbeReply {
+                    status: 200,
+                    text: text.into(),
+                    tool_calls,
+                    input_tokens: 10,
+                    cached_tokens: 0,
+                    output_tokens: 5,
+                    reasoning_tokens: 0,
+                    latency_ms: 25,
+                    ..ProbeReply::default()
+                })
+            }
+        }
+        let dir = test_dir("route-refresh-quarantine-recover");
+        let api = Fixed(SourceKind::XaiApi, vec![meta("grok-4.7")], Cell::new(0));
+        let openrouter = Fixed(
+            SourceKind::OpenAiCompatible,
+            vec![meta("openrouter/vendor/free:free")],
+            Cell::new(0),
+        );
+        run_refresh(&RefreshJob {
+            config_dir: dir.clone(),
+            sources: vec![&api, &openrouter],
+            credential: Credential::Plan,
+            named: vec![],
+            default_model: "grok-4.7".into(),
+            now_ms: 1,
+            xai_bearer: None,
+        });
+        let mut reg = load_registry(&dir);
+        let fail_obs = |id: &str| -> Vec<Observation> {
+            (0..3)
+                .map(|k| Observation {
+                    model: id.into(),
+                    ts_ms: 10 + k,
+                    status: CallStatus::Error,
+                    latency_ms: 0,
+                    served_model: None,
+                    endpoint_ok: true,
+                    reasoning_tokens: 0,
+                    cost_ticks: 0,
+                    http: 503,
+                })
+                .collect()
+        };
+        reg.fold(&fail_obs("grok-4.7"));
+        reg.fold(&fail_obs("openrouter/vendor/free:free"));
+        assert_eq!(reg.get("grok-4.7").unwrap().state, ModelState::Quarantined);
+        assert_eq!(
+            reg.get("openrouter/vendor/free:free").unwrap().state,
+            ModelState::Quarantined
+        );
+        let later = 1 + grokhub_core::model_registry::probe::DAY_MS;
+        onboard(&dir, &mut reg, &[], Credential::Plan, "grok-4.7", later);
+        let openrouter_rec = reg.get("openrouter/vendor/free:free").unwrap();
+        assert_eq!(openrouter_rec.state, ModelState::Degraded);
+        assert!(openrouter_rec.breaker.half_open);
+        save_registry(&dir, &reg).unwrap();
+        let mut transport = OkTransport;
+        let probed = probe_next(&dir, Credential::Plan, later, &mut |m, cost| {
+            run_probe(
+                m,
+                cost,
+                ProbeEnv {
+                    transport: &mut transport,
+                    guard: &mut || true,
+                    wait: &mut |_| {},
+                    on_call: &mut |_, _| {},
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(probed.probe.status, "ok");
+        assert_eq!(
+            load_registry(&dir).get("grok-4.7").unwrap().state,
+            ModelState::Live
         );
         let _ = std::fs::remove_dir_all(dir);
     }
