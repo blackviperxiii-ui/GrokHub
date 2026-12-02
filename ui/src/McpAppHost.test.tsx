@@ -148,4 +148,36 @@ describe("McpAppHost", () => {
       [{ jsonrpc: "2.0", id: 12, error: { code: -32601, message: "method not supported: constructor" } }, "*"],
     ]);
   });
+
+  it("ignores stale tools/call failures after switching to another app", async () => {
+    let rejectCall!: (err: Error) => void;
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "mcp_app_call_tool") {
+        return new Promise((_resolve, reject) => {
+          rejectCall = reject;
+        });
+      }
+      return Promise.resolve({});
+    });
+    const { container, rerender } = render(<McpAppHost id="call-1" app={APP} />);
+    const frame = container.querySelector("iframe.mcp-app-frame") as HTMLIFrameElement;
+    const oldWin = frame.contentWindow as Window;
+    const post = vi.spyOn(oldWin, "postMessage").mockImplementation(() => {});
+
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        data: { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "refresh", arguments: {} } },
+        source: oldWin,
+      }),
+    );
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("mcp_app_call_tool", expect.anything()));
+
+    rerender(<McpAppHost id="call-2" app={{ ...APP, resourceUri: "ui://inventory/other", tool: "other_tool" }} />);
+    rejectCall(new Error("old app failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(container.querySelector(".mcp-app-status")).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
 });
