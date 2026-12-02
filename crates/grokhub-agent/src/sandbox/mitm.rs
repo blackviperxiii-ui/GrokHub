@@ -423,7 +423,7 @@ impl Buffered {
             if self.buf.is_empty() && !self.fill()? {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let take = (n as usize).min(self.buf.len());
+            let take = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
             to.write_all(&self.buf[..take])?;
             self.buf.drain(..take);
             n -= take as u64;
@@ -443,6 +443,11 @@ impl Buffered {
             }
         }
     }
+}
+
+pub(super) fn chunk_copy_len(size: u64) -> io::Result<u64> {
+    size.checked_add(2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))
 }
 
 /// The request loop: each head with tokens put back, then its body as sent.
@@ -514,7 +519,7 @@ fn requests(masks: &Masks, host: &str, from: &mut Buffered, to: &mut Half) -> io
                     }
                     break;
                 }
-                from.copy(size + 2, to)?;
+                from.copy(chunk_copy_len(size)?, to)?;
             }
         } else if let Some(len) = value("content-length") {
             let len: u64 = len
