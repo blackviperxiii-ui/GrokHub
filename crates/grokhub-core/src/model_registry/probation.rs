@@ -120,7 +120,7 @@ impl Probation {
 
     /// Count one real call from the health log. Only a trial counts.
     pub fn observe(&mut self, obs: &Observation) {
-        if self.stage != Stage::Trial {
+        if self.stage != Stage::Trial || (obs.ts_ms > 0 && obs.ts_ms < self.since_ms) {
             return;
         }
         match obs.status {
@@ -346,5 +346,25 @@ mod tests {
         assert_eq!(p.probes_on("2026-11-09"), 0);
         p.probed(true, "2026-11-09");
         assert_eq!(p.probes_on("2026-11-09"), 1);
+    }
+
+    #[test]
+    fn observe_ignores_observations_older_than_since_ms() {
+        let mut p = Probation::start(1_000);
+        let stale = Observation {
+            model: "openrouter/v/m".into(),
+            ts_ms: 999,
+            status: CallStatus::Error,
+            latency_ms: 100,
+            served_model: None,
+            endpoint_ok: true,
+            reasoning_tokens: 0,
+            cost_ticks: 0,
+            http: 503,
+        };
+        for _ in 0..TRIAL_DEAD_CALLS {
+            p.observe(&stale);
+        }
+        assert_eq!((p.calls, p.ok), (0, 0));
     }
 }

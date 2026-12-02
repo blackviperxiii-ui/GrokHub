@@ -38,7 +38,10 @@ pub struct Entitlement {
 /// The one plain notice a tier change gets, or `None` when nothing changed or
 /// either side is unknown (an unknown tier is not a change).
 pub fn tier_notice(old: Option<&str>, new: Option<&str>) -> Option<String> {
-    match (old, new) {
+    fn norm(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (norm(old), norm(new)) {
         (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
             Some(format!("Your Grok plan changed from {a} to {b}."))
         }
@@ -59,5 +62,7 @@ mod tests {
         assert_eq!(tier_notice(Some("SuperGrok"), Some("supergrok")), None);
         assert_eq!(tier_notice(None, Some("SuperGrok")), None);
         assert_eq!(tier_notice(Some("SuperGrok"), None), None);
+        assert_eq!(tier_notice(Some("SuperGrok"), Some("   ")), None);
+        assert_eq!(tier_notice(Some("SuperGrok "), Some("SuperGrok")), None);
     }
 }

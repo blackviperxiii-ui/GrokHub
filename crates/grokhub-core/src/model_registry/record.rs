@@ -605,13 +605,16 @@ pub struct ModelRecord {
     pub expiry_noted: String,
 }
 
-/// Strip trailing date / snapshot / `latest` tokens so `grok-4.7`,
-/// `grok-4.7-latest` and `grok-4.7-0414` share one stem.
+/// Strip trailing `latest` or 4-/8-digit date stamps (`MMDD` / `YYYYMMDD`) so
+/// `grok-4.7`, `grok-4.7-latest` and `grok-4.7-0414` share one stem without
+/// collapsing distinct numeric versions like `grok-3` and `grok-4`.
 pub fn model_id_stem(id: &str) -> String {
     let lower = id.trim().to_ascii_lowercase();
     let mut parts: Vec<&str> = lower.split('-').filter(|p| !p.is_empty()).collect();
     while let Some(last) = parts.last().copied() {
-        if last == "latest" || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())) {
+        if last == "latest"
+            || (matches!(last.len(), 4 | 8) && last.bytes().all(|b| b.is_ascii_digit()))
+        {
             parts.pop();
         } else {
             break;
@@ -762,5 +765,19 @@ mod tests {
         assert_eq!(p.cache_write_at(199_999), Some(25_000));
         assert_eq!(p.cache_write_at(200_000), Some(50_000));
         assert_eq!(Prices::default().cache_write_at(0), None);
+    }
+
+    #[test]
+    fn model_id_stem_preserves_version_digits_and_strips_dates() {
+        assert_eq!(model_id_stem("grok-4.7-0414"), "grok-4.7");
+        assert_eq!(model_id_stem("grok-4.7-20260414-latest"), "grok-4.7");
+        assert_eq!(model_id_stem("grok-4"), "grok-4");
+        assert_eq!(model_id_stem("grok-3"), "grok-3");
+        assert_ne!(
+            model_id_stem("claude-sonnet-5-5"),
+            model_id_stem("claude-sonnet-4-5")
+        );
+        assert!(!rec("grok-code-fast-2", &[SourceKind::XaiApi]).answers_as("grok-code-fast-1"));
+        assert!(rec("grok-4.7", &[SourceKind::XaiApi]).answers_as("grok-4.7-0414"));
     }
 }

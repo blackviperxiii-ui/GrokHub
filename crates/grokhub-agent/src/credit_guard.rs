@@ -62,8 +62,15 @@ pub fn parse_error_body(raw: &str) -> ParsedApiError {
     let redacted = grokhub_core::redact_secrets(raw);
     let trimmed = redacted.trim();
     let json_slice = strip_http_prefix(trimmed);
+    let parsed_val = serde_json::from_str::<Value>(json_slice).ok().or_else(|| {
+        let start = json_slice.find('{')?;
+        let end = json_slice.rfind('}')?;
+        (start < end)
+            .then(|| serde_json::from_str::<Value>(&json_slice[start..=end]).ok())
+            .flatten()
+    });
 
-    if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+    if let Some(val) = parsed_val {
         let code = val
             .get("code")
             .and_then(Value::as_str)
@@ -122,7 +129,7 @@ fn strip_braces_fallback(text: &str) -> String {
     if t.is_empty() {
         return String::new();
     }
-    if t.starts_with('{') || (t.contains('{') && t.contains("\"error\"")) {
+    if t.starts_with('{') || t.contains("{\"") {
         "The provider returned an error. Check Settings or try again.".to_string()
     } else {
         t.chars().take(500).collect()
@@ -139,21 +146,22 @@ pub fn credit_exhausted(status: u16, body: &str) -> Option<CreditProvider> {
         .to_ascii_lowercase();
     let msg_low = parsed.message.to_ascii_lowercase();
     let raw_low = body.to_ascii_lowercase();
+    let has_credit_phrase = |s: &str| {
+        s.contains("credit balance is too low")
+            || s.contains("spending limit")
+            || s.contains("used all available credits")
+            || s.contains("out of credits")
+    };
+    let status_eligible = matches!(status, 0 | 400 | 402 | 403 | 429);
 
     if status != 402
         && !code_low.contains("insufficient_quota")
         && !code_low.contains("spending-limit")
         && !code_low.contains("spending_limit")
         && !is_spending_limit_code(&raw_low)
+        && !(status_eligible && (has_credit_phrase(&msg_low) || has_credit_phrase(&raw_low)))
     {
         return None;
-    }
-
-    if code_low.contains("insufficient_quota")
-        || msg_low.contains("insufficient_quota")
-        || raw_low.contains("insufficient_quota")
-    {
-        return Some(CreditProvider::OpenAi);
     }
 
     if is_spending_limit_code(&code_low)
@@ -170,15 +178,23 @@ pub fn credit_exhausted(status: u16, body: &str) -> Option<CreditProvider> {
     if raw_low.contains("openrouter") {
         return Some(CreditProvider::OpenRouter);
     }
-    if raw_low.contains("anthropic") || raw_low.contains("claude") {
+    if raw_low.contains("anthropic")
+        || raw_low.contains("claude")
+        || msg_low.contains("credit balance is too low")
+        || raw_low.contains("credit balance is too low")
+    {
         return Some(CreditProvider::Anthropic);
     }
-    if raw_low.contains("openai") {
+    if raw_low.contains("openai")
+        || code_low.contains("insufficient_quota")
+        || msg_low.contains("insufficient_quota")
+        || raw_low.contains("insufficient_quota")
+    {
         return Some(CreditProvider::OpenAi);
     }
 
     if status == 402 {
-        return Some(CreditProvider::OpenRouter);
+        return Some(CreditProvider::Other("provider".into()));
     }
     None
 }
@@ -306,7 +322,8 @@ pub fn sanitize_chat_error(raw: &str) -> String {
         .unwrap_or(0);
     let parsed = parse_error_body(trimmed);
     if let Some(provider) = credit_exhausted(status, trimmed) {
-        let is_limit = parsed.code.as_deref().is_some_and(is_spending_limit_code);
+        let is_limit = parsed.code.as_deref().is_some_and(is_spending_limit_code)
+            || trimmed.to_ascii_lowercase().contains("spending limit");
         return friendly_credit_notice(
             &provider,
             parsed.code.as_deref(),
@@ -450,5 +467,34 @@ mod tests {
         );
 
         assert_eq!(sanitize_chat_error("boom"), "boom");
+    }
+
+    #[test]
+    fn credit_exhausted_handles_anthropic_400_xai_429_generic_402_and_prefixed_json() {
+        assert_eq!(
+            credit_exhausted(
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+            ),
+            Some(CreditProvider::Anthropic)
+        );
+        assert_eq!(
+            credit_exhausted(
+                429,
+                r#"{"error":{"message":"xAI monthly spending limit reached"}}"#
+            ),
+            Some(CreditProvider::Xai)
+        );
+        assert_eq!(
+            credit_exhausted(402, r#"{"error":{"message":"Payment required"}}"#),
+            Some(CreditProvider::Other("provider".into()))
+        );
+        let prefixed = sanitize_chat_error(
+            r#"provider error: {"code":"personal-team-blocked:spending-limit","detail":"xAI team blocked"}"#,
+        );
+        assert!(!prefixed.contains('{'));
+        assert!(prefixed.contains("$0 spending limit"));
+        let unknown_json = sanitize_chat_error(r#"upstream failed: {"detail":"bad"}"#);
+        assert!(!unknown_json.contains('{'));
     }
 }

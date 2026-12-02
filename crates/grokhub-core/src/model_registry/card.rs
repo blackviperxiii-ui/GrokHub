@@ -94,7 +94,35 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
     if pin("roles") {
         meta.card.roles.clone_from(&card.roles);
     }
+    take(
+        &mut meta.card.data_policy.trains,
+        &card.data_policy.trains,
+        pin("trains"),
+    );
+    take(
+        &mut meta.card.data_policy.retains,
+        &card.data_policy.retains,
+        pin("retains"),
+    );
+    take(
+        &mut meta.card.data_policy.moderated,
+        &card.data_policy.moderated,
+        pin("moderated"),
+    );
+    take(&mut meta.card.expires, &card.expires, pin("expires"));
+    take(&mut meta.card.hosts, &card.hosts, pin("hosts"));
+    take(&mut meta.card.speed_tps, &card.speed_tps, pin("speed_tps"));
+    take(
+        &mut meta.card.intelligence,
+        &card.intelligence,
+        pin("intelligence"),
+    );
+    take(&mut meta.card.tier, &card.tier, pin("tier"));
+    let prob_pinned = pin("probation");
     meta.card.merge_from(&card);
+    if prob_pinned {
+        meta.card.probation = card.probation;
+    }
 }
 
 /// The profile's card for a registry id, before any fill: a test and
@@ -290,5 +318,61 @@ mod tests {
         }
         assert_eq!(bundled_card("openrouter/openrouter/auto"), None);
         assert_eq!(bundled_card("grok-4.7-fast"), None);
+    }
+
+    #[test]
+    fn pinned_card_fields_and_probation_false_override_existing_values() {
+        let mut meta = ModelMeta {
+            id: "acme/pinned-card".into(),
+            card: ModelCard {
+                data_policy: super::super::record::DataPolicy {
+                    trains: Some(true),
+                    retains: Some(true),
+                    moderated: Some(false),
+                },
+                expires: Some("2025-01-01".into()),
+                hosts: Some(2),
+                probation: true,
+                speed_tps: Some(50),
+                intelligence: Some(40),
+                tier: Some("paid".into()),
+                ..ModelCard::default()
+            },
+            ..ModelMeta::default()
+        };
+        let profile = Profile {
+            key: "acme/pinned-card".into(),
+            trains: Some(false),
+            retains: Some(false),
+            moderated: Some(true),
+            expires: Some("2027-01-01".into()),
+            hosts: Some(5),
+            probation: Some(false),
+            speed_tps: Some(200),
+            intelligence: Some(85),
+            tier: Some("workhorse".into()),
+            pin: vec![
+                "trains".into(),
+                "retains".into(),
+                "moderated".into(),
+                "expires".into(),
+                "hosts".into(),
+                "probation".into(),
+                "speed_tps".into(),
+                "intelligence".into(),
+                "tier".into(),
+            ],
+            ..Profile::default()
+        };
+        fill_from(&mut meta, &profile);
+        assert_eq!(meta.card.data_policy.trains, Some(false));
+        assert_eq!(meta.card.data_policy.retains, Some(false));
+        assert_eq!(meta.card.data_policy.moderated, Some(true));
+        assert_eq!(meta.card.expires.as_deref(), Some("2027-01-01"));
+        assert_eq!(meta.card.hosts, Some(5));
+        assert!(!meta.card.probation);
+        assert_eq!(meta.card.speed_tps, Some(200));
+        assert_eq!(meta.card.intelligence, Some(85));
+        assert_eq!(meta.card.tier.as_deref(), Some("workhorse"));
     }
 }
