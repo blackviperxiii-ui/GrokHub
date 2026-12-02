@@ -307,13 +307,13 @@ fn run_webp_transcoder(
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    grokhub_core::proc_util::hide_windows_console(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let writer = child.stdin.take().map(|mut stdin| {
         let payload = bytes.to_vec();
         std::thread::spawn(move || {

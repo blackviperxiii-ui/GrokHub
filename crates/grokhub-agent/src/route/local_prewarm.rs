@@ -192,6 +192,9 @@ fn read_into_cache(
 /// Between chunks: stop when memory runs short, wait while the disk is busy.
 fn wait_for_room(gaming: bool, free: fn(bool) -> Option<u64>) -> Result<(), &'static str> {
     for _ in 0..IO_WAITS {
+        if CANCELLED.load(Ordering::SeqCst) {
+            return Err("prewarm cancelled");
+        }
         if pressure("memory").is_some_and(|p| p > MEM_BUSY_PCT)
             || free(gaming).is_some_and(|f| f < SPARE_MB / 2)
         {
@@ -334,5 +337,13 @@ mod tests {
         assert!(busy(), "cancel must let the running worker clear BUSY");
         BUSY.store(false, Ordering::SeqCst);
         CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn wait_for_room_exits_immediately_when_cancelled() {
+        CANCELLED.store(true, Ordering::SeqCst);
+        let res = wait_for_room(false, |_| Some(SPARE_MB * 2));
+        CANCELLED.store(false, Ordering::SeqCst);
+        assert_eq!(res, Err("prewarm cancelled"));
     }
 }
