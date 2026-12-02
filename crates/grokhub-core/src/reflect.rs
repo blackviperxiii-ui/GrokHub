@@ -43,6 +43,7 @@ where
                 && c.len() < 200
                 && is_plain_text(c)
                 && is_durable_fact(c)
+                && crate::amr::is_clean_fact_body(c)
         })
         .map(|(_, c)| c.trim().to_string())
         .collect()
@@ -67,6 +68,33 @@ mod tests {
             ),
             ("user".into(), "hi how are you".into()),
             ("user".into(), "say hi in one sentence".into()),
+            ("user".into(), "sup girl".into()),
+            ("user".into(), "hey baby girl".into()),
+            ("user".into(), "sooo how are you".into()),
+            ("user".into(), "its all good".into()),
+            ("user".into(), "same just living the dream".into()),
+            ("user".into(), "look there".into()),
+            ("user".into(), "lol".into()),
+            (
+                "user".into(),
+                "QA check: reply with just the word ok.".into(),
+            ),
+            ("user".into(), "Run the shell command dir".into()),
+            ("user".into(), "generate 5 pics".into()),
+            ("user".into(), "generate the images".into()),
+            ("user".into(), "Use your look_at_screen tool".into()),
+            ("user".into(), "read the card".into()),
+            ("user".into(), "continue working that card".into()),
+            ("user".into(), "you stopped again keep going".into()),
+            (
+                "user".into(),
+                "how do I clear the cache in my browser".into(),
+            ),
+            ("user".into(), "what is my timezone?".into()),
+            (
+                "user".into(),
+                "I keep notes at https://example.com/notes".into(),
+            ),
             (
                 "user".into(),
                 "New direction: firefox\n\n(Previous ask: )".into(),
