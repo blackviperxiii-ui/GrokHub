@@ -142,7 +142,7 @@ impl LocalAiConfig {
         m.allow_apps = app_list(&m.allow_apps);
         m.deny_apps = app_list(&m.deny_apps);
         self.own_files = paths(&self.own_files);
-        self.notice_seen = app_list(&self.notice_seen);
+        self.notice_seen = paths(&self.notice_seen);
         self
     }
 
@@ -224,12 +224,22 @@ fn from_old(raw: &serde_json::Value, mut config: LocalAiConfig) -> LocalAiConfig
     config
 }
 
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder for the settings file")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// Hands Advanced choices to the live engine: launch overrides and the idle
@@ -241,8 +251,7 @@ pub fn apply(config: &LocalAiConfig) {
     local_sidecar::set_idle_unload_secs(secs);
 }
 
-/// Saves the choices and the governor's rules, and applies the overrides.
-pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
+fn save_locked(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     write(&path(config_dir), &raw)?;
     let gov = config_dir.join("local").join("governor.json");
@@ -255,6 +264,12 @@ pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
     write(&gov, &rules)?;
     apply(config);
     Ok(())
+}
+
+/// Saves the choices and the governor's rules, and applies the overrides.
+pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
+    let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_locked(config_dir, config)
 }
 
 /// Which reader found the GPUs.
@@ -862,8 +877,11 @@ pub const SPEED_TEST_LOCAL_OFF: &str =
 /// Saves the page's choices, clamped, and reads the page again.
 pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
     let before = local_sidecar::find_model(config_dir);
-    let config = with_files_added_since(config_dir, config);
-    save(config_dir, &config.clamped(max_threads()))?;
+    {
+        let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config = with_files_added_since(config_dir, config);
+        save_locked(config_dir, &config.clamped(max_threads()))?;
+    }
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
     if local_sidecar::find_model(config_dir) != before {
