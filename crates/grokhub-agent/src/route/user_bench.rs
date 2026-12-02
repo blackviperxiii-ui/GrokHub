@@ -82,12 +82,7 @@ pub fn save(config_dir: &Path, bench: &UserBench) -> Result<(), String> {
     };
     std::fs::create_dir_all(parent).map_err(|e| format!("create models dir: {e}"))?;
     let json = serde_json::to_vec_pretty(bench).map_err(|e| format!("serialize bench: {e}"))?;
-    let tmp = parent.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, json).map_err(|e| format!("write bench temp: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename bench file: {e}")
-    })
+    crate::harness::private_write(&path, &json)
 }
 
 impl UserBench {
@@ -202,6 +197,8 @@ fn entry_matches_model(entry_id: &str, model_lower: &str, is_local: bool) -> boo
                 || model_lower.starts_with("o3")
                 || model_lower.starts_with("o4")
                 || model_lower.starts_with("o1")
+                || has_segment(model_lower, "openai")
+                || has_segment(model_lower, "gpt")
                 || has_segment(model_lower, "o1")
                 || has_segment(model_lower, "o3")
                 || has_segment(model_lower, "o4")
@@ -920,5 +917,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn benching_openai_blocks_openrouter_openai_and_gpt_models() {
+        let mut bench = UserBench::default();
+        let Some(BenchAction::Bench { id, label }) = parse_chat_command("stop using OpenAI") else {
+            panic!("expected BenchAction::Bench");
+        };
+        assert!(bench.bench(id, label, 100));
+        assert!(bench.matches_model("openrouter/openai/gpt-5"));
+        assert!(bench.matches_model("openrouter/openai/gpt-4o"));
     }
 }
