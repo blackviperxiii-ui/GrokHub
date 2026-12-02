@@ -1427,6 +1427,7 @@ pub(super) mod tests {
             consent_ref: String::new(),
             sensitivity: Sensitivity::Plain,
             profile: crate::amr::Profile::default(),
+            ..crate::amr::Node::default()
         };
         fs::write(tmp.0.join("nodes/raw-key.md"), raw.to_markdown()).unwrap();
         let pref = NodeDraft {

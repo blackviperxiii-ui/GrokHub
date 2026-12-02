@@ -27,6 +27,14 @@ pub enum Reject {
     Hash,
     /// A machine-state line, not a fact about the user.
     MachineState,
+    /// Casual chitchat, banter, flirting, or greeting filler.
+    Chitchat,
+    /// One-off imperative task, QA check, or tool instruction.
+    ImperativeCommand,
+    /// Ephemeral question rather than a durable insight.
+    Question,
+    /// Empty or blank content.
+    Empty,
 }
 
 impl Reject {
@@ -39,6 +47,10 @@ impl Reject {
             Self::FileArtifact => "a file name",
             Self::Hash => "a hash",
             Self::MachineState => "machine state",
+            Self::Chitchat => "casual chitchat or greeting",
+            Self::ImperativeCommand => "a one-off command or task instruction",
+            Self::Question => "an ephemeral question",
+            Self::Empty => "blank content",
         }
     }
 }
@@ -54,11 +66,26 @@ pub fn is_explicit(source: &str, tags: &[String]) -> bool {
     source == "user" || tags.iter().any(|t| t == "explicit")
 }
 
+/// True when `body` passes both artifact checks (URLs, paths, hashes, machine
+/// state) and durable-fact checks (no chitchat, commands, or questions).
+pub fn is_clean_fact_body(body: &str) -> bool {
+    body_admit(body).is_ok() && durable_noise_admit(body).is_ok()
+}
+
 /// The gate every user-model write passes ([`super::AmrStore::remember`]
 /// calls it). An explicit line from the user keeps a path or URL; nothing
 /// keeps an excluded source.
 pub fn profile_admit(draft: &NodeDraft) -> Result<(), Reject> {
     admit(&draft.source, &draft.tags, &draft.body)
+}
+
+fn is_structured_internal_source(source: &str) -> bool {
+    source == "alias"
+        || source == "context"
+        || source == "chips"
+        || source.starts_with("scope")
+        || source.starts_with("pulse:")
+        || source.starts_with("span:")
 }
 
 pub(super) fn admit(source: &str, tags: &[String], body: &str) -> Result<(), Reject> {
@@ -68,7 +95,24 @@ pub(super) fn admit(source: &str, tags: &[String], body: &str) -> Result<(), Rej
     if is_explicit(source, tags) {
         return Ok(());
     }
-    body_admit(body)
+    body_admit(body)?;
+    if !is_structured_internal_source(source) {
+        durable_noise_admit(body)?;
+    }
+    Ok(())
+}
+
+pub(super) fn durable_noise_admit(body: &str) -> Result<(), Reject> {
+    use crate::learning::{classify_non_durable, NonDurableReason};
+    match classify_non_durable(body) {
+        None => Ok(()),
+        Some(NonDurableReason::Empty) => Err(Reject::Empty),
+        Some(NonDurableReason::Chitchat) => Err(Reject::Chitchat),
+        Some(NonDurableReason::Question) => Err(Reject::Question),
+        Some(NonDurableReason::Redirect | NonDurableReason::ImperativeCommand) => {
+            Err(Reject::ImperativeCommand)
+        }
+    }
 }
 
 static VISIT: LazyLock<Option<Regex>> =
