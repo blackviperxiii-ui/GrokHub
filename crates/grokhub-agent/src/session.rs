@@ -1065,6 +1065,8 @@ pub fn delete_session(id: &str) -> Result<(), String> {
         let _ = fs::remove_dir_all(&media);
     }
     crate::tasks::forget_session(&id);
+    crate::session_tools::forget_session(&id);
+    crate::lead::set_lead_session(&id, None);
     bump_history();
     Ok(())
 }
@@ -4617,5 +4619,36 @@ mod tests {
         };
         append_reaction(race_id, &fire, false).unwrap();
         assert!(!session_file(race_id).unwrap().exists());
+    }
+
+    #[test]
+    fn delete_session_clears_todos_plan_and_lead_state() {
+        let cfg = crate::harness::test_dir("del-cleanup");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-del-cleanup";
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            &Usage::default(),
+            "included",
+            "hi",
+        )
+        .unwrap();
+        crate::session_tools::set_plan_session(id, true);
+        let sidecar = session_file(id).unwrap().with_extension("todos.json");
+        fs::write(&sidecar, "[]").unwrap();
+        let _ = crate::session_tools::todos_for(id);
+        crate::lead::set_lead_session(id, Some(crate::lead::LeadPhase::Plan));
+
+        delete_session(id).unwrap();
+        assert!(!sidecar.exists());
+        assert!(!crate::session_tools::plan_on(id));
+        assert!(!crate::lead::lead_on(id));
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

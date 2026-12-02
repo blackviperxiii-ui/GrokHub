@@ -83,7 +83,13 @@ pub fn set_lead_session(session: &str, phase: Option<LeadPhase>) {
     match phase {
         Some(phase) => {
             if map.len() >= LEADS_CAP && !map.contains_key(session) {
-                map.clear();
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (turn, _))| *turn)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
             }
             let turn = TURN.fetch_add(1, Ordering::Relaxed);
             map.insert(session.to_string(), (turn, phase));
@@ -241,6 +247,18 @@ mod tests {
             ] {
                 assert!(!note.contains(gate), "{gate}: {note}");
             }
+        }
+    }
+
+    #[test]
+    fn leads_cap_evicts_oldest_instead_of_clearing_active_sessions() {
+        for i in 0..=LEADS_CAP {
+            set_lead_session(&format!("lead-cap-{i}"), Some(LeadPhase::Plan));
+        }
+        assert!(lead_on(&format!("lead-cap-{LEADS_CAP}")));
+        assert!(lead_on(&format!("lead-cap-{}", LEADS_CAP - 1)));
+        for i in 0..=LEADS_CAP {
+            set_lead_session(&format!("lead-cap-{i}"), None);
         }
     }
 }
