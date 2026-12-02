@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { pulseFix, type FixKind, type FixView, type PulseVerdict } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { useModalFocus } from "./ui";
+import "./Workboard.css";
 
 /** The note at the foot of the options window. */
 export const READ_ONLY_NOTE = `${PRODUCT_NAME} only reads sensors. It never changes fans, clocks or drivers, and never touches a game.`;
@@ -82,6 +83,12 @@ export function FixWindow({
             {error}
           </p>
         )}
+        {!view && !error && (
+          <div className="wb-skel-card" aria-busy="true">
+            <div className="wb-skel wb-skel--title" />
+            <div className="wb-skel" />
+          </div>
+        )}
         {view && (
           <>
             <div className="fix-title">{view.title}</div>
@@ -98,7 +105,7 @@ export function FixWindow({
                       </div>
                       <button
                         type="button"
-                        className={o.kind === "ask" ? undefined : "quiet"}
+                        className={o.kind === "ask" ? "wb-primary-btn" : "quiet"}
                         aria-expanded={o.kind === "ask" ? undefined : shown}
                         onClick={() => {
                           if (o.kind === "ask") onAsk();
@@ -113,7 +120,7 @@ export function FixWindow({
                         <thead>
                           <tr>
                             {["Session", "Time", "GPU peak", "CPU peak", "GPU busy"].map((h) => (
-                              <th key={h}>{h}</th>
+                              <th key={h} scope="col">{h}</th>
                             ))}
                           </tr>
                         </thead>
