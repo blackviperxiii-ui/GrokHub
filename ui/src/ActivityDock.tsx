@@ -80,36 +80,38 @@ export function ActivityDock({
                 </div>
               )}
               {stepsLine(item) && <div className="activity-steps">{stepsLine(item)}</div>}
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => {
-                  setOpen(false);
-                  if (item.kind === "chat") onOpenChat();
-                  else onOpenAutomations();
-                }}
-              >
-                {item.kind === "chat"
-                  ? item.status === "waiting"
-                    ? "Review"
-                    : "Open chat"
-                  : "Open result"}
-              </button>
-              {(() => {
-                const card = item.kind === "chat" ? cardFor?.(item.key.slice("chat:".length)) : undefined;
-                return card && onOpenCard ? (
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenCard(card);
-                    }}
-                  >
-                    Open card
-                  </button>
-                ) : null;
-              })()}
+              <div className="activity-buttons">
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => {
+                    setOpen(false);
+                    if (item.kind === "chat") onOpenChat();
+                    else onOpenAutomations();
+                  }}
+                >
+                  {item.kind === "chat"
+                    ? item.status === "waiting"
+                      ? "Review"
+                      : "Open chat"
+                    : "Open result"}
+                </button>
+                {(() => {
+                  const card = item.kind === "chat" ? cardFor?.(item.key.slice("chat:".length)) : undefined;
+                  return card && onOpenCard ? (
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenCard(card);
+                      }}
+                    >
+                      Open card
+                    </button>
+                  ) : null;
+                })()}
+              </div>
             </li>
           ))}
           {more > 0 && <li className="activity-more">{more} more</li>}

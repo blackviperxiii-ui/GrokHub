@@ -1086,10 +1086,14 @@ export function App() {
         <button
           type="button"
           className="palette-open"
+          aria-label="Command"
           title="Command palette (Ctrl+K)"
           onClick={() => setPalette("all")}
         >
-          Command
+          <span>Command</span>
+          <kbd className="palette-key-hint" aria-hidden="true">
+            Ctrl+K
+          </kbd>
         </button>
         {drags && <WindowControls />}
       </header>
