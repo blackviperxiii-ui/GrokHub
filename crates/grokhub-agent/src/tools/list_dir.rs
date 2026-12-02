@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 
 use super::{confine, str_field, ToolOutput};
 
+const MAX_ENTRIES: usize = 1_000;
+
 pub fn schema() -> Value {
     json!({
         "type": "function",
@@ -30,7 +32,12 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         Err(e) => return ToolOutput::err(format!("list {}: {e}", path.display())),
     };
     let mut names = Vec::new();
+    let mut truncated = false;
     for ent in rd.flatten() {
+        if names.len() >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
         let name = ent.file_name().to_string_lossy().into_owned();
         let ft = ent.file_type().ok();
         if ft.as_ref().is_some_and(|t| t.is_symlink()) {
@@ -44,7 +51,34 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     names.sort();
     if names.is_empty() {
         ToolOutput::ok("(empty)")
+    } else if truncated {
+        ToolOutput::ok(format!(
+            "{}\n... (truncated at {MAX_ENTRIES} entries)",
+            names.join("\n")
+        ))
     } else {
         ToolOutput::ok(names.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_dir_sorts_and_caps_large_directories() {
+        let dir = crate::harness::test_dir("list-dir-cap");
+        for i in 0..(MAX_ENTRIES + 25) {
+            std::fs::write(dir.join(format!("f-{i:04}.txt")), "").unwrap();
+        }
+        let out = run(&dir, &json!({}));
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text
+                .ends_with(&format!("... (truncated at {MAX_ENTRIES} entries)")),
+            "{}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
