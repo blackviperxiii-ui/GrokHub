@@ -9,8 +9,7 @@ import {
   type ChangeRowsView,
 } from "./changeRowsApi";
 import { ConfirmRow } from "./ui";
-
-const ROWS = { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 8 } as const;
+import "./Code.css";
 
 /** Undo, Keep and Restore answer a pointer click only: Enter or Space on a focused pill does nothing. */
 function pointer(e: MouseEvent) {
@@ -57,19 +56,19 @@ export function ChangeRows() {
   if (!view) return status ? <p className="note">{status}</p> : null;
 
   return (
-    <section aria-label={view.heading}>
+    <section className="change-rows-section" aria-label={view.heading}>
       <h2>{view.heading}</h2>
       {view.groups.length === 0 && <p className="note">{view.empty}</p>}
       {view.groups.map((g) => (
-        <ul key={g.kind} style={ROWS} aria-label={g.title}>
-          <li>
+        <ul key={g.kind} className="change-rows-list" aria-label={g.title}>
+          <li className="change-rows-heading">
             <strong>{g.title}</strong>
           </li>
           {g.rows.map((r) => {
             const key = `${g.kind}:${r.id}`;
             const verb = r.act === "undo" ? "Undo" : "Restore";
             return (
-              <li key={key} aria-label={r.label}>
+              <li key={key} className="change-rows-item" aria-label={r.label}>
                 <p className="card-status">{r.label}</p>
                 {asking === key ? (
                   <ConfirmRow
