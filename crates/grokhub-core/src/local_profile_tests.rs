@@ -630,3 +630,62 @@ fn vulkan_summary_names_devices_and_skips_software_renderers() {
     );
     assert_eq!(parse_meminfo_mb("MemTotal: 1 kB\n", "MemAvailable:"), None);
 }
+
+#[test]
+fn vulkan_zero_vram_discrete_gpus_zero_tensor_split_and_unquoted_battery_headers() {
+    let vulkan_only = machine(
+        "linux",
+        vec![
+            igpu(GpuVendor::Intel, "Intel UHD"),
+            gpu(GpuVendor::Nvidia, "NVIDIA RTX", 0),
+        ],
+        32_768,
+        CpuSimd::Avx2,
+    );
+    let plan = vulkan_only.device_plan();
+    assert_eq!(plan.gpus.len(), 1);
+    assert_eq!(plan.gpus[0].vendor, GpuVendor::Nvidia);
+    assert_eq!(
+        choose_backend(
+            &vulkan_only,
+            &[Backend::Cuda, Backend::Vulkan, Backend::Cpu],
+            &|_| true
+        ),
+        Backend::Cuda
+    );
+
+    let dual_zero_vram = machine(
+        "linux",
+        vec![
+            gpu(GpuVendor::Nvidia, "GPU0", 0),
+            gpu(GpuVendor::Nvidia, "GPU1", 0),
+        ],
+        32_768,
+        CpuSimd::Avx2,
+    );
+    assert_eq!(dual_zero_vram.device_plan().tensor_split, None);
+
+    let mut gpu0 = gpu(GpuVendor::Nvidia, "GPU0", 8_192);
+    gpu0.free_vram_mb = Some(0);
+    let mut gpu1 = gpu(GpuVendor::Nvidia, "GPU1", 8_192);
+    gpu1.free_vram_mb = Some(0);
+    let dual_zero_free = machine("linux", vec![gpu0, gpu1], 32_768, CpuSimd::Avx2);
+    assert_eq!(
+        dual_zero_free.device_plan().tensor_split,
+        Some(vec![8_192, 8_192])
+    );
+
+    assert_eq!(
+        parse_windows_battery("BatteryStatus,EstimatedChargeRemaining\n"),
+        PowerInfo::default()
+    );
+    assert_eq!(
+        parse_windows_battery("BatteryStatus,EstimatedChargeRemaining\n1,15\n"),
+        PowerInfo {
+            battery: true,
+            on_ac: false,
+            percent: Some(15),
+            power_saver: false,
+        }
+    );
+}
