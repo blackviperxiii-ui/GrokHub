@@ -18,7 +18,7 @@ vi.mock("./api", async () => {
     getStartChat: () => Promise.resolve(null),
     loadChat: vi.fn(),
     sendChat: () => new Promise<string>((resolve) => replies.ends.push(resolve)),
-    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "ask" } as Settings),
+    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "always" } as Settings),
     closeChat: () => Promise.resolve(),
     onChatEvent: () => Promise.resolve(() => {}),
     helperQuestions: () => Promise.resolve([]),

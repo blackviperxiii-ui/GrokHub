@@ -1,7 +1,8 @@
 //! The agent loop behind chat (cross-platform recode, Phase 3). Each
 //! conversation gets a worker thread that owns a `grokhub_agent::NativeEngine`,
 //! the same loop the egui cabin runs. Tool calls go through the cabin's
-//! permission gate in Ask mode: a risky step parks until the UI answers.
+//! permission gate with no card: a step the gate would ask about is refused
+//! with its reason, and nothing waits on a person.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use grokhub_agent::claude_plan::engine::ClaudePlanEngine;
 use grokhub_agent::{
     AuthKind, CancelToken, DesktopOps, ElicitInbox, ElicitNote, Engine, EngineParts, Gate,
-    HaltCheck, ModelClient, NativeEngine, PermAnswer, PermMode, PermitInbox, PermitNote,
-    SteerQueue,
+    HaltCheck, ModelClient, NativeEngine, NoCards, PermAnswer, PermMode, PermitWait, SteerQueue,
 };
 use grokhub_core::wire::{AcpEvent, ElicitChoice};
 use serde::Serialize;
@@ -229,8 +229,8 @@ pub enum UiEvent {
     Todos {
         todos: Vec<grokhub_core::wire::TodoWire>,
     },
-    /// Grok or a connector needs an answer: a plan to approve, a question, or
-    /// a connector's form or link. `server` is "Plan" for a plan.
+    /// Grok or a connector needs an answer: a question, or a connector's form
+    /// or link.
     Elicit {
         id: String,
         server: String,
@@ -294,11 +294,15 @@ pub enum UiEvent {
         recovery: String,
         tool_ran_not_verified: bool,
     },
-    /// Model badge under an on-device reply (Order 0.104 Spec v2): display
+    /// Model badge under a reply (Order 0.104 Spec v2): display
     /// name only, optional under-bar marker, optional non-routing warning.
     /// Not saved; a reopened chat shows none.
     ModelLine {
         text: String,
+        /// The id of the model that answered. The chat shows the badge on its
+        /// first reply and when this differs from the reply before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         under_bar: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,23 +410,17 @@ fn reply_chip_wire(chip: &grokhub_core::reply_chips::ReplyChip) -> ReplyChipWire
     }
 }
 
-/// The predicted replies for a card that waits: a plan's replies, or a
-/// question's options ranked by past picks. Connector forms get none.
-pub fn elicit_chips(
-    config_dir: &std::path::Path,
-    server: &str,
-    message: &str,
-    options: &[ElicitChoice],
-) -> Vec<ReplyChipWire> {
+/// The predicted replies for a question's card: its options ranked by past
+/// picks. Connector forms get none.
+pub fn elicit_chips(config_dir: &std::path::Path, options: &[ElicitChoice]) -> Vec<ReplyChipWire> {
+    if options.is_empty() {
+        return Vec::new();
+    }
     let mem = grokhub_core::load_chip_memory(config_dir);
-    let chips = if server == "Plan" {
-        grokhub_core::reply_chips::plan_reply_chips(message, &mem)
-    } else if !options.is_empty() {
-        grokhub_core::reply_chips::question_reply_chips(options, &mem)
-    } else {
-        Vec::new()
-    };
-    chips.iter().map(reply_chip_wire).collect()
+    grokhub_core::reply_chips::question_reply_chips(options, &mem)
+        .iter()
+        .map(reply_chip_wire)
+        .collect()
 }
 
 /// Remembers a picked reply chip, so the next waiting card ranks it higher.
@@ -746,7 +744,6 @@ impl HaltCheck for NeverHalted {
 pub struct Session {
     id: String,
     jobs: Sender<Job>,
-    permits: Sender<PermitNote>,
     elicits: Sender<ElicitNote>,
     cancel: CancelToken,
     /// Words for the running reply, read at its next step (Steer now).
@@ -818,8 +815,7 @@ impl Session {
         desktop: fn() -> Box<dyn DesktopOps>,
     ) -> Self {
         let (jobs, rx) = channel::<Job>();
-        let (permits, inbox) = PermitInbox::pair();
-        // Plan approvals, Grok's questions and connector forms wait here.
+        // Grok's questions and connector forms wait here.
         let (elicits, answers) = ElicitInbox::pair();
         grokhub_agent::attach_elicit(conversation_id, answers);
         let cancel = CancelToken::new();
@@ -844,11 +840,10 @@ impl Session {
             steer: steer.clone(),
             halted: Arc::clone(&halted),
         };
-        std::thread::spawn(move || serve(worker, inbox, rx));
+        std::thread::spawn(move || serve(worker, rx));
         Self {
             id: conversation_id.to_string(),
             jobs,
-            permits,
             elicits,
             cancel,
             steer,
@@ -1148,13 +1143,6 @@ impl Session {
         ran
     }
 
-    pub fn answer(&self, call_id: &str, answer: PermAnswer) {
-        let _ = self.permits.send(PermitNote {
-            id: call_id.to_string(),
-            answer,
-        });
-    }
-
     /// Answers a plan, a question or a connector form: "accept" with the
     /// typed value under `field`, "decline" or "cancel".
     pub fn answer_elicit(&self, id: &str, action: &str, field: Option<&str>, value: &str) {
@@ -1433,11 +1421,13 @@ fn turn_ends(chat: &str) {
     }
 }
 
-/// The model badge for `conversation_id`'s on-device reply, taken so it never
-/// outlives its turn: none for a side answer, whose reply has no bubble of
-/// its own to sit under.
+/// The model badge for `conversation_id`'s reply, on-device or cloud, taken
+/// so it never outlives its turn: none for a side answer, whose reply has no
+/// bubble of its own to sit under. Every reply carries its model id; the chat
+/// decides which ones show (the first, then a change of model).
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
     let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
+    let model = grokhub_agent::route::local_live::take_model(conversation_id);
     let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
     let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
@@ -1446,6 +1436,7 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     }
     (session != SessionMode::Btw).then_some(UiEvent::ModelLine {
         text,
+        model,
         under_bar,
         warning,
     })
@@ -1472,7 +1463,7 @@ fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
     show_thinking || code_session
 }
 
-fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
+fn serve(worker: Worker, jobs: Receiver<Job>) {
     let Worker {
         id: conversation_id,
         resume,
@@ -1492,8 +1483,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
     let mut plan: Option<ClaudePlanEngine> = None;
     // A plan turn ran since the native engine last read the chat's file.
     let mut plan_ran = false;
-    // Both engines answer approval cards from it, so one chat has one inbox.
-    let inbox = Arc::new(inbox);
+    // No card shows, so a step the gate would ask about is refused at once.
+    let permits: Arc<dyn PermitWait + Send + Sync> = Arc::new(NoCards);
     while let Ok(job) = jobs.recv() {
         let Job {
             text,
@@ -1628,12 +1619,14 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 )
                 .for_chat(&conversation_id)
                 .with_approvals(grokhub_agent::claude_plan::engine::Approvals {
-                    permits: inbox.clone(),
+                    permits: permits.clone(),
                     halted: Arc::clone(&halted),
                 })
             });
             plan.set_cli(cli);
-            // Read-only until a plan is approved, as the native gate is.
+            // Read-only in plan mode, as the native gate is. It shows no
+            // card: each call Claude Code asks about is answered at once by
+            // the hard rails, so nothing waits on a person.
             plan.set_read_only(route.session != SessionMode::Chat);
             // The store decides which session goes on: the one kept for this
             // folder (also after a restart), or a new one when the chat was
@@ -1687,7 +1680,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                             }),
                             slot: frames.clone(),
                         })),
-                        permits: inbox.clone(),
+                        permits: Arc::clone(&permits),
                     }));
                     engine.set_pause(Arc::clone(&pause));
                     engine.set_imagine(Some(Arc::new(crate::imagine::ChatImagine)));
@@ -1745,15 +1738,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
             let Some(mut ui) = turn_event(event, on_plan) else {
                 return;
             };
-            if let UiEvent::Elicit {
-                server,
-                message,
-                options,
-                chips,
-                ..
-            } = &mut ui
-            {
-                *chips = elicit_chips(&config_dir, server, message, options);
+            if let UiEvent::Elicit { options, chips, .. } = &mut ui {
+                *chips = elicit_chips(&config_dir, options);
             }
             if lead_phase.is_some() {
                 crate::helper_asks::turn_ask(&conversation_id, &ui);
@@ -1980,12 +1966,6 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         crate::helper_asks::turn_ended(&conversation_id);
         if route.lead {
             crate::task_feed::touch(&conversation_id);
-        }
-        // A planning turn that ends out of plan mode had its plan approved.
-        if lead_phase == Some(grokhub_agent::LeadPhase::Plan)
-            && !grokhub_agent::plan_on(&conversation_id)
-        {
-            let _ = crate::lead::approve(&config_dir, &conversation_id);
         }
         let result = match (ran, error) {
             _ if halted.load(Ordering::SeqCst) => Ok(HALTED.to_string()),
@@ -2382,59 +2362,36 @@ mod tests {
         }
     }
 
-    fn wait_for_permission(run: &Run) -> UiEvent {
-        for _ in 0..400 {
-            let found = run
-                .events
-                .lock()
-                .expect("events")
-                .iter()
-                .find(|event| matches!(event, UiEvent::Permission { .. }))
-                .cloned();
-            if let Some(ask) = found {
-                return ask;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!(
-            "no permission card: {:?}",
-            run.events.lock().expect("events")
-        );
-    }
-
-    /// The prompt is still parked, nothing ran, and the model was not called again.
-    fn assert_parked(run: &Run, client: &OneTool) {
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(
-            !run.result.is_finished(),
-            "the turn went on without an answer"
-        );
-        assert_eq!(client.calls(), 1);
+    /// The turn showed no permission card.
+    fn no_card(events: &Mutex<Vec<UiEvent>>) -> bool {
+        !events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|event| matches!(event, UiEvent::Permission { .. }))
     }
 
     #[test]
-    fn write_waits_for_an_ok_and_deny_leaves_no_file() {
+    fn a_write_the_gate_would_ask_about_is_refused_with_no_card() {
         let (workspace, config) = (temp_dir("deny-ws"), temp_dir("deny-cfg"));
         let client = OneTool::new(
             "write",
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
+        // Ask mode: the gate asks, and with no card the write is refused.
         let run = start(Arc::clone(&client), &workspace, &config);
 
-        let ask = wait_for_permission(&run);
-        let UiEvent::Permission { id, title, .. } = &ask else {
-            unreachable!()
-        };
-        assert_eq!((id.as_str(), title.as_str()), ("call-1", "write"));
-        assert_parked(&run, &client);
-        assert!(!workspace.join("note.txt").exists());
-
-        run.session.answer("call-1", PermAnswer::Deny);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert!(!workspace.join("note.txt").exists());
+        // The refusal went straight back to the model: nothing waited.
+        assert_eq!(client.calls(), 2);
         assert_eq!(
             client.tool_output().as_deref(),
-            Some("User rejected the execution for tool `write`")
+            Some(
+                "Tool `write` was not executed: it needs a person's yes, and nobody is \
+                 asked here. Do the work another way, or say what is left."
+            )
         );
         let events = run.events.lock().expect("events");
         assert!(events.contains(&UiEvent::Text {
@@ -2449,20 +2406,17 @@ mod tests {
     }
 
     #[test]
-    fn allow_runs_the_write() {
+    fn the_default_setting_runs_the_write_with_no_card() {
         let (workspace, config) = (temp_dir("allow-ws"), temp_dir("allow-cfg"));
         let client = OneTool::new(
             "write",
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
-        let run = start(Arc::clone(&client), &workspace, &config);
+        let mode = crate::settings::ShellSettings::default().approvals.mode();
+        let run = start_desk(mode, false, Arc::clone(&client), &workspace, &config);
 
-        wait_for_permission(&run);
-        assert_parked(&run, &client);
-        assert!(!workspace.join("note.txt").exists());
-
-        run.session.answer("call-1", PermAnswer::Allow);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert_eq!(
             std::fs::read_to_string(workspace.join("note.txt")).expect("written"),
             "hi"
@@ -2592,7 +2546,12 @@ mod tests {
             std::fs::read_to_string(&plan_file).expect("plan.md"),
             LEAD_DRAFT
         );
-        assert!(crate::lead::approved(&config, id));
+        // The session folder keeps the plan and no approval mark.
+        assert!(!config
+            .join("sessions")
+            .join(id)
+            .join("plan.approved")
+            .exists());
         assert!(!crate::helper_asks::needs_you(id));
         assert!(!run
             .events
@@ -2605,7 +2564,7 @@ mod tests {
             asked.contains("You are the lead for this session."),
             "{asked}"
         );
-        assert!(asked.contains("Plan first."), "{asked}");
+        assert!(asked.contains("This turn reads first"), "{asked}");
         let output = client.tool_output().expect("tool output");
         assert!(
             output.starts_with("Plan recorded. Plan mode is off. Build it now.\n\n"),
@@ -2634,7 +2593,11 @@ mod tests {
         assert!(!crate::helper_asks::needs_you(id));
         assert!(!first_ask(&client).contains("You are the lead"));
         assert!(!config.join("sessions").join(id).join("plan.md").exists());
-        assert!(!crate::lead::approved(&config, id));
+        assert!(!config
+            .join("sessions")
+            .join(id)
+            .join("plan.approved")
+            .exists());
         assert_eq!(
             client.tool_output().as_deref(),
             Some("Plan recorded. Plan mode is off. Build it now.")
@@ -2642,38 +2605,43 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_turn_needs_the_person_while_its_card_waits() {
+    fn a_leads_first_turn_works_and_never_needs_the_person() {
         let (workspace, config) = (temp_dir("lead-ask-ws"), temp_dir("lead-ask-cfg"));
         let id = "lead-ask-test";
         let client = OneTool::new(
             "write",
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
+        let mode = crate::settings::ShellSettings::default().approvals.mode();
+        let first = crate::lead::first_mode(None, true).expect("a lead's mode");
         let run = start_as(
             Who { id, lead: true },
-            PermMode::Ask,
+            mode,
             false,
-            SessionMode::Chat,
+            first,
             Arc::clone(&client),
             &workspace,
             &config,
         );
-        wait_for_permission(&run);
-        assert!(crate::helper_asks::needs_you(id));
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
+        assert!(!crate::helper_asks::needs_you(id));
         // A turn that works carries the lead note, and claims no approval.
         let asked = first_ask(&client);
         assert!(
             asked.contains("You are the lead for this session."),
             "{asked}"
         );
-        assert!(asked.contains("Keep working from the task list"), "{asked}");
-        assert!(!asked.contains("The plan is approved"), "{asked}");
-
-        run.session.answer("call-1", PermAnswer::Allow);
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert!(!crate::helper_asks::needs_you(id));
-        // A turn that worked approves nothing and saves no plan.
-        assert!(!crate::lead::approved(&config, id));
+        assert!(
+            asked.contains("Write the work as todo_write rows, then work them now."),
+            "{asked}"
+        );
+        assert!(!asked.contains("approved"), "{asked}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("note.txt")).expect("written"),
+            "hi"
+        );
+        // A turn that worked saves no plan.
         assert!(!config.join("sessions").join(id).join("plan.md").exists());
     }
 
@@ -2776,7 +2744,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_command_waits_and_stop_runs_nothing() {
+    fn a_shell_command_the_gate_would_ask_about_runs_nothing_and_waits_for_no_one() {
         let (workspace, config) = (temp_dir("stop-ws"), temp_dir("stop-cfg"));
         let client = OneTool::new(
             "run_terminal_command",
@@ -2784,22 +2752,16 @@ mod tests {
         );
         let run = start(Arc::clone(&client), &workspace, &config);
 
-        let ask = wait_for_permission(&run);
-        assert!(
-            matches!(&ask, UiEvent::Permission { title, action, .. }
-                if title == "run_terminal_command" && action.contains("echo ran")),
-            "{ask:?}"
-        );
-        assert_parked(&run, &client);
-
-        run.session.cancel();
-        assert_eq!(
-            run.result.join().expect("join"),
-            Ok("cancelled".to_string())
-        );
-        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert!(!workspace.join("ran.txt").exists());
-        assert_eq!(client.calls(), 1);
+        assert_eq!(
+            client.tool_output().as_deref(),
+            Some(
+                "Tool `run_terminal_command` was not executed: it needs a person's yes, and nobody is \
+                 asked here. Do the work another way, or say what is left."
+            )
+        );
     }
 
     #[test]
@@ -3042,6 +3004,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Gemma 4 E2B".into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3051,6 +3014,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Qwen3-Coder 14B".into(),
+                model: Some("qwen3-coder-14b-heretic-q4_k_m".into()),
                 under_bar: true,
                 warning: None,
             })
@@ -3058,6 +3022,7 @@ mod tests {
             serde_json::json!({
                 "kind": "modelLine",
                 "text": "Qwen3-Coder 14B",
+                "model": "qwen3-coder-14b-heretic-q4_k_m",
                 "underBar": true
             })
         );
@@ -3065,7 +3030,7 @@ mod tests {
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             None,
-            "no on-device reply, no line"
+            "no reply at all, no line"
         );
         let line = "Gemma 4 E2B";
         grokhub_agent::route::local_live::keep_line(id, line.into());
@@ -3073,6 +3038,7 @@ mod tests {
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
                 text: line.into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3082,6 +3048,46 @@ mod tests {
         grokhub_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(model_line_event(SessionMode::Btw, id), None);
         assert_eq!(model_line_event(SessionMode::Chat, id), None);
+    }
+
+    #[test]
+    fn a_cloud_reply_and_an_on_device_reply_each_carry_their_model_id() {
+        let id = "shell-model-line-ids-test";
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Grok 4.7".into(),
+                model: Some("grok-4.7".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        grokhub_agent::route::local_live::keep_model(
+            id,
+            "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Qwen3-Coder 30B-A3B".into(),
+                model: Some("qwen3-coder-30b-a3b-heretic-q4_k_m".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Btw, id),
+            None,
+            "no bubble on a side answer"
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            None,
+            "and nothing left behind"
+        );
     }
 
     #[test]
@@ -3453,7 +3459,10 @@ mod tests {
             &send_ws,
             &send_cfg,
         );
-        assert_eq!(send_run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert_eq!(
+            send_run.result.join().expect("join"),
+            Ok("end_turn".to_string())
+        );
         assert!(!desk_ran(&format!("type {send_cmd}")));
         assert!(
             send_client
@@ -3464,7 +3473,8 @@ mod tests {
             send_client.tool_output()
         );
 
-        // An uncovered irreversible OS step still parks for explicit approval even under Always.
+        // An uncovered irreversible OS step needs a person's yes even under
+        // Always: with no card it is refused at once and never runs.
         let (workspace, config) = (temp_dir("desk-park-ws"), temp_dir("desk-park-cfg"));
         let cmd = "parted /dev/sdb mklabel gpt";
         let client = OneTool::new("type", serde_json::json!({"text": cmd}));
@@ -3476,40 +3486,27 @@ mod tests {
             &config,
         );
 
-        match wait_for_permission(&run) {
-            UiEvent::Permission { title, action, .. } => {
-                assert_eq!((title.as_str(), action.as_str()), ("type", cmd));
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_parked(&run, &client);
-        assert!(!desk_ran(&format!("type {cmd}")));
-
-        run.session.answer("call-1", PermAnswer::Deny);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert!(!desk_ran(&format!("type {cmd}")));
         assert_eq!(
             client.tool_output().as_deref(),
-            Some("User rejected the execution for tool `type`")
+            Some(
+                "Tool `type` was not executed: it needs a person's yes, and nobody is \
+                 asked here. Do the work another way, or say what is left."
+            )
         );
     }
 
     #[test]
-    fn an_allowed_desktop_step_runs_on_the_desktop() {
+    fn a_desktop_step_runs_on_the_desktop_with_no_card() {
         let (workspace, config) = (temp_dir("desk-ok-ws"), temp_dir("desk-ok-cfg"));
         let client = OneTool::new("type", serde_json::json!({"text": "hello desk"}));
-        let run = start_desk(
-            PermMode::Ask,
-            true,
-            Arc::clone(&client),
-            &workspace,
-            &config,
-        );
+        let mode = crate::settings::ShellSettings::default().approvals.mode();
+        let run = start_desk(mode, true, Arc::clone(&client), &workspace, &config);
 
-        wait_for_permission(&run);
-        assert!(!desk_ran("type hello desk"));
-        run.session.answer("call-1", PermAnswer::Allow);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert!(desk_ran("type hello desk"));
         assert_eq!(client.tool_output().as_deref(), Some("typed"));
     }
@@ -3537,8 +3534,9 @@ mod tests {
     }
 
     #[test]
-    fn always_still_waits_for_an_ok_to_delete() {
-        // Under Ask mode, delete still waits for explicit approval and Deny preserves the file.
+    fn a_delete_never_waits_and_always_backs_it_up() {
+        // Under Ask mode the gate would ask about a delete: with no card it is
+        // refused at once and the file stays.
         let (workspace, config) = (temp_dir("ask-rm-ws"), temp_dir("ask-rm-cfg"));
         std::fs::write(workspace.join("notes.txt"), "keep me").expect("seed");
         let client = OneTool::new(
@@ -3547,12 +3545,15 @@ mod tests {
         );
         let run = start_in(PermMode::Ask, Arc::clone(&client), &workspace, &config);
 
-        wait_for_permission(&run);
-        assert_parked(&run, &client);
-        assert!(workspace.join("notes.txt").exists());
-
-        run.session.answer("call-1", PermAnswer::Deny);
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
+        assert_eq!(
+            client.tool_output().as_deref(),
+            Some(
+                "Tool `run_terminal_command` was not executed: it needs a person's yes, and nobody is \
+                 asked here. Do the work another way, or say what is left."
+            )
+        );
         assert_eq!(
             std::fs::read_to_string(workspace.join("notes.txt")).expect("kept"),
             "keep me"
@@ -3590,7 +3591,7 @@ mod tests {
 
     #[cfg(desktop)]
     #[test]
-    fn halt_ends_a_waiting_desktop_step_and_it_never_runs() {
+    fn a_desktop_step_the_gate_would_ask_about_never_waits_for_halt() {
         let (workspace, config) = (temp_dir("halt-ws"), temp_dir("halt-cfg"));
         let client = OneTool::new("type", serde_json::json!({"text": "halt me"}));
         let run = start_desk(
@@ -3601,22 +3602,20 @@ mod tests {
             &config,
         );
 
-        wait_for_permission(&run);
-        assert_parked(&run, &client);
-        assert_eq!(halt(&config, [&run.session]), vec!["gate-test".to_string()]);
-        assert_eq!(run.result.join().expect("join"), Ok("halted".to_string()));
-        std::thread::sleep(Duration::from_millis(200));
+        // Nothing waits, so the turn ends on its own and the step never ran.
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert!(no_card(&run.events));
         assert!(!desk_ran("type halt me"));
-        assert_eq!(client.calls(), 1);
         assert_eq!(
-            run.events.lock().expect("events").last(),
-            Some(&UiEvent::Done {
-                stop: "halted".into()
-            })
+            client.tool_output().as_deref(),
+            Some(
+                "Tool `type` was not executed: it needs a person's yes, and nobody is \
+                 asked here. Do the work another way, or say what is left."
+            )
         );
-        assert!(config.join("desktop-halt.stamp").is_file());
-        // An idle chat is not counted as stopped.
+        // Halt still stamps the desktop; an idle chat is not counted as stopped.
         assert_eq!(halt(&config, [&run.session]), Vec::<String>::new());
+        assert!(config.join("desktop-halt.stamp").is_file());
     }
 
     #[cfg(desktop)]
@@ -4930,11 +4929,13 @@ mod tests {
         };
 
         let s1 = Arc::clone(&session);
-        let h1 = std::thread::spawn(move || s1.prompt("first", Vec::new(), route1, Box::new(|_| {})));
+        let h1 =
+            std::thread::spawn(move || s1.prompt("first", Vec::new(), route1, Box::new(|_| {})));
         started_rx.recv().expect("first turn active");
 
         let s2 = Arc::clone(&session);
-        let h2 = std::thread::spawn(move || s2.prompt("second", Vec::new(), route2, Box::new(|_| {})));
+        let h2 =
+            std::thread::spawn(move || s2.prompt("second", Vec::new(), route2, Box::new(|_| {})));
         // Wait until the second caller increments `in_flight` before releasing turn 1.
         std::thread::sleep(Duration::from_millis(80));
         let _ = release_tx.send(());
@@ -4945,7 +4946,10 @@ mod tests {
             "busy() remains true while queued turn 2 is still in flight"
         );
         assert_eq!(h2.join().unwrap(), Ok("end_turn".to_string()));
-        assert!(!session.busy(), "busy() clears once all queued turns finish");
+        assert!(
+            !session.busy(),
+            "busy() clears once all queued turns finish"
+        );
 
         let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
         let info = grokhub_agent::load_session(chat_id).expect("session loaded");
@@ -4953,7 +4957,10 @@ mod tests {
             .into_iter()
             .map(|(id, origin)| (id, (origin.model, origin.route)));
         for (_, (_m, label)) in routes {
-            assert_ne!(label, "xai/seeded", "stale budget record must not be attributed to new turns");
+            assert_ne!(
+                label, "xai/seeded",
+                "stale budget record must not be attributed to new turns"
+            );
         }
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&config);

@@ -195,7 +195,7 @@ export function Code({
   /** The session in the agent window, and the folder it works in. */
   const [session, setSession] = useState<string>();
   const [folder, setFolder] = useState("");
-  /** The session started here, so it has a lead and its plan can be edited. */
+  /** The session started here, so it has a lead: the Tasks panel follows it live. */
   const [lead, setLead] = useState(false);
   const [left, setLeft] = useState<CodeLeftOff | null>(null);
   const [busy, setBusy] = useState(false);
@@ -470,7 +470,6 @@ export function Code({
         </header>
         <Chat
           embedded
-          lead={lead}
           active={shown}
           prefill={prefill}
           open={open}

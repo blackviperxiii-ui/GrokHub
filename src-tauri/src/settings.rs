@@ -11,24 +11,23 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "shell.json";
 
 /// How chat handles tools that change things, as the cabin's permission mode.
+/// No value asks: nothing waits on a person, and a hard step runs on its rail
+/// or is refused.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Approvals {
-    /// A short judge call approves routine steps and asks about the rest.
+    /// Runs soft steps; a judge reviews them on an unattended run.
     Auto,
-    /// Writes and commands run without a card. Hard-class steps still ask.
-    Always,
-    /// Every write and command waits for Allow or Deny. A value this build
-    /// does not know reads as Ask, the safe default (serde wants it last).
+    /// Writes and commands run. A value this build does not know, such as
+    /// the old "ask", reads as Always (serde wants it last).
     #[default]
     #[serde(other)]
-    Ask,
+    Always,
 }
 
 impl Approvals {
     pub fn mode(self) -> grokhub_agent::PermMode {
         match self {
-            Self::Ask => grokhub_agent::PermMode::Ask,
             Self::Auto => grokhub_agent::PermMode::Auto,
             Self::Always => grokhub_agent::PermMode::Always,
         }
@@ -371,7 +370,7 @@ impl Default for ShellSettings {
         Self {
             close_to_tray: true,
             workspace: String::new(),
-            approvals: Approvals::Ask,
+            approvals: Approvals::Always,
             always_collapse_thoughts: false,
             show_thinking: false,
             desktop_control: false,
@@ -543,7 +542,7 @@ mod tests {
             ShellSettings {
                 close_to_tray: true,
                 workspace: String::new(),
-                approvals: Approvals::Ask,
+                approvals: Approvals::Always,
                 always_collapse_thoughts: false,
                 show_thinking: false,
                 desktop_control: false,
@@ -729,7 +728,7 @@ mod tests {
             ShellSettings {
                 close_to_tray: false,
                 workspace: String::new(),
-                approvals: Approvals::Ask,
+                approvals: Approvals::Always,
                 always_collapse_thoughts: false,
                 show_thinking: false,
                 desktop_control: false,
@@ -822,14 +821,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC-3: no saved value asks. The old "ask" (and any unknown value)
+    /// loads cleanly as Always, and the Code tab runs `cargo test` on it.
     #[test]
-    fn an_unknown_approvals_value_reads_as_ask() {
+    fn an_old_ask_or_unknown_approvals_value_reads_as_always() {
         let dir = temp_dir("approvals");
         std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(ShellSettings::default().approvals, Approvals::Always);
+        std::fs::write(path(&dir), r#"{"closeToTray":false,"approvals":"ask"}"#).expect("write");
+        let loaded = load(&dir);
+        assert_eq!(loaded.approvals, Approvals::Always);
+        assert!(!loaded.close_to_tray);
+        assert_eq!(loaded.approvals.mode(), grokhub_agent::PermMode::Always);
         std::fs::write(path(&dir), r#"{"model":"grok-5","approvals":"yolo"}"#).expect("write");
-        assert_eq!(load(&dir).approvals, Approvals::Ask);
+        assert_eq!(load(&dir).approvals, Approvals::Always);
         std::fs::write(path(&dir), r#"{"approvals":"auto"}"#).expect("write");
         assert_eq!(load(&dir).approvals, Approvals::Auto);
+        // The Code tab's gate on the loaded setting: the agent crate's
+        // `a_code_tab_first_turn_runs_cargo_test` runs `cargo test` on it.
+        assert_eq!(
+            crate::agent::shell_gate(
+                loaded.approvals.mode(),
+                false,
+                crate::agent::SessionMode::Chat
+            ),
+            grokhub_agent::Gate {
+                mode: grokhub_agent::PermMode::Always,
+                readonly_session: false,
+                attended: true,
+                desktop: false,
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -342,7 +342,8 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
                 grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
         }
         if let Some(ref msg_id) = line.id {
-            if let Some(list) = reactions.remove(msg_id) {
+            if let Some(mut list) = reactions.remove(msg_id) {
+                list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
                 line.reactions = list;
             }
             if line.reply_to.is_none() {
@@ -364,7 +365,8 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
 /// Adds or updates the reaction entry, or removes it when toggled again;
 /// assistant messages carry producing `model` and `route` when known, and the
 /// learner's task type and arm when it saw the turn. Every entry carries the
-/// emoji's rating. Nothing here leaves the machine.
+/// emoji's rating, and the message's vote nudges the router's score for that
+/// arm. Nothing here leaves the machine.
 pub fn toggle_reaction(
     config_dir: &Path,
     id: &str,
@@ -372,37 +374,86 @@ pub fn toggle_reaction(
     emoji: &str,
 ) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
     let id = shell_id(id)?;
+    if emoji == grokhub_core::chat_meta::REPLY_SIGNAL {
+        return Err(NOT_A_REACTION.into());
+    }
     let _config = ConfigGuard::set(config_dir);
     let info = grokhub_agent::load_session(id)?;
-    let existing = grokhub_agent::active_reactions(&info);
-    let already = existing
+    let already = grokhub_agent::active_reactions(&info)
         .get(message_id)
         .is_some_and(|list| list.iter().any(|entry| entry.emoji == emoji));
-    let origin = grokhub_agent::turn_routes(&info).remove(message_id);
+    let rating = grokhub_core::chat_meta::sentiment_of(emoji).1;
+    let entry = signal_entry(&info, message_id, emoji, rating);
+    let updated = grokhub_agent::route::reactions::record(config_dir, &info, entry, already)?;
+    let mut list = grokhub_agent::active_reactions(&updated)
+        .remove(message_id)
+        .unwrap_or_default();
+    list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+    Ok(list)
+}
+
+const NOT_A_REACTION: &str = "That isn't a reaction.";
+
+/// A quoted reply to an answer: its words' praise or correction is that
+/// answer's vote at half an emoji's weight. Other replies, and a chat with
+/// no file yet, record nothing. Nothing here leaves the machine.
+pub fn note_quoted_reply(
+    config_dir: &Path,
+    id: &str,
+    reply: &grokhub_core::chat_meta::ReplyRef,
+    words: &str,
+) {
+    if reply.role != "assistant" {
+        return;
+    }
+    let Some((_, rating)) = grokhub_core::chat_meta::reply_sentiment(words) else {
+        return;
+    };
+    let Ok(id) = shell_id(id) else {
+        return;
+    };
+    let _config = ConfigGuard::set(config_dir);
+    let Ok(info) = grokhub_agent::load_session(id) else {
+        return;
+    };
+    let entry = signal_entry(
+        &info,
+        &reply.id,
+        grokhub_core::chat_meta::REPLY_SIGNAL,
+        rating,
+    );
+    let _ = grokhub_agent::route::reactions::record(config_dir, &info, entry, false);
+}
+
+/// A signal on `message_id` now: the producing model, route, task type and
+/// arm when its turn saved them, else the chat's model for an answer.
+fn signal_entry(
+    info: &grokhub_agent::SessionInfo,
+    message_id: &str,
+    emoji: &str,
+    rating: i8,
+) -> grokhub_core::chat_meta::ReactionEntry {
+    let origin = grokhub_agent::turn_routes(info).remove(message_id);
     let model = match &origin {
         Some(o) => Some(o.model.clone()),
         None => {
-            let is_assistant = lines(&info)
+            let is_assistant = lines(info)
                 .into_iter()
                 .any(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant);
             (is_assistant && !info.model.is_empty()).then(|| info.model.clone())
         }
     };
-    let entry = grokhub_core::chat_meta::ReactionEntry {
+    grokhub_core::chat_meta::ReactionEntry {
         message_id: message_id.to_string(),
         emoji: emoji.to_string(),
         ts_ms: grokhub_core::now_ms(),
         model,
         route: origin.as_ref().map(|o| o.route.clone()),
-        rating: Some(grokhub_core::chat_meta::sentiment_of(emoji).1),
+        rating: Some(rating),
         kind: origin.as_ref().and_then(|o| o.kind.clone()),
         arm: origin.and_then(|o| o.arm),
-    };
-    grokhub_agent::append_reaction(id, &entry, already)?;
-    let updated = grokhub_agent::load_session(id)?;
-    Ok(grokhub_agent::active_reactions(&updated)
-        .remove(message_id)
-        .unwrap_or_default())
+        burst: None,
+    }
 }
 
 /// Renames a saved chat. A chat with no file yet can't be renamed.

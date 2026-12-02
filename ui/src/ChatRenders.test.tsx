@@ -28,7 +28,7 @@ vi.mock("./api", async () => {
     seen.sentTo.push(conversationId);
     return new Promise<string>(() => {});
   },
-  getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "ask" } as Settings),
+  getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "always" } as Settings),
   closeChat: () => Promise.resolve(),
   onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
     seen.subscriptions += 1;

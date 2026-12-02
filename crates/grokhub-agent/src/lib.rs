@@ -158,7 +158,9 @@ pub use events::{Engine, EngineParts, EpisodeSeed, NativeEngine, StampHalt};
 pub use file_checkpoint::{
     before_write, begin_step, format_steps, list_steps, restore_step, StepInfo, MAX_BYTES, MAX_RUNS,
 };
-pub use gate::{ClosedPermits, Gate, PermAnswer, PermMode, PermitInbox, PermitNote, PermitWait};
+pub use gate::{
+    ClosedPermits, Gate, NoCards, PermAnswer, PermMode, PermitInbox, PermitNote, PermitWait,
+};
 pub use harness::{
     AccessMode, ComputerUseBackend, GateOutcome, HardClass, APPROVAL_GATE_VIOLATION,
 };

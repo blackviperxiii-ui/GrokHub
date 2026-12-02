@@ -16,8 +16,6 @@ export function itemText(item: Item): string {
       return item.text;
     case "tool":
       return `${item.title}\n${item.detail}`;
-    case "permission":
-      return `${item.title}\n${item.action}`;
     case "panel":
       return item.dismissed ? "" : panelText(item.id, item.spec);
     case "mcpApp":

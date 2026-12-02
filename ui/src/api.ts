@@ -10,7 +10,7 @@ import {
 } from "./transport";
 
 /** How chat handles tools that change things (the cabin's permission mode). */
-export type Approvals = "ask" | "auto" | "always";
+export type Approvals = "auto" | "always";
 
 export interface SignedIn {
   name: string | null;
@@ -213,7 +213,7 @@ export type ChatEvent =
   | {
       kind: "elicit";
       id: string;
-      /** "Plan" for a plan to approve, "Question" for the agent's question, or the connector. */
+      /** "Question" for the agent's question, or the connector. */
       server: string;
       message: string;
       mode: "form" | "url";
@@ -259,9 +259,11 @@ export type ChatEvent =
       undo: string[];
       steps: { title: string; failed: boolean }[];
     }
-  /** Model badge under an on-device reply (Order 0.104): display name, optional
-   * under-bar marker, optional non-routing warning. Before Done; never saved. */
-  | { kind: "modelLine"; text: string; underBar?: boolean; warning?: string }
+  /** Model badge under a reply (Order 0.104): display name, optional
+   * under-bar marker, optional non-routing warning. `model` is the id that
+   * answered; the chat shows the badge on the first reply and when it changes.
+   * Before Done; never saved. */
+  | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
   /** The evidence receipt for the turn that just ended. */
   | {
       kind: "evidence";
@@ -546,7 +548,7 @@ export function answerHeavySkillConfirm(
 }
 
 /** What a message typed during a reply is for (src-tauri/src/turns.rs). */
-export type RunningRoute = "side" | "steer" | "queue" | "stop";
+export type RunningRoute = "side" | "steer" | "stop";
 
 export interface TurnRead {
   route: RunningRoute;
@@ -845,14 +847,6 @@ export function answerElicit(
   });
 }
 
-export function answerPermission(
-  conversationId: string,
-  callId: string,
-  answer: Answer,
-): Promise<void> {
-  return invoke<void>("answer_permission", { conversationId, callId, answer });
-}
-
 /** Helper questions this chat still waits on, for when it opens. */
 export function helperQuestions(conversationId: string): Promise<ChatEvent[]> {
   if (!inShell()) return Promise.resolve([]);
@@ -889,8 +883,8 @@ export function cancelChat(conversationId: string): Promise<void> {
   return invoke<void>("cancel_chat", { conversationId });
 }
 
-/** Steer now: queued words join the running reply at its next step. False
- * when that chat has no reply running, so the words stay queued. */
+/** Words typed during a reply join it at its next step. False when that
+ * chat has no reply running (or the line is a research command). */
 export function steerChat(
   conversationId: string,
   text: string,
@@ -1500,8 +1494,8 @@ export type SlashEffect =
   /** A destructive command waits for a yes: run `yes` when the person agrees. */
   | { kind: "confirm"; prompt: string; yes: string }
   | { kind: "deleted"; id: string; title: string }
-  /** `/queue`: held until the live reply ends, or sent at once. */
-  | { kind: "queue"; text: string }
+  /** `/deep-research <topic>`: the line goes to the agent as a turn of its own. */
+  | { kind: "turn"; text: string }
   /** `/palette`. */
   | { kind: "palette" }
   /** `/view-plan`: the latest plan from Plan mode. */

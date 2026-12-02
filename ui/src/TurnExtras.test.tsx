@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatEvent } from "./api";
+import css from "./styles.css?raw";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
@@ -73,6 +74,49 @@ describe("ModelLine", () => {
     expect(
       container.querySelector('[data-role="model-badge"]')?.getAttribute("data-under-bar"),
     ).toBeNull();
+  });
+
+  it("keeps the badge markup and the rules that paint it exactly as they were", () => {
+    const { container } = render(<ModelLine text="Grok 4.7" />);
+    const wrap = container.querySelector(".model-badge-wrap");
+    expect(wrap).toHaveAttribute("data-role", "model-line");
+    const badge = wrap?.querySelector('[data-role="model-badge"]');
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.className).toBe("badge model-badge");
+
+    const body = (selector: string) => {
+      const start = css.indexOf(`\n${selector} {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      return css.slice(css.indexOf("{", start) + 1, css.indexOf("}", start)).trim();
+    };
+    expect(body(".badge")).toBe(
+      [
+        "font-size: var(--font-caption);",
+        "border: 1px solid var(--border);",
+        "border-radius: 999px;",
+        "padding: 0 8px;",
+      ].join("\n  "),
+    );
+    expect(body(".badge.model-badge")).toBe(
+      [
+        "font-size: var(--font-badge);",
+        "color: var(--muted);",
+        "border-color: var(--border);",
+        "max-width: 100%;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+      ].join("\n  "),
+    );
+    expect(body(".model-badge-wrap")).toBe(
+      [
+        "display: flex;",
+        "flex-wrap: wrap;",
+        "align-items: center;",
+        "gap: 8px;",
+        "margin: 2px 0 8px;",
+      ].join("\n  "),
+    );
   });
 
   it("keeps non-routing warnings beside the badge", () => {

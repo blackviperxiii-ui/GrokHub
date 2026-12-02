@@ -1,21 +1,17 @@
-// Settings → Defaults: the one place the permission setting changes (plus
-// Stop asking me on a permission card).
+// Settings → Defaults: the one place the permission setting changes. No
+// value asks: nothing waits for a person's OK.
 import type { Approvals } from "./api";
 
 /** The setting's name in Settings → Defaults. */
 export const APPROVALS_LABEL = "When the AI wants to change things";
 
 export const APPROVALS: Record<Approvals, { label: string; note: string }> = {
-  ask: {
-    label: "Ask me first",
-    note: "It asks before it changes a file or runs a command.",
-  },
   auto: {
-    label: "Only ask for risky things",
-    note: "A quick check approves routine steps and asks you about the rest.",
+    label: "Skip risky steps",
+    note: "A quick check runs routine steps and refuses risky ones. Nothing waits for you.",
   },
   always: {
-    label: "Don't ask",
-    note: "Files change and commands run without asking. Deleting, sending, paying and passwords still ask.",
+    label: "Run everything",
+    note: "Files change and commands run without asking. The rails still hold: spend caps, refusals, Undo and backups.",
   },
 };

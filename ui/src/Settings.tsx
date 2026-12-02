@@ -68,7 +68,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 
 export const DESKTOP_NOTE =
-  `${PRODUCT_NAME} can see your screen, click and type. Deleting, sending, paying and credentials always wait for your OK.`;
+  `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
 
 export const GENERAL_EMPTY =
   "Nothing here on this device. The work folder and approvals are in Defaults.";
