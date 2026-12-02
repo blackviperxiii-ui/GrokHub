@@ -265,6 +265,8 @@ impl NativeEngine {
             background,
             anchor: anchor.as_deref(),
         };
+        // "keep going" after a stall: the earlier real ask this turn picks back up.
+        let go_on = crate::brain::carried_ask(&input);
         let mut ask = |t: &str| -> Result<String, String> {
             let call = crate::route::ModelCall::xai(
                 &self.model,
@@ -328,6 +330,7 @@ impl NativeEngine {
                 mood: &brief.mood,
                 background,
                 hour: None,
+                carried: go_on,
             },
         );
         // An unclear ask (no rule, no sure local sort, no model) is only a
