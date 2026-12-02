@@ -415,6 +415,7 @@ export class VoiceSession {
         this.go("spoke");
         // Listen over the reply so they can talk over it.
         await api.voiceLiveListen(true).catch((e) => this.note(e));
+        if (this.player !== holder) return;
       }
       const playing = this.deps.play(spoken, this.deps.talk);
       this.player = playing;
@@ -458,11 +459,21 @@ export async function openBrowserMic(take: (samples: Float32Array, rate: number)
     throw new Error(CANT_RECORD, { cause: err });
   }
   const ctx = new Ctx();
-  const source = ctx.createMediaStreamSource(stream);
-  const untap = await tap(ctx, source, (c) => take(c, ctx.sampleRate));
+  let source: MediaStreamAudioSourceNode | null = null;
+  let untap: () => void;
+  try {
+    source = ctx.createMediaStreamSource(stream);
+    untap = await tap(ctx, source, (c) => take(c, ctx.sampleRate));
+  } catch (err) {
+    source?.disconnect();
+    for (const track of stream.getTracks()) track.stop();
+    void ctx.close();
+    throw err;
+  }
+  const activeSource = source;
   return () => {
     untap();
-    source.disconnect();
+    activeSource.disconnect();
     for (const track of stream.getTracks()) track.stop();
     void ctx.close();
   };

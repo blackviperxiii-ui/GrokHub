@@ -93,14 +93,23 @@ async function openWarm(): Promise<Warm> {
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
   const ctx = new Ctx();
-  const source = ctx.createMediaStreamSource(stream);
-  const w: Warm = { stream, ctx, stop: () => {}, ring: [], taking: null };
-  const untap = await tap(ctx, source, (c) => onChunk(w, c));
-  w.stop = () => {
-    untap();
-    source.disconnect();
-  };
-  return w;
+  let source: MediaStreamAudioSourceNode | null = null;
+  try {
+    source = ctx.createMediaStreamSource(stream);
+    const w: Warm = { stream, ctx, stop: () => {}, ring: [], taking: null };
+    const untap = await tap(ctx, source, (c) => onChunk(w, c));
+    const activeSource = source;
+    w.stop = () => {
+      untap();
+      activeSource.disconnect();
+    };
+    return w;
+  } catch (err) {
+    source?.disconnect();
+    for (const track of stream.getTracks()) track.stop();
+    void ctx.close();
+    throw err;
+  }
 }
 
 /** Close the mic now (idle long enough, or the chat went away). */
