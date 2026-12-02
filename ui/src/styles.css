@@ -2505,9 +2505,13 @@ button.md-copy {
   padding: 12px 16px;
   border-radius: var(--radius-md);
   border: 1.5px solid var(--red);
+  box-shadow: var(--elev-1);
   resize: none;
   font-size: var(--font-prose);
   line-height: var(--lh-prose);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
 }
 
 .composer textarea:hover:not(:disabled):not(:focus) {
@@ -2516,7 +2520,7 @@ button.md-copy {
 
 .composer textarea:focus-visible {
   border-color: var(--red-hover);
-  box-shadow: var(--red-glow);
+  box-shadow: var(--elev-2), var(--red-glow);
 }
 
 /* Composer glow (Settings → Behavior): soft red light behind the box while a
@@ -6262,10 +6266,17 @@ button.primary:not(.quick-chip) {
   gap: 4px;
   max-width: min(80%, 70ch);
   padding: 4px 12px;
-  border-left: 2px solid var(--line);
+  border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
   color: var(--muted);
   font-size: var(--font-body);
   line-height: var(--lh-body);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+
+.thought:hover {
+  border-left-color: var(--muted);
 }
 
 .thought.minimized {
@@ -8357,6 +8368,7 @@ button.primary:not(.quick-chip) {
 .code-session-more {
   flex: none;
   opacity: 0;
+  transition: opacity var(--t-fast) var(--ease-out);
 }
 
 .code-session-row:hover .code-session-more,
@@ -8365,15 +8377,22 @@ button.primary:not(.quick-chip) {
   opacity: 1;
 }
 
+@media (hover: none) {
+  .code-session-more {
+    opacity: 1;
+  }
+}
+
 .code-project-list {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  margin: -2px;
+  padding: 2px;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* Code tab: changed files on the left, the open diff on the right. */
@@ -8503,6 +8522,7 @@ button.primary:not(.quick-chip) {
   margin: 0;
   padding: 8px;
   overflow: auto;
+  overscroll-behavior: contain;
   max-height: 70vh;
   font-family: ui-monospace, monospace;
   font-size: var(--font-caption);
@@ -8556,6 +8576,10 @@ button.primary:not(.quick-chip) {
   width: 100%;
   text-align: start;
   padding: 8px 12px;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
 }
 
 .code-skill .card-title {
@@ -8566,6 +8590,7 @@ button.primary:not(.quick-chip) {
 .code-skill[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* Tests: the command, a confirm card, and a log pane (not a terminal). */
@@ -11069,6 +11094,10 @@ fieldset.channel label {
 
 .msg-block .bubble {
   max-width: 100%;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out),
+    outline-color var(--t-base) var(--ease-out);
 }
 
 .msg-row {
@@ -11093,8 +11122,11 @@ fieldset.channel label {
   border: 1px solid var(--border);
   box-shadow: var(--elev-1);
   opacity: 0;
+  transform: translateY(2px);
   pointer-events: none;
-  transition: opacity var(--t-fast) var(--ease-out);
+  transition:
+    opacity var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
   flex: none;
 }
 
@@ -11103,14 +11135,26 @@ fieldset.channel label {
 .msg-block.actions-open .msg-actions,
 .msg-actions.picker-open {
   opacity: 1;
+  transform: translateY(0);
   pointer-events: auto;
 }
 
 @media (hover: none) {
   .msg-actions {
     opacity: 1;
+    transform: none;
     pointer-events: auto;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-actions {
+    transform: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .msg-actions {
+  transform: none;
 }
 
 .msg-action-btn,
@@ -11143,25 +11187,29 @@ fieldset.channel label {
 }
 
 .emoji-picker-popover {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-8);
+  --bw: 1px;
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
   z-index: 30;
   width: 240px;
-  padding: var(--space-8);
-  border-radius: var(--radius-md);
+  padding: var(--pad);
+  border-radius: var(--r-outer);
   background: var(--panel);
-  border: 1px solid var(--border);
+  border: var(--bw) solid var(--border);
   box-shadow: var(--elev-2, var(--elev-1));
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .emoji-picker-search {
   width: 100%;
   padding: var(--space-4) var(--space-8);
-  border-radius: var(--radius-sm);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
@@ -11181,7 +11229,7 @@ fieldset.channel label {
   background: transparent;
   cursor: pointer;
   padding: var(--space-4);
-  border-radius: var(--radius-sm);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
   font-size: var(--font-prose);
   line-height: 1;
 }
@@ -11211,13 +11259,28 @@ fieldset.channel label {
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--panel);
+  box-shadow: var(--elev-1);
   color: var(--text);
   font-size: var(--font-caption);
   cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
 }
 
-.reaction-pill:hover {
+.reaction-pill[aria-pressed="true"] {
   border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .reaction-pill:hover {
+    border-color: var(--accent);
+    background: var(--hover);
+    box-shadow: var(--elev-2);
+  }
 }
 
 .reply-banner {
@@ -11227,10 +11290,12 @@ fieldset.channel label {
   gap: var(--space-8);
   padding: var(--space-4) var(--space-8);
   margin-bottom: var(--space-8);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
   background: var(--panel);
   font-size: var(--font-caption);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .reply-banner-body {
@@ -11272,7 +11337,7 @@ fieldset.channel label {
   gap: 1px;
   max-width: 100%;
   padding: var(--space-4) var(--space-8);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--panel) 85%, transparent);
@@ -11280,15 +11345,22 @@ fieldset.channel label {
   font-size: var(--font-caption);
   text-align: left;
   cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
 }
 
-.reply-quote:hover {
-  border-color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .reply-quote:hover {
+    border-color: var(--accent);
+    background: var(--hover);
+  }
 }
 
 .msg-jump-highlight .bubble {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+  box-shadow: var(--red-glow), var(--elev-2);
 }
 
 
