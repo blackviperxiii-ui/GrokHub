@@ -1210,10 +1210,37 @@ pub struct ReflectResult {
 
 /// Reflect over every saved chat, oldest first: each durable fact the user
 /// stated is written, a later line corrects an earlier one (forgetting the
-/// new line undoes it), and scratch chats are skipped. Run from a scratch
-/// chat (`chat_id`), it refuses. With the notes backend on, rule-matched
-/// facts also go into the note files, as before.
+/// new line undoes it), and scratch chats are skipped. The signed-in model
+/// reads the chats, else Local AI, else the rules. Run from a scratch chat
+/// (`chat_id`), it refuses. With the notes backend on, the facts also go into
+/// the note files, as before.
 pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult, String> {
+    reflect_with(config_dir, chat_id, || reflect_client(config_dir))
+}
+
+/// The model Reflect asks first: the signed-in one online, else Local AI when
+/// it runs. `None` leaves the chats to the rules.
+fn reflect_client(config_dir: &Path) -> Option<(grokhub_agent::XaiClient, &'static str)> {
+    if let Ok((client, _)) = crate::model_client() {
+        let client = crate::with_service_tier(client, config_dir);
+        return Some((client, grokhub_agent::DEFAULT_MODEL));
+    }
+    grokhub_agent::route::local::available().then(|| {
+        // No xAI bearer, so the router answers on the local route.
+        let idle = std::time::Duration::from_secs(120);
+        let client =
+            grokhub_agent::XaiClient::new(String::new(), grokhub_agent::AuthKind::ApiKey, idle);
+        (client, "Local AI")
+    })
+}
+
+/// [`reflect`] with the model to ask. `client` is only called when there is
+/// a chat to read.
+fn reflect_with(
+    config_dir: &Path,
+    chat_id: Option<&str>,
+    client: impl FnOnce() -> Option<(grokhub_agent::XaiClient, &'static str)>,
+) -> Result<ReflectResult, String> {
     if !grokhub_agent::memory_writes_enabled() {
         return Ok(ReflectResult {
             status: "Not learning from chats. Nothing new is saved.".into(),
@@ -1230,7 +1257,20 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
     }
     let sessions = crate::history::all_saved(config_dir);
     let store = open_store()?;
-    let pass = grokhub_agent::reflect_sessions(&store, &sessions, grokhub_core::now_ms())
+    let has_chats = sessions
+        .iter()
+        .any(|info| !grokhub_agent::scratch::is_scratch(&info.id));
+    let reader = if has_chats { client() } else { None };
+    let cancel = grokhub_agent::CancelToken::new();
+    let model = reader
+        .as_ref()
+        .map(|(client, label)| grokhub_agent::ReflectModel {
+            client,
+            cancel: &cancel,
+            model: grokhub_agent::DEFAULT_MODEL,
+            label,
+        });
+    let pass = grokhub_agent::reflect_sessions(&store, &sessions, grokhub_core::now_ms(), model)
         .map_err(|err| err.to_string())?;
     let mut diff = pass.diff();
     if !grokhub_agent::amr_enabled() {
@@ -2567,7 +2607,7 @@ mod tests {
     #[test]
     fn reflect_with_no_saved_chat_says_there_is_nothing_to_read() {
         let _d = dirs("reflect");
-        let done = reflect(&grokhub_agent::perm::config_dir(), None).unwrap();
+        let done = reflect_with(&grokhub_agent::perm::config_dir(), None, || None).unwrap();
         assert_eq!(done.status, "Reflect: no saved chats to read yet");
         assert!(done.diff.is_empty());
     }
@@ -2593,7 +2633,7 @@ mod tests {
     fn reflect_refuses_a_scratch_chat_and_skips_scratch_when_reading_every_chat() {
         let d = dirs("reflect-scratch");
         let dir = grokhub_agent::perm::config_dir();
-        let done = reflect(&dir, Some("shell-scratch-a-b")).unwrap();
+        let done = reflect_with(&dir, Some("shell-scratch-a-b"), || None).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
         // The notes backend (an app.json with no memory_backend) and a
@@ -2605,7 +2645,7 @@ mod tests {
         let mut saved = crate::settings::load(&dir);
         saved.last_chat = "shell-scratch-c-d".into();
         crate::settings::save(&dir, &saved).unwrap();
-        let done = reflect(&dir, None).unwrap();
+        let done = reflect_with(&dir, None, || None).unwrap();
         assert_eq!(done.status, "Reflect: checked 1 chat, added 1");
         let rows: Vec<String> = load(&d.workspace)
             .unwrap()

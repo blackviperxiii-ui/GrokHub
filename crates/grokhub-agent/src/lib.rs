@@ -202,7 +202,7 @@ pub use prompt::{
     system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
     PromptProfile, DYNAMIC_BOUNDARY,
 };
-pub use reflect_pass::{reflect_sessions, ReflectPass};
+pub use reflect_pass::{reflect_sessions, ReflectModel, ReflectPass};
 pub use repo_rules::{
     discover as discover_repo_rules, resolve_preferred_branch,
     task_prefix as repo_rules_task_prefix, RepoRulesBundle, RepoRulesInput, RepoSync, RuleFile,
