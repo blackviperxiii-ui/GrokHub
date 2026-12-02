@@ -500,7 +500,7 @@ export function Memory() {
   return (
     <PageShell className="memory" aria-label="Personal">
       <PageHead title="Personal">
-        What {PRODUCT_NAME} knows about you, and where it learned it. It all stays on this computer.
+        What {PRODUCT_NAME} learns about you — who you are, your interests, likes, dislikes, and preferences — and uses automatically to tailor how it helps you. Stays local on this computer.
       </PageHead>
       {inShell() && (
         <>
@@ -554,7 +554,7 @@ export function Memory() {
       <StatusLine note={note} className="note" />
       {notes.rows.length === 0 ? (
         <p className="empty">
-          Nothing learned yet. {PRODUCT_NAME} adds to this as you chat, or add something above.
+          Nothing learned yet. {PRODUCT_NAME} builds this profile automatically as you chat so it can adapt to you, or you can add a note above.
         </p>
       ) : (
         <>
