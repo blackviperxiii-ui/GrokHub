@@ -2840,6 +2840,7 @@ fn run_turn(
             let cancelled = input.cancel.is_cancelled();
             let halted = stop_for_halt(input);
             let mut did_for_nonstop = crate::stall::Did::Nothing;
+            let mut stall_blocked = None;
             if !refused {
                 let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
                 did_for_nonstop = did;
@@ -2848,8 +2849,7 @@ fn run_turn(
                 if let Some(crate::stall::RecoveryStep::Blocked(msg)) =
                     stall_tracker.note_call(&call.name, &call.arguments, did, &output)
                 {
-                    stop_with_note(history, on_event, msg);
-                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                    stall_blocked = Some(msg);
                 }
             }
             crate::post_check::note_ran(ran, call, &output);
@@ -2951,6 +2951,21 @@ fn run_turn(
                 push_refusal(history, input.conversation_id, call, output);
             } else {
                 push_output(history, input.conversation_id, call, output);
+            }
+            if let Some(msg) = stall_blocked {
+                if !cancelled && !halted {
+                    call_i += 1;
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        &msg,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    stop_with_note(history, on_event, msg);
+                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                }
             }
             if let Some(ns_reason) = nonstop_stop {
                 if !cancelled && !halted {
@@ -8307,13 +8322,14 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let cap_client = AlwaysTool {
             calls: AtomicUsize::new(0),
         };
+        let cap_cid = format!("loop-guards-{}", std::process::id());
         let input = LoopIn {
             client: &cap_client,
             workspace: &dir,
             model: "grok-4.7",
             effort: None,
             system: "",
-            conversation_id: "c",
+            conversation_id: &cap_cid,
             max_turns: 2,
             usage_base: Usage::default(),
             cancel: &CancelToken::new(),
