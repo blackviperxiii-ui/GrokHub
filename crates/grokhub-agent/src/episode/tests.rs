@@ -517,12 +517,32 @@ impl Rig {
         })
     }
 
+    /// A fresh episode outside the router's holdout, so its steps ride the
+    /// effort ladder whatever number the shared id counter is on.
     fn episode(&self, goal: &str) -> Episode {
-        Episode::begin(&new_episode_id(T0), CHAT, goal, T0, &[])
+        let id = loop {
+            let id = new_episode_id(T0);
+            if !crate::route::guard::in_holdout(&id) {
+                break id;
+            }
+        };
+        Episode::begin(&id, CHAT, goal, T0, &[])
     }
 
     fn spans(&self) -> Vec<crate::harness::Span> {
         read_spans(&self.dir, CHAT).unwrap()
+    }
+}
+
+/// The id counter is process-wide, so which number a rig draws depends on
+/// test order; one in ten lands in the router's holdout and runs every step
+/// at its fixed effort. The rig must never hand one out.
+#[test]
+fn the_rig_never_hands_out_a_holdout_episode() {
+    let r = rig("no-holdout", clicks_then_done(0));
+    for _ in 0..64 {
+        let ep = r.episode("Go");
+        assert!(!crate::route::guard::in_holdout(&ep.id), "{}", ep.id);
     }
 }
 
