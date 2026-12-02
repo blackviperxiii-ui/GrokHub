@@ -283,6 +283,7 @@ mod tests {
 
     #[test]
     fn a_file_reads_through_only_with_room() {
+        CANCELLED.store(false, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("gh-prewarm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tmp");
         let file = dir.join("m.gguf");
