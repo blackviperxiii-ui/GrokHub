@@ -41,6 +41,8 @@ impl Drop for ForceGuard {
 /// Canvas item 8: read, grep, glob, edit, shell, tests, repo_map.
 /// `list_dir` stays with the read/find set; `get_command_or_subagent_output`
 /// covers reading test command output; edit is `write` + `search_replace`.
+/// `todo_write` is offered so a local Code turn can run the checklist the
+/// lean prompt asks for.
 pub const CODING_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -51,6 +53,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "write",
     "search_replace",
     "run_terminal_command",
+    "todo_write",
 ];
 
 /// How many of [`CODING_TOOLS`] are registered today.
@@ -294,9 +297,10 @@ mod tests {
                 "write",
                 "search_replace",
                 "run_terminal_command",
+                "todo_write",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 9);
+        assert_eq!(CODING_TOOLS_LIVE, 10);
         assert!(CODING_TOOLS.contains(&"repo_map"));
     }
 
@@ -396,7 +400,7 @@ mod tests {
         }
         assert!(!set.allows("web_search"));
         assert!(!set.allows("image_generate"));
-        assert!(!set.allows("todo_write"));
+        assert!(set.allows("todo_write"));
         assert!(!set.allows("skill"));
         assert!(!set.allows("tool_search"));
         assert!(!set.allows("search_tool"));
@@ -498,6 +502,7 @@ mod tests {
                 "write",
                 "search_replace",
                 "run_terminal_command",
+                "todo_write",
             ]
         );
         assert_eq!(names.len(), CODING_TOOLS_LIVE);
