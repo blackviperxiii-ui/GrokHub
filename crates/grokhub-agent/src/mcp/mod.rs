@@ -1246,13 +1246,27 @@ pub fn save_key(name: &str, key: &str) -> Result<String, String> {
 
 /// MCP schemas for the native engine. `native` is how many desktop tools
 /// it registers beside them; past [`DEFER_AFTER`] in all, MCP tools hide
-/// behind `search_tool` and `use_tool`.
-pub(crate) fn schema_tools(native: usize) -> Vec<Value> {
+/// behind `search_tool` and `use_tool`, except the `loaded` ones (the named
+/// or card connector's tools this chat preloaded), which keep full schemas.
+pub(crate) fn schema_tools(native: usize, loaded: &[String]) -> Vec<Value> {
     let tools = model_tools();
     if tools.len() + native > DEFER_AFTER {
-        return vec![search_schema(), use_schema()];
+        let mut out = discovery_schemas().to_vec();
+        out.extend(
+            tools
+                .iter()
+                .filter(|tool| loaded.contains(&tool.qualified))
+                .map(one_schema),
+        );
+        return out;
     }
     tools.iter().map(one_schema).collect()
+}
+
+/// `search_tool` and `use_tool`: how the model reaches an MCP tool it was
+/// not offered in full.
+pub(crate) fn discovery_schemas() -> [Value; 2] {
+    [search_schema(), use_schema()]
 }
 
 /// The MCP schemas each chat was offered, so a server that connects mid-turn
@@ -1300,14 +1314,14 @@ pub(crate) fn refresh_open_chats() {
 #[cfg(test)]
 pub(crate) fn chat_schema_tools(session: &str, native: usize) -> Vec<Value> {
     if session.is_empty() {
-        return schema_tools(native);
+        return schema_tools(native, &[]);
     }
     if let Some(chat) = frozen_chats().get(session) {
         if !chat.refresh {
             return chat.schemas.clone();
         }
     }
-    let now = schema_tools(native);
+    let now = schema_tools(native, &[]);
     let mut chats = frozen_chats();
     let chat = chats.get_or_insert_with(session, || Frozen {
         schemas: Vec::new(),
@@ -2620,7 +2634,7 @@ mod tests {
             ("wiki", "ask", "ask a question", true),
             ("wiki", "read", "read a page", true),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2634,7 +2648,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(text.contains("\"includeTools\""), "{text}");
         assert!(text.contains("read"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2668,7 +2682,7 @@ mod tests {
             ("box", "search", "find things", true),
             ("box", "create", "make things", false),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2681,7 +2695,7 @@ mod tests {
         );
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(!text.contains("disabledTools"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -3295,7 +3309,7 @@ mod tests {
     #[test]
     fn titles_hints_and_icons_reach_the_model_and_the_tool_list() {
         let _tools = super::install_test_listing("box", &rich_listing());
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let described: Vec<(&str, &str)> = schemas
             .iter()
             .map(|tool| {
@@ -3381,7 +3395,7 @@ mod tests {
                 ]
             }),
         );
-        let names: Vec<String> = schema_tools(0)
+        let names: Vec<String> = schema_tools(0, &[])
             .into_iter()
             .filter_map(|tool| tool.get("name")?.as_str().map(str::to_string))
             .collect();
@@ -3553,7 +3567,7 @@ mod tests {
             ),
             Decision::Run
         );
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let hint = schemas
             .iter()
             .find(|tool| tool["name"] == "box__peek")
@@ -3583,7 +3597,7 @@ mod tests {
             .collect();
         {
             let _guard = install_test_tools(&leaked);
-            let schemas = schema_tools(0);
+            let schemas = schema_tools(0, &[]);
             assert!(schemas.iter().any(|tool| tool["name"] == "box__t0"));
             assert!(schemas
                 .iter()
@@ -3597,11 +3611,14 @@ mod tests {
         let extra = "t40".to_string();
         more.push(("box", extra.as_str(), "widget beta", false));
         let _guard = install_test_tools(&more);
-        let schemas = schema_tools(0);
-        assert_eq!(schemas.len(), 2);
-        assert!(schemas.iter().any(|tool| tool["name"] == "search_tool"));
-        assert!(schemas.iter().any(|tool| tool["name"] == "use_tool"));
-        assert!(schemas.iter().all(|tool| tool["name"] != "box__t0"));
+        let schemas = schema_tools(0, &[]);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool"]);
+        // The chat's preloaded connector tools keep full schemas past the switch.
+        let loaded = ["box__t40".to_string(), "box__t0".to_string()];
+        let schemas = schema_tools(0, &loaded);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool", "box__t0", "box__t40"]);
         let found = search_output(&json!({"query": "beta"}));
         assert!(found.text.contains("box__t40"));
         let ws = Path::new(".");
@@ -4271,7 +4288,7 @@ mod tests {
         std::fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
         invalidate();
         let names = || -> Vec<String> {
-            schema_tools(0)
+            schema_tools(0, &[])
                 .into_iter()
                 .filter_map(|tool| tool["name"].as_str().map(str::to_string))
                 .collect()

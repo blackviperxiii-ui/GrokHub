@@ -477,7 +477,8 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
     } else {
         0
     };
-    tools.extend(crate::mcp::schema_tools(native));
+    let loaded = loaded_names(&current_session().unwrap_or_default());
+    tools.extend(crate::mcp::schema_tools(native, &loaded));
     tools
 }
 
@@ -1545,6 +1546,155 @@ mod tests {
         assert!(offered.contains(&"notion__search"), "{offered:?}");
         assert!(!offered.contains(&"notion__update_page"), "{offered:?}");
         assert!(!offered.contains(&"jira__get_issue"), "{offered:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const NOTION_TOOLS: [&str; 10] = [
+        "notion-search",
+        "notion-fetch",
+        "notion-create-pages",
+        "notion-update-page",
+        "notion-query-data-sources",
+        "notion-get-comments",
+        "notion-create-comment",
+        "notion-move-pages",
+        "notion-duplicate-page",
+        "notion-get-users",
+    ];
+
+    /// `notion` tools plus `bulk` filler up to `total` MCP tools.
+    fn mcp_rows(total: usize) -> Vec<(&'static str, String)> {
+        let mut rows: Vec<(&'static str, String)> = NOTION_TOOLS
+            .iter()
+            .take(total)
+            .map(|t| ("notion", t.to_string()))
+            .collect();
+        for n in rows.len()..total {
+            rows.push(("bulk", format!("t{n:02}")));
+        }
+        rows
+    }
+
+    /// The list one deferred-off turn sends, built the way `run_turn` builds it:
+    /// intent preload, the full schema list, then the 40-tool ranker.
+    fn offered_with_deferred_off(sid: &str, ask: &str) -> Vec<String> {
+        let gate = chat(false, false);
+        begin_turn(sid);
+        ensure_intent_tools(sid, ask, None, gate.readonly_session);
+        let raw = schemas_for_settings(&gate, OFF);
+        let offered = if raw.len() > super::super::rank::TOOL_CAP {
+            let connected = crate::mcp::connected_service_names();
+            let intent = crate::route::read_intent(
+                ask,
+                &crate::route::IntentCtx {
+                    connected_services: &connected,
+                    board_connector: None,
+                },
+            );
+            super::super::rank::rank_and_cap(
+                raw,
+                &super::super::rank::RankCtx {
+                    intent_connector: intent.named_connector(),
+                    ..Default::default()
+                },
+            )
+            .kept
+        } else {
+            raw
+        };
+        names(&offered).into_iter().map(str::to_string).collect()
+    }
+
+    fn with_mcp_tools<T>(total: usize, run: impl FnOnce() -> T) -> T {
+        let rows = mcp_rows(total);
+        let leaked: Vec<(&str, &str, &str, bool)> = rows
+            .iter()
+            .map(|(server, tool)| (*server, tool.as_str(), "An MCP tool", true))
+            .collect();
+        let _mcp = crate::mcp::install_test_tools(&leaked);
+        run()
+    }
+
+    #[test]
+    fn deferred_off_named_connector_tools_survive_mcp_deferral() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac1");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(60, || {
+            offered_with_deferred_off(
+                "conv-0-1291-ac1",
+                "use the notion connection to get my card",
+            )
+        });
+        assert!(
+            offered.len() <= 40,
+            "{} offered: {offered:?}",
+            offered.len()
+        );
+        for tool in NOTION_TOOLS {
+            let name = format!("notion__{tool}");
+            assert!(offered.contains(&name), "{name} missing: {offered:?}");
+        }
+        assert!(offered.iter().any(|n| n == "search_tool"), "{offered:?}");
+        assert!(offered.iter().any(|n| n == "use_tool"), "{offered:?}");
+        assert!(
+            !offered.iter().any(|n| n.starts_with("bulk__")),
+            "{offered:?}"
+        );
+        // Small-model examples name only tools this turn offers.
+        let named: Vec<&str> = crate::slim_profile::SMALL_TOOL_EXAMPLES
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert_eq!(
+            named,
+            ["notion__notion-search", "read_file", "search_replace"]
+        );
+        for name in named {
+            assert!(
+                offered.iter().any(|n| n == name),
+                "{name} not offered: {offered:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_off_unrelated_ask_offers_no_connector_tools() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac2");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(60, || {
+            offered_with_deferred_off("conv-0-1291-ac2", "fix the typo in README")
+        });
+        assert!(
+            offered.len() <= 40,
+            "{} offered: {offered:?}",
+            offered.len()
+        );
+        assert!(
+            !offered.iter().any(|n| n.starts_with("notion__")),
+            "{offered:?}"
+        );
+        assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
+        assert!(offered.iter().any(|n| n == "search_tool"), "{offered:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_off_twenty_mcp_tools_are_all_offered() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac3");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(20, || {
+            offered_with_deferred_off("conv-0-1291-ac3", "fix the typo in README")
+        });
+        let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
+        assert_eq!(mcp.len(), 20, "{offered:?}");
+        assert!(
+            !offered
+                .iter()
+                .any(|n| n == "search_tool" || n == "use_tool"),
+            "{offered:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

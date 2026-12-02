@@ -498,8 +498,9 @@ pub fn settle_trials(
         let edited = target_of(&v, config_dir, skills_dir)
             .and_then(|t| t.read().ok())
             .is_some_and(|now| now.as_deref().map(content_hash).unwrap_or_default() != made);
+        let close_at = now.max(v.at + 1);
         if edited || ledger.undo_target(&v.id).map(|c| c.seq) != Some(v.seq) {
-            let line = v.closed(VersionStatus::Ended, String::new(), now);
+            let line = v.closed(VersionStatus::Ended, String::new(), close_at);
             if append_version(config_dir, &line).is_ok() {
                 closed.push(line);
             }
@@ -509,14 +510,14 @@ pub fn settle_trials(
             continue;
         };
         let line = if j.keep {
-            v.closed(VersionStatus::Kept, j.note, now)
+            v.closed(VersionStatus::Kept, j.note, close_at)
         } else {
             let Some(target) = target_of(&v, config_dir, skills_dir) else {
                 continue;
             };
             match rollback_change(config_dir, target.as_ref(), v.seq, &j.note, &Verdict(())) {
-                Ok(_) => v.closed(VersionStatus::RolledBack, j.note, now),
-                Err(_) => v.closed(VersionStatus::Ended, String::new(), now),
+                Ok(_) => v.closed(VersionStatus::RolledBack, j.note, close_at),
+                Err(_) => v.closed(VersionStatus::Ended, String::new(), close_at),
             }
         };
         if append_version(config_dir, &line).is_ok() {
@@ -1049,5 +1050,16 @@ mod tests {
             (first.version.as_str(), VersionStatus::Ended)
         );
         assert_eq!(open_trial(&root, "skill:save-page"), Some(second));
+    }
+
+    #[test]
+    fn settle_trials_keeps_closing_timestamp_monotonic_if_clock_steps_back() {
+        let (root, skills) = dirs("canary-clock-back");
+        let v = trial(&root, &skills);
+        fs::write(skills.join("save-page/SKILL.md"), "hand-edited\n").unwrap();
+        let closed = settle_trials(&root, &skills, &[], v.at.saturating_sub(500));
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].at > v.at);
+        assert!(open_trial(&root, "skill:save-page").is_none());
     }
 }

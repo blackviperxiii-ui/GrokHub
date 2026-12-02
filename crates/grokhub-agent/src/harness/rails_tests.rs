@@ -564,3 +564,20 @@ fn a_pay_click_keystroke_or_command_is_refused_not_asked() {
         format!("money rail: {WHY}")
     );
 }
+
+#[test]
+fn gh_api_rails_catch_header_value_shift_case_inline_force_and_admin_equals() {
+    for cmd in [
+        "gh api -H Accept:application/json -X DELETE /repos/o/r",
+        "gh api -X DELETE /Repos/O/R",
+        "gh api -X PATCH /repos/o/r/Protection -f enforce_admins=false",
+        "gh api -X PATCH /repos/o/r/git/refs/heads/dev -Fforce=true",
+        "gh pr merge 12 --squash --admin=true",
+    ] {
+        let hit = check(HardClass::Ship, Subject::Shell { command: cmd });
+        assert!(
+            matches!(hit, Some(Err(_))),
+            "expected rail block for: {cmd}, got {hit:?}"
+        );
+    }
+}
