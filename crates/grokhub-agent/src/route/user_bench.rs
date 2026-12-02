@@ -145,8 +145,8 @@ impl UserBench {
         self.entries.retain(|e| {
             let matches = e.id == q
                 || e.label.eq_ignore_ascii_case(&q)
-                || entry_matches_model(&q, &e.id, e.id == "local")
-                || entry_matches_model(&e.id, &q, q == "local");
+                || entry_matches_model(&q, &e.id, local::is_local(&e.id))
+                || entry_matches_model(&e.id, &q, local::is_local(&q));
             if matches {
                 removed.push(e.clone());
                 false
@@ -928,5 +928,20 @@ mod tests {
         assert!(bench.bench(id, label, 100));
         assert!(bench.matches_model("openrouter/openai/gpt-5"));
         assert!(bench.matches_model("openrouter/openai/gpt-4o"));
+    }
+
+    #[test]
+    fn unbenching_local_removes_specific_local_tier_entries() {
+        let mut bench = UserBench::default();
+        let Some(BenchAction::Bench { id, label }) = parse_chat_command("bench local small") else {
+            panic!("expected BenchAction::Bench");
+        };
+        assert_eq!(id, "local:small");
+        assert!(bench.bench(id, label, 100));
+        assert!(bench.matches_model("local:small"));
+
+        let removed = bench.unbench("local");
+        assert_eq!(removed.len(), 1);
+        assert!(bench.is_empty());
     }
 }

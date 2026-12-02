@@ -249,11 +249,9 @@ impl Scorecards {
     /// One model in one class, all efforts together.
     pub fn model(&self, class: &str, model: &str, steps: &[Step]) -> Snap {
         let since = self.built_at.saturating_sub(SCORECARD_DAYS * DAY_MS);
-        Snap::of(
-            steps
-                .iter()
-                .filter(|s| s.class == class && s.model == model && s.at >= since),
-        )
+        Snap::of(steps.iter().filter(|s| {
+            s.class == class && s.model == model && s.at >= since && s.at <= self.built_at
+        }))
     }
 }
 
@@ -613,12 +611,14 @@ pub fn propose(
             continue;
         }
         // The class's start rung, on the live model. Lower is cheaper; higher costs more.
+        let since = now_ms.saturating_sub(SCORECARD_DAYS * DAY_MS);
         let at = |r: usize| {
             Snap::of(steps.iter().filter(|s| {
                 s.class == class
                     && s.model == *top
                     && effort_rung(&s.effort) == Some(r)
-                    && s.at + SCORECARD_DAYS * DAY_MS >= now_ms
+                    && s.at >= since
+                    && s.at <= now_ms
             }))
         };
         let start = at(band.start);
