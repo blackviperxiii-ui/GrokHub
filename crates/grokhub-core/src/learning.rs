@@ -240,6 +240,14 @@ fn normalize_space_lower(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalized_words(stripped: &str) -> Vec<&str> {
+    stripped
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// True for casual greetings, banter, flirting, laughter, and filler reactions.
 pub fn is_greeting_chitchat(fact: &str) -> bool {
     let norm = normalize_space_lower(fact);
@@ -248,11 +256,7 @@ pub fn is_greeting_chitchat(fact: &str) -> bool {
         return true;
     }
 
-    let words: Vec<&str> = stripped
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = normalized_words(stripped);
     if words.is_empty() {
         return true;
     }
@@ -491,17 +495,11 @@ pub fn is_greeting_chitchat(fact: &str) -> bool {
     }
 
     // Trailing laugh or filler reaction on a short casual phrase ("same lol", "all good haha").
-    if norm_words.len() <= 4
+    norm_words.len() <= 4
         && norm_words
             .iter()
             .any(|w| is_laugh_token(w) || matches!(w.as_str(), "lol" | "lmao" | "bruh"))
         && !looks_like_user_pref(&joined)
-    {
-        return true;
-    }
-
-    // Single-word input is never a durable personal fact.
-    norm_words.len() == 1
 }
 
 /// True for ephemeral questions, whether or not they end with `?`.
@@ -824,6 +822,12 @@ pub fn classify_non_durable(fact: &str) -> Option<NonDurableReason> {
     if is_imperative_command(c) {
         return Some(NonDurableReason::ImperativeCommand);
     }
+    // Standalone 1-word raw chat lines are not durable personal facts unless they look like a user preference.
+    let norm = normalize_space_lower(c);
+    let stripped = strip_trailing_punct(&norm);
+    if normalized_words(stripped).len() == 1 && !looks_like_user_pref(c) {
+        return Some(NonDurableReason::Chitchat);
+    }
     None
 }
 
@@ -1002,5 +1006,16 @@ mod tests {
                 "expected durable fact acceptance for: {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn single_word_non_greeting_is_not_chitchat_but_is_non_durable() {
+        assert!(!is_greeting_chitchat("Sam"));
+        assert!(is_greeting_chitchat("lol"));
+        assert!(!is_durable_fact("Sam"));
+        assert_eq!(
+            classify_non_durable("Sam"),
+            Some(NonDurableReason::Chitchat)
+        );
     }
 }
