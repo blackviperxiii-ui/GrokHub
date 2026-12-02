@@ -983,3 +983,83 @@ fn library_playtime_writes_plays_facts_and_off_empties_them() {
     assert_eq!(rows(&fx), Vec::new());
     assert_eq!(fx.nodes(), 0);
 }
+
+/// Reaction tone (card 0.123 S4): the How to help lines from chat reactions
+/// land under How to help on Personal with their own source; the same lines
+/// again only bump evidence, a changed line replaces its slot in place, and
+/// no lines left empties the slots. Nothing to write makes no store.
+#[test]
+fn reaction_tone_writes_how_to_help_lines_and_empties_them() {
+    let fx = Fixture::new("reactions");
+    let fact = |line: &str| RollupFact {
+        line: line.to_string(),
+        category: grokhub_core::amr::Category::HowToHelp,
+        aliases: Vec::new(),
+    };
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &[], NOW),
+        Ok(RollupWrite::default())
+    );
+    assert!(!fx.cfg.join("amr").exists(), "nothing to write, no store");
+    let facts = [
+        fact("Code-first answers land well"),
+        fact("A bit of humor lands well"),
+    ];
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &facts, NOW),
+        Ok(RollupWrite {
+            written: 2,
+            seen: 0
+        })
+    );
+    let rows = |fx: &Fixture| -> Vec<(String, &'static str, String)> {
+        let mut out: Vec<(String, &'static str, String)> =
+            grokhub_core::amr::memory_rows(&scope_store(&fx.cfg))
+                .0
+                .into_iter()
+                .map(|r| (r.text, r.category.as_str(), r.source.label()))
+                .collect();
+        out.sort();
+        out
+    };
+    let row = |text: &str| {
+        (
+            text.to_string(),
+            "how_to_help",
+            "from how you reacted to replies".to_string(),
+        )
+    };
+    assert_eq!(
+        rows(&fx),
+        vec![
+            row("A bit of humor lands well"),
+            row("Code-first answers land well"),
+        ]
+    );
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &facts, NOW + RESCAN_MS),
+        Ok(RollupWrite {
+            written: 0,
+            seen: 2
+        })
+    );
+    assert_eq!(
+        write_reaction_facts(
+            &fx.cfg,
+            &[fact("Code-heavy answers tend to miss")],
+            NOW + 2 * RESCAN_MS
+        ),
+        Ok(RollupWrite {
+            written: 1,
+            seen: 0
+        })
+    );
+    assert_eq!(rows(&fx), vec![row("Code-heavy answers tend to miss")]);
+    assert_eq!(fx.nodes(), 1);
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &[], NOW + 3 * RESCAN_MS),
+        Ok(RollupWrite::default())
+    );
+    assert_eq!(rows(&fx), Vec::new());
+    assert_eq!(fx.nodes(), 0);
+}

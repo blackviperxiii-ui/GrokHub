@@ -156,6 +156,9 @@ impl SourceLink {
             Self::Pulse(_) => "from a card you reacted to".into(),
             Self::Scope(grant) => format!("read under your grant {grant}"),
             Self::User => "you wrote it".into(),
+            Self::Other(source) if source == super::REACTIONS_ROLLUP_SOURCE => {
+                "from how you reacted to replies".into()
+            }
             Self::Other(source) => format!("imported from {source}"),
         }
     }

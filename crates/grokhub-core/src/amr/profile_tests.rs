@@ -613,6 +613,66 @@ fn library_rollup_names_the_most_played_recent_games_without_hours() {
     assert_eq!(library_rollup(&[], NOW), Vec::new());
 }
 
+/// Reaction tone (card 0.123 S4): the three surest `tone:*` beliefs at or
+/// above the suggest bar become How to help lines, liked or missed by the
+/// side they lean to, in tone-table order. Two votes (confidence 0.43) stay
+/// out, as do other areas and unknown tags.
+#[test]
+fn reactions_rollup_turns_sure_tone_beliefs_into_how_to_help_lines() {
+    use crate::learn::{Beliefs, Subject};
+    let votes = |pairs: &[(&str, bool, usize)]| {
+        let mut b = Beliefs::default();
+        for (key, yes, n) in pairs {
+            let key = Subject::parse(key).unwrap();
+            for _ in 0..*n {
+                b.vote(&key, *yes, NOW, "signals");
+            }
+        }
+        b
+    };
+    let lines = |b: &Beliefs| -> Vec<(String, Category)> {
+        reactions_rollup(b.iter(), NOW)
+            .into_iter()
+            .map(|f| (f.line, f.category))
+            .collect()
+    };
+    let beliefs = votes(&[
+        ("tone:clarity", false, 6),
+        ("tone:fun", true, 5),
+        ("tone:code", true, 4),
+        ("tone:long", false, 3),
+        ("tone:short", true, 2),
+        ("trait:topic/3f9c", true, 9),
+        ("tone:sparkle", true, 9),
+    ]);
+    assert_eq!(
+        lines(&beliefs),
+        vec![
+            (
+                "Code-first answers land well".to_string(),
+                Category::HowToHelp
+            ),
+            ("A bit of humor lands well".to_string(), Category::HowToHelp),
+            (
+                "Answers need to be clearer and plainer".to_string(),
+                Category::HowToHelp
+            ),
+        ]
+    );
+    assert_eq!(
+        lines(&votes(&[("tone:long", false, 3), ("tone:short", true, 2)])),
+        vec![(
+            "Long write-ups tend to miss".to_string(),
+            Category::HowToHelp
+        )]
+    );
+    assert_eq!(lines(&Beliefs::default()), Vec::new());
+    assert_eq!(
+        SourceLink::parse(REACTIONS_ROLLUP_SOURCE).label(),
+        "from how you reacted to replies"
+    );
+}
+
 /// AC-10 (the view): USER.md is the facts in use under category headings,
 /// after the "Generated from About you" line. A paused fact, a sealed one and
 /// a guess an older build left unapproved stay out.

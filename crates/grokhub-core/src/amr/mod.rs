@@ -80,9 +80,10 @@ pub use migrate::{
     BACKUP_KEEP_DAYS,
 };
 pub use rollup::{
-    drive_label, files_rollup_line, game_title, history_rollup, library_rollup, scope_node_id,
-    write_rollups, RollupFact, RollupWrite, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE,
-    LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, ROLLUP_SLOTS,
+    drive_label, files_rollup_line, game_title, history_rollup, library_rollup, reactions_rollup,
+    scope_node_id, write_rollups, RollupFact, RollupWrite, FILES_ROLLUP_SOURCE,
+    HISTORY_ROLLUP_SOURCE, LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, REACTIONS_ROLLUP_KEY,
+    REACTIONS_ROLLUP_SOURCE, ROLLUP_SLOTS,
 };
 pub use schema::{
     Category, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Profile, Sensitivity,

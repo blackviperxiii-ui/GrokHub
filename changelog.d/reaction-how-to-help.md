@@ -1,0 +1,1 @@
+- About you learns how to help from your reactions: once your 🔥, 👍, 👎 and 🤔 on replies clearly lean one way, a line like "Code-first answers land well" shows under How to help and steers replies. Forget it there like any other fact.
