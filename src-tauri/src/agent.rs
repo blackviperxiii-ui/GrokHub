@@ -32,8 +32,9 @@ pub fn shell_gate(mode: PermMode, desktop: bool, session: SessionMode) -> Gate {
     }
 }
 
-/// How one message runs. The app picks Chat or Plan for each message
-/// (`turns::pick_mode`); btw is a side answer's read-only run.
+/// How one message runs. The app sends each message as Chat unless a plan
+/// still waits on approval (`turns::pick_mode`); btw is a side answer's
+/// read-only run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionMode {
