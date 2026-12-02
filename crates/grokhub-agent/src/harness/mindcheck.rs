@@ -351,7 +351,6 @@ mod tests {
 
     use super::*;
     use crate::harness::approval::{decide, Step};
-    use crate::harness::hard_card_key;
     use crate::harness::span::Origin;
 
     const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -593,11 +592,6 @@ mod tests {
             GateOutcome::Refuse {
                 reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
-        );
-        assert_eq!(
-            hard_card_key(true, false, false),
-            None,
-            "Enter never approves a hard card"
         );
     }
 

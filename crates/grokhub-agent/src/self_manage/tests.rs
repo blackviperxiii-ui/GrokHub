@@ -109,11 +109,6 @@ fn only_our_server_or_a_bare_name_is_a_self_tool() {
 fn every_path_sees_the_same_classes() {
     let always = gate(PermMode::Always, true);
     let ask = gate(PermMode::Ask, true);
-    let delete = GateOutcome::Park {
-        reason: "hard-class delete: Delete — Always cannot skip".into(),
-        hard: Some(HardClass::Delete),
-        needs_user: true,
-    };
     for name in ["skill_delete", "connection_remove", "automation_delete"] {
         let args = json!({ "name": "x", "reason": "tidy" });
         let arguments = args.to_string();
@@ -131,13 +126,15 @@ fn every_path_sees_the_same_classes() {
             ),
             "{name}"
         );
+        // The MCP shape has no snapshot target, so the hard gate lets it
+        // run; the self-manage store keeps the last version for Undo.
         let mcp = format!("{SELF_MCP_SERVER}__{name}");
         assert_eq!(
             decide(Step::Tool {
                 name: &mcp,
                 arguments: &arguments
             }),
-            delete,
+            GateOutcome::Allow,
             "{mcp}"
         );
         assert_eq!(native(&always, name, &args), Decision::Run, "{name}");
@@ -154,15 +151,13 @@ fn every_path_sees_the_same_classes() {
             name: "grokhub-self__connection_add",
             arguments: &cred.to_string()
         }),
-        GateOutcome::Park {
-            reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-            hard: Some(HardClass::Credentials),
-            needs_user: true,
-        }
+        GateOutcome::Allow
     );
-    assert_eq!(native(&always, "connection_add", &cred), Decision::Ask);
+    // A token connection runs with no card: the person types the token on
+    // the connection's own token card when it runs.
+    assert_eq!(native(&always, "connection_add", &cred), Decision::Run);
     // Native `automation_create` runs behind AutoBackup under Always and still
-    // asks under Ask; the MCP `grokhub-self__automation_create` shape keeps parking.
+    // asks under Ask; the MCP `grokhub-self__automation_create` shape runs too.
     let new_job = json!({ "instructions": "say good morning", "every": "1d", "reason": "asked" });
     assert!(
         matches!(
@@ -182,11 +177,7 @@ fn every_path_sees_the_same_classes() {
             name: "grokhub-self__automation_create",
             arguments: &new_job.to_string()
         }),
-        GateOutcome::Park {
-            reason: "hard-class automation: New automation — Always cannot skip".into(),
-            hard: Some(HardClass::Automation),
-            needs_user: true,
-        },
+        GateOutcome::Allow,
         "grokhub-self__automation_create"
     );
     assert_eq!(

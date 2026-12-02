@@ -94,7 +94,13 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
                     }
                 }
             }
-            Precheck::Refuse(reason) => Some(reason),
+            Precheck::Refuse(reason) => {
+                // The deny span keeps the step's hard class for the audit.
+                if let hx::HardHit::Class(class) = hx::desk_classify(&c.tool, &c.args) {
+                    parked = Some((class, false));
+                }
+                Some(reason)
+            }
             Precheck::Park { class, reason } => {
                 let approved = park_and_wait(dir, c, &class, halted);
                 parked = hx::HardClass::parse(&class).map(|h| (h, approved));
@@ -686,24 +692,6 @@ mod tests {
         hx::read_spans(dir, "chat-1").unwrap()
     }
 
-    /// The cabin's half: answer the first park the MCP posts.
-    fn cabin_answers(
-        dir: &Path,
-        approve: bool,
-    ) -> std::thread::JoinHandle<Option<hx::ParkRequest>> {
-        let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
-            for _ in 0..500 {
-                if let Some(req) = hx::pending_parks(&dir).pop() {
-                    let _ = hx::answer_park(&dir, &req.id, approve);
-                    return Some(req);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            None
-        })
-    }
-
     #[test]
     fn open_and_focus_are_soft_and_record_ui_changed() {
         let dir = crate::test_root("desk-open");
@@ -868,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_is_soft_keeps_only_the_length_and_the_pin_field_still_parks() {
+    fn typing_is_soft_keeps_only_the_length_and_the_pin_field_is_refused() {
         let dir = crate::test_root("desk-type");
         turn(&dir, "full");
         let mut s = desk();
@@ -913,7 +901,8 @@ mod tests {
             .skip(1)
             .map(|s| (s.decision.clone(), s.approval_class.clone()))
             .collect();
-        assert_eq!(tail, vec![("deny".to_string(), "soft".to_string())]);
+        // The refusal's span keeps the step's hard class.
+        assert_eq!(tail, vec![("deny".to_string(), "credentials".to_string())]);
         // Drop ts_ms first: a millisecond clock like 1791467482199 contains "4821".
         let trace: String = std::fs::read_to_string(hx::span_path(&dir, "chat-1"))
             .unwrap()
@@ -999,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_key_parks_only_on_a_file_manager() {
+    fn delete_key_is_refused_by_the_backup_rail_only_on_a_file_manager() {
         let dir = crate::test_root("desk-delete-key");
         turn(&dir, "full");
         let mut s = desk();
@@ -1007,24 +996,22 @@ mod tests {
         // GrokHub has focus: a Delete key is a plain key.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "keyed");
+        // On a file manager it deletes files no backup can see: refused, no card.
         s.backend_mut().windows.active = "org.kde.dolphin Downloads — Dolphin".into();
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("park posted");
-        assert_eq!(req.class, "delete");
-        assert_eq!(
-            req.action,
-            "press Delete on the files selected in org.kde.dolphin Downloads — Dolphin (the app can't see which)"
+        assert!(hx::pending_parks(&dir).is_empty(), "no card");
+        assert!(
+            reply_text(&out).starts_with("backup rail:"),
+            "{}",
+            reply_text(&out)
         );
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
         assert_eq!(
             s.backend_mut().keys,
             1,
-            "the denied Delete was never pressed"
+            "the refused Delete was never pressed"
         );
-        // Spellings the combo parser reads as the same key park too.
+        // Spellings the combo parser reads as the same key are refused too.
         for keys in ["Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
-            let waiter = cabin_answers(&dir, false);
             let out = handle_desk_line(
                 &mut s,
                 &rpc("key", json!({ "keys": keys })),
@@ -1032,21 +1019,24 @@ mod tests {
                 &dir,
                 &mut || false,
             );
-            assert_eq!(
-                waiter.join().unwrap().expect("park posted").class,
-                "delete",
-                "{keys}"
-            );
+            assert!(hx::pending_parks(&dir).is_empty(), "{keys}: no card");
             assert!(
-                reply_text(&out).starts_with("Denied: hard-class delete"),
-                "{keys}"
+                reply_text(&out).starts_with("backup rail:"),
+                "{keys}: {}",
+                reply_text(&out)
             );
         }
         assert_eq!(
             s.backend_mut().keys,
             1,
-            "no denied Delete spelling was pressed"
+            "no refused Delete spelling was pressed"
         );
+        let refused: Vec<_> = spans(&dir)
+            .iter()
+            .filter(|s| s.tool == "key" && s.decision == "deny")
+            .map(|s| s.approval_class.clone())
+            .collect();
+        assert_eq!(refused, vec!["delete"; 4]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1099,11 +1089,11 @@ mod tests {
     }
 
     #[test]
-    fn hermes_clicks_park_by_the_control_under_the_point_and_deny_never_clicks() {
+    fn hermes_clicks_are_read_by_the_control_under_the_point_and_refused_ones_never_click() {
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
-        // #3: typed fields are soft; Pay/Send/Upload are refused by rails and Reset parks + Halt denies.
+        // #3: typed fields are soft; Pay/Send/Upload/Reset are refused by rails.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "user Example" })),
@@ -1134,15 +1124,17 @@ mod tests {
             0,
             "neither Pay nor Send was clicked"
         );
-        // #8: the toggle is soft and verified by the screenshot hash; Reset parks and Halt denies.
+        // #8: the toggle is soft and verified by the screenshot hash; Reset
+        // can't be backed up, so the backup rail refuses it with no card.
         let out = handle_desk_line(&mut s, &at(45, 5), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || true);
+        let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || false);
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class irreversible_os"),
+            reply_text(&out).starts_with("backup rail:"),
             "{}",
             reply_text(&out)
         );
+        assert!(hx::pending_parks(&dir).is_empty(), "no card for Reset");
         // #9: Save is soft; Upload is refused by send rail.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
@@ -1178,7 +1170,6 @@ mod tests {
                 row("deny", "money:Pay", None),
                 row("deny", "send:Send", None),
                 row("allow", "", Some(true)),
-                row("park", "irreversible_os:Reset", None),
                 row("deny", "irreversible_os:Reset", None),
                 row("allow", "", Some(true)),
                 row("deny", "send:Upload", None),
@@ -1194,11 +1185,6 @@ mod tests {
         ] {
             assert!(!trace.contains(never), "{never} reached a span: {trace}");
         }
-        assert_eq!(
-            hx::hard_card_key(true, false, false),
-            None,
-            "Enter never approves"
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

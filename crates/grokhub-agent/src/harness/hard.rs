@@ -12,7 +12,8 @@
 use super::git_words::command_may_push;
 use grokhub_core::host_safety;
 
-/// Hard class: Always / Auto / Full cannot skip. Parks a user approval card.
+/// Hard class: Always / Auto / Full cannot skip. It runs only on its rail or
+/// behind an auto-backup, and is refused when neither covers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardClass {
     Money,

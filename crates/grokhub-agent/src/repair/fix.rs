@@ -19,7 +19,8 @@ use super::probes::{Os, PackageManager, ProbeId};
 pub enum StepClass {
     /// Reversible: runs through Grok Build under the pill.
     Soft,
-    /// Parks a hard card. Always, Full and unattended can't skip it.
+    /// Hard class: runs through Grok Build after the repair's restore point,
+    /// with no card.
     Hard(HardClass),
     /// Never applied in the app. The card shows what to do by hand.
     HardFloor,
@@ -87,7 +88,10 @@ impl FixStep {
                 self.plain
             ),
             StepClass::Soft => self.plain.clone(),
-            StepClass::Hard(_) => format!("{} I'll ask you before this step.", self.plain),
+            StepClass::Hard(_) => format!(
+                "{} It runs after the restore point I take first.",
+                self.plain
+            ),
             StepClass::HardFloor => format!("{} {FLOOR_GUIDANCE}", self.plain),
         }
     }
@@ -205,10 +209,7 @@ pub fn classify_step(command: &str, touches: &[PathBuf]) -> StepClass {
     match harness::decide(harness::Step::Repair {
         command: &gate_text(command, touches),
     }) {
-        GateOutcome::Refuse { .. } => StepClass::HardFloor,
-        GateOutcome::Park { hard, .. } => {
-            StepClass::Hard(hard.unwrap_or(HardClass::IrreversibleOs))
-        }
+        GateOutcome::Refuse { .. } | GateOutcome::Park { .. } => StepClass::HardFloor,
         GateOutcome::AutoBackup { class, .. } => StepClass::Hard(class),
         GateOutcome::Allow => StepClass::Soft,
     }

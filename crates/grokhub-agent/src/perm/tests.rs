@@ -970,9 +970,10 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
 }
 
 /// Card 34 PR A on the real loop: under Always a `chmod` and a `sudo` step
-/// run with no card, and only the bootloader step asks.
+/// run with no card, and the bootloader step is refused by the disk rail.
+/// Nothing asks.
 #[test]
-fn always_allow_loop_asks_only_for_the_hard_step() {
+fn always_allow_loop_refuses_only_the_hard_step_and_never_asks() {
     let root = ws_file("always-loop");
     let project = root.join("proj");
     std::fs::create_dir_all(&project).unwrap();
@@ -1034,15 +1035,12 @@ fn always_allow_loop_asks_only_for_the_hard_step() {
         .collect();
     assert_eq!(
         permits.asks.load(Ordering::SeqCst),
-        1,
-        "only the bootloader step asks: {outputs:?}"
+        0,
+        "nothing asks: {outputs:?}"
     );
     assert!(outputs[0].contains("chmod-ran"), "{outputs:?}");
     assert!(outputs[1].contains("sudo-ran"), "{outputs:?}");
-    assert!(
-        !outputs[2].contains("grub-ran") && outputs[2].contains("User rejected"),
-        "{outputs:?}"
-    );
+    assert_eq!(outputs[2], crate::harness::DISK_RAIL, "{outputs:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1153,9 +1151,11 @@ fn grants_file_with_a_bom_survives_a_new_grant() {
     assert_eq!(all.len(), 2);
 }
 
-/// Card 34 PR A: Always Allow shows a card only for a hard class. Admin work
-/// (sudo, pacman, systemctl) runs; disk, bootloader, deleting files, sending
-/// and money still park; the floor and deny rules still refuse.
+/// Card 34 PR A: under Always Allow only a hard class stops a step, and none
+/// shows a card. Admin work (sudo, pacman, systemctl) runs; disk and
+/// bootloader writes are refused by the disk rail; deleting files runs behind
+/// AutoBackup; sending and money run on their rails; the floor and deny rules
+/// still refuse.
 #[test]
 fn always_allow_stops_only_for_hard_classes() {
     let policy = policy_of(
@@ -1207,7 +1207,8 @@ fn always_allow_stops_only_for_hard_classes() {
             "Supervised asks {command:?}"
         );
     }
-    // Hard classes park a card in every mode, Always included.
+    // Raw disk and boot writes are refused by the disk rail in every mode,
+    // Always included. Nothing parks.
     for command in [
         "sudo grub-install --target=x86_64-efi",
         "sudo grub-mkconfig -o /boot/grub/grub.cfg",
@@ -1225,8 +1226,8 @@ fn always_allow_stops_only_for_hard_classes() {
         for mode in [PermMode::Always, PermMode::Ask] {
             assert_eq!(
                 decide(mode, "run_terminal_command", &shell(command)),
-                Decision::Ask,
-                "{mode:?} parks {command:?}"
+                Decision::Refuse(crate::harness::DISK_RAIL.into()),
+                "{mode:?} refuses {command:?}"
             );
             assert!(
                 crate::harness::hard_class("run_terminal_command", &shell(command)).is_some(),

@@ -164,6 +164,7 @@ pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy 
 
 /// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
 /// reversible snapshot (e.g. `shred`, `parted`, `fdisk`, `grub-install`, `/boot/`).
+/// A hard step that matches is refused by the disk rail.
 pub fn is_raw_block_or_boot_command(arguments: &str) -> bool {
     let lower = arguments.to_ascii_lowercase();
     [
@@ -2051,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn os_classes_are_covered_with_specific_strategies_while_raw_boot_blocks_park() {
+    fn os_classes_are_covered_with_specific_strategies_while_raw_boot_is_refused() {
         for class in [
             HardClass::SystemAdmin,
             HardClass::IrreversibleOs,
@@ -2102,7 +2103,12 @@ mod tests {
             name: "run_terminal_command",
             arguments: r#"{"command":"sudo grub-install --target=x86_64-efi"}"#,
         });
-        assert!(matches!(boot_gate, GateOutcome::Park { .. }));
+        assert_eq!(
+            boot_gate,
+            GateOutcome::Refuse {
+                reason: crate::harness::DISK_RAIL.into()
+            }
+        );
     }
 
     #[test]
