@@ -152,3 +152,25 @@ fn with_no_new_tries_the_launch_keeps_the_promoted_arm_unless_it_is_banned() {
     assert_eq!(r.settled(&[base], base), base);
     assert_eq!(Record::default().settled(&cands, base), base);
 }
+
+#[test]
+fn negative_reward_does_not_promote_slower_canary() {
+    let base = arm(2, false, 512);
+    let slower = arm(1, false, 256);
+    let cands = vec![base, slower];
+    let mut rec = Record {
+        promoted: Some(base.label()),
+        ..Record::default()
+    };
+    let fast_neg = reward(8.0, 100.0);
+    assert!(fast_neg < 0.0);
+    for _ in 0..CANARY_SAMPLES {
+        rec.observe(&base.label(), fast_neg, &cands);
+    }
+    rec.canary = Some(slower.label());
+    let slow_neg = fast_neg - 0.3;
+    for _ in 0..CANARY_SAMPLES {
+        rec.observe(&slower.label(), slow_neg, &cands);
+    }
+    assert_eq!(rec.promoted.as_deref(), Some(base.label().as_str()));
+}
