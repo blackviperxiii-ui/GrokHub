@@ -171,7 +171,7 @@ pub use hooks::{
     set_folder_trust, HookInfo, HookOrigin, HookRun,
 };
 pub use identity::{identity_blocks, write_user_md, SOUL_BYTE_CAP, USER_BYTE_CAP};
-pub use lead::{lead_on, set_lead_session, LeadPhase};
+pub use lead::{lead_on, set_lead_session};
 pub use mcp::{
     alias_elicit, app_call_tool, app_host_initialize, attach_elicit, configured, detach_elicit,
     doctor, import_documents, import_paths, restart, set_workspace, shutdown_all, unalias_elicit,
