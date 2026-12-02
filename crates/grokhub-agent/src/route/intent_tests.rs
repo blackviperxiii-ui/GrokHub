@@ -4,18 +4,15 @@ use super::*;
 
 const IDLE: TurnCx = TurnCx {
     running: false,
-    prior: None,
     casual: false,
 };
 const RUNNING: TurnCx = TurnCx {
     running: true,
-    prior: None,
     casual: false,
 };
 /// A casual chat's reply is running.
 const CASUAL_RUNNING: TurnCx = TurnCx {
     running: true,
-    prior: None,
     casual: true,
 };
 
@@ -95,37 +92,37 @@ const IDLE_SET: &[(&str, TurnRoute)] = &[
     ("just do it, set up the whole project", TurnRoute::Chat),
     (
         "build me a full website for my print shop with a store, a gallery and a contact page",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "refactor the whole app to use the new settings system and update all the tests",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "set up a backup system for all my folders, then schedule it every night and test a restore",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "can you migrate the entire codebase from the old database to the new one and fix anything that breaks",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "please organize everything on my drive: move photos into folders by year, delete duplicates, then back it all up",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "I need you to:\n1. install the drivers\n2. update the BIOS\n3. run a stress test\n4. write up the results",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
-    ("plan: move my game library to the new SSD", TurnRoute::Plan),
-    ("make a plan to clean up my desktop", TurnRoute::Plan),
+    ("plan: move my game library to the new SSD", TurnRoute::Chat),
+    ("make a plan to clean up my desktop", TurnRoute::Chat),
     (
         "implement a dark mode feature across the whole app and add tests for it",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
     (
         "create a discord bot that tracks my raid schedule, posts reminders and logs attendance to a sheet",
-        TurnRoute::Plan,
+        TurnRoute::Chat,
     ),
 ];
 
@@ -234,11 +231,11 @@ fn a_typed_btw_answers_on_the_side_and_drops_the_command() {
 }
 
 #[test]
-fn a_typed_plan_plans_now_or_steers_its_job_in() {
+fn a_typed_plan_is_answered_now_or_steers_its_job_in() {
     let r = read_turn("/plan clean my desktop", &IDLE);
     assert_eq!(
-        (r.route, r.text.as_str()),
-        (TurnRoute::Plan, "clean my desktop")
+        (r.route, r.text.as_str(), r.rules[0].as_str()),
+        (TurnRoute::Chat, "clean my desktop", "turn:chat:typed-plan")
     );
     let q = read_turn("/plan clean my desktop", &RUNNING);
     assert_eq!(
@@ -261,7 +258,6 @@ fn each_route_has_an_instant_line() {
         "Got it, I'll fold that in after this step"
     );
     assert_eq!(TurnRoute::Stop.ack(), "Stopped");
-    assert_eq!(TurnRoute::Plan.ack(), "Making a plan first");
     assert_eq!(TurnRoute::Chat.ack(), "");
 }
 
@@ -271,6 +267,7 @@ fn route_ids_round_trip() {
         assert_eq!(TurnRoute::parse(r.id()), Some(r));
     }
     assert_eq!(TurnRoute::parse("mode"), None);
+    assert_eq!(TurnRoute::parse("plan"), None);
     assert_eq!(serde_json::to_string(&TurnRoute::Side).unwrap(), "\"side\"");
 }
 
@@ -343,7 +340,7 @@ fn a_correction_that_does_not_fit_its_moment_is_ignored() {
 fn the_nudge_store_stays_capped() {
     let dir = crate::harness::test_dir("intent-cap");
     for i in 0..(NUDGE_CAP + 20) {
-        note_correction(&dir, &format!("w{i} x{i}"), false, TurnRoute::Plan);
+        note_correction(&dir, &format!("w{i} x{i}"), false, TurnRoute::Chat);
     }
     let file: NudgeFile =
         grokhub_core::model_registry::store::read_json(&nudge_path(&dir)).expect("saved");
@@ -352,29 +349,24 @@ fn the_nudge_store_stays_capped() {
 }
 
 #[test]
-fn just_answer_and_plan_first_correct_the_previous_turn() {
-    assert_eq!(
-        correction_of_previous("no, just answer"),
-        Some(TurnRoute::Chat)
-    );
-    assert_eq!(correction_of_previous("Just do it."), Some(TurnRoute::Chat));
-    assert_eq!(
-        correction_of_previous("make a plan first"),
-        Some(TurnRoute::Plan)
-    );
-    assert_eq!(correction_of_previous("make a plan for dinner"), None);
+fn just_answer_drops_a_waiting_plan() {
+    assert!(says_just_answer("no, just answer"));
+    assert!(says_just_answer("Just do it."));
+    assert!(!says_just_answer("make a plan first"));
+    assert!(!says_just_answer("make a plan for dinner"));
 }
 
 #[test]
-fn the_shell_smoke_plan_prompt_plans() {
-    // ui/e2e/smoke.mjs types this with no picker and expects a plan card.
+fn the_shell_smoke_plan_prompt_is_answered_with_no_plan() {
+    // ui/e2e/smoke.mjs types this with no picker and expects a plain reply.
     let read = read_turn("make a plan to tidy the smoke notes", &IDLE);
-    assert_eq!(read.route, TurnRoute::Plan);
+    assert_eq!(read.route, TurnRoute::Chat);
+    assert_eq!(read.rules[0], "turn:chat");
 }
 
 #[test]
-fn a_go_after_a_plan_is_told_apart_from_a_change() {
-    for go in [
+fn a_go_ahead_is_an_ordinary_chat_turn() {
+    for text in [
         "yes",
         "Go.",
         "go ahead",
@@ -384,10 +376,6 @@ fn a_go_after_a_plan_is_told_apart_from_a_change() {
         "LGTM!",
         "sounds good",
         "yes, go",
-    ] {
-        assert!(approves_plan(go), "{go}");
-    }
-    for not_go in [
         "Tell me more about this plan before I say go.",
         "Change the plan: drop step 2",
         "yes but change step 2",
@@ -395,8 +383,33 @@ fn a_go_after_a_plan_is_told_apart_from_a_change() {
         "going to bed",
         "what does step 3 do?",
     ] {
-        assert!(!approves_plan(not_go), "{not_go}");
+        assert_eq!(read_turn(text, &IDLE).route, TurnRoute::Chat, "{text}");
     }
+}
+
+#[test]
+fn a_saved_plan_correction_from_before_teaches_nothing() {
+    let dir = crate::harness::test_dir("intent-old-plan");
+    let cfg = dir.as_path();
+    let text = "build me a full website for my print shop";
+    let mut file = NudgeFile {
+        schema: NUDGE_SCHEMA,
+        ..NudgeFile::default()
+    };
+    file.shapes.insert(
+        shape_key(text, false),
+        Nudge {
+            to: [("plan".to_string(), 3)].into_iter().collect(),
+            at: 1,
+        },
+    );
+    grokhub_core::model_registry::store::write_json(&nudge_path(cfg), &file).expect("saved");
+    assert_eq!(learned(cfg, text, false), None);
+    let read = read_turn_learned(cfg, text, &IDLE);
+    assert_eq!(
+        (read.route, read.rules[0].as_str()),
+        (TurnRoute::Chat, "turn:chat")
+    );
 }
 
 #[test]

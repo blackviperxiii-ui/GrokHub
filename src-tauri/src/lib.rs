@@ -1388,8 +1388,8 @@ struct Turn {
     text: String,
     /// The words in `text` the person typed: only their `@` references expand.
     typed: grokhub_core::Typed,
-    /// `/plan` or a follow-up chip names it; otherwise the app reads the
-    /// message and picks Chat or Plan (`turns::pick_mode`).
+    /// `/plan` or a follow-up chip names it; otherwise the app sends the
+    /// message as a chat turn (`turns::pick_mode`).
     mode: Option<agent::SessionMode>,
     attachments: Vec<String>,
     /// The page's local clock, for the day a finished step's XP lands on.
