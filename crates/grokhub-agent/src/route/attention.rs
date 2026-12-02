@@ -406,9 +406,15 @@ pub fn rank_models(
                 return policy::rank(class, candidates, table, reg, current, ctx_tokens);
             }
             out.sort_by(|a, b| {
+                let da = reg
+                    .get(a)
+                    .is_some_and(|r| r.state == grokhub_core::model_registry::ModelState::Degraded);
+                let db = reg
+                    .get(b)
+                    .is_some_and(|r| r.state == grokhub_core::model_registry::ModelState::Degraded);
                 let fa = capabilities::fit_score(&caps_of(reg, a), &need);
                 let fb = capabilities::fit_score(&caps_of(reg, b), &need);
-                fb.total_cmp(&fa).then(a.cmp(b))
+                da.cmp(&db).then(fb.total_cmp(&fa)).then(a.cmp(b))
             });
             out.into_iter().map(str::to_string).collect()
         }
@@ -426,10 +432,19 @@ pub fn rank_models(
             if need.require_reasoning {
                 out.retain(|id| !id.to_ascii_lowercase().contains("non-reasoning"));
             }
+            if out.is_empty() {
+                return policy::rank(class, candidates, table, reg, current, ctx_tokens);
+            }
             out.sort_by(|a, b| {
+                let da = reg
+                    .get(a)
+                    .is_some_and(|r| r.state == grokhub_core::model_registry::ModelState::Degraded);
+                let db = reg
+                    .get(b)
+                    .is_some_and(|r| r.state == grokhub_core::model_registry::ModelState::Degraded);
                 let fa = capabilities::fit_score(&caps_of(reg, a), &need);
                 let fb = capabilities::fit_score(&caps_of(reg, b), &need);
-                fb.total_cmp(&fa).then(a.cmp(b))
+                da.cmp(&db).then(fb.total_cmp(&fa)).then(a.cmp(b))
             });
             out.into_iter().map(str::to_string).collect()
         }
@@ -520,5 +535,48 @@ mod tests {
         assert_eq!(d.kind, Attention::Stay, "{}", d.rule);
         let thanks = decide(&inp("chat:default", "ok, thanks", 0.0));
         assert_eq!(thanks.kind, Attention::DeEscalate);
+    }
+
+    #[test]
+    fn rank_models_puts_degraded_last_and_deescalate_falls_back_when_empty() {
+        let mut reg = Registry::default();
+        for (id, state) in [
+            (
+                "grok-4.7",
+                grokhub_core::model_registry::ModelState::Degraded,
+            ),
+            ("grok-4.6", grokhub_core::model_registry::ModelState::Live),
+        ] {
+            let mut r = grokhub_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.state = state;
+            reg.models.insert(id.into(), r);
+        }
+        let table = super::super::table::RoutingTable::default();
+        let esc = rank_models(
+            Attention::Escalate,
+            "repair:diagnose",
+            &["grok-4.7", "grok-4.6"],
+            &table,
+            &reg,
+            "grok-4.7",
+            1_000,
+        );
+        assert_eq!(esc[0], "grok-4.6");
+
+        let mut nr = Registry::default();
+        let mut nr_rec = grokhub_core::model_registry::ModelRecord::default();
+        nr_rec.meta.id = "grok-non-reasoning".into();
+        nr.models.insert("grok-non-reasoning".into(), nr_rec);
+        let de = rank_models(
+            Attention::DeEscalate,
+            "repair:diagnose",
+            &["grok-non-reasoning"],
+            &table,
+            &nr,
+            "grok-non-reasoning",
+            1_000,
+        );
+        assert_eq!(de, vec!["grok-non-reasoning".to_string()]);
     }
 }
