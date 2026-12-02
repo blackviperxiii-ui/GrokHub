@@ -1384,6 +1384,12 @@ export interface MemoryRow {
   category: string;
   /** Other names search finds it by ("wow"). */
   aliases: string[];
+  /** Why this contextual card was saved (outside SOUL.md, MEMORY.md, USER.md). */
+  whySaved?: string;
+  /** What was learned about the user, workflow, or environment. */
+  learned?: string;
+  /** What to keep watching, validating, or improving going forward. */
+  continueLearning?: string;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1407,6 +1413,17 @@ export interface MemoryNotes {
   rows: MemoryRow[];
   /** Set while the cleanup's Undo lasts. */
   cleanup: MemoryCleanup | null;
+  /** Legacy raw chat/command/chitchat cards still in Personal memory. */
+  noiseCount?: number;
+  /** Set while the raw chat noise cleanup's Undo lasts. */
+  noiseCleanup?: MemoryCleanup | null;
+}
+
+export interface NoiseCleanupResult {
+  cleaned: number;
+  locked: number;
+  message: string;
+  notes: MemoryNotes;
 }
 
 export interface MemoryHit {
@@ -1559,6 +1576,17 @@ export function undoProfileCleanup(): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("undo_profile_cleanup");
 }
 
+/** Archive legacy raw chat quote cards from Personal contextual memory
+ * without touching SOUL.md, MEMORY.md, or USER.md. Desktop only. */
+export function cleanupRawChatNoise(): Promise<NoiseCleanupResult> {
+  return invoke<NoiseCleanupResult>("cleanup_raw_chat_noise");
+}
+
+/** Undo the most recent raw chat noise cleanup. Desktop only. */
+export function undoRawChatNoise(): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_raw_chat_noise");
+}
+
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("set_memory_writes", { on });
 }
@@ -1690,6 +1718,7 @@ export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
 export interface ReflectResult {
   status: string;
   diff: string;
+  boundaryNote?: string;
   files: MemoryFiles;
 }
 

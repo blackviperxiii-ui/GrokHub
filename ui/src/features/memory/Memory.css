@@ -1,0 +1,264 @@
+/* Dedicated styles for Personal contextual cards and memory boundaries.
+   Consumes tokens defined in styles.css across light and dark Loadout themes. */
+
+.memory-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.memory-boundary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: var(--elev-1);
+}
+
+.memory-boundary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.memory-boundary-title {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-label);
+  color: var(--steel);
+}
+
+.memory-boundary-sub {
+  margin: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.memory-boundary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.memory-boundary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  background: var(--raised);
+}
+
+.memory-boundary-item dt {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.memory-boundary-item dd {
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-body);
+  color: var(--muted);
+}
+
+.memory-noise-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--amber) 40%, var(--border));
+  background: var(--amber-wash);
+}
+
+.memory-noise-banner .note {
+  margin: 0;
+  flex: 1 1 280px;
+  color: var(--text);
+}
+
+.memory-noise-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.memory-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.memory-group h3 {
+  margin: 8px 0 2px;
+  font-size: var(--font-body);
+  font-weight: 600;
+  color: var(--steel);
+}
+
+.memory.page-shell .memory-about-rows .rows {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+}
+
+.memory.page-shell .card.memory-card {
+  max-width: 100%;
+  width: 100%;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--red) 38%, var(--border));
+  background: var(--panel);
+  box-shadow: var(--elev-1);
+}
+
+.memory.page-shell .card.memory-card.paused {
+  opacity: 0.78;
+  border-color: var(--border);
+}
+
+.memory.page-shell .card.memory-card.proposed {
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--border));
+}
+
+.memory-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.memory-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.memory-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--steel);
+  font-size: var(--font-caption);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.memory-badge-category {
+  border-color: color-mix(in srgb, var(--red) 35%, var(--border));
+  background: var(--red-wash);
+  color: var(--text);
+}
+
+.memory-badge-state {
+  border-color: color-mix(in srgb, var(--amber) 40%, var(--border));
+  background: var(--amber-wash);
+  color: var(--warn-text);
+}
+
+.memory-badge-active {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+}
+
+.memory-card-context {
+  margin: 0;
+  font-size: var(--font-body);
+  font-weight: 500;
+  line-height: var(--lh-body);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.memory-card-edit {
+  width: 100%;
+}
+
+.memory-card-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: var(--raised);
+}
+
+.memory-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.memory-card-field dt {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.memory-card-field dd {
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-body);
+  color: var(--steel);
+  overflow-wrap: anywhere;
+}
+
+.memory-card-field.is-continue dt {
+  color: var(--warn-text);
+}
+
+.memory-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.memory-card-foot .card-status {
+  font-size: var(--font-caption);
+}
+
+.memory-keep {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.memory-reflect-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.memory-reflect-card .card-detail {
+  margin: 0;
+}

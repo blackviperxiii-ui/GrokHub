@@ -126,10 +126,17 @@ pub fn hold(
     window: Duration,
     stop: &dyn Fn() -> bool,
 ) -> HoldState {
-    sent_log()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(Instant::now());
+    let stamp = Instant::now();
+    {
+        let mut log = sent_log().lock().unwrap_or_else(|e| e.into_inner());
+        while log
+            .front()
+            .is_some_and(|t| stamp.saturating_duration_since(*t) >= HOUR)
+        {
+            log.pop_front();
+        }
+        log.push_back(stamp);
+    }
     let path = record_path(config_dir, &held.id);
     if let Ok(bytes) = serde_json::to_vec(held) {
         let _ = super::private_write(&path, &bytes);
@@ -159,6 +166,12 @@ pub fn hold(
         }
         std::thread::sleep(POLL);
     };
+    if end != HoldState::Sent {
+        let mut log = sent_log().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = log.iter().rposition(|t| *t == stamp) {
+            log.remove(pos);
+        }
+    }
     let _ = fs::remove_file(&path);
     end
 }

@@ -311,6 +311,18 @@ pub(super) fn sign_in_until(
     Ok(signed_in_line(server, signin.account.as_deref()))
 }
 
+fn refresh_lock_for(server: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(server.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 fn refresh(server: &str, signin: &mut McpSignIn) -> Result<(), String> {
     let token = signin
         .refresh_token
@@ -339,18 +351,28 @@ fn refresh(server: &str, signin: &mut McpSignIn) -> Result<(), String> {
 /// expire. `None` when there is no sign-in for this URL.
 pub(super) fn bearer(server: &str, url: &str) -> Option<String> {
     let mut signin = load(server)?;
-    if signin.resource != resource_for(url) {
+    let resource = resource_for(url);
+    if signin.resource != resource {
         return None;
     }
     if signin.needs_refresh(grokhub_core::now_ms()) {
-        // A failed refresh keeps the old token; the server's 401 then asks for a new sign-in.
-        let _ = refresh(server, &mut signin);
+        let lock = refresh_lock_for(server);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(latest) = load(server).filter(|s| s.resource == resource) {
+            signin = latest;
+        }
+        if signin.needs_refresh(grokhub_core::now_ms()) {
+            // A failed refresh keeps the old token; the server's 401 then asks for a new sign-in.
+            let _ = refresh(server, &mut signin);
+        }
     }
     Some(signin.access_token)
 }
 
 /// After a 401: refresh now and hand back the new token.
 pub(super) fn refresh_now(server: &str, url: &str) -> Result<String, String> {
+    let lock = refresh_lock_for(server);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut signin = load(server)
         .filter(|s| s.resource == resource_for(url))
         .ok_or_else(|| format!("{server}: sign in again"))?;
@@ -1085,6 +1107,45 @@ pub(super) mod tests {
             Some("at-2"),
             "fresh: no second refresh"
         );
+        assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_expired_bearer_calls_serialize_to_one_refresh() {
+        let dir = hx::test_dir("mcp-oauth-concurrent-refresh");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let server = AuthMcp::start();
+        sign_in(
+            "linear",
+            &server.url(),
+            &approving_browser("good-code"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut signin = load("linear").unwrap();
+        signin.expires_at = Some(grokhub_core::now_ms());
+        save("linear", &signin, Seal::UserFinished).unwrap();
+        let url = server.url();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let t1 = std::thread::spawn({
+            let (dir, url, barrier) = (dir.clone(), url.clone(), barrier.clone());
+            move || {
+                let _cfg = crate::perm::ConfigGuard::set(&dir);
+                barrier.wait();
+                bearer("linear", &url)
+            }
+        });
+        let t2 = std::thread::spawn({
+            let (dir, url, barrier) = (dir.clone(), url.clone(), barrier.clone());
+            move || {
+                let _cfg = crate::perm::ConfigGuard::set(&dir);
+                barrier.wait();
+                bearer("linear", &url)
+            }
+        });
+        assert_eq!(t1.join().unwrap().as_deref(), Some("at-2"));
+        assert_eq!(t2.join().unwrap().as_deref(), Some("at-2"));
         assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(dir);
     }

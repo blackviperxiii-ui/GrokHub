@@ -4178,12 +4178,15 @@ fn note_tool(
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
     let config_dir = crate::perm::config_dir();
     let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
-    let auto_backup_id = if !call.name.contains("__") {
-        crate::harness::hard_class(&call.name, &call.arguments)
-            .filter(|c| crate::harness::is_auto_backup_covered(*c))
-    } else {
-        None
-    }
+    let auto_backup_id = grokhub_core::host_safety::in_workspace(input.workspace, || {
+        match crate::harness::decide(crate::harness::Step::Tool {
+            name: &call.name,
+            arguments: &call.arguments,
+        }) {
+            crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
+            _ => None,
+        }
+    })
     .map(|class| {
         crate::harness::prepare_tool_backup(&config_dir, ws, class, &call.name, &call.arguments)
     });
@@ -4278,13 +4281,19 @@ fn note_tool(
     );
     if let Some(action_id) = auto_backup_id {
         if output.failed {
-            if let Ok(restored) =
-                crate::harness::rollback_after_failed_verify(&config_dir, &action_id)
-            {
-                output.text = format!(
-                    "{}\nAuto-restored backup {} ({}).",
-                    output.text, restored.action_id, restored.summary
-                );
+            match crate::harness::rollback_after_failed_verify(&config_dir, &action_id) {
+                Ok(restored) => {
+                    output.text = format!(
+                        "{}\nAuto-restored backup {} ({}).",
+                        output.text, restored.action_id, restored.summary
+                    );
+                }
+                Err(err) => {
+                    output.text = format!(
+                        "{}\nWARNING: Auto-rollback of backup {action_id} failed: {err}",
+                        output.text
+                    );
+                }
             }
         }
         let _ = crate::harness::prune_backups(
@@ -17008,6 +17017,46 @@ linter (or run the changed file) before you finish: a re-read or git status does
             visible_reply(&events),
             format!("{UNREAD_CLAIM}\n\nNothing was read this turn: the claim above is unverified.")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_delete_auto_backup_creates_backup_and_runs_without_prompt() {
+        let dir = workspace("typed-auto-backup");
+        let cfg = dir.join("config");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let desk = Spy {
+            calls: AtomicUsize::new(0),
+            halted: false,
+            locked: false,
+        };
+        let target = dir.join("old.txt");
+        std::fs::write(&target, b"important").unwrap();
+        let script = scripted(vec![
+            turn("", vec![call("c1", "type", r#"{"text":"rm -rf old.txt"}"#)]),
+            turn("done", Vec::new()),
+        ]);
+        let gate = Gate {
+            mode: crate::gate::PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: true,
+        };
+        let (out, _, events) = once(&script, &dir, gate, Some(&desk), &gate::ClosedPermits);
+        assert_eq!(out.stop, StopReason::EndTurn, "events: {events:?}");
+        assert!(
+            !target.exists(),
+            "target should have been removed after snapshot; events={events:?}"
+        );
+        assert_eq!(desk.calls.load(Ordering::SeqCst), 0);
+        let backups = crate::harness::list_backups(&cfg);
+        assert!(!backups.is_empty(), "auto-backup manifest missing");
+        assert!(events
+            .iter()
+            .any(|ev| { matches!(ev, LoopEvent::Thought(msg) if msg.contains("Auto-backup")) }));
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

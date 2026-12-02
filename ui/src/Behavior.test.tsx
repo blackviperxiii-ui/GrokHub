@@ -2,11 +2,16 @@ import { Activity } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Behavior as Shape, BehaviorPage } from "./api";
+import type { Behavior as Shape, BehaviorPage, MemoryNotes, PersonalGroupKey } from "./api";
 
 const api = vi.hoisted(() => ({
   getBehavior: vi.fn<() => Promise<BehaviorPage>>(),
   saveBehavior: vi.fn<(closeToTray: boolean, behavior: Shape) => Promise<BehaviorPage>>(),
+  getMemory: vi.fn<() => Promise<MemoryNotes>>(),
+  editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
+  pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
+  addPersonalFact: vi.fn<(text: string, group: PersonalGroupKey) => Promise<MemoryNotes>>(),
+  setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -57,6 +62,11 @@ describe("Behavior", () => {
   beforeEach(() => {
     api.getBehavior.mockReset().mockResolvedValue(page());
     api.saveBehavior.mockReset();
+    api.getMemory.mockReset().mockRejectedValue("not-loaded");
+    api.editMemoryRow.mockReset();
+    api.pauseMemoryRow.mockReset();
+    api.addPersonalFact.mockReset();
+    api.setMemoryWrites.mockReset();
   });
 
   it("starts with autocomplete and quiet hours off, without a daily budget cap", async () => {
@@ -182,5 +192,76 @@ describe("Behavior", () => {
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
+  });
+
+  it("surfaces active learning loops alongside behavioral settings and lets users steer them", async () => {
+    const loopRow: MemoryNotes["rows"][number] = {
+      id: "beh-loop-1",
+      text: "Prefer direct execution over planning-only pauses",
+      source: "reflected from chat",
+      updated: "2026-12-02T00:00:00Z",
+      proposed: false,
+      paused: false,
+      group: "How you like things done",
+      corrects: "",
+      category: "workflow",
+      aliases: [],
+      whySaved: "User prefers shipping verified fixes",
+      learned: "Run verification commands right after editing",
+      continueLearning: "Track fastest Rust & Vitest loops",
+    };
+    const mem = (rows: MemoryNotes["rows"], writesOn = true): MemoryNotes => ({
+      global: "",
+      workspace: "",
+      globalPath: "/cfg/memory/MEMORY.md",
+      workspacePath: "/ws/MEMORY.md",
+      amr: true,
+      writesOn,
+      rows,
+      cleanup: null,
+    });
+    api.getMemory.mockResolvedValue(mem([loopRow]));
+    api.pauseMemoryRow.mockResolvedValue(mem([{ ...loopRow, paused: true }]));
+    api.addPersonalFact.mockResolvedValue(
+      mem([
+        loopRow,
+        {
+          ...loopRow,
+          id: "beh-loop-2",
+          text: "Always check dark and light themes",
+          learned: "",
+          continueLearning: "Verify contrast on both themes",
+        },
+      ]),
+    );
+    api.setMemoryWrites.mockResolvedValue(mem([loopRow], false));
+
+    render(<Behavior tray />);
+    const section = await screen.findByRole("region", { name: "Habit and learning loops" });
+    expect(section).toHaveTextContent("Run verification commands right after editing");
+    expect(section).toHaveTextContent("Track fastest Rust & Vitest loops");
+
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: "Pause habit loop Prefer direct execution over planning-only pauses",
+      }),
+    );
+    expect(api.pauseMemoryRow).toHaveBeenCalledWith("beh-loop-1", true);
+    expect(await screen.findByText("Paused habit loop.")).toBeVisible();
+
+    await userEvent.type(
+      screen.getByLabelText("Add a habit or workflow rule"),
+      "Always check dark and light themes",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(api.addPersonalFact).toHaveBeenCalledWith(
+      "Always check dark and light themes",
+      "thinking",
+    );
+    expect(await screen.findByText("Added habit rule.")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("switch", { name: "Adapt from contextual learning" }));
+    expect(api.setMemoryWrites).toHaveBeenCalledWith(false);
+    expect(await screen.findByText("Contextual learning paused.")).toBeVisible();
   });
 });

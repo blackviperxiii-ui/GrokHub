@@ -615,7 +615,38 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x0080) // FILE_READ_ATTRIBUTES
+            .share_mode(0x07)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` owns a valid handle and `info` is zero-initialized out-param storage.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        (ok != 0).then_some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    match (file_id(a), file_id(b)) {
+        (Some(id_a), Some(id_b)) => id_a == id_b,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
@@ -1355,6 +1386,28 @@ mod tests {
         assert!(!read.failed, "{}", read.text);
         assert!(read.text.contains("hello from chat"), "{}", read.text);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn person_only_file_blocks_hard_linked_consent_store() {
+        let root = crate::harness::test_dir("consent-hardlink");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let consent = crate::harness::consent_path(&cfg);
+        if let Some(parent) = consent.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&consent, "{}").unwrap();
+        let link = ws.join("alias.jsonl");
+        if std::fs::hard_link(&consent, &link).is_ok() {
+            assert!(
+                person_only_file(&cfg, &link).is_some(),
+                "hardlink to consent store must be refused"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
