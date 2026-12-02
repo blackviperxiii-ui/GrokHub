@@ -163,7 +163,12 @@ pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str>
         // its canary turns and its own small work (see super::trial).
         return Some("score:probation");
     }
-    if let Some(expires) = card.expires.as_deref() {
+    if let Some(expires) = card
+        .expires
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if expires <= utc_day_key(ctx.now_ms + EXPIRY_STOP_DAYS * DAY_MS).as_str() {
             return Some("score:expiring");
         }
@@ -391,7 +396,12 @@ fn risk(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
     // No app-side remaining-quota threshold steers away from OpenRouterFree;
     // server responses govern limits.
     let _ = &ctx.quota;
-    if let Some(expires) = card.expires.as_deref() {
+    if let Some(expires) = card
+        .expires
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if expires <= utc_day_key(ctx.now_ms + EXPIRY_RISK_DAYS * DAY_MS).as_str() {
             risk += 0.2;
         }
@@ -742,7 +752,7 @@ mod tests {
         let quota = QuotaLedger::default();
         let c = ctx(&quota, Some(TaskSize::Short));
         assert_eq!(bar(&free, &c), None);
-        // On a Paid account, no internal counter blocks free models; let the server decide.
+        // A spent free daily quota bars :free models even on a Paid account, while paid models remain routable.
         let quota = QuotaLedger {
             openrouter: OpenRouterQuota {
                 state: OpenRouterState::Paid,
@@ -752,7 +762,18 @@ mod tests {
             ..QuotaLedger::default()
         };
         let c = ctx(&quota, Some(TaskSize::Short));
-        assert_eq!(bar(&free, &c), None);
+        assert_eq!(bar(&free, &c), Some("score:quota:openrouter"));
+        let paid = rec("openrouter/vendor/paid", &[SourceKind::OpenAiCompatible]);
+        assert_eq!(bar(&paid, &c), None);
+        let quota_left = QuotaLedger {
+            openrouter: OpenRouterQuota {
+                state: OpenRouterState::Paid,
+                free_daily_remaining: Some(1),
+                ..OpenRouterQuota::default()
+            },
+            ..QuotaLedger::default()
+        };
+        assert_eq!(bar(&free, &ctx(&quota_left, Some(TaskSize::Short))), None);
     }
 
     #[test]
@@ -990,6 +1011,11 @@ mod tests {
         let mut early = ctx(&quota, Some(TaskSize::Short));
         early.now_ms = 1_793_548_800_000; // 2026-11-01
         assert_eq!(bar(&dots, &early), None);
+        // Empty/whitespace expires string does not falsely bar or penalize.
+        let mut blank = dots.clone();
+        blank.meta.card.expires = Some("  ".into());
+        assert_eq!(bar(&blank, &c), None);
+        assert_eq!(risk(&blank, &c), 0.0);
     }
 
     #[test]

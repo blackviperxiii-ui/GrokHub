@@ -791,7 +791,8 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                 run.capped = true;
                 continue;
             }
-            let mut passed = 0;
+            let mut passed = 0u32;
+            let mut completed = 0u32;
             for (item, call) in items.iter().zip(&calls) {
                 if !(env.guard)() {
                     return run;
@@ -802,6 +803,7 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                 max_reasoning = max_reasoning.max(reply.reasoning_tokens);
                 (env.on_call)(call, &reply);
                 if (200..300).contains(&reply.status) {
+                    completed += 1;
                     cache
                         .latencies
                         .entry(key.clone())
@@ -812,11 +814,13 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                     }
                 }
             }
-            cache
-                .scores
-                .entry(key.clone())
-                .or_default()
-                .insert(class.to_string(), (passed, items.len() as u32));
+            if completed == items.len() as u32 {
+                cache
+                    .scores
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(class.to_string(), (passed, completed));
+            }
         }
     }
     run
@@ -1031,5 +1035,59 @@ mod reason_eval_tests {
             profiles: &profiles,
         };
         assert!(table_candidates(&inp, "chat:default", 25_000).is_empty());
+    }
+
+    #[test]
+    fn run_evals_does_not_cache_zero_quality_when_transport_fails() {
+        struct FailTransport;
+        impl ProbeTransport for FailTransport {
+            fn send(&mut self, _call: &ProbeCall) -> Result<ProbeReply, String> {
+                Err("503 outage".into())
+            }
+        }
+
+        let mut reg = Registry::default();
+        reg.entitlement.credential = grokhub_core::model_registry::Credential::Plan;
+        let meta = grokhub_core::model_registry::ModelMeta {
+            id: "grok-4.7".into(),
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            api_shape: Some("responses".into()),
+            ..Default::default()
+        };
+        reg.apply_refresh(
+            &[grokhub_core::model_registry::Listing::new(
+                grokhub_core::model_registry::SourceKind::XaiApi,
+                vec![meta.clone()],
+            )],
+            &[],
+            1,
+        );
+        let mut prof = ModelProfile::default();
+        prof.usable = true;
+        prof.source_hash = "h1".into();
+        prof.metadata.efforts = meta.efforts.clone();
+        let mut profiles = BTreeMap::new();
+        profiles.insert("grok-4.7".into(), prof);
+        let inp = TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        };
+        let mut cache = EvalCache::default();
+        let mut tr = FailTransport;
+        let mut guard = || true;
+        let mut on_call = |_: &ProbeCall, _: &ProbeReply| {};
+        let run = run_evals(
+            &inp,
+            &mut cache,
+            EvalEnv {
+                transport: &mut tr,
+                guard: &mut guard,
+                on_call: &mut on_call,
+            },
+        );
+        assert!(run.calls > 0);
+        let key = cache_key("h1", Some("medium"));
+        assert_eq!(cache.quality(&key, "chat:default"), None);
     }
 }
