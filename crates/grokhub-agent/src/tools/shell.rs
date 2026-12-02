@@ -2502,6 +2502,15 @@ mod win {
         wide
     }
 
+    fn env_block_ptr(env_block: &[u16], flags: &mut u32) -> *const core::ffi::c_void {
+        if env_block.len() <= 2 {
+            ptr::null()
+        } else {
+            *flags |= CREATE_UNICODE_ENVIRONMENT;
+            env_block.as_ptr().cast()
+        }
+    }
+
     #[cfg(test)]
     std::thread_local! {
         static TEST_CONTAINER_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2676,7 +2685,10 @@ mod win {
             encode_ps(&with_exit_epilogue(command))
         );
         let dir = super::plain_dir(&cwd.display().to_string());
-        let env = crate::sandbox::windows::proxy_env(plan);
+        let env: Vec<(String, String)> = crate::package_age::env()
+            .into_iter()
+            .chain(crate::sandbox::windows::proxy_env(plan))
+            .collect();
         let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
@@ -2844,12 +2856,7 @@ mod win {
                 let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
                 let env_block = env_wide(env);
                 let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
-                let env_ptr: *const core::ffi::c_void = if env.is_empty() {
-                    ptr::null()
-                } else {
-                    flags |= CREATE_UNICODE_ENVIRONMENT;
-                    env_block.as_ptr().cast()
-                };
+                let env_ptr = env_block_ptr(&env_block, &mut flags);
                 let created = create_process(
                     token,
                     &app,
@@ -3261,12 +3268,7 @@ mod win {
             si.hStdError = guard.stderr_write;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
-            let env_ptr: *const core::ffi::c_void = if env.is_empty() {
-                ptr::null()
-            } else {
-                flags |= CREATE_UNICODE_ENVIRONMENT;
-                env_block.as_ptr().cast()
-            };
+            let env_ptr = env_block_ptr(&env_block, &mut flags);
             let created = create_process(
                 token,
                 &app,
@@ -3424,5 +3426,19 @@ mod win {
         }
         assert!(!process_alive(pid), "child {pid} still alive");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn env_block_ptr_enables_unicode_env_when_extra_is_empty() {
+        let block = super::win::env_wide(&[]);
+        assert!(
+            block.len() > 2,
+            "package_age env entries should populate env_wide"
+        );
+        let mut flags = 0u32;
+        let ptr = super::win::env_block_ptr(&block, &mut flags);
+        assert!(!ptr.is_null());
+        assert_ne!(flags, 0);
     }
 }
