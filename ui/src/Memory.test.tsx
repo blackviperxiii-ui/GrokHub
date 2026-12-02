@@ -33,6 +33,10 @@ const api = vi.hoisted(() => ({
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   approveMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   undoProfileCleanup: vi.fn<() => Promise<MemoryNotes>>(),
+  cleanupRawChatNoise: vi.fn<
+    () => Promise<{ cleaned: number; locked: number; message: string; notes: MemoryNotes }>
+  >(),
+  undoRawChatNoise: vi.fn<() => Promise<MemoryNotes>>(),
   setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
   addPersonalFact: vi.fn<(text: string, group: string) => Promise<MemoryNotes>>(),
@@ -356,7 +360,7 @@ describe("Memory", () => {
     api.getMemory.mockResolvedValue(learned);
     api.approveMemoryRow.mockResolvedValue(learned);
     api.forgetMemoryRow.mockResolvedValue(notes());
-    api.setMemoryWrites.mockResolvedValue(notes({ writesOn: false }));
+    api.setMemoryWrites.mockResolvedValue(notes({ writesOn: false, rows: [LUNCH] }));
     render(<Memory />);
     const list = await screen.findByRole("list", { name: "About you" });
     expect(list).toHaveTextContent("Lunch is at noon on Friday");
@@ -636,6 +640,107 @@ describe("Memory", () => {
       expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
       expect(await screen.findByText("Kept one line and forgot the other.")).toBeInTheDocument();
       expect(screen.getByText("Map of 1 lines")).toBeVisible();
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("renders contextual card fields, matches them in search, and explains SOUL/USER/MEMORY boundaries", async () => {
+    const ctxRow = {
+      id: "ctx-1",
+      text: "Prefers autonomous end-to-end tool verification",
+      source: "reflected from chat (turn 4)",
+      updated: "2026-12-02T00:00:00Z",
+      proposed: false,
+      paused: false,
+      group: "How you like things done",
+      corrects: "",
+      category: "workflow",
+      aliases: [],
+      whySaved: "Requested full verification before stopping at planning checkpoints",
+      learned: "Run edits and test suites in one pass",
+      continueLearning: "Track fastest regression checks per crate",
+    };
+    api.getMemory.mockResolvedValue(notes({ amr: true, rows: [ctxRow, DOG] }));
+    api.reflectMemory.mockResolvedValue({
+      status: "Reflect: checked 1 chat, added 1",
+      diff: "+ Prefers autonomous end-to-end tool verification",
+      boundaryNote:
+        "Personal contextual cards stay in local AMR memory, separate from SOUL.md (voice), MEMORY.md (manual notes), and USER.md (generated profile).",
+      files: memFiles(),
+    });
+    render(<Memory />);
+
+    const boundaries = await screen.findByRole("region", { name: "Memory boundaries" });
+    expect(boundaries).toHaveTextContent("Personal contextual cards");
+    expect(boundaries).toHaveTextContent("SOUL.md");
+    expect(boundaries).toHaveTextContent("USER.md");
+    expect(boundaries).toHaveTextContent("MEMORY.md");
+
+    const list = screen.getByRole("list", { name: "How you like things done" });
+    expect(list).toHaveTextContent("Workflow");
+    expect(list).toHaveTextContent("Why saved");
+    expect(list).toHaveTextContent(
+      "Requested full verification before stopping at planning checkpoints",
+    );
+    expect(list).toHaveTextContent("What was learned");
+    expect(list).toHaveTextContent("Run edits and test suites in one pass");
+    expect(list).toHaveTextContent("Continue learning");
+    expect(list).toHaveTextContent("Track fastest regression checks per crate");
+
+    await userEvent.type(screen.getByLabelText("Search what it knows"), "regression");
+    expect(screen.getByRole("list", { name: "How you like things done" })).toBeVisible();
+    expect(screen.queryByRole("list", { name: "About you" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Reflect" }));
+    const lastReflect = await screen.findByLabelText("Last reflect");
+    expect(lastReflect).toHaveTextContent("separate from SOUL.md (voice), MEMORY.md");
+  });
+
+  it("cleans up legacy raw chat noise and supports Undo on desktop while hiding cleanup on web", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG], noiseCount: 2 }));
+    const webView = render(<Memory />);
+    await screen.findByRole("list", { name: "About you" });
+    expect(screen.queryByRole("group", { name: "Raw chat cleanup" })).toBeNull();
+    webView.unmount();
+
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {};
+    try {
+      const afterClean = notes({
+        rows: [DOG],
+        noiseCount: 0,
+        noiseCleanup: { cleaned: 2, undoUntil: "2027-01-01" },
+      });
+      api.getMemory.mockResolvedValue(notes({ rows: [DOG], noiseCount: 2 }));
+      api.cleanupRawChatNoise.mockResolvedValue({
+        cleaned: 2,
+        locked: 0,
+        message:
+          "Archived 2 raw chat quote cards from Personal contextual memory. SOUL.md, MEMORY.md, and USER.md were not touched.",
+        notes: afterClean,
+      });
+      api.undoRawChatNoise.mockResolvedValue(notes({ rows: [DOG], noiseCount: 2 }));
+
+      render(<Memory />);
+      const banner = await screen.findByRole("group", { name: "Raw chat cleanup" });
+      expect(banner).toHaveTextContent("Found 2 legacy raw chat quotes");
+      await userEvent.click(within(banner).getByRole("button", { name: "Clean up chat noise" }));
+      expect(api.cleanupRawChatNoise).toHaveBeenCalledTimes(1);
+      expect(
+        await screen.findByText(
+          "Archived 2 raw chat quote cards from Personal contextual memory. SOUL.md, MEMORY.md, and USER.md were not touched.",
+        ),
+      ).toBeInTheDocument();
+
+      const undoBanner = screen.getByRole("group", { name: "Raw chat cleanup undo" });
+      expect(undoBanner).toHaveTextContent("Undo brings them back until 2027-01-01.");
+      await userEvent.click(within(undoBanner).getByRole("button", { name: "Undo" }));
+      expect(api.undoRawChatNoise).toHaveBeenCalledTimes(1);
+      expect(
+        await screen.findByText("Undone. The archived chat cards are back."),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "Raw chat cleanup" })).toBeVisible();
     } finally {
       delete w.__TAURI_INTERNALS__;
     }

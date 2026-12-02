@@ -10572,6 +10572,8 @@ pub fn run() {
             memory_graph,
             wipe_personal,
             memory::undo_profile_cleanup,
+            memory::cleanup_raw_chat_noise,
+            memory::undo_raw_chat_noise,
             get_memory_files,
             save_memory_file,
             restore_memory_file,

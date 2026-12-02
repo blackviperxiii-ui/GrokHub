@@ -2,12 +2,16 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { LearnedAct, LearnedRow, LearnedTrust, LearnedView, TrustRow } from "./api";
+import type { LearnedAct, LearnedRow, LearnedTrust, LearnedView, MemoryNotes, TrustRow } from "./api";
 
 const api = vi.hoisted(() => ({
   getLearned: vi.fn<() => Promise<LearnedView>>(),
   learnedAct: vi.fn<(act: LearnedAct) => Promise<LearnedView>>(),
   learnedSay: vi.fn<(line: string) => Promise<string>>(),
+  getMemory: vi.fn<() => Promise<MemoryNotes>>(),
+  editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
+  pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
+  forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -52,9 +56,23 @@ function line(name: string) {
   return within(list.getByRole("listitem", { name }));
 }
 
+function memNotes(rows: MemoryNotes["rows"] = []): MemoryNotes {
+  return {
+    global: "",
+    workspace: "",
+    globalPath: "/cfg/memory/MEMORY.md",
+    workspacePath: "/ws/MEMORY.md",
+    amr: true,
+    writesOn: true,
+    rows,
+    cleanup: null,
+  };
+}
+
 describe("Learned", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    api.getMemory.mockResolvedValue(memNotes());
   });
 
   it("says so when nothing is learned, with no Forget everything", async () => {
@@ -299,5 +317,61 @@ describe("Learned", () => {
     api.getLearned.mockRejectedValue("The learning files can't be read.");
     render(<Learned />);
     expect(await screen.findByRole("status")).toHaveTextContent("The learning files can't be read.");
+  });
+
+  it("surfaces active contextual learning loops and lets the user steer, pause, and forget them", async () => {
+    const loopRow: MemoryNotes["rows"][number] = {
+      id: "ctx-loop-1",
+      text: "Verify builds with full test runs before replying",
+      source: "reflected from chat",
+      updated: "2026-12-02T00:00:00Z",
+      proposed: false,
+      paused: false,
+      group: "How you like things done",
+      corrects: "",
+      category: "workflow",
+      aliases: [],
+      whySaved: "User rejects unverified edits",
+      learned: "Run lint, build, and tests in one pass",
+      continueLearning: "Check which command catches regressions fastest",
+    };
+    api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
+    api.getMemory.mockResolvedValue(memNotes([loopRow]));
+    api.editMemoryRow.mockResolvedValue(
+      memNotes([{ ...loopRow, text: "Always run full CI checks first" }]),
+    );
+    api.pauseMemoryRow.mockResolvedValue(
+      memNotes([{ ...loopRow, text: "Always run full CI checks first", paused: true }]),
+    );
+    api.forgetMemoryRow.mockResolvedValue(memNotes([]));
+
+    render(<Learned />);
+    const loopList = await screen.findByRole("list", { name: "Contextual learning loops" });
+    expect(loopList).toHaveTextContent("Run lint, build, and tests in one pass");
+    expect(loopList).toHaveTextContent("Check which command catches regressions fastest");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Edit loop Verify builds with full test runs before replying" }),
+    );
+    const input = screen.getByLabelText("Steer Verify builds with full test runs before replying");
+    await userEvent.clear(input);
+    await userEvent.type(input, "Always run full CI checks first");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.editMemoryRow).toHaveBeenCalledWith("ctx-loop-1", "Always run full CI checks first");
+    expect(await screen.findByText("Always run full CI checks first")).toBeVisible();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Pause loop Always run full CI checks first" }),
+    );
+    expect(api.pauseMemoryRow).toHaveBeenCalledWith("ctx-loop-1", true);
+    expect(
+      await screen.findByRole("button", { name: "Resume loop Always run full CI checks first" }),
+    ).toBeVisible();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Forget loop Always run full CI checks first" }),
+    );
+    expect(api.forgetMemoryRow).toHaveBeenCalledWith("ctx-loop-1");
+    expect(screen.queryByRole("list", { name: "Contextual learning loops" })).toBeNull();
   });
 });
