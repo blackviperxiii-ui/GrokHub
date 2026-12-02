@@ -243,15 +243,9 @@ pub(crate) fn composed(
     (text, typed)
 }
 
-/// The mode for a message sent while nothing runs: always a chat turn,
-/// except that a plan still waiting on approval keeps planning until the
-/// user says "no, just answer".
+/// The mode for a message sent while nothing runs: always a chat turn.
 pub fn pick_mode(state: &ShellState, conversation_id: &str, text: &str) -> agent::SessionMode {
     let mut reads = state.turn_reads.0.lock().unwrap_or_else(|e| e.into_inner());
-    if grokhub_agent::plan_on(conversation_id) && !intent::says_just_answer(text) {
-        reads.remove(conversation_id);
-        return agent::SessionMode::Plan;
-    }
     reads.insert(conversation_id.to_string(), text.to_string());
     agent::SessionMode::Chat
 }

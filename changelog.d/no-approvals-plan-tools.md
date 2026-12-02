@@ -1,0 +1,1 @@
+- Agent: Grok no longer has plan tools that lock a chat into read-only until it writes a plan, and no plan left waiting holds your next message. Multi-step work goes on the to-do list and starts at once, and a refused write in a read-only chat just lists the read tools to use.

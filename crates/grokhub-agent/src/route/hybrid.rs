@@ -642,19 +642,15 @@ mod tests {
             steps[1].to_todo_item("pending"),
         ];
         let args = json!({ "todos": todos }).to_string();
-        let mut gate = crate::gate::Gate::phase_readonly();
         let cancel = crate::CancelToken::new();
         let halted = || false;
         let _res = crate::session_tools::try_run(crate::session_tools::SessionCall {
             name: "todo_write",
             arguments: &args,
-            gate: &mut gate,
             session,
             attended: false,
             cancel: &cancel,
             halted: &halted,
-            base_readonly: false,
-            plan_at_start: false,
             on_event: &mut |_| {},
         });
 

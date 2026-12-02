@@ -1048,9 +1048,13 @@ mod tests {
         assert!(text.contains("read_file"));
         assert!(text.contains("Cabin rule line."));
         assert!(text.contains("Prefer small patches."));
-        // Chat is not permanently read-only; Plan/Ask are. Never invent a
-        // blanket "read-only phase" that blocks host work when tools are listed.
+        // Chat is not permanently read-only; Ask and side-asks are. Never invent
+        // a blanket "read-only phase" that blocks host work when tools are listed.
         assert!(text.contains("Never invent a permanent \"read-only phase\""));
+        assert!(text.contains(
+            "- Ask sessions and side-asks are read-only: only inspect tools are offered then."
+        ));
+        assert!(!text.contains("exit_plan_mode"));
         assert!(text.contains("sealed Installed-app learnings"));
         assert!(!text.contains("You are Grok, a read-only coding assistant"));
         let _ = std::fs::remove_dir_all(&dir);

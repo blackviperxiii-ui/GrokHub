@@ -854,10 +854,7 @@ impl NativeEngine {
             name: pick.tool.to_string(),
             arguments: pick.args.to_string(),
         };
-        let mut gate = self.gate;
-        if crate::session_tools::plan_on(&session) {
-            gate.readonly_session = true;
-        }
+        let gate = self.gate;
         let policy = crate::perm::Policy::load(&self.workspace);
         let base = decide_with(
             &gate,

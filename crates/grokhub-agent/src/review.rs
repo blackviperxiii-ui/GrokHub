@@ -228,12 +228,15 @@ pub fn base_for(session: &str) -> Result<Option<Base>, String> {
 }
 
 /// What stands between two approved plans in the record.
+#[cfg(test)]
 const LATER_PLAN: &str = "Approved after that; where the two differ, this one counts:";
 
 /// Keeps the plan the person approved, after the ones approved before: the
 /// session's change is reviewed from its first commit, so work done under
 /// an earlier plan is checked against that plan too. `added` is what the
-/// person wrote when they approved, or nothing.
+/// person wrote when they approved, or nothing. No tool records a plan any
+/// more, so only tests write the record; a session that has one keeps it.
+#[cfg(test)]
 pub(crate) fn save_plan(session: &str, text: &str, added: &str) {
     save_plan_with(session, text, added, write_record);
 }
@@ -241,6 +244,7 @@ pub(crate) fn save_plan(session: &str, text: &str, added: &str) {
 /// [`save_plan`] with the write given. The record is taken away first, so
 /// a write that fails leaves no plan, never the one approved before: a
 /// review then says it had no plan.
+#[cfg(test)]
 fn save_plan_with(
     session: &str,
     text: &str,

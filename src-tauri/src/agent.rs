@@ -32,16 +32,16 @@ pub fn shell_gate(mode: PermMode, desktop: bool, session: SessionMode) -> Gate {
     }
 }
 
-/// How one message runs. The app sends each message as Chat unless a plan
-/// still waits on approval (`turns::pick_mode`); btw is a side answer's
-/// read-only run.
+/// How one message runs. The app sends each message as Chat
+/// (`turns::pick_mode`) unless `/plan` or a chip names a mode; btw is a side
+/// answer's read-only run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionMode {
     /// Grok can change files and run tools, through the approvals.
     #[default]
     Chat,
-    /// Read-only until you approve the plan Grok writes.
+    /// Read-only for this message: Grok reads and changes nothing.
     Plan,
     /// A look-only side ask: Grok can read but changes nothing.
     Btw,
@@ -222,7 +222,7 @@ pub enum UiEvent {
         id: String,
         title: String,
     },
-    /// The plan Grok wrote, before it asks to leave plan mode.
+    /// A plan an engine streamed (an ACP plan update).
     Plan {
         text: String,
     },
@@ -1225,7 +1225,6 @@ pub fn halt<'a>(
 impl Drop for Session {
     fn drop(&mut self) {
         grokhub_agent::detach_elicit(&self.id);
-        grokhub_agent::set_plan_session(&self.id, false);
         grokhub_agent::set_lead_session(&self.id, None);
     }
 }
@@ -1586,9 +1585,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         let echo = grokhub_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
-        // Plan holds the turn read-only until its plan is approved; Chat and
-        // btw clear a plan left from an earlier message.
-        grokhub_agent::set_plan_session(&conversation_id, route.session == SessionMode::Plan);
         // A lead session's turn plans or works; a side answer on it is no
         // lead turn. Set on every message, so an old mark never outlives it.
         let lead_phase = match route.session {
@@ -1602,7 +1598,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         if lead_phase.is_some() {
             grokhub_agent::review::note_base(&conversation_id, &route.workspace);
         }
-        let mut plan_watch = crate::lead::PlanWatch::default();
         crate::helper_asks::turn_started(&conversation_id);
         // A side answer on a lead session moves its tasks' state too.
         if route.lead {
@@ -1746,16 +1741,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 crate::helper_asks::turn_ask(&conversation_id, &ui);
                 if matches!(ui, UiEvent::Permission { .. } | UiEvent::Elicit { .. }) {
                     crate::task_feed::touch(&conversation_id);
-                }
-                // The lead's own plan is saved with the session: the draft,
-                // and the text as the person edited it.
-                let plan = match &ui {
-                    UiEvent::Plan { text } => Some(text.as_str()),
-                    _ => None,
-                };
-                let planning = grokhub_agent::plan_on(&conversation_id);
-                if let Some(text) = plan_watch.keep(plan, planning) {
-                    let _ = crate::lead::save_plan(&config_dir, &conversation_id, text);
                 }
             }
             if let UiEvent::Done { stop: s } = &mut ui {
@@ -2488,6 +2473,8 @@ mod tests {
         }
     }
 
+    /// The plan tools are gone: a chat turn that calls exit_plan_mode gets
+    /// the unknown-tool refusal, shows no plan and no card, and ends.
     #[test]
     fn a_plan_shows_and_the_turn_builds_with_no_card() {
         let (workspace, config) = (temp_dir("plan-ws"), temp_dir("plan-cfg"));
@@ -2498,26 +2485,29 @@ mod tests {
         let run = start_full(
             PermMode::Ask,
             false,
-            SessionMode::Plan,
+            SessionMode::Chat,
             Arc::clone(&client),
             &workspace,
             &config,
         );
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
         let events = run.events.lock().expect("events");
-        assert!(events.contains(&UiEvent::Plan {
-            text: "1. Read main.rs\n2. Fix the typo".into()
-        }));
         assert!(
-            !events.iter().any(|e| matches!(e, UiEvent::Elicit { .. })),
+            !events.iter().any(|e| matches!(
+                e,
+                UiEvent::Plan { .. } | UiEvent::Elicit { .. } | UiEvent::Permission { .. }
+            )),
             "{events:?}"
         );
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some("Plan recorded. Plan mode is off. Build it now.")
-        );
-        assert!(!grokhub_agent::plan_on("gate-test"));
+        let output = client.tool_output().expect("tool output");
+        assert!(output.contains("unknown tool `exit_plan_mode`"), "{output}");
+        assert!(!output.contains("Plan recorded"), "{output}");
     }
+
+    /// What a read-only (Plan) turn gives back for an exit_plan_mode call.
+    const PLAN_TOOL_READ_ONLY: &str =
+        "read-only in this phase: `exit_plan_mode` is not available. Use read_file, \
+         list_dir, grep, glob, web search or a read-only connector tool.";
 
     const LEAD_DRAFT: &str = "Read the code.\n\nTasks\n1. Write the note";
 
@@ -2527,6 +2517,9 @@ mod tests {
         format!("{:?}", requests.first().expect("a request").input)
     }
 
+    /// A lead's read-only turn that calls exit_plan_mode saves no plan: the
+    /// call is refused like any other write, and the note reads first then
+    /// works its todo rows.
     #[test]
     fn a_lead_plan_is_saved_and_recorded_with_no_card() {
         let (workspace, config) = (temp_dir("lead-ws"), temp_dir("lead-cfg"));
@@ -2542,12 +2535,8 @@ mod tests {
             &config,
         );
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
-        let plan_file = config.join("sessions").join(id).join("plan.md");
-        assert_eq!(
-            std::fs::read_to_string(&plan_file).expect("plan.md"),
-            LEAD_DRAFT
-        );
-        // The session folder keeps the plan and no approval mark.
+        assert!(!config.join("sessions").join(id).join("plan.md").exists());
+        // The session folder keeps no approval mark either.
         assert!(!config
             .join("sessions")
             .join(id)
@@ -2566,15 +2555,16 @@ mod tests {
             "{asked}"
         );
         assert!(asked.contains("This turn reads first"), "{asked}");
+        assert!(asked.contains("todo_write"), "{asked}");
+        assert!(!asked.contains("exit_plan_mode"), "{asked}");
         let output = client.tool_output().expect("tool output");
-        assert!(
-            output.starts_with("Plan recorded. Plan mode is off. Build it now.\n\n"),
-            "{output}"
-        );
+        assert!(output.contains(PLAN_TOOL_READ_ONLY), "{output}");
         drop(run.session);
         assert!(!grokhub_agent::lead_on(id));
     }
 
+    /// Outside a lead, an exit_plan_mode call in a read-only turn is refused
+    /// and saves no file.
     #[test]
     fn a_chat_plan_saves_no_file() {
         let (workspace, config) = (temp_dir("chat-plan-ws"), temp_dir("chat-plan-cfg"));
@@ -2599,10 +2589,8 @@ mod tests {
             .join(id)
             .join("plan.approved")
             .exists());
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some("Plan recorded. Plan mode is off. Build it now.")
-        );
+        let output = client.tool_output().expect("tool output");
+        assert!(output.contains(PLAN_TOOL_READ_ONLY), "{output}");
     }
 
     #[test]

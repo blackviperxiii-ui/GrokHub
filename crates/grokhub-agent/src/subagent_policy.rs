@@ -681,8 +681,10 @@ mod tests {
         set_lead_session(session, None);
     }
 
+    /// A lead turn that reads first and then works its rows is one turn:
+    /// its explore helpers and its working helpers share one count.
     #[test]
-    fn an_approval_keeps_the_lead_turns_count() {
+    fn a_reading_lead_turn_keeps_one_helper_count() {
         use crate::lead::{set_lead_session, LeadPhase};
         let session = "policy-lead-approve-test";
         set_lead_session(session, Some(LeadPhase::Plan));
@@ -695,7 +697,6 @@ mod tests {
             };
             drop(admit(&explore).expect("within the lead turn's ten"));
         }
-        crate::lead::plan_recorded(session);
         assert_eq!(
             admit(&Ask {
                 session,

@@ -1180,8 +1180,6 @@ mod tests {
                 "todo_write",
                 "ask_user_question",
                 "report_findings",
-                "enter_plan_mode",
-                "exit_plan_mode",
                 "spawn_subagent",
                 "skill_list",
                 "connection_list",
