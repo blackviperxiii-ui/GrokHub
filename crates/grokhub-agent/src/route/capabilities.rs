@@ -480,7 +480,7 @@ fn version_boost(id: &str) -> u8 {
     // grok-4.3 → small; grok-4.7+ → larger. Cap so seed can still differentiate.
     let minor = v.get(1).copied().unwrap_or(0);
     let major = v.first().copied().unwrap_or(0);
-    ((major.saturating_mul(2) + minor) as u8).min(20)
+    major.saturating_mul(2).saturating_add(minor).min(20) as u8
 }
 
 /// Curated research overlays. Returns true when any axis was changed by seed.
@@ -684,5 +684,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn version_boost_saturates_above_255_instead_of_wrapping() {
+        assert_eq!(version_boost("model-2048"), 20);
+        assert_eq!(version_boost("llama-3.256"), 20);
     }
 }

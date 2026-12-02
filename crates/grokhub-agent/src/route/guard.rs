@@ -109,14 +109,14 @@ pub fn tally(
         if r.episode.is_empty() || !holdout_eligible(&r.class) {
             continue;
         }
-        let since = overrides.get(&r.class).map(|o| o.at_ms).unwrap_or(0);
+        let canon = class_row(&r.class).map_or(r.class.as_str(), |row| row.class);
+        let since = overrides.get(canon).map(|o| o.at_ms).unwrap_or(0);
         if ts.get(i).copied().unwrap_or(0) < since {
             continue;
         }
-        let e =
-            episodes
-                .entry(r.episode.as_str())
-                .or_insert((r.class.as_str(), r.holdout, Vec::new()));
+        let e = episodes
+            .entry(r.episode.as_str())
+            .or_insert((canon, r.holdout, Vec::new()));
         e.2.push(r.span_id.as_str());
     }
     let mut stats: BTreeMap<String, ClassStats> = BTreeMap::new();
@@ -211,7 +211,7 @@ pub fn run_guard(config_dir: &Path, now_ms: u64) -> GuardRun {
         let Some(row) = class_row(&class) else {
             continue;
         };
-        let o = overrides.entry(class.clone()).or_default();
+        let o = overrides.entry(row.class.to_string()).or_default();
         o.steps = o.steps.saturating_add(1);
         o.at_ms = now_ms;
         let s = stats[&class];
@@ -365,6 +365,48 @@ mod tests {
         );
         // The records that judged the old start no longer count.
         assert!(run_guard(&dir, now + 3000).reverted.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_guard_canonicalizes_alias_classes_in_overrides() {
+        let dir = crate::harness::test_dir("guard-alias-canon");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let now = 20_000;
+        let mut lines = String::new();
+        for i in 0..150 {
+            let holdout = i >= 50;
+            let ep = format!("alias-ep-{i}");
+            let ok = if holdout { i < 140 } else { i < 30 };
+            let mut span = crate::harness::Span::soft_allow(
+                ROUTE_TRACE,
+                "model.call",
+                "{}",
+                &ep,
+                &format!("sa{i}"),
+                crate::harness::AccessMode::Supervised,
+                "xai",
+            );
+            let mut rr = rec(&ep, holdout, &format!("sa{i}"));
+            rr.class = "chat:turn".into();
+            span.route = Some(Box::new(rr));
+            crate::harness::append_span(&dir, &span).unwrap();
+            let o = outcome(
+                &ep,
+                if ok {
+                    OutcomeResult::Success
+                } else {
+                    OutcomeResult::Failure
+                },
+            );
+            lines.push_str(&serde_json::to_string(&o).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(grokhub_core::outcome::outcomes_path(&dir), lines).unwrap();
+        let run = run_guard(&dir, now + 2000);
+        assert_eq!(run.reverted.len(), 1);
+        assert!(load_overrides(&dir).contains_key("chat:default"));
+        assert!(!load_overrides(&dir).contains_key("chat:turn"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
