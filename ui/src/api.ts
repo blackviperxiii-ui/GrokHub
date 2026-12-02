@@ -3943,6 +3943,80 @@ export function diagnosticsSave(): Promise<DiagnosticsSaved> {
   return invoke<DiagnosticsSaved>("diagnostics_save");
 }
 
+export type ErrorCategory =
+  | "panic"
+  | "tauri"
+  | "ui"
+  | "localModel"
+  | "download"
+  | "mcp"
+  | "routing"
+  | "tool"
+  | "settings"
+  | "other";
+
+export type HealOutcome = "healed" | "partiallyHealed" | "needsDev";
+
+export interface HealAttempt {
+  atMs: number;
+  action: string;
+  outcome: HealOutcome;
+  detail: string;
+}
+
+export interface ErrorReport {
+  id: string;
+  fingerprint: string;
+  category: ErrorCategory;
+  message: string;
+  stack: string;
+  occurredAtMs: number;
+  appVersion: string;
+  commit: string;
+  os: string;
+  arch: string;
+  hardware: string;
+  healAttempts: HealAttempt[];
+  outcome: HealOutcome;
+  count: number;
+}
+
+export interface ErrorReportsPage {
+  reports: ErrorReport[];
+  note: string;
+}
+
+export interface ErrorReportsExport {
+  json: string;
+  markdown: string;
+  path: string | null;
+  status: string;
+}
+
+export function getErrorReports(): Promise<ErrorReportsPage> {
+  return invoke<ErrorReportsPage>("get_error_reports");
+}
+
+export function getErrorReport(id: string): Promise<ErrorReport> {
+  return invoke<ErrorReport>("get_error_report", { id });
+}
+
+export function reportError(
+  category: ErrorCategory | string,
+  message: string,
+  stack: string,
+): Promise<ErrorReport> {
+  return invoke<ErrorReport>("report_error", { category, message, stack });
+}
+
+export function exportErrorReports(save: boolean): Promise<ErrorReportsExport> {
+  return invoke<ErrorReportsExport>("export_error_reports", { save });
+}
+
+export function clearErrorReports(): Promise<ErrorReportsPage> {
+  return invoke<ErrorReportsPage>("clear_error_reports");
+}
+
 export type PluginAct = "trust" | "enable" | "disable" | "remove";
 
 export function getPlugins(): Promise<PluginPage> {
