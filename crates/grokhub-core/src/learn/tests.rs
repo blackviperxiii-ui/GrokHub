@@ -828,11 +828,9 @@ fn a_plan_reply_pick_counts_for_it_and_against_the_replies_passed_over() {
     // A question's option is the agent's words: it never becomes a subject.
     assert_eq!(reply_subject("ask:deploy to prod now"), None);
     assert_eq!(reply_picked("ask:deploy to prod now", T0), Vec::new());
-    // Every reply counted as passed over is one a plan card always shows.
-    let shown = crate::reply_chips::plan_reply_chips("Just do it.", &crate::ChipMemory::default());
-    for id in PLAN_REPLIES {
-        assert!(shown.iter().any(|c| c.key == format!("plan:{id}")), "{id}");
-    }
+    // Every reply counted as passed over is one an old plan card always
+    // showed; no card offers them now, but a saved pick still reads.
+    assert_eq!(PLAN_REPLIES, ["go", "more", "change", "go-but", "not-now"]);
 }
 
 #[test]

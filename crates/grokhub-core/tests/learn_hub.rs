@@ -239,23 +239,31 @@ fn the_shared_logs_feed_one_engine() {
             .standing,
         Standing::Wrong
     );
-    // Plan replies: a pick is counted by the engine, the engine orders the
-    // row, and Forget there puts the row back even though the old pick
-    // count is still saved.
-    use grokhub_core::reply_chips::{plan_reply_chips, remember_reply_pick};
-    let lead = |mem: &ChipMemory| plan_reply_chips("Just do it.", mem)[0].key.clone();
-    assert_eq!(lead(&mem), "plan:go");
+    // Plan replies: no card offers them now, but a pick saved by an older
+    // card is still counted by the engine, and Forget there clears it even
+    // though the old pick count is still saved.
+    use grokhub_core::reply_chips::remember_reply_pick;
+    let weight = |key: &str| {
+        let now = grokhub_core::now_ms();
+        hub::read(|e| {
+            e.beliefs()
+                .get(&subject(key))
+                .map(|b| b.evidence(now) * b.rate().unwrap_or(0.0))
+        })
+        .flatten()
+        .unwrap_or(0.0)
+    };
+    assert_eq!(weight("reply:plan/change"), 0.0);
     remember_reply_pick(&mut mem, "plan:change", grokhub_core::now_ms());
     remember_reply_pick(&mut mem, "plan:change", grokhub_core::now_ms());
-    assert_eq!(lead(&mem), "plan:change");
-    // A person with no saved counts gets the same row: the engine decides.
-    assert_eq!(lead(&ChipMemory::default()), "plan:change");
+    assert!(weight("reply:plan/change") > 0.0);
+    assert_eq!(weight("reply:plan/go"), 0.0);
     assert_eq!(
         view::run("forget reply:plan/change", 0),
         "Forgot `reply:plan/change`. It starts fresh from here."
     );
     assert_eq!(mem.reply_picks["plan:change"], 2);
-    assert_eq!(lead(&mem), "plan:go");
+    assert_eq!(weight("reply:plan/change"), 0.0);
 
     // The desktop app's buttons run the same code and get the list back.
     let act: view::Act =

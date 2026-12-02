@@ -135,8 +135,9 @@ pub fn chip_outcome(surface: &str, key: &str, picked: bool, at_ms: u64) -> Vec<S
     out
 }
 
-/// The plan replies every plan card offers. "More on step N" is left out:
-/// it shows only when the plan has steps.
+/// The plan replies every plan card offered. "More on step N" is left out:
+/// it showed only when the plan had steps. No card offers them now; a pick
+/// saved before still reads, so the Learned view can show and forget it.
 pub const PLAN_REPLIES: [&str; 5] = ["go", "more", "change", "go-but", "not-now"];
 
 /// The subject for a reply chip's key (`plan:go` is `reply:plan/go`). `None`
