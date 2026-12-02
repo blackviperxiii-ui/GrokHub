@@ -255,6 +255,14 @@ fn title(area: &str, id: &str) -> String {
             Some((model, "run-usd")) => format!("What {model} costs"),
             _ => format!("Model {id}"),
         },
+        "context" => format!(
+            "Contextual habit ({})",
+            id.split_once('/').map_or(id, |(cat, _)| cat)
+        ),
+        "loop" => format!(
+            "Continue-learning loop ({})",
+            id.split_once('/').map_or(id, |(cat, _)| cat)
+        ),
         _ => capital(&words(&format!("{area} {id}"))),
     }
 }
@@ -294,6 +302,8 @@ fn says(area: &str, id: &str, belief: &Belief) -> String {
         "trait" => format!("You like cards with it about {n} times in 10."),
         "model" | "skill" => format!("Runs go well about {n} times in 10."),
         "habit" => format!("About {n} in 10 of its runs happen then."),
+        "context" => format!("Confirmed from contextual learning about {n} times in 10."),
+        "loop" => format!("Active learning thread followed about {n} times in 10."),
         _ => format!("It goes your way about {n} times in 10."),
     }
 }

@@ -433,3 +433,83 @@ fn trial_chip(
             .map(|(_, chip)| chip)
     })
 }
+
+/// Records hashed contextual habit and active `continue_learning` loop signals
+/// from AMR nodes into the shared learning engine. Raw chat noise is ignored.
+pub fn note_context_nodes(nodes: &[crate::amr::Node], now_ms: u64) -> usize {
+    if paused() {
+        return 0;
+    }
+    let signals = super::sources::context_nodes(nodes, now_ms);
+    let count = signals.len();
+    if count > 0 {
+        note_all(signals);
+    }
+    count
+}
+
+/// Extracts eligible contextual habits and active learning loops from the AMR
+/// store under `config_dir`, respecting any `Wrong` markings in `beliefs`.
+pub fn context_habits_in(
+    config_dir: &Path,
+    beliefs: Option<&super::Beliefs>,
+    now_ms: u64,
+) -> Vec<habit::ContextHabit> {
+    let store = crate::amr::AmrStore::at(config_dir.join("amr"));
+    let (nodes, _) = store.recallable();
+    let mut out = habit::extract_context_habits(&nodes, now_ms);
+    if let Some(beliefs) = beliefs {
+        out.retain(|h| beliefs.allows_context_habit(h));
+    }
+    out
+}
+
+/// Contextual habits and active learning loops from the running engine's AMR
+/// store. Empty before [`start`].
+pub fn context_habits(now_ms: u64) -> Vec<habit::ContextHabit> {
+    read(|e| context_habits_in(e.config_dir(), Some(e.beliefs()), now_ms)).unwrap_or_default()
+}
+
+/// Active `continue_learning` loops from the running engine's AMR store,
+/// prioritized by confidence and recency. Empty before [`start`].
+pub fn active_learning_loops(now_ms: u64, limit: usize) -> Vec<habit::ContextHabit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    context_habits(now_ms)
+        .into_iter()
+        .filter(habit::ContextHabit::has_active_loop)
+        .take(limit)
+        .collect()
+}
+
+/// Renders a bounded behavioral brief from `config_dir`'s AMR contextual cards,
+/// prioritizing active `continue_learning` loops and excluding raw chat noise.
+pub fn behavioral_brief_in(
+    config_dir: &Path,
+    beliefs: Option<&super::Beliefs>,
+    now_ms: u64,
+    max_chars: usize,
+) -> String {
+    let store = crate::amr::AmrStore::at(config_dir.join("amr"));
+    let (nodes, _) = store.recallable();
+    if let Some(beliefs) = beliefs {
+        let filtered: Vec<crate::amr::Node> = nodes
+            .into_iter()
+            .filter(|n| {
+                let extracted = habit::extract_context_habits(std::slice::from_ref(n), now_ms);
+                !extracted.is_empty() && extracted.iter().all(|h| beliefs.allows_context_habit(h))
+            })
+            .collect();
+        habit::behavioral_brief(&filtered, now_ms, max_chars)
+    } else {
+        habit::behavioral_brief(&nodes, now_ms, max_chars)
+    }
+}
+
+/// Renders the behavioral brief from the running engine's AMR contextual cards.
+/// Empty before [`start`].
+pub fn behavioral_brief(now_ms: u64, max_chars: usize) -> String {
+    read(|e| behavioral_brief_in(e.config_dir(), Some(e.beliefs()), now_ms, max_chars))
+        .unwrap_or_default()
+}

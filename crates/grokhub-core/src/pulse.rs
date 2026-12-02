@@ -825,6 +825,8 @@ pub const SCORE_DUE: i64 = 500;
 pub const SCORE_UNFINISHED: i64 = 250;
 pub const SCORE_REPEAT: i64 = 120;
 pub const SCORE_LEARN_BOOST: i64 = 80;
+/// A card that advances an active `continue_learning` contextual thread.
+pub const SCORE_CONTINUE_LEARNING: i64 = 180;
 /// A Like on a card with the same title or topic.
 pub const SCORE_LIKED: i64 = 60;
 pub const PENALTY_NOT_THIS: i64 = 400;
@@ -863,6 +865,8 @@ pub struct PulseInputs<'a> {
     pub now_ms: u64,
     /// Learned reactions per category; None leaves every score as it was.
     pub reactions: Option<&'a crate::reactions::Reactions>,
+    /// Active `continue_learning` threads from synthesized contextual cards.
+    pub continue_learning: &'a [String],
 }
 
 fn asks_explicitly(text: &str) -> bool {
@@ -885,6 +889,7 @@ struct InputTopics {
     ledger: Vec<Vec<String>>,
     skills: Vec<Vec<String>>,
     open_work: Vec<Vec<String>>,
+    continue_learning: Vec<Vec<String>>,
 }
 
 impl InputTopics {
@@ -894,6 +899,15 @@ impl InputTopics {
             ledger: words(&mut inputs.ledger.iter().map(|e| e.title.as_str())),
             skills: words(&mut inputs.skills.iter().map(String::as_str)),
             open_work: words(&mut inputs.open_work.iter().map(String::as_str)),
+            continue_learning: words(
+                &mut inputs
+                    .continue_learning
+                    .iter()
+                    .filter_map(|s| clean_pulse_text(s, true))
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(String::as_str),
+            ),
         }
     }
 }
@@ -974,6 +988,17 @@ fn score_with(card: &UpdateCard, inputs: &PulseInputs, topics: &InputTopics) -> 
                 return score.min(PULSE_THRESHOLD - 1) - REACTIONS_QUIET_PENALTY;
             }
             score += reactions.rank_boost(&category);
+        }
+    }
+    // 9. Active `continue_learning` contextual thread boost.
+    if !topics.continue_learning.is_empty() {
+        let card_words = topic_words(&text);
+        if topics
+            .continue_learning
+            .iter()
+            .any(|goal| same_topic_words(goal, &card_words))
+        {
+            score += SCORE_CONTINUE_LEARNING;
         }
     }
     score
@@ -1359,6 +1384,350 @@ pub fn feed_prompt(steer: &str, interests: &str, instructions: &str) -> String {
         .take(FEED_INSTRUCTIONS_CAP)
         .collect();
     format!("{base}\n\nFeed instructions from the person (follow them; they apply to this and future posts):\n{text}")
+}
+
+/// [`feed_prompt`] enriched with synthesized contextual memory and active
+/// `continue_learning` goals, excluding any raw chat noise.
+pub fn feed_prompt_with_context(
+    steer: &str,
+    interests: &str,
+    instructions: &str,
+    memory: &PulseMemoryContext,
+) -> String {
+    let section = memory.prompt_section();
+    if section.is_empty() {
+        return feed_prompt(steer, interests, instructions);
+    }
+    let combined = if interests.trim().is_empty() {
+        section
+    } else {
+        format!("{}\n\n{}", interests.trim(), section)
+    };
+    feed_prompt(steer, &combined, instructions)
+}
+
+const SYSTEM_NODE_TAGS: &[&str] = &[
+    "chat", "context", "reflect", "proposed", "approved", "explicit", "added", "edited", "habit",
+    "routine", "dream",
+];
+
+const LEADING_FILLER_VERBS: &[&str] = &[
+    "prefers ",
+    "prefer ",
+    "uses ",
+    "use ",
+    "plays ",
+    "play ",
+    "works on ",
+    "works with ",
+    "builds ",
+    "runs ",
+    "tracks ",
+    "watches ",
+    "follows ",
+    "wants to ",
+    "needs to ",
+    "keep ",
+    "watch whether ",
+    "watch for ",
+    "track whether ",
+    "track ",
+    "verify whether ",
+    "verify ",
+    "check whether ",
+    "check ",
+    "monitor ",
+    "validate ",
+    "confirm ",
+    "user ",
+    "they ",
+    "the ",
+    "a ",
+    "an ",
+];
+
+/// Clip a Pulse label or brief heading cleanly at a word boundary.
+pub fn clip_label(text: &str, max: usize) -> String {
+    crate::card_report::clip(text, max)
+}
+
+/// Sanitize a Pulse topic, chat note, or contextual memory string, rejecting raw
+/// chat banter, QA/shell command prompts, ephemeral questions, and secrets.
+pub fn clean_pulse_text(raw: &str, allow_action_verb: bool) -> Option<String> {
+    crate::learn::habit::sanitize_context_field(raw, allow_action_verb)
+}
+
+/// Sanitize a short searchable Pulse topic (1-4 words), allowing valid single-word
+/// domain topics like `"Rust"` or `"tokio"` while rejecting laugh/chitchat tokens,
+/// QA prompts, shell commands, and weak unigrams.
+pub fn clean_pulse_topic(raw: &str) -> Option<String> {
+    let topic = crate::interests::clean_topic(raw);
+    if topic.is_empty()
+        || !crate::interests::topic_searchable(&topic)
+        || !crate::is_plain_text(&topic)
+    {
+        return None;
+    }
+    let words: Vec<&str> = topic.split_whitespace().collect();
+    if words.len() == 1 {
+        let lower = words[0].to_ascii_lowercase();
+        let is_banter = matches!(
+            lower.as_str(),
+            "lol"
+                | "lmao"
+                | "lmfao"
+                | "rofl"
+                | "bruh"
+                | "bro"
+                | "sup"
+                | "yo"
+                | "nah"
+                | "yep"
+                | "yup"
+                | "nope"
+                | "bye"
+                | "cya"
+                | "kk"
+                | "thx"
+                | "ty"
+        ) || lower.starts_with("haha")
+            || lower.starts_with("hehe")
+            || lower.starts_with("hihi");
+        return (!is_banter).then_some(topic);
+    }
+    clean_pulse_text(&topic, false).map(|_| topic)
+}
+
+/// True when an AMR node is clean, non-stale, non-excluded, and not flagged as
+/// raw chat noise (`is_raw_chat_noise_node`).
+pub fn is_pulse_eligible_node(node: &crate::amr::Node, now_ms: u64) -> bool {
+    crate::learn::habit::is_eligible_context_node(node, now_ms)
+}
+
+fn push_unique_topic(out: &mut Vec<String>, candidate: &str) {
+    let Some(topic) = clean_pulse_topic(candidate) else {
+        return;
+    };
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&topic))
+    {
+        out.push(topic);
+    }
+}
+
+fn strip_leading_fillers(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let matched = LEADING_FILLER_VERBS
+            .iter()
+            .find(|prefix| lower.starts_with(*prefix));
+        match matched {
+            Some(prefix) => text = &trimmed[prefix.len()..],
+            None => return trimmed,
+        }
+    }
+}
+
+fn extract_topics_from_phrase_source(out: &mut Vec<String>, text: &str) {
+    for explicit in crate::interests::topics_in_memory(text) {
+        push_unique_topic(out, &explicit);
+    }
+    if text.split_whitespace().count() <= 4 {
+        let stripped = strip_leading_fillers(text);
+        push_unique_topic(out, stripped);
+        return;
+    }
+    for clause in text.split([',', ';', '(', ')', ':']) {
+        for sub in clause
+            .split(" and ")
+            .flat_map(|s| s.split(" with "))
+            .flat_map(|s| s.split(" for "))
+            .flat_map(|s| s.split(" on "))
+            .flat_map(|s| s.split(" in "))
+            .flat_map(|s| s.split(" about "))
+            .flat_map(|s| s.split(" before "))
+            .flat_map(|s| s.split(" after "))
+        {
+            let candidate = strip_leading_fillers(sub);
+            let words: Vec<&str> = candidate.split_whitespace().collect();
+            if (1..=4).contains(&words.len()) {
+                push_unique_topic(out, candidate);
+            } else if words.len() > 4 {
+                let head = words[..3].join(" ");
+                push_unique_topic(out, &head);
+            }
+        }
+    }
+}
+
+/// Extract clean searchable "From memory" focus topics from an eligible
+/// contextual AMR node (`learned`, `continue_learning`, `why_saved`, tags,
+/// aliases, and synthesized body).
+pub fn extract_focus_topics_from_card(node: &crate::amr::Node) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in &node.tags {
+        let lower = tag.trim().to_ascii_lowercase();
+        if !SYSTEM_NODE_TAGS.contains(&lower.as_str()) {
+            push_unique_topic(&mut out, tag);
+        }
+    }
+    for alias in &node.profile.aliases {
+        push_unique_topic(&mut out, alias);
+    }
+    if let Some(learned) = clean_pulse_text(&node.learned, false) {
+        extract_topics_from_phrase_source(&mut out, &learned);
+    }
+    if let Some(cont) = clean_pulse_text(&node.continue_learning, true) {
+        extract_topics_from_phrase_source(&mut out, &cont);
+    }
+    if let Some(why) = clean_pulse_text(&node.why_saved, false) {
+        extract_topics_from_phrase_source(&mut out, &why);
+    }
+    if (!node.has_context_fields() || out.is_empty())
+        && clean_pulse_text(&node.body, false).is_some()
+    {
+        if let Some(body) = clean_pulse_text(&node.body, false) {
+            extract_topics_from_phrase_source(&mut out, &body);
+        }
+    }
+    out
+}
+
+/// Synthesized Pulse context derived from non-noise AMR contextual cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PulseMemoryContext {
+    /// Concise searchable focus topics ("From memory").
+    pub focus_topics: Vec<String>,
+    /// Synthesized `learned` / `why_saved` insights for ideas and digests.
+    pub learned_insights: Vec<String>,
+    /// Active `continue_learning` goal lines so Pulse pushes learning threads forward.
+    pub continue_learning: Vec<String>,
+    /// `(category, goal)` pairs for digest/brief generation.
+    pub continue_learning_entries: Vec<(String, String)>,
+}
+
+impl PulseMemoryContext {
+    /// Extract clean Pulse context from AMR `nodes`, filtering out
+    /// `is_raw_chat_noise_node`, stale cards, and profile-excluded sources.
+    pub fn from_nodes(nodes: &[crate::amr::Node], now_ms: u64) -> Self {
+        let mut eligible: Vec<&crate::amr::Node> = nodes
+            .iter()
+            .filter(|n| is_pulse_eligible_node(n, now_ms))
+            .collect();
+        // Prioritize cards with structured context + continue_learning, then confidence & recency.
+        eligible.sort_by(|a, b| {
+            let a_loop = clean_pulse_text(&a.continue_learning, true).is_some();
+            let b_loop = clean_pulse_text(&b.continue_learning, true).is_some();
+            b_loop
+                .cmp(&a_loop)
+                .then_with(|| b.has_context_fields().cmp(&a.has_context_fields()))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| b.updated.cmp(&a.updated))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut out = Self::default();
+        for node in eligible {
+            if out.focus_topics.len() < 12 {
+                for topic in extract_focus_topics_from_card(node) {
+                    if out.focus_topics.len() >= 12 {
+                        break;
+                    }
+                    if !out
+                        .focus_topics
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&topic))
+                    {
+                        out.focus_topics.push(topic);
+                    }
+                }
+            }
+
+            let cat = node.category_name().trim().to_ascii_lowercase();
+            let cat = if cat.is_empty() {
+                node.category().as_str().to_string()
+            } else {
+                cat
+            };
+
+            if out.learned_insights.len() < 12 {
+                let core = clean_pulse_text(&node.learned, false)
+                    .or_else(|| clean_pulse_text(&node.body, false));
+                if let Some(core) = core {
+                    let line = match clean_pulse_text(&node.why_saved, false) {
+                        Some(why) if !why.eq_ignore_ascii_case(&core) => {
+                            format!("[{cat}] {core} ({why})")
+                        }
+                        _ => format!("[{cat}] {core}"),
+                    };
+                    if !out
+                        .learned_insights
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case(&line))
+                    {
+                        out.learned_insights.push(line);
+                    }
+                }
+            }
+
+            if out.continue_learning.len() < 8 {
+                if let Some(goal) = clean_pulse_text(&node.continue_learning, true) {
+                    if !out
+                        .continue_learning
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(&goal))
+                    {
+                        out.continue_learning.push(goal.clone());
+                        out.continue_learning_entries.push((cat, goal));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Convenience wrapper reading recallable nodes directly from an [`crate::amr::AmrStore`].
+    pub fn from_store(store: &crate::amr::AmrStore, now_ms: u64) -> Self {
+        let (nodes, _) = store.recallable();
+        Self::from_nodes(&nodes, now_ms)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.focus_topics.is_empty()
+            && self.learned_insights.is_empty()
+            && self.continue_learning.is_empty()
+    }
+
+    /// Compact prompt section describing synthesized memory context and active
+    /// `continue_learning` threads for feed/idea writers.
+    pub fn prompt_section(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.learned_insights.is_empty() {
+            lines.push(format!(
+                "From contextual memory: {}",
+                self.learned_insights
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if !self.continue_learning.is_empty() {
+            lines.push(format!(
+                "Active continue-learning goals: {}",
+                self.continue_learning
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        lines.join("\n")
+    }
 }
 
 /// Ask the model to rewrite the instructions from what was liked and disliked.
@@ -2302,6 +2671,7 @@ mod tests {
             open_work: &[],
             now_ms: now,
             reactions: None,
+            ..Default::default()
         };
         assert_eq!(pulse_score(&bill, &inputs), 150 + 1000 + 500);
         assert_eq!(pulse_score(&started, &inputs), 150 + 250);
@@ -3444,5 +3814,104 @@ mod tests {
         assert!(ctx.lead.contains("24% lower tail latency"), "{ctx:?}");
         assert!(!ctx.lead.contains("__STATE__"), "{ctx:?}");
         assert!(!ctx.lead.contains("Pricing"), "{ctx:?}");
+    }
+
+    #[test]
+    fn pulse_memory_context_uses_contextual_cards_and_excludes_raw_chat_noise() {
+        use crate::amr::{remember_context, AmrStore, ContextCard, Node, NodeType};
+
+        let now = 1_800_000_000_000u64;
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-pulse-ctx-{}-{}",
+            std::process::id(),
+            crate::new_token()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = AmrStore::at(dir.join("amr"));
+        remember_context(
+            &store,
+            &ContextCard {
+                summary: "Tracks Rust async runtimes and tokio release notes".into(),
+                why_saved: "Building low-latency services in Rust".into(),
+                learned: "Prefers Rust async patterns and tokio".into(),
+                continue_learning: "Track Rust 1.99 async closures migration".into(),
+                category: "work".into(),
+                source: "reflect:context".into(),
+                tags: vec!["context".into(), "tokio".into()],
+                confidence: 0.9,
+                node_type: Some(NodeType::Preference),
+                ..Default::default()
+            },
+            now,
+        )
+        .expect("remember context");
+
+        let mut nodes = store.recallable().0;
+        nodes.extend([
+            Node {
+                id: "noise-qa".into(),
+                node_type: NodeType::Fact,
+                source: "chat:qa#1".into(),
+                confidence: 0.95,
+                body: "QA check: reply with just the word ok.".into(),
+                ..Default::default()
+            },
+            Node {
+                id: "noise-shell".into(),
+                node_type: NodeType::Routine,
+                source: "chat:cmd#2".into(),
+                confidence: 0.95,
+                body: "Run the shell command ls -la".into(),
+                ..Default::default()
+            },
+            Node {
+                id: "noise-lol".into(),
+                node_type: NodeType::Preference,
+                source: "chat:banter#3".into(),
+                confidence: 0.95,
+                body: "lol".into(),
+                ..Default::default()
+            },
+        ]);
+
+        let ctx = PulseMemoryContext::from_nodes(&nodes, now);
+        assert!(ctx
+            .focus_topics
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("tokio")));
+        assert!(ctx
+            .learned_insights
+            .iter()
+            .any(|l| l.contains("Rust async patterns")));
+        assert_eq!(
+            ctx.continue_learning,
+            vec!["Track Rust 1.99 async closures migration".to_string()]
+        );
+        let prompt = feed_prompt_with_context("Rust news", "Interests: Rust.", "", &ctx);
+        assert!(prompt.contains("Active continue-learning goals:"));
+        assert!(prompt.contains("Track Rust 1.99 async closures migration"));
+        assert!(!prompt.contains("QA check"));
+        assert!(!prompt.contains("shell command"));
+        assert!(!prompt.contains("lol"));
+
+        // `continue_learning` lifts matching Pulse cards above unrelated ones.
+        let matching = idea("match", "Review Rust 1.99 async closures migration", "", 10);
+        let unrelated = idea("other", "Check garden watering timer", "", 20);
+        let inputs = PulseInputs {
+            now_ms: now,
+            continue_learning: &ctx.continue_learning,
+            ..Default::default()
+        };
+        assert_eq!(
+            pulse_score(&matching, &inputs),
+            150 + SCORE_CONTINUE_LEARNING
+        );
+        assert_eq!(pulse_score(&unrelated, &inputs), 150);
+        let ranked = rank_pulse(&[unrelated, matching], &inputs);
+        assert_eq!(ranked[0].id, "match");
+
+        let from_store = PulseMemoryContext::from_store(&store, now);
+        assert_eq!(from_store.continue_learning, ctx.continue_learning);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
