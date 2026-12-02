@@ -20,6 +20,7 @@ import {
 import { ago } from "./Devices";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
+import "./Team.css";
 
 export const KINDS: { kind: AgentKind; label: string; hint: string }[] = [
   { kind: "role", label: "Role", hint: "A job to hand off, like research or writing." },
@@ -117,6 +118,35 @@ function newProfile(kind: AgentKind): AgentProfile {
 type AgentDraft = { profile: AgentProfile; add: boolean };
 type TeamDraft = { team: AgentTeam; add: boolean };
 type Confirm = { kind: "agent" | "team"; id: string } | "log" | null;
+
+function taskPillClass(state: AgentTaskState): string {
+  switch (state) {
+    case "TASK_STATE_COMPLETED":
+      return " team-pill--ok";
+    case "TASK_STATE_FAILED":
+    case "TASK_STATE_REJECTED":
+      return " team-pill--error";
+    case "TASK_STATE_WORKING":
+    case "TASK_STATE_SUBMITTED":
+    case "TASK_STATE_INPUT_REQUIRED":
+    case "TASK_STATE_AUTH_REQUIRED":
+      return " team-pill--warn";
+    default:
+      return "";
+  }
+}
+
+function SkeletonCard({ text }: { text: string }) {
+  return (
+    <div className="team-skel-grid" aria-busy="true">
+      <div className="card">
+        <p className="empty">{text}</p>
+        <div className="team-skel" aria-hidden="true" />
+        <div className="team-skel team-skel--short" aria-hidden="true" />
+      </div>
+    </div>
+  );
+}
 
 /** The person's agents and teams, and the log of what each was asked.
  * `shown` keeps the log fresh only while the page is on screen. */
@@ -225,242 +255,286 @@ export function Team({ shown = true }: { shown?: boolean }) {
           The team file breaks a rule: {page.problem}
         </p>
       )}
-      {page === null && !note && <p className="empty">Loading your agents…</p>}
+      {page === null && !note && <SkeletonCard text="Loading your agents…" />}
       {page && (
         <>
-          <h2>Agents</h2>
-          <div className="team-new" role="group" aria-label="New agent">
-            {KINDS.map((k) => (
-              <button
-                key={k.kind}
-                type="button"
-                title={k.hint}
-                disabled={busy}
-                onClick={() => setAgent({ profile: newProfile(k.kind), add: true })}
-              >
-                New {k.label.toLowerCase()}
-              </button>
-            ))}
-          </div>
-          {agent?.add && (
-            <AgentForm
-              key={agent.profile.kind}
-              draft={agent}
-              page={page}
-              busy={busy}
-              onSave={(p) => void submitAgent(p, true)}
-              onCancel={() => setAgent(null)}
-            />
-          )}
-          {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
-          {page.agents.length > 0 && (
-            <ul className="rows">
-              {page.agents.map((a) =>
-                agent && !agent.add && agent.profile.id === a.id ? (
-                  <li key={a.id}>
-                    <AgentForm
-                      draft={agent}
-                      page={page}
-                      busy={busy}
-                      onSave={(p) => void submitAgent(p, false)}
-                      onCancel={() => setAgent(null)}
-                    />
-                  </li>
-                ) : (
-                  <li key={a.id} className="card team-agent" aria-label={a.name}>
-                    <div className="card-status">
-                      {kindLabel(a.kind)} · {ACCESS_LABELS[a.access]}
-                      {a.team && ` · ${page.teams.find((t) => t.id === a.team)?.name ?? a.team}`}
-                      {a.desktop && " · desktop"}
-                      {sharedLabel(a)}
-                    </div>
-                    <div className="card-title">{a.name}</div>
-                    {a.about && <p className="team-about">{a.about.split("\n")[0]}</p>}
-                    {(a.talks_to?.length ?? 0) > 0 && (
-                      <p className="team-about">Talks to {a.talks_to?.map(name).join(", ")}</p>
-                    )}
-                    {confirm !== "log" && confirm?.kind === "agent" && confirm.id === a.id ? (
-                      <ConfirmRow
-                        question={`Remove ${a.name}?`}
-                        detail={KEPT_FOLDER}
-                        action="Remove"
-                        busy={busy}
-                        onConfirm={() =>
-                          void run(() => removeAgent(a.id), `Removed ${a.name}.`)
-                        }
-                        onCancel={() => setConfirm(null)}
-                      />
-                    ) : (
-                      <div className="card-buttons">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setAgent({ profile: a, add: false })}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={busy}
-                          onClick={() => setConfirm({ kind: "agent", id: a.id })}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    )}
-                  </li>
-                ),
-              )}
-            </ul>
-          )}
-
-          <h2>Teams</h2>
-          <p className="team-about">
-            On a team, the lead and each member may message each other.
-          </p>
-          {!team?.add && (
-            <div className="card-buttons">
-              <button
-                type="button"
-                disabled={busy || !freeLead}
-                title={
-                  freeLead
-                    ? undefined
-                    : page.agents.length === 0
-                      ? "Make an agent to lead it first"
-                      : "Every agent already leads a team"
-                }
-                onClick={() =>
-                  setTeam({ team: { id: "", name: "", lead: freeLead?.id ?? "" }, add: true })
-                }
-              >
-                New team
-              </button>
+          <section className="team-section" aria-label="Agents">
+            <div className="team-section-head">
+              <h2>Agents</h2>
+              <span className="team-section-meta">
+                {page.agents.length} {page.agents.length === 1 ? "agent" : "agents"}
+              </span>
             </div>
-          )}
-          {team?.add && (
-            <TeamForm
-              draft={team}
-              page={page}
-              busy={busy}
-              onSave={(t) => void submitTeam(t, true)}
-              onCancel={() => setTeam(null)}
-            />
-          )}
-          {page.teams.length > 0 && (
-            <ul className="rows">
-              {page.teams.map((t) =>
-                team && !team.add && team.team.id === t.id ? (
-                  <li key={t.id}>
-                    <TeamForm
-                      draft={team}
-                      page={page}
-                      busy={busy}
-                      onSave={(next) => void submitTeam(next, false)}
-                      onCancel={() => setTeam(null)}
-                    />
-                  </li>
-                ) : (
-                  <li key={t.id} className="card team-team" aria-label={t.name}>
-                    <div className="card-status">
-                      Led by {name(t.lead)} ·{" "}
-                      {page.agents.filter((a) => a.team === t.id).length} on it
-                    </div>
-                    <div className="card-title">{t.name}</div>
-                    {confirm !== "log" && confirm?.kind === "team" && confirm.id === t.id ? (
-                      <ConfirmRow
-                        question={`Remove ${t.name}?`}
-                        detail="Its agents stay, on no team."
-                        action="Remove"
+            <div className="team-new" role="group" aria-label="New agent">
+              {KINDS.map((k) => (
+                <button
+                  key={k.kind}
+                  type="button"
+                  className="quiet"
+                  title={k.hint}
+                  disabled={busy}
+                  onClick={() => setAgent({ profile: newProfile(k.kind), add: true })}
+                >
+                  New {k.label.toLowerCase()}
+                </button>
+              ))}
+            </div>
+            {agent?.add && (
+              <AgentForm
+                key={agent.profile.kind}
+                draft={agent}
+                page={page}
+                busy={busy}
+                onSave={(p) => void submitAgent(p, true)}
+                onCancel={() => setAgent(null)}
+              />
+            )}
+            {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
+            {page.agents.length > 0 && (
+              <ul className="rows">
+                {page.agents.map((a) =>
+                  agent && !agent.add && agent.profile.id === a.id ? (
+                    <li key={a.id}>
+                      <AgentForm
+                        draft={agent}
+                        page={page}
                         busy={busy}
-                        onConfirm={() => void run(() => removeTeam(t.id), `Removed ${t.name}.`)}
-                        onCancel={() => setConfirm(null)}
+                        onSave={(p) => void submitAgent(p, false)}
+                        onCancel={() => setAgent(null)}
                       />
-                    ) : (
-                      <div className="card-buttons">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setTeam({ team: t, add: false })}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={busy}
-                          onClick={() => setConfirm({ kind: "team", id: t.id })}
-                        >
-                          Remove
-                        </button>
+                    </li>
+                  ) : (
+                    <li key={a.id} className="card team-agent" aria-label={a.name}>
+                      <div className="team-card-head">
+                        <div className="card-title">{a.name}</div>
+                        <span className="team-pill team-pill--ok">
+                          <span className="team-dot" aria-hidden="true" />
+                          {kindLabel(a.kind)}
+                        </span>
                       </div>
-                    )}
-                  </li>
-                ),
-              )}
-            </ul>
-          )}
+                      <div className="card-status">
+                        {kindLabel(a.kind)} · {ACCESS_LABELS[a.access]}
+                        {a.team && ` · ${page.teams.find((t) => t.id === a.team)?.name ?? a.team}`}
+                        {a.desktop && " · desktop"}
+                        {sharedLabel(a)}
+                      </div>
+                      {a.about && <p className="team-about">{a.about.split("\n")[0]}</p>}
+                      {(a.talks_to?.length ?? 0) > 0 && (
+                        <p className="team-about">Talks to {a.talks_to?.map(name).join(", ")}</p>
+                      )}
+                      {confirm !== "log" && confirm?.kind === "agent" && confirm.id === a.id ? (
+                        <ConfirmRow
+                          question={`Remove ${a.name}?`}
+                          detail={KEPT_FOLDER}
+                          action="Remove"
+                          busy={busy}
+                          onConfirm={() =>
+                            void run(() => removeAgent(a.id), `Removed ${a.name}.`)
+                          }
+                          onCancel={() => setConfirm(null)}
+                        />
+                      ) : (
+                        <div className="card-buttons">
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={busy}
+                            onClick={() => setAgent({ profile: a, add: false })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="quiet team-remove-btn"
+                            disabled={busy}
+                            onClick={() => setConfirm({ kind: "agent", id: a.id })}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  ),
+                )}
+              </ul>
+            )}
+          </section>
+
+          <section className="team-section" aria-label="Teams">
+            <div className="team-section-head">
+              <h2>Teams</h2>
+              <span className="team-section-meta">
+                {page.teams.length} {page.teams.length === 1 ? "team" : "teams"}
+              </span>
+            </div>
+            <p className="team-about">
+              On a team, the lead and each member may message each other.
+            </p>
+            {!team?.add && (
+              <div className="card-buttons">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy || !freeLead}
+                  title={
+                    freeLead
+                      ? undefined
+                      : page.agents.length === 0
+                        ? "Make an agent to lead it first"
+                        : "Every agent already leads a team"
+                  }
+                  onClick={() =>
+                    setTeam({ team: { id: "", name: "", lead: freeLead?.id ?? "" }, add: true })
+                  }
+                >
+                  New team
+                </button>
+              </div>
+            )}
+            {team?.add && (
+              <TeamForm
+                draft={team}
+                page={page}
+                busy={busy}
+                onSave={(t) => void submitTeam(t, true)}
+                onCancel={() => setTeam(null)}
+              />
+            )}
+            {page.teams.length > 0 && (
+              <ul className="rows">
+                {page.teams.map((t) => {
+                  const memberCount = page.agents.filter((a) => a.team === t.id).length;
+                  return team && !team.add && team.team.id === t.id ? (
+                    <li key={t.id}>
+                      <TeamForm
+                        draft={team}
+                        page={page}
+                        busy={busy}
+                        onSave={(next) => void submitTeam(next, false)}
+                        onCancel={() => setTeam(null)}
+                      />
+                    </li>
+                  ) : (
+                    <li key={t.id} className="card team-team" aria-label={t.name}>
+                      <div className="team-card-head">
+                        <div className="card-title">{t.name}</div>
+                        <span className="team-pill">
+                          {memberCount} {memberCount === 1 ? "member" : "members"}
+                        </span>
+                      </div>
+                      <div className="card-status">
+                        Led by {name(t.lead)} · {memberCount} on it
+                      </div>
+                      {confirm !== "log" && confirm?.kind === "team" && confirm.id === t.id ? (
+                        <ConfirmRow
+                          question={`Remove ${t.name}?`}
+                          detail="Its agents stay, on no team."
+                          action="Remove"
+                          busy={busy}
+                          onConfirm={() => void run(() => removeTeam(t.id), `Removed ${t.name}.`)}
+                          onCancel={() => setConfirm(null)}
+                        />
+                      ) : (
+                        <div className="card-buttons">
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={busy}
+                            onClick={() => setTeam({ team: t, add: false })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="quiet team-remove-btn"
+                            disabled={busy}
+                            onClick={() => setConfirm({ kind: "team", id: t.id })}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
         </>
       )}
 
-      <h2>Task log</h2>
-      {tasks === null && <p className="empty">Loading the task log…</p>}
-      {tasks?.length === 0 && <p className="empty">{TASKS_EMPTY}</p>}
-      {tasks && tasks.length > 0 && (
-        <>
-          {confirm === "log" ? (
-            <ConfirmRow
-              question="Clear the task log?"
-              action="Clear"
-              busy={busy}
-              onConfirm={() => void clearLog()}
-              onCancel={() => setConfirm(null)}
-            />
-          ) : (
-            <div className="card-buttons">
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => setConfirm("log")}
-              >
-                Clear log
-              </button>
-            </div>
+      <section className="team-section" aria-label="Task log section">
+        <div className="team-section-head">
+          <h2>Task log</h2>
+          {tasks !== null && (
+            <span className="team-section-meta">
+              {tasks.length} {tasks.length === 1 ? "entry" : "entries"}
+            </span>
           )}
-          <ul className="rows" aria-label="Task log">
-            {tasks.map((t) => {
-              const who =
-                t.from === "person"
-                  ? "You"
-                  : "agent" in t.from
-                    ? name(t.from.agent)
-                    : "A paired computer";
-              return (
-                <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
-                  <div className="card-status">
-                    {who} asked {name(t.to)} · {STATE_LABELS[t.state]} ·{" "}
-                    {new Date(t.ended_ms).toLocaleString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      hour: "numeric",
-                      minute: "2-digit",
-                    })}
-                  </div>
-                  <div className="card-title">{t.asked}</div>
-                  {t.reply && (
-                    <details>
-                      <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
-                      <p className="team-reply">{t.reply}</p>
-                    </details>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      )}
+        </div>
+        {tasks === null && <SkeletonCard text="Loading the task log…" />}
+        {tasks?.length === 0 && <p className="empty">{TASKS_EMPTY}</p>}
+        {tasks && tasks.length > 0 && (
+          <>
+            {confirm === "log" ? (
+              <ConfirmRow
+                question="Clear the task log?"
+                action="Clear"
+                busy={busy}
+                onConfirm={() => void clearLog()}
+                onCancel={() => setConfirm(null)}
+              />
+            ) : (
+              <div className="card-buttons">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => setConfirm("log")}
+                >
+                  Clear log
+                </button>
+              </div>
+            )}
+            <ul className="rows" aria-label="Task log">
+              {tasks.map((t) => {
+                const who =
+                  t.from === "person"
+                    ? "You"
+                    : "agent" in t.from
+                      ? name(t.from.agent)
+                      : "A paired computer";
+                return (
+                  <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
+                    <div className="team-card-head">
+                      <div className="card-title">{t.asked}</div>
+                      <span className={`team-pill${taskPillClass(t.state)}`}>
+                        <span className="team-dot" aria-hidden="true" />
+                        {STATE_LABELS[t.state]}
+                      </span>
+                    </div>
+                    <div className="card-status">
+                      {who} asked {name(t.to)} · {STATE_LABELS[t.state]} ·{" "}
+                      {new Date(t.ended_ms).toLocaleString(undefined, {
+                        month: "short",
+                        day: "numeric",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </div>
+                    {t.reply && (
+                      <details>
+                        <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
+                        <p className="team-reply">{t.reply}</p>
+                      </details>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        )}
+      </section>
     </PageShell>
   );
 }
@@ -529,6 +603,12 @@ function AgentForm({
       className="card team-form"
       aria-label={draft.add ? `New ${label.toLowerCase()}` : `Edit ${draft.profile.name}`}
       onSubmit={submit}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onCancel();
+        }
+      }}
     >
       <div className="card-status">{label}</div>
       <label>
@@ -639,7 +719,7 @@ function AgentForm({
         </label>
       )}
       <div className="card-buttons">
-        <button type="submit" disabled={busy || !p.name.trim()}>
+        <button type="submit" className="primary" disabled={busy || !p.name.trim()}>
           {draft.add ? `Make ${label.toLowerCase()}` : "Save"}
         </button>
         <button type="button" className="quiet" onClick={onCancel}>
@@ -680,6 +760,12 @@ function TeamForm({
       className="card team-form"
       aria-label={draft.add ? "New team" : `Edit ${draft.team.name}`}
       onSubmit={submit}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onCancel();
+        }
+      }}
     >
       <label>
         Name
@@ -703,7 +789,7 @@ function TeamForm({
         </select>
       </label>
       <div className="card-buttons">
-        <button type="submit" disabled={busy || !t.name.trim() || !t.lead}>
+        <button type="submit" className="primary" disabled={busy || !t.name.trim() || !t.lead}>
           {draft.add ? "Make team" : "Save"}
         </button>
         <button type="button" className="quiet" onClick={onCancel}>
