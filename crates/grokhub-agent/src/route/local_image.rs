@@ -456,10 +456,9 @@ fn judge(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     grokhub_core::proc_util::hide_windows_console(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = super::local_tie::spawn(cmd)
         .map_err(|e| format!("Couldn't start the picture guard: {e}"))?;
-    let out = ask_guard(port, &token, picture, stop);
+    let out = ask_guard(&mut child, port, &token, picture, stop);
     let _ = child.kill();
     let _ = child.wait();
     out
@@ -486,22 +485,37 @@ pub fn guard_args(model: &Path, mmproj: &Path, port: u16) -> Vec<String> {
     .collect()
 }
 
-fn ask_guard(
+fn wait_guard_healthy(
+    child: &mut Child,
     port: u16,
     token: &str,
-    picture: &Path,
+    timeout: Duration,
     stop: &dyn Fn() -> bool,
-) -> Result<bool, String> {
-    let end = Instant::now() + GUARD_TIMEOUT;
+) -> Result<(), String> {
+    let end = Instant::now() + timeout;
     while !sidecar::health_ok("127.0.0.1", port, token, Duration::from_millis(500)) {
         if stop() {
             return Err("cancelled".into());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("The picture guard exited early ({status})."));
         }
         if Instant::now() >= end {
             return Err("The picture guard didn't start.".into());
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    Ok(())
+}
+
+fn ask_guard(
+    child: &mut Child,
+    port: u16,
+    token: &str,
+    picture: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    wait_guard_healthy(child, port, token, GUARD_TIMEOUT, stop)?;
     let png = std::fs::read(picture).map_err(|e| e.to_string())?;
     let body = guard_body(&png);
     let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
@@ -804,5 +818,24 @@ mod tests {
             assert!(forced());
         }
         assert!(!forced());
+    }
+
+    #[test]
+    fn wait_guard_healthy_fails_fast_when_child_exits_early() {
+        #[cfg(windows)]
+        let mut child = Command::new("cmd").args(["/C", "exit 1"]).spawn().unwrap();
+        #[cfg(not(windows))]
+        let mut child = Command::new("false").spawn().unwrap();
+        let _ = child.wait();
+        let port = sidecar::free_loopback_port().unwrap();
+        let began = Instant::now();
+        let err = wait_guard_healthy(&mut child, port, "tok", Duration::from_secs(30), &|| false)
+            .unwrap_err();
+        assert!(err.contains("exited early"), "{err}");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
     }
 }

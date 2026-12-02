@@ -383,6 +383,7 @@ fn reserve_after(
     let picture = matches!(kind, Kind::Picture | Kind::PictureGuard);
     let until = Instant::now() + PICTURE_WAIT;
     loop {
+        let idle_before = sidecar::in_flight() == 0;
         match try_reserve(prev, kind, need, may_unload) {
             Ok(hold) => return Ok(hold),
             Err(need_mb)
@@ -390,7 +391,7 @@ fn reserve_after(
                     || !may_unload
                     || stop()
                     || Instant::now() >= until
-                    || sidecar::in_flight() == 0 =>
+                    || (idle_before && sidecar::in_flight() == 0) =>
             {
                 // Idle Keep-loaded models unload on the first try. Only a
                 // coding (or other) run still answering is worth waiting out.
@@ -398,6 +399,10 @@ fn reserve_after(
                     finish(&mut holds(), id, grokhub_core::now_ms());
                 }
                 return Err(need_mb);
+            }
+            Err(_) if sidecar::in_flight() == 0 => {
+                // The in-flight request finished while try_reserve ran; retry
+                // immediately so the now-idle chat model can be evicted.
             }
             Err(_) => {
                 std::thread::sleep(PICTURE_WAIT_POLL);

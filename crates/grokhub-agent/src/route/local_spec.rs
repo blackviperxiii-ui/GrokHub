@@ -460,6 +460,14 @@ fn forget_running() {
     }
 }
 
+struct ForgetOnDrop;
+
+impl Drop for ForgetOnDrop {
+    fn drop(&mut self) {
+        forget_running();
+    }
+}
+
 /// The drafter the running model launched with and whether it drafts, or why
 /// not. `None` before a launch, or with no drafter to consider.
 pub fn draft_status() -> Option<(String, Decision)> {
@@ -704,6 +712,7 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     let (key, name, dir) = (planned.key?, planned.name?, autoconfig::tune_dir()?);
     // Requests wait for the test instead of loading the model beside it.
     let _gate = super::local_sidecar::speed_test_gate();
+    let _forget = ForgetOnDrop;
     super::local_sidecar::stop_global();
     let timed = |force: Option<bool>| -> Result<(Timing, bool), String> {
         set_force(force);
@@ -810,6 +819,7 @@ pub fn run_refusal_check(config_dir: &Path) -> Option<String> {
         return None;
     }
     let _gate = super::local_sidecar::speed_test_gate();
+    let _forget = ForgetOnDrop;
     super::local_sidecar::stop_global();
     let side = match super::local_sidecar::start(&paths) {
         Ok(s) => s,

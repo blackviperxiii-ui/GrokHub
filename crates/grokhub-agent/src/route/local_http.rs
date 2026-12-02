@@ -788,7 +788,13 @@ fn compact_old_tool_results(body: &mut Value, budget: u64) -> bool {
     // A result already at the floor cannot get shorter. Skip it and cut the
     // next oldest, instead of stopping the whole pass on that one.
     let mut stuck = Vec::new();
-    for _ in 0..64 {
+    let max_iters = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+        .saturating_mul(2)
+        .max(64);
+    for _ in 0..max_iters {
         if body_tokens(body) <= budget {
             return changed;
         }
@@ -905,10 +911,14 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
             reasoning.push_str(super::local_repeat::keep_prefix(&mut reason_guard, t));
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
+            const MAX_TOOL_CALL_INDEX: usize = 256;
             let at = c["index"]
                 .as_u64()
                 .and_then(|i| usize::try_from(i).ok())
                 .unwrap_or(calls.len());
+            if at >= MAX_TOOL_CALL_INDEX {
+                continue;
+            }
             if calls.len() <= at {
                 calls.resize_with(at + 1, CallParts::default);
             }
@@ -947,6 +957,9 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
         })
         .collect();
     if content.is_empty() && reasoning.is_empty() && calls.is_empty() {
+        if let Some(why) = super::local_sidecar::cut_reason() {
+            return Err(why.to_string());
+        }
         return Err("local model stream ended with no content".into());
     }
     let mut message = json!({ "role": "assistant", "content": content });
@@ -984,12 +997,14 @@ fn chat_body(
 }
 
 fn loopback_base(base: &str) -> bool {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    super::local_sidecar::is_loopback_host(host)
+    let trimmed = base.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    grokhub_core::http::dialed_host(trimmed)
+        .as_deref()
+        .is_some_and(super::local_sidecar::is_loopback_host)
 }
 
 fn content_from_completion(v: &Value) -> Option<String> {
@@ -1045,6 +1060,9 @@ fn read_sse(
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             continue;
         };
+        if let Some(e) = v.get("error") {
+            return Err(format!("local model error: {e}"));
+        }
         if v.get("timings").is_some() {
             timings = Some(v.clone());
         }
@@ -1073,6 +1091,9 @@ fn read_sse(
         note_chat_timings(&v);
     }
     if full.is_empty() {
+        if let Some(why) = super::local_sidecar::cut_reason() {
+            return Err(why.to_string());
+        }
         return Err("local model stream ended with no content".into());
     }
     Ok(full)
@@ -2005,6 +2026,85 @@ mod tests {
         assert_eq!(
             parse_json_object("prefix {\"ok\": true} suffix"),
             Some(json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn loopback_base_accepts_ipv6_and_rejects_userinfo_bypass() {
+        assert!(loopback_base("http://127.0.0.1:8080"));
+        assert!(loopback_base("http://localhost:8080"));
+        assert!(loopback_base("http://[::1]:8080"));
+        assert!(loopback_base("HTTP://LOCALHOST:8080"));
+        assert!(!loopback_base("http://localhost:80@evil.com"));
+        assert!(!loopback_base("http://127.0.0.1@evil.com:8080"));
+        assert!(!loopback_base("ftp://127.0.0.1:8080"));
+        assert!(!loopback_base("http://192.168.1.10:8080"));
+    }
+
+    #[test]
+    fn assemble_sse_ignores_huge_tool_index_and_surfaces_game_cut_on_empty_eof() {
+        let huge = sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"x","function":{"name":"bad","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+        ]);
+        let reply = assemble_sse(huge, &|| false).unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "ok");
+        assert!(reply["choices"][0]["message"].get("tool_calls").is_none());
+
+        super::super::local_sidecar::set_cut_for_test(true);
+        let empty = sse(&["[DONE]"]);
+        let err = assemble_sse(empty, &|| false).unwrap_err();
+        super::super::local_sidecar::set_cut_for_test(false);
+        assert_eq!(err, "the on-device model stopped because a game started");
+    }
+
+    #[test]
+    fn read_sse_surfaces_error_chunk_from_local_server() {
+        let (base, server) = {
+            use std::io::{BufRead, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let sse_body = "data: {\"error\":{\"message\":\"context full\"}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            });
+            (base, handle)
+        };
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt
+            .chat_stream(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.contains("local model error:") && err.contains("context full"),
+            "{err}"
         );
     }
 }

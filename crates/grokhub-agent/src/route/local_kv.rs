@@ -119,6 +119,9 @@ pub fn save(base_url: &str, token: &str, binary: &Path, model: &Path, a: &Launch
 /// Right after a load, in the background: restore the snapshot for this
 /// launch, or warm a GPU load with one tiny reply.
 pub fn after_load(base_url: String, token: String, binary: PathBuf, model: PathBuf, a: LaunchArgs) {
+    // Drop any unjudged restore from an earlier load so the next model's
+    // reply cannot misattribute a cache miss to that earlier model.
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Before the device profile is read there is nowhere to keep snapshots,
     // and nothing measured to warm for.
     if dir().is_none() {
@@ -134,6 +137,7 @@ pub fn after_load(base_url: String, token: String, binary: PathBuf, model: PathB
 }
 
 fn restore(base_url: &str, token: &str, binary: &Path, model: &Path, a: &LaunchArgs) -> bool {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let (Some(dir), Some(name)) = (dir(), name_for(binary, model, a)) else {
         return false;
     };
@@ -297,6 +301,27 @@ mod tests {
         assert!(!file.exists(), "the missed snapshot is deleted");
         assert!(NO_RESTORE.lock().unwrap().contains("judge.gguf"));
         assert!(!judge_restore(2_000, 0), "judged once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_load_clears_stale_pending_restore_so_another_model_cannot_evict_it() {
+        let dir = std::env::temp_dir().join(format!("gh-kv-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model-a.kv");
+        std::fs::write(&file, b"kv").unwrap();
+        *PENDING.lock().unwrap() = Some((file.clone(), "model-a.gguf".into()));
+        assert!(!restore(
+            "http://127.0.0.1:9",
+            "t",
+            Path::new("/no/bin"),
+            Path::new("/no/model-b.gguf"),
+            &args()
+        ));
+        assert!(!judge_restore(2_000, 0));
+        assert!(file.exists(), "model-a's snapshot was not misjudged");
+        assert!(!NO_RESTORE.lock().unwrap().contains("model-a.gguf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

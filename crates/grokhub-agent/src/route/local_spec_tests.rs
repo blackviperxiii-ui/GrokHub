@@ -823,3 +823,15 @@ fn fits_counts_vision_projector_vram_on_gpu() {
     }));
     assert_eq!(fits(&p, &meta, &args, GovState::Normal, &drafter), None);
 }
+
+#[test]
+fn forget_on_drop_clears_running_status_on_early_exit() {
+    let rig = Rig::new("forget-drop", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let p = rig.plan(GovState::Normal);
+    {
+        let _guard = ForgetOnDrop;
+        launched(&p, &rig.dir);
+        assert!(draft_status().is_some());
+    }
+    assert_eq!(draft_status(), None);
+}
