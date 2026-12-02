@@ -265,8 +265,6 @@ describe("Code tab", () => {
       settings: {
         localOnlyNonstop: false,
         codeLocalOnly: false,
-        maxRepeatedFailures: 3,
-        stallTimeoutMins: 15,
         backupRetentionWarn: 20,
       },
       backups: [],
@@ -1175,8 +1173,6 @@ describe("Code tab", () => {
       settings: {
         localOnlyNonstop: true,
         codeLocalOnly: true,
-        maxRepeatedFailures: 3,
-        stallTimeoutMins: 15,
         backupRetentionWarn: 20,
       },
       backups: [],
