@@ -685,3 +685,46 @@ fn saving_the_local_ai_page_keeps_a_file_the_library_just_added_to_auto() {
     assert_eq!(after.config.own_files, [pulled]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn concurrent_saves_stay_consistent_and_preserve_case_distinct_notices() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-concurrent-{}-{}",
+        std::process::id(),
+        grokhub_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let clamped = LocalAiConfig {
+        notice_seen: vec![
+            " /Models/A.gguf ".into(),
+            "/models/a.gguf".into(),
+            "/models/a.gguf".into(),
+        ],
+        ..LocalAiConfig::default()
+    }
+    .clamped(8);
+    assert_eq!(clamped.notice_seen, ["/Models/A.gguf", "/models/a.gguf"]);
+
+    std::thread::scope(|s| {
+        for i in 0..8u32 {
+            let d = dir.clone();
+            s.spawn(move || {
+                for j in 0..10u32 {
+                    let cfg = LocalAiConfig {
+                        pause_for_games: (i + j).is_multiple_of(2),
+                        own_files: vec![format!("/models/m-{i}-{j}.gguf")],
+                        ..LocalAiConfig::default()
+                    };
+                    save(&d, &cfg).expect("concurrent save");
+                }
+            });
+        }
+    });
+
+    let loaded = load(&dir);
+    let rules = Rules::from_json(
+        &std::fs::read_to_string(dir.join("local").join("governor.json")).unwrap(),
+    );
+    assert_eq!(loaded.pause_for_games, rules.pause_for_games);
+    let _ = std::fs::remove_dir_all(dir);
+}
