@@ -162,34 +162,52 @@ describe("Connectors", () => {
 
   it("gives a token server a token box and its card instead of a dead Sign in", async () => {
     const hint = "Create a fine-grained personal access token.";
-    api.listConnectors.mockResolvedValue([row({ name: "github", detail: "https://mcp.example.com/gh", keyHint: hint })]);
-    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-github-1", name: "github", action: "Save its API key (github)" });
+    api.listConnectors.mockResolvedValue([row({ name: "exa", detail: "https://mcp.example.com/exa", keyHint: hint })]);
+    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-exa-1", name: "exa", action: "Save its API key (exa)" });
     api.answerConnectorKey.mockResolvedValue({
-      status: "Saved github's key",
-      rows: [row({ name: "github", detail: "https://mcp.example.com/gh" })],
+      status: "Saved exa's key",
+      rows: [row({ name: "exa", detail: "https://mcp.example.com/exa" })],
+    });
+    render(<Connectors />);
+
+    const exa = await screen.findByRole("listitem", { name: "exa" });
+    expect(exa).toHaveTextContent("Needs a token.");
+    expect(within(exa).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    const field = within(exa).getByLabelText("exa token");
+    expect(field).toHaveAttribute("type", "password");
+    expect(field).toHaveAttribute("placeholder", hint);
+    const save = within(exa).getByRole("button", { name: "Save token" });
+    expect(save).toBeDisabled();
+
+    await userEvent.type(field, "fake_token_for_tests");
+    await userEvent.click(save);
+    expect(api.saveConnectorKey).toHaveBeenCalledWith("exa", "fake_token_for_tests");
+    const card = await within(exa).findByRole("group", { name: "Save the exa key?" });
+    expect(api.answerConnectorKey).not.toHaveBeenCalled();
+    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
+    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-exa-1", true);
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved exa's key");
+    const saved = screen.getByRole("listitem", { name: "exa" });
+    expect(saved).not.toHaveTextContent("Needs a token.");
+    expect(within(saved).queryByLabelText("exa token")).not.toBeInTheDocument();
+  });
+
+  it("gives an unsigned GitHub row Sign in that opens the browser sign-in, with no token box", async () => {
+    api.listConnectors.mockResolvedValue([
+      row({ name: "github", detail: "https://mcp.example.com/gh", needsSignIn: true }),
+    ]);
+    api.signInConnector.mockResolvedValue({
+      status: "Signed in to github",
+      rows: [row({ name: "github", detail: "https://mcp.example.com/gh", account: "Signed in to github" })],
     });
     render(<Connectors />);
 
     const github = await screen.findByRole("listitem", { name: "github" });
-    expect(github).toHaveTextContent("Needs a token.");
-    expect(within(github).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
-    const field = within(github).getByLabelText("github token");
-    expect(field).toHaveAttribute("type", "password");
-    expect(field).toHaveAttribute("placeholder", hint);
-    const save = within(github).getByRole("button", { name: "Save token" });
-    expect(save).toBeDisabled();
-
-    await userEvent.type(field, "ghp_fake_token_for_tests");
-    await userEvent.click(save);
-    expect(api.saveConnectorKey).toHaveBeenCalledWith("github", "ghp_fake_token_for_tests");
-    const card = await within(github).findByRole("group", { name: "Save the github key?" });
-    expect(api.answerConnectorKey).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
-    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-github-1", true);
-    expect(await screen.findByRole("status")).toHaveTextContent("Saved github's key");
-    const saved = screen.getByRole("listitem", { name: "github" });
-    expect(saved).not.toHaveTextContent("Needs a token.");
-    expect(within(saved).queryByLabelText("github token")).not.toBeInTheDocument();
+    expect(within(github).queryByLabelText("github token")).not.toBeInTheDocument();
+    await userEvent.click(within(github).getByRole("button", { name: "Sign in" }));
+    expect(api.signInConnector).toHaveBeenCalledTimes(1);
+    expect(api.signInConnector).toHaveBeenCalledWith("github");
+    expect(await screen.findByRole("status")).toHaveTextContent("Signed in to github");
   });
 
   it("offers sign out when signed in and Sign in when it needs one", async () => {

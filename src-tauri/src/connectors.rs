@@ -676,38 +676,101 @@ mod tests {
 
     #[test]
     fn a_token_server_offers_its_token_box_instead_of_sign_in() {
-        let github = current_catalog()
-            .get("github")
-            .cloned()
-            .expect("github entry");
+        let exa = current_catalog().get("exa").cloned().expect("exa entry");
+        assert_eq!(exa.auth, CatalogAuth::Key);
         let d = dirs(
             "token",
             serde_json::json!({
-                "gh": { "url": format!("{}/", github.url.trim_end_matches('/')) },
-                "gh-saved": { "url": github.url, "tokenRef": "mcp-gh-saved" },
+                "ex": { "url": format!("{}/", exa.url.trim_end_matches('/')) },
+                "ex-saved": { "url": exa.url, "tokenRef": "mcp-ex-saved" },
                 "other": { "url": "https://mcp.example.com/mcp" },
             }),
         );
-        let added = add_catalog(&d.workspace, "github", None).expect("add");
-        assert_eq!(added.status, "Added GitHub. Paste its key to finish");
+        let added = add_catalog(&d.workspace, "exa", None).expect("add");
+        assert_eq!(added.status, "Added Exa. Paste its key to finish");
         let rows = list(&d.workspace);
         let by = |name: &str| rows.iter().find(|r| r.name == name).expect(name);
-        for name in ["github", "gh"] {
+        for name in ["exa", "ex"] {
             let row = by(name);
             assert_eq!(
                 row.key_hint.as_deref(),
-                Some(github.key_hint.as_str()),
+                Some(exa.key_hint.as_str()),
                 "{row:?}"
             );
             assert!(!row.needs_sign_in, "{row:?}");
             assert_eq!(row.blocked().as_deref(), Some("needs its token"));
         }
-        let saved = by("gh-saved");
+        let saved = by("ex-saved");
         assert_eq!((saved.key_hint.clone(), saved.needs_sign_in), (None, false));
         assert_eq!(saved.blocked(), None);
         let other = by("other");
         assert_eq!((other.key_hint.clone(), other.needs_sign_in), (None, true));
         assert_eq!(other.blocked().as_deref(), Some("needs sign-in"));
+    }
+
+    #[test]
+    fn an_unsigned_github_row_offers_sign_in_not_only_a_token() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        assert_eq!(github.url, "https://api.githubcopilot.com/mcp/");
+        assert_eq!(github.auth, CatalogAuth::Oauth);
+        let d = dirs(
+            "gh-sign-in",
+            serde_json::json!({
+                "gh": { "url": format!("{}/", github.url.trim_end_matches('/')) },
+            }),
+        );
+        let added = add_catalog(&d.workspace, "github", None).expect("add");
+        assert_eq!(added.status, "Added GitHub. Sign in to finish");
+        let rows = list(&d.workspace);
+        for name in ["github", "gh"] {
+            let row = rows.iter().find(|r| r.name == name).expect(name);
+            assert_eq!(
+                (row.needs_sign_in, row.key_hint.clone()),
+                (true, None),
+                "{row:?}"
+            );
+            assert_eq!(row.blocked().as_deref(), Some("needs sign-in"));
+        }
+    }
+
+    #[test]
+    fn every_oauth_and_google_catalog_entry_offers_sign_in_when_unsigned() {
+        let entries: Vec<CatalogEntry> = current_catalog()
+            .entries
+            .into_iter()
+            .filter(|e| matches!(e.auth, CatalogAuth::Oauth | CatalogAuth::Google))
+            .collect();
+        assert!(
+            entries.len() >= 30,
+            "{} oauth/google entries",
+            entries.len()
+        );
+        for id in [
+            "github",
+            "notion",
+            "slack",
+            "linear",
+            "gmail",
+            "google-drive",
+        ] {
+            assert!(
+                entries.iter().any(|e| e.id == id),
+                "{id} is oauth or google"
+            );
+        }
+        let servers: serde_json::Map<String, serde_json::Value> = entries
+            .iter()
+            .map(|e| (e.id.clone(), serde_json::json!({ "url": e.url })))
+            .collect();
+        let d = dirs("every-oauth", serde_json::Value::Object(servers));
+        let rows = list(&d.workspace);
+        assert_eq!(rows.len(), entries.len());
+        for row in &rows {
+            assert!(row.needs_sign_in && row.key_hint.is_none(), "{row:?}");
+        }
     }
 
     #[test]
@@ -768,6 +831,40 @@ mod tests {
         assert!(https_only("http://evil.example/login", &open).is_err());
         assert!(https_only("https://mcp.example.com/authorize", &open).is_ok());
         assert_eq!(*opened.borrow(), vec!["https://mcp.example.com/authorize"]);
+    }
+
+    #[test]
+    fn only_an_https_page_reaches_the_browser_opener() {
+        let opened = std::cell::RefCell::new(Vec::<String>::new());
+        let open = |url: &str| -> Result<(), String> {
+            opened.borrow_mut().push(url.to_string());
+            Ok(())
+        };
+        let refusal = "That sign-in page isn't https, so it wasn't opened.";
+        for url in [
+            "http://github.com/login/oauth/authorize",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/login",
+            "HTTPS://example.com/login",
+            "",
+        ] {
+            assert_eq!(https_only(url, &open), Err(refusal.to_string()), "{url}");
+        }
+        assert!(opened.borrow().is_empty());
+        let fails = |_: &str| -> Result<(), String> { Err("no browser found".into()) };
+        assert_eq!(
+            https_only("https://github.com/login/oauth/authorize", &fails),
+            Err("no browser found".to_string())
+        );
+        assert_eq!(
+            https_only("https://api.notion.com/v1/oauth/authorize?state=abc", &open),
+            Ok(())
+        );
+        assert_eq!(
+            *opened.borrow(),
+            vec!["https://api.notion.com/v1/oauth/authorize?state=abc"]
+        );
     }
 
     fn card_seen(config: PathBuf) -> std::thread::JoinHandle<String> {

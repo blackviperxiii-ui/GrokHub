@@ -12,7 +12,7 @@ use grokhub_core::mcp_oauth::{
     auth_server_metadata_urls, authorize_url, challenge_resource_metadata, challenge_scope,
     code_form, endpoint_allowed, parse_auth_server, parse_registration, parse_resource_metadata,
     pick_scope, refresh_form, registration_request, resource_for, resource_metadata_urls,
-    signed_in_line, split_origin, AuthServer, Authorize, McpSignIn,
+    signed_in_line, split_origin, AuthServer, Authorize, Client, McpSignIn,
 };
 use serde_json::Value;
 
@@ -196,6 +196,50 @@ pub(super) fn forget(server: &str) {
     crate::harness::forget_mcp_signin(&crate::perm::config_dir(), server);
 }
 
+/// The client id a server with no dynamic registration signs in with: one the
+/// catalog carries for it, else there is nothing to open.
+fn preset_client(server: &str, preset: Option<&str>) -> Result<Client, String> {
+    preset
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| Client {
+            client_id: id.to_string(),
+            client_secret: None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "{server} can't sign in through the browser: it needs a client id that {product} can't register on its own",
+                product = grokhub_core::brand::product_name()
+            )
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_STATE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn new_state() -> String {
+    #[cfg(test)]
+    if let Some(state) = TEST_STATE.with(|s| s.borrow().clone()) {
+        return state;
+    }
+    grokhub_core::pkce::oauth_nonce()
+}
+
+/// A browser that would not open leaves the user the sign-in page itself,
+/// to copy into a browser by hand. Only an https page is offered.
+fn with_copyable_link(err: &str, link: &str) -> String {
+    if !link.starts_with("https://") {
+        return err.to_string();
+    }
+    format!(
+        "{}. Open this link in your browser to finish signing in: {link}",
+        err.trim_end_matches('.')
+    )
+}
+
 /// Sign in to `server` at `url` in the browser `open` launches. Returns the
 /// line naming the account ("Signed in to Linear as ada@example.com").
 /// Ends once `stop` says so (Decline on the chat sign-in card), so cancel
@@ -207,32 +251,32 @@ pub(super) fn sign_in_until(
     wait: Duration,
     stop: &dyn Fn() -> bool,
     seal: Seal,
+    preset_client_id: Option<&str>,
 ) -> Result<String, String> {
     let (listener, redirect) = crate::loopback::bind()?;
     let (auth, scope) = discover(server, url)?;
-    let register = auth.registration_endpoint.as_deref().ok_or_else(|| {
-        format!(
-            "{server} can't sign in through the browser: it needs a client id that {product} can't register on its own",
-            product = grokhub_core::brand::product_name()
-        )
-    })?;
-    let (ok, v) = post(
-        register,
-        "application/json",
-        &registration_request(&redirect).to_string(),
-    )?;
-    if !ok {
-        return Err(format!(
-            "{server} refused to register {product}: {}",
-            form_error(&v, "no reason given"),
-            product = grokhub_core::brand::product_name()
-        ));
-    }
-    let client = parse_registration(&v)?;
+    let client = match auth.registration_endpoint.as_deref() {
+        Some(register) => {
+            let (ok, v) = post(
+                register,
+                "application/json",
+                &registration_request(&redirect).to_string(),
+            )?;
+            if !ok {
+                return Err(format!(
+                    "{server} refused to register {product}: {}",
+                    form_error(&v, "no reason given"),
+                    product = grokhub_core::brand::product_name()
+                ));
+            }
+            parse_registration(&v)?
+        }
+        None => preset_client(server, preset_client_id)?,
+    };
     let resource = resource_for(url);
     let verifier = grokhub_core::pkce::pkce_verifier();
     let challenge = grokhub_core::pkce::pkce_challenge(&verifier);
-    let state = grokhub_core::pkce::oauth_nonce();
+    let state = new_state();
     let link = authorize_url(&Authorize {
         authorization_endpoint: &auth.authorization_endpoint,
         client_id: &client.client_id,
@@ -242,7 +286,7 @@ pub(super) fn sign_in_until(
         scope: scope.as_deref(),
         resource: &resource,
     });
-    open(&link)?;
+    open(&link).map_err(|err| with_copyable_link(&err, &link))?;
     let code = crate::loopback::wait_code_until(
         &listener,
         &state,
@@ -325,6 +369,37 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    /// What the mock OAuth server answers with. `Default` is the plain
+    /// registering server the older tests use.
+    #[derive(Clone)]
+    pub(crate) struct Fixture {
+        /// The client id registration hands out, and the token step wants.
+        pub client_id: String,
+        /// The code the token step accepts.
+        pub code: String,
+        /// An authorization endpoint on another host (the provider's page).
+        pub authorize: Option<String>,
+        /// False: the metadata omits `registration_endpoint`.
+        pub registers: bool,
+        /// Tool names `tools/list` answers with.
+        pub tools: Vec<String>,
+        /// The access token the token step hands out.
+        pub access_token: String,
+    }
+
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self {
+                client_id: "dcr-client-1".into(),
+                code: "good-code".into(),
+                authorize: None,
+                registers: true,
+                tools: vec!["echo".into()],
+                access_token: "at-1".into(),
+            }
+        }
+    }
+
     /// A remote MCP server that is its own OAuth server (RFC 9728 metadata,
     /// RFC 8414 metadata, registration, token). `/mcp` wants `Bearer <live>`.
     pub(crate) struct AuthMcp {
@@ -341,12 +416,16 @@ pub(super) mod tests {
 
     impl AuthMcp {
         pub fn start() -> Self {
+            Self::start_with(Fixture::default())
+        }
+
+        pub fn start_with(fixture: Fixture) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
             let me = Self {
                 port,
-                live: Arc::new(Mutex::new("at-1".into())),
+                live: Arc::new(Mutex::new(fixture.access_token.clone())),
                 refreshes: Arc::new(AtomicUsize::new(0)),
                 tool_calls: Arc::new(AtomicUsize::new(0)),
                 seen: Arc::new(Mutex::new(Vec::new())),
@@ -364,7 +443,9 @@ pub(super) mod tests {
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((sock, _)) => serve(sock, port, &live, &refreshes, &calls, &seen, &down),
+                        Ok((sock, _)) => serve(
+                            sock, port, &fixture, &live, &refreshes, &calls, &seen, &down,
+                        ),
                         Err(_) => std::thread::sleep(Duration::from_millis(5)),
                     }
                 }
@@ -391,9 +472,11 @@ pub(super) mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         mut sock: TcpStream,
         port: u16,
+        fixture: &Fixture,
         live: &Mutex<String>,
         refreshes: &AtomicUsize,
         calls: &AtomicUsize,
@@ -440,29 +523,31 @@ pub(super) mod tests {
                 "",
                 &json!({"resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["mcp:tools"]}).to_string(),
             ),
-            ("GET", "/.well-known/oauth-authorization-server") => reply(
-                &mut sock,
-                "200 OK",
-                "",
-                &json!({
+            ("GET", "/.well-known/oauth-authorization-server") => {
+                let mut meta = json!({
                     "issuer": base,
-                    "authorization_endpoint": format!("{base}/authorize"),
+                    "authorization_endpoint": fixture
+                        .authorize
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/authorize")),
                     "token_endpoint": format!("{base}/token"),
-                    "registration_endpoint": format!("{base}/register"),
                     "code_challenge_methods_supported": ["S256"],
-                })
-                .to_string(),
-            ),
+                });
+                if fixture.registers {
+                    meta["registration_endpoint"] = json!(format!("{base}/register"));
+                }
+                reply(&mut sock, "200 OK", "", &meta.to_string())
+            }
             ("POST", "/register") => {
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 assert_eq!(req["token_endpoint_auth_method"], "none");
-                reply(&mut sock, "201 Created", "", &json!({"client_id": "dcr-client-1"}).to_string())
+                reply(&mut sock, "201 Created", "", &json!({"client_id": fixture.client_id}).to_string())
             }
             ("POST", "/token") => {
                 let resource = format!("resource={}", grokhub_core::pkce::urlencode(&format!("{base}/mcp")));
-                if body.contains("grant_type=authorization_code") && body.contains("code=good-code") && body.contains("client_id=dcr-client-1") && body.contains(&resource) {
-                    *live.lock().unwrap() = "at-1".into();
-                    reply(&mut sock, "200 OK", "", &json!({"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600}).to_string())
+                if body.contains("grant_type=authorization_code") && body.contains(&format!("code={}", fixture.code)) && body.contains(&format!("client_id={}", fixture.client_id)) && body.contains(&resource) {
+                    *live.lock().unwrap() = fixture.access_token.clone();
+                    reply(&mut sock, "200 OK", "", &json!({"access_token": fixture.access_token, "refresh_token": "rt-1", "expires_in": 3600}).to_string())
                 } else if body.contains("grant_type=refresh_token") && body.contains("refresh_token=rt-1") && body.contains(&resource) {
                     refreshes.fetch_add(1, Ordering::SeqCst);
                     *live.lock().unwrap() = "at-2".into();
@@ -483,7 +568,7 @@ pub(super) mod tests {
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let result = match msg["method"].as_str().unwrap_or("") {
                     "initialize" => json!({"protocolVersion": rpc::LATEST, "capabilities": {}, "serverInfo": {"name": "auth", "version": "0"}}),
-                    "tools/list" => json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]}),
+                    "tools/list" => json!({"tools": fixture.tools.iter().map(|name| json!({"name": name, "description": "A tool", "inputSchema": {"type": "object"}})).collect::<Vec<_>>()}),
                     "tools/call" => {
                         calls.fetch_add(1, Ordering::SeqCst);
                         json!({"content": [{"type": "text", "text": "signed call"}]})
@@ -518,7 +603,7 @@ pub(super) mod tests {
         open: &dyn Fn(&str) -> Result<(), String>,
         wait: Duration,
     ) -> Result<String, String> {
-        sign_in_until(server, url, open, wait, &|| false, Seal::UserFinished)
+        sign_in_until(server, url, open, wait, &|| false, Seal::UserFinished, None)
     }
 
     /// An agent-started sign-in: the credentials park stays.
@@ -528,7 +613,24 @@ pub(super) mod tests {
         open: &dyn Fn(&str) -> Result<(), String>,
         wait: Duration,
     ) -> Result<String, String> {
-        sign_in_until(server, url, open, wait, &|| false, Seal::KeepGate)
+        sign_in_until(server, url, open, wait, &|| false, Seal::KeepGate, None)
+    }
+
+    /// A fixed OAuth `state` for this test thread, so a test can assert the
+    /// literal value on the authorize link. Cleared on drop.
+    pub(crate) struct FixedState;
+
+    impl FixedState {
+        pub(crate) fn set(state: &str) -> Self {
+            TEST_STATE.with(|s| *s.borrow_mut() = Some(state.to_string()));
+            Self
+        }
+    }
+
+    impl Drop for FixedState {
+        fn drop(&mut self) {
+            TEST_STATE.with(|s| *s.borrow_mut() = None);
+        }
     }
 
     struct GateFlag;
@@ -641,6 +743,143 @@ pub(super) mod tests {
         );
         forget("linear");
         assert!(load("linear").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const GITHUB_AUTHORIZE: &str = "https://github.com/login/oauth/authorize";
+
+    fn github_fixture() -> Fixture {
+        Fixture {
+            client_id: "test-client".into(),
+            code: "test-code".into(),
+            authorize: Some(GITHUB_AUTHORIZE.into()),
+            registers: false,
+            ..Fixture::default()
+        }
+    }
+
+    #[test]
+    fn a_server_with_no_registration_still_opens_the_browser_with_the_catalog_client() {
+        let dir = hx::test_dir("mcp-oauth-no-dcr");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _state = FixedState::set("abc123");
+        let server = AuthMcp::start_with(github_fixture());
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_link = opened.clone();
+        let approve = approving_browser("test-code");
+        let line = sign_in_until(
+            "github",
+            &server.url(),
+            &move |link| {
+                seen_link.lock().unwrap().push(link.to_string());
+                approve(link)
+            },
+            Duration::from_secs(10),
+            &|| false,
+            Seal::UserFinished,
+            Some("test-client"),
+        )
+        .unwrap();
+        assert_eq!(line, "Signed in to github");
+        let links = opened.lock().unwrap().clone();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert!(
+            links[0].starts_with(&format!(
+                "{GITHUB_AUTHORIZE}?response_type=code&client_id=test-client&"
+            )),
+            "{}",
+            links[0]
+        );
+        assert_eq!(query_param(&links[0], "state"), "abc123");
+        let requests = server.seen.lock().unwrap().clone();
+        assert!(
+            !requests.contains(&"POST /register".to_string()),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&"POST /token".to_string()),
+            "{requests:?}"
+        );
+        let signin = load("github").expect("sealed sign-in opens");
+        assert_eq!(
+            (signin.client_id.as_str(), signin.client_secret.as_deref()),
+            ("test-client", None)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_server_with_no_registration_and_no_catalog_client_opens_nothing() {
+        let dir = hx::test_dir("mcp-oauth-no-dcr-no-client");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let server = AuthMcp::start_with(github_fixture());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let err = sign_in(
+            "github",
+            &server.url(),
+            &move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("github can't sign in through the browser: it needs a client id"),
+            "{err}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        assert!(load("github").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_browser_that_will_not_open_leaves_the_https_link_to_copy() {
+        let dir = hx::test_dir("mcp-oauth-open-fails");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _state = FixedState::set("abc123");
+        let server = AuthMcp::start_with(Fixture {
+            registers: true,
+            ..github_fixture()
+        });
+        let passed = Arc::new(Mutex::new(String::new()));
+        let seen_link = passed.clone();
+        let started = std::time::Instant::now();
+        let err = sign_in(
+            "github",
+            &server.url(),
+            &move |link| {
+                *seen_link.lock().unwrap() = link.to_string();
+                Err("Couldn't open the browser: test-fail".into())
+            },
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no hang on the wait"
+        );
+        let link = passed.lock().unwrap().clone();
+        assert!(link.starts_with(&format!("{GITHUB_AUTHORIZE}?")), "{link}");
+        assert_eq!(
+            err,
+            format!("Couldn't open the browser: test-fail. Open this link in your browser to finish signing in: {link}")
+        );
+        assert!(load("github").is_none());
+
+        let plain = AuthMcp::start();
+        let err = sign_in(
+            "linear",
+            &plain.url(),
+            &|_| Err("Couldn't open the browser: test-fail".into()),
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err, "Couldn't open the browser: test-fail",
+            "an http page is never offered to copy"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
