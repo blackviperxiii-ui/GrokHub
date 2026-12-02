@@ -126,15 +126,16 @@ impl StdioConn {
                     } else {
                         params
                     };
-                    self.roundtrip(method, params, timeout)
+                    self.roundtrip_until(method, params, timeout, stop)
                 },
             )?;
             return Ok((text, failed, raw));
         }
-        let result = self.roundtrip(
+        let result = self.roundtrip_until(
             "tools/call",
             rpc::with_key(serde_json::json!({"name": name, "arguments": args}), key),
             timeout,
+            stop,
         )?;
         if result.get("resultType").and_then(Value::as_str) == Some("task") {
             return Err(format!(
@@ -173,10 +174,10 @@ impl StdioConn {
 
     pub(crate) fn shutdown(&mut self) {
         self.kill_tree();
+        self.stdin.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.wait();
         }
-        self.stdin.take();
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -188,8 +189,20 @@ impl StdioConn {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.roundtrip_until(method, params, timeout, &|| false)
+    }
+
+    fn roundtrip_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         let id = self.send(method, params)?;
-        let msg = self.wait_for(&[id], timeout, true)?.unwrap_or_default();
+        let msg = self
+            .wait_for_until(&[id], timeout, true, stop)?
+            .unwrap_or_default();
         if let Some(err) = rpc::rpc_error(&msg) {
             return Err(err);
         }
@@ -216,11 +229,58 @@ impl StdioConn {
         timeout: Duration,
         kill: bool,
     ) -> Result<Option<Value>, String> {
+        self.wait_for_until(ids, timeout, kill, &|| false)
+    }
+
+    fn handle_stdio_msg(&mut self, ids: &[u64], msg: IoMsg) -> Result<Option<Value>, String> {
+        match msg {
+            IoMsg::Msg(msg) => {
+                if ids.iter().any(|id| rpc::id_matches(&msg, *id)) {
+                    return Ok(Some(msg));
+                }
+                if let Some(reply) = super::elicit::answer_elicitation(&self.server, &msg) {
+                    self.write_value(&reply)?;
+                } else if msg.get("method").is_some() && msg.get("id").is_some() {
+                    let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+                    self.write_value(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "error": {"code": -32601, "message": "method not supported"}
+                    }))?;
+                }
+                Ok(None)
+            }
+            IoMsg::Eof(err) => Err(if err.is_empty() {
+                format!("MCP server `{}` stopped", self.server)
+            } else {
+                format!("MCP server `{}` stopped: {err}", self.server)
+            }),
+        }
+    }
+
+    fn wait_for_until(
+        &mut self,
+        ids: &[u64],
+        timeout: Duration,
+        kill: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Value>, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.child_exited() {
+            // Drain any already-buffered messages first so a server that replies
+            // and exits immediately cannot race ahead of `child_exited()`.
+            while let Ok(msg) = self.rx.try_recv() {
+                if let Some(found) = self.handle_stdio_msg(ids, msg)? {
+                    return Ok(Some(found));
+                }
+            }
+            if stop() {
+                if kill {
+                    self.kill_tree();
+                }
                 return Err(format!("MCP server `{0}` stopped", self.server));
             }
+            let exited = self.child_exited();
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 if !kill {
@@ -229,32 +289,22 @@ impl StdioConn {
                 self.kill_tree();
                 return Err(format!("MCP server `{0}` timed out", self.server));
             }
-            match self.rx.recv_timeout(left.min(Duration::from_millis(200))) {
-                Ok(IoMsg::Msg(msg)) => {
-                    if ids.iter().any(|id| rpc::id_matches(&msg, *id)) {
-                        return Ok(Some(msg));
-                    }
-                    if let Some(reply) = super::elicit::answer_elicitation(&self.server, &msg) {
-                        self.write_value(&reply)?;
-                        continue;
-                    }
-                    if msg.get("method").is_some() && msg.get("id").is_some() {
-                        let rid = msg.get("id").cloned().unwrap_or(Value::Null);
-                        self.write_value(&serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": rid,
-                            "error": {"code": -32601, "message": "method not supported"}
-                        }))?;
+            let slice = if exited {
+                left.min(Duration::from_millis(25))
+            } else {
+                left.min(Duration::from_millis(200))
+            };
+            match self.rx.recv_timeout(slice) {
+                Ok(msg) => {
+                    if let Some(found) = self.handle_stdio_msg(ids, msg)? {
+                        return Ok(Some(found));
                     }
                 }
-                Ok(IoMsg::Eof(err)) => {
-                    return Err(if err.is_empty() {
-                        format!("MCP server `{}` stopped", self.server)
-                    } else {
-                        format!("MCP server `{}` stopped: {err}", self.server)
-                    });
+                Err(RecvTimeoutError::Timeout) => {
+                    if exited {
+                        return Err(format!("MCP server `{0}` stopped", self.server));
+                    }
                 }
-                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(format!("MCP server `{}` stopped", self.server));
                 }
@@ -483,7 +533,10 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        if let Some((_, rest)) = trimmed
+            .split_once(':')
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        {
             let len: usize = rest.trim().parse().map_err(|_| "bad framing".to_string())?;
             if len > MESSAGE_CAP {
                 return Err("message too large".into());
@@ -625,5 +678,18 @@ mod capped_read_tests {
         let value = read_message(&mut reader).unwrap().unwrap();
         assert_eq!(value["id"], 1);
         assert_eq!(read_message(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn lowercase_content_length_frame_reads() {
+        let body = br#"{"jsonrpc":"2.0","id":7}"#;
+        let framed = format!(
+            "content-length: {}\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let mut reader = std::io::BufReader::new(framed.as_bytes());
+        let value = read_message(&mut reader).unwrap().unwrap();
+        assert_eq!(value["id"], 7);
     }
 }
