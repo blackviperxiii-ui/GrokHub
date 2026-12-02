@@ -13,7 +13,9 @@ use super::AmrError;
 /// File name under the store root.
 pub const INDEX_FILE: &str = "index.sqlite";
 
-/// One FTS5 table, `nodes_fts(id UNINDEXED, body, tags)`.
+/// One FTS5 table, `nodes_fts(id UNINDEXED, body, tags)`. The `tags`
+/// column holds a node's tags and its aliases, so word search finds a fact
+/// by another name for what it is about.
 pub struct AmrIndex {
     conn: Connection,
 }
@@ -58,7 +60,7 @@ impl AmrIndex {
         self.conn
             .execute(
                 "INSERT INTO nodes_fts (id, body, tags) VALUES (?1, ?2, ?3)",
-                params![node.id, node.body, node.tags.join(" ")],
+                params![node.id, node.body, index_terms(node)],
             )
             .map_err(db_err)?;
         Ok(())
@@ -133,6 +135,21 @@ impl AmrIndex {
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
+}
+
+/// Tags, the stored aliases, and the table's aliases for the body (a file
+/// written before aliases existed still gets those).
+fn index_terms(node: &Node) -> String {
+    let mut terms = node.tags.clone();
+    terms.extend(node.profile.aliases.iter().cloned());
+    if node.node_type.is_user_model() {
+        for alias in super::lexicon::aliases_for(&node.body) {
+            if !terms.contains(&alias) {
+                terms.push(alias);
+            }
+        }
+    }
+    terms.join(" ")
 }
 
 fn db_err(err: rusqlite::Error) -> AmrError {

@@ -242,9 +242,11 @@ impl AmrStore {
     /// body line is at or over the floor gains `top × weight × share × decay`
     /// (`top` is the best word score, or 1 with no word match; `share` is how
     /// far the cosine is past the floor), and up to `only_cap` nodes that
-    /// share no word can join that way. A node's matched lines come out
-    /// together, most words first. Ties go to the newer node, then id. At
-    /// most `cap` lines.
+    /// share no word can join that way. A fact (or its aliases, in the
+    /// index's tags column) about a category the words name, such as a game
+    /// for "wow", ranks above every other match. A node's matched lines come
+    /// out together, most words first. Ties go to the newer node, then id.
+    /// At most `cap` lines.
     pub fn recall_hybrid(&self, words: &[String], opts: &RecallOpts<'_>) -> Vec<NodeHit> {
         let words: Vec<String> = words
             .iter()
@@ -287,8 +289,15 @@ impl AmrStore {
         if let Some(meaning) = &opts.meaning {
             self.add_meaning(&nodes, meaning, &decay, &mut scored);
         }
+        let named = named_categories(&words, &nodes);
+        let in_named = |at: usize| {
+            let node = &nodes[at];
+            node.node_type.is_user_model() && named.contains(&node.category())
+        };
         scored.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
+            in_named(b.1)
+                .cmp(&in_named(a.1))
+                .then_with(|| b.0.total_cmp(&a.0))
                 .then_with(|| nodes[b.1].updated.cmp(&nodes[a.1].updated))
                 .then_with(|| nodes[a.1].id.cmp(&nodes[b.1].id))
         });
@@ -818,14 +827,16 @@ impl AmrStore {
         draft: &NodeDraft,
         profile: &Profile,
     ) -> Result<NodeId, AmrError> {
+        let mut profile = profile.clone();
         if draft.node_type.is_user_model() {
             super::admit::admit(&draft.source, &draft.tags, &draft.body)
                 .map_err(AmrError::Refused)?;
+            super::lexicon::fill(&mut profile, &draft.body, &[]);
         }
         if !profile.context.is_empty() {
             super::admit::admit("context", &[], &profile.context).map_err(AmrError::Refused)?;
         }
-        self.remember_unchecked(draft, profile)
+        self.remember_unchecked(draft, &profile)
     }
 
     /// [`Self::remember_profile`] without the collection gate: what the
@@ -854,6 +865,9 @@ impl AmrStore {
             &profile.expires,
         ] {
             frontmatter_safe("profile", value)?;
+        }
+        for alias in &profile.aliases {
+            frontmatter_safe("alias", alias)?;
         }
         if draft.source.trim().is_empty() {
             return Err(AmrError::BadFrontmatter("empty source".into()));
@@ -1038,6 +1052,16 @@ impl AmrStore {
         node.profile.last_seen = crate::oauth::unix_ms_to_rfc3339(now_ms);
         self.rewrite(&node)?;
         Ok(node.profile.evidence)
+    }
+
+    /// A recalled fact the reply used: `last_seen` moves to `now_ms`, and
+    /// nothing else changes (being used is not new evidence that it is true).
+    pub fn mark_seen(&self, id: &str, now_ms: u64) -> Result<(), AmrError> {
+        let mut node = self
+            .live_node(id)
+            .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+        node.profile.last_seen = crate::oauth::unix_ms_to_rfc3339(now_ms);
+        self.rewrite(&node)
     }
 
     /// Append one edge. Both node files must already exist.
@@ -1247,6 +1271,27 @@ fn frontmatter_safe(label: &str, value: &str) -> Result<(), AmrError> {
         return Err(AmrError::BadFrontmatter(label.into()));
     }
     Ok(())
+}
+
+/// The categories `words` name: by the built-in table, or by a fact's own
+/// aliases (a nickname or a rollup title) when that fact has a category
+/// other than `about`.
+fn named_categories(words: &[String], nodes: &[Node]) -> Vec<super::schema::Category> {
+    let mut named = super::lexicon::categories_named(words);
+    for node in nodes.iter().filter(|n| n.node_type.is_user_model()) {
+        let category = node.category();
+        if category != super::schema::Category::About
+            && !named.contains(&category)
+            && node
+                .profile
+                .aliases
+                .iter()
+                .any(|a| super::lexicon::named_in(words, a))
+        {
+            named.push(category);
+        }
+    }
+    named
 }
 
 /// Body lines first, then tags. The id is the line only when neither matched,

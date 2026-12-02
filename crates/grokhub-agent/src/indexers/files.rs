@@ -36,6 +36,7 @@ impl FolderScan {
             .map(|line| RollupFact {
                 line,
                 category: Category::Games,
+                aliases: self.titles.iter().cloned().collect(),
             })
             .into_iter()
             .collect()
@@ -125,6 +126,7 @@ mod tests {
             vec![RollupFact {
                 line: "Has Diablo IV and Hearthstone installed on D:".into(),
                 category: Category::Games,
+                aliases: vec!["Diablo IV".into(), "Hearthstone".into()],
             }]
         );
         assert_eq!(
@@ -132,6 +134,7 @@ mod tests {
             vec![RollupFact {
                 line: "Has Diablo IV and Hearthstone installed on this computer".into(),
                 category: Category::Games,
+                aliases: vec!["Diablo IV".into(), "Hearthstone".into()],
             }]
         );
         assert_eq!(FolderScan::default().rollup("D:\\Games"), Vec::new());

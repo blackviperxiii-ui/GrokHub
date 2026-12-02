@@ -397,7 +397,8 @@ mod tests {
         );
     }
 
-    /// AMR facts are found by meaning too, and a superseded fact stays out.
+    /// AMR facts are found by meaning and by alias, and a superseded fact
+    /// stays out.
     #[test]
     fn amr_recall_finds_facts_by_meaning_but_never_a_superseded_one() {
         let (cfg, ws, _guard) = pair();
@@ -422,9 +423,10 @@ mod tests {
         let ask = "which GPU do I have";
         let plain = crate::memory::first_turn_injection(&ws, ask).unwrap_or_default();
         assert!(
-            !plain.contains("RTX 4080"),
-            "words alone can't find it: {plain}"
+            plain.contains("RTX 4080"),
+            "words alone find it by the hardware alias gpu: {plain}"
         );
+        assert!(!plain.contains("GTX 1080"), "{plain}");
         crate::memory_embed::set_test_model(Some(toy_model()));
         let pack = crate::memory::first_turn_injection(&ws, ask).unwrap_or_default();
         crate::memory_embed::set_test_model(None);

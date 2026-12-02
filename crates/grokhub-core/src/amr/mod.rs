@@ -48,6 +48,7 @@ mod dream_model;
 mod graph;
 mod import;
 mod index;
+mod lexicon;
 mod migrate;
 mod rollup;
 mod schema;
@@ -73,6 +74,7 @@ pub use import::{
     durable_chip_prefs, import_legacy, write_import_report, ImportReport, ImportTally,
 };
 pub use index::{AmrIndex, INDEX_FILE};
+pub use lexicon::{aliases_for, category_for, nickname, reply_uses, ALIAS_CAP};
 pub use migrate::{
     migrate_profile, migration_notice, undo_profile_migration, CleanupNotice, MigrateOutcome,
     BACKUP_KEEP_DAYS,
@@ -92,12 +94,12 @@ pub use signal::{
 };
 pub use store::{AmrStore, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport};
 pub use user_model::{
-    add_fact, approval_samples, approve_node, calibrate_reflect_min, canonical_topic, edit_node,
-    forget_node, memory_rows, memory_text, pause_node, personal_export, reflect_diff,
-    reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
-    supersede_same_topic, topic_slug, wipe_user_model, ApprovalSample, MemoryRow, PersonalGroup,
-    ReflectDiff, SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG,
-    REFLECT_MIN_CONFIDENCE,
+    add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
+    canonical_topic, edit_node, forget_node, mark_recall_used, memory_rows, memory_text,
+    pause_node, personal_export, reflect_diff, reflect_threshold_log, reject_node, search_rows,
+    stale_rows, strip_forgotten, supersede_same_topic, topic_slug, wipe_user_model, ApprovalSample,
+    MemoryRow, PersonalGroup, ReflectDiff, SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE,
+    PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{
@@ -322,6 +324,8 @@ impl MemoryEngine for LegacyMemory {
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod recall_tests;
+#[cfg(test)]
 mod user_model_tests;
 
 #[cfg(test)]
@@ -435,11 +439,12 @@ Second line.
             last_seen: "2026-10-06T16:00:00Z".into(),
             evidence: 4,
             expires: "2027-01-01".into(),
+            aliases: vec!["wow".into(), "world of warcraft".into()],
         };
         let md = v2.to_markdown();
         assert!(
             md.contains(
-                "category: habits\ncontext: said in chat\nobserved: 2026-06-01T00:00:00Z\nlast_seen: 2026-10-06T16:00:00Z\nevidence: 4\nexpires: 2027-01-01\n---\n"
+                "category: habits\ncontext: said in chat\nobserved: 2026-06-01T00:00:00Z\nlast_seen: 2026-10-06T16:00:00Z\nevidence: 4\nexpires: 2027-01-01\naliases: [wow, \"world of warcraft\"]\n---\n"
             ),
             "{md}"
         );
