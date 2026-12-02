@@ -1614,8 +1614,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             });
             plan.set_cli(cli);
             // Read-only in plan mode, as the native gate is. It shows no
-            // card: edits run, and a call Claude Code would ask about is
-            // refused at once, so nothing waits on a person.
+            // card: each call Claude Code asks about is answered at once by
+            // the hard rails, so nothing waits on a person.
             plan.set_read_only(route.session != SessionMode::Chat);
             // The store decides which session goes on: the one kept for this
             // folder (also after a restart), or a new one when the chat was

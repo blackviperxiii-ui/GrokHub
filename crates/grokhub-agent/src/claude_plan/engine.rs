@@ -195,9 +195,7 @@ impl ClaudePlanEngine {
         .map(|a| a.to_string())
         .collect();
         let grants = self.approvals.is_some() && !self.read_only;
-        // A host that shows no card accepts edits: the rails back them up.
-        let no_cards = self.approvals.as_ref().is_some_and(|a| !a.permits.asks());
-        let mode = if grants && (no_cards || ask::accepts_edits(&self.always)) {
+        let mode = if grants && ask::accepts_edits(&self.always) {
             "acceptEdits"
         } else {
             "default"
@@ -404,13 +402,19 @@ impl ClaudePlanEngine {
         }
     }
 
-    /// Shows the ask on a card and waits for the user, Stop or Halt.
+    /// Shows the ask on a card and waits for the user, Stop or Halt. A host
+    /// that shows no card answers at once by the rails, as the native gate
+    /// does: a hard step is refused and any other step runs.
     fn ask_user(&self, ask: &ToolAsk, emit: &mut dyn FnMut(AcpEvent)) -> PermAnswer {
         let Some(approvals) = &self.approvals else {
             return PermAnswer::Deny;
         };
         if !approvals.permits.asks() {
-            return PermAnswer::Deny;
+            return if ask.is_hard() {
+                PermAnswer::Deny
+            } else {
+                PermAnswer::Allow
+            };
         }
         emit(AcpEvent::Permission(PermissionAsk {
             rpc_id: Value::Null,
@@ -692,36 +696,51 @@ mod tests {
     }
 
     #[test]
-    fn a_host_with_no_cards_accepts_edits_and_refuses_an_ask_without_a_card() {
+    fn a_host_with_no_cards_answers_each_ask_by_the_rails_without_a_card() {
         let mut e = engine(Path::new("claude"), Path::new(".")).with_approvals(Approvals {
             permits: Arc::new(crate::gate::NoCards),
             halted: Arc::new(AtomicBool::new(false)),
         });
         e.session = "3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c".into();
+        // Every edit and command still comes to this app, so the rails see it.
         assert_eq!(
             e.args().join(" "),
             "-p --input-format stream-json --output-format stream-json --verbose \
              --include-partial-messages --restricted --strict-mcp-config \
-             --permission-mode acceptEdits --permission-prompt-tool stdio \
+             --permission-mode default --permission-prompt-tool stdio \
              --session-id 3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c \
              --tools Read Grep Glob Bash Edit Write"
         );
-        e.set_read_only(true);
-        assert!(e
-            .args()
-            .join(" ")
-            .contains("--permission-mode default --permission-prompt-tool stdio --session-id"));
 
-        let ask = ToolAsk {
+        let ask = |tool: &str, input: serde_json::Value| ToolAsk {
             request_id: "req-1".into(),
-            tool: "Bash".into(),
-            input: serde_json::json!({"command": "git push"}),
-            action: "git push".into(),
+            tool: tool.into(),
+            input,
+            action: String::new(),
             reason: String::new(),
             always: Vec::new(),
         };
         let mut events = 0;
-        assert_eq!(e.ask_user(&ask, &mut |_| events += 1), PermAnswer::Deny);
+        let mut answer = |a: &ToolAsk| e.ask_user(a, &mut |_| events += 1);
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "cargo test"}))),
+            PermAnswer::Allow
+        );
+        assert_eq!(
+            answer(&ask(
+                "Edit",
+                serde_json::json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"})
+            )),
+            PermAnswer::Allow
+        );
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "rm notes.txt"}))),
+            PermAnswer::Deny
+        );
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "sudo reboot"}))),
+            PermAnswer::Deny
+        );
         assert_eq!(events, 0);
     }
 
