@@ -369,6 +369,9 @@ fn parse_head(head: &str) -> Option<Request> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
+    if headers.iter().any(|h| h.contains(['\r', '\n'])) {
+        return None;
+    }
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&target, None)?;
         return Some(Request {
@@ -382,7 +385,14 @@ fn parse_head(head: &str) -> Option<Request> {
             headers,
         });
     }
-    let rest = target.strip_prefix("http://")?;
+    let rest = if target
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        &target[7..]
+    } else {
+        return None;
+    };
     let (authority, path) = match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
@@ -392,7 +402,7 @@ fn parse_head(head: &str) -> Option<Request> {
     } else {
         path
     };
-    if authority.contains('@') || authority.contains('\\') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
     let (host, port) = split_host_port(authority, Some(80))?;
@@ -625,11 +635,16 @@ mod tests {
         assert_eq!((r.host.as_str(), r.port), ("::1", 8443));
         assert_eq!(r.guard_url(), "https://[::1]:8443");
 
+        let r = parse_head("GET HTTP://Example.com/ok HTTP/1.1\r\nHost: example.com\r\n").unwrap();
+        assert_eq!(r.host.as_str(), "example.com");
+
         for bad in [
             "GET /local HTTP/1.1\r\n",
             "GET https://example.com/ HTTP/1.1\r\n",
+            "GET http:///empty HTTP/1.1\r\n",
             "GET http://user@evil.com/ HTTP/1.1\r\n",
             "GET http://evil.com\\@127.0.0.1/ HTTP/1.1\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\nX-Injected: 1\r\n",
             "CONNECT example.com HTTP/1.1\r\n",
             "CONNECT example.com:0 HTTP/1.1\r\n",
             "CONNECT ex ample.com:443 HTTP/1.1\r\n",

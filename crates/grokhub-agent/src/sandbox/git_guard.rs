@@ -544,6 +544,8 @@ fn write_back(path: &Path, bytes: &[u8]) -> bool {
         return false;
     };
     if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
         return false;
     }
     if let Some(mode) = mode {

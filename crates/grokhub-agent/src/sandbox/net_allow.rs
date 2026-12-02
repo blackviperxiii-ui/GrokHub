@@ -147,6 +147,7 @@ pub fn is_inward(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                || v4.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..128).contains(&o[1]))
         }
@@ -157,8 +158,11 @@ pub fn is_inward(ip: IpAddr) -> bool {
             let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] & 0xffc0) == 0xfe80
+                || matches!(s, [0, 0, 0, 0, 0, 0, _, _])
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
         }
     }
 }
@@ -272,10 +276,14 @@ mod tests {
             "169.254.169.254",
             "100.64.0.1",
             "0.0.0.0",
+            "224.0.0.1",
             "::1",
             "fe80::1",
             "fd00::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
         ] {
             assert!(is_inward(ip.parse().unwrap()), "{ip}");
         }

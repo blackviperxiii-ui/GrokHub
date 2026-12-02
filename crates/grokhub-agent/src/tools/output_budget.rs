@@ -35,6 +35,11 @@ pub fn bind(context_length: u64) -> BindGuard {
     BindGuard { prev }
 }
 
+/// Active context length bound for tool calls on the current thread (`0` if unbound).
+pub fn current_context_length() -> u64 {
+    CONTEXT_LENGTH.with(|c| c.get())
+}
+
 /// Char budget for this run: config override, else formula on the bound window.
 pub fn current_chars() -> usize {
     if let Some(n) = override_chars(&crate::perm::config_dir()) {
