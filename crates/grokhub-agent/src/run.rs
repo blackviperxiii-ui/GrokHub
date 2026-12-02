@@ -1003,6 +1003,9 @@ fn run_turn(
     let mut unbacked_noted = false;
     // Reply announced an action without running any tool in that step (0.00092).
     let mut announced_noted = false;
+    // A reply said it saw a card, issue or file no tool read this turn: noted
+    // once per run, then the status line stops the turn on a repeat.
+    let mut unread_noted = false;
     // The second announced miss gets one repair retry, then the status line.
     let mut announced_repair = false;
     // The next model call on a local run must send tool_choice required.
@@ -2011,6 +2014,26 @@ fn run_turn(
                 if take_steers(input, history, &mut repeats) {
                     continue;
                 }
+                // A card, issue or file the reply says it saw is one a tool read
+                // this turn. The first miss sends the reply back; a repeat keeps
+                // the reply and ends it with a line saying nothing was read.
+                let mut unread_line = false;
+                if input.depth == 0 {
+                    if let Some(finding) = crate::post_check::unread_data(&last_assistant, ran)
+                        .into_iter()
+                        .next()
+                    {
+                        if unread_noted {
+                            unread_line = true;
+                        } else {
+                            unread_noted = true;
+                            crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
+                            history.push(cabin_note(&finding.detail));
+                            continue;
+                        }
+                    }
+                }
                 // Item 24: the reply's totals, test counts, claimed commits,
                 // pushes and edits, and what it says the checks found meet
                 // this run's results. Again after more calls ran, so a reply
@@ -2260,6 +2283,13 @@ fn run_turn(
                 // queued steer is handed back unsent.
                 if take_steers(input, history, &mut repeats) {
                     continue;
+                }
+                if unread_line {
+                    stop_with_note(
+                        history,
+                        on_event,
+                        crate::post_check::NOTHING_READ_LINE.into(),
+                    );
                 }
                 finalize_grounding(
                     &last_assistant,
@@ -16533,6 +16563,72 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert!(
             early_end.is_none(),
             "found StopReason::EndTurn in empty-calls block before announced_not_done"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const UNREAD_CLAIM: &str =
+        "Yeah, I see the card... It's about checking the agent code structure";
+    const UNREAD_NOTE: &str = "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet.";
+
+    /// AC-5 (0.117694): a card claim with no read is dropped and sent back once.
+    #[test]
+    fn a_card_claim_with_no_read_is_dropped_and_sent_back_once() {
+        let dir = workspace("unread-card-once");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let script = said(&[UNREAD_CLAIM, "I haven't read the card yet."]);
+        let (out, history, events) = run_drive(&script, &dir, "unread-card-once");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "I haven't read the card yet.");
+        assert_eq!(note_bodies(&history), vec![UNREAD_NOTE.to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-5: with the card fetched through the connector, the same claim stands.
+    #[test]
+    fn a_card_claim_after_a_connector_fetch_is_left_alone() {
+        let dir = workspace("unread-card-fetched");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "notion-fetch",
+            "Fetch a Notion page",
+            true,
+        )]);
+        let script = scripted(vec![
+            turn(
+                "",
+                vec![call("c1", "notion__notion-fetch", r#"{"id":"card"}"#)],
+            ),
+            turn("The card says Nyx trial 1.", Vec::new()),
+        ]);
+        let (out, history, events) = run_drive(&script, &dir, "unread-card-fetched");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "The card says Nyx trial 1.");
+        assert_eq!(note_bodies(&history), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-6: a repeat claim ends the turn with the status line, in three calls at most.
+    #[test]
+    fn a_repeat_card_claim_ends_with_the_nothing_read_line() {
+        let dir = workspace("unread-card-repeat");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let script = said(&[UNREAD_CLAIM, UNREAD_CLAIM, UNREAD_CLAIM]);
+        let (out, _, events) = run_drive(&script, &dir, "unread-card-repeat");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            visible_reply(&events),
+            format!("{UNREAD_CLAIM}\n\nNothing was read this turn: the claim above is unverified.")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
