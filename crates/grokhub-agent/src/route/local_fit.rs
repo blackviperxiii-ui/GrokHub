@@ -574,13 +574,19 @@ pub(crate) fn chat_recap(history: &[InputItem]) -> String {
         _ => None,
     });
     let recent_start = history.len().saturating_sub(12);
-    build_recap(&history[recent_start..], first_user_pin.as_deref(), 400)
+    build_recap(
+        &history[recent_start..],
+        first_user_pin.as_deref(),
+        400,
+        recent_start == 0,
+    )
 }
 
 fn build_recap(
     dropped_slice: &[InputItem],
     first_user_pin: Option<&str>,
     max_tokens: u64,
+    skip_first_user: bool,
 ) -> String {
     let max_bytes = (max_tokens as usize).saturating_mul(4);
     let mut lines = vec!["[Conversation recap]".to_string()];
@@ -600,7 +606,7 @@ fn build_recap(
         match item {
             InputItem::Message { role, content } if role == "user" => {
                 // Skip duplicating the exact pinned first message if it's already idx 0.
-                if idx == 0 && first_user_pin.is_some() {
+                if skip_first_user && idx == 0 && first_user_pin.is_some() {
                     continue;
                 }
                 let text = content
@@ -744,7 +750,7 @@ fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> u
     // Reserve at least 200 tokens (up to 25% of room, capped at 384) so the recap
     // survives on tight 4k windows; subsequent SPARE_TOOLS / agents cuts rebalance.
     let recap_tokens = (room / 4).clamp(200, 384);
-    let recap = build_recap(&req.input[lead..cut], first_user_pin, recap_tokens);
+    let recap = build_recap(&req.input[lead..cut], first_user_pin, recap_tokens, true);
     if !recap.is_empty() {
         head.push(InputItem::Message {
             role: "user".into(),
@@ -773,3 +779,26 @@ fn note_trimmed(head: &mut Vec<InputItem>) {
 #[cfg(test)]
 #[path = "local_fit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w3_tests {
+    use super::*;
+
+    #[test]
+    fn chat_recap_keeps_recent_user_turn_when_history_exceeds_twelve() {
+        let mut history = Vec::new();
+        for i in 0..7 {
+            history.push(InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText(format!("user-turn-{i}"))],
+            });
+            history.push(InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText(format!("assistant-turn-{i}"))],
+            });
+        }
+        let recap = chat_recap(&history);
+        assert!(recap.contains("Goal/Card: user-turn-0"), "{recap}");
+        assert!(recap.contains("- User: user-turn-1"), "{recap}");
+    }
+}
