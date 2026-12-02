@@ -469,6 +469,13 @@ describe("Automations edit and schedule", () => {
     expect(await screen.findByText("weekdays at 09:00 · next Wed 9:00 AM · 1 run")).toBeInTheDocument();
     expect(api.listAutomations).toHaveBeenCalledTimes(2);
   });
+
+  it("swallows onAutomationRan listener registration rejection", async () => {
+    api.listAutomations.mockResolvedValue([]);
+    api.onAutomationRan.mockRejectedValueOnce(new Error("events unavailable"));
+    render(<Automations />);
+    expect(await screen.findByText(AUTOMATIONS_EMPTY)).toBeInTheDocument();
+  });
 });
 
 async function waitForHandler() {

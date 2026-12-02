@@ -19,7 +19,8 @@ on:
     # labeled/unlabeled so the Cargo.lock → dependencies escape hatch retriggers
     # when the label is added (guards job reads live labels too). No
     # ready_for_review: drafts already run the full gate, so leaving draft only
-    # turns on auto-merge (auto-merge.yml) for the run that is already green.
+    # asks auto-merge.yml to queue the PR (opt-in: needs merge-ok) for the run
+    # that is already green.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   # Nightly full run on beta (~3 AM America/Chicago): nightly.yml dispatches
   # this workflow on beta with nightly=true. It adds what beta pushes skip
@@ -1030,10 +1031,12 @@ jobs:
 
   # Marks a green nightly so the next one skips the build jobs while beta's
   # HEAD stays the same. Any failed or cancelled job leaves no mark.
-  # Last step for PRs into beta: once the gate finished green, merge the PR
-  # if it is ready (auto-merge.yml's rules: not a draft, no hold label, no
-  # requested changes). Covers PRs that left draft after CI was already green,
-  # where GitHub refuses to turn on auto-merge.
+  # Last step for PRs into beta: once the gate finished green, ask auto-merge
+  # to queue the PR. Opt-in: auto-merge.yml enables squash auto-merge only
+  # with the merge-ok label, and still skips a draft, hold / visual /
+  # needs-windows-shots, or requested changes. Covers a merge-ok PR that
+  # left draft after CI was already green, where GitHub refuses to turn on
+  # auto-merge.
   auto-merge:
     needs: [changes, fmt, guards, linux, ui-shots]
     if: >-

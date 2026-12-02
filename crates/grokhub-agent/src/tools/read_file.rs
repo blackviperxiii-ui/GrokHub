@@ -9,6 +9,7 @@ use super::{confine, str_field, u32_field, ToolOutput};
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LIMIT: u32 = 5000;
 const IMAGE_MAX_BYTES: usize = 1_500_000;
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Historical ceiling for one read. The live budget
 /// ([`super::output_budget::current_chars`]) may be lower on small windows.
 const READ_CHARS: usize = 50_000;
@@ -33,6 +34,17 @@ pub fn schema() -> Value {
     })
 }
 
+fn check_read_size(len: u64) -> Result<(), String> {
+    if len > MAX_READ_BYTES {
+        return Err(format!(
+            "file is too large to read ({} MB, limit {} MB)",
+            len / (1024 * 1024),
+            MAX_READ_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
     let raw = str_field(args, "target_file");
     if raw.is_empty() {
@@ -48,6 +60,14 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
             Err(e) => return ToolOutput::err(e),
         },
     };
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            if let Err(msg) = check_read_size(meta.len()) {
+                return ToolOutput::err(msg);
+            }
+        }
+        Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+    }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
@@ -377,5 +397,11 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
         assert!(!img.text.contains("base64,"), "the picture goes once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_read_size_enforces_cap() {
+        assert!(check_read_size(MAX_READ_BYTES).is_ok());
+        assert!(check_read_size(MAX_READ_BYTES + 1).is_err());
     }
 }

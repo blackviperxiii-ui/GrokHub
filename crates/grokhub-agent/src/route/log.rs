@@ -221,3 +221,71 @@ pub fn with_route_records<R>(
     let mut records = tail.newest_iter(lines.min(ROUTE_TAIL_LINES));
     f(&mut records)
 }
+
+/// The model and `provider/class` label of `episode`'s newest call at or
+/// after `since_ms`, from `(ts_ms, record)` pairs oldest first: what produced
+/// that chat's reply. Another chat's calls never count, however recent. A
+/// part the record leaves empty is `None`.
+pub fn turn_route<'a>(
+    records: impl IntoIterator<Item = &'a (u64, RouteRecord)>,
+    episode: &str,
+    since_ms: u64,
+) -> (Option<String>, Option<String>) {
+    let Some((_, r)) = records
+        .into_iter()
+        .filter(|(ts_ms, r)| *ts_ms >= since_ms && r.episode == episode)
+        .last()
+    else {
+        return (None, None);
+    };
+    let pick = |used: &str, chosen: &str| {
+        let s = if used.is_empty() { chosen } else { used };
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    let model = pick(&r.used.model, &r.chosen.model);
+    let label = match (pick(&r.used.provider, &r.chosen.provider), r.class.as_str()) {
+        (None, "") => None,
+        (None, class) => Some(class.to_string()),
+        (Some(provider), "") => Some(provider),
+        (Some(provider), class) => Some(format!("{provider}/{class}")),
+    };
+    (model, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(episode: &str, model: &str) -> RouteRecord {
+        RouteRecord {
+            episode: episode.into(),
+            class: "chat:default".into(),
+            used: Chosen {
+                provider: "xai".into(),
+                model: model.into(),
+                effort: None,
+            },
+            ..RouteRecord::default()
+        }
+    }
+
+    #[test]
+    fn turn_route_takes_this_chats_record_only() {
+        // Two chats run at once: B's call lands after A's.
+        let records = vec![
+            (90, rec("shell-a", "grok-old")),
+            (100, rec("shell-a", "grok-4.7")),
+            (105, rec("shell-b", "grok-4.3")),
+        ];
+        assert_eq!(
+            turn_route(&records, "shell-a", 100),
+            (Some("grok-4.7".into()), Some("xai/chat:default".into()))
+        );
+        assert_eq!(
+            turn_route(&records, "shell-b", 100),
+            (Some("grok-4.3".into()), Some("xai/chat:default".into()))
+        );
+        // A call from before this turn started is not this turn's.
+        assert_eq!(turn_route(&records, "shell-a", 101), (None, None));
+    }
+}

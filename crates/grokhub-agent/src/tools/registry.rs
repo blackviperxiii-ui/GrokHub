@@ -461,6 +461,7 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
     tools.push(crate::subagent::spawn_schema());
     if gate.readonly_session {
         tools.extend(web_lookup_defs().map(|def| (def.schema)()));
+        tools.push(super::board_cards::schema());
         return tools;
     }
     tools.extend(crate::agent_message::schema());
@@ -470,6 +471,7 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
         }
     }
     tools.extend(crate::self_manage::native_schemas());
+    tools.push(super::board_cards::schema());
     let native = if gate.desktop {
         desktop::schemas().len()
     } else {
@@ -1017,7 +1019,9 @@ mod tests {
     /// added deferred `lsp` (+89 bytes -> 12_880 / 8_530). Order 0.00094
     /// adds eager read-only `connection_reload` (+322 bytes -> chat/agent
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
-    /// To raise a budget, rerun this test and name the delta in the PR.
+    /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
+    /// chat/agent 13_941). To raise a budget, rerun this test and name the
+    /// delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -1027,13 +1031,13 @@ mod tests {
                 "chat",
                 profile(PermMode::Ask, false, true),
                 full.clone(),
-                13_350,
+                13_941,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                13_350,
+                13_941,
             ),
             ("plan/ask", profile(PermMode::Ask, true, true), full, 9_200),
             (
@@ -1171,6 +1175,7 @@ mod tests {
                 "run_terminal_command",
                 "web_search",
                 "look_at_screen",
+                "board_cards",
                 "todo_write",
                 "ask_user_question",
                 "report_findings",

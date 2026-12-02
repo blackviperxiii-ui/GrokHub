@@ -1160,9 +1160,19 @@ fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
             .len(),
         2
     );
+    assert!(is_profile_excluded_source("scope:apps"));
     assert!(is_profile_excluded_source("scope:files:/x"));
     assert!(is_profile_excluded_source("scope:system_state"));
     assert!(is_profile_excluded_source("scope:browser_history:firefox"));
-    assert!(!is_profile_excluded_source("scope:apps"));
     assert!(!is_profile_excluded_source("chat:t1#2"));
+
+    // Installed apps follow the same rule: hidden from Personal and generic
+    // recall while still listed under Settings > Permissions.
+    store
+        .remember(&seed("scope-apps-1", "scope:apps", "Installed app: Steam"))
+        .unwrap();
+    let (rows, _) = memory_rows(&store);
+    assert!(rows.iter().all(|r| !r.text.contains("Installed app:")));
+    assert_eq!(store.recallable().0.len(), 1);
+    assert_eq!(store.live_from_source("scope:apps").0.len(), 1);
 }

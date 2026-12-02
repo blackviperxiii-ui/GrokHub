@@ -34,10 +34,12 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState("");
   const initialized = useRef(false);
+  const aliveRef = useRef(true);
 
   // A new app starts over: not ready, no status. Adjusted while rendering, so
   // the old app's state never paints under the new one.
   const source = `${id}\n${app.resourceUri}\n${app.html}`;
+  const sourceRef = useRef(source);
   const [shown, setShown] = useState(source);
   if (shown !== source) {
     setShown(source);
@@ -45,12 +47,21 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
     setStatus("");
   }
   useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
     initialized.current = false;
+    sourceRef.current = source;
   }, [source]);
 
   async function handleRequest(msg: Extract<JsonRpc, { method: string }>) {
     const win = frame.current?.contentWindow;
     if (!win) return;
+    const reqSource = source;
+    const stillHere = () => aliveRef.current && sourceRef.current === reqSource;
     const reply = (payload: Omit<Extract<JsonRpc, { id: string | number | null }>, "jsonrpc">) => {
       win.postMessage({ jsonrpc: "2.0", ...payload }, "*");
     };
@@ -84,6 +95,7 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
               hostCapabilities: { serverTools: object; serverResources: object };
               hostContext: object;
             }>("mcp_app_initialize");
+            if (!stillHere()) return;
             hostInfo = init.hostInfo;
             hostCapabilities = init.hostCapabilities;
             reply({
@@ -96,6 +108,7 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
               },
             });
           } catch {
+            if (!stillHere()) return;
             reply({
               id: msg.id ?? null,
               result: {
@@ -143,9 +156,11 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
               name,
               arguments: params.arguments ?? {},
             });
+            if (!stillHere()) return;
             reply({ id: msg.id ?? null, result });
             setStatus("");
           } catch (err) {
+            if (!stillHere()) return;
             const message = err instanceof Error ? err.message : String(err);
             reply({
               id: msg.id ?? null,

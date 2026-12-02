@@ -301,6 +301,7 @@ fn handshake(conn: &mut Connection, sock: &TcpStream, early: &[u8]) -> io::Resul
 /// while waiting on the socket.
 struct Half {
     conn: Arc<Mutex<Connection>>,
+    write_lock: Arc<Mutex<()>>,
     sock: TcpStream,
     pending: Vec<u8>,
 }
@@ -309,6 +310,7 @@ impl Half {
     fn new(conn: Connection, sock: TcpStream) -> Result<Self, String> {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            write_lock: Arc::new(Mutex::new(())),
             sock,
             pending: Vec::new(),
         })
@@ -317,14 +319,34 @@ impl Half {
     fn twin(&self) -> Result<Self, String> {
         Ok(Self {
             conn: Arc::clone(&self.conn),
+            write_lock: Arc::clone(&self.write_lock),
             sock: self.sock.try_clone().map_err(|e| e.to_string())?,
             pending: Vec::new(),
         })
     }
 
+    /// Serializes encrypted wire writes on `self.sock` after dropping `self.conn`
+    /// so `Half::read` never deadlocks against `Half::write_all`.
+    fn flush_tls(&mut self) -> io::Result<()> {
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wire = Vec::new();
+        {
+            let mut conn = lock(&self.conn);
+            while conn.wants_write() {
+                conn.write_tls(&mut wire)?;
+            }
+        }
+        if !wire.is_empty() {
+            self.sock.write_all(&wire)?;
+        }
+        Ok(())
+    }
+
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut raw = vec![0u8; 16 * 1024];
         loop {
+            let mut processed = false;
+            let mut needs_write = false;
             {
                 let mut conn = lock(&self.conn);
                 match conn.reader().read(out) {
@@ -338,11 +360,15 @@ impl Half {
                     let used = conn.read_tls(&mut slice)?;
                     self.pending.drain(..used);
                     conn.process_new_packets().map_err(io::Error::other)?;
-                    while conn.wants_write() {
-                        conn.write_tls(&mut self.sock)?;
-                    }
-                    continue;
+                    needs_write = conn.wants_write();
+                    processed = true;
                 }
+            }
+            if processed {
+                if needs_write {
+                    self.flush_tls()?;
+                }
+                continue;
             }
             let n = self.sock.read(&mut raw)?;
             if n == 0 {
@@ -359,21 +385,35 @@ impl Half {
     }
 
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut conn = lock(&self.conn);
-        conn.writer().write_all(data)?;
-        while conn.wants_write() {
-            conn.write_tls(&mut self.sock)?;
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wire = Vec::new();
+        {
+            let mut conn = lock(&self.conn);
+            conn.writer().write_all(data)?;
+            while conn.wants_write() {
+                conn.write_tls(&mut wire)?;
+            }
+        }
+        if !wire.is_empty() {
+            self.sock.write_all(&wire)?;
         }
         Ok(())
     }
 
     fn close(&mut self) {
-        let mut conn = lock(&self.conn);
-        conn.send_close_notify();
-        while conn.wants_write() {
-            if conn.write_tls(&mut self.sock).is_err() {
-                break;
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wire = Vec::new();
+        {
+            let mut conn = lock(&self.conn);
+            conn.send_close_notify();
+            while conn.wants_write() {
+                if conn.write_tls(&mut wire).is_err() {
+                    break;
+                }
             }
+        }
+        if !wire.is_empty() {
+            let _ = self.sock.write_all(&wire);
         }
         let _ = self.sock.shutdown(Shutdown::Write);
     }
@@ -423,7 +463,7 @@ impl Buffered {
             if self.buf.is_empty() && !self.fill()? {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let take = (n as usize).min(self.buf.len());
+            let take = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
             to.write_all(&self.buf[..take])?;
             self.buf.drain(..take);
             n -= take as u64;
@@ -443,6 +483,11 @@ impl Buffered {
             }
         }
     }
+}
+
+pub(super) fn chunk_copy_len(size: u64) -> io::Result<u64> {
+    size.checked_add(2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))
 }
 
 /// The request loop: each head with tokens put back, then its body as sent.
@@ -514,7 +559,7 @@ fn requests(masks: &Masks, host: &str, from: &mut Buffered, to: &mut Half) -> io
                     }
                     break;
                 }
-                from.copy(size + 2, to)?;
+                from.copy(chunk_copy_len(size)?, to)?;
             }
         } else if let Some(len) = value("content-length") {
             let len: u64 = len

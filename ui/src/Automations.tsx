@@ -95,7 +95,19 @@ export function Automations({
   const [keepBusy, setKeepBusy] = useState(false);
 
   useEffect(() => {
-    if (active) listAutomations().then(setRows, (err) => setNote(String(err)));
+    if (!active) return;
+    let stale = false;
+    listAutomations().then(
+      (got) => {
+        if (!stale) setRows(got);
+      },
+      (err) => {
+        if (!stale) setNote(String(err));
+      },
+    );
+    return () => {
+      stale = true;
+    };
   }, [active]);
 
   // Desktop only: a phone or web remote without the command hides the switch.
@@ -143,12 +155,23 @@ export function Automations({
     let stop: (() => void) | undefined;
     let dropped = false;
     void onAutomationRan(({ id, result }) => {
+      if (dropped) return;
       setResults((now) => ({ ...now, [id]: resultLine(result) }));
-      listAutomations().then(setRows, (err) => setNote(String(err)));
-    }).then((unlisten) => {
-      if (dropped) unlisten();
-      else stop = unlisten;
-    });
+      listAutomations().then(
+        (got) => {
+          if (!dropped) setRows(got);
+        },
+        (err) => {
+          if (!dropped) setNote(String(err));
+        },
+      );
+    }).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
     return () => {
       dropped = true;
       stop?.();

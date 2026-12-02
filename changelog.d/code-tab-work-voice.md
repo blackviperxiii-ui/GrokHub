@@ -1,0 +1,1 @@
+- Code tab: a frustrated or urgent user keeps the work voice (no steady cue, no voice hand-off), and "you stopped again keep going" or "dont stop until done" resume the open goal with its earlier ask and open to-dos.

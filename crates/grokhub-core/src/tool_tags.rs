@@ -1,19 +1,21 @@
 //! Tool calls a model wrote into its reply as text (LO-51).
 //!
 //! A model that can't, or didn't, call a tool sometimes writes the call as a
-//! tag in its reply: `<report_findings>{…}</report_findings>`. That is never
-//! meant for the user. [`ToolTagFilter`] holds such a tag back from the
-//! visible text, streaming or whole, and keeps the calls so the agent can
-//! carry out the one it trusts (the findings card) and drop the rest.
-//!
-//! A tag counts when its name is snake_case with an underscore (every
-//! two-word tool name), so prose like `<b>` or `a < b` passes through, and
-//! nothing inside a ``` fence is touched.
+//! tag in its reply: `<report_findings>{…}</report_findings>`, or as Qwen3-Coder
+//! XML: `<function=NAME><parameter=KEY>VALUE</parameter></function>`, with or
+//! without a `<tool_call>` wrapper. That markup is never meant for the user.
+//! [`ToolTagFilter`] holds it back from the visible text, streaming or whole,
+//! and keeps the calls so the agent can run every name this turn offered.
+
+use serde_json::Value;
 
 /// Longest tag name taken as a tool name.
 const NAME_MAX: usize = 48;
 
 /// One call found in the text: the tag's name and what was between the tags.
+///
+/// A JSON written call keeps its body. A Qwen `<function>` call stores a JSON
+/// object (a parameter whose text is a JSON array or object is that value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenCall {
     pub name: String,
@@ -26,6 +28,10 @@ enum State {
     Text,
     /// After `<`: maybe the start of a tool tag.
     Open,
+    /// After `<function=`, reading the tool name.
+    FunctionName,
+    /// Inside `<function=name>…</function>`.
+    Function(String),
     /// Inside `<name>…`, waiting for `</name>`.
     Inside(String),
 }
@@ -66,12 +72,33 @@ impl ToolTagFilter {
         match std::mem::take(&mut self.state) {
             State::Text => {}
             State::Open => out.push_str(&std::mem::take(&mut self.held)),
+            State::FunctionName => {
+                out.push_str("<function=");
+                out.push_str(&std::mem::take(&mut self.held));
+            }
+            State::Function(name) => {
+                let body = std::mem::take(&mut self.body);
+                if let Some(json) = parameters_json(&body) {
+                    self.calls.push(WrittenCall { name, body: json });
+                } else {
+                    out.push_str(&format!("<function={name}>{body}"));
+                }
+            }
             State::Inside(name) => {
                 let body = std::mem::take(&mut self.body);
-                let trimmed = body.trim_start();
-                // An unclosed call (`<report_findings>{…`) is still a call;
-                // anything else was prose after all.
-                if trimmed.starts_with(['{', '[']) {
+                if name == "tool_call" {
+                    let inner = calls_in(&body);
+                    if !inner.is_empty() {
+                        self.calls.extend(inner);
+                    } else if body.trim_start().starts_with(['{', '[']) {
+                        self.calls.push(WrittenCall {
+                            name,
+                            body: body.trim().to_string(),
+                        });
+                    } else {
+                        out.push_str(&format!("<tool_call>{body}"));
+                    }
+                } else if body.trim_start().starts_with(['{', '[']) {
                     self.calls.push(WrittenCall {
                         name,
                         body: body.trim().to_string(),
@@ -105,10 +132,14 @@ impl ToolTagFilter {
                 let name = &self.held[1..self.held.len() - c.len_utf8()];
                 let name_ok = |n: &str| is_tool_name(n);
                 match c {
-                    'a'..='z' | '0'..='9' | '_' if self.held.len() <= NAME_MAX + 2 => {
+                    'a'..='z' | '0'..='9' | '_' | '-' if self.held.len() <= NAME_MAX + 2 => {
                         if self.held.len() == 2 && !c.is_ascii_lowercase() {
                             self.flush_held(out);
                         }
+                    }
+                    '=' if name == "function" => {
+                        self.held.clear();
+                        self.state = State::FunctionName;
                     }
                     '>' if name_ok(name) => {
                         self.state = State::Inside(name.to_string());
@@ -131,43 +162,101 @@ impl ToolTagFilter {
                         }
                     }
                     _ => {
-                        // Not a tool tag: show what was held, and read `c`
-                        // again as text (it may open a new tag).
                         self.held.pop();
                         self.flush_held(out);
                         self.push(c, out);
                     }
                 }
             }
+            State::FunctionName => match c {
+                'a'..='z' | '0'..='9' | '_' | '-' if self.held.len() < NAME_MAX => {
+                    if self.held.is_empty() && !c.is_ascii_lowercase() {
+                        self.flush_function_prefix(out);
+                        self.push(c, out);
+                    } else {
+                        self.held.push(c);
+                    }
+                }
+                '>' if registry_name(&self.held) => {
+                    let name = std::mem::take(&mut self.held);
+                    self.body.clear();
+                    self.state = State::Function(name);
+                }
+                _ => {
+                    self.flush_function_prefix(out);
+                    self.push(c, out);
+                }
+            },
+            State::Function(name) => {
+                self.body.push(c);
+                if self.body.ends_with("</function>") {
+                    let close_len = "</function>".len();
+                    let inner = self.body[..self.body.len() - close_len].to_string();
+                    let name = std::mem::take(name);
+                    self.body.clear();
+                    self.state = State::Text;
+                    if let Some(json) = parameters_json(&inner) {
+                        self.calls.push(WrittenCall { name, body: json });
+                    } else if inner.trim().is_empty() {
+                        self.calls.push(WrittenCall {
+                            name,
+                            body: "{}".into(),
+                        });
+                    } else {
+                        out.push_str(&format!("<function={name}>{inner}</function>"));
+                    }
+                }
+            }
             State::Inside(name) => {
                 self.body.push(c);
-                // A call's body is JSON or nested tags; `<dest_dir> here` is
-                // a placeholder in prose, shown at once.
                 if self
                     .body
                     .trim_start()
                     .starts_with(|c: char| !matches!(c, '{' | '[' | '<'))
                 {
-                    out.push_str(&format!("<{name}>{}", self.body));
-                    self.body.clear();
+                    let name = std::mem::take(name);
+                    let body = std::mem::take(&mut self.body);
                     self.state = State::Text;
+                    out.push_str(&format!("<{name}>{body}"));
                     return;
                 }
                 let close = format!("</{name}>");
                 if self.body.ends_with(&close) {
-                    let body = self.body[..self.body.len() - close.len()]
-                        .trim()
-                        .to_string();
+                    let body = self.body[..self.body.len() - close.len()].to_string();
                     let name = std::mem::take(name);
-                    self.calls.push(WrittenCall { name, body });
                     self.body.clear();
                     self.state = State::Text;
+                    self.close_tag(name, body.trim(), out);
                 }
             }
         }
     }
 
+    fn close_tag(&mut self, name: String, body: &str, out: &mut String) {
+        if name == "tool_call" {
+            let inner = calls_in(body);
+            if !inner.is_empty() {
+                self.calls.extend(inner);
+                return;
+            }
+            if !body.trim_start().starts_with(['{', '[']) && !body.trim().is_empty() {
+                out.push_str(&format!("<tool_call>{body}"));
+                return;
+            }
+        }
+        self.calls.push(WrittenCall {
+            name,
+            body: body.trim().to_string(),
+        });
+    }
+
     fn flush_held(&mut self, out: &mut String) {
+        out.push_str(&std::mem::take(&mut self.held));
+        self.state = State::Text;
+    }
+
+    fn flush_function_prefix(&mut self, out: &mut String) {
+        out.push_str("<function=");
         out.push_str(&std::mem::take(&mut self.held));
         self.state = State::Text;
     }
@@ -189,16 +278,69 @@ impl ToolTagFilter {
     }
 }
 
-/// A snake_case name with an underscore, like every two-word tool name.
-fn is_tool_name(name: &str) -> bool {
+/// A registry tool name: lowercase start, then letters, digits, `_` or `-`.
+fn registry_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_MAX
-        && name.contains('_')
         && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && !name.ends_with('_')
+        && !name.ends_with(['_', '-'])
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// A snake_case name with an underscore, like every two-word tool name.
+/// Hyphens stay, so a registry id such as `notion__notion-fetch` counts.
+fn is_tool_name(name: &str) -> bool {
+    registry_name(name) && name.contains('_')
+}
+
+/// `<parameter=KEY>VALUE</parameter>` pairs as one JSON object.
+///
+/// Keys stay in the order they were written. A value that is a JSON array or
+/// object is that JSON, byte for byte. Anything else is a string, including
+/// newlines.
+fn parameters_json(body: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<parameter=") {
+        let after = &rest[start + "<parameter=".len()..];
+        let (key, after_key) = after.split_once('>')?;
+        if !registry_name(key) {
+            return None;
+        }
+        let (value, after_val) = after_key.split_once("</parameter>")?;
+        let encoded = parameter_json(value)?;
+        parts.push(format!("{}:{encoded}", serde_json::to_string(key).ok()?));
+        rest = after_val;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{{{}}}", parts.join(",")))
+}
+
+fn parameter_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(['[', '{']) {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if value.is_array() || value.is_object() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    serde_json::to_string(trimmed).ok()
+}
+
+/// Calls in `text`, without the streaming fence state of a live reply.
+fn calls_in(text: &str) -> Vec<WrittenCall> {
+    if !text.contains('<') {
+        return Vec::new();
+    }
+    let mut filter = ToolTagFilter::new();
+    filter.feed(text);
+    filter.finish();
+    filter.take_calls()
 }
 
 /// `text` without the tool calls written into it.
@@ -214,13 +356,7 @@ pub fn strip_tool_tags(text: &str) -> String {
 
 /// The tool calls written into `text`, oldest first.
 pub fn written_calls(text: &str) -> Vec<WrittenCall> {
-    if !text.contains('<') {
-        return Vec::new();
-    }
-    let mut filter = ToolTagFilter::new();
-    filter.feed(text);
-    filter.finish();
-    filter.take_calls()
+    calls_in(text)
 }
 
 #[cfg(test)]
@@ -228,6 +364,15 @@ mod tests {
     use super::*;
 
     const LEAK: &str = "Here's what I found.\n\n<report_findings>\n{\"title\":\"Aqir tokens\",\"items\":[]}\n</report_findings>";
+    const QWEN: &str = "<function=notion_query><parameter=query>open cards</parameter></function>";
+    const QWEN_WRAPPED: &str = "<tool_call><function=notion_query><parameter=query>open cards</parameter></function></tool_call>";
+    const QWEN_MULTI: &str = "<function=notion_query><parameter=query>open\ncards</parameter><parameter=filter>Ready</parameter></function>";
+
+    fn one(text: &str) -> WrittenCall {
+        let calls = written_calls(text);
+        assert_eq!(calls.len(), 1, "{text} -> {calls:?}");
+        calls.into_iter().next().unwrap()
+    }
 
     #[test]
     fn a_written_tool_call_leaves_the_text_and_is_kept() {
@@ -268,7 +413,6 @@ mod tests {
     fn self_closing_and_unclosed_calls_are_dropped_too() {
         assert_eq!(strip_tool_tags("ok <load_tool_schema/> done"), "ok  done");
         assert_eq!(strip_tool_tags("ok <report_findings>{\"items\":["), "ok ");
-        // An unclosed tag around prose stays prose.
         assert_eq!(
             strip_tool_tags("see <some_name>notes here"),
             "see <some_name>notes here"
@@ -276,8 +420,107 @@ mod tests {
         for text in ["cp file <dest_dir>", "run `cp <src_dir> <dest_dir>` now"] {
             assert_eq!(strip_tool_tags(text), text, "{text}");
         }
-        // A placeholder in prose is shown as it streams, not held to the end.
         let mut f = ToolTagFilter::new();
         assert_eq!(f.feed("cp <dest_dir> now"), "cp <dest_dir> now");
+    }
+
+    #[test]
+    fn qwen_function_xml_is_a_notion_query_call() {
+        let call = one(QWEN);
+        assert_eq!(call.name, "notion_query");
+        assert_eq!(call.body, "{\"query\":\"open cards\"}");
+    }
+
+    #[test]
+    fn qwen_function_xml_inside_tool_call_is_the_same_call() {
+        let call = one(QWEN_WRAPPED);
+        assert_eq!(call.name, "notion_query");
+        assert_eq!(call.body, "{\"query\":\"open cards\"}");
+    }
+
+    #[test]
+    fn qwen_function_xml_keeps_a_newline_and_a_second_parameter() {
+        let call = one(QWEN_MULTI);
+        assert_eq!(call.name, "notion_query");
+        assert_eq!(
+            call.body,
+            "{\"query\":\"open\\ncards\",\"filter\":\"Ready\"}"
+        );
+        let value: Value = serde_json::from_str(&call.body).unwrap();
+        assert_eq!(value["query"], "open\ncards");
+        assert_eq!(value["filter"], "Ready");
+    }
+
+    #[test]
+    fn json_written_calls_still_parse() {
+        let read = one("<read_file>{\"target_file\":\"probe.txt\"}</read_file>");
+        assert_eq!(read.name, "read_file");
+        assert_eq!(read.body, "{\"target_file\":\"probe.txt\"}");
+    }
+
+    #[test]
+    fn qwen_markup_is_not_shown() {
+        for raw in [QWEN, QWEN_WRAPPED] {
+            let shown = strip_tool_tags(raw);
+            assert!(!shown.contains("<function="), "{shown}");
+            assert!(!shown.contains("<parameter="), "{shown}");
+            assert!(!shown.contains("<tool_call>"), "{shown}");
+            assert!(!shown.contains("</function>"), "{shown}");
+            let prefixed = format!("I'll look that up.\n{raw}");
+            let shown = strip_tool_tags(&prefixed);
+            assert!(!shown.contains("<function="), "{shown}");
+            assert!(!shown.contains("<parameter="), "{shown}");
+            assert!(!shown.contains("<tool_call>"), "{shown}");
+            assert!(!shown.contains("</function>"), "{shown}");
+            assert_eq!(shown.trim(), "I'll look that up.");
+        }
+    }
+
+    #[test]
+    fn two_qwen_calls_stay_in_order() {
+        let text = "I'll look that up.\n<function=notion_query><parameter=query>open cards</parameter></function>\n<function=read_file><parameter=target_file>probe.txt</parameter></function>";
+        let calls = written_calls(text);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "notion_query");
+        assert_eq!(calls[0].body, "{\"query\":\"open cards\"}");
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].body, "{\"target_file\":\"probe.txt\"}");
+        assert_eq!(strip_tool_tags(text).trim(), "I'll look that up.");
+    }
+
+    #[test]
+    fn todo_write_json_and_qwen_parameter_array() {
+        let json = "<todo_write>{\"todos\":[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]}</todo_write>";
+        let call = one(json);
+        assert_eq!(call.name, "todo_write");
+        assert_eq!(
+            call.body,
+            "{\"todos\":[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]}"
+        );
+        let xml = "<function=todo_write><parameter=todos>[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]</parameter></function>";
+        let call = one(xml);
+        assert_eq!(call.name, "todo_write");
+        assert_eq!(
+            call.body,
+            "{\"todos\":[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]}"
+        );
+    }
+
+    #[test]
+    fn registry_names_parse_from_function_tags_including_hyphens() {
+        for name in [
+            "read_file",
+            "grep",
+            "run_terminal_command",
+            "todo_write",
+            "notion__notion-fetch",
+            "definitely_not_a_tool",
+        ] {
+            let text = format!("<function={name}><parameter=path>x</parameter></function>");
+            let call = one(&text);
+            assert_eq!(call.name, name);
+            assert_eq!(call.body, "{\"path\":\"x\"}");
+            assert_eq!(strip_tool_tags(&text), "");
+        }
     }
 }

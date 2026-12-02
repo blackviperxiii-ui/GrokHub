@@ -463,11 +463,23 @@ pub fn desktop_tail_defs() -> &'static [ToolDef] {
 }
 
 /// Every native row in legacy order.
+fn board_cards_def() -> &'static ToolDef {
+    static DEF: ToolDef = ToolDef {
+        name: super::board_cards::NAME,
+        blurb: "Read cards from the configured Command Centre board",
+        defer: false,
+        schema: super::board_cards::schema,
+        visible: always,
+    };
+    &DEF
+}
+
 pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
     read_defs()
         .iter()
         .chain(action_defs())
         .chain(desktop_tail_defs())
+        .chain(std::iter::once(board_cards_def()))
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

@@ -1,0 +1,1 @@
+- CI: beta squash auto-merge stays off unless the pull request carries the merge-ok label.
