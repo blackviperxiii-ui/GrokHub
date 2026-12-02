@@ -331,10 +331,11 @@ fn apply_insights(
             revive: false,
         };
         match stage_core_line(store, &write, now_ms, true, CoreWriter::DreamPass) {
-            Ok(StagedCore::Proposed(Noted::New(_) | Noted::Known(_))) => {
+            // A guess over the bar is live at once; `proposed` counts it.
+            Ok(StagedCore::Guessed(Noted::New(_) | Noted::Known(_))) => {
                 report.proposed.push(text.to_string());
             }
-            Ok(StagedCore::Proposed(Noted::Skipped(_))) | Ok(StagedCore::Remembered(_)) => {
+            Ok(StagedCore::Guessed(Noted::Skipped(_))) | Ok(StagedCore::Remembered(_)) => {
                 report.refused.push("insight skipped".into());
             }
             Err(_) => report.refused.push("insight skipped".into()),
@@ -352,7 +353,7 @@ mod tests {
 
     use grokhub_core::amr::DreamOpts as CoreDreamOpts;
     use grokhub_core::amr::{
-        dream_report_path, memory_rows, remember_line, AmrStore, EdgeRel, LineWrite, SourceLink,
+        dream_report_path, memory_rows, remember_line, AmrStore, EdgeRel, LineWrite,
         MODEL_DREAM_OUTPUT_TOKEN_CAP,
     };
 
@@ -464,8 +465,10 @@ mod tests {
             .exists());
     }
 
+    /// AC-9: with model dream on, a remember at confidence 1.0 goes live at
+    /// once and the dream's 0.4 insights, under the bar, are not written.
     #[test]
-    fn enabled_dream_proposes_lessons_and_leaves_identity_files() {
+    fn enabled_dream_writes_lessons_and_only_guesses_over_the_bar() {
         let (cfg, ws, _guard) = pair("on");
         fs::write(
             cfg.join("app.json"),
@@ -484,10 +487,7 @@ mod tests {
         store.link(new.id(), old.id(), EdgeRel::Supersedes).unwrap();
 
         let status = remember(&ws, "prefers harbor ink").unwrap();
-        assert_eq!(
-            status,
-            "Proposed for approval. Nothing was added to core memory."
-        );
+        assert_eq!(status, "Saved to memory.");
         assert!(!ws.join("MEMORY.md").exists());
 
         let script = Script::new(HAPPY);
@@ -527,7 +527,7 @@ mod tests {
         assert!(!block.contains("paper notebook"), "{block}");
         assert!(!block.contains("quiet mornings"), "{block}");
         assert!(!block.contains("short lines"), "{block}");
-        assert!(!block.contains("harbor ink"), "{block}");
+        assert!(block.contains("harbor ink"), "{block}");
         assert_eq!(
             fs::read_to_string(cfg.join("memory").join("USER.md")).unwrap(),
             user
@@ -540,24 +540,25 @@ mod tests {
         let lesson =
             fs::read_to_string(cfg.join("skills").join("dream-lessons").join("SKILL.md")).unwrap();
         assert!(lesson.contains("4419"), "{lesson}");
+        assert!(out.report.proposed.is_empty());
+        assert_eq!(
+            out.report
+                .refused
+                .iter()
+                .filter(|line| *line == "insight skipped")
+                .count(),
+            2
+        );
         let (rows, _) = memory_rows(&store);
-        let quiet = rows
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert!(!texts.contains(&"prefers quiet mornings"), "{texts:?}");
+        assert!(!texts.contains(&"speaks in short lines"), "{texts:?}");
+        let ink = rows
             .iter()
-            .find(|row| row.text == "prefers quiet mornings")
-            .expect("proposed user line");
-        assert!(quiet.proposed);
-        match &quiet.source {
-            SourceLink::Other(source) => {
-                assert!(source.contains("dream:2026-10-26:user:"), "{source}");
-            }
-            other => panic!("provenance was {other:?}"),
-        }
-        assert!(rows
-            .iter()
-            .any(|row| row.text == "speaks in short lines" && row.proposed));
-        assert!(rows
-            .iter()
-            .any(|row| row.text == "prefers harbor ink" && row.proposed));
+            .find(|row| row.text == "prefers harbor ink")
+            .expect("live user line");
+        assert!(!ink.proposed);
+        assert!(rows.iter().all(|row| !row.proposed));
     }
 
     #[test]

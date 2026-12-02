@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use super::index::{AmrIndex, INDEX_FILE};
 use super::schema::{
-    check_confidence, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, Sensitivity,
+    check_confidence, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, Profile, Sensitivity,
 };
 use super::{AmrError, Sealer};
 use crate::redact::redact_secrets;
 
 const README: &str = "\
-amr_schema: 1
+amr_schema: 2
 Local files only. Nothing in amr/ is hub-synced.
 nodes/<id>.md is one preference, fact, decision, trail, person, project, routine, need, or mind prior. You can cat it or git it.
 nodes/<id>.sealed is a personal or sensitive node, sealed at rest. Its key is in your OS keyring.
@@ -61,6 +61,9 @@ fn node_aad(id: &str) -> String {
     format!("grokhub:amr-node:v1:{id}")
 }
 
+/// Encodes one line for meaning (the static embedding model).
+pub type Encoder = Arc<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
+
 /// `{config}/amr`. Scratch refuses `remember` and `link` before any write.
 #[derive(Clone)]
 pub struct AmrStore {
@@ -70,6 +73,8 @@ pub struct AmrStore {
     /// return [`AmrError::WritesOff`]. Forget still works.
     writes: bool,
     sealer: Option<Arc<dyn Sealer>>,
+    /// Near-duplicate facts by meaning, while the model is loaded.
+    encoder: Option<Encoder>,
 }
 
 impl std::fmt::Debug for AmrStore {
@@ -79,6 +84,7 @@ impl std::fmt::Debug for AmrStore {
             .field("scratch", &self.scratch)
             .field("writes", &self.writes)
             .field("sealer", &self.sealer.is_some())
+            .field("encoder", &self.encoder.is_some())
             .finish()
     }
 }
@@ -117,7 +123,19 @@ impl AmrStore {
             scratch: false,
             writes: true,
             sealer: None,
+            encoder: None,
         }
+    }
+
+    /// Merge near-duplicate facts by meaning too (cosine at or over
+    /// [`super::NEAR_DUP_COSINE`]), not only by topic.
+    pub fn with_encoder(mut self, encoder: Encoder) -> Self {
+        self.encoder = Some(encoder);
+        self
+    }
+
+    pub(super) fn encoder(&self) -> Option<&Encoder> {
+        self.encoder.as_ref()
     }
 
     /// Seal personal and sensitive nodes with `sealer`. Without one they
@@ -236,7 +254,7 @@ impl AmrStore {
         if opts.cap == 0 || (words.is_empty() && opts.meaning.is_none()) {
             return Vec::new();
         }
-        let nodes = self.visible(self.load_live().nodes);
+        let nodes = self.visible_at(self.load_live().nodes, opts.now_ms);
         let decay = |node: &Node| {
             let updated = crate::pulse_sources::parse_date_ms(&node.updated).unwrap_or(0);
             let age = opts.now_ms.saturating_sub(updated) as f64 / 1000.0;
@@ -695,13 +713,19 @@ impl AmrStore {
     }
 
     /// `nodes` without the ones recall leaves out though they are live:
-    /// superseded, proposed or paused. Every reader that hands lines to the
-    /// model or to another app goes through this one filter.
+    /// superseded, proposed, paused or stale right now. Every reader that
+    /// hands lines to the model or to another app goes through this one
+    /// filter.
     fn visible(&self, nodes: Vec<Node>) -> Vec<Node> {
+        self.visible_at(nodes, wall_ms())
+    }
+
+    /// [`Self::visible`] with staleness judged at `now_ms`.
+    pub(super) fn visible_at(&self, nodes: Vec<Node>, now_ms: u64) -> Vec<Node> {
         let superseded = self.superseded_ids();
         nodes
             .into_iter()
-            .filter(|n| !superseded.contains(&n.id) && !self.held_back(n))
+            .filter(|n| !superseded.contains(&n.id) && !self.held_back(n) && !n.is_stale(now_ms))
             .collect()
     }
 
@@ -768,8 +792,36 @@ impl AmrStore {
         AmrIndex::open(&path)?.remove(id)
     }
 
-    /// Write `nodes/<id>.md`. Refuses duplicates, bad ids, and scratch.
+    /// Write `nodes/<id>.md`. Refuses duplicates, bad ids, and scratch, and
+    /// a user-model line that is not a fact about the user
+    /// ([`super::profile_admit`]).
     pub fn remember(&self, draft: &NodeDraft) -> Result<NodeId, AmrError> {
+        self.remember_profile(draft, &Profile::default())
+    }
+
+    /// [`Self::remember`] with schema 2 keys (category, evidence, ...).
+    pub fn remember_profile(
+        &self,
+        draft: &NodeDraft,
+        profile: &Profile,
+    ) -> Result<NodeId, AmrError> {
+        if draft.node_type.is_user_model() {
+            super::admit::admit(&draft.source, &draft.tags, &draft.body)
+                .map_err(AmrError::Refused)?;
+        }
+        if !profile.context.is_empty() {
+            super::admit::admit("context", &[], &profile.context).map_err(AmrError::Refused)?;
+        }
+        self.remember_unchecked(draft, profile)
+    }
+
+    /// [`Self::remember_profile`] without the collection gate: what the
+    /// migration's tests seed to stand for an older build's files.
+    pub(super) fn remember_unchecked(
+        &self,
+        draft: &NodeDraft,
+        profile: &Profile,
+    ) -> Result<NodeId, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -782,6 +834,14 @@ impl AmrStore {
         frontmatter_safe("updated", &draft.updated)?;
         frontmatter_safe("source", &draft.source)?;
         frontmatter_safe("consent_ref", &draft.consent_ref)?;
+        for value in [
+            &profile.context,
+            &profile.observed,
+            &profile.last_seen,
+            &profile.expires,
+        ] {
+            frontmatter_safe("profile", value)?;
+        }
         if draft.source.trim().is_empty() {
             return Err(AmrError::BadFrontmatter("empty source".into()));
         }
@@ -806,6 +866,10 @@ impl AmrStore {
             body,
             consent_ref: redact_secrets(&draft.consent_ref),
             sensitivity: draft.sensitivity,
+            profile: Profile {
+                context: redact_secrets(&profile.context),
+                ..profile.clone()
+            },
         };
         let plain_path = self.node_path(&id)?;
         let sealed_path = plain_path.with_extension(SEALED_EXT);
@@ -869,6 +933,19 @@ impl AmrStore {
     /// Rewrite a plain node that is already on disk. Used when a proposed
     /// line is approved and only its tags change.
     pub(super) fn resave(&self, node: &Node) -> Result<(), AmrError> {
+        let id = NodeId::parse(&node.id)?;
+        if node.sensitivity.sealed() || self.is_sealed(&id) {
+            return Err(AmrError::Paused(
+                "a sealed note is not rewritten in place".into(),
+            ));
+        }
+        self.rewrite(node)
+    }
+
+    /// Replace a node that is already on disk, plain or sealed, in its own
+    /// tier. A sealed node is sealed again in memory: no plaintext reaches
+    /// disk. A locked sealer writes nothing.
+    pub(super) fn rewrite(&self, node: &Node) -> Result<(), AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -876,22 +953,78 @@ impl AmrStore {
             return Err(AmrError::WritesOff);
         }
         let id = NodeId::parse(&node.id)?;
-        let path = self.node_path(&id)?;
-        if !path.is_file() {
+        let plain = self.node_path(&id)?;
+        let sealed = plain.with_extension(SEALED_EXT);
+        let (path, bytes) = if sealed.is_file() {
+            let sealer = self
+                .sealer
+                .as_ref()
+                .ok_or_else(|| AmrError::Paused("private memory has no key store".into()))?;
+            let text = sealer
+                .seal(&node_aad(id.as_str()), &node.to_markdown())
+                .map_err(AmrError::Paused)?;
+            (sealed, format!("{text}\n"))
+        } else if plain.is_file() {
+            (plain, node.to_markdown())
+        } else {
             return Err(AmrError::MissingNode(id.as_str().to_string()));
+        };
+        let tmp = path.with_extension(format!(
+            "{}.tmp",
+            path.extension().and_then(|e| e.to_str()).unwrap_or("md")
+        ));
+        fs::write(&tmp, bytes).map_err(io_err)?;
+        #[cfg(unix)]
+        if path.extension().and_then(|e| e.to_str()) == Some(SEALED_EXT) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        if node.sensitivity.sealed() || self.is_sealed(&id) {
-            return Err(AmrError::Paused(
-                "a sealed note is not rewritten in place".into(),
-            ));
-        }
-        let tmp = path.with_extension("md.tmp");
-        fs::write(&tmp, node.to_markdown()).map_err(io_err)?;
         replace_file(&tmp, &path)?;
-        if self.index_path().is_file() && !is_proposed(node) {
+        if !node.sensitivity.sealed()
+            && self.index_path().is_file()
+            && !is_proposed(node)
+            && !path.with_extension(TOMBSTONE_EXT).is_file()
+        {
             AmrIndex::open(&self.index_path())?.add(node)?;
         }
         Ok(())
+    }
+
+    /// The live node `id`, opened in memory when sealed. `None` when it is
+    /// missing, forgotten, or locked.
+    pub fn live_node(&self, id: &str) -> Option<Node> {
+        let id = NodeId::parse(id).ok()?;
+        let path = self.node_path(&id).ok()?;
+        if path.with_extension(TOMBSTONE_EXT).is_file() {
+            return None;
+        }
+        let text = if path.with_extension(SEALED_EXT).is_file() {
+            let raw = fs::read_to_string(path.with_extension(SEALED_EXT)).ok()?;
+            self.sealer
+                .as_ref()?
+                .open(&node_aad(id.as_str()), raw.trim())
+                .ok()?
+        } else {
+            fs::read_to_string(&path).ok()?
+        };
+        let mut node = Node::from_markdown(&text).ok()?;
+        if path.with_extension(SEALED_EXT).is_file() && !node.sensitivity.sealed() {
+            node.sensitivity = Sensitivity::Personal;
+        }
+        Some(node)
+    }
+
+    /// The same fact seen again: `evidence` goes up by one and `last_seen`
+    /// moves to `now_ms`. Returns the new count. A forgotten node is left
+    /// alone ([`AmrError::MissingNode`]).
+    pub fn touch(&self, id: &str, now_ms: u64) -> Result<u32, AmrError> {
+        let mut node = self
+            .live_node(id)
+            .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+        node.add_evidence(1);
+        node.profile.last_seen = crate::oauth::unix_ms_to_rfc3339(now_ms);
+        self.rewrite(&node)?;
+        Ok(node.profile.evidence)
     }
 
     /// Append one edge. Both node files must already exist.
@@ -1082,6 +1215,14 @@ fn quarantine_node(path: &Path) {
     if settled {
         let _ = crate::recovered::quarantine(path, crate::recovered::LEFT_OUT);
     }
+}
+
+/// Now, in Unix milliseconds, for staleness outside a ranked recall.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn io_err(err: std::io::Error) -> AmrError {

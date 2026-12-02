@@ -77,8 +77,8 @@ pub struct LineWrite<'a> {
 pub enum Remembered {
     /// A new node file was written.
     New(String),
-    /// The line was already a node. Nothing was written (unless a tombstone
-    /// was lifted).
+    /// The line was already a node. Its `evidence` went up by one (and a
+    /// tombstone was lifted on an explicit remember).
     Known(String),
 }
 
@@ -117,11 +117,20 @@ pub fn remember_line(
         consent_ref: String::new(),
     };
     match store.remember(&draft) {
-        Ok(id) => Ok(Remembered::New(id.as_str().to_string())),
+        Ok(id) => {
+            let id = id.as_str().to_string();
+            if draft.node_type.is_user_model() {
+                super::user_model::supersede_same_topic(store, &id)?;
+            }
+            Ok(Remembered::New(id))
+        }
         Err(AmrError::DuplicateId(id)) => {
             if w.revive {
                 store.revive(&id)?;
             }
+            // Seen again: one more piece of evidence. Best effort, as before
+            // this counted: a locked keyring or memory off leaves the count.
+            let _ = store.touch(&id, now_ms);
             Ok(Remembered::Known(id))
         }
         Err(err) => Err(err),

@@ -42,11 +42,14 @@
 //! edited by [`edit_node`] and forgotten by [`forget_node`]. Reflect returns a
 //! [`ReflectDiff`]; nothing writes USER.md on its own.
 
+mod admit;
 mod dream;
 mod dream_model;
 mod graph;
 mod import;
 mod index;
+mod migrate;
+mod rollup;
 mod schema;
 mod signal;
 mod store;
@@ -54,6 +57,7 @@ mod user_model;
 mod wiki;
 mod write;
 
+pub use admit::{is_explicit, profile_admit, Reject};
 pub use dream::{
     dream_report_path, latest_dream, DreamMerge, DreamOpts, DreamReport, DreamRetire, PruneReport,
     DREAM_DUP_JACCARD, DREAM_PROPOSE_CONFIDENCE, DREAM_RECENT_DAYS, DREAM_STALE_BELOW,
@@ -69,21 +73,31 @@ pub use import::{
     durable_chip_prefs, import_legacy, write_import_report, ImportReport, ImportTally,
 };
 pub use index::{AmrIndex, INDEX_FILE};
+pub use migrate::{
+    migrate_profile, migration_notice, undo_profile_migration, CleanupNotice, MigrateOutcome,
+    BACKUP_KEEP_DAYS,
+};
+pub use rollup::{
+    drive_label, files_rollup_line, game_title, history_rollup, scope_node_id, write_rollups,
+    RollupFact, RollupWrite, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE, ROLLUP_SLOTS,
+};
 pub use schema::{
-    Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Sensitivity, AMR_SCHEMA,
+    Category, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Profile, Sensitivity,
+    AMR_SCHEMA, EVIDENCE_CAP, EVIDENCE_STEP,
 };
 pub use signal::{
-    detect_correction, import_pulse_ledger, note_card_signal, note_chat, note_usage,
+    detect_correction, guess_line, import_pulse_ledger, note_card_signal, note_chat, note_usage,
     note_user_edit, propose_line, pulse_ledger_dual, skip_remember_line, unsafe_to_learn,
-    user_model_type, ChatLine, Correction, Noted, Usage,
+    user_model_type, ChatLine, Correction, Noted, Usage, GUESS_CONFIDENCE,
 };
-pub use store::{AmrStore, ForgetReport, Meaning, RecallOpts, RecallReport};
+pub use store::{AmrStore, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport};
 pub use user_model::{
-    add_fact, approval_samples, approve_node, calibrate_reflect_min, edit_node, forget_node,
-    memory_rows, memory_text, pause_node, personal_export, reflect_diff, reflect_threshold_log,
-    reject_node, search_rows, strip_forgotten, supersede_same_topic, topic_slug, wipe_user_model,
-    ApprovalSample, MemoryRow, PersonalGroup, ReflectDiff, SourceLink, UserForget, WipeReport,
-    PROPOSED_TAG, REFLECT_MIN_CONFIDENCE,
+    add_fact, approval_samples, approve_node, calibrate_reflect_min, canonical_topic, edit_node,
+    forget_node, memory_rows, memory_text, pause_node, personal_export, reflect_diff,
+    reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
+    supersede_same_topic, topic_slug, wipe_user_model, ApprovalSample, MemoryRow, PersonalGroup,
+    ReflectDiff, SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG,
+    REFLECT_MIN_CONFIDENCE,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{
@@ -141,6 +155,8 @@ pub enum AmrError {
     Paused(String),
     /// Memory writes are off. Nothing was written.
     WritesOff,
+    /// Not a fact about the user ([`profile_admit`]). Nothing was written.
+    Refused(Reject),
 }
 
 impl std::fmt::Display for AmrError {
@@ -159,6 +175,7 @@ impl std::fmt::Display for AmrError {
             Self::BadEdge(detail) => write!(f, "bad amr edge: {detail}"),
             Self::Paused(why) => write!(f, "learning paused: {why}"),
             Self::WritesOff => write!(f, "memory writes are off"),
+            Self::Refused(why) => write!(f, "not a fact about the user: {why}"),
         }
     }
 }
@@ -295,6 +312,8 @@ impl MemoryEngine for LegacyMemory {
 }
 
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
 mod user_model_tests;
 
 #[cfg(test)]
@@ -327,6 +346,7 @@ Second line.
             body: "Glow stays white.\nSecond line.\n".into(),
             consent_ref: String::new(),
             sensitivity: Sensitivity::Plain,
+            profile: crate::amr::Profile::default(),
         }
     }
 
@@ -396,7 +416,31 @@ Second line.
         assert_eq!(NodeType::Person.as_str(), "person");
         assert_eq!(NodeType::Project.as_str(), "project");
         assert_eq!(NodeType::parse("project").unwrap(), NodeType::Project);
-        assert_eq!(AMR_SCHEMA, 1);
+        assert_eq!(AMR_SCHEMA, 2);
+
+        // Schema 2 keys are written only when set and read back as written.
+        let mut v2 = fixture_node();
+        v2.profile = Profile {
+            category: Some(Category::Habits),
+            context: "said in chat".into(),
+            observed: "2026-06-01T00:00:00Z".into(),
+            last_seen: "2026-10-06T16:00:00Z".into(),
+            evidence: 4,
+            expires: "2027-01-01".into(),
+        };
+        let md = v2.to_markdown();
+        assert!(
+            md.contains(
+                "category: habits\ncontext: said in chat\nobserved: 2026-06-01T00:00:00Z\nlast_seen: 2026-10-06T16:00:00Z\nevidence: 4\nexpires: 2027-01-01\n---\n"
+            ),
+            "{md}"
+        );
+        assert_eq!(Node::from_markdown(&md).unwrap(), v2);
+        let v1 = Node::from_markdown(FIXTURE_MD).unwrap();
+        assert_eq!(v1.profile, Profile::default());
+        assert_eq!(v1.profile.category(), Category::About);
+        assert_eq!(v1.profile.evidence(), 1);
+        assert_eq!(v1.last_seen(), "2026-10-06T16:00:00Z");
     }
 
     #[test]
@@ -499,10 +543,10 @@ Glow stays white.
         assert!(tmp.path.join("dreams").is_dir());
         let readme = std::fs::read_to_string(tmp.path.join("README.md")).unwrap();
         assert!(
-            readme.lines().any(|line| line.trim() == "amr_schema: 1"),
+            readme.lines().any(|line| line.trim() == "amr_schema: 2"),
             "{readme}"
         );
-        assert_eq!(store.schema_version(), Some(1));
+        assert_eq!(store.schema_version(), Some(2));
         assert!(store.is_initialized());
         assert!(store.recall("x").is_empty());
 
