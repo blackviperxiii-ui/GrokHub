@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { DragEvent, PointerEvent, ReactNode } from "react";
 import type { DockLayout, DockPane } from "./api";
 import { VIEW_LABELS, type View } from "./Palette";
@@ -203,9 +203,16 @@ export function Dock({
     return "in";
   };
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
+
   const startResize = (divider: number) => (event: PointerEvent) => {
     const row = rowRef.current;
     if (!row) return;
+    dragCleanupRef.current?.();
     event.preventDefault();
     const startX = event.clientX;
     const width = Math.max(row.getBoundingClientRect().width, 1);
@@ -220,11 +227,16 @@ export function Dock({
       dragRef.current = shares;
       setDragShares(shares);
     };
-    const up = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      const shares = dragRef.current;
+      window.removeEventListener("pointercancel", up);
       dragRef.current = null;
+      dragCleanupRef.current = null;
+    };
+    const up = () => {
+      const shares = dragRef.current;
+      cleanup();
       setDragShares(null);
       if (shares) {
         onLayout({
@@ -233,8 +245,10 @@ export function Dock({
         });
       }
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   };
 
   const shares = dragShares ?? layout.panes.map((p) => p.share);
