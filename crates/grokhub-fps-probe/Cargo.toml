@@ -14,5 +14,5 @@ workspace = true
 name = "loadout-fps-probe"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.189"
