@@ -322,6 +322,9 @@ pub fn loading_note(reason: Option<&str>) -> String {
 
 /// The line for each chat's last on-device reply, until the chat takes it.
 static LAST_LINE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// The id of the model that answered each chat's last reply, kept beside its
+/// line so the chat can tell a switch from the same model answering again.
+static LAST_MODEL: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// The task kind of each chat's last on-device reply, kept beside its line.
 static LAST_KIND: Mutex<BTreeMap<String, TaskKind>> = Mutex::new(BTreeMap::new());
 /// Why the chat's current step was routed locally, for display on the reply/loading note.
@@ -367,14 +370,15 @@ pub fn take_warning(conversation_id: &str) -> Option<String> {
 
 /// Keep the line for the reply that just ran on device for `conversation_id`
 /// (a later step of the same turn replaces it). With nothing loaded there
-/// is no line.
+/// is no on-device line; the caller keeps a cloud one with [`note_cloud_reply`].
 pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
     let _reason = take_route_reason(conversation_id);
     let Some(l) = local_sidecar::loaded() else {
         forget_line(conversation_id);
         return;
     };
-    let name = super::local_swap::catalog_for(&l.model).map_or_else(
+    let catalog = super::local_swap::catalog_for(&l.model);
+    let name = catalog.map_or_else(
         || {
             l.model
                 .file_stem()
@@ -382,6 +386,10 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
                 .unwrap_or_default()
         },
         |m| m.name.to_string(),
+    );
+    keep_model(
+        conversation_id,
+        catalog.map_or_else(|| name.clone(), |m| m.id.to_string()),
     );
     let draft = local_spec::draft_status()
         .is_some_and(|(_, d)| matches!(d, Decision::On | Decision::NeedsTest));
@@ -399,6 +407,25 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
             Some(kind) => kinds.insert(conversation_id.to_string(), kind),
             None => kinds.remove(conversation_id),
         };
+    }
+}
+
+/// Keep the line for the reply a cloud model just gave `conversation_id`
+/// (a later step of the same turn replaces it). The text is the model's
+/// display name from the built-in profiles, or its id when none is known.
+pub fn note_cloud_reply(conversation_id: &str, model_id: &str) {
+    let name = grokhub_core::model_registry::builtin::get(model_id)
+        .and_then(|p| p.name)
+        .unwrap_or_else(|| model_id.to_string());
+    keep_line(conversation_id, name);
+    keep_model(conversation_id, model_id.to_string());
+}
+
+/// Keep the id of the model that answered `conversation_id`'s turn, until
+/// [`take_model`] takes it.
+pub fn keep_model(conversation_id: &str, model_id: String) {
+    if let Ok(mut models) = LAST_MODEL.lock() {
+        models.insert(conversation_id.to_string(), model_id);
     }
 }
 
@@ -450,12 +477,20 @@ pub fn forget_line(conversation_id: &str) {
     if let Ok(mut kinds) = LAST_KIND.lock() {
         kinds.remove(conversation_id);
     }
+    if let Ok(mut models) = LAST_MODEL.lock() {
+        models.remove(conversation_id);
+    }
 }
 
 /// The line for `conversation_id`'s turn that just ended, once: it clears,
 /// so a later turn that ran elsewhere shows none.
 pub fn take_line(conversation_id: &str) -> Option<String> {
     LAST_LINE.lock().ok()?.remove(conversation_id)
+}
+
+/// The id of the model behind `conversation_id`'s line, once.
+pub fn take_model(conversation_id: &str) -> Option<String> {
+    LAST_MODEL.lock().ok()?.remove(conversation_id)
 }
 
 /// The task kind of `conversation_id`'s last on-device reply, once.
@@ -954,6 +989,23 @@ mod tests {
         forget_line(id);
         assert_eq!(take_line(id), None);
         assert_eq!(take_kind(id), None);
+    }
+
+    #[test]
+    fn a_cloud_reply_keeps_its_display_name_and_id_and_a_failed_step_drops_both() {
+        let id = "shell-cloud-line-test";
+        note_cloud_reply(id, "grok-4.7");
+        assert_eq!(take_line(id).as_deref(), Some("Grok 4.7"));
+        assert_eq!(take_model(id).as_deref(), Some("grok-4.7"));
+        assert_eq!(take_model(id), None);
+        note_cloud_reply(id, "some-unlisted-model");
+        assert_eq!(take_line(id).as_deref(), Some("some-unlisted-model"));
+        assert_eq!(take_model(id).as_deref(), Some("some-unlisted-model"));
+        keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        keep_model(id, "qwen3-coder-30b-a3b-heretic-q4_k_m".into());
+        forget_line(id);
+        assert_eq!(take_line(id), None);
+        assert_eq!(take_model(id), None);
     }
 
     #[test]

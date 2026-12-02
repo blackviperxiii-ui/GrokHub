@@ -245,13 +245,6 @@ type Ended = "ended" | "halted";
 export const HALTED_STOP = "halted";
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
 
-/** Steer now or Remove on the `index`th queued message; a new `n` runs it. */
-export interface QueueAct {
-  op: "steer" | "remove";
-  index: number;
-  n: number;
-}
-
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
  * `data-row` marker. A tools group shares one card after several markers. */
@@ -279,7 +272,7 @@ function computeRowMsgIds(items: Item[]): (string | undefined)[] {
   });
 }
 
-function withQueued(draft: string, texts: readonly string[]): string {
+function withLines(draft: string, texts: readonly string[]): string {
   const back = texts.join("\n\n");
   return draft.trim() ? `${draft.trimEnd()}\n\n${back}` : back;
 }
@@ -289,7 +282,7 @@ export interface Prefill {
   n: number;
   conversationId?: string;
   /** Send it as a chat message instead of filling the box (the Command
-   * line's run); behind a running reply it waits its turn. */
+   * line's run); a running reply takes it at its next step. */
   send?: boolean;
 }
 
@@ -313,10 +306,6 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-/** Messages typed in the agent window while a reply runs. */
-export function waitingLine(count: number): string {
-  return count === 1 ? "1 message waits for this reply to end." : `${count} messages wait for this reply to end.`;
-}
 export const SIGNED_OUT =
   `${PRODUCT_NAME} chats with your xAI API key. It's kept in this device's keychain, never in a file.`;
 export const SIGNED_OUT_GROK =
@@ -390,7 +379,7 @@ function stillBusy(now: string | null) {
   return now === OPEN_BUSY || now === MISSION_BUSY ? null : now;
 }
 /** Slash lines that leave the running reply alone, so they run beside it. */
-const BESIDE_REPLY = /^\/(queue|bg|background|send|consult|deep-research)(\s|$)/i;
+const BESIDE_REPLY = /^\/(bg|background|send|consult)(\s|$)/i;
 /** Every other slash line typed during a reply stays in the box with this. */
 export const SLASH_WAITS = "That command waits for the reply. /stop ends it.";
 /** A `/sh` card's question for a line that asks every time. */
@@ -447,6 +436,19 @@ function sameTurnReply(items: Item[], text: string): boolean {
     if (item.kind === "assistant" && item.text === text) return true;
   }
   return false;
+}
+
+/** Whether a reply answered by `model` shows the model badge: the first
+ * reply of the chat, or one whose model differs from the previous reply's.
+ * The previous reply's model is the newest badge's, since a reply that
+ * would repeat it is never kept. A reply with no model id always shows. */
+export function modelBadgeShows(items: Item[], model: string | undefined): boolean {
+  if (model === undefined) return true;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "modelLine" && item.model !== undefined) return item.model !== model;
+  }
+  return true;
 }
 
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
@@ -521,8 +523,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "findings":
     case "evidence":
       return [...items, { ...event }];
-    // The model line sits right under the reply it names.
+    // The model line sits right under the reply it names, and only when it
+    // is news: the chat's first, or a different model than the reply before.
     case "modelLine": {
+      if (!modelBadgeShows(items, event.model)) return items;
       let at = items.length;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
@@ -1452,8 +1456,6 @@ export function Chat({
   onOpenView,
   onOpenSection,
   onOpenPalette,
-  onQueue,
-  queueAct,
   prefill,
   open,
   deleted,
@@ -1480,11 +1482,6 @@ export function Chat({
   onOpenSection?: (section: "labs" | "localAi") => void;
   /** `/palette` opens the command palette. */
   onOpenPalette?: () => void;
-  /** The messages waiting behind the running reply, for the Activity menu. */
-  onQueue?: (conversationId: string, texts: string[]) => void;
-  /** Steer now or Remove, pressed on a queued row in the Activity menu. A new
-   * `n` runs it once. */
-  queueAct?: QueueAct;
   prefill?: Prefill;
   open?: { id: string; n: number };
   deleted?: { id: string; ids?: string[]; n: number };
@@ -1558,29 +1555,29 @@ export function Chat({
   /** A chat picked in that wrap-up: it opens as soon as the reply settles,
    * so the person never sees "still running" for a reply that finished. */
   const openAfter = useRef<string | null>(null);
-  /** Messages sent while a reply runs wait here, in order, and show only in
-   * the Activity menu. The next one sends when the reply ends. */
-  const [queue, setQueue] = useState<string[]>([]);
-  const queueRef = useRef<string[]>([]);
+  /** Words a running reply couldn't take: it ended before they reached it,
+   * or it runs in another chat. Nothing shows them as waiting; they go as
+   * the next message once that reply ends, or back to the box on Stop. */
+  const afterReply = useRef<string[]>([]);
   /** Texts the window put in the box for the app, a card or a model (a fix
    * button's prompt, a Pulse card's offer, a resume block Stop put back).
    * Sent from the box they aren't typed, so their `@` references stay text
    * (`send_chat`'s `untyped`). A stale one only keeps a reference to the
    * same thing unread. */
   const boxUntyped = useRef<string[]>([]);
-  /** The same, by message, once a message leaves the box: to wait in the
-   * queue, as a side question, as a slash line's text. */
+  /** The same, by message, once a message leaves the box: to steer in, as
+   * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
-  /** What of a queued line the person didn't give the window (a resume
-   * block that came while a reply ran, a told side answer), by line, for
-   * when Stop puts it back in the box. */
+  /** What of a line held for after the reply the person didn't give the
+   * window (a resume block that came while a reply ran, a told side answer),
+   * by line, for when Stop puts it back in the box. */
   const backUntyped = useRef(new Map<string, string[]>());
   const deskChat = useRef(Symbol("chat"));
   const voice = useVoiceMode();
   const voiceSession = voice.session;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
-  /** The queued message whose turn came: it sends after this render. */
+  /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
     n: number;
@@ -1826,12 +1823,6 @@ export function Chat({
     setAck(null);
   }
 
-  /** A new conversation; the old one stays saved for History. */
-  function changeQueue(next: string[]) {
-    queueRef.current = next;
-    setQueue(next);
-  }
-
   /** Notes `untyped`, what the window put in message `text` for the app, a
    * card or a model, as `text` leaves the box. A text with no `@` holds no
    * reference, so only those with one go with the message. */
@@ -1840,22 +1831,37 @@ export function Chat({
     if (kept.length > 0) untypedOf.current.set(text, kept);
   }
 
-  /** Queued `lines` go back in the box: what the window put in them stays
+  /** Held `lines` go back in the box: what the window put in them stays
    * untyped there. */
   function untypedBack(lines: readonly string[]) {
     const back = lines.flatMap((line) => untypedOf.current.get(line) ?? backUntyped.current.get(line) ?? []);
     boxUntyped.current = [...boxUntyped.current, ...back];
   }
 
-  /** Messages lined up in the chat being left go back in the box, never
-   * into the next chat by themselves. */
-  function queueBackToBox() {
-    const waiting = queueRef.current;
+  /** Lines held for after the reply go back in the box when the chat is
+   * left or the reply stops, never into the next chat by themselves. */
+  function heldBackToBox() {
+    const waiting = afterReply.current;
     if (waiting.length > 0) {
-      changeQueue([]);
+      afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
+      setDraft((now) => withLines(now, waiting));
     }
+  }
+
+  /** A message sent while a reply runs joins that reply at its next step and
+   * shows in the chat as sent; it never waits behind it. A reply that ended
+   * before the words reached it, or one running in another chat, takes them
+   * as the next message instead. */
+  async function steerIn(text: string) {
+    const here = conversationId;
+    const took = busyHere ? await steerChat(here, text).catch(() => false) : false;
+    if (took) {
+      if (openNow.current === here) setItems((now) => [...now, { kind: "user", text, steered: true }]);
+      return;
+    }
+    if (busyRef.current) afterReply.current = [...afterReply.current, text];
+    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
   }
 
   function startFresh(scratch = false) {
@@ -1863,7 +1869,7 @@ export function Chat({
     openAfter.current = null;
     opening.current += 1;
     openNow.current = nextId;
-    queueBackToBox();
+    heldBackToBox();
     leaveSides();
     touched.current = true;
     setGoalAsk(null);
@@ -1887,7 +1893,7 @@ export function Chat({
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
-    queueBackToBox();
+    heldBackToBox();
     show(fresh);
   }
 
@@ -1931,9 +1937,9 @@ export function Chat({
       return;
     }
     if (busyRef.current) {
-      // Past its `done` with nothing queued, the reply here only wraps up:
+      // Past its `done` with nothing held, the reply here only wraps up:
       // the pick waits for it rather than refusing.
-      if (replyDone.current && queueRef.current.length === 0 && runIn === conversationId) {
+      if (replyDone.current && afterReply.current.length === 0 && runIn === conversationId) {
         openAfter.current = id;
         window.setTimeout(() => {
           if (openAfter.current === id) setError(OPEN_BUSY);
@@ -2031,7 +2037,7 @@ export function Chat({
       touched.current = true;
       if (busyRef.current) {
         backUntyped.current.set(next.text, [next.text]);
-        changeQueue([...queueRef.current, next.text]);
+        void steerIn(next.text);
       } else {
         // The Command page's line shows as typed, as `/sh` does.
         const shown = shownText(next.text);
@@ -2419,9 +2425,9 @@ export function Chat({
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
     if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
-    // The reply ended well: the next queued message goes. Halt, Stop or a
-    // failure sends nothing more; what waited goes back in the box.
-    const waiting = queueRef.current;
+    // The reply ended well: a line it couldn't take goes next. Halt, Stop or
+    // a failure sends nothing more; what was held goes back in the box.
+    const waiting = afterReply.current;
     // A chat picked while this reply wrapped up opens now, unless a message
     // waits to go here: that next reply wins and the pick is dropped.
     const picked = openAfter.current;
@@ -2429,12 +2435,12 @@ export function Chat({
     if (picked && !moved && waiting.length === 0) setOpenNext((now) => ({ id: picked, n: (now?.n ?? 0) + 1 }));
     if (waiting.length === 0) return;
     if (moved || (stop && stop !== HALTED_STOP && stop !== "cancelled")) {
-      changeQueue(waiting.slice(1));
+      afterReply.current = waiting.slice(1);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
-      changeQueue([]);
+      afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
+      setDraft((now) => withLines(now, waiting));
     }
   }
 
@@ -2470,12 +2476,12 @@ export function Chat({
     };
   }, [modelBack, conversationId, busy]);
 
-  // Voice mode: what it hears goes as a message, or waits behind a running
-  // reply; what it has to say shows where errors do.
+  // Voice mode: what it hears goes as a message, or steers a running reply;
+  // what it has to say shows where errors do.
   const showVoiceNote = (note: string) => setError(note);
   useEffect(() => {
     voiceSession.handlers((words) => {
-      if (busyRef.current) changeQueue([...queueRef.current, words]);
+      if (busyRef.current) void steerIn(words);
       else void deliver(words, [], false);
     }, showVoiceNote);
     // The chat on screen picks where voice mode hears and speaks.
@@ -2484,12 +2490,12 @@ export function Chat({
   // Push to talk's line belongs to the chat it was heard for.
   useEffect(() => setMicLine(""), [conversationId]);
 
-  /** A panel button sends its action as a turn, behind a running reply if
-   * there is one, so any step it leads to asks like any other. */
+  /** A panel button sends its action as a turn, or steers it into a running
+   * reply, so any step it leads to asks like any other. */
   function panelAction(panelId: string, action: string) {
     const text = panelActionText(panelId, action);
     if (!text) return;
-    if (busyRef.current) changeQueue([...queueRef.current, text]);
+    if (busyRef.current) void steerIn(text);
     else void deliver(text, [], false);
   }
 
@@ -2497,42 +2503,11 @@ export function Chat({
     setItems((now) => now.map((item, i) => (i === row && item.kind === "panel" ? { ...item, dismissed: true } : item)));
   }
 
-  /** Stop: the reply ends, and the messages lined up behind it come back to
-   * the box instead of sending. */
+  /** Stop: the reply ends, and any line held for after it comes back to the
+   * box instead of sending. */
   function stopReply() {
-    const waiting = queueRef.current;
-    if (waiting.length > 0) {
-      changeQueue([]);
-      untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
-    }
+    heldBackToBox();
     void cancelChat(conversationId);
-  }
-
-  /** Remove puts the words back in an empty box, so nothing typed is lost. */
-  function removeQueued(index: number) {
-    const text = queueRef.current[index];
-    if (text === undefined) return;
-    changeQueue(queueRef.current.filter((_, i) => i !== index));
-    untypedBack([text]);
-    setDraft((now) => (now.trim() ? now : text));
-  }
-
-  /** Steer now: the words join the running reply at its next step and show
-   * in the chat as sent. If the reply ended first they stay in line. */
-  async function steerQueued(index: number) {
-    const text = queueRef.current[index];
-    if (text === undefined) return;
-    let took: boolean;
-    try {
-      took = await steerChat(conversationId, text);
-    } catch (err) {
-      setError(String(err));
-      return;
-    }
-    if (!took || queueRef.current[index] !== text) return;
-    changeQueue(queueRef.current.filter((_, i) => i !== index));
-    setItems((now) => [...now, { kind: "user", text, steered: true }]);
   }
 
   /** Steer immediately from the active-turn composer without cancelling the turn. */
@@ -2639,7 +2614,7 @@ export function Chat({
   }
 
   /** Tell the main task: the side answer joins the running reply at its next
-   * step, waits its turn behind it, or goes as the next message. */
+   * step, or goes as the next message. */
   async function tellSide(side: Side) {
     dismissSide(side);
     try {
@@ -2649,7 +2624,7 @@ export function Chat({
       if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text }]);
       else if (busyRef.current) {
         backUntyped.current.set(told.text, untyped);
-        changeQueue([...queueRef.current, told.text]);
+        void steerIn(told.text);
       }
       else void deliver(told.text, [], false, "chat");
     } catch (err) {
@@ -2658,7 +2633,7 @@ export function Chat({
   }
 
   /** A message typed while a reply runs, as the app read it: a side
-   * question, a correction for the work, stop, or a new job that waits. */
+   * question, stop, or words that steer the work. */
   async function routeRunning(typed: string, read: TurnRead) {
     const text = read.text.trim() || typed;
     noteUntyped(text, untypedOf.current.get(typed) ?? []);
@@ -2670,24 +2645,15 @@ export function Chat({
       case "stop":
         stopReply();
         return;
-      case "steer": {
-        const took = await steerChat(conversationId, text).catch(() => false);
-        if (took) {
-          setItems((now) => [...now, { kind: "user", text, steered: true }]);
-          return;
-        }
-        // The reply ended first: the words wait their turn instead.
-        break;
-      }
-      case "queue":
-        break;
+      case "steer":
+        await steerIn(text);
+        return;
     }
-    changeQueue([...queueRef.current, text]);
   }
 
   /** A checked shell line's message goes to the chat it was checked for,
-   * shown as typed. It never waits in the queue: a reply that started
-   * meanwhile puts the line back in the box, to be checked again. */
+   * shown as typed. A reply that started meanwhile puts the line back in
+   * the box, to be checked again. */
   function sendShell(prompt: string, line: string, from: string) {
     if (openNow.current !== from) return;
     if (busyRef.current) {
@@ -2764,7 +2730,7 @@ export function Chat({
     const command = line.split(/\s+/)[0];
     // A line's text keeps what the window put in the box for the app.
     const untyped = untypedOf.current.get(line) ?? untypedOf.current.get(box.trim()) ?? [];
-    if ((effect.kind === "mode" || effect.kind === "queue") && effect.text) {
+    if ((effect.kind === "mode" || effect.kind === "turn") && effect.text) {
       noteUntyped(effect.text, untyped);
       noteUntyped(effect.text.trim(), untyped);
     }
@@ -2905,8 +2871,8 @@ export function Chat({
         startFresh();
         setItems([{ kind: "slash", command, text: `Deleted ${effect.title}` }]);
         break;
-      case "queue":
-        if (busyRef.current) changeQueue([...queueRef.current, effect.text]);
+      case "turn":
+        if (busyRef.current) void steerIn(effect.text);
         // Sent from the next render: the reply may have ended while the line
         // was read, and this render's `deliver` still sees it running.
         else setNextUp((now) => ({ text: effect.text, n: (now?.n ?? 0) + 1, as: "chat", files }));
@@ -3018,17 +2984,17 @@ export function Chat({
       setDraft("");
       boxUntyped.current = [];
       setReplyTo(null);
-      // The web app lines messages up behind the reply, as before. In a chat
-      // opened while another chat's reply ends, the message waits for it.
+      // The web app can't read the turn, so its words steer the reply. In a
+      // chat opened while another chat's reply ends, they go once it ends.
       if (remote || !busyHere) {
-        changeQueue([...queueRef.current, text]);
+        await steerIn(text);
         return;
       }
       let read: TurnRead;
       try {
         read = await readTurn(text, conversationId);
       } catch {
-        read = { route: "queue", text, ack: "" };
+        read = { route: "steer", text, ack: "" };
       }
       await routeRunning(text, read);
       return;
@@ -3036,7 +3002,7 @@ export function Chat({
     if (!text && files.length === 0) return;
     touched.current = true;
     if (isSlashCommand(text, remote)) {
-      // A line that becomes a message (/queue, /deep-research) takes the files.
+      // A line that becomes a message (/deep-research) takes the files.
       await slash(text, text, files);
       return;
     }
@@ -3155,16 +3121,6 @@ export function Chat({
     !(last?.kind === "assistant" && last.streaming) &&
     !(last?.kind === "elicit" && last.answer === null);
 
-  useEffect(() => {
-    onQueue?.(conversationId, queue);
-  }, [conversationId, queue, onQueue]);
-  const actN = useRef<number>(undefined);
-  const applyQueueAct = useEffectEvent((act: QueueAct) => {
-    if (act.n === actN.current) return;
-    actN.current = act.n;
-    if (act.op === "remove") removeQueued(act.index);
-    else void steerQueued(act.index);
-  });
   const sendNext = useEffectEvent(
     (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
       void deliver(text, files, files.length > 0 && "files", as, false, shown),
@@ -3179,13 +3135,6 @@ export function Chat({
     const timer = window.setTimeout(() => sendNext(text, as, files, shown), 0);
     return () => window.clearTimeout(timer);
   }, [nextUp]);
-  useEffect(() => {
-    if (!queueAct) return;
-    const act = queueAct;
-    // After this render, as Delete does, so the change is a render of its own.
-    const timer = window.setTimeout(() => applyQueueAct(act), 0);
-    return () => window.clearTimeout(timer);
-  }, [queueAct]);
 
   const rowMsgIds = computeRowMsgIds(items);
 
@@ -3387,11 +3336,6 @@ export function Chat({
           {ack}
         </p>
       )}
-      {embedded && queue.length > 0 && (
-        <p className="note" role="status">
-          {waitingLine(queue.length)}
-        </p>
-      )}
       <SideCards sides={sides} onStop={stopSide} onTell={(side) => void tellSide(side)} onDismiss={dismissSide} />
       <Episode
         key={conversationId}
@@ -3400,7 +3344,7 @@ export function Chat({
         onResume={(text) => {
           // A reply still running or ending here takes the resume when it
           // ends (a send now would be dropped); otherwise it goes at once.
-          if (busyRef.current) changeQueue([text, ...queueRef.current]);
+          if (busyRef.current) afterReply.current = [text, ...afterReply.current];
           else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />

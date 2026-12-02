@@ -10,7 +10,10 @@ const api = vi.hoisted(() => ({
   runSlash: vi.fn<(line: string, id?: string) => Promise<SlashEffect>>(),
   slashHits: vi.fn<(draft: string) => Promise<SlashHit[]>>(),
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
-  readTurn: vi.fn((text: string) => Promise.resolve({ route: "queue", text, ack: "Queued for after this reply" })),
+  readTurn: vi.fn((text: string) =>
+    Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
+  ),
+  steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(() => Promise.resolve(false)),
 }));
 
 vi.mock("./autoSetupApi", () => ({ settingAsk: () => Promise.resolve(null) }));
@@ -27,6 +30,7 @@ vi.mock("./api", async () => {
   runSlash: api.runSlash,
   cancelChat: api.cancelChat,
   readTurn: api.readTurn,
+  steerChat: api.steerChat,
   closeChat: vi.fn(),
   answerElicit: vi.fn(),
   saveSettings: vi.fn(),
@@ -107,48 +111,18 @@ describe("slash commands typed while a reply runs", () => {
     api.slashHits.mockReset().mockResolvedValue([]);
   });
 
-  it("/queue holds its message until the reply ends, then sends it", async () => {
+  it("/queue is no longer a command: typed while a reply runs it waits in the box with a note", async () => {
     const ends = turns();
-    const onQueue = vi.fn();
-    api.runSlash.mockResolvedValue({ kind: "queue", text: "then run the tests" });
-    render(<Chat onOpenSettings={() => {}} onQueue={onQueue} />);
-    const id = await replying();
+    render(<Chat onOpenSettings={() => {}} />);
+    await replying();
     const box = screen.getByLabelText("Message");
     await userEvent.type(box, "/queue then run the tests{Enter}");
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledTimes(1));
-    expect(api.runSlash).toHaveBeenCalledWith("/queue then run the tests", id);
-    await waitFor(() => expect(onQueue).toHaveBeenLastCalledWith(id, ["then run the tests"]));
-    expect(box).toHaveValue("");
-    expect(screen.queryByRole("alert")).toBeNull();
-    // Nothing went to the model, and the reply was left alone.
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-    expect(api.readTurn).not.toHaveBeenCalled();
-    expect(api.cancelChat).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("That command waits for the reply. /stop ends it.");
+    expect(box).toHaveValue("/queue then run the tests");
+    expect(api.runSlash).not.toHaveBeenCalled();
+    expect(api.steerChat).not.toHaveBeenCalled();
     await act(async () => ends[0]("end_turn"));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1][1]).toBe("then run the tests");
-  });
-
-  it.each([
-    ["/bg index the repo", "/bg"],
-    ["/bg stop", "/bg"],
-    ["/background index the repo", "/background"],
-    ["/send count the files", "/send"],
-    ["/consult tabs or spaces", "/consult"],
-  ])("%s runs beside the reply and posts its line", async (line, command) => {
-    turns();
-    api.runSlash.mockResolvedValue({ kind: "notice", text: "It ran" });
-    render(<Chat onOpenSettings={() => {}} />);
-    const id = await replying();
-    const box = screen.getByLabelText("Message");
-    await userEvent.type(box, `${line}{Enter}`);
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledTimes(1));
-    expect(api.runSlash).toHaveBeenCalledWith(line, id);
-    expect(await screen.findByRole("status", { name: `${command} result` })).toHaveTextContent("It ran");
-    expect(box).toHaveValue("");
     expect(api.sendChat).toHaveBeenCalledTimes(1);
-    expect(api.readTurn).not.toHaveBeenCalled();
-    expect(api.cancelChat).not.toHaveBeenCalled();
   });
 
   it("a command's line goes above the reply that is streaming, which stays one bubble", async () => {
@@ -198,47 +172,16 @@ describe("slash commands typed while a reply runs", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
-  it("in a paired browser /queue still waits its turn, and a held command is not told to /stop", async () => {
-    const ends = turns();
-    api.runSlash.mockResolvedValue({ kind: "queue", text: "then run the tests" });
+  it("in a paired browser a held command is not told to /stop", async () => {
+    turns();
     render(<Chat onOpenSettings={() => {}} remote />);
-    const id = await replying();
+    await replying();
     const box = screen.getByLabelText("Message");
     await userEvent.type(box, "/stop{Enter}");
     expect(await screen.findByRole("alert")).toHaveTextContent("That command waits for the reply.");
     expect(SLASH_WAITS_REMOTE).toBe("That command waits for the reply.");
     expect(screen.getByRole("alert")).not.toHaveTextContent("/stop");
     expect(api.runSlash).not.toHaveBeenCalled();
-    await userEvent.clear(box);
-    await userEvent.type(box, "/queue then run the tests{Enter}");
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledWith("/queue then run the tests", id));
-    await waitFor(() => expect(box).toHaveValue(""));
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-    await act(async () => ends[0]("end_turn"));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1][1]).toBe("then run the tests");
-  });
-
-  it.each([
-    ["on the computer", false],
-    ["in a paired browser", true],
-  ])("/queue answered just after the reply ended is sent, not lost (%s)", async (_where, remote) => {
-    const ends = turns();
-    const answers = slowSlash();
-    render(<Chat onOpenSettings={() => {}} remote={remote} />);
-    await replying();
-    const box = screen.getByLabelText("Message");
-    await userEvent.type(box, "/queue then run the tests{Enter}");
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledTimes(1));
-    // The reply ends while run_slash is on its way back.
-    await act(async () => ends[0]("end_turn"));
-    await act(async () => answers[0]({ kind: "queue", text: "then run the tests" }));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1][1]).toBe("then run the tests");
-    expect(api.sendChat.mock.calls[1][2]).toBe("chat");
-    expect(box).toHaveValue("");
-    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it.each([

@@ -29,8 +29,8 @@ vi.mock("./api", async (load) => {
     getStartChat: () => Promise.resolve(null),
     loadChat: vi.fn(),
     slashHits: () => Promise.resolve([]),
-    runSlash: (line: string) => Promise.resolve({ kind: "queue" as const, text: line }),
-    readTurn: (text: string) => Promise.resolve({ route: "queue" as const, text, ack: "" }),
+    runSlash: (line: string) => Promise.resolve({ kind: "turn" as const, text: line }),
+    readTurn: (text: string) => Promise.resolve({ route: "steer" as const, text, ack: "" }),
     composerGhostSuggest: () => Promise.resolve(""),
     getBehavior: () =>
       Promise.resolve({

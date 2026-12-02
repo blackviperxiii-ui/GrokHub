@@ -213,25 +213,45 @@ pub fn note_chat(store: &AmrStore, line: &ChatLine<'_>, now_ms: u64) -> Result<N
     Ok(noted)
 }
 
-/// A background guess. Tagged `proposed` and left out of recall until
-/// [`super::user_model::approve_node`].
+/// Confidence of a background guess from [`propose_line`].
+pub const GUESS_CONFIDENCE: f32 = 0.4;
+
+/// A background guess at [`GUESS_CONFIDENCE`]: see [`guess_line`].
 pub fn propose_line(
     store: &AmrStore,
     text: &str,
     source: &str,
     now_ms: u64,
 ) -> Result<Noted, AmrError> {
+    guess_line(store, text, source, GUESS_CONFIDENCE, now_ms)
+}
+
+/// A background guess. At or over the calibrated threshold
+/// ([`super::user_model::calibrate_reflect_min`]) it goes live at once;
+/// below it, it is not written. Nothing waits for an approve.
+pub fn guess_line(
+    store: &AmrStore,
+    text: &str,
+    source: &str,
+    confidence: f32,
+    now_ms: u64,
+) -> Result<Noted, AmrError> {
     if store.is_scratch() {
         return Err(AmrError::Scratch);
     }
-    write_line(
-        store,
-        text.trim(),
-        source,
-        &[super::user_model::PROPOSED_TAG],
-        0.4,
-        now_ms,
-    )
+    if !store.memory_writes() {
+        return Ok(Noted::Skipped("memory off"));
+    }
+    let threshold =
+        super::user_model::calibrate_reflect_min(&super::user_model::approval_samples(store));
+    if confidence < threshold {
+        return Ok(Noted::Skipped("below the confidence bar"));
+    }
+    let noted = write_line(store, text.trim(), source, &[], confidence, now_ms)?;
+    if let Noted::New(id) = &noted {
+        super::user_model::supersede_same_topic(store, id)?;
+    }
+    Ok(noted)
 }
 
 /// The user edited agent output from `before` to `after`. The edit is a new
@@ -414,8 +434,13 @@ fn write_node(
     };
     match store.remember(&draft) {
         Ok(id) => Ok(Noted::New(id.as_str().to_string())),
-        Err(AmrError::DuplicateId(id)) => Ok(Noted::Known(id)),
+        Err(AmrError::DuplicateId(id)) => {
+            // Best effort: a locked keyring leaves the count as it was.
+            let _ = store.touch(&id, now_ms);
+            Ok(Noted::Known(id))
+        }
         Err(AmrError::WritesOff) => Ok(Noted::Skipped("memory off")),
+        Err(AmrError::Refused(_)) => Ok(Noted::Skipped("not a fact about the user")),
         Err(err) => Err(err),
     }
 }

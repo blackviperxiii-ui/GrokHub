@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use super::guard::{self, ClassStats};
 use super::ladder::{self, rung, turn_hash, Band, Move};
 use super::policy::{self, Fit};
+use super::reactions::{self, ReactScore};
 use super::table::{self as rtable, RoutingTable};
 use super::{attention, local, providers, Route, RouteInput, Router};
 
@@ -214,6 +215,10 @@ pub struct State {
     pub cache_hit_pct: Option<f64>,
     #[serde(default)]
     pub contexts: BTreeMap<String, Ctx>,
+    /// 0.123: what reactions said of each arm per task type,
+    /// `{kind}|{model@effort}` ([`reactions`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, ReactScore>,
 }
 
 impl State {
@@ -302,6 +307,13 @@ fn thompson(cands: &[usize], post: &[(f64, f64)], rng: &mut Rng) -> usize {
 
 /// Pick an arm for `turn` from what `ctx` learned. Pure over `rng`.
 pub fn choose(turn: &Turn, ctx: &Ctx, rng: &mut Rng) -> Choice {
+    choose_with(turn, ctx, &BTreeMap::new(), rng)
+}
+
+/// [`choose`] with `bias` (arm id → score, [`reactions::bias`]) added to
+/// each eligible arm's posterior mean before the draws, so the logged
+/// propensity is the one the pick had. Bias never makes an arm eligible.
+pub fn choose_with(turn: &Turn, ctx: &Ctx, bias: &BTreeMap<String, f64>, rng: &mut Rng) -> Choice {
     let base = &turn.arms[turn.base];
     let stats = |i: usize| {
         ctx.arms
@@ -329,7 +341,11 @@ pub fn choose(turn: &Turn, ctx: &Ctx, rng: &mut Rng) -> Choice {
     };
     let post: Vec<(f64, f64)> = exploit
         .iter()
-        .map(|&i| posterior(stats(i), prior(&turn.arms[i], base)))
+        .map(|&i| {
+            let (mean, sd) = posterior(stats(i), prior(&turn.arms[i], base));
+            let nudge = bias.get(&turn.arms[i].id()).copied().unwrap_or(0.0);
+            (mean + nudge, sd)
+        })
         .collect();
     let roll = rng.f64();
     let mut mc = Rng::new(rng.next_u64());
@@ -951,10 +967,11 @@ pub fn steer(
         put(s.key, wait);
         return route;
     };
-    let (ctx, hit) = with_state(s.config_dir, |st| {
+    let (ctx, hit, bias) = with_state(s.config_dir, |st| {
         (
             st.contexts.get(&s.ctx).cloned().unwrap_or_default(),
             st.cache_hit_pct,
+            reactions::bias(&st.reactions, &s.ctx, now_ms),
         )
     });
     let hit = hit.map_or(policy::predicted_tokens(input.lane()).2, |h| {
@@ -970,7 +987,7 @@ pub fn steer(
         return route;
     }
     let mut rng = Rng::new(turn_hash(&format!("{}\u{1f}{}", s.key, s.turn)));
-    let c = choose(&turn, &ctx, &mut rng);
+    let c = choose_with(&turn, &ctx, &bias, &mut rng);
     let arm = &turn.arms[c.arm];
     let mut route = route;
     if c.arm != turn.base {
@@ -1022,6 +1039,25 @@ pub fn note_copy(key: &str) {
     pending(|map| {
         if let Some(p) = map.get_mut(key) {
             p.copied = true;
+        }
+    });
+}
+
+/// 0.123: a message's vote moved from `old` to `new` (a reaction added,
+/// changed or taken back): its arm's score for its task type moves by the
+/// difference. Local file only.
+pub fn note_reaction(
+    config_dir: &Path,
+    old: Option<&grokhub_core::chat_meta::ReactionRow>,
+    new: Option<&grokhub_core::chat_meta::ReactionRow>,
+    now_ms: u64,
+) {
+    if !live_on() || old == new {
+        return;
+    }
+    with_state(config_dir, |s| {
+        if reactions::apply(&mut s.reactions, old, new, now_ms) {
+            save_state(config_dir, s);
         }
     });
 }

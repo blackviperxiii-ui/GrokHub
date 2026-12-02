@@ -394,15 +394,6 @@ describe("composer slash commands", () => {
     expect(screen.queryByRole("status", { name: "/skills result" })).toBeNull();
   });
 
-  it("/queue with nothing running sends the message as a chat turn", async () => {
-    api.runSlash.mockResolvedValueOnce({ kind: "queue", text: "then run the tests" });
-    render(<Chat onOpenSettings={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Message"), "/queue then run the tests{Enter}");
-    await waitFor(() =>
-      expect(api.sendChat).toHaveBeenCalledWith(expect.stringMatching(/^shell-/), "then run the tests", "chat"),
-    );
-  });
-
   it("/board opens Workboards, /palette opens the palette, and /view-plan with no plan says so", async () => {
     const onOpenView = vi.fn();
     const onOpenPalette = vi.fn();

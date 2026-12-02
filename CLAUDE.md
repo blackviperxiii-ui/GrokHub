@@ -4,8 +4,8 @@ Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These r
 
 ## Branches, merges, releases
 - **Beta first.** Every new feature and fix PR from every bot (Cursor, Claude, GrokHub) branches off `beta` and targets `beta`. `beta` moves to `main` only with the maintainer's approval, as one squash-merged `beta` → `main` PR. Hotfixes go to `main` only with the maintainer's approval, and then `main` is merged back into `beta` (a merge commit, no force). Never push straight to `main` or `beta`, never force-push, never delete branches unless user asks.
-- **Green, then merge into beta.** Every agent (Cursor, Claude, GrokHub, any bot) finishes its own work: get the PR into `beta` green (Linux and Windows CI passing), then squash-merge it into `beta` right away, with no human-review hold. The only steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Stop and ask only when CI can't go green or a product decision only the maintainer can make comes up. Steps: `.cursor/rules/merge-prs.mdc`.
-- `.github/`, `clippy.toml`, and release scripts (`scripts/name-shell-bundles.sh`, `scripts/shell-update-manifest.sh`, `packaging/aur/`) ship in PRs like any other change: CI green, then squash-merge into `beta`. Version bumps still only belong on a `release`-labeled promotion or hotfix (`cargo xtask bump`).
+- **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) gets its PR into `beta` green (Linux and Windows CI passing) with the proof of work in the PR body, then stops. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (Linux and Windows CI green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
+- `.github/`, `clippy.toml`, and release scripts (`scripts/name-shell-bundles.sh`, `scripts/shell-update-manifest.sh`, `packaging/aur/`) ship in PRs like any other change: CI green, then the maintainer's integrator merges it into `beta`. Version bumps still only belong on a `release`-labeled promotion or hotfix (`cargo xtask bump`).
 
 ## Secrets
 - Never commit `.env*` (only `.env.example`), tokens, keys, certs, `auth.json`, `secrets.json`, or credential files. Tests use obvious fakes (`sk-abcdefghijklmnopqrstuv`).
@@ -56,11 +56,11 @@ Grok Build 1.0.49+ ships explore / plan / implementer (and reviewer, test-writer
 
 ## Cross-platform recode
 - user approved Tauri 2 + React + TS for the cross-platform shell (2026-10-23); it replaced the egui cabin. Electron stays out.
-- Squash-merge into `beta` on green; only `beta` → `main`, tags, and releases need the maintainer. Plan, phases and open decisions: `docs/cross-platform/README.md`.
+- Open the PR into `beta` with the hold label and stop; the maintainer's integrator merges it. Only `beta` → `main`, tags, and releases need the maintainer. Plan, phases and open decisions: `docs/cross-platform/README.md`.
 
 ## Semgrep + dyl-review + Continual Learning
 - Run **Semgrep** on touched paths before marking a PR Ready (`semgrep --config=auto` or the Semgrep plugin). Fix or justify findings in the PR body. Do **not** use dyl-ready-pr merge/babysit.
-- **dyl-review** (quick): draft review asks for the human; do not use dyl-ready-pr to merge or babysit. Agents still squash-merge their own green PRs into `beta`.
+- **dyl-review** (quick): draft review asks for the human; do not use dyl-ready-pr to merge or babysit. Agents open the PR, post proof, and stop; the maintainer's integrator merges.
 - **Continual Learning**: when mining chats, update `AGENTS.md` via the continual-learning skill / agents-memory-updater. Keep AGENTS.md short and factual.
 
 ## Skill cues

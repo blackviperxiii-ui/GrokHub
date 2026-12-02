@@ -35,6 +35,29 @@ impl Drop for Tmp {
     }
 }
 
+/// A line an older build proposed and left waiting for an approve. Nothing
+/// writes these any more; they can still be on disk.
+fn legacy_proposed(store: &AmrStore, text: &str, source: &str, now_ms: u64) -> String {
+    let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let draft = NodeDraft {
+        id: line_id(text),
+        node_type: user_model_type(text),
+        created: stamp.clone(),
+        updated: stamp,
+        source: source.into(),
+        confidence: 0.4,
+        tags: vec![PROPOSED_TAG.into()],
+        body: format!("{text}\n"),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+    store
+        .remember_unchecked(&draft, &Profile::default())
+        .unwrap()
+        .as_str()
+        .to_string()
+}
+
 struct HexSealer;
 
 impl Sealer for HexSealer {
@@ -617,14 +640,12 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let store = tmp.store();
     let monday = note_chat(&store, &chat("Lunch is at noon on Monday", 1), NOW).unwrap();
     let monday = monday.id().unwrap().to_string();
-    let proposed = propose_line(
+    let friday = legacy_proposed(
         &store,
         "Lunch is at noon on Friday",
         "chat:t-standup#4",
         NOW + 1,
-    )
-    .unwrap();
-    let friday = proposed.id().unwrap().to_string();
+    );
     assert_eq!(store.recall("lunch").len(), 1);
     assert_eq!(store.recall("lunch")[0].id, monday);
     let (rows, _) = memory_rows(&store);
@@ -642,7 +663,9 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let (rows, _) = memory_rows(&store);
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].proposed);
-    assert_eq!(rows[0].confidence, REFLECT_MIN_CONFIDENCE);
+    // Approved at the bar, plus one evidence step for the Monday line it
+    // superseded.
+    assert_eq!(rows[0].confidence, REFLECT_MIN_CONFIDENCE + EVIDENCE_STEP);
     let again = approve_node(&store, &friday, NOW + 3).unwrap();
     assert_eq!(again, friday);
     assert_eq!(store.edges().unwrap().len(), 1);
@@ -654,8 +677,7 @@ fn reject_drops_a_proposal_and_leaves_an_active_line() {
     let store = tmp.store();
     let kept = note_chat(&store, &chat("I like dark roast coffee", 1), NOW).unwrap();
     let kept = kept.id().unwrap().to_string();
-    let proposed = propose_line(&store, "I like green tea", "chat:t-standup#2", NOW).unwrap();
-    let proposed = proposed.id().unwrap().to_string();
+    let proposed = legacy_proposed(&store, "I like green tea", "chat:t-standup#2", NOW);
     reject_node(&store, &kept, UserForget::from_click(), NOW).unwrap();
     assert_eq!(store.recall("coffee").len(), 1);
     reject_node(&store, &proposed, UserForget::from_click(), NOW).unwrap();
@@ -1082,7 +1104,10 @@ fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
         ),
         seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
     ] {
-        store.remember(&draft).unwrap();
+        // An older build wrote these; the gate refuses them now.
+        store
+            .remember_unchecked(&draft, &Profile::default())
+            .unwrap();
     }
 
     let (rows, locked) = memory_rows(&store);

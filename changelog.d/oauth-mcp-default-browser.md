@@ -1,0 +1,1 @@
+- MCP: GitHub now signs in through the default browser like Notion, Slack and the other OAuth servers; a server with no dynamic client registration uses a catalog client id, and a browser that will not open leaves the sign-in link to copy.

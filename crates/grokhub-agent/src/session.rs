@@ -819,6 +819,7 @@ pub fn append_reaction(id: &str, entry: &ReactionEntry, removed: bool) -> Result
         rating: entry.rating,
         kind: trimmed(entry.kind.as_deref()),
         arm: trimmed(entry.arm.as_deref()),
+        burst: entry.burst,
     };
     touch(&id, "", entry.model.as_deref().unwrap_or(""))?;
     append_json(&id, &record_json(&Record::Reaction { entry, removed }))?;
@@ -2156,6 +2157,10 @@ fn parse_record(value: &Value) -> Option<Record> {
                     .and_then(|n| i8::try_from(n).ok()),
                 kind: opt_string_field(value, "kind"),
                 arm: opt_string_field(value, "arm"),
+                burst: value
+                    .get("burst")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
             },
             removed: value
                 .get("removed")
@@ -2277,6 +2282,9 @@ fn record_json(record: &Record) -> Value {
             }
             put_opt(&mut v, "kind", entry.kind.as_deref());
             put_opt(&mut v, "arm", entry.arm.as_deref());
+            if let Some(k) = entry.burst {
+                v["burst"] = json!(k);
+            }
             v
         }
         Record::ReplyLink {
@@ -4373,6 +4381,7 @@ mod tests {
             rating,
             kind: Some("code_small".into()),
             arm: Some("grok-4.7@medium".into()),
+            burst: Some(2),
         }
     }
 
@@ -4487,7 +4496,10 @@ mod tests {
             (entry.emoji.as_str(), entry.model.as_deref(), entry.rating),
             ("👎", Some("grok-4.7"), None)
         );
-        assert_eq!((entry.kind.as_deref(), entry.arm.as_deref()), (None, None));
+        assert_eq!(
+            (entry.kind.as_deref(), entry.arm.as_deref(), entry.burst),
+            (None, None, None)
+        );
         let origin = &turn_routes(&info)["m-1"];
         assert_eq!(
             (origin.kind.as_deref(), origin.arm.as_deref()),
@@ -4592,6 +4604,7 @@ mod tests {
             rating: Some(3),
             kind: None,
             arm: None,
+            burst: None,
         };
         append_reaction(race_id, &fire, false).unwrap();
         assert!(!session_file(race_id).unwrap().exists());

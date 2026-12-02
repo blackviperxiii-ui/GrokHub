@@ -339,3 +339,70 @@ fn pending_arm_never_names_a_stale_or_skipped_turn() {
     assert_eq!(pending_arm("bandit-ep-arm", 0), None);
     assert_eq!(pending_arm("bandit-ep-none", 0), None);
 }
+
+/// Two arms on the same rung, strength and cost (`a` the read's): `a`'s 200
+/// settled turns averaged 0.80, `b`'s 0.75, and the context hasn't explored.
+fn tied_pair() -> (Turn, Ctx) {
+    let arm = |model: &str| ArmSpec {
+        model: model.into(),
+        rung: 3,
+        strength: 5,
+        provider: false,
+        cost_usd: 0.0,
+    };
+    let seen = |q: f64| Stats {
+        n: 200.0,
+        sum: 200.0 * q,
+        sumsq: 200.0 * q * q,
+    };
+    let turn = Turn {
+        arms: vec![arm("a"), arm("b")],
+        base: 0,
+        guard: None,
+    };
+    let mut ctx = Ctx::default();
+    ctx.arms.insert(turn.arms[0].id(), seen(0.80));
+    ctx.arms.insert(turn.arms[1].id(), seen(0.75));
+    (turn, ctx)
+}
+
+#[test]
+fn reactions_shift_a_tied_pick_only_past_the_gap_between_arms() {
+    let (turn, ctx) = tied_pair();
+    let a = turn.arms[0].id();
+    let pick = |nudge: f64| {
+        let bias = BTreeMap::from([(a.clone(), nudge)]);
+        choose_with(&turn, &ctx, &bias, &mut Rng::new(7))
+    };
+    let none = choose(&turn, &ctx, &mut Rng::new(7));
+    assert!(none.arm == 0 && none.p >= 0.9, "{none:?}");
+    // One 😡 (-0.03) on `a`: still `a`.
+    let angry = pick(-0.03);
+    assert!(angry.arm == 0 && angry.p >= 0.9, "{angry:?}");
+    // Three 👎 (-0.06): `b` takes over.
+    let three = pick(-0.06);
+    assert!(three.arm == 1 && three.p >= 0.9, "{three:?}");
+}
+
+#[test]
+fn bias_never_unlocks_an_unproven_arm() {
+    let (mut turn, mut ctx) = tied_pair();
+    let c = ArmSpec {
+        model: "c".into(),
+        ..turn.arms[1].clone()
+    };
+    ctx.arms.insert(
+        c.id(),
+        Stats {
+            n: 5.0,
+            sum: 5.0,
+            sumsq: 5.0,
+        },
+    );
+    turn.arms[1] = c.clone();
+    let bias = BTreeMap::from([(c.id(), 0.30)]);
+    for seed in 0..32 {
+        let got = choose_with(&turn, &ctx, &bias, &mut Rng::new(seed));
+        assert_eq!((got.arm, got.p), (0, 1.0), "seed {seed}");
+    }
+}

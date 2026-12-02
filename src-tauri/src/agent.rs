@@ -294,11 +294,15 @@ pub enum UiEvent {
         recovery: String,
         tool_ran_not_verified: bool,
     },
-    /// Model badge under an on-device reply (Order 0.104 Spec v2): display
+    /// Model badge under a reply (Order 0.104 Spec v2): display
     /// name only, optional under-bar marker, optional non-routing warning.
     /// Not saved; a reopened chat shows none.
     ModelLine {
         text: String,
+        /// The id of the model that answered. The chat shows the badge on its
+        /// first reply and when this differs from the reply before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         under_bar: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1417,11 +1421,13 @@ fn turn_ends(chat: &str) {
     }
 }
 
-/// The model badge for `conversation_id`'s on-device reply, taken so it never
-/// outlives its turn: none for a side answer, whose reply has no bubble of
-/// its own to sit under.
+/// The model badge for `conversation_id`'s reply, on-device or cloud, taken
+/// so it never outlives its turn: none for a side answer, whose reply has no
+/// bubble of its own to sit under. Every reply carries its model id; the chat
+/// decides which ones show (the first, then a change of model).
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
     let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
+    let model = grokhub_agent::route::local_live::take_model(conversation_id);
     let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
     let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
@@ -1430,6 +1436,7 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     }
     (session != SessionMode::Btw).then_some(UiEvent::ModelLine {
         text,
+        model,
         under_bar,
         warning,
     })
@@ -2997,6 +3004,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Gemma 4 E2B".into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3006,6 +3014,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UiEvent::ModelLine {
                 text: "Qwen3-Coder 14B".into(),
+                model: Some("qwen3-coder-14b-heretic-q4_k_m".into()),
                 under_bar: true,
                 warning: None,
             })
@@ -3013,6 +3022,7 @@ mod tests {
             serde_json::json!({
                 "kind": "modelLine",
                 "text": "Qwen3-Coder 14B",
+                "model": "qwen3-coder-14b-heretic-q4_k_m",
                 "underBar": true
             })
         );
@@ -3020,7 +3030,7 @@ mod tests {
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             None,
-            "no on-device reply, no line"
+            "no reply at all, no line"
         );
         let line = "Gemma 4 E2B";
         grokhub_agent::route::local_live::keep_line(id, line.into());
@@ -3028,6 +3038,7 @@ mod tests {
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
                 text: line.into(),
+                model: None,
                 under_bar: false,
                 warning: None,
             })
@@ -3037,6 +3048,46 @@ mod tests {
         grokhub_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(model_line_event(SessionMode::Btw, id), None);
         assert_eq!(model_line_event(SessionMode::Chat, id), None);
+    }
+
+    #[test]
+    fn a_cloud_reply_and_an_on_device_reply_each_carry_their_model_id() {
+        let id = "shell-model-line-ids-test";
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Grok 4.7".into(),
+                model: Some("grok-4.7".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        grokhub_agent::route::local_live::keep_model(
+            id,
+            "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            Some(UiEvent::ModelLine {
+                text: "Qwen3-Coder 30B-A3B".into(),
+                model: Some("qwen3-coder-30b-a3b-heretic-q4_k_m".into()),
+                under_bar: false,
+                warning: None,
+            })
+        );
+        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        assert_eq!(
+            model_line_event(SessionMode::Btw, id),
+            None,
+            "no bubble on a side answer"
+        );
+        assert_eq!(
+            model_line_event(SessionMode::Chat, id),
+            None,
+            "and nothing left behind"
+        );
     }
 
     #[test]

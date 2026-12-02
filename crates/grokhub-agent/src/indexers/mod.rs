@@ -11,8 +11,12 @@
 //! plaintext). Each batch asks `harness::decide` (`Step::Scope`) against a
 //! freshly read `ConsentLedger`; no answer is kept past one tick.
 //!
-//! Facts become `scope:` AMR nodes (`source: scope:<key>`), always personal or
-//! sensitive, so they are sealed at rest through `LearnedVault`. They stay out
+//! A folder grant and a browsing-history grant are for doing tasks, never
+//! for profiling: they write at most three summary facts each
+//! (`source: scope-summary:<kind>`, "Has World of Warcraft installed on D:"),
+//! never a path, file name, title, host or URL. System state writes nothing.
+//! Apps become `scope:` AMR nodes (`source: scope:<key>`). Every fact is
+//! personal or sensitive, so it is sealed at rest through `LearnedVault`. They stay out
 //! of the native engine's on-disk FTS. [`ScopeIndex`] is the in-memory view the
 //! cabin rebuilds after each write and at unlock. Indexers never send anything
 //! anywhere: there is no egress call in this module.
@@ -37,9 +41,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use grokhub_core::amr::{
-    AmrError, AmrStore, Node, NodeDraft, NodeType, Sensitivity, SCOPE_SOURCE_PREFIX,
+    migrate_profile, scope_node_id, write_rollups, AmrError, AmrStore, Node, NodeDraft, NodeType,
+    RollupFact, Sensitivity, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE, SCOPE_SOURCE_PREFIX,
 };
-use sha2::{Digest, Sha256};
 
 use crate::harness::{self as hx, ConsentLedger, Scope, Step};
 use fs::IndexFs;
@@ -143,9 +147,7 @@ pub fn has_reader(scope: &Scope) -> bool {
 
 /// `scope-<12 hex>` from the scope key and the item.
 pub fn node_id(scope_key: &str, item: &str) -> String {
-    let digest = Sha256::digest(format!("{scope_key}\n{item}").as_bytes());
-    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("scope-{hex}")
+    scope_node_id(scope_key, item)
 }
 
 /// The AMR store the indexers write to, sealed through the learned-tier key.
@@ -226,8 +228,7 @@ fn allowed(config_dir: &Path, scope: &Scope) -> bool {
         .is_allow()
 }
 
-/// The browser's display name, kept for the redesign's history rollups.
-#[allow(dead_code)]
+/// The browser's display name, for its history rollup ("Uses Firefox").
 fn browser_name(id: &str) -> &str {
     match id {
         "firefox" => "Firefox",
@@ -239,23 +240,81 @@ fn browser_name(id: &str) -> &str {
     }
 }
 
-/// Read one scope. Only called after `decide` allowed it this tick.
-fn gather(scope: &Scope, env: &TickEnv<'_>) -> (Vec<Fact>, Vec<String>) {
+/// What one scope's read gave.
+enum Gathered {
+    /// `scope:` facts, one node per item (apps).
+    Facts(Vec<Fact>),
+    /// The grant's summary slots (files, browsing history).
+    Rollup {
+        source: &'static str,
+        facts: Vec<RollupFact>,
+    },
+}
+
+/// Read one scope. Only called after `decide` allowed it this tick. Returns
+/// what to write and, for browsing history, every table the reads touched.
+fn gather(scope: &Scope, env: &TickEnv<'_>) -> (Gathered, Vec<String>) {
+    let nothing = || (Gathered::Facts(Vec::new()), Vec::new());
     match scope {
-        // A folder grant is for doing tasks, never for profiling the user.
-        Scope::Files(_) => (Vec::new(), Vec::new()),
+        // A folder grant is for doing tasks: names are listed, no file is
+        // opened, and only recognized game titles reach the rollup.
+        Scope::Files(dir) => {
+            let scan = files::index_folder(env.fs, Path::new(dir));
+            if scan.seen == 0 {
+                // Unreadable right now: leave the rollup as it was.
+                return nothing();
+            }
+            let facts = scan.rollup(dir);
+            (
+                Gathered::Rollup {
+                    source: FILES_ROLLUP_SOURCE,
+                    facts,
+                },
+                Vec::new(),
+            )
+        }
         Scope::Apps => (
-            apps::index_apps(env.fs, env.dirs, &apps::read_launch_counts(env.config_dir)),
+            Gathered::Facts(apps::index_apps(
+                env.fs,
+                env.dirs,
+                &apps::read_launch_counts(env.config_dir),
+            )),
             Vec::new(),
         ),
-        // Nor is a browsing-history grant: no per-site memories. The reader
-        // stays for the redesign's rollups.
-        Scope::BrowserHistory(_) => (Vec::new(), Vec::new()),
-        Scope::SystemState => (
-            system_state::snapshot(env.probe, env.dirs).facts(&date_of(env.now_ms)),
-            Vec::new(),
-        ),
-        Scope::Calendar | Scope::Mail => (Vec::new(), Vec::new()),
+        // Nor is a browsing-history grant for profiling: hosts stay in
+        // memory for this tick; only topics and the browser's name are kept.
+        Scope::BrowserHistory(id) => {
+            let Some((kind, root)) = paths::browser_root(id, env.dirs) else {
+                return nothing();
+            };
+            let tmp = env.config_dir.join(INDEXERS_DIR).join("tmp");
+            let mut reads = Vec::new();
+            let mut tables: Vec<String> = Vec::new();
+            for db in paths::history_dbs(env.fs, kind, &root) {
+                if let Ok(read) = browser_history::read_history(env.fs, &db, kind, &tmp) {
+                    for t in &read.tables_read {
+                        if !tables.contains(t) {
+                            tables.push(t.clone());
+                        }
+                    }
+                    reads.push(read);
+                }
+            }
+            let _ = std::fs::remove_dir(&tmp);
+            if reads.is_empty() {
+                return (Gathered::Facts(Vec::new()), tables);
+            }
+            let hosts = browser_history::fold_hosts(&reads);
+            (
+                Gathered::Rollup {
+                    source: HISTORY_ROLLUP_SOURCE,
+                    facts: grokhub_core::amr::history_rollup(browser_name(id), &hosts),
+                },
+                tables,
+            )
+        }
+        // Machine state is not a fact about the user: nothing is probed.
+        Scope::SystemState | Scope::Calendar | Scope::Mail => nothing(),
     }
 }
 
@@ -272,6 +331,9 @@ impl Scheduler {
         if let Some(why) = ledger.locked() {
             return TickOutcome::Paused(why.message());
         }
+        // The one-time "About you" cleanup. A locked store waits for unlock
+        // and is retried on a later tick; nothing is touched until then.
+        let _ = migrate_profile(&scope_store(env.config_dir), env.now_ms);
         let granted = granted(&ledger);
         self.last_run
             .retain(|k, _| granted.iter().any(|(s, _)| s.key() == *k));
@@ -303,8 +365,12 @@ impl Scheduler {
             return TickOutcome::Idle;
         }
         self.last_run.insert(scope.key(), env.now_ms);
-        let (facts, tables) = gather(&scope, env);
-        let out = write_facts(env, &scope, &facts, tables);
+        let out = match gather(&scope, env) {
+            (Gathered::Facts(facts), tables) => write_facts(env, &scope, &facts, tables),
+            (Gathered::Rollup { source, facts }, tables) => {
+                write_rollup(env, &scope, source, &facts, tables)
+            }
+        };
         if let TickOutcome::Ran {
             kind,
             written,
@@ -387,6 +453,52 @@ fn write_facts(
         known,
         stopped,
         tables,
+    }
+}
+
+/// Put a grant's rollup in its summary slots: a seen line gains
+/// evidence (`known`), a new or changed line is written, a slot with no fact
+/// left is deleted. The grant is read again first.
+fn write_rollup(
+    env: &TickEnv<'_>,
+    scope: &Scope,
+    source: &str,
+    facts: &[RollupFact],
+    tables: Vec<String>,
+) -> TickOutcome {
+    let kind = scope_kind(scope);
+    let ran = |written, known, stopped, tables| TickOutcome::Ran {
+        kind,
+        written,
+        known,
+        stopped,
+        tables,
+    };
+    if !allowed(env.config_dir, scope) {
+        return ran(0, 0, true, tables);
+    }
+    let store = scope_store(env.config_dir);
+    if facts.is_empty() && !store.is_initialized() {
+        return ran(0, 0, false, tables);
+    }
+    if let Err(e) = store.init() {
+        return TickOutcome::Paused(e.to_string());
+    }
+    let consent_ref = ConsentLedger::load(env.config_dir)
+        .scope_grant(scope)
+        .map(|g| g.id.clone())
+        .unwrap_or_default();
+    match write_rollups(
+        &store,
+        &scope.key(),
+        source,
+        facts,
+        &consent_ref,
+        env.now_ms,
+    ) {
+        Ok(done) => ran(done.written, done.seen, false, tables),
+        Err(AmrError::Paused(why)) => TickOutcome::Paused(why),
+        Err(_) => ran(0, 0, false, tables),
     }
 }
 
