@@ -568,3 +568,89 @@ fn cleanup_waits_for_unlock_drops_a_url_line_and_prunes_old_backups() {
     assert!(!store.has_node("fact-url"));
     assert!(store.has_node("fact-mods"));
 }
+
+fn game(name: &str, hours: u64, days_ago: u64) -> crate::steam::SteamGame {
+    crate::steam::SteamGame {
+        app_id: 1,
+        name: name.into(),
+        last_played: if days_ago == u64::MAX {
+            0
+        } else {
+            (NOW - days_ago * DAY) / 1000
+        },
+        playtime_min: hours * 60,
+    }
+}
+
+/// Library playtime: the three most played games of the last year become
+/// "Plays <title>" games facts, without the hours, so more play never
+/// rewrites a slot; a short, a long-unplayed and a never-played game stay out.
+#[test]
+fn library_rollup_names_the_most_played_recent_games_without_hours() {
+    let games = [
+        game("Hades", 40, 3),
+        game("Dota 2", 900, 20),
+        game("Stardew Valley", 9, 1),
+        game("Portal 2", 60, 400),
+        game("Celeste", 12, 30),
+        game("Factorio", 300, u64::MAX),
+        game("Hades", 40, 3),
+        game("Balatro", 25, 2),
+    ];
+    let lines: Vec<(String, Category)> = library_rollup(&games, NOW)
+        .into_iter()
+        .map(|f| (f.line, f.category))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            ("Plays Dota 2".to_string(), Category::Games),
+            ("Plays Hades".to_string(), Category::Games),
+            ("Plays Balatro".to_string(), Category::Games),
+        ]
+    );
+    assert_eq!(library_rollup(&[game("Celeste", 12, 30)], NOW).len(), 1);
+    assert_eq!(library_rollup(&[], NOW), Vec::new());
+}
+
+/// AC-10 (the view): USER.md is the facts in use under category headings,
+/// after the "Generated from About you" line. A paused fact, a sealed one and
+/// a guess an older build left unapproved stay out.
+#[test]
+fn user_md_view_lists_facts_in_use_under_category_headings() {
+    let tmp = Tmp::new("user-md");
+    let store = tmp.store();
+    remember_line(&store, &line("Plays World of Warcraft", "chat:t1#1"), NOW).unwrap();
+    remember_line(&store, &line("Has an RTX 4080", "chat:t1#2"), NOW).unwrap();
+    remember_line(&store, &line("Likes roguelikes", "chat:t1#3"), NOW).unwrap();
+    let paused = remember_line(&store, &line("Lives near the harbor", "chat:t1#4"), NOW)
+        .unwrap()
+        .id()
+        .to_string();
+    pause_node(&store, &paused, true).unwrap();
+    store
+        .remember(&draft(
+            "fact-sealed",
+            "chat:t1#5",
+            "Keeps a sealed note about the clinic",
+            Sensitivity::Personal,
+        ))
+        .unwrap();
+    let mut guess = draft("fact-guess", "chat:t1#6", "Prefers tea", Sensitivity::Plain);
+    guess.tags = vec![PROPOSED_TAG.into()];
+    store.remember(&guess).unwrap();
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        user_md_view(&rows),
+        "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n\
+         # User\n\n\
+         ## Games\n\n- Plays World of Warcraft\n\n\
+         ## Hardware\n\n- Has an RTX 4080\n\n\
+         ## About you\n\n- Likes roguelikes\n"
+    );
+    assert_eq!(
+        user_md_view(&[]),
+        "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n# User\n\nNothing learned yet.\n"
+    );
+}

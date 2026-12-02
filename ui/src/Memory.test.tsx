@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryFiles, MemoryHit, MemoryNotes, ReflectResult } from "./api";
@@ -32,7 +32,7 @@ const api = vi.hoisted(() => ({
   editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   approveMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
-  rejectMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
+  undoProfileCleanup: vi.fn<() => Promise<MemoryNotes>>(),
   setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
   addPersonalFact: vi.fn<(text: string, group: string) => Promise<MemoryNotes>>(),
@@ -93,6 +93,7 @@ function notes(over: Partial<MemoryNotes> = {}): MemoryNotes {
     amr: false,
     writesOn: true,
     rows: [],
+    cleanup: null,
     ...over,
   };
 }
@@ -104,8 +105,10 @@ const LUNCH = {
   updated: "2026-10-07T00:00:00Z",
   proposed: true,
   paused: false,
-  group: "Waiting for your OK",
+  group: "About you",
   corrects: "Lunch is at noon on Monday",
+  category: "about",
+  aliases: [],
 };
 
 const DOG = {
@@ -117,6 +120,8 @@ const DOG = {
   paused: false,
   group: "About you",
   corrects: "",
+  category: "about",
+  aliases: [],
 };
 
 const NIGHTS = {
@@ -128,7 +133,37 @@ const NIGHTS = {
   paused: true,
   group: "Your routines",
   corrects: "",
+  category: "habits",
+  aliases: [],
 };
+
+/** About you after the cleanup: one games fact, one hardware fact and the
+ * five lines said in chat. */
+const fact = (id: string, text: string, category: string, aliases: string[] = []) => ({
+  id,
+  text,
+  source: "you said it in chat",
+  updated: "2026-12-01T00:00:00Z",
+  proposed: false,
+  paused: false,
+  group: category === "about" ? "About you" : "What you like",
+  corrects: "",
+  category,
+  aliases,
+});
+
+const MIGRATED = [
+  fact("f-wow", "Plays World of Warcraft", "games", ["wow"]),
+  fact("f-gpu", "Has an RTX 4080", "hardware", ["gpu"]),
+  fact("f-tea", "Drinks green tea", "about"),
+  fact("f-dog", "Has a dog called Biscuit", "about"),
+  fact("f-run", "Runs on Sundays", "about"),
+  fact("f-bed", "Plays after the kids are in bed", "about"),
+  fact("f-jazz", "Likes jazz while coding", "about"),
+];
+
+const GENERATED_USER_MD =
+  "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n# User\n\n## Games\n\n- Plays World of Warcraft\n";
 
 describe("Memory", () => {
   beforeEach(() => {
@@ -316,30 +351,158 @@ describe("Memory", () => {
     expect(screen.queryByLabelText("Project notes")).toBeNull();
   });
 
-  it("a waiting line shows where it came from and takes OK or No", async () => {
+  it("an old guess says it is not used and takes Use it or Forget, with no waiting list", async () => {
     const learned = notes({ rows: [LUNCH] });
     api.getMemory.mockResolvedValue(learned);
     api.approveMemoryRow.mockResolvedValue(learned);
-    api.rejectMemoryRow.mockResolvedValue(learned);
+    api.forgetMemoryRow.mockResolvedValue(notes());
     api.setMemoryWrites.mockResolvedValue(notes({ writesOn: false }));
     render(<Memory />);
-    const list = await screen.findByRole("list", { name: "Waiting for your OK" });
+    const list = await screen.findByRole("list", { name: "About you" });
     expect(list).toHaveTextContent("Lunch is at noon on Friday");
-    expect(list).toHaveTextContent("Waiting for your OK · you said it in chat (turn 2) · 2026-10-07");
+    expect(list).toHaveTextContent("A guess, not used · you said it in chat (turn 2) · 2026-10-07");
     expect(list).toHaveTextContent("Corrects: Lunch is at noon on Monday");
+    expect(screen.queryByText(/Waiting for your OK/)).toBeNull();
 
-    await userEvent.click(screen.getByRole("button", { name: "OK Lunch is at noon on Friday" }));
+    await userEvent.click(screen.getByRole("button", { name: "Use it Lunch is at noon on Friday" }));
     expect(api.approveMemoryRow).toHaveBeenCalledWith("mem-lunch");
-    expect(await screen.findByText("Saved.")).toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole("button", { name: "No Lunch is at noon on Friday" }));
-    expect(api.rejectMemoryRow).toHaveBeenCalledWith("mem-lunch");
+    expect(await screen.findByText("In use.")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("switch", { name: "Learn from chats" }));
     expect(api.setMemoryWrites).toHaveBeenCalledWith(false);
     expect(
       await screen.findByText("Not learning from chats. Nothing new is saved."),
     ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget Lunch is at noon on Friday" }));
+    expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+    expect(await screen.findByText("Forgotten.")).toBeInTheDocument();
+  });
+
+  it("the category column counts the cleaned-up store and a category shows only its facts", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
+    render(<Memory />);
+    const column = await screen.findByRole("navigation", { name: "Categories" });
+    expect(
+      within(column)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["All 7", "Games 1", "Hardware 1", "About you 5"]);
+    expect(within(column).getByRole("button", { name: "All 7" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // Each shown fact's own text, group by group.
+    const rowTexts = () =>
+      ["About you", "What you like"].flatMap((name) => {
+        const list = screen.queryByRole("list", { name });
+        if (!list) return [];
+        return within(list)
+          .getAllByRole("listitem")
+          .map((item) => item.querySelector("p")?.textContent ?? "");
+      });
+    expect(rowTexts()).toEqual([
+      "Drinks green tea",
+      "Has a dog called Biscuit",
+      "Runs on Sundays",
+      "Plays after the kids are in bed",
+      "Likes jazz while coding",
+      "Plays World of Warcraft",
+      "Has an RTX 4080",
+    ]);
+    expect(rowTexts().filter((text) => text.includes("/"))).toEqual([]);
+
+    await userEvent.click(within(column).getByRole("button", { name: "Games 1" }));
+    expect(within(column).getByRole("button", { name: "Games 1" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(rowTexts()).toEqual(["Plays World of Warcraft"]);
+
+    await userEvent.click(within(column).getByRole("button", { name: "About you 5" }));
+    expect(rowTexts()).toEqual([
+      "Drinks green tea",
+      "Has a dog called Biscuit",
+      "Runs on Sundays",
+      "Plays after the kids are in bed",
+      "Likes jazz while coding",
+    ]);
+
+    await userEvent.click(within(column).getByRole("button", { name: "All 7" }));
+    expect(rowTexts()).toHaveLength(7);
+  });
+
+  it("search finds a fact by its other name", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
+    render(<Memory />);
+    const box = await screen.findByLabelText("Search what it knows");
+    await userEvent.type(box, "wow");
+    expect(screen.getByRole("list", { name: "What you like" })).toHaveTextContent(
+      "Plays World of Warcraft",
+    );
+    expect(screen.queryByText("Has an RTX 4080")).toBeNull();
+    expect(screen.queryByRole("list", { name: "About you" })).toBeNull();
+
+    await userEvent.clear(box);
+    await userEvent.type(box, "gpu");
+    expect(screen.getByText("Has an RTX 4080")).toBeInTheDocument();
+    expect(screen.queryByText("Plays World of Warcraft")).toBeNull();
+
+    // Search and the category column narrow together.
+    await userEvent.click(screen.getByRole("button", { name: "Games 1" }));
+    expect(screen.getByText("None matched.")).toBeInTheDocument();
+  });
+
+  it("the cleanup banner says what went and Undo brings it back without asking", async () => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {};
+    try {
+      api.getMemory.mockResolvedValue(
+        notes({ rows: MIGRATED, cleanup: { cleaned: 1310, undoUntil: "2026-12-31" } }),
+      );
+      api.undoProfileCleanup.mockResolvedValue(notes({ rows: MIGRATED }));
+      render(<Memory />);
+      const banner = await screen.findByRole("group", { name: "Cleanup" });
+      expect(banner).toHaveTextContent(
+        "Cleaned up 1,310 old entries from scanned folders, sites and PC readings; a short summary took their place. Undo brings them back until 2026-12-31.",
+      );
+      await userEvent.click(within(banner).getByRole("button", { name: "Undo" }));
+      expect(api.undoProfileCleanup).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText("Undone. The old entries are back.")).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Cleanup" })).toBeNull();
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("the cleanup banner shows on the web without Undo, which stays on the computer", async () => {
+    api.getMemory.mockResolvedValue(
+      notes({ rows: MIGRATED, cleanup: { cleaned: 1, undoUntil: "2026-12-31" } }),
+    );
+    render(<Memory />);
+    const banner = await screen.findByRole("group", { name: "Cleanup" });
+    expect(banner).toHaveTextContent("Cleaned up 1 old entry from scanned folders");
+    expect(within(banner).queryByRole("button")).toBeNull();
+  });
+
+  it("a generated USER.md is read-only and says where to change it", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
+    api.getMemoryFiles.mockResolvedValue(memFiles({ user: GENERATED_USER_MD, userPrev: true }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "USER.md" }));
+    expect(screen.getByLabelText("USER.md")).toHaveValue(GENERATED_USER_MD);
+    expect(screen.getByLabelText("USER.md")).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Save USER.md" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(
+      screen.getByText(
+        "Generated from About you, so it can't be edited here. Change a fact above and this file follows.",
+      ),
+    ).toBeInTheDocument();
+    // A hand-written SOUL.md stays editable.
+    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    expect(screen.getByLabelText("SOUL.md")).not.toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
   });
 
   it("groups lines, searches them, and edits, pauses and forgets one", async () => {

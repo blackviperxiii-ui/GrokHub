@@ -10571,6 +10571,7 @@ pub fn run() {
             export_memory_wiki,
             memory_graph,
             wipe_personal,
+            memory::undo_profile_cleanup,
             get_memory_files,
             save_memory_file,
             restore_memory_file,

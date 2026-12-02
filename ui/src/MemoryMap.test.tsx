@@ -48,6 +48,8 @@ function row(id: string, text: string): MemoryRow {
     paused: false,
     group: "About you",
     corrects: "",
+    category: "about",
+    aliases: [],
   };
 }
 
@@ -133,7 +135,7 @@ describe("MemoryMap", () => {
     renderMap();
     expect(await screen.findByRole("group", { name: "Memory map: 5 lines, 3 links" })).toBeVisible();
     expect(dots()).toEqual([
-      "Preferences: Likes tea, waiting for your OK",
+      "Preferences: Likes tea, a guess, not used",
       "Preferences: Likes coffee only",
       "Facts: Has a 5090",
       "Facts: Has a 4090, replaced",
@@ -142,14 +144,14 @@ describe("MemoryMap", () => {
     expect(screen.getByText("2 private lines are locked, so not on the map.")).toBeVisible();
   });
 
-  it("filters by type and by lines waiting for an OK", async () => {
+  it("filters by type and by guesses not used", async () => {
     api.getMemoryGraph.mockResolvedValue(GRAPH);
     renderMap();
     await screen.findByRole("group", { name: /^Memory map/ });
     await userEvent.click(screen.getByRole("checkbox", { name: "Facts" }));
-    expect(dots()).toEqual(["Preferences: Likes tea, waiting for your OK", "Preferences: Likes coffee only", `People: ${PRIVATE_LABEL}`]);
-    await userEvent.click(screen.getByRole("checkbox", { name: "Only lines waiting for your OK" }));
-    expect(dots()).toEqual(["Preferences: Likes tea, waiting for your OK"]);
+    expect(dots()).toEqual(["Preferences: Likes tea, a guess, not used", "Preferences: Likes coffee only", `People: ${PRIVATE_LABEL}`]);
+    await userEvent.click(screen.getByRole("checkbox", { name: "Only guesses not used" }));
+    expect(dots()).toEqual(["Preferences: Likes tea, a guess, not used"]);
     await userEvent.click(screen.getByRole("checkbox", { name: "Preferences" }));
     expect(screen.getByText(MAP_NONE_SHOWN)).toBeVisible();
   });

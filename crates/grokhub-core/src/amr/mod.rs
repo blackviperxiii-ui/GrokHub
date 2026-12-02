@@ -80,8 +80,9 @@ pub use migrate::{
     BACKUP_KEEP_DAYS,
 };
 pub use rollup::{
-    drive_label, files_rollup_line, game_title, history_rollup, scope_node_id, write_rollups,
-    RollupFact, RollupWrite, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE, ROLLUP_SLOTS,
+    drive_label, files_rollup_line, game_title, history_rollup, library_rollup, scope_node_id,
+    write_rollups, RollupFact, RollupWrite, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE,
+    LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, ROLLUP_SLOTS,
 };
 pub use schema::{
     Category, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Profile, Sensitivity,
@@ -97,9 +98,9 @@ pub use user_model::{
     add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
     canonical_topic, edit_node, forget_node, mark_recall_used, memory_rows, memory_text,
     pause_node, personal_export, reflect_diff, reflect_threshold_log, reject_node, search_rows,
-    stale_rows, strip_forgotten, supersede_same_topic, topic_slug, wipe_user_model, ApprovalSample,
-    MemoryRow, PersonalGroup, ReflectDiff, SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE,
-    PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_PER_CATEGORY,
+    stale_rows, strip_forgotten, supersede_same_topic, topic_slug, user_md_view, wipe_user_model,
+    ApprovalSample, MemoryRow, PersonalGroup, ReflectDiff, SourceLink, UserForget, WipeReport,
+    NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_MD_HEAD, USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{

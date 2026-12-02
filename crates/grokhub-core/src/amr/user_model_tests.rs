@@ -651,7 +651,11 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let (rows, _) = memory_rows(&store);
     let waiting = rows.iter().find(|r| r.id == friday).unwrap();
     assert!(waiting.proposed);
-    assert!(waiting.line().contains("waiting for approval"));
+    assert!(
+        waiting.line().ends_with(" · a guess, not used"),
+        "{}",
+        waiting.line()
+    );
     assert_eq!(waiting.source.target(), "chat:t-standup#4");
     let index = store.rebuild_index().unwrap();
     assert_eq!(index.search("friday").unwrap(), Vec::<String>::new());

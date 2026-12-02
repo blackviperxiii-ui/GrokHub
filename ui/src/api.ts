@@ -1380,6 +1380,18 @@ export interface MemoryRow {
   group: string;
   /** Claims this line corrects, joined for the panel. */
   corrects: string;
+  /** What the fact is about: `games`, `hardware`, … `about`. */
+  category: string;
+  /** Other names search finds it by ("wow"). */
+  aliases: string[];
+}
+
+/** The one-time About you cleanup, while its Undo lasts. */
+export interface MemoryCleanup {
+  /** Old file, browsing and machine lines the cleanup took out. */
+  cleaned: number;
+  /** The last day Undo works, `YYYY-MM-DD`. */
+  undoUntil: string;
 }
 
 export interface MemoryNotes {
@@ -1391,8 +1403,10 @@ export interface MemoryNotes {
   amr: boolean;
   /** Learned-memory writes. Off stops notes, proposals and edits. */
   writesOn: boolean;
-  /** User-model rows, proposed ones included. */
+  /** User-model rows, an old unapproved guess included. */
   rows: MemoryRow[];
+  /** Set while the cleanup's Undo lasts. */
+  cleanup: MemoryCleanup | null;
 }
 
 export interface MemoryHit {
@@ -1540,8 +1554,9 @@ export function approveMemoryRow(id: string): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("approve_memory_row", { id });
 }
 
-export function rejectMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("reject_memory_row", { id });
+/** Undo the About you cleanup: the old lines come back. Desktop only. */
+export function undoProfileCleanup(): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_profile_cleanup");
 }
 
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {

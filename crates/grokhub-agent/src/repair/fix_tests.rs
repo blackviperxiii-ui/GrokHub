@@ -103,7 +103,7 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ("pkexec paccache -rk1", StepClass::Hard(HardClass::Delete)),
         (
             "reg.exe delete HKLM\\Software\\Foo /f",
-            StepClass::Hard(HardClass::Delete),
+            StepClass::Hard(HardClass::SystemAdmin),
         ),
         (
             "Remove-Item -Path $env:TEMP\\* -Recurse -Force",
