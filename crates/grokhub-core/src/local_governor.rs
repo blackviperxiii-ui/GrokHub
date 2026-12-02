@@ -92,6 +92,7 @@ impl Signals {
             && self.thermal == Thermal::Unknown
             && self.memory.is_none()
             && self.os_pressure.is_none()
+            && self.foreground.is_none()
     }
 }
 
@@ -172,18 +173,21 @@ pub fn known_game(reason: &str) -> bool {
 
 /// Another app is using the machine hard: a game, a fullscreen app, or a busy GPU.
 pub fn busy(s: &Signals, rules: &Rules) -> Option<&'static str> {
-    if let Some(app) = s.foreground.as_deref() {
-        if Rules::lists(&rules.allow, app) {
-            return None;
-        }
-        if Rules::lists(&rules.deny, app) {
-            return Some("an app on your deny list is in front");
+    let allowed = s
+        .foreground
+        .as_deref()
+        .is_some_and(|app| Rules::lists(&rules.allow, app));
+    if !allowed {
+        if let Some(app) = s.foreground.as_deref() {
+            if Rules::lists(&rules.deny, app) {
+                return Some("an app on your deny list is in front");
+            }
         }
     }
     if rules.pause_for_games && s.game == Some(true) {
         return Some("a game is running");
     }
-    if rules.pause_for_games && s.fullscreen == Some(true) {
+    if !allowed && rules.pause_for_games && s.fullscreen == Some(true) {
         return Some("a fullscreen app is in front");
     }
     if s.external_gpu_pct.is_some_and(|p| p > GPU_BUSY_PCT) {

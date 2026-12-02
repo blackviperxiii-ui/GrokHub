@@ -647,3 +647,33 @@ fn auto_home_keeps_the_only_file_and_prefers_a_capable_fast_one() {
         "the size reference matches the published tiny-model speed"
     );
 }
+
+#[test]
+fn small_or_corrupt_unknown_gguf_cannot_hijack_auto_home() {
+    let chat = local_models()
+        .iter()
+        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
+        .expect("chat model");
+    let installed = AutoFile {
+        path: PathBuf::from("/models").join(chat.file),
+        model: Some(chat),
+        bytes: chat.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let embed = AutoFile {
+        path: PathBuf::from("/models/nomic-embed.gguf"),
+        model: None,
+        bytes: 150 * 1_024 * 1_024,
+        measured: None,
+    };
+    let corrupt = AutoFile {
+        path: PathBuf::from("/models/broken.gguf"),
+        model: None,
+        bytes: 0,
+        measured: None,
+    };
+    assert_eq!(
+        auto_home(&[installed.clone(), embed, corrupt]),
+        Some(installed.path)
+    );
+}
