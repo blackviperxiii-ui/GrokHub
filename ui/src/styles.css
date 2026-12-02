@@ -511,14 +511,16 @@ button {
     filter var(--t-fast) var(--ease-out);
 }
 
-button:hover:not(:disabled) {
-  filter: none;
-  background: var(--red-wash);
-  box-shadow: var(--red-glow);
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) {
+    filter: none;
+    background: var(--red-wash);
+    box-shadow: var(--red-glow);
+  }
 }
 
 button:active:not(:disabled) {
-  transform: translateY(1px) scale(0.98);
+  transform: scale(0.985);
   filter: brightness(0.96);
 }
 
@@ -848,7 +850,7 @@ select:focus-visible {
   /* The bar reaches the window's top edge, so all of it drags the window. */
   padding-top: 12px;
   padding-bottom: 8px;
-  border-bottom: 1px solid var(--red-dim);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
 }
 
 .topbar-fill {
@@ -985,7 +987,7 @@ button.pill:focus-visible {
   flex: none;
   gap: 4px;
   padding: 8px 12px 8px 0;
-  border-right: 1px solid var(--red-dim);
+  border-right: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
 }
 
 .rail button {
@@ -1324,6 +1326,7 @@ span.profile-avatar {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 /* The script trims max-height so the next row peeks in (peek.ts); rows are
@@ -1334,6 +1337,7 @@ span.profile-avatar {
   padding: 0;
   max-height: 50vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   position: relative;
 }
 
@@ -2501,9 +2505,13 @@ button.md-copy {
   padding: 12px 16px;
   border-radius: var(--radius-md);
   border: 1.5px solid var(--red);
+  box-shadow: var(--elev-1);
   resize: none;
   font-size: var(--font-prose);
   line-height: var(--lh-prose);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
 }
 
 .composer textarea:hover:not(:disabled):not(:focus) {
@@ -2512,7 +2520,7 @@ button.md-copy {
 
 .composer textarea:focus-visible {
   border-color: var(--red-hover);
-  box-shadow: var(--red-glow);
+  box-shadow: var(--elev-2), var(--red-glow);
 }
 
 /* Composer glow (Settings → Behavior): soft red light behind the box while a
@@ -2611,7 +2619,7 @@ button.md-copy {
   flex-wrap: wrap;
   gap: 8px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
 }
 
 .settings-tabs button {
@@ -2633,6 +2641,8 @@ button.md-copy {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 0 4px 24px 0;
 }
 
@@ -2645,7 +2655,7 @@ button.md-copy {
   padding: 4px 0 8px;
   background: var(--bg);
   /* The page title's rule is the section's red line (light keeps it quiet). */
-  border-bottom: 1px solid var(--section-rule);
+  border-bottom: 1px solid color-mix(in srgb, var(--section-rule) 80%, transparent);
 }
 
 .settings-head h1 {
@@ -2659,9 +2669,10 @@ button.md-copy {
   flex: none;
   width: 200px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-left: 16px;
   /* Same red rule as the page title, standing up beside the section nav. */
-  border-left: 1px solid var(--section-rule);
+  border-left: 1px solid color-mix(in srgb, var(--section-rule) 75%, transparent);
 }
 
 .settings-side h2 {
@@ -2915,7 +2926,7 @@ button.md-copy {
   max-width: 80%;
   padding: 12px 16px;
   border-radius: var(--radius-md);
-  border: 1.5px solid var(--red);
+  border: 1.5px solid color-mix(in srgb, var(--red) 60%, var(--border));
   background: var(--panel);
   box-shadow: var(--elev-1);
   display: flex;
@@ -2925,6 +2936,9 @@ button.md-copy {
   --r-outer: var(--radius-md);
   --pad: 12px;
   --bw: 1.5px;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
 }
 
 .card pre {
@@ -3379,6 +3393,7 @@ button.danger:hover:not(:disabled):not([role="menuitem"]) {
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 /* Form-like screens read better in one centered column than edge to edge. */
@@ -4906,16 +4921,29 @@ label.toggle-row {
   gap: 12px;
   padding: 16px 24px;
   min-height: 96px;
-  border-color: var(--red-dim);
-  transition: border-color var(--t-fast) var(--ease-out);
+  border-color: color-mix(in srgb, var(--line) 90%, transparent);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
   /* The lead image sits beside the text on a wide card, under the head on a narrow one. */
   container-type: inline-size;
 }
 
-.card.feed-card:hover,
 .card.feed-card:focus-within,
 .card.feed-card.open {
   border-color: var(--red);
+  box-shadow: var(--elev-2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card.feed-card:hover {
+    border-color: var(--red);
+    box-shadow: var(--elev-2);
+  }
+
+  .card.feed-card:hover .feed-lead .media-item img {
+    transform: scale(1.02);
+  }
 }
 
 /* Text on the left, the 16:9 lead image (or link tile) on the right. */
@@ -4963,6 +4991,17 @@ label.toggle-row {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transition: transform var(--t-base) var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card.feed-card:hover .feed-lead .media-item img {
+    transform: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .card.feed-card:hover .feed-lead .media-item img {
+  transform: none;
 }
 
 .feed-lead .media-item:focus-visible,
@@ -5220,6 +5259,9 @@ a.feed-title:focus-visible {
   gap: 12px;
   padding: 16px;
   background: rgb(0 0 0 / 80%);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .lightbox img {
@@ -5870,6 +5912,58 @@ a.feed-title:focus-visible {
     transition-delay: 0s !important;
     scroll-behavior: auto !important;
   }
+
+  button:active:not(:disabled) {
+    transform: none;
+    filter: none;
+  }
+}
+
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-reduce-motion="true"] button:active:not(:disabled) {
+  transform: none;
+  filter: none;
+}
+
+/* Pass 1 craft: balanced display headings, pretty body wrap, and scroll containment. */
+h1,
+h2,
+h3,
+.page-head h1,
+.shortcuts h2 {
+  text-wrap: balance;
+}
+
+.page-lede,
+.empty,
+.note,
+.palette-none {
+  text-wrap: pretty;
+}
+
+.code > .code-split > .code-changed,
+.code-activity,
+.emoji-picker-grid,
+.chat-side,
+.chat-left,
+.chat-snapshot,
+.log {
+  overscroll-behavior: contain;
+}
+
+@media (min-width: 900px) {
+  .log {
+    scrollbar-gutter: stable;
+  }
 }
 
 /* Imagine: the prompt bar on top, the gallery (the cabin's wall) below. */
@@ -6251,10 +6345,17 @@ button.primary:not(.quick-chip) {
   gap: 4px;
   max-width: min(80%, 70ch);
   padding: 4px 12px;
-  border-left: 2px solid var(--line);
+  border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
   color: var(--muted);
   font-size: var(--font-body);
   line-height: var(--lh-body);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+
+.thought:hover {
+  border-left-color: var(--muted);
 }
 
 .thought.minimized {
@@ -6869,9 +6970,13 @@ button.primary:not(.quick-chip) {
   padding: 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--panel) 50%, transparent);
   --r-outer: var(--radius-md);
   --pad: 8px;
   --bw: 1px;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
 }
 
 .board-column.follow-up {
@@ -6880,12 +6985,15 @@ button.primary:not(.quick-chip) {
 
 .board-column[data-drop="yes"] {
   border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 .board-column h2 {
   margin: 0;
-  font-size: var(--font-body);
+  font-size: var(--font-caption);
   font-weight: 600;
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -6907,6 +7015,17 @@ button.primary:not(.quick-chip) {
   gap: 8px;
 }
 
+.card.board-card:focus-within {
+  border-color: var(--red);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card.board-card:hover {
+    border-color: var(--red);
+    box-shadow: var(--elev-2);
+  }
+}
+
 .board-column .card.board-card {
   border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
 }
@@ -6917,6 +7036,7 @@ button.primary:not(.quick-chip) {
 
 .card.board-card.fresh {
   border-color: var(--accent);
+  box-shadow: var(--elev-2), var(--ring);
 }
 
 .board-notes {
@@ -7495,6 +7615,8 @@ button.primary:not(.quick-chip) {
 /* A short confirm in the fix window's frame. */
 .confirm-window {
   max-width: 420px;
+  box-shadow: var(--elev-3);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .confirm-window p {
@@ -7599,10 +7721,13 @@ button.primary:not(.quick-chip) {
   gap: 8px;
   min-width: 0;
   padding: 16px;
-  border: 1.5px solid var(--red-dim);
+  border: 1.5px solid color-mix(in srgb, var(--red-dim) 85%, transparent);
   border-radius: var(--radius-md);
   background: var(--panel);
   box-shadow: var(--elev-1);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
 }
 
 .home-tile.large {
@@ -7653,8 +7778,16 @@ button.primary:not(.quick-chip) {
   filter: none;
 }
 
-.home-tile:has(.home-go:hover) {
+.home-tile:has(.home-go:focus-visible) {
   border-color: var(--red);
+  box-shadow: var(--elev-2), var(--red-glow);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home-tile:has(.home-go:hover) {
+    border-color: var(--red);
+    box-shadow: var(--elev-2);
+  }
 }
 
 .home-stack,
@@ -8346,6 +8479,7 @@ button.primary:not(.quick-chip) {
 .code-session-more {
   flex: none;
   opacity: 0;
+  transition: opacity var(--t-fast) var(--ease-out);
 }
 
 .code-session-row:hover .code-session-more,
@@ -8354,15 +8488,22 @@ button.primary:not(.quick-chip) {
   opacity: 1;
 }
 
+@media (hover: none) {
+  .code-session-more {
+    opacity: 1;
+  }
+}
+
 .code-project-list {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  margin: -2px;
+  padding: 2px;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* Code tab: changed files on the left, the open diff on the right. */
@@ -8492,6 +8633,7 @@ button.primary:not(.quick-chip) {
   margin: 0;
   padding: 8px;
   overflow: auto;
+  overscroll-behavior: contain;
   max-height: 70vh;
   font-family: ui-monospace, monospace;
   font-size: var(--font-caption);
@@ -8545,6 +8687,10 @@ button.primary:not(.quick-chip) {
   width: 100%;
   text-align: start;
   padding: 8px 12px;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
 }
 
 .code-skill .card-title {
@@ -8555,6 +8701,7 @@ button.primary:not(.quick-chip) {
 .code-skill[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* Tests: the command, a confirm card, and a log pane (not a terminal). */
@@ -11058,6 +11205,10 @@ fieldset.channel label {
 
 .msg-block .bubble {
   max-width: 100%;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out),
+    outline-color var(--t-base) var(--ease-out);
 }
 
 .msg-row {
@@ -11082,8 +11233,11 @@ fieldset.channel label {
   border: 1px solid var(--border);
   box-shadow: var(--elev-1);
   opacity: 0;
+  transform: translateY(2px);
   pointer-events: none;
-  transition: opacity var(--t-fast) var(--ease-out);
+  transition:
+    opacity var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
   flex: none;
 }
 
@@ -11092,14 +11246,26 @@ fieldset.channel label {
 .msg-block.actions-open .msg-actions,
 .msg-actions.picker-open {
   opacity: 1;
+  transform: translateY(0);
   pointer-events: auto;
 }
 
 @media (hover: none) {
   .msg-actions {
     opacity: 1;
+    transform: none;
     pointer-events: auto;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-actions {
+    transform: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .msg-actions {
+  transform: none;
 }
 
 .msg-action-btn,
@@ -11132,25 +11298,29 @@ fieldset.channel label {
 }
 
 .emoji-picker-popover {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-8);
+  --bw: 1px;
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
   z-index: 30;
   width: 240px;
-  padding: var(--space-8);
-  border-radius: var(--radius-md);
+  padding: var(--pad);
+  border-radius: var(--r-outer);
   background: var(--panel);
-  border: 1px solid var(--border);
+  border: var(--bw) solid var(--border);
   box-shadow: var(--elev-2, var(--elev-1));
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .emoji-picker-search {
   width: 100%;
   padding: var(--space-4) var(--space-8);
-  border-radius: var(--radius-sm);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
@@ -11170,7 +11340,7 @@ fieldset.channel label {
   background: transparent;
   cursor: pointer;
   padding: var(--space-4);
-  border-radius: var(--radius-sm);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
   font-size: var(--font-prose);
   line-height: 1;
 }
@@ -11200,13 +11370,28 @@ fieldset.channel label {
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--panel);
+  box-shadow: var(--elev-1);
   color: var(--text);
   font-size: var(--font-caption);
   cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
 }
 
-.reaction-pill:hover {
+.reaction-pill[aria-pressed="true"] {
   border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .reaction-pill:hover {
+    border-color: var(--accent);
+    background: var(--hover);
+    box-shadow: var(--elev-2);
+  }
 }
 
 .reply-banner {
@@ -11216,10 +11401,12 @@ fieldset.channel label {
   gap: var(--space-8);
   padding: var(--space-4) var(--space-8);
   margin-bottom: var(--space-8);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
   background: var(--panel);
   font-size: var(--font-caption);
+  animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
 .reply-banner-body {
@@ -11261,7 +11448,7 @@ fieldset.channel label {
   gap: 1px;
   max-width: 100%;
   padding: var(--space-4) var(--space-8);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--panel) 85%, transparent);
@@ -11269,15 +11456,22 @@ fieldset.channel label {
   font-size: var(--font-caption);
   text-align: left;
   cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
 }
 
-.reply-quote:hover {
-  border-color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .reply-quote:hover {
+    border-color: var(--accent);
+    background: var(--hover);
+  }
 }
 
 .msg-jump-highlight .bubble {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+  box-shadow: var(--red-glow), var(--elev-2);
 }
 
 

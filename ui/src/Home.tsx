@@ -470,9 +470,9 @@ export function Home({
   const shellMarked = useRef(false);
   const inFlightSlots = useRef<Set<string>>(new Set());
   const cycleBusy = useRef(false);
-  const liveRef = useRef(true);
+  const genRef = useRef(0);
 
-  const loadSlot = (module: string, convId?: string): Promise<void> => {
+  const loadSlot = (module: string, convId: string | undefined, gen: number): Promise<void> => {
     if (inFlightSlots.current.has(module)) return Promise.resolve();
     inFlightSlots.current.add(module);
     setSlotPending((prev) => ({ ...prev, [module]: true }));
@@ -486,30 +486,29 @@ export function Home({
       .then(() => getHomeSlot(module, convId))
       .then(
         (tile) => {
-          if (!liveRef.current) return;
+          if (gen !== genRef.current) return;
           setSlotTiles((prev) => ({ ...prev, [module]: tile }));
           setNow(Date.now());
           performance.mark?.(`home_tile_filled:${module}`);
         },
         (err) => {
-          if (!liveRef.current) return;
+          if (gen !== genRef.current) return;
           setSlotErrors((prev) => ({ ...prev, [module]: String(err) }));
         },
       )
       .finally(() => {
+        if (gen !== genRef.current) return;
         inFlightSlots.current.delete(module);
-        if (liveRef.current) {
-          setSlotPending((prev) => ({ ...prev, [module]: false }));
-        }
+        setSlotPending((prev) => ({ ...prev, [module]: false }));
       });
   };
 
-  const runReadCycle = async (convId?: string): Promise<void> => {
-    if (cycleBusy.current) return;
+  const runReadCycle = async (convId: string | undefined, gen: number): Promise<void> => {
+    if (cycleBusy.current || gen !== genRef.current) return;
     cycleBusy.current = true;
     try {
       const p = await getHomeLayout(convId);
-      if (!liveRef.current) return;
+      if (gen !== genRef.current) return;
       shown.current = true;
       setPage(p);
       setNote(null);
@@ -521,27 +520,35 @@ export function Home({
         void uiReady?.("home_shell_painted", Math.round(performance.now()))?.catch(() => {});
       }
       const slow = p.slots.filter((s) => SLOW_MODULES.has(s.module));
-      await Promise.allSettled(slow.map((s) => loadSlot(s.module, convId)));
+      await Promise.allSettled(slow.map((s) => loadSlot(s.module, convId, gen)));
     } catch (err) {
-      if (!liveRef.current) return;
+      if (gen !== genRef.current) return;
       setNow(Date.now());
       if (shown.current) setOffline(true);
       else setNote(String(err));
     } finally {
-      cycleBusy.current = false;
+      if (gen === genRef.current) cycleBusy.current = false;
     }
   };
 
-  useEffect(() => {
-    liveRef.current = true;
-    inFlightSlots.current.clear();
-    cycleBusy.current = false;
+  const cycleKey = `${conversationId}:${reads}`;
+  const [prevCycleKey, setPrevCycleKey] = useState(cycleKey);
+  if (prevCycleKey !== cycleKey) {
+    setPrevCycleKey(cycleKey);
     setSlotTiles({});
     setSlotPending({});
     setSlotErrors({});
-    void runReadCycle(conversationId);
+  }
+
+  useEffect(() => {
+    const gen = ++genRef.current;
+    inFlightSlots.current.clear();
+    cycleBusy.current = false;
+    void Promise.resolve().then(() => {
+      if (gen === genRef.current) void runReadCycle(conversationId, gen);
+    });
     return () => {
-      liveRef.current = false;
+      genRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, reads]);
@@ -562,12 +569,12 @@ export function Home({
           arm();
           return;
         }
-        void runReadCycle(conversationId).finally(arm);
+        void runReadCycle(conversationId, genRef.current).finally(arm);
       }, every * 1000);
     };
     const onShow = () => {
       if (document.visibilityState === "hidden") clearTimeout(timer);
-      else if (!cycleBusy.current) void runReadCycle(conversationId).finally(arm);
+      else if (!cycleBusy.current) void runReadCycle(conversationId, genRef.current).finally(arm);
     };
     arm();
     document.addEventListener("visibilitychange", onShow);
@@ -645,7 +652,11 @@ export function Home({
                   {err ? (
                     <div className="home-stack state-error">
                       <span className="home-muted">{err}</span>
-                      <button type="button" className="quiet" onClick={() => void loadSlot(slot.module, conversationId)}>
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
+                      >
                         Try again
                       </button>
                     </div>

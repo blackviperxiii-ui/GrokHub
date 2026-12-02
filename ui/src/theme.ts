@@ -3,6 +3,34 @@ import type { Theme } from "./api";
 /** Themes that pin colors on <html data-theme>. System leaves it to the OS. */
 const PINNED: Theme[] = ["dark", "ops-dark", "oled-black", "soft-charcoal", "light"];
 
+/** Page background hex per theme, matching :root blocks in styles.css. */
+const THEME_BG: Record<string, string> = {
+  light: "#f6f6f4",
+  dark: "#0b0b0d",
+  "ops-dark": "#0b0b0d",
+  "oled-black": "#000000",
+  "soft-charcoal": "#17181b",
+};
+
+/** Keeps `<meta name="theme-color">` aligned with the active theme so OS/webview chrome matches. */
+function syncThemeColor(theme?: string) {
+  let color = theme ? THEME_BG[theme] : undefined;
+  if (!color) {
+    const prefersLight =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: light)").matches;
+    color = prefersLight ? THEME_BG.light : THEME_BG["ops-dark"];
+  }
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.appendChild(meta);
+  }
+  meta.content = color;
+}
+
 /** The last theme Settings applied, kept so the next start paints in it. */
 const CACHE_KEY = "shell.theme";
 
@@ -11,6 +39,7 @@ export function applyTheme(theme: Theme | undefined) {
   const root = document.documentElement;
   if (theme && PINNED.includes(theme)) root.dataset.theme = theme;
   else delete root.dataset.theme;
+  syncThemeColor(theme && PINNED.includes(theme) ? theme : undefined);
   try {
     if (theme && PINNED.includes(theme)) localStorage.setItem(CACHE_KEY, theme);
     else localStorage.removeItem(CACHE_KEY);
@@ -25,9 +54,13 @@ export function applyCachedTheme() {
   try {
     cached = localStorage.getItem(CACHE_KEY);
   } catch {
+    syncThemeColor();
     return;
   }
   if (cached && (PINNED as string[]).includes(cached)) {
     document.documentElement.dataset.theme = cached;
+    syncThemeColor(cached);
+  } else {
+    syncThemeColor();
   }
 }

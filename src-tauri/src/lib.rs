@@ -181,8 +181,8 @@ pub mod screenshot_offer;
 pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
-pub mod sessions_board;
 mod send_hold;
+pub mod sessions_board;
 pub mod settings;
 pub mod shell_update;
 pub mod ship_gate;
@@ -284,6 +284,8 @@ pub struct SettingsView {
     pub approvals: settings::Approvals,
     /// Settings → Defaults → Always collapse: thoughts start folded.
     pub always_collapse_thoughts: bool,
+    /// Settings → Defaults → Show thinking. Off hides Hangout thought cards.
+    pub show_thinking: bool,
     pub desktop_control: bool,
     pub theme: settings::Theme,
     /// Settings → About.
@@ -338,6 +340,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
             .to_string(),
         approvals: settings.approvals,
         always_collapse_thoughts: settings.always_collapse_thoughts,
+        show_thinking: settings.show_thinking,
         desktop_control: settings.desktop_control,
         theme: settings.theme,
         version: shell_update::version(),
@@ -1351,7 +1354,10 @@ async fn send_chat(
     };
     let (mut text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
     if let Some(ref reply) = reply_to {
-        text = format!("{}{text}", grokhub_core::chat_meta::format_reply_context(reply));
+        text = format!(
+            "{}{text}",
+            grokhub_core::chat_meta::format_reply_context(reply)
+        );
     }
     let turn = Turn {
         text,
@@ -8666,12 +8672,14 @@ fn save_defaults(
     workspace: String,
     approvals: settings::Approvals,
     always_collapse_thoughts: bool,
+    show_thinking: bool,
 ) -> Result<SettingsView, String> {
     let next = with_defaults(
         current(&state),
         &workspace,
         approvals,
         always_collapse_thoughts,
+        show_thinking,
     );
     settings::save(&state.config_dir, &next)?;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
@@ -8684,11 +8692,13 @@ fn with_defaults(
     workspace: &str,
     approvals: settings::Approvals,
     always_collapse_thoughts: bool,
+    show_thinking: bool,
 ) -> ShellSettings {
     ShellSettings {
         workspace: workspace.trim().to_string(),
         approvals,
         always_collapse_thoughts,
+        show_thinking,
         ..settings
     }
 }
@@ -11592,13 +11602,21 @@ mod defaults_tests {
             personality: "pirate".into(),
             ..ShellSettings::default()
         };
-        let next = with_defaults(before, "  /work/notes ", settings::Approvals::Auto, true);
+        let next = with_defaults(
+            before,
+            "  /work/notes ",
+            settings::Approvals::Auto,
+            true,
+            true,
+        );
         assert_eq!(next.workspace, "/work/notes");
         assert_eq!(next.approvals, settings::Approvals::Auto);
         assert!(next.always_collapse_thoughts);
+        assert!(next.show_thinking);
         assert_eq!(next.personality, "pirate");
-        let back = with_defaults(next, "", settings::Approvals::Ask, false);
+        let back = with_defaults(next, "", settings::Approvals::Ask, false, false);
         assert!(!back.always_collapse_thoughts);
+        assert!(!back.show_thinking);
         assert_eq!(back.workspace, "");
     }
 }

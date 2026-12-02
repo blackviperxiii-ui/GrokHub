@@ -3340,7 +3340,8 @@ mod tests {
             route.rule_ids,
             vec![
                 "registry:empty".to_string(),
-                "class:background:judge".into()
+                "class:background:judge".into(),
+                "auto:small_fit".into(),
             ]
         );
         assert_eq!(

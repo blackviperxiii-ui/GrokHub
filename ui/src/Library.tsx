@@ -26,6 +26,7 @@ import {
 } from "./api";
 import { Lightbox } from "./FeedCard";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
+import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
 
@@ -513,29 +514,58 @@ function ArtifactsGallery({
         />
       )}
       {open && open.kind !== "image" && open.kind !== "video" && (
-        <div className="lightbox" role="dialog" aria-modal="true" aria-label="Artifact">
-          <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
-            <p className="note">{open.name}</p>
-            <button
-              type="button"
-              onClick={() =>
-                void run(async () => {
-                  if (typeof openChatArtifact === "function") await openChatArtifact(open.path);
-                  else if (open.kind === "link") window.open(open.path, "_blank", "noopener");
-                })
-              }
-            >
-              Open
-            </button>
-            <button type="button" className="quiet" onClick={() => void copyPath(open.path)}>
-              Copy
-            </button>
-            <button type="button" className="quiet" onClick={() => setOpen(null)}>
-              Close
-            </button>
-          </div>
-        </div>
+        <ArtifactDialog
+          name={open.name}
+          onOpen={() =>
+            void run(async () => {
+              if (typeof openChatArtifact === "function") await openChatArtifact(open.path);
+              else if (open.kind === "link") window.open(open.path, "_blank", "noopener");
+            })
+          }
+          onCopy={() => void copyPath(open.path)}
+          onClose={() => setOpen(null)}
+        />
       )}
+    </div>
+  );
+}
+
+function ArtifactDialog({
+  name,
+  onOpen,
+  onCopy,
+  onClose,
+}: {
+  name: string;
+  onOpen: () => void;
+  onCopy: () => void;
+  onClose: () => void;
+}) {
+  const close = useRef<HTMLButtonElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  useModalFocus(box);
+  useEffect(() => {
+    close.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div ref={box} className="lightbox" role="dialog" aria-modal="true" aria-label="Artifact" onClick={onClose}>
+      <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
+        <p className="note">{name}</p>
+        <button type="button" onClick={onOpen}>
+          Open
+        </button>
+        <button type="button" className="quiet" onClick={onCopy}>
+          Copy
+        </button>
+        <button ref={close} type="button" className="quiet" onClick={onClose}>
+          Close
+        </button>
+      </div>
     </div>
   );
 }

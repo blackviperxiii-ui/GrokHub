@@ -25,7 +25,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::server::{bearer, from_web_page, read_json, send, url_path};
+use crate::server::{
+    bearer, from_web_page, read_json, read_json_capped, send, url_path, PAIR_MAX_BODY,
+};
 
 pub const PREFIX: &str = "/node/v1";
 pub const KIND: &str = "companion-host";
@@ -659,7 +661,7 @@ fn authed_body(
 }
 
 fn pair(shared: &Shared, mut req: Request, cors: Option<&str>) -> Result<(), ()> {
-    let body = match read_json(&mut req) {
+    let body = match read_json_capped(&mut req, PAIR_MAX_BODY) {
         Ok(body) => body,
         Err(e) => return error(req, 400, e, cors),
     };
@@ -1386,6 +1388,23 @@ mod tests {
         assert!(
             !head.to_ascii_lowercase().contains("access-control-"),
             "{head}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn oversized_pair_body_is_rejected() {
+        let (host, path) = host();
+        let code = host.open_pairing().code;
+        let big = format!(
+            r#"{{"code":"{code}","id":"big-phone","name":"{}","platform":"android"}}"#,
+            "a".repeat(PAIR_MAX_BODY + 64)
+        );
+        let (status, got) = http(host.port(), "POST", "/node/v1/pair", "", &big);
+        assert_eq!(status, 400);
+        assert_eq!(
+            got,
+            json!({ "ok": false, "error": "Request body is too large." })
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
