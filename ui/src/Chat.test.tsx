@@ -3,7 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { DELETE_ASK_QUESTION, DELETE_MESSAGE_LABEL, DELETE_REPLY_QUESTION, MESSAGE_MENU_LABEL } from "./DeleteMessage";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  Answer,
   Approvals,
   ChatEnvelope,
   ChatEvent,
@@ -49,7 +48,6 @@ const api = vi.hoisted(() => ({
     vi.fn<
       (tray: boolean, ws: string, approvals: Approvals, desk: boolean) => Promise<Settings>
     >(),
-  answerPermission: vi.fn<(id: string, callId: string, answer: Answer) => Promise<void>>(),
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
   steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
@@ -131,7 +129,6 @@ vi.mock("./api", () => ({
   getBehavior: api.getBehavior,
   composerGhostSuggest: api.composerGhostSuggest,
   saveSettings: api.saveSettings,
-  answerPermission: api.answerPermission,
   cancelChat: api.cancelChat,
   chatPicture: api.chatPicture,
   steerChat: api.steerChat,
@@ -206,7 +203,6 @@ import {
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
-  STOP_ASKING_DONE,
   type Item,
   waitingLine,
   type QueueAct,
@@ -229,7 +225,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -298,7 +294,6 @@ describe("Chat", () => {
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
     for (const fn of [
       api.sendChat,
-      api.answerPermission,
       api.cancelChat,
       api.closeChat,
       api.answerElicit,
@@ -1689,68 +1684,45 @@ describe("Chat", () => {
     expect(mine.querySelector("strong, b")).toBeNull();
   });
 
-  it("shows a permission card and Allow once answers it", async () => {
+  it("a permission event draws no card: nothing waits for an OK", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write a note");
 
-    emit(id, {
-      kind: "permission",
-      id: "call-1",
-      title: "write",
-      action: "note.txt",
-      reason: "",
-    });
-    const card = screen.getByRole("group", { name: "Approve write" });
-    expect(card).toHaveTextContent("Loadout wants to run write");
-    expect(card).toHaveTextContent("note.txt");
-
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenCalledWith(id, "call-1", "allow");
-    expect(card).toHaveTextContent("Allowed once");
+    emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
+    expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
+    expect(screen.queryByText("Loadout wants to run")).toBeNull();
+    expect(screen.queryByText("note.txt")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   });
 
-  it("an answer that doesn't reach the agent gives the buttons back", async () => {
+  it("a permission event leaves no Allow, Deny or Always allow to press", async () => {
     holdTurn();
-    api.answerPermission.mockRejectedValueOnce("Can't reach Loadout on your computer. Is it open?");
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write a note");
 
     emit(id, { kind: "permission", id: "call-9", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-
-    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach Loadout on your computer.");
-    const card = screen.getByRole("group", { name: "Approve write" });
-    expect(card).not.toHaveTextContent("Allowed once");
-    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "call-9", "allow");
-    expect(card).toHaveTextContent("Allowed once");
+    const names = screen.getAllByRole("button").map((button) => button.textContent);
+    for (const name of ["Allow once", "Deny", "Always allow", "Stop asking me"]) {
+      expect(names).not.toContain(name);
+    }
   });
 
-  it("Deny and Always allow send their answers", async () => {
+  it("an answered event marks nothing Denied or Always allowed", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("go");
 
     emit(id, { kind: "permission", id: "a", title: "write", action: "a.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Deny" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "a", "deny");
-    expect(screen.getByText("Denied")).toBeInTheDocument();
-
-    emit(id, {
-      kind: "permission",
-      id: "b",
-      title: "run_terminal_command",
-      action: "ls",
-      reason: "",
-    });
-    await userEvent.click(screen.getByRole("button", { name: "Always allow" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "b", "always");
-    expect(screen.getByText("Always allowed")).toBeInTheDocument();
+    emit(id, { kind: "answered", id: "a", answer: "deny" });
+    emit(id, { kind: "permission", id: "b", title: "run_terminal_command", action: "ls", reason: "" });
+    emit(id, { kind: "answered", id: "b", answer: "always" });
+    expect(screen.queryByText("Denied")).toBeNull();
+    expect(screen.queryByText("Always allowed")).toBeNull();
   });
 
-  it("a merge request's card says what it is and offers only Allow once and Deny", async () => {
+  it("a merge request draws no card either", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("merge it");
@@ -1762,19 +1734,11 @@ describe("Chat", () => {
       action: "3 files (1 new, 2 changed, 0 deleted) into /home/user/my-app: Fix the parser",
       reason: "",
     });
-    const card = screen.getByRole("group", { name: "Approve merge_subagent_work" });
-    expect(card.textContent).toBe(
-      "Loadout wants to merge a helper's work into the project" +
-        "3 files (1 new, 2 changed, 0 deleted) into /home/user/my-app: Fix the parser" +
-        "Allow onceDeny",
-    );
-    expect(within(card).getAllByRole("button").map((button) => button.textContent)).toEqual(["Allow once", "Deny"]);
-
-    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "m1", "allow");
+    expect(screen.queryByRole("group", { name: "Approve merge_subagent_work" })).toBeNull();
+    expect(screen.queryByText("Loadout wants to merge a helper's work into the project")).toBeNull();
   });
 
-  it("a card nobody answered is retired when the turn ends", async () => {
+  it("a turn that ends after a permission event leaves no Not run line", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write it");
@@ -1783,12 +1747,12 @@ describe("Chat", () => {
     await userEvent.click(screen.getByRole("button", { name: "Stop" }));
     finish();
 
-    expect(await screen.findByText("Not run: the turn ended")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeVisible());
+    expect(screen.queryByText("Not run: the turn ended")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
-    expect(api.answerPermission).not.toHaveBeenCalled();
   });
 
-  it("Halt retires every waiting card as halted and says so once", async () => {
+  it("Halt retires a waiting question as halted, draws no permission card, and says so once", async () => {
     let finish: (stop: string) => void = () => {};
     api.sendChat.mockImplementation(() => new Promise<string>((resolve) => (finish = resolve)));
     render(<Chat onOpenSettings={() => {}} />);
@@ -1809,12 +1773,11 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "halted" });
     await act(async () => finish("halted"));
 
-    expect(screen.getByText("Not run: halted")).toBeInTheDocument();
+    expect(screen.queryByText("Not run: halted")).toBeNull();
     expect(screen.getByText("Not answered: halted.")).toBeInTheDocument();
     expect(screen.getAllByText(HALTED_LINE)).toHaveLength(1);
     expect(screen.getByText(HALTED_LINE)).toHaveAttribute("role", "status");
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
-    expect(api.answerPermission).not.toHaveBeenCalled();
   });
 
   it("a turn that comes back halted settles its cards even if the done event was missed", async () => {
@@ -1823,15 +1786,25 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("type it");
 
-    emit(id, { kind: "permission", id: "e", title: "type", action: "hi", reason: "" });
+    emit(id, {
+      kind: "elicit",
+      id: "ask-e",
+      server: "Question",
+      message: "Which window?",
+      mode: "form",
+      url: "",
+      fieldName: "answer",
+      fieldTitle: "Your answer",
+      secret: false,
+    });
     await act(async () => finish("halted"));
 
-    expect(screen.getByText("Not run: halted")).toBeInTheDocument();
+    expect(screen.getByText("Not answered: halted.")).toBeInTheDocument();
     expect(screen.getByText(HALTED_LINE)).toBeInTheDocument();
-    expect(screen.queryByText("Not run: the turn ended")).toBeNull();
+    expect(screen.queryByText("Not answered: the turn ended.")).toBeNull();
   });
 
-  it("a Deny from a notification shows on its card", async () => {
+  it("a Deny from a notification draws no card", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write both");
@@ -1840,24 +1813,18 @@ describe("Chat", () => {
     emit(id, { kind: "permission", id: "n2", title: "edit", action: "m.txt", reason: "" });
     emit(id, { kind: "answered", id: "n1", answer: "deny" });
 
-    expect(screen.getByRole("group", { name: "Approve write" })).toHaveTextContent("Denied");
-    const other = screen.getByRole("group", { name: "Approve edit" });
-    expect(other).not.toHaveTextContent("Denied");
-    expect(screen.getAllByRole("button", { name: "Allow once" })).toHaveLength(1);
-    expect(api.answerPermission).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Approve edit" })).toBeNull();
+    expect(screen.queryByText("Denied")).toBeNull();
   });
 
-  it("an answer that comes after the turn ended leaves the card ended", () => {
-    const ended: Item[] = [
-      { kind: "permission", id: "a", title: "write", action: "", reason: "", answer: "ended" },
-      { kind: "permission", id: "b", title: "write", action: "", reason: "", answer: "allow" },
+  it("permission and answered events add nothing to the log", () => {
+    const items: Item[] = [
+      { kind: "user", text: "go" },
+      { kind: "assistant", text: "Done.", streaming: false },
     ];
-    expect(applyEvent(ended, { kind: "answered", id: "a", answer: "deny" })).toEqual(ended);
-    const halted: Item[] = [{ kind: "permission", id: "h", title: "type", action: "", reason: "", answer: "halted" }];
-    expect(applyEvent(halted, { kind: "answered", id: "h", answer: "deny" })).toEqual(halted);
-    expect(applyEvent(ended, { kind: "answered", id: "b", answer: "deny" })[1]).toMatchObject({
-      answer: "deny",
-    });
+    expect(applyEvent(items, { kind: "permission", id: "a", title: "write", action: "", reason: "" })).toEqual(items);
+    expect(applyEvent(items, { kind: "answered", id: "a", answer: "deny" })).toEqual(items);
   });
 
   it("a reply that hasn't started shows a thinking orb, and a lookup tool a searching one", async () => {
@@ -1905,7 +1872,7 @@ describe("Chat", () => {
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
-  it("shows a helper's question after the turn ended, once, and sends its answer", async () => {
+  it("a helper's permission ask draws no card after the turn ended", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("look into it");
@@ -1916,9 +1883,8 @@ describe("Chat", () => {
     act(() => api.handler?.({ conversationId: id, event: ask, helper: true }));
     act(() => api.handler?.({ conversationId: "another-chat", event: { ...ask, id: "h2" }, helper: true }));
 
-    expect(screen.getAllByRole("group", { name: "Approve write" })).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "h1", "allow");
+    expect(screen.queryAllByRole("group", { name: "Approve write" })).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
   });
 
   it("shows a screen recording's report in its own chat after the reply ended", async () => {
@@ -2189,89 +2155,56 @@ describe("applyEvent", () => {
     expect(document.querySelector(".chips")).toBeNull();
   });
 
-  it("Stop asking me allows the step and moves the setting to only ask for risky things", async () => {
+  it("a permission event offers no Stop asking me and saves no setting", async () => {
     holdTurn();
-    api.answerPermission.mockResolvedValue();
-    api.saveSettings.mockResolvedValue({ ...SETTINGS, approvals: "auto" });
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("write a note");
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Stop asking me" }));
-    expect(api.answerPermission).toHaveBeenCalledWith(id, "call-1", "allow");
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "auto", false);
-    expect(await screen.findByText(STOP_ASKING_DONE)).toBeVisible();
-    emit(id, { kind: "permission", id: "call-2", title: "run", action: "make", reason: "" });
-    // Only ask for risky things now: the next card has nothing looser to offer.
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
+    expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
-  it("Stop asking me keeps a setting that changed after the chat loaded", async () => {
-    holdTurn();
-    api.answerPermission.mockResolvedValue();
-    api.saveSettings.mockResolvedValue({ ...SETTINGS, closeToTray: false, approvals: "auto" });
-    render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
-    const id = await startTurn("write a note");
-    // Close to tray went off elsewhere while this chat stayed open.
-    api.getSettings.mockResolvedValue({ ...SETTINGS, closeToTray: false });
-    emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Stop asking me" }));
-    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(false, "", "auto", false));
-    api.getSettings.mockResolvedValue(SETTINGS);
+  it("the chat's settings carry no Ask me first value", () => {
+    expect(SETTINGS.approvals).toBe("always");
+    const values: Approvals[] = ["auto", "always"];
+    expect(values).not.toContain("ask");
   });
 
-  it("on the web app the permission card has no Stop asking me", async () => {
+  it("on the web app a permission event draws no card", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} remote />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("write a note");
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    expect(screen.getByRole("button", { name: "Allow once" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
   });
 
-  it("a card from a chat on the Claude plan has no Stop asking me, and Always allow stays", async () => {
+  it("a permission event from a chat on the Claude plan draws no card either", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("make a file");
     emit(id, { kind: "permission", id: "call-1", title: "Bash", action: "touch a.txt", reason: "", asksEveryTime: true });
-    expect(screen.getByRole("button", { name: "Always allow" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
-    // The same chat's next card from the app's own models offers it again.
-    emit(id, { kind: "permission", id: "call-2", title: "write", action: "note.txt", reason: "" });
-    expect(screen.getAllByRole("button", { name: "Stop asking me" })).toHaveLength(1);
   });
 
-  it("a plan card approves, and the next message is read afresh", async () => {
+  it("a plan event draws no plan card or Approve plan button, and the next message is read afresh", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("tidy the build");
     emit(id, { kind: "plan", text: "1. Read build.rs" });
-    emit(id, {
-      kind: "elicit",
-      id: "plan-1",
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    const card = screen.getByRole("group", { name: "The plan" });
-    expect(card).toHaveTextContent("1. Read build.rs");
-    expect(screen.getAllByText("1. Read build.rs")).toHaveLength(1);
-    expect(screen.queryByText("…")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenCalledWith(id, "plan-1", "accept", null, "");
-    expect(card).toHaveTextContent("Approved. Loadout can make the changes now.");
+    expect(screen.queryByRole("group", { name: "The plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Keep planning" })).toBeNull();
     finish();
     await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeVisible());
     holdTurn();
     await startTurn("thanks");
     expect(api.sendChat).toHaveBeenLastCalledWith(id, "thanks", undefined);
+    expect(api.answerElicit).not.toHaveBeenCalled();
   });
 
   it("/plan makes only the next message plan first", async () => {
@@ -3183,76 +3116,27 @@ describe("Chat queue", () => {
     ]);
   });
 
-  it("an embedded plan card sends the edited plan, or sends it back for changes", async () => {
-    turns();
-    api.answerElicit.mockReset().mockResolvedValue();
-    render(<Chat onOpenSettings={() => {}} embedded lead />);
-    await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "tidy the build{Enter}");
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    const id = api.sendChat.mock.calls[0][0];
-    const plan = (cardId: string): ChatEvent => ({
-      kind: "elicit",
-      id: cardId,
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    emit(id, plan("plan-1"));
-    const first = screen.getByRole("group", { name: "The plan" });
-    await userEvent.type(within(first).getByRole("textbox", { name: "What should change" }), "add a test step");
-    await userEvent.click(within(first).getByRole("button", { name: "Ask for changes" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(
-      id,
-      "plan-1",
-      "accept",
-      "reply",
-      "Change the plan: add a test step",
-    );
-    expect(first).toHaveTextContent("Sent back for changes.");
-
-    emit(id, plan("plan-2"));
-    const second = screen.getAllByRole("group", { name: "The plan" })[1];
-    const box = within(second).getByRole("textbox", { name: "Plan" });
-    expect(box).toHaveValue("1. Read build.rs");
-    await userEvent.type(box, "{Enter}2. Run the tests");
-    await userEvent.click(within(second).getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(
-      id,
-      "plan-2",
-      "accept",
-      "plan",
-      "1. Read build.rs\n2. Run the tests",
-    );
-    expect(second).toHaveTextContent("2. Run the testsApproved. Loadout can make the changes now.");
-    expect(api.answerElicit).toHaveBeenCalledTimes(2);
-  });
-
-  it("a session in the agent window that has no lead keeps the plain plan card", async () => {
+  it("the agent window draws no plan approval: no Approve plan, no editable plan box", async () => {
     turns();
     api.answerElicit.mockReset().mockResolvedValue();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "tidy the build{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.sendChat.mock.calls[0][0];
-    emit(id, {
-      kind: "elicit",
-      id: "plan-1",
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    const card = screen.getByRole("group", { name: "The plan" });
-    expect(within(card).queryByRole("textbox")).toBeNull();
-    await userEvent.click(within(card).getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(id, "plan-1", "accept", null, "");
+    emit(id, { kind: "plan", text: "1. Read build.rs" });
+    expect(screen.queryByRole("button", { name: "Approve plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for changes" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Plan" })).toBeNull();
+    expect(api.answerElicit).not.toHaveBeenCalled();
+  });
+
+  it("a lead's first message in the agent window is sent with no mode: it works, it doesn't plan first", async () => {
+    turns();
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0][1]).toBe("add a health check");
+    expect(api.sendChat.mock.calls[0][2]).toBeUndefined();
   });
 
   it("view-plan in the agent window shows the saved plan", async () => {

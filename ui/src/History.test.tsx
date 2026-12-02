@@ -692,7 +692,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/user",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",

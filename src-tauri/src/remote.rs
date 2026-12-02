@@ -77,7 +77,6 @@ pub const WEB_COMMANDS: &[&str] = &[
     "get_settings",
     "get_profile",
     "send_chat",
-    "answer_permission",
     "answer_elicit",
     "cancel_chat",
     "steer_chat",
@@ -1290,7 +1289,6 @@ mod tests {
     fn the_web_gets_chat_memory_automations_connectors_and_pulse_only() {
         for name in [
             "send_chat",
-            "answer_permission",
             "answer_elicit",
             "get_settings",
             "get_profile",
@@ -1632,14 +1630,13 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 109] = [
+        const REVIEWED: [&str; 108] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
             "add_suggested_automation",
             "answer_elicit",
             "answer_inbox",
-            "answer_permission",
             "apply_memory_raw_tidy",
             "approve_memory_row",
             "cancel_chat",

@@ -93,7 +93,7 @@ export function chatActivity(
       return {
         ...restart,
         status: "waiting",
-        detail: clip(event.server === "Plan" ? "Plan ready for your OK" : `Asks: ${event.message}`),
+        detail: clip(`Asks: ${event.message}`),
         at: now,
       };
     case "done":

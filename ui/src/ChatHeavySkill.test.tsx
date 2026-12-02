@@ -48,7 +48,7 @@ vi.mock("./api", async (load) => {
       }),
     sendChat: api.sendChat,
     answerHeavySkillConfirm: api.answerHeavySkillConfirm,
-    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "ask" } as Settings),
+    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "always" } as Settings),
     closeChat: () => Promise.resolve(),
     onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
       api.handler = handler;

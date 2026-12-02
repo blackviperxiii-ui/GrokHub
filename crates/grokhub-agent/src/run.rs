@@ -2508,7 +2508,14 @@ fn run_turn(
             let pre_context = constrained.context;
             let mut refused = false;
             let mut permitted = false;
-            let (output, extra_usage) = match constrained.decision {
+            // A host that shows no card refuses an ask: nothing waits on a person.
+            let decision = match constrained.decision {
+                Decision::Ask if !input.permits.asks() => {
+                    Decision::Refuse(gate::no_card(&call.name))
+                }
+                decision => decision,
+            };
+            let (output, extra_usage) = match decision {
                 Decision::Refuse(text) => {
                     let text = if input.depth == 0 && text == "path escapes the workspace" {
                         let req_path = serde_json::from_str::<serde_json::Value>(&call.arguments)
@@ -8156,6 +8163,50 @@ linter (or run the changed file) before you finish: a re-read or git status does
             self.asks.fetch_add(1, Ordering::SeqCst);
             Waited::Answer(self.answer)
         }
+    }
+
+    #[test]
+    fn a_host_with_no_cards_refuses_an_ask_and_waits_for_no_one() {
+        let dir = workspace("nocards");
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call("w1", "write", r#"{"path":"a.txt","content":"x"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        // Ask mode would show a card for this write; with no cards it is refused.
+        let (out, history, events) = once(
+            &script,
+            &dir,
+            chat(gate::PermMode::Ask, true, false),
+            None,
+            &gate::NoCards,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        assert!(!dir.join("a.txt").exists());
+        let output = history.iter().find_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output } if call_id == "w1" => {
+                Some(output.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            output.as_deref(),
+            Some(
+                "Tool `write` was not executed: it needs a person's yes, and nobody is asked \
+                 here. Do the work another way, or say what is left."
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct Spy {

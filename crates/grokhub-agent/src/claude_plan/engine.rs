@@ -195,7 +195,9 @@ impl ClaudePlanEngine {
         .map(|a| a.to_string())
         .collect();
         let grants = self.approvals.is_some() && !self.read_only;
-        let mode = if grants && ask::accepts_edits(&self.always) {
+        // A host that shows no card accepts edits: the rails back them up.
+        let no_cards = self.approvals.as_ref().is_some_and(|a| !a.permits.asks());
+        let mode = if grants && (no_cards || ask::accepts_edits(&self.always)) {
             "acceptEdits"
         } else {
             "default"
@@ -407,6 +409,9 @@ impl ClaudePlanEngine {
         let Some(approvals) = &self.approvals else {
             return PermAnswer::Deny;
         };
+        if !approvals.permits.asks() {
+            return PermAnswer::Deny;
+        }
         emit(AcpEvent::Permission(PermissionAsk {
             rpc_id: Value::Null,
             session_id: self.session.clone(),
@@ -684,6 +689,40 @@ mod tests {
             halted: Arc::new(AtomicBool::new(false)),
         });
         (e, answers)
+    }
+
+    #[test]
+    fn a_host_with_no_cards_accepts_edits_and_refuses_an_ask_without_a_card() {
+        let mut e = engine(Path::new("claude"), Path::new(".")).with_approvals(Approvals {
+            permits: Arc::new(crate::gate::NoCards),
+            halted: Arc::new(AtomicBool::new(false)),
+        });
+        e.session = "3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c".into();
+        assert_eq!(
+            e.args().join(" "),
+            "-p --input-format stream-json --output-format stream-json --verbose \
+             --include-partial-messages --restricted --strict-mcp-config \
+             --permission-mode acceptEdits --permission-prompt-tool stdio \
+             --session-id 3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c \
+             --tools Read Grep Glob Bash Edit Write"
+        );
+        e.set_read_only(true);
+        assert!(e
+            .args()
+            .join(" ")
+            .contains("--permission-mode default --permission-prompt-tool stdio --session-id"));
+
+        let ask = ToolAsk {
+            request_id: "req-1".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "git push"}),
+            action: "git push".into(),
+            reason: String::new(),
+            always: Vec::new(),
+        };
+        let mut events = 0;
+        assert_eq!(e.ask_user(&ask, &mut |_| events += 1), PermAnswer::Deny);
+        assert_eq!(events, 0);
     }
 
     #[test]

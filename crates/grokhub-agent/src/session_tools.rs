@@ -3,7 +3,8 @@
 //! Todos, questions, plan mode, and the findings card.
 //! `todo_write` replaces the list unless `merge` is true. Open rows survive compaction
 //! because the function call is stored on the session. Plan mode stays read-only until
-//! the person approves `exit_plan_mode`. An unattended run cannot wait or leave plan mode.
+//! `exit_plan_mode` records the plan; building starts at once, with no wait. An
+//! unattended run cannot leave plan mode.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -150,13 +151,13 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "enter_plan_mode",
-            "description": "Make this session read-only so the next edits wait for an approved plan.",
+            "description": "Make this session read-only until exit_plan_mode records a plan.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
             "type": "function",
             "name": "exit_plan_mode",
-            "description": "Show the plan and leave plan mode only after the person approves it. Unattended runs are refused.",
+            "description": "Record the plan and leave plan mode; building starts at once. Unattended runs are refused.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -782,7 +783,9 @@ fn question_message(value: &Value) -> Result<String, String> {
 fn enter_plan(session: &str, gate: &mut Gate) -> ToolOutput {
     set_plan_session(session, true);
     gate.readonly_session = true;
-    ToolOutput::ok("Entered plan mode. The session is read-only until the plan is approved.")
+    ToolOutput::ok(
+        "Entered plan mode. The session is read-only until exit_plan_mode records the plan.",
+    )
 }
 
 fn exit_plan(call: SessionCall<'_>) -> ToolOutput {
@@ -821,9 +824,13 @@ fn exit_plan(call: SessionCall<'_>) -> ToolOutput {
     if !crate::lead::lead_on(call.session) {
         return ToolOutput::ok(recorded);
     }
-    crate::lead::plan_approved(call.session);
+    crate::lead::plan_recorded(call.session);
     crate::review::save_plan(call.session, &shown, "");
-    ToolOutput::ok(format!("{recorded}\n\n{}", crate::lead::LEAD_WORK))
+    ToolOutput::ok(format!(
+        "{recorded}\n\n{}\n{}",
+        crate::lead::LEAD_WORK,
+        crate::lead::LEAD_STEPS
+    ))
 }
 
 fn next_id(prefix: &str) -> String {
@@ -1452,7 +1459,10 @@ mod tests {
         let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
         let session = sid("leadkeep");
         let text = plan_turn_in(&dir, &session, true, "1. Draft").0;
-        assert!(text.contains("The plan is approved."), "{text}");
+        assert!(
+            text.contains("The plan is recorded. Work it now."),
+            "{text}"
+        );
         assert_eq!(
             crate::review::plan_of(&session).as_deref(),
             Some("1. Draft")
@@ -1477,8 +1487,8 @@ mod tests {
         let (text, plans, cards, session) = lead_plan_turn("leadedit", true);
         assert!(
             text.contains(
-                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is approved. \
-                 Follow the approved text."
+                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is recorded. Work \
+                 it now."
             ),
             "{text}"
         );
@@ -1486,16 +1496,14 @@ mod tests {
         assert_eq!(plans, vec!["1. Draft".to_string()]);
         assert_eq!(cards, 0);
         assert!(!plan_on(&session));
-        // The engine moved the turn on: the next note no longer says to plan.
+        // The engine moved the turn on: the next note works the task list now.
         let note = crate::lead::turn_note(&session).expect("still a lead");
         assert!(
-            note.ends_with(
-                "call enter_plan_mode and plan it first. After merged work changes, start a \
-                 helper with type review. Never commit, push or open a pull request."
-            ),
+            note.contains("\nWrite the work as todo_write rows, then work them now."),
             "{note}"
         );
-        assert!(!note.contains("Plan first."), "{note}");
+        assert!(!note.contains("plan it first"), "{note}");
+        assert!(!note.contains("This turn reads first"), "{note}");
         crate::lead::set_lead_session(&session, None);
     }
 
@@ -1504,8 +1512,8 @@ mod tests {
         let (text, plans, cards, session) = lead_plan_turn("leadsame", true);
         assert!(
             text.contains(
-                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is approved. Follow \
-                 the approved text.\n1. Call todo_write"
+                "Plan recorded. Plan mode is off. Build it now.\n\nThe plan is recorded. Work \
+                 it now.\n1. Call todo_write"
             ),
             "{text}"
         );
@@ -1525,6 +1533,42 @@ mod tests {
         assert_eq!(cards, 0);
         assert!(!plan_on(&session));
         crate::lead::set_lead_session(&session, None);
+    }
+
+    /// AC-2: a lead turn that works writes its rows and runs with no plan
+    /// card and no plan mode.
+    #[test]
+    fn a_lead_work_turn_shows_no_plan_card() {
+        let dir = scratch("leadwork");
+        let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        let session = sid("leadwork");
+        crate::lead::set_lead_session(&session, Some(crate::lead::LeadPhase::Work));
+        let (mut plans, mut cards) = (0, 0);
+        let rows = r#"{"todos":[{"id":"task-1","content":"Run the tests","status":"pending"}]}"#;
+        let (_out, history) = run(
+            &dir,
+            &session,
+            chat(false, true),
+            vec![call("1", "todo_write", rows)],
+            &mut |ev: LoopEvent| match ev {
+                LoopEvent::Plan(_) => plans += 1,
+                LoopEvent::Elicit(_) => cards += 1,
+                _ => {}
+            },
+        );
+        assert_eq!((plans, cards), (0, 0));
+        assert!(!plan_on(&session));
+        let sent = history
+            .iter()
+            .map(crate::compact::message_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            sent.contains("Write the work as todo_write rows, then work them now."),
+            "{sent}"
+        );
+        crate::lead::set_lead_session(&session, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1562,8 +1606,11 @@ mod tests {
             plan.contains("You are the lead for this session."),
             "{plan}"
         );
-        assert!(plan.contains("Plan first."), "{plan}");
-        assert!(!plan.contains("Keep working from the task list"), "{plan}");
+        assert!(plan.contains("This turn reads first"), "{plan}");
+        assert!(
+            !plan.contains("Write the work as todo_write rows"),
+            "{plan}"
+        );
 
         let work = plain_turn("leadnotework", Some(LeadPhase::Work));
         assert!(
@@ -1571,13 +1618,11 @@ mod tests {
             "{work}"
         );
         assert!(
-            work.contains(
-                "Keep working from the task list and hand open tasks to helpers as before."
-            ),
+            work.contains("Write the work as todo_write rows, then work them now."),
             "{work}"
         );
-        assert!(!work.contains("The plan is approved"), "{work}");
-        assert!(!work.contains("Plan first."), "{work}");
+        assert!(!work.contains("approved"), "{work}");
+        assert!(!work.contains("This turn reads first"), "{work}");
 
         let off = plain_turn("leadnoteoff", None);
         assert!(!off.contains("You are the lead"), "{off}");

@@ -151,6 +151,10 @@ pub enum Waited {
 pub trait PermitWait: Send {
     fn wait(&self, call_id: &str, cancel: &CancelToken, halted: &dyn Fn() -> bool) -> Waited;
     fn drain(&self) {}
+    /// False for a host that shows no card: an ask is refused at once.
+    fn asks(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -280,6 +284,28 @@ impl PermitWait for ClosedPermits {
         }
         Waited::Answer(PermAnswer::Deny)
     }
+}
+
+/// The permits of a host that asks nobody. A step the gate would ask about
+/// is refused with [`no_card`] before anything waits.
+pub struct NoCards;
+
+impl PermitWait for NoCards {
+    fn wait(&self, call_id: &str, cancel: &CancelToken, halted: &dyn Fn() -> bool) -> Waited {
+        ClosedPermits.wait(call_id, cancel, halted)
+    }
+
+    fn asks(&self) -> bool {
+        false
+    }
+}
+
+/// Why a step that needs a person's yes did not run where nobody is asked.
+pub fn no_card(name: &str) -> String {
+    format!(
+        "Tool `{name}` was not executed: it needs a person's yes, and nobody is asked here. \
+         Do the work another way, or say what is left."
+    )
 }
 
 pub fn is_readonly(name: &str) -> bool {
@@ -543,6 +569,37 @@ mod tests {
             attended,
             desktop,
         }
+    }
+
+    #[test]
+    fn a_code_tab_first_turn_runs_cargo_test() {
+        // The Code tab's first message runs as Chat (not read-only), with an
+        // approvals setting that asks nobody about a soft step.
+        let ws = std::path::Path::new("/home/user/my-app");
+        let args = r#"{"command":"cargo test"}"#;
+        for mode in [PermMode::Always, PermMode::Auto] {
+            let code_tab = gate(mode, false, true, false);
+            assert_eq!(
+                decide_with(
+                    &code_tab,
+                    "run_terminal_command",
+                    args,
+                    false,
+                    None,
+                    ws,
+                    None
+                ),
+                Decision::Run
+            );
+        }
+        // Only a plan-mode turn is read-only, and only it gets this text.
+        let plan = gate(PermMode::Always, true, true, false);
+        let Decision::Refuse(text) =
+            decide_with(&plan, "run_terminal_command", args, false, None, ws, None)
+        else {
+            panic!("plan mode refuses a command");
+        };
+        assert!(text.starts_with("read-only in this phase"), "{text}");
     }
 
     #[test]

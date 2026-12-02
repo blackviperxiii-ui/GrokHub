@@ -14,7 +14,6 @@ import {
   addAutomation,
   answerElicit,
   codeSessionPlan,
-  answerPermission,
   answerHeavySkillConfirm,
   type HeavySkillConfirmChoice,
   cancelChat,
@@ -45,7 +44,6 @@ import {
   hubSendApprove,
   runSlash,
   saveChatMediaToLibrary,
-  saveSettings,
   sendChat,
   setHangoutMode,
   sideChat,
@@ -53,7 +51,6 @@ import {
   tellMain,
   toggleMessageReaction,
   workboardAddFromSession,
-  type Answer,
   type ChatEvent,
   type ElicitAction,
   type HangoutMode,
@@ -207,20 +204,6 @@ export type Item =
       error?: string;
       tiles?: ImagineTile[];
     }
-  | {
-      kind: "permission";
-      id: string;
-      title: string;
-      action: string;
-      reason: string;
-      /** "ended": the turn stopped before anyone answered, so nothing ran;
-       * "halted": Halt stopped it. */
-      answer: Answer | Ended | null;
-      /** A helper asked; it waits past the end of the reply. */
-      helper?: boolean;
-      /** It asks every time whatever Settings says (the Claude plan). */
-      asksEveryTime?: boolean;
-    }
   /** A saved chat's tool steps, named on one muted line instead of cards. */
   | { kind: "tools"; text: string }
   /** Halt stopped this reply. */
@@ -326,10 +309,6 @@ export const UNDO_NA = "N/A on native threads: the session is append-only.";
 /** Bare `/btw`: side questions need no command. */
 export const BTW_HINT =
   "No command needed: ask your question while a reply runs and it's answered on the side.";
-/** A permission card's Stop asking me, once the setting moved. */
-export const STOP_ASKING_DONE =
-  "Allowed. From now on only risky things ask. Settings → Defaults changes it back.";
-
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
@@ -500,15 +479,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (at < 0) return [...items, card];
       return items.map((item, i) => (i === at ? card : item));
     }
+    // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
-      return [...items, { ...event, answer: null }];
-    // Deny on a notification: the card shows what ran, unless the turn already ended or was halted.
     case "answered":
-      return items.map((item) =>
-        item.kind === "permission" && item.id === event.id && item.answer !== "ended" && item.answer !== "halted"
-          ? { ...item, answer: event.answer }
-          : item,
-      );
+      return items;
     // The plan comes again on its approval card; one copy is enough.
     case "elicit":
       return [...items, { ...event, answer: null }];
@@ -630,8 +604,7 @@ function withNotice(items: Item[], notice: Item): Item[] {
 function settle(items: Item[], how: Ended = "ended"): Item[] {
   return items.map((item) => {
     if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
-    const asks = item.kind === "permission" || item.kind === "elicit";
-    if (asks && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
+    if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
     return item;
   });
 }
@@ -639,8 +612,8 @@ function settle(items: Item[], how: Ended = "ended"): Item[] {
 /** A helper's question, added once: it can come after the reply ended, and
  * again when the chat opens. */
 export function withHelperAsk(items: Item[], event: ChatEvent): Item[] {
-  if (event.kind !== "permission" && event.kind !== "elicit") return items;
-  const shown = items.some((item) => (item.kind === "permission" || item.kind === "elicit") && item.id === event.id);
+  if (event.kind !== "elicit") return items;
+  const shown = items.some((item) => item.kind === "elicit" && item.id === event.id);
   return shown ? items : [...items, { ...event, answer: null, helper: true }];
 }
 
@@ -658,14 +631,6 @@ function settleHalted(items: Item[]): Item[] {
   const settled = settle(items, "halted");
   return settled.at(-1)?.kind === "halted" ? settled : [...settled, { kind: "halted" }];
 }
-
-const ANSWERED: Record<Answer | Ended, string> = {
-  allow: "Allowed once",
-  always: "Always allowed",
-  deny: "Denied",
-  ended: "Not run: the turn ended",
-  halted: "Not run: halted",
-};
 
 // Typing in the composer re-renders Chat, and a reply streaming in re-renders it
 // on every chunk. These take plain values and are memoized, so only the message
@@ -1152,65 +1117,6 @@ const ChatMediaCard = memo(function ChatMediaCard({
   );
 });
 
-/** The lead's request to merge a helper's work. It asks every time, so its
- * card has no button that says it will stop asking. */
-const MERGE_TOOL = "merge_subagent_work";
-
-function PermissionCard({
-  item,
-  onAnswer,
-  onStopAsking,
-}: {
-  item: Extract<Item, { kind: "permission" }>;
-  onAnswer: (answer: Answer) => void;
-  /** Allow this and ask less from now on; absent when it can't change here. */
-  onStopAsking?: () => void;
-}) {
-  const merge = item.title === MERGE_TOOL;
-  return (
-    <div className="card permission" role="group" aria-label={`Approve ${item.title}`}>
-      <div className="card-title">
-        {merge ? (
-          `${PRODUCT_NAME} wants to merge a helper's work into the project`
-        ) : (
-          <>
-            {PRODUCT_NAME} wants to run <code>{item.title}</code>
-          </>
-        )}
-      </div>
-      {item.action && <pre className="card-action">{item.action}</pre>}
-      {item.reason && <p className="card-reason">{item.reason}</p>}
-      {item.answer ? (
-        <p className="card-answer">{ANSWERED[item.answer]}</p>
-      ) : (
-        <div className="card-buttons">
-          <button type="button" className="cta" onClick={() => onAnswer("allow")}>
-            Allow once
-          </button>
-          {!merge && (
-            <button type="button" className="quiet" onClick={() => onAnswer("always")}>
-              Always allow
-            </button>
-          )}
-          <button type="button" className="quiet danger" onClick={() => onAnswer("deny")}>
-            Deny
-          </button>
-          {!merge && onStopAsking && (
-            <button
-              type="button"
-              className="link"
-              title="Allows this, and from now on only risky things ask. Settings → Defaults changes it back."
-              onClick={onStopAsking}
-            >
-              Stop asking me
-            </button>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 /** One entry in the log. It and Chat are compiled ("use memo"), and Chat passes
  * the same handlers every render, so a reply streaming in redraws only the
  * bubble it changes; a card above it is not drawn again. Cards come in as a
@@ -1224,17 +1130,14 @@ function LogItem({
   onReply,
   onJumpReply,
   onToggleReaction,
-  onAnswer,
   onAnswerCard,
   onConfirm,
-  onStopAsking,
   onPanelAction,
   onPanelDismiss,
   onFix,
   onChipPick,
   onAnswerHeavySkill,
   nyxUrl,
-  editable,
   thoughtsFolded,
   onFold,
 }: {
@@ -1246,8 +1149,6 @@ function LogItem({
   thoughtsFolded: boolean;
   /** Collapse or Expand on this item's thought. */
   onFold: (fold: Fold) => void;
-  /** The agent window: a plan card can be edited and sent back. */
-  editable: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
@@ -1255,13 +1156,9 @@ function LogItem({
   onToggleReaction?: (msgId: string, emoji: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
-  /** The reply's follow-ups / heavy-skill confirmation. */
-  onAnswer: (id: string, answer: Answer) => void;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
   onConfirm: (item: Item, yes: boolean) => void;
-  /** Stop asking me on a permission card, while the setting is Ask me first. */
-  onStopAsking?: (id: string) => void;
   /** A findings pill: put the fix in the composer, unsent. */
   onFix: (text: string) => void;
   /** A panel button: the chat sends its action as the next turn. */
@@ -1340,20 +1237,11 @@ function LogItem({
       );
     case "media":
       return <ChatMediaCard item={item} />;
-    case "permission":
-      return (
-        <PermissionCard
-          item={item}
-          onAnswer={(a) => onAnswer(item.id, a)}
-          onStopAsking={onStopAsking && !item.asksEveryTime ? () => onStopAsking(item.id) : undefined}
-        />
-      );
     case "elicit":
       return (
         <ElicitCard
           key={item.id}
           item={item}
-          editable={editable}
           onAnswer={(action, value, field) => onAnswerCard(item, action, value, field)}
           onChipPick={onChipPick}
         />
@@ -1562,7 +1450,6 @@ export function Chat({
   remote = false,
   grokSignIn = false,
   embedded = false,
-  lead = false,
   side,
   left,
   snapshot,
@@ -1597,8 +1484,6 @@ export function Chat({
   /** The Code tab's agent window: it starts on a new session instead of the
    * last chat, has no dock, and names itself Agent. */
   embedded?: boolean;
-  /** The agent window's session has a lead: its plan card can be edited. */
-  lead?: boolean;
   /** Cards for the right column under the docked companion, on wide windows. */
   side?: ReactNode;
   /** Objectives beside chat (Settings → Appearance): the column on the
@@ -2675,41 +2560,6 @@ export function Chat({
     }
   }
 
-  async function answer(id: string, choice: Answer) {
-    const mark = (from: Answer | null, to: Answer | null) =>
-      setItems((now) =>
-        now.map((item) =>
-          item.kind === "permission" && item.id === id && item.answer === from
-            ? { ...item, answer: to }
-            : item,
-        ),
-      );
-    mark(null, choice);
-    try {
-      await answerPermission(conversationId, id, choice);
-    } catch (err) {
-      // It never reached the agent, which is still waiting: give the buttons back.
-      mark(choice, null);
-      setError(String(err));
-    }
-  }
-
-  /** Stop asking me: allow this step, and Ask me first becomes Only ask for
-   * risky things. Settings → Defaults is where it changes back. */
-  async function stopAsking(id: string) {
-    if (!settings || settings.approvals !== "ask") return;
-    void answer(id, "allow");
-    try {
-      // Read again first: a typed setting ask or the cabin may have changed
-      // the other settings since this chat loaded them.
-      const now = await getSettings();
-      setSettings(await saveSettings(now.closeToTray, now.workspace, "auto", now.desktopControl));
-      setAck(STOP_ASKING_DONE);
-    } catch (err) {
-      setError(String(err));
-    }
-  }
-
   async function answerCard(item: ElicitItem, action: ElicitAction, value: string, field?: string) {
     const mark = (from: ElicitAction | null, to: ElicitAction | null) =>
       setItems((now) =>
@@ -3275,7 +3125,6 @@ export function Chat({
   const last = items[items.length - 1];
   const waiting =
     !(last?.kind === "assistant" && last.streaming) &&
-    !(last?.kind === "permission" && last.answer === null) &&
     !(last?.kind === "elicit" && last.answer === null);
 
   useEffect(() => {
@@ -3457,11 +3306,8 @@ export function Chat({
                 onJumpReply={jumpToMessage}
                 onToggleReaction={remote ? undefined : handleToggleReaction}
                 nyxUrl={nyx?.url}
-                onAnswer={answer}
                 onAnswerCard={answerCard}
-                editable={embedded && lead}
                 onConfirm={settleConfirm}
-                onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
                 onFix={(text) => {
                   // A model wrote the fix's prompt: in the box, it isn't typed.
                   boxUntyped.current = [text];

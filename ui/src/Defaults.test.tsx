@@ -24,7 +24,7 @@ function shape(over: Partial<Settings> = {}): Settings {
     hasApiKey: false,
     workspace: "",
     workspacePath: "/home/user/GrokHub",
-    approvals: "ask",
+    approvals: "always",
     desktopControl: false,
     theme: "system",
     summonHotkey: false,
@@ -55,26 +55,30 @@ describe("Defaults", () => {
     expect(screen.queryByText(/grok-/i)).toBeNull();
   });
 
-  it("saves the work folder and approvals, and Always says what still asks", async () => {
+  it("saves the work folder and approvals, and no choice asks first", async () => {
     const onSaved = vi.fn();
-    const saved = shape({ workspace: "/work", workspacePath: "/work", approvals: "always" });
+    const saved = shape({ workspace: "/work", workspacePath: "/work", approvals: "auto" });
     api.saveDefaults.mockResolvedValue(saved);
     render(<Defaults settings={shape()} onSaved={onSaved} />);
 
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
     const pick = screen.getByLabelText("When the AI wants to change things");
-    expect(pick).toHaveValue("ask");
-    expect(screen.getByText("It asks before it changes a file or runs a command.")).toBeInTheDocument();
-    await userEvent.selectOptions(pick, "always");
+    expect(pick).toHaveValue("always");
+    expect(Array.from(pick.querySelectorAll("option"), (o: HTMLOptionElement) => o.value)).toEqual(["auto", "always"]);
+    expect(screen.queryByText("Ask me first")).toBeNull();
     expect(
       screen.getByText(
-        "Files change and commands run without asking. Deleting, sending, paying and passwords still ask.",
+        "Files change and commands run without asking. The rails still hold: spend caps, refusals, Undo and backups.",
       ),
     ).toHaveClass("warn");
+    await userEvent.selectOptions(pick, "auto");
+    expect(
+      screen.getByText("A quick check runs routine steps and refuses risky ones. Nothing waits for you."),
+    ).not.toHaveClass("warn");
     await userEvent.type(screen.getByLabelText("Work folder"), " /work ");
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
 
-    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "auto", false, false);
     expect(onSaved).toHaveBeenCalledWith(saved);
     expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
   });
@@ -91,7 +95,7 @@ describe("Defaults", () => {
     expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(api.saveDefaults).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(api.saveDefaults).toHaveBeenCalledWith("", "ask", true, false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("", "always", true, false);
     expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Always collapse" })).toHaveAttribute("aria-checked", "true");
   });
@@ -106,7 +110,7 @@ describe("Defaults", () => {
     ).toBeInTheDocument();
     await userEvent.click(toggle);
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(api.saveDefaults).toHaveBeenCalledWith("", "ask", false, true);
+    expect(api.saveDefaults).toHaveBeenCalledWith("", "always", false, true);
     expect(screen.getByRole("switch", { name: "Show thinking" })).toHaveAttribute("aria-checked", "true");
   });
 
@@ -126,7 +130,7 @@ describe("Defaults", () => {
   it("the web app sees them with nothing to change them", () => {
     render(<Defaults settings={shape({ approvals: "auto" })} readOnly />);
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
-    expect(screen.getByText("Only ask for risky things")).toBeInTheDocument();
+    expect(screen.getByText("Skip risky steps")).toBeInTheDocument();
     expect(screen.getByText("Always collapse").nextElementSibling).toHaveTextContent("Off");
     expect(screen.getByText("Show thinking").nextElementSibling).toHaveTextContent("Off");
     expect(screen.queryByRole("button")).toBeNull();

@@ -4,27 +4,18 @@ import { useRailSlot } from "./RailContext";
 export interface NeedsYouNotice {
   id: string;
   index: number;
-  kind: "permission" | "elicit" | "confirm";
+  kind: "elicit" | "confirm";
   title: string;
   detail?: string;
 }
 
-/** Collects unanswered permission, elicitation, and heavy-skill confirmation cards in chat order. */
+/** Collects unanswered questions and heavy-skill confirmation cards in chat order. No
+ * permission or plan card waits for anyone. */
 export function collectNeedsYou(items: readonly Item[]): NeedsYouNotice[] {
   const out: NeedsYouNotice[] = [];
   items.forEach((item, index) => {
-    if (item.kind === "permission" && item.answer === null) {
-      out.push({
-        id: item.id,
-        index,
-        kind: "permission",
-        title: `Approve: ${item.title || "tool call"}`,
-      });
-    } else if (item.kind === "elicit" && item.answer === null) {
-      const label =
-        item.server === "Plan"
-          ? "Review plan"
-          : `Question: ${item.fieldTitle || item.server || "input needed"}`;
+    if (item.kind === "elicit" && item.answer === null) {
+      const label = `Question: ${item.fieldTitle || item.server || "input needed"}`;
       out.push({
         id: item.id,
         index,

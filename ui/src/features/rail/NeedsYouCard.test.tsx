@@ -7,27 +7,24 @@ import { NeedsYouCard, collectNeedsYou } from "./NeedsYouCard";
 
 const ITEMS: Item[] = [
   { kind: "user", text: "Run check" },
+  { kind: "assistant", text: "Checking the driver service.", streaming: false },
   {
-    kind: "permission",
-    id: "perm-1",
-    title: "Run PowerShell",
-    action: "Get-Service",
-    reason: "Inspect driver service",
-    answer: null,
-  },
-  {
-    kind: "permission",
-    id: "perm-answered",
-    title: "Read file",
-    action: "cat notes.txt",
-    reason: "",
-    answer: "allow",
+    kind: "elicit",
+    id: "el-answered",
+    server: "Question",
+    message: "Which service?",
+    mode: "form",
+    url: "",
+    fieldName: "answer",
+    fieldTitle: "Your answer",
+    secret: false,
+    answer: "accept",
   },
   {
     kind: "elicit",
     id: "el-1",
-    server: "Plan",
-    message: "Approve deployment plan?",
+    server: "Question",
+    message: "Run PowerShell on which deployment?",
     mode: "form",
     url: "",
     fieldName: null,
@@ -38,11 +35,10 @@ const ITEMS: Item[] = [
 ];
 
 describe("NeedsYouCard", () => {
-  it("extracts only unanswered permission, elicit, and confirmation items", () => {
+  it("extracts only unanswered questions and confirmations, never an approval", () => {
     const notices = collectNeedsYou(ITEMS);
     expect(notices.map((n) => [n.id, n.index, n.kind, n.title])).toEqual([
-      ["perm-1", 1, "permission", "Approve: Run PowerShell"],
-      ["el-1", 3, "elicit", "Review plan"],
+      ["el-1", 3, "elicit", "Question: Deployment plan"],
     ]);
   });
 
@@ -57,8 +53,8 @@ describe("NeedsYouCard", () => {
 
     const card = screen.getByRole("region", { name: "Needs you" });
     expect(card).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /Run PowerShell/ }));
-    expect(onJump).toHaveBeenCalledWith(1);
+    fireEvent.click(screen.getByRole("button", { name: /Deployment plan/ }));
+    expect(onJump).toHaveBeenCalledWith(3);
   });
 
   it("does not mount when nothing needs attention", () => {
