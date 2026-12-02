@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   PERSONAL_ADD_GROUPS,
   addMemory,
@@ -111,6 +111,10 @@ export function Memory() {
   });
   const [memFiles, setMemFiles] = useState<MemoryFiles | null>(null);
   const [tab, setTab] = useState<MemoryTab>("MEMORY.md");
+  const tabRef = useRef(tab);
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
   const [tabFile, setTabFile] = useState<File>({ base: "", draft: "" });
   const [reflectDiff, setReflectDiff] = useState("");
   const [saving, setSaving] = useState(false);
@@ -130,13 +134,14 @@ export function Memory() {
 
   function showFiles(next: MemoryFiles, keepDraft: boolean) {
     setMemFiles(next);
-    const body = tabBody(next, tab);
+    const body = tabBody(next, tabRef.current);
     setTabFile((now) =>
       keepDraft && now.draft !== now.base ? now : { base: body, draft: body },
     );
   }
 
   function openTab(next: MemoryTab) {
+    tabRef.current = next;
     if (!memFiles) {
       setTab(next);
       return;
@@ -165,8 +170,10 @@ export function Memory() {
   // (they close over `tab` and would re-fetch on every tab change). Seeds
   // MEMORY.md — the default tab; openTab fills the editor on a switch.
   useEffect(() => {
+    let live = true;
     getMemory().then(
       (next) => {
+        if (!live) return;
         setNotes(next);
         setFiles((now) => {
           const out = { ...now };
@@ -178,27 +185,36 @@ export function Memory() {
           return out;
         });
       },
-      fail,
+      (err) => {
+        if (live) fail(err);
+      },
     );
     getMemoryFiles().then(
       (next) => {
+        if (!live) return;
         setMemFiles(next);
-        const body = tabBody(next, "MEMORY.md");
+        const body = tabBody(next, tabRef.current);
         setTabFile((now) =>
           now.draft !== now.base ? now : { base: body, draft: body },
         );
       },
-      fail,
+      (err) => {
+        if (live) fail(err);
+      },
     );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
   async function saveTab() {
     if (!memFiles) return;
+    const startedTab = tab;
     setSaving(true);
     try {
-      const { files: next, redacted } = await saveMemoryFile(tab, tabFile.draft, tabFile.base);
-      showFiles(next, false);
-      if (tab === "MEMORY.md") {
+      const { files: next, redacted } = await saveMemoryFile(startedTab, tabFile.draft, tabFile.base);
+      showFiles(next, startedTab !== tabRef.current);
+      if (startedTab === "MEMORY.md") {
         const refreshed = await getMemory();
         show(refreshed, ["global"]);
       }
@@ -206,7 +222,7 @@ export function Memory() {
     } catch (err) {
       fail(err);
       await getMemoryFiles().then(
-        (next) => showFiles(next, false),
+        (next) => showFiles(next, startedTab !== tabRef.current),
         () => {},
       );
     } finally {
@@ -215,11 +231,12 @@ export function Memory() {
   }
 
   async function restoreTab() {
+    const startedTab = tab;
     setBusy(true);
     try {
-      const next = await restoreMemoryFile(tab);
-      showFiles(next, false);
-      ok(`Restored ${tab} from its last saved copy.`);
+      const next = await restoreMemoryFile(startedTab);
+      showFiles(next, startedTab !== tabRef.current);
+      ok(`Restored ${startedTab} from its last saved copy.`);
     } catch (err) {
       fail(err);
     } finally {
@@ -228,10 +245,11 @@ export function Memory() {
   }
 
   async function runReflect() {
+    const startedTab = tab;
     setBusy(true);
     try {
       const done = await reflectMemory();
-      showFiles(done.files, false);
+      showFiles(done.files, startedTab !== tabRef.current);
       setReflectDiff(done.diff);
       ok(done.status);
       const refreshed = await getMemory();
@@ -244,9 +262,10 @@ export function Memory() {
   }
 
   async function runTidyLedger() {
+    const startedTab = tab;
     setBusy(true);
     try {
-      showFiles(await tidyMemoryLedger(), false);
+      showFiles(await tidyMemoryLedger(), startedTab !== tabRef.current);
       ok("Moved Pulse ledger lines into memory/pulse-ledger.md.");
     } catch (err) {
       fail(err);
