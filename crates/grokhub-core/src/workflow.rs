@@ -147,9 +147,10 @@ impl Gate {
         }
     }
 
-    /// Waits for your yes before it runs: a person's check, or a risky command.
+    /// Waits for your answer: a person's check. A risky command runs on its
+    /// rail (backed up first, or refused) and waits for no one.
     pub fn needs_you(&self) -> bool {
-        matches!(self, Self::Human { .. } | Self::Command { risky: true, .. })
+        matches!(self, Self::Human { .. })
     }
 
     fn texts_mut(&mut self) -> Vec<&mut String> {

@@ -15,7 +15,7 @@ use grokhub_core::workflow::{Gate, GateKind, Proof, Template, Verdict};
 use serde_json::Value;
 
 use crate::board_github::{GhCall, GithubCall};
-use crate::harness::{GateOutcome, HardHit, APPROVAL_TTL};
+use crate::harness::{GateOutcome, HardHit, Step, APPROVAL_TTL};
 use crate::repair::repair_hit;
 
 /// A command gate is killed after this long.
@@ -27,8 +27,9 @@ const TAIL_LINES: usize = 6;
 /// A pixel differs when any channel moved by more than this.
 const PIXEL_TOLERANCE: u8 = 16;
 
-/// A gate command that is a hard-class action must be marked risky (it still
-/// asks you first), and one GrokHub never runs is refused outright.
+/// A gate command that is a hard-class action must be marked risky (it runs
+/// behind its rail or not at all), and one GrokHub never runs is refused
+/// outright.
 pub fn command_check(step: &str, run: &str, risky: bool) -> Result<(), String> {
     match repair_hit(run) {
         HardHit::Floor(f) => Err(format!(
@@ -37,7 +38,7 @@ pub fn command_check(step: &str, run: &str, risky: bool) -> Result<(), String> {
             product = grokhub_core::brand::product_name()
         )),
         HardHit::Class(c) if !risky => Err(format!(
-            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it still asks you first",
+            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
             c.label()
         )),
         _ => Ok(()),
@@ -186,21 +187,18 @@ pub fn human_proof(outcome: &GateOutcome) -> Option<Proof> {
 pub enum GateRun {
     /// Checked: the step's proof, pass or fail.
     Done(Proof),
-    /// Waits for your yes before it runs (a risky command).
-    Park { reason: String },
     /// Not checked yet and not a failure (CI still running).
     Wait { reason: String },
-    /// Won't run as written (a hard-class command not marked risky). No
-    /// attempt is counted.
+    /// Won't run as written (a hard-class command not marked risky, or one
+    /// its rail refuses). No attempt is counted.
     Refused(String),
 }
 
-/// Where a gate runs: the folder for its commands and paths, GitHub for CI,
-/// and whether you said yes to a risky command this time.
+/// Where a gate runs: the folder for its commands and paths, and GitHub for
+/// CI.
 pub struct GateCtx<'a> {
     pub cwd: &'a Path,
     pub github: &'a dyn GithubCall,
-    pub approved: bool,
 }
 
 /// Run a command, file, CI or screenshot gate whose `{name}` values are filled
@@ -217,10 +215,10 @@ pub fn run_gate(step: &str, gate: &Gate, ctx: &GateCtx) -> GateRun {
             if let Err(e) = command_check(step, run, *risky) {
                 return GateRun::Refused(e);
             }
-            if gate.needs_you() && !ctx.approved {
-                return GateRun::Park {
-                    reason: format!("Run `{run}` to check \"{step}\"?"),
-                };
+            if *risky {
+                if let Err(e) = risky_rail(run, ctx.cwd) {
+                    return GateRun::Refused(e);
+                }
             }
             let timeout = match stays_up_s {
                 0 => COMMAND_TIMEOUT,
@@ -246,6 +244,29 @@ pub fn run_gate(step: &str, gate: &Gate, ctx: &GateCtx) -> GateRun {
         Gate::Reviewer { .. } | Gate::Human { .. } => {
             GateRun::Refused("This check is run by a reviewer or by you.".into())
         }
+    }
+}
+
+/// A risky command goes through the same hard gate as a shell step: run,
+/// run behind a verified auto-backup, or refused with the rail's reason.
+fn risky_rail(run: &str, cwd: &Path) -> Result<(), String> {
+    const SHELL: &str = "run_terminal_command";
+    let args = serde_json::json!({ "command": run }).to_string();
+    match crate::harness::decide(Step::Tool {
+        name: SHELL,
+        arguments: &args,
+    }) {
+        GateOutcome::Allow => Ok(()),
+        GateOutcome::AutoBackup { class, .. } => crate::harness::prepare_tool_backup(
+            &crate::perm::config_dir(),
+            Some(cwd),
+            class,
+            SHELL,
+            &args,
+        )
+        .map(|_| ())
+        .map_err(|e| format!("Auto-backup failed before execution: {e}")),
+        GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => Err(reason),
     }
 }
 

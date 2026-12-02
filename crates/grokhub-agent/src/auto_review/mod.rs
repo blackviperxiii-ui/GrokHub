@@ -274,10 +274,7 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     ) {
         return false;
     }
-    // A tool its MCP server marks destructive keeps its card for the user.
-    if hard_shell(input.name, input.arguments)
-        || crate::mcp::is_destructive_call(input.name, input.arguments)
-    {
+    if hard_shell(input.name, input.arguments) {
         return false;
     }
     !input.policy.is_some_and(|policy| {

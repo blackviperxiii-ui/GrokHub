@@ -786,7 +786,7 @@ mod tests {
         };
         assert_eq!(
             propose(&root, &t, 7).unwrap_err(),
-            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it still asks you first"
+            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
         );
         let guards: Vec<_> = read_spans(&root, SELF_REVIEW_SESSION)
             .unwrap()

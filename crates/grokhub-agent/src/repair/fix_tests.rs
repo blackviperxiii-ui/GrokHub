@@ -796,7 +796,7 @@ fn my_wifi_doesnt_work_reaches_a_plain_proposal() {
 
 #[test]
 fn the_live_checklist_shows_each_step_as_it_runs() {
-    use StepMark::{Done, Failed, NeedsOk, Pending, Running, Skipped};
+    use StepMark::{Done, Failed, Pending, Running, Skipped};
     let marks = |run: &ApplyRun| -> Vec<(String, StepMark)> {
         run.checklist()
             .into_iter()
@@ -841,7 +841,8 @@ fn the_live_checklist_shows_each_step_as_it_runs() {
         ]
     );
 
-    // A hard step never waits on a card: it shows Running, not NeedsOk.
+    // A hard step never waits on a card: it runs, and every other step is
+    // still Pending.
     let dir = test_dir("fix-checklist-hard");
     let disk = finding(
         ProbeId::DiskUsage,
@@ -858,7 +859,7 @@ fn the_live_checklist_shows_each_step_as_it_runs() {
     assert!(matches!(run.next_action(), Action::Gb { .. }));
     let first = "Delete old copies of app installers kept after updates.";
     assert_eq!(marks(&run)[0], line(first, Running));
-    assert!(marks(&run).iter().all(|(_, m)| *m != NeedsOk));
+    assert!(marks(&run)[1..].iter().all(|(_, m)| *m == Pending));
     assert!(!run.step_finished(STEP_FAILED));
     assert_eq!(run.next_action(), Action::Done);
     assert_eq!(marks(&run)[0], line(first, Failed));

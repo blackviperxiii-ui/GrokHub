@@ -273,8 +273,8 @@ fn review(
 type Review<'a> = &'a dyn Fn(&Job, &str, &str) -> Result<Ran, String>;
 
 /// Run card `id`'s current check, commands and paths in `workspace`. `answer`
-/// is your yes or no to a person's check, or your yes to a risky command;
-/// with none, those park.
+/// is your yes or no to a person's check; with none, it parks. A risky
+/// command runs on its rail and waits for no one.
 fn run_check(
     config_dir: &Path,
     workspace: &Path,
@@ -300,11 +300,9 @@ fn run_check(
             let ctx = GateCtx {
                 cwd: workspace,
                 github: &LiveGithub,
-                approved: answer == Some(true),
             };
             match wg::run_gate(&j.name, gate, &ctx) {
                 GateRun::Done(p) => Ran::Proof(p),
-                GateRun::Park { reason } => Ran::Park(reason),
                 GateRun::Wait { reason } => Ran::Wait(reason),
                 GateRun::Refused(e) => return Err(e),
             }

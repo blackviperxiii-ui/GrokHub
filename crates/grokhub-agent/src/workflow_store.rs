@@ -2,8 +2,8 @@
 //! `grokhub_core::workflow::BUILTIN`; the user's live in `{config}/workflows/`
 //! as `<id>.toml`, and one with a shipped id replaces it, like playbooks.
 //! Every one passes the shape check and the hard-class lock: a hard-class
-//! command must be marked risky, and a risky one asks you first every time,
-//! whatever a shared file says.
+//! command must be marked risky, and a risky one runs behind its rail (backed
+//! up first, or refused) every time, whatever a shared file says.
 
 use std::path::{Path, PathBuf};
 
@@ -226,7 +226,7 @@ mod tests {
     fn a_hard_class_command_not_marked_risky_is_refused_on_import() {
         let to = test_dir("wf-store-hard");
         let file = text(&cleanup("rm -rf ~/Downloads/old", false));
-        let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it still asks you first";
+        let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all";
         assert_eq!(preview(&file).unwrap_err(), refused);
         assert_eq!(import(&to, &file, true).unwrap_err(), refused);
         assert!(!dir(&to).join("tidy-downloads.toml").exists());

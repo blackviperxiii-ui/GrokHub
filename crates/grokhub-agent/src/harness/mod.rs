@@ -106,8 +106,7 @@ pub use audit::{
 };
 pub use backend::{
     computer_tool_names, desk_access, desk_action, desk_args, desk_decide, desk_span,
-    grok_build_click, park_desk_call, ClickOutcome, ClickRequest, ComputerUseBackend, DeskCall,
-    CU_TRACE,
+    grok_build_click, ClickOutcome, ClickRequest, ComputerUseBackend, DeskCall, CU_TRACE,
 };
 pub use backup::{
     backup_strategy, backup_strategy_for, backups_root, execute_file_snapshot_delete,

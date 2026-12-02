@@ -64,7 +64,7 @@ pub fn lock_check(p: &Playbook) -> Result<(), String> {
             }
             HardHit::Class(c) if step.tier_in(phase) != Tier::Risky => {
                 return Err(format!(
-                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it still asks you first",
+                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
                     step.name,
                     c.label()
                 ));
@@ -308,7 +308,7 @@ mod tests {
         );
         assert_eq!(
             parse(&with_step("safe", "rm -rf ~/Downloads/old")).unwrap_err(),
-            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it still asks you first"
+            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
         );
         // Risky is allowed: it still asks.
         assert_eq!(
@@ -971,7 +971,7 @@ mod tests {
         let safe_clean = linux.replacen("name = \"Re-check with the same probe\"", "name = \"Re-check with the same probe\"\n\n[[phase.step]]\nname = \"Free space\"\nrun = \"sudo paccache -rk1\"", 1);
         assert_eq!(
             parse(&safe_clean).unwrap_err(),
-            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it still asks you first"
+            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
         );
         let mkfs = linux.replacen(
             "run = \"sudo pacman -Syu --noconfirm\"",

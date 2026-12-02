@@ -1630,7 +1630,6 @@ async fn chat_turn(
                 );
             })
         });
-        let resume_to = app.clone();
         let board_dir = config_dir.clone();
         let stop = session.prompt_typed(
             &text,
@@ -1660,14 +1659,6 @@ async fn chat_turn(
         halt_watch.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(watcher) = watcher {
             let _ = watcher.join();
-        }
-        // An Allow that landed after the session's last look at its cards:
-        // the page sends the resume, so the step runs now and not with
-        // whatever message comes next.
-        if let Some(open) = session.episode().filter(|_| session.take_resume_owed()) {
-            let panel =
-                episode::resume_panel(&config_dir, &conversation_id, &open, session.frame());
-            let _ = resume_to.emit(episode::EPISODE_EVENT, &panel);
         }
         if stop
             .as_deref()
@@ -2125,44 +2116,16 @@ fn episode_armed(state: State<'_, ShellState>, conversation_id: String) -> bool 
         .is_some_and(|s| s.episode_armed() || s.episode().is_some())
 }
 
-/// OK or Deny on a card the episode parked. True when the window should
-/// send the resume ([`agent::RESUME_TEXT`]) now: an Allow with no reply
-/// running, which no loop would pick up until the next message. The page is
-/// told where the episode stands (the watcher only runs with a prompt).
+/// What OK or Deny on an episode card answers now: no desktop step waits on
+/// an OK, so there is no card to answer. Kept until the page stops calling it.
+pub(crate) const NO_EPISODE_CARD: &str =
+    "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused.";
+
+/// The page's OK or Deny on an episode card. No step parks one any more, so
+/// this always answers [`NO_EPISODE_CARD`].
 #[tauri::command]
-async fn episode_answer(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    park_id: String,
-    approve: bool,
-) -> Result<bool, String> {
-    let session = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conversation_id)
-        .cloned()
-        .ok_or_else(|| "That chat is closed.".to_string())?;
-    let config_dir = state.config_dir.clone();
-    off_main(move || {
-        let resume = session.answer_episode(&park_id, approve)?;
-        if let Some(open) = session.episode() {
-            let panel = episode::panel(
-                &config_dir,
-                &conversation_id,
-                &open.id,
-                open.started_ms,
-                grokhub_core::now_ms(),
-                session.frame(),
-                open.paused,
-                open.cua,
-            );
-            let _ = app.emit(episode::EPISODE_EVENT, &panel);
-        }
-        Ok(resume)
-    })
-    .await?
+async fn episode_answer() -> Result<bool, String> {
+    Err(NO_EPISODE_CARD.into())
 }
 
 /// Pause the open episode after the step it is on; the next message runs it

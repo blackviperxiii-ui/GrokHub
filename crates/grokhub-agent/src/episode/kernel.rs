@@ -1,10 +1,9 @@
 //! The episode kernel loop: observe → propose tool → gate → execute (or
-//! park) → observe → claim. Each step the worker starts fresh from the
+//! refuse) → observe → claim. Each step the worker starts fresh from the
 //! episode view; nothing grows a transcript.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -16,15 +15,15 @@ use super::verify::{
 };
 use super::view::{zoom_schema, EpisodeView, Folder, ZOOM_TOOL};
 use super::{
-    Episode, EpisodeEnd, OpenPark, StepOutput, StepShape, FANOUT_CAP, GOAL_CAP, OUTPUT_PROMPT_CAP,
+    Episode, EpisodeEnd, StepOutput, StepShape, FANOUT_CAP, GOAL_CAP, OUTPUT_PROMPT_CAP,
     REPLAN_END, REPLAN_NOTE, STALL_REPLAN, STEP_UP_STEPS,
 };
 use crate::client::{ContentPart, FunctionCall, InputItem, ModelClient, Usage};
 use crate::gate::{self, Decision, Gate, PermAnswer, PermitWait, Waited};
 use crate::harness::{
     self, action_loop, append_span, desk_args, done_without_criteria, hard_class, ladder_span,
-    post_park, AccessMode, Finding, GateOutcome, LadderStep, Origin, ParkRequest, Rung, Span, Step,
-    APPROVAL_TTL, RECOVERY_TOOL, VERIFY_TOOL,
+    AccessMode, Finding, GateOutcome, LadderStep, Origin, Rung, Span, Step, RECOVERY_TOOL,
+    VERIFY_TOOL,
 };
 use crate::route::{
     call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE,
@@ -32,7 +31,7 @@ use crate::route::{
 use crate::run::{HaltCheck, LoopEvent, SteerQueue};
 use crate::tools::{self, DesktopOps, ToolCtx, ToolOutput};
 use crate::CancelToken;
-use grokhub_core::desktop_mcp::{CAPTURE_FAILED_HEAD, HALT_MSG, LOCK_MSG};
+use grokhub_core::desktop_mcp::CAPTURE_FAILED_HEAD;
 
 /// What every worker step is told, after the cabin's own system prompt.
 /// Fixed text, so the prompt prefix stays cacheable.
@@ -51,11 +50,6 @@ pub const CHECKER_ERROR: &str = "checker_error";
 pub const DEAD_WORKER: &str = "worker returned nothing";
 /// A read past [`FANOUT_CAP`] in one fan-out.
 pub const FANOUT_CAPPED: &str = "not run: one fan-out runs at most 20 reads";
-/// Ends the step result of a park past the approval TTL: not run, and its
-/// card still waits (a host reads it to tell this from a card that settled).
-pub const STILL_WAITING: &str = "waiting on your card";
-/// Opens the reply when the worker has nothing left but a parked step.
-pub const WAITING_ON_YOU: &str = "Waiting on you: ";
 /// Tools only the chat run loop can serve.
 const LOOP_ONLY: &[&str] = &[
     "spawn_subagent",
@@ -68,41 +62,6 @@ const LOOP_ONLY: &[&str] = &[
 /// lead, and only its card says whose work goes where.
 const MERGE_NOT_HERE: &str =
     "a desktop task can't ask for a merge: helper work is merged from the chat's Tasks panel";
-
-/// Where hard steps wait for the user. The cabin answers them on its card.
-pub trait Parks {
-    fn post(&self, req: &ParkRequest) -> bool;
-    fn answer(&self, id: &str) -> Option<bool>;
-    /// How long ago the card got its answer, read before [`Self::answer`]
-    /// takes it. `None` when there is no answer or the store can't tell.
-    fn answer_age(&self, _id: &str) -> Option<Duration> {
-        None
-    }
-    fn withdraw(&self, id: &str);
-}
-
-/// Park files under `{config_dir}/harness/park`, the same handoff path A uses.
-pub struct FileParks<'a>(pub &'a Path);
-
-impl Parks for FileParks<'_> {
-    fn post(&self, req: &ParkRequest) -> bool {
-        post_park(self.0, req).is_ok()
-    }
-
-    fn answer(&self, id: &str) -> Option<bool> {
-        harness::take_answer(self.0, id)
-    }
-
-    fn answer_age(&self, id: &str) -> Option<Duration> {
-        let answer = harness::park_dir(self.0).join(format!("{id}.answer"));
-        let written = std::fs::metadata(answer).ok()?.modified().ok()?;
-        written.elapsed().ok()
-    }
-
-    fn withdraw(&self, id: &str) {
-        harness::clear_park(self.0, id);
-    }
-}
 
 pub struct KernelIn<'a> {
     pub client: &'a dyn ModelClient,
@@ -118,12 +77,11 @@ pub struct KernelIn<'a> {
     pub gate: Gate,
     pub access: AccessMode,
     pub desktop: &'a dyn DesktopOps,
-    pub parks: &'a dyn Parks,
     pub permits: &'a dyn PermitWait,
     pub halt: &'a dyn HaltCheck,
     pub cancel: &'a CancelToken,
     /// Pause: set by the host, spent by the loop. The turn returns before
-    /// its next step with the episode, its goal and its cards kept.
+    /// its next step with the episode and its goal kept.
     pub pause: &'a AtomicBool,
     pub steer: &'a SteerQueue,
     /// Wall clock in ms (a test clock in tests).
@@ -137,10 +95,10 @@ pub struct KernelIn<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EpisodeStop {
     Ended(EpisodeEnd),
-    /// The 1a ladder paused: a hard-class step or a failed screenshot.
+    /// The 1a ladder paused: a failed screenshot.
     LadderPause(LadderStep),
-    /// The worker answered without tools and without claiming done. The
-    /// episode stays open for the user's next message.
+    /// The worker answered without tools and without claiming done, or a
+    /// Pause landed. The episode stays open for the user's next message.
     Waiting,
     Error(String),
 }
@@ -185,7 +143,6 @@ pub fn step_span(
     s.driver = "native".into();
     s.ui_changed = shape.ui_changed;
     s.goal_step = shape.goal_step.clone();
-    s.hard_approved = shape.decision == "approve";
     s.tokens = tokens;
     s.in_episode(&ep.id)
 }
@@ -238,12 +195,13 @@ struct Run<'a, 'b> {
     /// same steps is already handled.
     looped: bool,
     /// The next held output opens a new slot ([`Self::hold`]): set at the
-    /// start of a batch and of a park settle.
+    /// start of a batch.
     new_pass: bool,
 }
 
 /// Drive one turn of an episode. It returns when the episode ends, the
-/// ladder pauses, the worker waits on the user, or it errors. No step count
+/// ladder pauses, the worker answers without a done claim, a Pause lands,
+/// or it errors. No step count
 /// or wall time stops it; [`REPLAN_END`] re-plans in a row with no progress
 /// do. Call again with the same `ep` and `view` for the next turn.
 pub fn run_episode(
@@ -276,20 +234,19 @@ pub fn run_episode(
     }
     loop {
         if k.halt.halted() {
-            run.end_with_parks_denied(EpisodeEnd::Halt, "halt — fail-closed Deny");
+            run.end(EpisodeEnd::Halt);
             return run.out(EpisodeStop::Ended(EpisodeEnd::Halt), String::new());
         }
         if k.cancel.is_cancelled() {
-            run.end_with_parks_denied(EpisodeEnd::Stop, "stopped — fail-closed Deny");
+            run.end(EpisodeEnd::Stop);
             return run.out(EpisodeStop::Ended(EpisodeEnd::Stop), String::new());
         }
-        // Pause is not Stop: nothing ends and no card is denied. The turn
-        // returns here and the next message goes on with the same goal. A
-        // Stop pressed after the Pause wins (the check above).
+        // Pause is not Stop: nothing ends. The turn returns here and the
+        // next message goes on with the same goal. A Stop pressed after the
+        // Pause wins (the check above).
         if k.pause.swap(false, Ordering::SeqCst) {
             return run.out(EpisodeStop::Waiting, String::new());
         }
-        run.settle_parks(on_event);
         for note in k.steer.drain() {
             run.ep.steer(&note, k.held);
         }
@@ -302,8 +259,7 @@ pub fn run_episode(
         }
         let turn = match run.ask_worker() {
             Ok(turn) => turn,
-            // Stop or Halt mid-call: the top of the loop ends the episode
-            // and denies its parks.
+            // Stop or Halt mid-call: the top of the loop ends the episode.
             Err(_) if k.halt.halted() || k.cancel.is_cancelled() => continue,
             Err(err) => return run.out(EpisodeStop::Error(err), String::new()),
         };
@@ -336,12 +292,6 @@ pub fn run_episode(
             continue;
         }
         if turn.calls.is_empty() {
-            // The card was on screen while the worker wrote this: an answer
-            // given meanwhile is acted on now, and the worker goes on from
-            // there, instead of the turn ending on a step already answered.
-            if run.settle_late(on_event) {
-                continue;
-            }
             match run.claim(&turn.text) {
                 Some(stop) => {
                     let reply = run.end_note.take().unwrap_or(turn.text);
@@ -391,23 +341,8 @@ impl Run<'_, '_> {
 
     /// Record a step: its span, its view line, and the fold calls it caused.
     fn record(&mut self, shape: &StepShape, args_redacted: &str, class: &str, view_id: &str) {
-        self.record_as(self.ep.steps, shape, args_redacted, class, view_id);
-    }
-
-    /// [`Self::record`] with the step number the span names. A parked step
-    /// that settles later keeps the number it parked under, which its card
-    /// is named after, so a host can tell which waiting step a span settles.
-    fn record_as(
-        &mut self,
-        step: u32,
-        shape: &StepShape,
-        args_redacted: &str,
-        class: &str,
-        view_id: &str,
-    ) {
         let tokens = self.tokens.take();
-        let mut span = step_span(self.ep, shape, args_redacted, class, tokens);
-        span.claim = format!("episode step {step}");
+        let span = step_span(self.ep, shape, args_redacted, class, tokens);
         let raw = serde_json::to_string(&span).unwrap_or_default();
         self.write(span);
         let line = shape.line(self.ep.steps);
@@ -435,23 +370,17 @@ impl Run<'_, '_> {
         let failed = shape.decision == "deny" || shape.result.starts_with("failed");
         // Looking (a screenshot, look_at_screen, zoom) changes nothing: it
         // neither counts toward a stall nor clears the re-plan count.
-        let stalled = !observes_only(&shape.tool)
-            && self
-                .ep
-                .note_progress(&shape.decision, shape.ui_changed, failed);
-        let looped = (shape.decision != "park")
-            .then(|| {
-                let outcome = match (failed, shape.ui_changed) {
-                    (true, _) => Outcome::Failed,
-                    (false, Some(false)) => Outcome::Still,
-                    _ => Outcome::Moved,
-                };
-                loops::note_call(
-                    &mut self.ep.ring,
-                    LoopEntry::new(&shape.tool, args_redacted, outcome, &shape.result),
-                )
-            })
-            .flatten();
+        let stalled =
+            !observes_only(&shape.tool) && self.ep.note_progress(shape.ui_changed, failed);
+        let outcome = match (failed, shape.ui_changed) {
+            (true, _) => Outcome::Failed,
+            (false, Some(false)) => Outcome::Still,
+            _ => Outcome::Moved,
+        };
+        let looped = loops::note_call(
+            &mut self.ep.ring,
+            LoopEntry::new(&shape.tool, args_redacted, outcome, &shape.result),
+        );
         if let Some(reason) = looped {
             self.ep.stall = 0;
             self.looped = true;
@@ -495,8 +424,7 @@ impl Run<'_, '_> {
     }
 
     /// [`REPLAN_END`] re-plans in a row moved nothing: end with a note that
-    /// names the goal and the last reason. An open card is withdrawn and
-    /// denied (fail-closed), as on Stop.
+    /// names the goal and the last reason.
     fn end_stuck(&mut self, on_event: &mut dyn FnMut(LoopEvent)) -> EpisodeOut {
         let goal: String = self.ep.goal.chars().take(GOAL_CAP).collect();
         let why = self
@@ -508,10 +436,7 @@ impl Run<'_, '_> {
         let note = format!(
             "Couldn't finish: {goal} — stopped after {REPLAN_END} re-plans without progress ({why})"
         );
-        self.end_with_parks_denied(
-            EpisodeEnd::Unconfirmed,
-            "ended: no progress — fail-closed Deny",
-        );
+        self.end(EpisodeEnd::Unconfirmed);
         on_event(LoopEvent::Text(note.clone()));
         self.out(EpisodeStop::Ended(EpisodeEnd::Unconfirmed), note)
     }
@@ -553,9 +478,6 @@ impl Run<'_, '_> {
                 "{product}'s check: {note}\n",
                 product = grokhub_core::brand::product_name()
             ));
-        }
-        for park in self.ep.parks.iter().filter(|p| p.waiting) {
-            now.push_str(&waiting_line(park));
         }
         // The latest pass's outputs (head and tail), after the view: the view
         // line keeps only STEP_RESULT_CAP, and this tail is never cached.
@@ -636,20 +558,13 @@ impl Run<'_, '_> {
     }
 
     /// No tools: a claim. `GOAL_COMPLETE` goes to VerifyGate; anything else
-    /// waits on the user. `None` means the worker goes on: a reject re-plans
+    /// ends the turn for the user's next message. `None` means the worker goes on: a reject re-plans
     /// with the checker's reason (through the ladder when a detector matches)
     /// and never waits. The same reject on an unchanged screen
     /// [`super::SAME_REJECT_END`] times ends the episode with a named note.
     fn claim(&mut self, text: &str) -> Option<EpisodeStop> {
         let mut reply = Span::reply(&self.ep.chat_id, text, self.k.held);
         reply.tokens = self.tokens.take();
-        if !self.ep.parks.is_empty() {
-            // A parked step is part of the goal: no check yet. The episode
-            // waits (it doesn't end) and the reply names what it waits on.
-            self.write(reply);
-            self.end_note = Some(parked_reply(text, &self.ep.parks));
-            return Some(EpisodeStop::Waiting);
-        }
         if !grokhub_core::verify::has_goal_complete(text) {
             self.write(reply);
             return Some(EpisodeStop::Waiting);
@@ -856,150 +771,6 @@ impl Run<'_, '_> {
         self.write(span);
     }
 
-    /// Halt or Stop: every open park is denied with a span, then the episode ends.
-    fn end_with_parks_denied(&mut self, why: EpisodeEnd, reason: &str) {
-        for park in std::mem::take(&mut self.ep.parks) {
-            let _ = self.k.parks.answer(&park.id);
-            self.k.parks.withdraw(&park.id);
-            let span = Span::deny(
-                &self.ep.chat_id,
-                &park.tool,
-                &park.args_redacted,
-                reason,
-                park.class.as_str(),
-            );
-            let mut span = span.in_episode(&self.ep.id);
-            span.goal_step = park.goal_step.clone();
-            self.write(span);
-        }
-        self.end(why);
-    }
-
-    /// The worker stopped with steps still parked: settle the ones answered
-    /// while it was thinking. True when one settled, so the loop goes round
-    /// again. A Halt, Stop or Pause is left to the top of the loop.
-    fn settle_late(&mut self, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
-        if self.ep.parks.is_empty()
-            || self.k.halt.halted()
-            || self.k.cancel.is_cancelled()
-            || self.k.pause.load(Ordering::SeqCst)
-        {
-            return false;
-        }
-        let open = self.ep.parks.len();
-        self.settle_parks(on_event);
-        self.ep.parks.len() < open
-    }
-
-    /// Answered parks run once or are denied. One past the TTL is denied for
-    /// now (not run) and keeps waiting: a late Approve still runs it once.
-    /// An Approve nobody acted on for the TTL is refused: it was for a
-    /// screen long gone.
-    fn settle_parks(&mut self, on_event: &mut dyn FnMut(LoopEvent)) {
-        let now = self.now();
-        self.new_pass = true;
-        for mut park in std::mem::take(&mut self.ep.parks) {
-            let age = self.k.parks.answer_age(&park.id);
-            let answer = self.k.parks.answer(&park.id);
-            let expired = now.saturating_sub(park.parked_ms) >= APPROVAL_TTL.as_millis() as u64;
-            let deny = match answer {
-                Some(true) if age.is_some_and(|age| age >= APPROVAL_TTL) => Some(stale_ok()),
-                // The OK was for the screen as it was. A Halt or a lock
-                // screen since then refuses the step, as it would any other.
-                Some(true) => self.desk_stopped(&park.tool),
-                Some(false) => Some("denied".to_string()),
-                None => {
-                    if expired && !park.waiting {
-                        // Fail-closed for this step only: it is not run, the
-                        // card stays, and the rest of the goal goes on.
-                        park.waiting = true;
-                        let shape = StepShape {
-                            goal_step: park.goal_step.clone(),
-                            tool: park.tool.clone(),
-                            decision: "deny".into(),
-                            ui_changed: None,
-                            result: timed_out(&park),
-                        };
-                        self.record_as(
-                            park.step,
-                            &shape,
-                            &park.args_redacted,
-                            park.class.as_str(),
-                            &format!("s{}w", park.step),
-                        );
-                    }
-                    self.ep.parks.push(park);
-                    continue;
-                }
-            };
-            let id = format!("s{}r", park.step);
-            match deny {
-                Some(reason) => {
-                    let shape = StepShape {
-                        goal_step: park.goal_step.clone(),
-                        tool: park.tool.clone(),
-                        decision: "deny".into(),
-                        ui_changed: None,
-                        result: reason,
-                    };
-                    self.record_as(
-                        park.step,
-                        &shape,
-                        &park.args_redacted,
-                        park.class.as_str(),
-                        &id,
-                    );
-                }
-                None => {
-                    let call = FunctionCall {
-                        call_id: park.id.clone(),
-                        name: park.tool.clone(),
-                        arguments: park.args.clone(),
-                    };
-                    emit(on_event, &call, "in_progress", "", None);
-                    let (out, ui) = self.execute(&call);
-                    if out.failed {
-                        crate::route::ladder::note_tool_error();
-                    }
-                    emit_app(
-                        on_event,
-                        &call,
-                        if out.failed { "failed" } else { "completed" },
-                        &out.text,
-                        out.image_data_url.clone(),
-                        out.mcp_app.as_deref().cloned(),
-                    );
-                    self.hold(&id, &call.name, &out);
-                    let shape = StepShape {
-                        goal_step: park.goal_step.clone(),
-                        tool: park.tool.clone(),
-                        decision: "approve".into(),
-                        ui_changed: ui,
-                        result: result_text(&out, self.k.held),
-                    };
-                    self.record_as(
-                        park.step,
-                        &shape,
-                        &park.args_redacted,
-                        park.class.as_str(),
-                        &id,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Why a desktop step can't run right now: Halt (the driver's own read,
-    /// which outlives the turn that was halted) or the lock screen. The
-    /// words the gate refuses any other desktop step with.
-    fn desk_stopped(&self, tool: &str) -> Option<String> {
-        match tools::desk_flags(tool, &self.k.gate, Some(self.k.desktop))? {
-            gate::DeskFlags { halted: true, .. } => Some((*HALT_MSG).to_string()),
-            gate::DeskFlags { locked: true, .. } => Some(LOCK_MSG.to_string()),
-            _ => None,
-        }
-    }
-
     /// Run a desktop or read tool once (the gate already said yes) and
     /// observe after a desktop act.
     fn execute(&mut self, call: &FunctionCall) -> (ToolOutput, Option<bool>) {
@@ -1033,7 +804,7 @@ impl Run<'_, '_> {
     }
 
     /// One model turn's calls. Independent reads fan out; everything else
-    /// runs in order. A parked or denied hard step stops the rest.
+    /// runs in order. A refused hard step stops the rest.
     fn batch(&mut self, calls: &[FunctionCall], on_event: &mut dyn FnMut(LoopEvent)) {
         self.new_pass = true;
         // Only reads every gate allows fan out; a denied or asked read takes
@@ -1119,7 +890,7 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Gate one call and run, park, or deny it. False stops the batch.
+    /// Gate one call and run, ask, or deny it. False stops the batch.
     fn step(&mut self, call: &FunctionCall, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
         self.ep.steps += 1;
         let n = self.ep.steps;
@@ -1299,7 +1070,7 @@ impl Run<'_, '_> {
     }
 
     /// Keep a result for the worker's next steps, redacted (held secrets
-    /// too). One pass (a batch, or a park settle) is one slot: its first
+    /// too). One pass (a batch) is one slot: its first
     /// held output replaces the last pass's, the rest join it. A desktop
     /// or look-only step holds nothing and leaves the slot as it is.
     fn hold(&mut self, view_ref: &str, tool: &str, out: &ToolOutput) {
@@ -1429,60 +1200,6 @@ impl Run<'_, '_> {
                 .wait(&call.call_id, self.k.cancel, &|| halt.halted()),
             Waited::Answer(PermAnswer::Allow | PermAnswer::Always)
         )
-    }
-}
-
-/// The step span's result when a park passes the approval TTL unanswered.
-fn timed_out(park: &OpenPark) -> String {
-    format!(
-        "hard-class {} unanswered after {}s — not run; {STILL_WAITING}",
-        park.class.as_str(),
-        APPROVAL_TTL.as_secs()
-    )
-}
-
-/// The step span's result for an Approve older than the approval TTL.
-fn stale_ok() -> String {
-    format!(
-        "your OK was given more than {}s ago — not run",
-        APPROVAL_TTL.as_secs()
-    )
-}
-
-/// The worker's line, each step, for a park past the TTL.
-fn waiting_line(park: &OpenPark) -> String {
-    format!(
-        "Waiting on the user: `{}` (step {}) runs only after they approve its card. \
-Do the other parts of the goal that don't depend on it; don't retry it.\n",
-        park.action, park.step
-    )
-}
-
-/// The reply when the worker stops with steps still parked: what it said
-/// (without the done marker) and the steps it waits on.
-fn parked_reply(said: &str, parks: &[OpenPark]) -> String {
-    let said: Vec<&str> = said
-        .lines()
-        .filter(|l| !l.trim().starts_with("GOAL_COMPLETE") && !l.trim().starts_with("VERIFY_OK"))
-        .collect();
-    let names: Vec<String> = parks
-        .iter()
-        .map(|p| format!("\u{201c}{}\u{201d}", p.action))
-        .collect();
-    let card = if parks.len() == 1 {
-        "its card"
-    } else {
-        "their cards"
-    };
-    let waiting = format!(
-        "{WAITING_ON_YOU}{}. Approve {card} and I'll run it once and go on.",
-        names.join("; ")
-    );
-    let said = said.join("\n");
-    if said.trim().is_empty() {
-        waiting
-    } else {
-        format!("{}\n\n{waiting}", said.trim())
     }
 }
 
