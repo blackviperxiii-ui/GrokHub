@@ -169,6 +169,9 @@ export interface TodoWire {
 
 export type ChatEvent =
   | { kind: "text"; text: string }
+  /** The current attempt's text is dropped. The streaming bubble keeps only
+   * text from before that attempt. */
+  | { kind: "draftDropped" }
   /** The model's thinking as it streams; never part of the reply. */
   | { kind: "thought"; text: string }
   | {

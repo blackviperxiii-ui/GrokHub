@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   pulseLiveAllow,
   pulseLiveClose,
@@ -62,14 +62,19 @@ export function LiveWindow({
     onClose();
   }, [onClose]);
 
+  const dismissOnEscape = useEffectEvent(() => {
+    void dismiss();
+  });
   useEffect(() => {
     close.current?.focus();
+  }, []);
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") void dismiss();
+      if (e.key === "Escape") dismissOnEscape();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dismiss]);
+  }, []);
 
   async function run(act: () => Promise<LiveView>) {
     setBusy(true);

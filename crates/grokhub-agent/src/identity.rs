@@ -45,11 +45,32 @@ fn user_block(config_dir: &Path) -> String {
 fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let store = user_store(config_dir);
     let (rows, _) = memory_rows(&store);
-    rows.into_iter()
-        .filter(|row| row.in_use())
-        .map(|row| row.text)
-        .filter(|text| !text.trim().is_empty())
-        .collect()
+    let active: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.in_use() && !row.text.trim().is_empty())
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for group in grokhub_core::amr::PersonalGroup::ALL {
+        let items: Vec<&str> = active
+            .iter()
+            .filter(|row| row.group() == group)
+            .map(|row| row.text.trim())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("{}:", group.label()));
+        for item in items {
+            out.push(format!("- {item}"));
+        }
+    }
+    out
 }
 
 fn user_store(config_dir: &Path) -> AmrStore {
@@ -348,14 +369,23 @@ mod tests {
                 "scope:browser_history:firefox",
                 "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
             ),
+            seed(
+                "scope-apps-1",
+                "scope:apps",
+                "Installed app: Steam",
+            ),
             seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
         ] {
             store.remember(&draft).unwrap();
         }
         let block = identity_blocks(&dir);
-        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(
+            block.contains("About you:\n- Plays World of Warcraft"),
+            "{block}"
+        );
         for never in [
             "SteamLibrary",
+            "Installed app: Steam",
             ".idx",
             "disk C:",
             "Visited",
@@ -363,7 +393,7 @@ mod tests {
         ] {
             assert!(!block.contains(never), "{never} in {block}");
         }
-        assert_eq!(store.node_file_count(), 7, "hidden, never deleted");
+        assert_eq!(store.node_file_count(), 8, "hidden, never deleted");
         let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
             .iter()
             .map(|s| s.to_string())

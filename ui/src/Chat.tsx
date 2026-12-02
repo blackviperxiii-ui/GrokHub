@@ -482,6 +482,18 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
+    // A repair retry drops the attempt that made no tool call. A tool card
+    // after that text does not commit it; text that already followed a tool
+    // stays in its own bubble.
+    case "draftDropped": {
+      let end = items.length - 1;
+      while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
+      const item = end >= 0 ? items[end] : undefined;
+      if (item?.kind === "assistant" && item.streaming) {
+        return items.filter((_, i) => i !== end);
+      }
+      return items;
+    }
     // Thinking streams into the thought just above, until a tool card or
     // anything else comes between; then a new thought starts. Thinking that
     // lands mid-reply (a resume or rate-wait note) goes above the streaming
@@ -2158,6 +2170,7 @@ export function Chat({
   }, [prefill]);
 
   const endRef = useRef<HTMLDivElement>(null);
+  const sideFold = useRef(new Map<string, { text: string; mark: number; afterTool: boolean }>());
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -2167,9 +2180,24 @@ export function Chat({
     void onChatEvent(({ conversationId: id, event, helper }) => {
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix)) {
-        if (event.kind === "text")
-          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: s.answer + event.text } : s)));
-        else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
+        const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
+        if (event.kind === "text") {
+          if (fold.afterTool) {
+            fold.mark = fold.text.length;
+            fold.afterTool = false;
+          }
+          fold.text += event.text;
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "tool") {
+          fold.afterTool = true;
+          sideFold.current.set(id, fold);
+        } else if (event.kind === "draftDropped") {
+          fold.text = fold.text.slice(0, fold.mark);
+          fold.afterTool = false;
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
         return;
       }
       // A helper's question or a report shows whether or not a reply runs.

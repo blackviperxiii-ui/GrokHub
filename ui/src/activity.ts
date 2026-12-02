@@ -59,6 +59,8 @@ export function chatActivity(
   const fresh = base.status === "done" || base.status === "failed";
   const restart = fresh ? { ...base, steps: 0 } : base;
   switch (event.kind) {
+    case "draftDropped":
+      return prev;
     case "text":
       // More reply text leaves a running item as it is, `at` included (so a
       // streaming chat doesn't move up the dock): returning it unchanged lets

@@ -1392,9 +1392,20 @@ pub(crate) fn try_dispatch(
     let rec = tools.into_iter().find(|tool| tool.qualified == name)?;
     #[cfg(test)]
     if test_snapshot().is_some() {
+        if let Some(err) = forced_call_error() {
+            return Some(crate::tools::board_cards::annotate_query_error(
+                name,
+                args,
+                ToolOutput::err(err),
+            ));
+        }
         return Some(ToolOutput::ok(format!("test-call {}", rec.qualified)));
     }
-    Some(call_qualified(&rec, args, stop))
+    Some(crate::tools::board_cards::annotate_query_error(
+        name,
+        args,
+        call_qualified(&rec, args, stop),
+    ))
 }
 
 pub(crate) struct IndexRow {
@@ -2350,6 +2361,39 @@ fn test_snapshot() -> Option<Vec<ToolRec>> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static FORCE_CALL_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn forced_call_error() -> Option<String> {
+    FORCE_CALL_ERROR.with(|slot| slot.borrow().clone())
+}
+
+/// Makes the next test-snapshot MCP call fail with `message`, so the model-facing
+/// error path can be checked without a live connector.
+#[cfg(test)]
+pub(crate) struct ForceCallError {
+    prev: Option<String>,
+}
+
+#[cfg(test)]
+impl ForceCallError {
+    pub(crate) fn set(message: &str) -> Self {
+        let prev = FORCE_CALL_ERROR.with(|slot| slot.borrow_mut().replace(message.to_string()));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceCallError {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        FORCE_CALL_ERROR.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct TestGuard {
     prev: Option<Vec<ToolRec>>,
 }
@@ -2441,7 +2485,7 @@ mod tests {
         bare_schema_named_in, begin_turn, chat_schema_tools, connect_in_background, doctor,
         import_documents, install_test_listing, install_test_tools, invalidate, lock_slot, oauth,
         read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now, tool_list,
-        try_dispatch,
+        try_dispatch, ForceCallError,
     };
     use crate::gate::{decide, decide_with, mcp_policy_deny, Decision, Gate, PermMode};
     use crate::perm::ConfigGuard;
@@ -2456,6 +2500,37 @@ mod tests {
             attended,
             desktop: false,
         }
+    }
+
+    #[test]
+    fn failed_notion_query_with_an_unknown_collection_ends_with_board_cards() {
+        let _tools = install_test_tools(&[(
+            "notion",
+            "notion-query-data-sources",
+            "Query a Notion data source",
+            true,
+        )]);
+        let _fail = ForceCallError::set("Object not found");
+        let _board = crate::tools::board_cards::BoardForTests::set(Some(
+            grokhub_core::board_watch::ProjectBoard::notion(
+                "loadout",
+                "00000000-0000-4000-8000-000000000001",
+                "Nyx",
+            ),
+        ));
+        let out = try_dispatch(
+            "notion__notion-query-data-sources",
+            &json!({
+                "data_source_url": "collection://81352740-0000-0000-0000-000000000000"
+            }),
+            &|| false,
+        )
+        .expect("dispatched");
+        assert!(out.failed, "{}", out.text);
+        assert_eq!(
+            crate::tools::board_cards::last_sentence(&out.text),
+            "Use board_cards to read the board."
+        );
     }
 
     fn policy(rules: &[(&str, Action)]) -> Policy {

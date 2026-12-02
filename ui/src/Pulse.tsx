@@ -291,13 +291,12 @@ export function Pulse({
   }
 
   function copyIssue(id: string) {
-    pulseReviewIssue(id).then(
-      async ({ text, copied }) => {
+    pulseReviewIssue(id)
+      .then(async ({ text, copied }) => {
         await navigator.clipboard.writeText(text);
         ok(copied);
-      },
-      fail,
-    );
+      })
+      .catch(fail);
   }
 
   async function run(idea: PulseIdea) {
