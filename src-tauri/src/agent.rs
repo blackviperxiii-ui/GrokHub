@@ -1736,11 +1736,6 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         } else {
             0
         };
-        let prev_records_len = if conversation_id.starts_with("shell-") {
-            grokhub_agent::route::budget::read_records(&config_dir).len()
-        } else {
-            0
-        };
         let ran = engine.prompt(&message.text, message.image.as_deref(), &mut |event| {
             let Some(mut ui) = turn_event(event, on_plan) else {
                 return;
@@ -1946,45 +1941,23 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                 if assistant_lines.len() > prev_assistant_count {
                     if let Some(msg_id) = assistant_lines.into_iter().last().and_then(|l| l.id) {
                         let records = grokhub_agent::route::budget::read_records(&config_dir);
-                        let latest = records
-                            .into_iter()
-                            .skip(prev_records_len)
-                            .rfind(|(ts_ms, _)| *ts_ms >= turn_start_ms);
-                        let (model, route_label) = match latest {
-                            Some((_, r)) => {
-                                let m = if !r.used.model.is_empty() {
-                                    r.used.model
-                                } else if !r.chosen.model.is_empty() {
-                                    r.chosen.model
-                                } else {
-                                    info.model.clone()
-                                };
-                                let provider = if !r.used.provider.is_empty() {
-                                    r.used.provider
-                                } else {
-                                    r.chosen.provider
-                                };
-                                let rt = if provider.is_empty() && r.class.is_empty() {
-                                    format!("{:?}", route.session).to_lowercase()
-                                } else if provider.is_empty() {
-                                    r.class
-                                } else if r.class.is_empty() {
-                                    provider
-                                } else {
-                                    format!("{provider}/{}", r.class)
-                                };
-                                (m, rt)
-                            }
-                            None => (
-                                info.model.clone(),
-                                format!("{:?}", route.session).to_lowercase(),
-                            ),
-                        };
+                        let (model, label) = grokhub_agent::route::log::turn_route(
+                            &records,
+                            &conversation_id,
+                            turn_start_ms,
+                        );
+                        let (kind, arm) = grokhub_agent::route::bandit::pending_arm(
+                            &conversation_id,
+                            turn_start_ms,
+                        )
+                        .unzip();
                         let _ = grokhub_agent::append_turn_route(
                             &conversation_id,
                             &msg_id,
-                            &model,
-                            &route_label,
+                            &model.unwrap_or_else(|| info.model.clone()),
+                            &label.unwrap_or_else(|| format!("{:?}", route.session).to_lowercase()),
+                            kind.as_deref(),
+                            arm.as_deref(),
                         );
                     }
                 }
@@ -4946,7 +4919,9 @@ mod tests {
 
         let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
         let info = grokhub_agent::load_session(chat_id).expect("session loaded");
-        let routes = grokhub_agent::turn_routes(&info);
+        let routes = grokhub_agent::turn_routes(&info)
+            .into_iter()
+            .map(|(id, origin)| (id, (origin.model, origin.route)));
         for (_, (_m, label)) in routes {
             assert_ne!(label, "xai/seeded", "stale budget record must not be attributed to new turns");
         }
