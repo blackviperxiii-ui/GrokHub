@@ -9,10 +9,10 @@ These rules apply to every contributor and every bot (Cursor, Claude, GrokHub). 
 - Hotfixes go to `main` only when the maintainer approves. Afterward, `main` is merged back into `beta` with a merge commit, never a force-push.
 - Never push straight to `main` or `beta`, never force-push, and never delete branches unless user asks.
 
-## Green, then merge into beta
+## Open the PR, prove it, stop
 
-- Every agent and bot finishes its own work: get the PR into `beta` green (Linux and Windows CI passing), with proof of work, then squash-merge it into `beta` right away. There is no human-review hold.
-- Only promoting `beta` to `main`, and the tag and release that follow, need the maintainer's approval. Stop and ask only when CI can't go green or a product decision only the maintainer can make comes up.
+- Open the PR into `beta` with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (Linux and Windows CI passing), removes hold, applies `merge-ok` and squash-merges it. The builder never creates or applies `merge-ok`. Only an explicit instruction in the task lets an agent merge its own PR.
+- Only promoting `beta` to `main`, and the tag and release that follow, need the maintainer's approval. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up.
 - **Latest base branch:** the base is `beta` for feature and fix PRs, and `main` for hotfixes and the promotion. Fetch origin and merge the latest base into your branch (a merge commit, no rebase or force-push) before you start, before reporting the PR ready, right before merging into `beta`, and again before a tag the maintainer asked for. Name the base branch and its starting SHA in the PR body.
 - Every PR body has the proof of work (the real run path exercised and what was seen) and a **Skipped / not verified** section.
 
