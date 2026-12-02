@@ -2,6 +2,7 @@
 // suggested apps (MCP Connectors), skills, local-model offer, IDE import,
 // sandbox confirmation (never turns it off), first task, and a short tour.
 import { useCallback, useEffect, useRef, useState } from "react";
+import "./Settings.css";
 import {
   addCatalogConnector,
   connectorCatalog,
@@ -447,16 +448,16 @@ export function FirstRunV2({
         {body}
         {error && <p className="note warn">{error}</p>}
         <div className="first-run-foot">
+          <button type="button" className="chip first-run-skip" onClick={skipAll}>
+            Skip setup
+          </button>
           {back && (
             <button type="button" className="chip" onClick={() => go(back)}>
               Back
             </button>
           )}
-          <button type="button" className="chip" onClick={skipAll}>
-            Skip setup
-          </button>
           {step !== "task" && step !== "done" && (
-            <button type="button" onClick={() => go(forward)}>
+            <button type="button" className="cta" onClick={() => go(forward)}>
               Next
             </button>
           )}

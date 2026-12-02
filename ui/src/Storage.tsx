@@ -2,9 +2,6 @@ import { useEffect, useState } from "react";
 import { getStorage, storageBringOver, storageOpen, storageReset, type StorageAnswer, type StorageView } from "./storageApi";
 import { ConfirmRow } from "./ui";
 
-const ROWS = { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 6 } as const;
-const ROW = { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" } as const;
-
 /** Settings → Privacy & data → Storage: one Open per folder, where local
  * models sit, Reset to default, and Bring them over from the folders older
  * versions used. Reset and Bring them over ask first. */
@@ -43,12 +40,12 @@ export function Storage() {
   if (!view) return status ? <p className="note">{status}</p> : null;
 
   return (
-    <section aria-label="Storage">
+    <section className="storage-section" aria-label="Storage">
       <h2>Storage</h2>
       <p className="note">{view.filesLine}</p>
-      <ul style={ROWS} aria-label="Folders">
+      <ul className="storage-rows" aria-label="Folders">
         {[...view.folders, view.models].map((f) => (
-          <li key={f.key} style={ROW} aria-label={f.line}>
+          <li key={f.key} className="storage-row" aria-label={f.line}>
             <span className="card-status">{f.line}</span>
             <button type="button" className="quiet" onClick={() => void open(f.key)}>
               Open

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import "./Settings.css";
 import {
   clearApiKey,
   getHaltKeys,
@@ -231,7 +232,17 @@ export function Settings({
   }
 
   if (!settings) {
-    return <PageShell className="settings">{note?.text ?? "Loading settings…"}</PageShell>;
+    return (
+      <PageShell className="settings">
+        {note ? (
+          <StatusLine note={note} className="note" />
+        ) : (
+          <p className="note settings-loading" role="status">
+            Loading settings…
+          </p>
+        )}
+      </PageShell>
+    );
   }
 
   if (caps.remote) return <RemoteSettings settings={settings} />;
@@ -443,22 +454,24 @@ export function Settings({
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>
           <p>{loaded.hasApiKey ? "A key is saved." : "No key saved yet."}</p>
-          <input
-            type="password"
-            aria-label="API key"
-            placeholder="xai-…"
-            autoComplete="off"
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
-          />
-          <button type="button" onClick={saveKey} disabled={!key.trim()}>
-            Save key
-          </button>
-          {loaded.hasApiKey && (
-            <button type="button" className="quiet" onClick={removeKey}>
-              Remove key
+          <div className="key-row">
+            <input
+              type="password"
+              aria-label="API key"
+              placeholder="xai-…"
+              autoComplete="off"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+            <button type="button" onClick={saveKey} disabled={!key.trim()}>
+              Save key
             </button>
-          )}
+            {loaded.hasApiKey && (
+              <button type="button" className="quiet" onClick={removeKey}>
+                Remove key
+              </button>
+            )}
+          </div>
         </div>
       </>
     );

@@ -73,6 +73,8 @@ describe("FirstRunV2", () => {
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Layout" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next" })).toHaveClass("cta");
+    expect(screen.getByRole("button", { name: "Skip setup" })).not.toHaveClass("cta");
   });
 
   it("sandbox step never offers a turn-off control", async () => {

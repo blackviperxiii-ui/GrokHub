@@ -618,4 +618,10 @@ describe("AiModels", () => {
       expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
     });
   });
+
+  it("shows a loading status before view resolves", () => {
+    api.getAiModels.mockReturnValue(new Promise(() => {}));
+    render(<AiModels />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading AI models…");
+  });
 });
