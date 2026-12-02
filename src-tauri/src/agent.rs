@@ -161,6 +161,9 @@ pub enum UiEvent {
     Text {
         text: String,
     },
+    /// The current attempt's text is dropped. The page cuts the streaming
+    /// bubble back to the text from before that attempt.
+    DraftDropped,
     /// The model's thinking as it streams: shown above the reply, open or
     /// folded, and never part of the reply. The chat saves it for the chat
     /// view only (`history::Role::Thought`).
@@ -575,6 +578,7 @@ fn made_video(tool: &str, status: &str, detail: &str) -> Option<String> {
 pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
+        AcpEvent::DraftDropped => UiEvent::DraftDropped,
         AcpEvent::Thought(text) => UiEvent::Thought { text },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),
@@ -1695,6 +1699,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         };
         let mut stop = String::new();
         let mut error = None;
+        let mut reply_fold = grokhub_core::chat_view::ReplyAccum::new();
         let mut reply = String::new();
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
@@ -1719,11 +1724,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         .count()
                 })
                 .unwrap_or(0)
-        } else {
-            0
-        };
-        let prev_records_len = if conversation_id.starts_with("shell-") {
-            grokhub_agent::route::budget::read_records(&config_dir).len()
         } else {
             0
         };
@@ -1775,7 +1775,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if text.is_empty() {
                         return;
                     }
-                    reply.push_str(text);
+                    reply_fold.push_text(text);
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::DraftDropped => {
+                    reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
                 // the saved chat never see it. Strip chip trailers so raw
@@ -1806,6 +1811,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         Some((_, kept)) => *kept = row,
                         None => tool_rows.push((id.clone(), row)),
                     }
+                    reply_fold.saw_tool();
                 }
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
@@ -1825,11 +1831,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if !tail.is_empty() {
                         let tail = grokhub_core::strip_prompt_echo(&tail, &echo);
                         if !tail.is_empty() {
-                            reply.push_str(&tail);
+                            reply_fold.push_text(&tail);
+                            reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
                     reply = grokhub_core::collapse_exact_repeat(&reply);
+                    reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // evidence receipt the harness recorded for it, then the
@@ -1900,7 +1908,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     replaced_text,
                 } => {
                     if let Some(t) = replaced_text {
-                        reply = t.clone();
+                        reply_fold.replace(t.clone());
+                        reply = reply_fold.text().to_string();
                     }
                     if !paths.is_empty() && !reply.trim().is_empty() {
                         grokhub_agent::grounding::note_unverified(
@@ -1925,45 +1934,23 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 if assistant_lines.len() > prev_assistant_count {
                     if let Some(msg_id) = assistant_lines.into_iter().last().and_then(|l| l.id) {
                         let records = grokhub_agent::route::budget::read_records(&config_dir);
-                        let latest = records
-                            .into_iter()
-                            .skip(prev_records_len)
-                            .rfind(|(ts_ms, _)| *ts_ms >= turn_start_ms);
-                        let (model, route_label) = match latest {
-                            Some((_, r)) => {
-                                let m = if !r.used.model.is_empty() {
-                                    r.used.model
-                                } else if !r.chosen.model.is_empty() {
-                                    r.chosen.model
-                                } else {
-                                    info.model.clone()
-                                };
-                                let provider = if !r.used.provider.is_empty() {
-                                    r.used.provider
-                                } else {
-                                    r.chosen.provider
-                                };
-                                let rt = if provider.is_empty() && r.class.is_empty() {
-                                    format!("{:?}", route.session).to_lowercase()
-                                } else if provider.is_empty() {
-                                    r.class
-                                } else if r.class.is_empty() {
-                                    provider
-                                } else {
-                                    format!("{provider}/{}", r.class)
-                                };
-                                (m, rt)
-                            }
-                            None => (
-                                info.model.clone(),
-                                format!("{:?}", route.session).to_lowercase(),
-                            ),
-                        };
+                        let (model, label) = grokhub_agent::route::log::turn_route(
+                            &records,
+                            &conversation_id,
+                            turn_start_ms,
+                        );
+                        let (kind, arm) = grokhub_agent::route::bandit::pending_arm(
+                            &conversation_id,
+                            turn_start_ms,
+                        )
+                        .unzip();
                         let _ = grokhub_agent::append_turn_route(
                             &conversation_id,
                             &msg_id,
-                            &model,
-                            &route_label,
+                            &model.unwrap_or_else(|| info.model.clone()),
+                            &label.unwrap_or_else(|| format!("{:?}", route.session).to_lowercase()),
+                            kind.as_deref(),
+                            arm.as_deref(),
                         );
                     }
                 }
@@ -2008,6 +1995,22 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
+    #[test]
+    fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
+        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        fold.push_text("A");
+        fold.drop_draft();
+        fold.push_text("B");
+        assert_eq!(fold.text(), "B");
+
+        let mut kept = grokhub_core::chat_view::ReplyAccum::new();
+        kept.push_text("A");
+        kept.saw_tool();
+        kept.push_text("B");
+        assert_eq!(kept.text(), "AB");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -4899,7 +4902,9 @@ mod tests {
 
         let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
         let info = grokhub_agent::load_session(chat_id).expect("session loaded");
-        let routes = grokhub_agent::turn_routes(&info);
+        let routes = grokhub_agent::turn_routes(&info)
+            .into_iter()
+            .map(|(id, origin)| (id, (origin.model, origin.route)));
         for (_, (_m, label)) in routes {
             assert_ne!(
                 label, "xai/seeded",

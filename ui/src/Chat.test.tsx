@@ -2082,6 +2082,51 @@ describe("applyEvent", () => {
     ]);
   });
 
+  it("drops a failed draft so one bubble shows only the final attempt", () => {
+    let items: Item[] = [{ kind: "user", text: "what is the card?" }];
+    items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });
+    items = applyEvent(items, { kind: "draftDropped" });
+    items = applyEvent(items, { kind: "text", text: "Final answer: the card is 0.09." });
+    const bubbles = items.filter((item) => item.kind === "assistant");
+    expect(bubbles).toEqual([
+      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("Draft one");
+  });
+
+  it("keeps narration that came before a tool, and a drop removes only the attempt after it", () => {
+    let kept: Item[] = [];
+    kept = applyEvent(kept, { kind: "text", text: "I'll look that up." });
+    kept = applyEvent(kept, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    kept = applyEvent(kept, { kind: "text", text: "Done: probe.txt has 3 lines." });
+    expect(kept.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+      "Done: probe.txt has 3 lines.",
+    ]);
+
+    let dropped: Item[] = [];
+    dropped = applyEvent(dropped, { kind: "text", text: "I'll look that up." });
+    dropped = applyEvent(dropped, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    dropped = applyEvent(dropped, { kind: "text", text: "Let me check the card." });
+    dropped = applyEvent(dropped, { kind: "draftDropped" });
+    expect(dropped.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+    ]);
+    expect(JSON.stringify(dropped)).not.toContain("Let me check the card.");
+  });
+
   it("puts the model line right under the reply it names, above the turn's cards", () => {
     let items: Item[] = [{ kind: "user", text: "be quick: what's DNS?" }];
     items = applyEvent(items, { kind: "text", text: "It maps names to addresses." });

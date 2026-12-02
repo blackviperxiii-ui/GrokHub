@@ -20,6 +20,7 @@ const READONLY: &[&str] = &[
     "glob",
     "lsp",
     "repo_map",
+    "board_cards",
     "get_command_or_subagent_output",
     "scheduler_list",
     "search_tool",
@@ -416,6 +417,10 @@ pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
 
 pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFlags>) -> Decision {
+    #[cfg(test)]
+    if crate::tools::written_stub_known(name) {
+        return Decision::Run;
+    }
     if is_readonly(name) || crate::self_manage::is_read(name) {
         return Decision::Run;
     }

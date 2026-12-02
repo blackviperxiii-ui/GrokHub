@@ -161,17 +161,27 @@ pub fn default_csp() -> String {
     .join("; ")
 }
 
-/// HTML wrapped with a CSP meta tag when the document has no Content-Security-Policy.
-pub fn with_csp(html: &str, csp: &str) -> String {
-    if html
-        .to_ascii_lowercase()
-        .contains("content-security-policy")
-    {
-        return html.to_string();
+fn head_insert_at(html: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("<head") {
+        let start = from + rel;
+        let after = start + "<head".len();
+        let next = lower.as_bytes().get(after).copied();
+        if next.is_some_and(|b| b == b'>' || b.is_ascii_whitespace())
+            && let Some(end_rel) = lower[after..].find('>')
+        {
+            return Some(after + end_rel + 1);
+        }
+        from = after;
     }
+    None
+}
+
+/// HTML wrapped with the host's CSP meta tag injected into `<head>`.
+pub fn with_csp(html: &str, csp: &str) -> String {
     let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">");
-    if let Some(at) = html.to_ascii_lowercase().find("<head>") {
-        let insert = at + "<head>".len();
+    if let Some(insert) = head_insert_at(html) {
         let mut out = String::with_capacity(html.len() + meta.len());
         out.push_str(&html[..insert]);
         out.push_str(&meta);
@@ -279,6 +289,14 @@ mod tests {
         );
         assert!(html.contains("Content-Security-Policy"));
         assert!(html.contains("default-src 'none'"));
+
+        let spoofed = with_csp(
+            "<html><HEAD lang=\"en\"><!-- content-security-policy --></HEAD><body>x</body></html>",
+            "default-src 'none'",
+        );
+        assert!(spoofed.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">"
+        ));
     }
 
     #[test]

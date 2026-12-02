@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   approveCompanion,
   forgetAllDevices,
@@ -63,24 +63,38 @@ export function JoinCard() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
+  const genRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getHubJoin().then((next) => {
-        setJoin(next);
-        setNow(Date.now());
-        clear();
-      }, fail);
+      const gen = genRef.current;
+      getHubJoin().then(
+        (next) => {
+          if (!live || gen !== genRef.current) return;
+          setJoin(next);
+          setNow(Date.now());
+        },
+        (err) => {
+          if (live && gen === genRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [fail, clear]);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [fail]);
 
   async function step(run: () => Promise<HubJoin>) {
+    const gen = ++genRef.current;
     setBusy(true);
     try {
-      setJoin(await run());
+      const next = await run();
+      if (gen !== genRef.current) return;
+      setJoin(next);
       setNow(Date.now());
       setCode("");
       clear();
@@ -248,23 +262,38 @@ export function CompanionsCard() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
+  const genRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getCompanions().then((next) => {
-        setView(next);
-        setNow(Date.now());
-      }, fail);
+      const gen = genRef.current;
+      getCompanions().then(
+        (next) => {
+          if (!live || gen !== genRef.current) return;
+          setView(next);
+          setNow(Date.now());
+        },
+        (err) => {
+          if (live && gen === genRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, COMPANION_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   async function step(run: () => Promise<Companions>) {
+    const gen = ++genRef.current;
     setBusy(true);
     try {
-      setView(await run());
+      const next = await run();
+      if (gen !== genRef.current) return;
+      setView(next);
       setNow(Date.now());
       clear();
     } catch (err) {
@@ -361,35 +390,59 @@ export function Devices({
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const devicesGenRef = useRef(0);
+  const shareGenRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
+      const gen = devicesGenRef.current;
       getDevices().then(
         (next) => {
+          if (!live || gen !== devicesGenRef.current) return;
           setDevices(next);
           setNow(Date.now());
         },
-        fail,
+        (err) => {
+          if (live && gen === devicesGenRef.current) fail(err);
+        },
       );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getShare().then(setShare, fail);
+      const gen = shareGenRef.current;
+      getShare().then(
+        (next) => {
+          if (live && gen === shareGenRef.current) setShare(next);
+        },
+        (err) => {
+          if (live && gen === shareGenRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   async function shareStep(step: () => Promise<Share>) {
+    const gen = ++shareGenRef.current;
     setBusy(true);
     try {
-      setShare(await step());
+      const next = await step();
+      if (gen === shareGenRef.current) setShare(next);
     } catch (err) {
       fail(err);
     } finally {
@@ -405,9 +458,12 @@ export function Devices({
   }
 
   async function signOutAll() {
+    const gen = ++devicesGenRef.current;
     setBusy(true);
     try {
-      setDevices(await forgetAllDevices());
+      const next = await forgetAllDevices();
+      if (gen !== devicesGenRef.current) return;
+      setDevices(next);
       setNow(Date.now());
       ok(SIGNED_OUT);
     } catch (err) {

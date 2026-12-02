@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fleetMachines,
   fleetUsage,
@@ -76,8 +76,8 @@ export function usedOf(left: number | null, limit: number | null): number | null
   return Math.min(1, Math.max(0, 1 - left / limit));
 }
 
-function Machines({ machines, now }: { machines: FleetMachine[] | null; now: number }) {
-  if (machines === null) return <p className="empty">Checking…</p>;
+function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; failed: boolean; now: number }) {
+  if (machines === null) return <p className="empty">{failed ? "Couldn’t load machines." : "Checking…"}</p>;
   return (
     <>
       <ul className="rows" aria-label="Machines">
@@ -94,12 +94,12 @@ function Machines({ machines, now }: { machines: FleetMachine[] | null; now: num
   );
 }
 
-function Claude({ usage, now }: { usage: FleetUsage | null; now: number }) {
+function Claude({ usage, failed, now }: { usage: FleetUsage | null; failed: boolean; now: number }) {
   const claude = usage?.claude ?? null;
   return (
     <div className="card device" aria-label="Claude">
       <div className="card-title">Claude</div>
-      {usage === null && <div className="card-status">Checking…</div>}
+      {usage === null && <div className="card-status">{failed ? "Unavailable" : "Checking…"}</div>}
       {usage !== null && !claude && <div className="card-status">{NO_CLAUDE}</div>}
       {claude && (
         <>
@@ -116,14 +116,14 @@ function Claude({ usage, now }: { usage: FleetUsage | null; now: number }) {
   );
 }
 
-function Grok({ usage, now }: { usage: FleetUsage | null; now: number }) {
+function Grok({ usage, failed, now }: { usage: FleetUsage | null; failed: boolean; now: number }) {
   const grok = usage?.grok ?? null;
   const requests = grok ? usedOf(grok.requestsLeft, grok.requestsLimit) : null;
   const pool = grok ? usedOf(grok.tokensLeft, grok.tokensLimit) : null;
   return (
     <div className="card device" aria-label="Grok">
       <div className="card-title">Grok</div>
-      {usage === null && <div className="card-status">Checking…</div>}
+      {usage === null && <div className="card-status">{failed ? "Unavailable" : "Checking…"}</div>}
       {usage !== null && !grok && <div className="card-status">{NO_GROK}</div>}
       {grok && (
         <>
@@ -264,27 +264,47 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [machines, setMachines] = useState<FleetMachine[] | null>(null);
   const [usage, setUsage] = useState<FleetUsage | null>(null);
   const [rows, setRows] = useState<FleetRow[] | null>(null);
+  const [machinesFailed, setMachinesFailed] = useState(false);
+  const [usageFailed, setUsageFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const { note, fail, clear } = useNote();
+  const machinesSeq = useRef(0);
+  const usageSeq = useRef(0);
 
-  const readMachines = useCallback(
-    () =>
-      fleetMachines().then((next) => {
+  const readMachines = useCallback(() => {
+    const seq = ++machinesSeq.current;
+    return fleetMachines().then(
+      (next) => {
+        if (seq !== machinesSeq.current) return;
         setMachines(next);
+        setMachinesFailed(false);
         setNow(Date.now());
-      }, fail),
-    [fail],
-  );
-  const readUsage = useCallback(
-    () =>
-      Promise.all([fleetUsage(), getFleetRows()]).then(([nextUsage, nextRows]) => {
+      },
+      (err) => {
+        if (seq !== machinesSeq.current) return;
+        setMachinesFailed(true);
+        fail(err);
+      },
+    );
+  }, [fail]);
+  const readUsage = useCallback(() => {
+    const seq = ++usageSeq.current;
+    return Promise.all([fleetUsage(), getFleetRows()]).then(
+      ([nextUsage, nextRows]) => {
+        if (seq !== usageSeq.current) return;
         setUsage(nextUsage);
         setRows(nextRows);
+        setUsageFailed(false);
         setNow(Date.now());
-      }, fail),
-    [fail],
-  );
+      },
+      (err) => {
+        if (seq !== usageSeq.current) return;
+        setUsageFailed(true);
+        fail(err);
+      },
+    );
+  }, [fail]);
 
   useEffect(() => {
     if (!shown) return;
@@ -293,6 +313,8 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     const machinesTimer = window.setInterval(() => void readMachines(), MACHINES_MS);
     const usageTimer = window.setInterval(() => void readUsage(), USAGE_MS);
     return () => {
+      machinesSeq.current += 1;
+      usageSeq.current += 1;
       window.clearInterval(machinesTimer);
       window.clearInterval(usageTimer);
     };
@@ -310,7 +332,9 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
 
   async function save(row: FleetRow): Promise<boolean> {
     try {
-      setRows(await setFleetRow(row));
+      const next = await setFleetRow(row);
+      usageSeq.current += 1;
+      setRows(next);
       setNow(Date.now());
       clear();
       return true;
@@ -330,10 +354,10 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       </div>
       <StatusLine note={note} />
       <h2>Machines</h2>
-      <Machines machines={machines} now={now} />
+      <Machines machines={machines} failed={machinesFailed} now={now} />
       <h2>Coding plans</h2>
-      <Claude usage={usage} now={now} />
-      <Grok usage={usage} now={now} />
+      <Claude usage={usage} failed={usageFailed} now={now} />
+      <Grok usage={usage} failed={usageFailed} now={now} />
       {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
     </PageShell>
   );

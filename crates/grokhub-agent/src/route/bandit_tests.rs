@@ -299,6 +299,11 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
         "{:?}",
         d.route.rule_ids
     );
+    // The turn's end reads back the task type and the arm that served it.
+    assert_eq!(
+        pending_arm(ep, 2_000),
+        Some((r.kind.id().to_string(), up.clone()))
+    );
     live::route_log(&dir, &call, &d, &done(0));
     turn(&dir, &chat(ep, "thanks!"), 3_000, 0);
     let log = read_log(&dir);
@@ -306,4 +311,31 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
     assert!(log[0].p > 0.9 && log[0].p <= 1.0, "{}", log[0].p);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pending_arm_never_names_a_stale_or_skipped_turn() {
+    let steered = Pending {
+        turn: 1,
+        at: 5_000,
+        ctx: "chat|code_small|d0".into(),
+        arm: "grok-4.3@low".into(),
+        ..Pending::default()
+    };
+    put("bandit-ep-arm", steered.clone());
+    assert_eq!(
+        pending_arm("bandit-ep-arm", 5_000),
+        Some(("code_small".to_string(), "grok-4.3@low".to_string()))
+    );
+    // A turn that started after the learner's last pick is not that pick's.
+    assert_eq!(pending_arm("bandit-ep-arm", 5_001), None);
+    put(
+        "bandit-ep-arm",
+        Pending {
+            skip: true,
+            ..steered
+        },
+    );
+    assert_eq!(pending_arm("bandit-ep-arm", 0), None);
+    assert_eq!(pending_arm("bandit-ep-none", 0), None);
 }

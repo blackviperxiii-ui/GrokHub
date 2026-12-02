@@ -72,10 +72,26 @@ export function CardChat({
     if (!chat) return;
     let gone = false;
     let unlisten: (() => void) | undefined;
+    const fold = { text: "", mark: 0, afterTool: false };
     void onChatEvent(({ conversationId, event }) => {
       if (conversationId !== chat) return;
-      if (event.kind === "text") setLive((t) => t + event.text);
-      else if (event.kind === "done" || event.kind === "error") {
+      if (event.kind === "text") {
+        if (fold.afterTool) {
+          fold.mark = fold.text.length;
+          fold.afterTool = false;
+        }
+        fold.text += event.text;
+        setLive(fold.text);
+      } else if (event.kind === "tool") {
+        fold.afterTool = true;
+      } else if (event.kind === "draftDropped") {
+        fold.text = fold.text.slice(0, fold.mark);
+        fold.afterTool = false;
+        setLive(fold.text);
+      } else if (event.kind === "done" || event.kind === "error") {
+        fold.text = "";
+        fold.mark = 0;
+        fold.afterTool = false;
         setLive("");
         setReload((n) => n + 1);
       }
