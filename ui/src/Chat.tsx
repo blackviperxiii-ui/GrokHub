@@ -2326,10 +2326,17 @@ export function Chat({
     scrollLogToBottom(logRef.current, endRef.current);
     snapping.current = false;
   });
+  const snapIfNotFinding = useEffectEvent(() => {
+    if (!findOpen) snapToEnd();
+  });
+  const snapIfPinnedAndNotFinding = useEffectEvent(() => {
+    if (!findOpen && logAtEnd.current) snapToEnd();
+  });
+  const shouldSnapOnResume = useEffectEvent(() => !findOpen && logAtEnd.current);
   useLayoutEffect(() => {
     logAtEnd.current = true;
     skipNextResize.current = false;
-    if (!findOpen) snapToEnd();
+    snapIfNotFinding();
   }, [conversationId]);
   const followEnd = useEffectEvent((before: Item[]) => {
     if (findOpen) return;
@@ -2349,12 +2356,12 @@ export function Chat({
   useLayoutEffect(() => {
     const resumed = !wasActive.current && active;
     wasActive.current = active;
-    if (!resumed || findOpen || !logAtEnd.current) return;
+    if (!resumed || !shouldSnapOnResume()) return;
     snapToEnd();
     const raf =
       typeof requestAnimationFrame === "function"
         ? requestAnimationFrame(() => {
-            if (!findOpen && logAtEnd.current) snapToEnd();
+            snapIfPinnedAndNotFinding();
           })
         : 0;
     return () => {
@@ -2369,7 +2376,7 @@ export function Chat({
         skipNextResize.current = false;
         return;
       }
-      if (!findOpen && logAtEnd.current) snapToEnd();
+      snapIfPinnedAndNotFinding();
     };
     log.addEventListener("load", onLateLayout, true);
     if (typeof ResizeObserver === "undefined") {

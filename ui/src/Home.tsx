@@ -532,14 +532,22 @@ export function Home({
     }
   };
 
+  const cycleKey = `${conversationId}:${reads}`;
+  const [prevCycleKey, setPrevCycleKey] = useState(cycleKey);
+  if (prevCycleKey !== cycleKey) {
+    setPrevCycleKey(cycleKey);
+    setSlotTiles({});
+    setSlotPending({});
+    setSlotErrors({});
+  }
+
   useEffect(() => {
     liveRef.current = true;
     inFlightSlots.current.clear();
     cycleBusy.current = false;
-    setSlotTiles({});
-    setSlotPending({});
-    setSlotErrors({});
-    void runReadCycle(conversationId);
+    void Promise.resolve().then(() => {
+      if (liveRef.current) void runReadCycle(conversationId);
+    });
     return () => {
       liveRef.current = false;
     };

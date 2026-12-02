@@ -5,7 +5,7 @@
 // so or stays out. The PC card reads this PC's tile on its own, whether or not
 // Home shows it; a paired browser reads it from the host's Home instead.
 // Amber stays on the chat's own Send.
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   getHome,
   getMission,
@@ -55,7 +55,7 @@ function usePoll<T>(active: boolean, load: () => Promise<T>, key: string): T | n
   return value;
 }
 
-const pcListeners = new Set<(next: TileView | null) => void>();
+const pcListeners = new Set<() => void>();
 let pcValue: TileView | null = null;
 let pcInFlight: Promise<void> | null = null;
 let pcTimer: number | undefined;
@@ -67,11 +67,11 @@ function readSharedPcSnapshot(): Promise<void> {
     .then(
       (next) => {
         pcValue = next;
-        for (const fn of pcListeners) fn(pcValue);
+        for (const fn of pcListeners) fn();
       },
       () => {
         pcValue = null;
-        for (const fn of pcListeners) fn(null);
+        for (const fn of pcListeners) fn();
       },
     )
     .finally(() => {
@@ -80,36 +80,36 @@ function readSharedPcSnapshot(): Promise<void> {
   return pcInFlight;
 }
 
+const noopSubscribe = () => () => {};
+
+function subscribePc(onStoreChange: () => void): () => void {
+  pcListeners.add(onStoreChange);
+  if (pcListeners.size === 1) {
+    void readSharedPcSnapshot();
+    pcTimer = window.setInterval(() => void readSharedPcSnapshot(), POLL_MS);
+  } else if (!pcInFlight && pcValue === null) {
+    void readSharedPcSnapshot();
+  }
+  return () => {
+    pcListeners.delete(onStoreChange);
+    if (pcListeners.size === 0) {
+      if (pcTimer !== undefined) {
+        window.clearInterval(pcTimer);
+        pcTimer = undefined;
+      }
+      pcValue = null;
+      pcInFlight = null;
+    }
+  };
+}
+
 /** Single shared PC snapshot poll shared across ChatSide and ChatSnapshot. */
 function useSharedPcSnapshot(active: boolean): TileView | null {
-  const [value, setValue] = useState<TileView | null>(() => (active ? pcValue : null));
-  useEffect(() => {
-    if (!active) {
-      setValue(null);
-      return;
-    }
-    const listener = (next: TileView | null) => setValue(next);
-    pcListeners.add(listener);
-    if (pcValue !== null) setValue(pcValue);
-    if (pcListeners.size === 1) {
-      void readSharedPcSnapshot();
-      pcTimer = window.setInterval(() => void readSharedPcSnapshot(), POLL_MS);
-    } else if (!pcInFlight && pcValue === null) {
-      void readSharedPcSnapshot();
-    }
-    return () => {
-      pcListeners.delete(listener);
-      if (pcListeners.size === 0) {
-        if (pcTimer !== undefined) {
-          window.clearInterval(pcTimer);
-          pcTimer = undefined;
-        }
-        pcValue = null;
-        pcInFlight = null;
-      }
-    };
-  }, [active]);
-  return value;
+  return useSyncExternalStore(
+    active ? subscribePc : noopSubscribe,
+    () => (active ? pcValue : null),
+    () => null,
+  );
 }
 
 function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void }) {
