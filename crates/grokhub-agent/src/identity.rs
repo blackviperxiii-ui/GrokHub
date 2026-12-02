@@ -44,7 +44,8 @@ fn user_block(config_dir: &Path) -> String {
 
 /// The best facts per category ([`best_per_category`]: confidence ×
 /// recency, at most [`USER_PER_CATEGORY`] each, round robin), whole lines
-/// only, until the next would pass [`USER_BYTE_CAP`]. Not every row.
+/// only, until the next would pass [`USER_BYTE_CAP`], then listed under
+/// their Personal group headings. Not every row.
 fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let store = user_store(config_dir);
     let (rows, _) = memory_rows(&store);
@@ -55,18 +56,36 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
         USER_PER_CATEGORY,
     );
     let mut used = 0usize;
-    let mut out = Vec::new();
-    for text in best.into_iter().map(|row| row.text) {
-        let text = text.trim().to_string();
-        if text.is_empty() || out.contains(&text) {
+    let mut picked: Vec<(grokhub_core::amr::PersonalGroup, String)> = Vec::new();
+    for row in best {
+        let text = row.text.trim().to_string();
+        if text.is_empty() || picked.iter().any(|(_, t)| *t == text) {
             continue;
         }
-        let cost = text.len() + usize::from(!out.is_empty());
+        let cost = text.len() + 3;
         if used + cost > USER_BYTE_CAP {
             continue;
         }
         used += cost;
-        out.push(text);
+        picked.push((row.group(), text));
+    }
+    let mut out = Vec::new();
+    for group in grokhub_core::amr::PersonalGroup::ALL {
+        let items: Vec<&str> = picked
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("{}:", group.label()));
+        for item in items {
+            out.push(format!("- {item}"));
+        }
     }
     out
 }
@@ -368,6 +387,7 @@ mod tests {
                 "scope:browser_history:firefox",
                 "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
             ),
+            ("scope-apps-1", "scope:apps", "Installed app: Steam"),
         ] {
             raw_node(&dir, id, source, "", "", body);
         }
@@ -375,9 +395,13 @@ mod tests {
         let now = grokhub_core::now_ms();
         remember_line(&store, &line("Plays World of Warcraft"), now).unwrap();
         let block = identity_blocks(&dir);
-        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(
+            block.contains("About you:\n- Plays World of Warcraft"),
+            "{block}"
+        );
         for never in [
             "SteamLibrary",
+            "Installed app: Steam",
             ".idx",
             "disk C:",
             "Visited",
@@ -385,7 +409,7 @@ mod tests {
         ] {
             assert!(!block.contains(never), "{never} in {block}");
         }
-        assert_eq!(store.node_file_count(), 7, "hidden, never deleted");
+        assert_eq!(store.node_file_count(), 8, "hidden, never deleted");
         let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
             .iter()
             .map(|s| s.to_string())

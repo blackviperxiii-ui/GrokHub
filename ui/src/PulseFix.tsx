@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { pulseFix, type FixKind, type FixView, type PulseVerdict } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { useModalFocus } from "./ui";
@@ -49,14 +49,17 @@ export function FixWindow({
     pulseFix(id).then(setView, (err) => setError(String(err)));
   }, [id]);
 
+  const closeOnEscape = useEffectEvent(onClose);
   useEffect(() => {
     close.current?.focus();
+  }, []);
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") closeOnEscape();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="fix-backdrop" onClick={onClose}>

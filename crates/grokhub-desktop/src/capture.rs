@@ -6,8 +6,6 @@
 //! Route tests use fakes and never launch spectacle or a portal.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use grokhub_core::desktop_mcp::{
     capture_failed_note, capture_route_label, capture_route_order, crop_rgba, monitor_crop_rect,
@@ -416,33 +414,19 @@ fn command_text(bin: &str, args: &[String]) -> String {
 }
 
 fn run_bin(bin: &str, args: &[String], ms: u64) -> Result<std::process::Output, String> {
-    let program = crate::resolve_bin(bin).unwrap_or_else(|| std::path::PathBuf::from(bin));
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|err| format!("{bin}: {err}"))?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(Duration::from_millis(ms)) {
-        Ok(Ok(out)) => {
-            if out.status.success() {
-                Ok(out)
-            } else {
-                let err = String::from_utf8_lossy(&out.stderr);
-                let line = err.lines().next().unwrap_or("").trim();
-                if line.is_empty() {
-                    Err(format!("{bin} failed"))
-                } else {
-                    Err(format!("{bin}: {line}"))
-                }
-            }
-        }
-        Ok(Err(err)) => Err(format!("{bin}: {err}")),
-        Err(_) => {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            Err(format!("{bin} timed out."))
+    let out = crate::run_bin_raw(bin, args, ms).map_err(|err| match err {
+        crate::RunBinErr::Spawn(msg) => msg,
+        crate::RunBinErr::Timeout => format!("{bin} timed out."),
+    })?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().next().unwrap_or("").trim();
+        if line.is_empty() {
+            Err(format!("{bin} failed"))
+        } else {
+            Err(format!("{bin}: {line}"))
         }
     }
 }

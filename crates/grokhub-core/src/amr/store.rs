@@ -569,12 +569,25 @@ impl AmrStore {
         (nodes, loaded.locked)
     }
 
-    /// The nodes of [`Self::live_from_source`] that recall can return: a
-    /// paused, proposed or superseded node is left out, so a line the user
-    /// paused on Personal never reaches the model this way either.
+    /// The nodes of [`Self::live_from_source`] that scoped recall can return: a
+    /// paused, proposed, superseded or raw-grant node (`files:`,
+    /// `browser_history:`, `system_state`) is left out, while unpaused
+    /// `scope:apps` stays available for on-demand library queries.
     pub fn recallable_from_source(&self, prefix: &str) -> (Vec<Node>, usize) {
         let (nodes, locked) = self.live_from_source(prefix);
-        (self.visible(nodes), locked)
+        let superseded = self.superseded_ids();
+        let filtered = nodes
+            .into_iter()
+            .filter(|n| {
+                !superseded.contains(&n.id)
+                    && !is_proposed(n)
+                    && !self.is_paused(&n.id)
+                    && !(n.source.starts_with("scope:files:")
+                        || n.source.starts_with("scope:browser_history:")
+                        || n.source.starts_with("scope:system_state"))
+            })
+            .collect();
+        (filtered, locked)
     }
 
     /// Node files on disk (`.md` and `.sealed`), tombstoned ones included.

@@ -1,0 +1,1 @@
+- Code turns can read the Command Centre with the board_cards tool, and a goal that names a card fetches it first.

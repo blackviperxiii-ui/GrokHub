@@ -1,0 +1,1 @@
+- Agent & UI: fix beta test failures (`StallTracker` still-running task polls and blocked-call output ordering, `kanban` efficiency scenario reply, `events`/`run` test conversation-id isolation, `offline_guard` `mcp/rpc.rs` entry, `spend.rs` clippy lint, `eval_r6` golden sync, and `transportLint.test.ts` Vitest Node pool).

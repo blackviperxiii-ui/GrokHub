@@ -62,7 +62,7 @@ pub fn profile_admit(draft: &NodeDraft) -> Result<(), Reject> {
 }
 
 pub(super) fn admit(source: &str, tags: &[String], body: &str) -> Result<(), Reject> {
-    if super::is_profile_excluded_source(source) {
+    if super::is_raw_grant_source(source) {
         return Err(Reject::ExcludedSource);
     }
     if is_explicit(source, tags) {

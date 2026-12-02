@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   clearAgentTasks,
   getAgentTasks,
@@ -128,27 +128,42 @@ export function Team({ shown = true }: { shown?: boolean }) {
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail } = useNote();
+  const tasksSeq = useRef(0);
 
   useEffect(() => {
-    getTeam().then(setPage, fail);
+    let live = true;
+    getTeam().then(
+      (got) => {
+        if (live) setPage(got);
+      },
+      (err) => {
+        if (live) fail(err);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
   useEffect(() => {
     if (!shown) return;
     let live = true;
-    const load = () =>
-      getAgentTasks().then(
-        (now) => live && setTasks(now),
+    const load = () => {
+      const seq = ++tasksSeq.current;
+      return getAgentTasks().then(
+        (now) => live && seq === tasksSeq.current && setTasks(now),
         (err: unknown) => {
-          if (!live) return;
+          if (!live || seq !== tasksSeq.current) return;
           setTasks([]);
           fail(err);
         },
       );
+    };
     void load();
     const timer = window.setInterval(() => void load(), POLL_MS);
     return () => {
       live = false;
+      tasksSeq.current += 1;
       window.clearInterval(timer);
     };
   }, [shown, fail]);
@@ -190,6 +205,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
     setBusy(true);
     try {
       await clearAgentTasks();
+      tasksSeq.current += 1;
       setTasks([]);
       setConfirm(null);
       ok("Cleared the task log.");

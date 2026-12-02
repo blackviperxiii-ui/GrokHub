@@ -199,6 +199,41 @@ fn stop_with_note(history: &mut Vec<InputItem>, on_event: &mut dyn FnMut(LoopEve
     });
 }
 
+/// What replaces a failed attempt in the model's history so the draft is not
+/// treated as the answer.
+const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
+
+/// The announce verb is still unbacked, or the session todo list has open rows.
+fn announced_goal_unfinished(conversation_id: &str, verb_unbacked: bool) -> bool {
+    verb_unbacked
+        || crate::session_tools::todos_for(conversation_id)
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+}
+
+/// Drop the text of an attempt that made no tool call, before a repair continue.
+/// The host cuts the bubble back; the model sees a stub instead of the draft.
+fn drop_failed_draft(
+    history: &mut [InputItem],
+    on_event: &mut dyn FnMut(LoopEvent),
+    attempt_text: &str,
+) {
+    if attempt_text.trim().is_empty() {
+        return;
+    }
+    on_event(LoopEvent::DraftDropped);
+    for item in history.iter_mut().rev() {
+        match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                *content = vec![ContentPart::InputText(DISCARDED_ATTEMPT.into())];
+                return;
+            }
+            InputItem::Message { .. } => return,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     Text(String),
@@ -256,6 +291,10 @@ pub enum LoopEvent {
         id: String,
         app: crate::mcp::McpAppView,
     },
+    /// The current attempt's text is dropped. The host cuts the reply back to
+    /// its length before that attempt. Emitted before a repair continue whose
+    /// attempt made no tool call.
+    DraftDropped,
     /// Grounding check on the final reply: cites repo paths that failed verification.
     /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
     Unverified {
@@ -970,6 +1009,13 @@ fn run_turn(
     let mut unbacked_noted = false;
     // Reply announced an action without running any tool in that step (0.00092).
     let mut announced_noted = false;
+    // A reply said it saw a card, issue or file no tool read this turn: noted
+    // once per run, then the status line stops the turn on a repeat.
+    let mut unread_noted = false;
+    // The second announced miss gets one repair retry, then the status line.
+    let mut announced_repair = false;
+    // The next model call on a local run must send tool_choice required.
+    let mut require_tool_next = false;
     // A tool failed or an MCP tool search missed and the reply tried to hand work back.
     let mut handback_noted = false;
     let mut mcp_miss_noted = false;
@@ -1232,6 +1278,18 @@ fn run_turn(
             input.conversation_id,
             serde_json::json!({"model": input.model}),
         );
+        let board = crate::tools::board_cards::configured_board(input.workspace);
+        if turns == 1 && board.is_none() && crate::tools::board_cards::names_board_card(user_text) {
+            history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
+        }
+        let board_connector = board.as_ref().and_then(|row| {
+            let provider = row.provider.trim().to_ascii_lowercase();
+            if provider.is_empty() {
+                None
+            } else {
+                Some(provider)
+            }
+        });
         let sent_len = history.len();
         let mut wire = history.clone();
         crate::image_budget::apply_image_budget(&mut wire);
@@ -1264,7 +1322,7 @@ fn run_turn(
                 tools::registry::ensure_intent_tools(
                     input.conversation_id,
                     user_text,
-                    None,
+                    board_connector.as_deref(),
                     gate.readonly_session,
                 );
             }
@@ -1286,7 +1344,7 @@ fn run_turn(
                     user_text,
                     &crate::route::IntentCtx {
                         connected_services: &connected,
-                        board_connector: None,
+                        board_connector: board_connector.as_deref(),
                     },
                 );
                 let recent = tools::registry::recent_tools(input.conversation_id);
@@ -1302,7 +1360,7 @@ fn run_turn(
                     &tools::rank::RankCtx {
                         session_kind,
                         intent_connector: intent.named_connector(),
-                        card_connector: None,
+                        card_connector: board_connector.as_deref(),
                         recent_tools: &recent,
                         cap: tools::rank::TOOL_CAP,
                     },
@@ -1331,9 +1389,24 @@ fn run_turn(
                 ),
             call_timeout: None,
         };
+        #[cfg(test)]
+        req.tools.extend(tools::written_stub_schemas());
+        if !chat_only
+            && turns == 1
+            && board.is_some()
+            && crate::tools::board_cards::names_board_card(user_text)
+        {
+            req.tools = vec![crate::tools::board_cards::schema()];
+        }
         // Each request should extend the last one; a rewrite logs its first changed segment.
         crate::prefix_guard::observe(&guard_key, &req);
         last_tools.clone_from(&req.tools);
+        let _require_tool = if require_tool_next {
+            require_tool_next = false;
+            Some(crate::route::local_http::RequireToolGuard::set())
+        } else {
+            None
+        };
         let remember = input.depth == 0 && offers_spawn(&req.tools);
         let class = crate::route::live::current_class();
         drop(turn_top);
@@ -1343,6 +1416,7 @@ fn run_turn(
         // What the chat showed of this reply, kept if the reply fails partway.
         let mut shown = String::new();
         let mut held_text = String::new();
+        let mut tool_tags = grokhub_core::tool_tags::ToolTagFilter::new();
         let mut thoughts =
             casual.then(|| grokhub_core::conversation::CasualThoughts::new(user_text));
         // Hermes 4 (and similar) put `<think>` in content; fold those into the
@@ -1358,6 +1432,7 @@ fn run_turn(
                         &text,
                         &mut think_tags,
                         &mut thoughts,
+                        &mut tool_tags,
                         &mut shown,
                         &mut held_text,
                         hold_stream,
@@ -1380,11 +1455,21 @@ fn run_turn(
         emit_think_tag_out(
             think_tags.finish(),
             &mut thoughts,
+            &mut tool_tags,
             &mut shown,
             &mut held_text,
             hold_stream,
             &mut *on_event,
         );
+        let tag_tail = tool_tags.finish();
+        if !tag_tail.is_empty() {
+            shown.push_str(&tag_tail);
+            if hold_stream {
+                held_text.push_str(&tag_tail);
+            } else {
+                on_event(LoopEvent::Text(tag_tail));
+            }
+        }
         flush_thoughts(&mut thoughts, &mut *on_event);
         if hold_stream && !held_text.is_empty() {
             on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
@@ -1652,6 +1737,13 @@ fn run_turn(
             stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
             return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
         }
+        if turn.calls.is_empty() && !turn.text.is_empty() {
+            let offered = offered_tool_names(&last_tools);
+            let promoted = promote_written_calls(&turn.text, &offered);
+            if !promoted.is_empty() {
+                turn.calls = promoted;
+            }
+        }
         if turn.calls.is_empty() && !turn.text.is_empty() && takes_text_edits(input) {
             let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
             if !parsed_edits.is_empty() {
@@ -1663,6 +1755,7 @@ fn run_turn(
                     Err(why) => {
                         text_edit_retries = text_edit_retries.saturating_add(1);
                         if text_edit_retries <= BAD_ARGS_RETRIES {
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&why));
                             continue;
                         }
@@ -1691,12 +1784,14 @@ fn run_turn(
                 && grokhub_core::conversation::takes_credit(&last_assistant)
             {
                 credit_noted = true;
+                drop_failed_draft(history, on_event, &last_assistant);
                 history.push(cabin_note(grokhub_core::conversation::CREDIT_NOTE));
                 continue;
             }
             if notes.is_empty() && !written_handled {
                 written_handled = true;
                 if let Some(note) = handle_written_calls(&last_assistant, fresh, &mut *on_event) {
+                    drop_failed_draft(history, on_event, &last_assistant);
                     history.push(cabin_note(&note));
                     continue;
                 }
@@ -1770,6 +1865,7 @@ fn run_turn(
                                         crate::edit_verify::EditVerifyState::failure_note(&outcome)
                                     {
                                         crate::route::ladder::note_low_check();
+                                        drop_failed_draft(history, on_event, &last_assistant);
                                         history.push(cabin_note(&note));
                                         continue;
                                     }
@@ -1793,6 +1889,7 @@ fn run_turn(
                                              attempts — escalating to frontier model.",
                                             lint.label
                                         )));
+                                        drop_failed_draft(history, on_event, &last_assistant);
                                         history.push(cabin_note(
                                             &crate::edit_verify::escalation_note(
                                                 &command, &output, attempts,
@@ -1881,6 +1978,7 @@ fn run_turn(
                                     crate::edit_verify::EditVerifyState::failure_note(&outcome)
                                 {
                                     crate::route::ladder::note_low_check();
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(&note));
                                     continue;
                                 }
@@ -1902,6 +2000,7 @@ fn run_turn(
                                          attempts — escalating to frontier model.",
                                         cmd.label
                                     )));
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(&crate::edit_verify::escalation_note(
                                         &command, &output, attempts,
                                     )));
@@ -1920,6 +2019,26 @@ fn run_turn(
                 // change.
                 if take_steers(input, history, &mut repeats) {
                     continue;
+                }
+                // A card, issue or file the reply says it saw is one a tool read
+                // this turn. The first miss sends the reply back; a repeat keeps
+                // the reply and ends it with a line saying nothing was read.
+                let mut unread_line = false;
+                if input.depth == 0 {
+                    if let Some(finding) = crate::post_check::unread_data(&last_assistant, ran)
+                        .into_iter()
+                        .next()
+                    {
+                        if unread_noted {
+                            unread_line = true;
+                        } else {
+                            unread_noted = true;
+                            crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
+                            history.push(cabin_note(&finding.detail));
+                            continue;
+                        }
+                    }
                 }
                 // Item 24: the reply's totals, test counts, claimed commits,
                 // pushes and edits, and what it says the checks found meet
@@ -1950,6 +2069,7 @@ fn run_turn(
                     if let Some(note) = crate::post_check::note(&findings) {
                         post_notes += 1;
                         crate::route::ladder::note_low_check();
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(&note));
                         continue;
                     }
@@ -1971,6 +2091,7 @@ fn run_turn(
                         ..Default::default()
                     };
                     crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, &last_assistant);
                     history.push(cabin_note(&gaps.note()));
                     continue;
                 }
@@ -1998,6 +2119,7 @@ fn run_turn(
                                 crate::route::ladder::note_low_check();
                             }
                             pushed_unchecked = unchecked;
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&note));
                             continue;
                         }
@@ -2034,6 +2156,7 @@ fn run_turn(
                                 if !unbacked_noted && ran.iter().all(|r| r.ok) {
                                     unbacked_noted = true;
                                     crate::route::ladder::note_low_check();
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(crate::drive::UNBACKED_DONE_NOTE));
                                     continue;
                                 }
@@ -2051,6 +2174,7 @@ fn run_turn(
                         {
                             mcp_miss_noted = true;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&format!(
                                 "A connected server's tools weren't found. Call connection_reload for {server}, then tool_search again. Don't ask the user to restart, reconnect or paste."
                             )));
@@ -2063,6 +2187,7 @@ fn run_turn(
                     {
                         handback_noted = true;
                         crate::route::ladder::note_low_check();
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(crate::drive::HANDBACK_NOTE));
                         continue;
                     }
@@ -2070,9 +2195,26 @@ fn run_turn(
                         if !announced_noted {
                             announced_noted = true;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&format!(
                                 "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
                             )));
+                            continue;
+                        }
+                        // The line would fire again. One repair first, while the
+                        // goal is unfinished, then the existing status line.
+                        if !announced_repair
+                            && announced_goal_unfinished(input.conversation_id, true)
+                        {
+                            announced_repair = true;
+                            crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
+                            if crate::route::live::step_on_device()
+                                || crate::route::local::is_local(input.model)
+                            {
+                                require_tool_next = true;
+                            }
+                            history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
                             continue;
                         }
                         on_event(LoopEvent::Thought(
@@ -2121,6 +2263,7 @@ fn run_turn(
                             close_continued = true;
                             close_steps = steps;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&note));
                             continue;
                         }
@@ -2136,6 +2279,7 @@ fn run_turn(
                         crate::hooks::on_stop(input.conversation_id, input.workspace, "Stop", false)
                     {
                         stop_hook_active = true;
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
                         continue;
                     }
@@ -2145,6 +2289,13 @@ fn run_turn(
                 // queued steer is handed back unsent.
                 if take_steers(input, history, &mut repeats) {
                     continue;
+                }
+                if unread_line {
+                    stop_with_note(
+                        history,
+                        on_event,
+                        crate::post_check::NOTHING_READ_LINE.into(),
+                    );
                 }
                 finalize_grounding(
                     &last_assistant,
@@ -2725,6 +2876,7 @@ fn run_turn(
             let cancelled = input.cancel.is_cancelled();
             let halted = stop_for_halt(input);
             let mut did_for_nonstop = crate::stall::Did::Nothing;
+            let mut stall_blocked = None;
             if !refused {
                 let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
                 did_for_nonstop = did;
@@ -2733,8 +2885,7 @@ fn run_turn(
                 if let Some(crate::stall::RecoveryStep::Blocked(msg)) =
                     stall_tracker.note_call(&call.name, &call.arguments, did, &output)
                 {
-                    stop_with_note(history, on_event, msg);
-                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                    stall_blocked = Some(msg);
                 }
             }
             crate::post_check::note_ran(ran, call, &output);
@@ -2836,6 +2987,21 @@ fn run_turn(
                 push_refusal(history, input.conversation_id, call, output);
             } else {
                 push_output(history, input.conversation_id, call, output);
+            }
+            if let Some(msg) = stall_blocked {
+                if !cancelled && !halted {
+                    call_i += 1;
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        &msg,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    stop_with_note(history, on_event, msg);
+                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
+                }
             }
             if let Some(ns_reason) = nonstop_stop {
                 if !cancelled && !halted {
@@ -3163,6 +3329,7 @@ fn emit_content_delta(
     text: &str,
     think_tags: &mut grokhub_core::ThinkTagFold,
     thoughts: &mut Option<grokhub_core::conversation::CasualThoughts>,
+    tool_tags: &mut grokhub_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
@@ -3171,6 +3338,7 @@ fn emit_content_delta(
     emit_think_tag_out(
         think_tags.push(text),
         thoughts,
+        tool_tags,
         shown,
         held_text,
         hold_stream,
@@ -3181,6 +3349,7 @@ fn emit_content_delta(
 fn emit_think_tag_out(
     out: grokhub_core::ThinkTagOut,
     thoughts: &mut Option<grokhub_core::conversation::CasualThoughts>,
+    tool_tags: &mut grokhub_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
@@ -3201,12 +3370,48 @@ fn emit_think_tag_out(
         return;
     }
     flush_thoughts(thoughts, on_event);
-    shown.push_str(&out.body);
-    if hold_stream {
-        held_text.push_str(&out.body);
-    } else {
-        on_event(LoopEvent::Text(out.body));
+    let visible = tool_tags.feed(&out.body);
+    if visible.is_empty() {
+        return;
     }
+    shown.push_str(&visible);
+    if hold_stream {
+        held_text.push_str(&visible);
+    } else {
+        on_event(LoopEvent::Text(visible));
+    }
+}
+
+/// Names on the tool list this turn actually sent.
+fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            function
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Written tags whose names this turn offered, in order, as real calls.
+fn promote_written_calls(text: &str, offered: &[String]) -> Vec<FunctionCall> {
+    grokhub_core::tool_tags::written_calls(text)
+        .into_iter()
+        .filter(|call| offered.iter().any(|name| name == &call.name))
+        .enumerate()
+        .map(|(i, call)| FunctionCall {
+            call_id: format!("written-{i}"),
+            name: call.name,
+            arguments: if call.body.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                call.body
+            },
+        })
+        .collect()
 }
 
 fn cabin_note(text: &str) -> InputItem {
@@ -4945,6 +5150,33 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static RECORDED_TOOL_LISTS: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct ToolListRecord {
+        prev: Option<Vec<Vec<String>>>,
+    }
+
+    impl ToolListRecord {
+        fn start() -> Self {
+            let prev = RECORDED_TOOL_LISTS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+            Self { prev }
+        }
+
+        fn lists() -> Vec<Vec<String>> {
+            RECORDED_TOOL_LISTS.with(|slot| slot.borrow().clone().unwrap_or_default())
+        }
+    }
+
+    impl Drop for ToolListRecord {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            RECORDED_TOOL_LISTS.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+
     impl ModelClient for Script {
         fn stream(
             &self,
@@ -4952,6 +5184,16 @@ mod tests {
             cancel: &CancelToken,
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<crate::TurnOutput, ClientError> {
+            RECORDED_TOOL_LISTS.with(|slot| {
+                if let Some(seen) = slot.borrow_mut().as_mut() {
+                    seen.push(
+                        req.tools
+                            .iter()
+                            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                            .collect(),
+                    );
+                }
+            });
             let n = self.seen.lock().unwrap().len();
             self.seen.lock().unwrap().push(req.input.clone());
             if n == 0 {
@@ -5073,6 +5315,18 @@ mod tests {
         steer: &SteerQueue,
         halt: &dyn HaltCheck,
     ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        run_prompt(client, dir, max_turns, cancel, steer, halt, "read the note")
+    }
+
+    fn run_prompt(
+        client: &dyn ModelClient,
+        dir: &std::path::Path,
+        max_turns: u32,
+        cancel: &CancelToken,
+        steer: &SteerQueue,
+        halt: &dyn HaltCheck,
+        prompt: &str,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
         let input = LoopIn {
             client,
             workspace: dir,
@@ -5100,7 +5354,7 @@ mod tests {
         let mut history = Vec::new();
         let mut events = Vec::new();
         crate::perm::clear_conversation("conv");
-        let out = run_loop(&input, &mut history, "read the note", None, &mut |ev| {
+        let out = run_loop(&input, &mut history, prompt, None, &mut |ev| {
             events.push(ev)
         });
         (out, history, events)
@@ -5124,6 +5378,7 @@ mod tests {
                 mood: "calm",
                 background: false,
                 hour: Some(20),
+                carried: None,
             },
         );
         let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
@@ -8116,13 +8371,14 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let cap_client = AlwaysTool {
             calls: AtomicUsize::new(0),
         };
+        let cap_cid = format!("loop-guards-{}", std::process::id());
         let input = LoopIn {
             client: &cap_client,
             workspace: &dir,
             model: "grok-4.7",
             effort: None,
             system: "",
-            conversation_id: "c",
+            conversation_id: &cap_cid,
             max_turns: 2,
             usage_base: Usage::default(),
             cancel: &CancelToken::new(),
@@ -10501,6 +10757,8 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 "write".to_string(),
                 "search_replace".to_string(),
                 "run_terminal_command".to_string(),
+                "board_cards".to_string(),
+                "todo_write".to_string(),
             ]
         );
         assert_eq!(offered[0].len(), tools::coding::CODING_TOOLS_LIVE);
@@ -11296,6 +11554,174 @@ linter (or run the changed file) before you finish: a re-read or git status does
             format!("msg-{}", MAX_STEER_QUEUE + 2)
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plays its turns in order and, while the first one streams, the person
+    /// types `note` into the running reply. A turn whose text is `None`
+    /// answers from what it was sent: `with` when the note reached it.
+    struct TypedMidTurn {
+        turns: Mutex<Vec<(Vec<FunctionCall>, Option<String>)>>,
+        seen: Mutex<Vec<Vec<InputItem>>>,
+        steer: SteerQueue,
+        note: &'static str,
+        with: &'static str,
+        without: &'static str,
+    }
+
+    impl ModelClient for TypedMidTurn {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let first = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.input.clone());
+                seen.len() == 1
+            };
+            if first {
+                assert!(self.steer.try_push(self.note));
+            }
+            let (calls, text) = {
+                let mut turns = self.turns.lock().unwrap();
+                if turns.is_empty() {
+                    (Vec::new(), None)
+                } else {
+                    turns.remove(0)
+                }
+            };
+            let text = text.unwrap_or_else(|| {
+                let sent = format!("{:?}", req.input);
+                if sent.contains(self.note) {
+                    self.with
+                } else {
+                    self.without
+                }
+                .to_string()
+            });
+            if !text.is_empty() {
+                sink(StreamEvent::TextDelta(text.clone()));
+            }
+            Ok(crate::TurnOutput {
+                text,
+                calls,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn typed_mid_turn(
+        turns: Vec<(Vec<FunctionCall>, Option<String>)>,
+        steer: &SteerQueue,
+        note: &'static str,
+    ) -> TypedMidTurn {
+        TypedMidTurn {
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+            steer: steer.clone(),
+            note,
+            with: "src-tauri/src/main.rs, src-tauri/src/lib.rs",
+            without: "src/main.rs",
+        }
+    }
+
+    /// AC-1: a message typed mid-turn lands after the running tool's output
+    /// and before the next tool call, in the same reply.
+    #[test]
+    fn a_mid_turn_message_lands_between_the_tool_output_and_the_next_call() {
+        let dir = workspace("steer-step-order");
+        std::fs::write(dir.join("note.txt"), "tool-out-alpha").unwrap();
+        let steer = SteerQueue::new();
+        let client = typed_mid_turn(
+            vec![
+                (
+                    vec![call(
+                        "tool-call-alpha",
+                        "read_file",
+                        r#"{"target_file":"note.txt"}"#,
+                    )],
+                    Some(String::new()),
+                ),
+                (
+                    vec![call(
+                        "tool-call-beta",
+                        "read_file",
+                        r#"{"target_file":"note.txt"}"#,
+                    )],
+                    Some(String::new()),
+                ),
+                (Vec::new(), Some("formatted with rustfmt".into())),
+            ],
+            &steer,
+            "use rustfmt instead",
+        );
+        let (out, history, _events) =
+            run_with(&client, &dir, 6, &CancelToken::new(), &steer, &NeverHalt);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(steer.is_empty());
+        let at = |want: &dyn Fn(&InputItem) -> bool| {
+            history
+                .iter()
+                .position(want)
+                .unwrap_or_else(|| panic!("{history:?}"))
+        };
+        let alpha_out = at(&|i| {
+            matches!(i, InputItem::FunctionCallOutput { call_id, output }
+                if call_id == "tool-call-alpha" && output.contains("tool-out-alpha"))
+        });
+        let typed = at(&|i| {
+            matches!(i, InputItem::Message { role, .. } if role == "user")
+                && crate::compact::message_text(i).contains("use rustfmt instead")
+        });
+        let beta = at(
+            &|i| matches!(i, InputItem::FunctionCall { call_id, .. } if call_id == "tool-call-beta"),
+        );
+        assert!(alpha_out < typed, "{history:?}");
+        assert!(typed < beta, "{history:?}");
+        assert_eq!(client.seen.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-3: the narrowing typed mid-turn reaches the very next model call,
+    /// and the reply it ends with follows it.
+    #[test]
+    fn a_narrowing_typed_mid_turn_shapes_the_same_reply() {
+        let dir = workspace("steer-narrow");
+        let steer = SteerQueue::new();
+        let client = typed_mid_turn(
+            vec![
+                (
+                    vec![call("ls", "list_dir", r#"{"path":"."}"#)],
+                    Some(String::new()),
+                ),
+                (Vec::new(), None),
+            ],
+            &steer,
+            "only list files under src-tauri",
+        );
+        let (out, history, _events) = run_prompt(
+            &client,
+            &dir,
+            4,
+            &CancelToken::new(),
+            &steer,
+            &NeverHalt,
+            "list the rust files",
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(!format!("{:?}", seen[0]).contains("only list files under src-tauri"));
+        assert!(format!("{:?}", seen[1]).contains("only list files under src-tauri"));
+        let last = history
+            .iter()
+            .rev()
+            .find(|i| matches!(i, InputItem::Message { role, .. } if role == "assistant"))
+            .map(crate::compact::message_text)
+            .unwrap_or_else(|| panic!("{history:?}"));
+        assert_eq!(last, "src-tauri/src/main.rs, src-tauri/src/lib.rs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12543,7 +12969,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 && matches!(&content[0], ContentPart::InputText(t) if t.contains("report_findings"))
         ));
         assert!(!stored);
-        // Any other written call is not run: one note, then the reply.
+        // A written call whose name this turn offered runs as a real call.
         let conv = format!("written-other-{}", std::process::id());
         let script = scripted(vec![
             turn("<web_search>{\"query\":\"aqir\"}</web_search>", Vec::new()),
@@ -12551,14 +12977,309 @@ linter (or run the changed file) before you finish: a re-read or git status does
         ]);
         let (out, history, _) = run_drive(&script, &dir, &conv);
         assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert!(script.seen.lock().unwrap().len() >= 2);
         assert!(
-            user_texts(&history)
+            history.iter().any(|item| matches!(
+                item,
+                InputItem::FunctionCall { name, arguments, .. }
+                    if name == "web_search" && arguments.contains("\"query\":\"aqir\"")
+            )),
+            "{history:?}"
+        );
+        assert!(
+            !user_texts(&history)
                 .iter()
                 .any(|t| t.contains("Your reply wrote <web_search> as text")),
             "{:?}",
             user_texts(&history)
         );
+    }
+
+    /// A fake on-device runtime. `chat_tools` returns the next scripted reply
+    /// and records each request, so a local turn never starts llama-server.
+    struct ScriptedLocal {
+        turns: Mutex<Vec<String>>,
+        seen: Mutex<Vec<Vec<InputItem>>>,
+    }
+
+    impl crate::route::local::LocalRuntime for ScriptedLocal {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "label": labels.first().copied().unwrap_or("routine"),
+                "score": 1.0
+            }))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "noted" }))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.2 }))
+        }
+        fn chat_tools(
+            &self,
+            req: &ResponsesRequest,
+            _: &CancelToken,
+        ) -> Result<crate::TurnOutput, String> {
+            self.seen.lock().unwrap().push(req.input.clone());
+            let mut turns = self.turns.lock().unwrap();
+            let text = if turns.is_empty() {
+                String::new()
+            } else {
+                turns.remove(0)
+            };
+            Ok(crate::TurnOutput {
+                text,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn run_local_script(
+        replies: &[&str],
+        dir: &std::path::Path,
+        conv: &str,
+        ask: &str,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Vec<Vec<InputItem>>) {
+        let local = Arc::new(ScriptedLocal {
+            turns: Mutex::new(replies.iter().map(|s| (*s).to_string()).collect()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let _on = crate::route::local::ForceOn::with(Some(local.clone()));
+        let script = scripted(Vec::new());
+        let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+        let input = LoopIn {
+            client: &script,
+            workspace: dir,
+            model: "local:qwen3-coder-30b-a3b",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: conv,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let mut events = Vec::new();
+        let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
+        let seen = local.seen.lock().unwrap().clone();
+        (out, history, events, seen)
+    }
+
+    fn written_names(history: &[InputItem]) -> Vec<String> {
+        history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCall { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shown_lines(events: &[LoopEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn qwen_xml_runs_notion_query_and_asks_again() {
+        let dir = workspace("qwen-xml-one");
+        let conv = format!("qwen-xml-one-{}", std::process::id());
+        crate::perm::clear_conversation(&conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _job = bind_job_tool_set(conv.clone(), crate::tools::ToolSet::only(["notion_query"]));
+        let _stub = tools::install_written_stub(&[("notion_query", r#"{"ok":true}"#)]);
+        let (out, history, events, seen) = run_local_script(
+            &[
+                "<function=notion_query><parameter=query>open cards</parameter></function>",
+                "Found the open cards.",
+            ],
+            &dir,
+            &conv,
+            "open cards",
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(seen.len() >= 2, "the loop stopped on the XML text");
+        assert_eq!(written_names(&history), vec!["notion_query".to_string()]);
+        assert!(history.iter().any(|item| matches!(
+            item,
+            InputItem::FunctionCall { name, arguments, .. }
+                if name == "notion_query" && arguments == "{\"query\":\"open cards\"}"
+        )));
+        assert!(
+            seen[1].iter().any(|item| matches!(
+                item,
+                InputItem::FunctionCallOutput { output, .. } if output.contains("{\"ok\":true}")
+            )),
+            "{:?}",
+            seen[1]
+        );
+        let shown = shown_lines(&events);
+        assert!(!shown.contains("<function="), "{shown}");
+        assert!(!shown.contains("<parameter="), "{shown}");
+        assert!(!shown.contains("</function>"), "{shown}");
+        clear_job_tool_set(&conv);
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen_xml_runs_two_calls_in_order() {
+        let dir = workspace("qwen-xml-two");
+        let conv = format!("qwen-xml-two-{}", std::process::id());
+        crate::perm::clear_conversation(&conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        std::fs::write(dir.join("probe.txt"), "probe-marker\n").unwrap();
+        let _job = bind_job_tool_set(
+            conv.clone(),
+            crate::tools::ToolSet::only(["notion_query", "read_file"]),
+        );
+        let _stub = tools::install_written_stub(&[("notion_query", r#"{"ok":true}"#)]);
+        let text = "I'll look that up.\n<function=notion_query><parameter=query>open cards</parameter></function>\n<function=read_file><parameter=target_file>probe.txt</parameter></function>";
+        let (out, history, events, seen) = run_local_script(
+            &[text, "Both results are in."],
+            &dir,
+            &conv,
+            "look up the card",
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            written_names(&history),
+            vec!["notion_query".to_string(), "read_file".to_string()]
+        );
+        assert!(seen.len() >= 2);
+        assert!(
+            seen[1].iter().any(|item| matches!(
+                item,
+                InputItem::FunctionCallOutput { output, .. } if output.contains("{\"ok\":true}")
+            )),
+            "{:?}",
+            seen[1]
+        );
+        assert!(
+            seen[1].iter().any(|item| matches!(
+                item,
+                InputItem::FunctionCallOutput { output, .. } if output.contains("probe-marker")
+            )),
+            "{:?}",
+            seen[1]
+        );
+        let shown = shown_lines(&events);
+        assert!(!shown.contains("<function="), "{shown}");
+        assert!(!shown.contains("<parameter="), "{shown}");
+        assert!(!shown.contains("</function>"), "{shown}");
+        assert!(shown.contains("I'll look that up."), "{shown}");
+        clear_job_tool_set(&conv);
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_todo_write_updates_the_list() {
+        let shapes = [
+            "<todo_write>{\"todos\":[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]}</todo_write>",
+            "<function=todo_write><parameter=todos>[{\"id\":\"1\",\"content\":\"fetch the card\",\"status\":\"in_progress\"}]</parameter></function>",
+        ];
+        for (i, text) in shapes.iter().enumerate() {
+            let dir = workspace(&format!("qwen-todo-{i}"));
+            let conv = format!("qwen-todo-{i}-{}", std::process::id());
+            crate::perm::clear_conversation(&conv);
+            crate::session_tools::invalidate_todos(&conv);
+            let _cfg = crate::perm::ConfigGuard::set(&dir);
+            let _job = bind_job_tool_set(conv.clone(), crate::tools::ToolSet::only(["todo_write"]));
+            let (out, history, events, _) =
+                run_local_script(&[*text, "List is up."], &dir, &conv, "fetch the card");
+            // The row stays in_progress, so the goal drive keeps asking. That is
+            // MaxTurns, and the XML itself ran once.
+            assert_eq!(out.stop, StopReason::MaxTurns, "{text} {:?}", out.stop);
+            assert_eq!(
+                written_names(&history),
+                vec!["todo_write".to_string()],
+                "{text}"
+            );
+            let rows = crate::session_tools::todos_for(&conv);
+            assert_eq!(rows.len(), 1, "{text} {rows:?}");
+            assert_eq!(rows[0].id, "1");
+            assert_eq!(rows[0].content, "fetch the card");
+            assert_eq!(rows[0].status, "in_progress");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                LoopEvent::Todos(items)
+                    if items.len() == 1
+                        && items[0].id == "1"
+                        && items[0].content == "fetch the card"
+                        && items[0].status == "in_progress"
+            )));
+            let shown = shown_lines(&events);
+            assert!(!shown.contains("<todo_write>"), "{shown}");
+            assert!(!shown.contains("</todo_write>"), "{shown}");
+            assert!(!shown.contains("<function="), "{shown}");
+            crate::session_tools::invalidate_todos(&conv);
+            clear_job_tool_set(&conv);
+            crate::perm::clear_conversation(&conv);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn qwen_function_tags_follow_the_offered_list() {
+        let offered = [
+            "read_file",
+            "grep",
+            "run_terminal_command",
+            "todo_write",
+            "notion__notion-fetch",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        for name in &offered {
+            let text = format!("<function={name}><parameter=path>x</parameter></function>");
+            let calls = promote_written_calls(&text, &offered);
+            assert_eq!(calls.len(), 1, "{name}");
+            assert_eq!(calls[0].name, *name);
+            assert_eq!(calls[0].arguments, "{\"path\":\"x\"}");
+        }
+        let outsider = "<function=definitely_not_a_tool><parameter=path>x</parameter></function>";
+        assert!(promote_written_calls(outsider, &offered).is_empty());
+
+        let dir = workspace("qwen-outsider");
+        let conv = format!("qwen-outsider-{}", std::process::id());
+        crate::perm::clear_conversation(&conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _job = bind_job_tool_set(conv.clone(), crate::tools::ToolSet::only(["read_file"]));
+        let (out, history, events, _) =
+            run_local_script(&[outsider, "Nothing ran."], &dir, &conv, "try a fake tool");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(
+            !written_names(&history)
+                .iter()
+                .any(|name| name == "definitely_not_a_tool"),
+            "{history:?}"
+        );
+        let shown = shown_lines(&events);
+        assert!(!shown.contains("<function="), "{shown}");
+        assert!(!shown.contains("<parameter="), "{shown}");
+        assert!(!shown.contains("</function>"), "{shown}");
+        clear_job_tool_set(&conv);
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13463,6 +14184,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             ("glob", r#"{"pattern":"**/*.rs","path":"crates"}"#, "crates"),
             ("repo_map", r#"{"path":"crates"}"#, "crates"),
             ("repo_map", "{}", ALL),
+            ("board_cards", r#"{"assigned":"Nyx"}"#, ALL),
             (
                 "lsp",
                 r#"{"operation":"definition","path":"crates/lib.rs","line":1}"#,
@@ -13820,7 +14542,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 85);
+        assert_eq!(native.len(), 86);
     }
 
     #[test]
@@ -15105,6 +15827,194 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn nyx_page() -> serde_json::Value {
+        serde_json::json!({
+            "results": [{
+                "Name": "Nyx trial 1: add edge-case tests for combine_score in recall_score.rs (small real change on the local model)",
+                "Order": 0.09,
+                "Status": "Ready",
+                "Assigned": "Nyx",
+                "url": "https://app.notion.com/p/nyx-trial-1"
+            }]
+        })
+    }
+
+    fn install_nyx_board() -> (
+        crate::tools::board_cards::BoardForTests,
+        crate::tools::board_cards::NotionForTests,
+    ) {
+        use std::sync::Mutex;
+        struct Tape {
+            answer: serde_json::Value,
+            calls: Mutex<Vec<serde_json::Value>>,
+        }
+        impl crate::board_notion::NotionCall for Tape {
+            fn call(
+                &self,
+                _tool: &str,
+                args: &serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                self.calls.lock().unwrap().push(args.clone());
+                Ok(self.answer.clone())
+            }
+        }
+        let board = crate::tools::board_cards::BoardForTests::set(Some(
+            grokhub_core::board_watch::ProjectBoard::notion(
+                "loadout",
+                "00000000-0000-4000-8000-000000000001",
+                "Nyx",
+            ),
+        ));
+        let notion = crate::tools::board_cards::NotionForTests::set(std::sync::Arc::new(Tape {
+            answer: nyx_page(),
+            calls: Mutex::new(Vec::new()),
+        }));
+        (board, notion)
+    }
+
+    fn code_goal_script(
+        goal: &str,
+        turns: Vec<ScriptTurn>,
+    ) -> (Vec<Vec<String>>, Vec<String>, Vec<InputItem>) {
+        let dir = workspace("board-cards-goal");
+        let conv = format!("board-cards-{}", std::process::id());
+        crate::code_guard::set(&conv, Some(std::sync::Arc::new(|_, _, _| None)));
+        let _lean = crate::tools::coding::ForceGuard::set(Some(true));
+        let _lists = ToolListRecord::start();
+        let script = Script {
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let mut history = vec![user_message(goal, None)];
+        let mut called = Vec::new();
+        let _out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: "",
+                conversation_id: &conv,
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, true, false),
+                desktop: None,
+                permits: &Answer {
+                    answer: PermAnswer::Allow,
+                    asks: AtomicUsize::new(0),
+                },
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+            },
+            &mut history,
+            goal,
+            None,
+            &mut |ev| {
+                if let LoopEvent::Tool { name, status, .. } = ev {
+                    if status == "completed" || status == "failed" {
+                        called.push(name);
+                    }
+                }
+            },
+        );
+        crate::code_guard::set(&conv, None);
+        let lists = ToolListRecord::lists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (lists, called, history)
+    }
+
+    #[test]
+    fn a_named_card_offers_only_board_cards_then_the_code_tools() {
+        let _board = install_nyx_board();
+        let (lists, _called, _history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![
+                ScriptTurn::calls(
+                    vec![call("c1", "board_cards", r#"{"assigned":"Nyx"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Your card is Nyx trial 1"),
+            ],
+        );
+        assert_eq!(lists[0], vec!["board_cards".to_string()], "{lists:?}");
+        assert!(
+            lists[1].iter().any(|name| name == "read_file")
+                && lists[1].iter().any(|name| name == "run_terminal_command"),
+            "second request should list the code tools: {:?}",
+            lists.get(1)
+        );
+    }
+
+    #[test]
+    fn a_readme_typo_is_not_narrowed_to_board_cards() {
+        let _board = install_nyx_board();
+        let (lists, _, _) =
+            code_goal_script("fix the typo in README", vec![ScriptTurn::text("Fixed.")]);
+        assert!(lists[0].len() > 1, "{lists:?}");
+        assert!(lists[0].iter().any(|name| name == "read_file"));
+        assert_ne!(lists[0], vec!["board_cards".to_string()]);
+    }
+
+    #[test]
+    fn a_named_card_calls_board_cards_and_says_the_card() {
+        let _board = install_nyx_board();
+        let (_lists, called, history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![
+                ScriptTurn::calls(
+                    vec![call("c1", "board_cards", r#"{"assigned":"Nyx"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Your card is Nyx trial 1"),
+            ],
+        );
+        assert_eq!(called, vec!["board_cards".to_string()]);
+        let final_reply = history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                InputItem::Message { role, content } if role == "assistant" => {
+                    content.iter().find_map(|part| match part {
+                        ContentPart::InputText(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("assistant reply");
+        assert!(final_reply.contains("Nyx trial 1"), "{final_reply}");
+    }
+
+    #[test]
+    fn no_board_does_not_narrow_the_first_request() {
+        let _board = crate::tools::board_cards::BoardForTests::set(None);
+        let (lists, _, history) = code_goal_script(
+            "you have a card in the notion command center",
+            vec![ScriptTurn::text("I cannot see a board.")],
+        );
+        assert!(lists[0].len() > 1, "{lists:?}");
+        assert_ne!(lists[0], vec!["board_cards".to_string()]);
+        let noted = history.iter().any(|item| match item {
+            InputItem::Message { content, .. } => content.iter().any(|part| match part {
+                ContentPart::InputText(text) => text.contains(crate::tools::board_cards::NO_BOARD),
+                _ => false,
+            }),
+            _ => false,
+        });
+        assert!(noted, "expected a cabin note that no board is configured");
+    }
+
     #[test]
     fn scripted_code_turn_use_notion_connection_calls_notion_first_without_read_file() {
         let dir = workspace("0119-notion-turn");
@@ -15560,6 +16470,231 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     /// Second-time-bug rule (0.00092): verify `announced_not_done` guards every
+    fn visible_reply(events: &[LoopEvent]) -> String {
+        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        for event in events {
+            match event {
+                LoopEvent::Text(text) => fold.push_text(text),
+                LoopEvent::Tool { .. } => fold.saw_tool(),
+                LoopEvent::DraftDropped => fold.drop_draft(),
+                _ => {}
+            }
+        }
+        fold.text().to_string()
+    }
+
+    fn note_bodies(items: &[InputItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                    ContentPart::InputText(text) => {
+                        crate::compact::cabin_note_body(text).map(str::to_string)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_and_call(text: &str, name: &str, arguments: &str) -> ScriptTurn {
+        ScriptTurn {
+            text: text.into(),
+            calls: vec![call("r1", name, arguments)],
+            usage: Usage::default(),
+            truncated: false,
+        }
+    }
+
+    /// AC-1: a nudged draft is dropped. The host-visible reply is only the final attempt.
+    #[test]
+    fn a_nudged_draft_is_replaced_by_the_final_attempt() {
+        let dir = workspace("draft-ac1");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&[
+            "Draft one: I'll check the card.",
+            "Final answer: the card is 0.09.",
+        ]);
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        let visible = visible_reply(&events);
+        assert_eq!(visible, "Final answer: the card is 0.09.");
+        assert!(!visible.contains("Draft one"), "{visible}");
+        let stored = input_text(&history);
+        assert!(!stored.contains("Draft one"), "{stored}");
+        assert!(stored.contains("(previous attempt discarded)"), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-2: narration, a tool, then the answer stay visible in that order.
+    #[test]
+    fn narration_before_a_tool_call_stays_with_the_answer() {
+        let dir = workspace("draft-ac2");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        std::fs::write(dir.join("probe.txt"), "a\nb\nc\n").unwrap();
+        let script = Script {
+            turns: Mutex::new(vec![
+                text_and_call(
+                    "I'll look that up.",
+                    "read_file",
+                    r#"{"target_file":"probe.txt"}"#,
+                ),
+                ScriptTurn::text("Done: probe.txt has 3 lines."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let visible = visible_reply(&events);
+        let look = visible
+            .find("I'll look that up.")
+            .expect("narration stays visible");
+        let done = visible
+            .find("Done: probe.txt has 3 lines.")
+            .expect("answer stays visible");
+        assert!(look < done, "{visible}");
+        let reads = history
+            .iter()
+            .filter(
+                |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
+            )
+            .count();
+        assert_eq!(reads, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-4: the second announced miss repairs once, then the tool runs.
+    #[test]
+    fn a_second_announced_miss_repairs_once_then_the_tool_runs() {
+        let dir = workspace("draft-ac4");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        std::fs::write(dir.join("probe.txt"), "a\nb\nc\n").unwrap();
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::text("Let me check the card."),
+                ScriptTurn::text("Let me check the card."),
+                text_and_call("", "read_file", r#"{"target_file":"probe.txt"}"#),
+                ScriptTurn::text("probe.txt has 3 lines."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let repair = "Make the tool call now. Reply with the tool call only, no text.";
+        assert!(
+            !note_bodies(&seen[1]).iter().any(|note| note == repair),
+            "repair note is not sent before call 2: {:?}",
+            note_bodies(&seen[1])
+        );
+        assert!(
+            note_bodies(&seen[2]).iter().any(|note| note == repair),
+            "repair note before call 3: {:?}",
+            note_bodies(&seen[2])
+        );
+        drop(seen);
+        let reads = history
+            .iter()
+            .filter(
+                |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
+            )
+            .count();
+        assert_eq!(reads, 1);
+        assert_eq!(visible_reply(&events), "probe.txt has 3 lines.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-5: one nudge, one repair, then the existing status line. Three calls.
+    #[test]
+    fn an_announced_stall_repairs_once_then_ends_with_the_status_line() {
+        let dir = workspace("draft-ac5");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&[
+            "Let me check the card.",
+            "Let me check the card.",
+            "Let me check the card.",
+        ]);
+        let (out, _, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 3);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LoopEvent::Thought(text) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
+        )));
+        assert_eq!(
+            crate::drive::UNBACKED_ANNOUNCED_LINE,
+            "Nothing ran this turn: no tool was called to do what was announced."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-6: a plain reply is one call and gets no repair.
+    #[test]
+    fn a_plain_reply_is_one_call_with_no_repair() {
+        let dir = workspace("draft-ac6");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&["Hello."]);
+        let (out, _, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 1);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "Hello.");
+        let stored = events.iter().any(|event| {
+            matches!(event, LoopEvent::Thought(text) if text.contains("Make the tool call now"))
+        });
+        assert!(!stored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `Intent` variant at depth 0 and `if turn.calls.is_empty()` in `run.rs`
     /// has no early `StopReason::EndTurn` return before `announced_not_done`.
     #[test]
@@ -15614,6 +16749,72 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert!(
             early_end.is_none(),
             "found StopReason::EndTurn in empty-calls block before announced_not_done"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const UNREAD_CLAIM: &str =
+        "Yeah, I see the card... It's about checking the agent code structure";
+    const UNREAD_NOTE: &str = "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet.";
+
+    /// AC-5 (0.117694): a card claim with no read is dropped and sent back once.
+    #[test]
+    fn a_card_claim_with_no_read_is_dropped_and_sent_back_once() {
+        let dir = workspace("unread-card-once");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let script = said(&[UNREAD_CLAIM, "I haven't read the card yet."]);
+        let (out, history, events) = run_drive(&script, &dir, "unread-card-once");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "I haven't read the card yet.");
+        assert_eq!(note_bodies(&history), vec![UNREAD_NOTE.to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-5: with the card fetched through the connector, the same claim stands.
+    #[test]
+    fn a_card_claim_after_a_connector_fetch_is_left_alone() {
+        let dir = workspace("unread-card-fetched");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "notion-fetch",
+            "Fetch a Notion page",
+            true,
+        )]);
+        let script = scripted(vec![
+            turn(
+                "",
+                vec![call("c1", "notion__notion-fetch", r#"{"id":"card"}"#)],
+            ),
+            turn("The card says Nyx trial 1.", Vec::new()),
+        ]);
+        let (out, history, events) = run_drive(&script, &dir, "unread-card-fetched");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "The card says Nyx trial 1.");
+        assert_eq!(note_bodies(&history), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-6: a repeat claim ends the turn with the status line, in three calls at most.
+    #[test]
+    fn a_repeat_card_claim_ends_with_the_nothing_read_line() {
+        let dir = workspace("unread-card-repeat");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let script = said(&[UNREAD_CLAIM, UNREAD_CLAIM, UNREAD_CLAIM]);
+        let (out, _, events) = run_drive(&script, &dir, "unread-card-repeat");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            visible_reply(&events),
+            format!("{UNREAD_CLAIM}\n\nNothing was read this turn: the claim above is unverified.")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

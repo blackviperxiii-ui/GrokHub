@@ -155,6 +155,12 @@ pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
             .filter(|def| (def.visible)(gate) && set.allows(def.name))
             .map(|def| (def.schema)())
             .collect();
+        for tool in crate::session_tools::schemas() {
+            let name = tool["name"].as_str().unwrap_or("");
+            if set.allows(name) && !tools.iter().any(|t| t["name"].as_str() == Some(name)) {
+                tools.push(tool);
+            }
+        }
         // Strict coding sets omit MCP from `all_defs`; when `with_mcp` is on
         // (Code tab), append connector tools from the full schema list.
         if set.mcp {

@@ -818,6 +818,8 @@ fn live_on() -> bool {
 #[derive(Debug, Clone, Default)]
 struct Pending {
     turn: u64,
+    /// When the turn's first call was steered (ms).
+    at: u64,
     ctx: String,
     arm: String,
     base: String,
@@ -936,6 +938,7 @@ pub fn steer(
     let model = route.base.clone().unwrap_or_else(|| route.model.clone());
     let mut wait = Pending {
         turn: s.turn,
+        at: now_ms,
         ctx: s.ctx.clone(),
         arm: arm_id(&model, route.effort.as_deref()),
         p: 1.0,
@@ -1030,6 +1033,17 @@ pub fn note_shadow(key: &str, turn: u64, cand: &str, arm: String) {
             p.shadow.insert(cand.to_string(), arm);
         }
     });
+}
+
+/// The task type and `model@effort` arm of `key`'s turn the learner saw at or
+/// after `since_ms`: `None` for a turn it never saw or skipped, so an older
+/// turn's arm never stands in for this one.
+pub fn pending_arm(key: &str, since_ms: u64) -> Option<(String, String)> {
+    pending(|map| {
+        let p = map.get(key).filter(|p| !p.skip && p.at >= since_ms)?;
+        let kind = p.ctx.split('|').nth(1).filter(|k| !k.is_empty())?;
+        Some((kind.to_string(), p.arm.clone()))
+    })
 }
 
 /// `key`'s turn `turn` is not the learner's: nothing about it is logged or
