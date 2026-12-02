@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeBackupRestoreResult, CodePanelSettings as PanelSettingsData, CodePanelState } from "./api";
@@ -12,8 +12,9 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+import source from "./CodePanelSettings.tsx?raw";
 import {
-  BACKUP_RISKY_LABEL,
+  BACKUPS_AUTO_NOTE,
   BACKUPS_EMPTY,
   CodePanelSettings,
   HARD_RULE_NOTE,
@@ -28,7 +29,6 @@ function stateFixture(over: Partial<CodePanelState> = {}): CodePanelState {
     settings: {
       localOnlyNonstop: false,
       codeLocalOnly: false,
-      backupBeforeRisky: false,
       maxRepeatedFailures: 3,
       stallTimeoutMins: 15,
       backupRetentionWarn: 20,
@@ -47,30 +47,25 @@ describe("CodePanelSettings", () => {
     api.codePanelBackupRestore.mockReset();
   });
 
-  it("renders both toggles off by default and shows the hard-class rule note", async () => {
+  it("renders the nonstop toggle off by default, with no backup toggle, and shows the hard-class rule note", async () => {
     api.codePanelState.mockResolvedValue(stateFixture());
     render(<CodePanelSettings />);
 
     const localToggle = await screen.findByRole("switch", { name: LOCAL_NONSTOP_LABEL });
-    const backupToggle = screen.getByRole("switch", { name: BACKUP_RISKY_LABEL });
     expect(localToggle).toHaveAttribute("aria-checked", "false");
-    expect(backupToggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.getAllByRole("switch")).toHaveLength(1);
+    expect(screen.getByText(BACKUPS_AUTO_NOTE)).toBeInTheDocument();
     expect(screen.getByText(HARD_RULE_NOTE)).toBeInTheDocument();
     expect(screen.getByText(BACKUPS_EMPTY)).toBeInTheDocument();
   });
 
-  it("saves toggles per project and shows the Local route chip when enabled", async () => {
+  it("saves the nonstop toggle per project and shows the Local route chip when enabled", async () => {
     const initial = stateFixture();
     const afterLocal = stateFixture({
       settings: { ...initial.settings, localOnlyNonstop: true, codeLocalOnly: true },
     });
-    const afterBoth = stateFixture({
-      settings: { ...afterLocal.settings, backupBeforeRisky: true },
-    });
     api.codePanelState.mockResolvedValue(initial);
-    api.codePanelSettingsSave
-      .mockResolvedValueOnce(afterLocal)
-      .mockResolvedValueOnce(afterBoth);
+    api.codePanelSettingsSave.mockResolvedValueOnce(afterLocal);
 
     const onState = vi.fn();
     render(<CodePanelSettings onState={onState} />);
@@ -79,27 +74,19 @@ describe("CodePanelSettings", () => {
     expect(api.codePanelSettingsSave).toHaveBeenCalledWith({
       localOnlyNonstop: true,
       codeLocalOnly: true,
-      backupBeforeRisky: false,
       maxRepeatedFailures: 3,
       stallTimeoutMins: 15,
       backupRetentionWarn: 20,
     });
     expect(await screen.findByText("Local")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: LOCAL_NONSTOP_LABEL })).toHaveAttribute("aria-checked", "true");
+    expect(onState).toHaveBeenLastCalledWith(afterLocal);
+  });
 
-    await userEvent.click(screen.getByRole("switch", { name: BACKUP_RISKY_LABEL }));
-    expect(api.codePanelSettingsSave).toHaveBeenLastCalledWith({
-      localOnlyNonstop: true,
-      codeLocalOnly: true,
-      backupBeforeRisky: true,
-      maxRepeatedFailures: 3,
-      stallTimeoutMins: 15,
-      backupRetentionWarn: 20,
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("switch", { name: BACKUP_RISKY_LABEL })).toHaveAttribute("aria-checked", "true");
-    });
-    expect(onState).toHaveBeenLastCalledWith(afterBoth);
+  it("has no backup-before-risky switch and no Allow-always condition in its source", () => {
+    expect(source).not.toContain("Backup before risky actions");
+    expect(source).not.toContain("When Allow always is on");
+    expect(source).not.toContain("backupBeforeRisky");
   });
 
   it("lists backups, displays retention warning without deleting, and restores in one click", async () => {

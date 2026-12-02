@@ -18,6 +18,53 @@ pub const ROLLUP_SLOTS: usize = 3;
 pub const FILES_ROLLUP_SOURCE: &str = "scope-summary:files";
 /// `source` of a browsing-history grant's rollup. Not hidden on Personal.
 pub const HISTORY_ROLLUP_SOURCE: &str = "scope-summary:browser_history";
+/// `source` of the game library's playtime rollup. Not hidden on Personal.
+pub const LIBRARY_ROLLUP_SOURCE: &str = "scope-summary:library";
+/// The scope key the library rollup's slots are named by.
+pub const LIBRARY_ROLLUP_KEY: &str = "library";
+/// `source` of the How to help lines learned from chat reactions.
+pub const REACTIONS_ROLLUP_SOURCE: &str = "scope-summary:reactions";
+/// The scope key the reactions rollup's slots are named by.
+pub const REACTIONS_ROLLUP_KEY: &str = "reactions";
+/// Each reply tone tag ([`crate::chat_meta::tone_features`], plus `fun` and
+/// `clarity`) with its line when reactions favor it, then when they don't.
+const TONE_LINES: [(&str, &str, &str); 7] = [
+    (
+        "short",
+        "Short, direct replies land well",
+        "Very short replies tend to miss",
+    ),
+    (
+        "long",
+        "Long, detailed write-ups land well",
+        "Long write-ups tend to miss",
+    ),
+    (
+        "code",
+        "Code-first answers land well",
+        "Code-heavy answers tend to miss",
+    ),
+    (
+        "list",
+        "Answers set out as lists land well",
+        "List-heavy answers tend to miss",
+    ),
+    (
+        "emoji",
+        "Replies with emoji land well",
+        "Emoji-heavy replies tend to miss",
+    ),
+    ("fun", "A bit of humor lands well", "Jokes tend to miss"),
+    (
+        "clarity",
+        "Clear, plain answers land well",
+        "Answers need to be clearer and plainer",
+    ),
+];
+/// Minutes played that make a library game one the user plays.
+const PLAYED_MINUTES: u64 = 10 * 60;
+/// A game not played for this long is left out, as a games fact goes stale.
+const PLAYED_WITHIN_DAYS: u64 = 365;
 /// Visits to one topic's sites that make it "often".
 const OFTEN_VISITS: u64 = 10;
 /// Most game titles one files rollup names.
@@ -118,6 +165,37 @@ pub struct RollupFact {
     pub aliases: Vec<String>,
 }
 
+/// At most [`ROLLUP_SLOTS`] "Plays <title>" facts (games) from the game
+/// library: titles with at least 10 hours played and last played within a
+/// year of `now_ms`, most played first. The hours stay out of the line, so
+/// more play never rewrites it; a game with no last-played time is left out.
+pub fn library_rollup(games: &[crate::steam::SteamGame], now_ms: u64) -> Vec<RollupFact> {
+    let now_s = now_ms / 1000;
+    let mut played: Vec<(&str, u64)> = games
+        .iter()
+        .filter(|g| {
+            g.playtime_min >= PLAYED_MINUTES
+                && g.last_played > 0
+                && now_s.saturating_sub(g.last_played) <= PLAYED_WITHIN_DAYS * 86_400
+        })
+        .map(|g| (g.name.trim(), g.playtime_min))
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    played.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut out: Vec<RollupFact> = Vec::new();
+    for (name, _) in played {
+        let line = format!("Plays {name}");
+        if out.len() < ROLLUP_SLOTS && out.iter().all(|f| f.line != line) {
+            out.push(RollupFact {
+                line,
+                category: Category::Games,
+                aliases: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
 /// Site topics by a host label. Only the topic ever reaches a fact.
 const TOPICS: &[(&str, &[&str])] = &[
     (
@@ -196,6 +274,44 @@ pub fn history_rollup(browser: &str, hosts: &[(String, u64)]) -> Vec<RollupFact>
         aliases: Vec::new(),
     });
     out
+}
+
+/// At most [`ROLLUP_SLOTS`] How to help lines from the learn engine's
+/// `tone:*` beliefs (chat reactions and quoted replies): the surest beliefs
+/// at or above the suggest bar ([`crate::learn::ladder::SUGGEST_AT`]), in
+/// [`TONE_LINES`] order so a slot only moves when a tag joins or leaves.
+/// Only fixed lines are written, never a word of an answer.
+pub fn reactions_rollup<'a>(
+    beliefs: impl IntoIterator<Item = (&'a crate::learn::Subject, &'a crate::learn::Belief)>,
+    now_ms: u64,
+) -> Vec<RollupFact> {
+    let mut sure: Vec<(f32, usize, &str)> = beliefs
+        .into_iter()
+        .filter_map(|(key, belief)| {
+            let tag = key.as_str().strip_prefix("tone:")?;
+            let at = TONE_LINES.iter().position(|(t, ..)| *t == tag)?;
+            let confidence = belief.confidence(now_ms);
+            if confidence < crate::learn::ladder::SUGGEST_AT {
+                return None;
+            }
+            let (_, liked, missed) = TONE_LINES[at];
+            Some((
+                confidence,
+                at,
+                if belief.leans_yes()? { liked } else { missed },
+            ))
+        })
+        .collect();
+    sure.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    sure.truncate(ROLLUP_SLOTS);
+    sure.sort_by_key(|(_, at, _)| *at);
+    sure.into_iter()
+        .map(|(_, _, line)| RollupFact {
+            line: line.to_string(),
+            category: Category::HowToHelp,
+            aliases: Vec::new(),
+        })
+        .collect()
 }
 
 /// What [`write_rollups`] did.

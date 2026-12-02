@@ -190,7 +190,18 @@ fn correction_rules_read_the_usual_phrasings() {
             old_value: Some("soy".into())
         })
     );
+    assert_eq!(
+        detect_correction("I switched from Firefox to Zen."),
+        Some(Correction {
+            fixed: "I switched from Firefox to Zen".into(),
+            old_value: Some("Firefox".into())
+        })
+    );
     assert_eq!(detect_correction("Book the 9:30 standup"), None);
+    assert_eq!(
+        detect_correction("I moved from the plan we made last spring to this"),
+        None
+    );
 }
 
 #[test]
@@ -651,7 +662,11 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let (rows, _) = memory_rows(&store);
     let waiting = rows.iter().find(|r| r.id == friday).unwrap();
     assert!(waiting.proposed);
-    assert!(waiting.line().contains("waiting for approval"));
+    assert!(
+        waiting.line().ends_with(" · a guess, not used"),
+        "{}",
+        waiting.line()
+    );
     assert_eq!(waiting.source.target(), "chat:t-standup#4");
     let index = store.rebuild_index().unwrap();
     assert_eq!(index.search("friday").unwrap(), Vec::<String>::new());
@@ -1171,4 +1186,184 @@ fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
     assert!(rows.iter().all(|r| !r.text.contains("Installed app:")));
     assert_eq!(store.recallable().0.len(), 1);
     assert_eq!(store.live_from_source("scope:apps").0.len(), 1);
+}
+
+#[test]
+fn note_context_persists_structured_card_and_blocks_noise() {
+    let tmp = Tmp::new("context-card");
+    let store = tmp.store();
+
+    // Noisy banter/commands are skipped by note_context without writing files.
+    for junk in [
+        "sup girl",
+        "QA check: reply with just the word ok.",
+        "Run the shell command dir",
+        "how do I clear the cache?",
+    ] {
+        let res = note_context(
+            &store,
+            &ContextCard {
+                summary: junk.into(),
+                why_saved: "chat turn".into(),
+                learned: junk.into(),
+                continue_learning: "ignore".into(),
+                category: "about".into(),
+                source: "reflect:chat-1#1".into(),
+                ..ContextCard::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(res, Noted::Skipped(_)), "{junk:?} -> {res:?}");
+    }
+    assert_eq!(store.node_file_count(), 0);
+
+    // Structured contextual card persists with why_saved, learned, continue_learning, category.
+    let card = ContextCard {
+        summary: "Prefers isolated Cargo test runs on Windows PowerShell".into(),
+        why_saved: "Prevents test runs from mutating real user AppData".into(),
+        learned: "Uses temporary USERPROFILE and APPDATA directories during test execution".into(),
+        continue_learning: "Check whether Linux or macOS CI runners need different temp paths"
+            .into(),
+        category: "work".into(),
+        source: "reflect:session-42".into(),
+        tags: vec!["reflect".into(), "testing".into()],
+        confidence: 0.85,
+        node_type: Some(NodeType::Preference),
+        revive: false,
+    };
+    let Noted::New(id) = note_context(&store, &card, NOW).unwrap() else {
+        panic!("expected Noted::New");
+    };
+    let node = store.live_node(&id).unwrap();
+    assert_eq!(node.why_saved, card.why_saved);
+    assert_eq!(node.learned, card.learned);
+    assert_eq!(node.continue_learning, card.continue_learning);
+    assert_eq!(node.category, "work");
+    assert_eq!(node.category(), Category::Work);
+
+    // Repeating updates metadata & evidence instead of creating duplicates.
+    let updated_card = ContextCard {
+        continue_learning: "Verify Cargo wrapper script stays fast on Windows".into(),
+        ..card.clone()
+    };
+    let again = note_context(&store, &updated_card, NOW + 5000).unwrap();
+    assert_eq!(again, Noted::Known(id.clone()));
+    assert_eq!(store.node_file_count(), 1);
+    let node = store.live_node(&id).unwrap();
+    assert_eq!(node.profile.evidence(), 2);
+    assert_eq!(
+        node.continue_learning,
+        "Verify Cargo wrapper script stays fast on Windows"
+    );
+
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].why_saved, card.why_saved);
+    assert_eq!(rows[0].learned, card.learned);
+    assert_eq!(rows[0].category_label, "work");
+}
+
+#[test]
+fn purge_raw_chat_noise_archives_polluted_cards_and_supports_undo() {
+    let tmp = Tmp::new("noise-cleanup");
+    let store = tmp.store();
+    let seed = |id: &str, source: &str, tags: &[&str], body: &str| NodeDraft {
+        id: id.into(),
+        node_type: NodeType::Fact,
+        created: "2026-10-01T00:00:00Z".into(),
+        updated: "2026-10-01T00:00:00Z".into(),
+        source: source.into(),
+        confidence: 0.7,
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        body: format!("{body}\n"),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+
+    let noisy = [
+        ("noise-lol", "chat:t1#1", "lol"),
+        ("noise-flirt", "chat:t1#2", "hey baby girl"),
+        ("noise-greet", "chat:t1#3", "sooo how are you"),
+        ("noise-dream", "chat:t1#4", "same just living the dream"),
+        ("noise-look", "chat:t1#5", "look there"),
+        (
+            "noise-qa",
+            "chat:t1#6",
+            "QA check: reply with just the word ok.",
+        ),
+        ("noise-img", "chat:t1#7", "generate 5 pics"),
+        ("noise-tool", "chat:t1#8", "Use your look_at_screen tool"),
+        ("noise-card", "chat:t1#9", "continue working that card"),
+        ("noise-stop", "chat:t1#10", "you stopped again keep going"),
+        (
+            "noise-soul",
+            "chat:t1#11",
+            "Don't just plan — drive the desktop now with computer-use. Summarize when done.",
+        ),
+    ];
+    for (id, src, body) in noisy {
+        store
+            .remember_unchecked(&seed(id, src, &["chat"], body), &Profile::default())
+            .unwrap();
+    }
+    // Keep legitimate chat fact, explicit user-added fact, and structured contextual card.
+    store
+        .remember(&seed(
+            "good-chat",
+            "chat:t2#1",
+            &["chat"],
+            "Plays World of Warcraft on weekends",
+        ))
+        .unwrap();
+    store
+        .remember(&seed(
+            "good-user",
+            "user",
+            &["added"],
+            "Keep my mod list at D:\\Mods\\list.txt",
+        ))
+        .unwrap();
+    note_context(
+        &store,
+        &ContextCard {
+            summary: "Prefers concise diffs without preamble".into(),
+            why_saved: "Repeated communication preference".into(),
+            learned: "User prefers concise code review diffs".into(),
+            continue_learning: "Validate across code-review sessions".into(),
+            category: "preferences".into(),
+            source: "reflect:t3".into(),
+            ..ContextCard::default()
+        },
+        NOW,
+    )
+    .unwrap();
+    store.rebuild_index().unwrap();
+
+    let report = purge_raw_chat_noise(&store, NOW).unwrap();
+    assert_eq!(report.cleaned, noisy.len());
+    assert_eq!(report.archived_ids.len(), noisy.len());
+    assert!(report.backup_ms.is_some());
+
+    // Only the 3 valid cards remain live and in index.sqlite.
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 3);
+    let idx = AmrIndex::open(&store.index_path()).unwrap();
+    assert!(idx.search("girl").unwrap().is_empty());
+    assert!(idx.search("look_at_screen").unwrap().is_empty());
+    assert_eq!(
+        idx.search("Warcraft").unwrap(),
+        vec!["good-chat".to_string()]
+    );
+    drop(idx);
+
+    // Second run is a clean no-op.
+    let second = purge_raw_chat_noise(&store, NOW + 1).unwrap();
+    assert_eq!(second.cleaned, 0);
+
+    // Undo restores all archived nodes cleanly.
+    assert_eq!(undo_raw_chat_noise_cleanup(&store, NOW + 2), Ok(true));
+    assert_eq!(memory_rows(&store).0.len(), 3 + noisy.len());
+    // Second undo is false.
+    assert_eq!(undo_raw_chat_noise_cleanup(&store, NOW + 3), Ok(false));
 }

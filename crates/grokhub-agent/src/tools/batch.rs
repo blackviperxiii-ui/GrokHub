@@ -44,14 +44,7 @@ fn parse_file(text: &str) -> Settings {
 }
 
 fn session_native(name: &str) -> bool {
-    matches!(
-        name,
-        "todo_write"
-            | "ask_user_question"
-            | "report_findings"
-            | "enter_plan_mode"
-            | "exit_plan_mode"
-    )
+    matches!(name, "todo_write" | "ask_user_question" | "report_findings")
 }
 
 /// Whether this call may share a parallel read-only batch (gate readonly, not MCP).

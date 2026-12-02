@@ -5,11 +5,13 @@
 //! active user-model rows per category when AMR is on, otherwise USER.md. A `proposed` tag
 //! and a superseded row stay out. Every byte is redacted before the cap.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use grokhub_core::amr::{best_per_category, memory_rows, AmrStore, USER_PER_CATEGORY};
+use grokhub_core::amr::{
+    best_per_category, memory_rows, user_md_view, AmrStore, USER_MD_HEAD, USER_PER_CATEGORY,
+};
 
 /// SOUL.md after redaction, about 1.5 KB.
 pub const SOUL_BYTE_CAP: usize = 1_536;
@@ -20,7 +22,7 @@ pub const USER_BYTE_CAP: usize = 3_072;
 /// Capped, redacted SOUL and USER blocks. Empty when both files are missing
 /// and AMR has no active user-model row.
 pub fn identity_blocks(config_dir: &Path) -> String {
-    let soul = file_block(config_dir, "SOUL.md", SOUL_BYTE_CAP);
+    let soul = soul_block(config_dir);
     let user = user_block(config_dir);
     let mut parts = Vec::new();
     if !soul.is_empty() {
@@ -30,6 +32,13 @@ pub fn identity_blocks(config_dir: &Path) -> String {
         parts.push(format!("<user>\n{user}\n</user>"));
     }
     parts.join("\n\n")
+}
+
+fn soul_block(config_dir: &Path) -> String {
+    let path = config_dir.join("memory").join("SOUL.md");
+    let raw = read_capped(&path, SOUL_BYTE_CAP.saturating_mul(4).max(SOUL_BYTE_CAP));
+    let sanitized = grokhub_core::learn_notes::sanitize_soul_markdown(&raw);
+    prepare(&sanitized, SOUL_BYTE_CAP)
 }
 
 fn user_block(config_dir: &Path) -> String {
@@ -59,7 +68,11 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let mut picked: Vec<(grokhub_core::amr::PersonalGroup, String)> = Vec::new();
     for row in best {
         let text = row.text.trim().to_string();
-        if text.is_empty() || picked.iter().any(|(_, t)| *t == text) {
+        if text.is_empty()
+            || grokhub_core::learn_notes::is_imperative_task_prompt(&text)
+            || grokhub_core::learn_notes::is_noisy_chat_chatter(&text)
+            || picked.iter().any(|(_, t)| *t == text)
+        {
             continue;
         }
         let cost = text.len() + 3;
@@ -88,6 +101,41 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// Bring `{config}/memory/USER.md` up to date as the generated, read-only
+/// view of the facts ([`user_md_view`]) while AMR is on. Call it after a
+/// batch of writes. A hand-written (or missing) USER.md is left alone while
+/// no fact would go in, and is copied to `USER.md.prev` (the tab's Restore
+/// copy) before it is first replaced. With AMR off, or a USER.md that is a
+/// link, nothing is written. True when the file changed.
+pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
+    if !crate::memory::amr_enabled_at(config_dir) {
+        return Ok(false);
+    }
+    let dir = config_dir.join("memory");
+    let path = dir.join("USER.md");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(false);
+    }
+    let (rows, _) = memory_rows(&user_store(config_dir));
+    let view = user_md_view(&rows);
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    if current == view {
+        return Ok(false);
+    }
+    let generated = current.starts_with(USER_MD_HEAD);
+    if !generated && !rows.iter().any(|r| r.in_use() && !r.sensitivity.sealed()) {
+        return Ok(false);
+    }
+    if !generated && !current.trim().is_empty() {
+        fs::write(dir.join("USER.md.prev"), &current).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("USER.md.tmp");
+    fs::write(&tmp, &view).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn user_store(config_dir: &Path) -> AmrStore {
@@ -231,7 +279,7 @@ mod tests {
         assert!(!block.contains("paper notebook"), "{block}");
         assert!(!block.contains("secret triangles"), "{block}");
         assert!(!block.contains("from the markdown file only"), "{block}");
-        assert!(!block.contains("waiting for approval"), "{block}");
+        assert!(!block.contains("a guess, not used"), "{block}");
         // A line paused on Personal leaves the block until it is used again.
         let paused = remember_line(&store, &line("rides a blue bike"), 3).unwrap();
         assert!(identity_blocks(&dir).contains("rides a blue bike"));
@@ -520,5 +568,86 @@ mod tests {
         assert!(!block.contains("Plays WoW"), "{block}");
         assert!(!block.contains("chess"), "{block}");
         assert_eq!(store.node_file_count(), 4, "hidden, never deleted");
+    }
+
+    /// AC-10: after the AC-6 writes, `{config}/memory/USER.md` is the facts
+    /// under category headings, starting with the "Generated from About you"
+    /// line. The hand-written file it replaces is kept as `USER.md.prev`, and
+    /// is left alone while no fact would go in. With AMR off nothing is written.
+    #[test]
+    fn user_md_is_generated_from_the_facts_and_a_hand_written_one_is_kept() {
+        let (dir, _guard) = temp_cfg("user-md");
+        let user_md = dir.join("memory").join("USER.md");
+        let hand = "# User\n\n- Call me Sam\n";
+        fs::write(&user_md, hand).unwrap();
+        let store = user_store(&dir);
+        store.init().unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false), "no fact yet");
+        assert_eq!(fs::read_to_string(&user_md).unwrap(), hand);
+        let now = grokhub_core::now_ms();
+        for text in [
+            "Plays World of Warcraft",
+            "Has an RTX 4080",
+            "Likes roguelikes",
+        ] {
+            remember_line(&store, &line(text), now).unwrap();
+        }
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(
+            fs::read_to_string(&user_md).unwrap(),
+            "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n\
+             # User\n\n\
+             ## Games\n\n- Plays World of Warcraft\n\n\
+             ## Hardware\n\n- Has an RTX 4080\n\n\
+             ## About you\n\n- Likes roguelikes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("USER.md.prev")).unwrap(),
+            hand
+        );
+        assert_eq!(write_user_md(&dir), Ok(false), "already up to date");
+
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"files\"}\n").unwrap();
+        remember_line(&store, &line("Runs every morning"), now).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false));
+        assert!(!fs::read_to_string(&user_md)
+            .unwrap()
+            .contains("Runs every morning"));
+    }
+
+    #[test]
+    fn soul_block_strips_legacy_imperative_prompts_and_keeps_valid_tone() {
+        let (dir, _guard) = temp_cfg("soul-sanitize");
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        let polluted = "\
+# Soul\n\n\
+- Tone: playful. Light jokes, still helpful.\n\
+- Don't just plan — actually investigate my machine now with your tools. Summarize when done.\n\
+- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n\
+- QA check: reply with just the word ok.\n\
+- Run the shell command ls -la\n";
+        fs::write(dir.join("memory").join("SOUL.md"), polluted).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("Tone: playful. Light jokes, still helpful."),
+            "{block}"
+        );
+        assert!(!block.contains("just plan"), "{block}");
+        assert!(!block.contains("computer-use"), "{block}");
+        assert!(!block.contains("your tools"), "{block}");
+        assert!(!block.contains("QA check"), "{block}");
+        assert!(!block.contains("shell command"), "{block}");
+
+        // A SOUL.md with only polluted lines under a heading emits no <soul> block.
+        fs::write(
+            dir.join("memory").join("SOUL.md"),
+            "# Soul\n\n- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n",
+        )
+        .unwrap();
+        let empty_after_sanitize = identity_blocks(&dir);
+        assert!(
+            !empty_after_sanitize.contains("<soul>"),
+            "{empty_after_sanitize}"
+        );
     }
 }

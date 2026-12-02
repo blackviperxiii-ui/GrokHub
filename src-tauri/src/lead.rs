@@ -1,6 +1,6 @@
 //! A Code tab session's lead files, kept in the session's own folder
 //! (`<config>/sessions/<id>/`, removed with the session): the mark of a
-//! session the agent window started, and its plan as last shown.
+//! session the agent window started, and a plan an earlier version saved.
 
 use std::path::{Path, PathBuf};
 
@@ -77,6 +77,9 @@ pub fn closed(config_dir: &Path, conversation_id: &str) {
     }
 }
 
+/// No turn writes a plan now; only tests write one, and a session saved
+/// before keeps its file.
+#[cfg(test)]
 pub fn save_plan(config_dir: &Path, conversation_id: &str, text: &str) -> std::io::Result<()> {
     write(config_dir, conversation_id, PLAN, text)
 }
@@ -94,30 +97,6 @@ pub fn first_mode(asked: Option<SessionMode>, lead: bool) -> Option<SessionMode>
         Some(asked.unwrap_or(SessionMode::Chat))
     } else {
         asked
-    }
-}
-
-/// Which of a turn's plan events are the lead's own. A helper's plan reaches
-/// the same stream, so the draft counts only while the session itself is in
-/// plan mode, and the edited text only as the first event after its approval.
-#[derive(Default)]
-pub struct PlanWatch {
-    drafted: bool,
-}
-
-impl PlanWatch {
-    /// Reads one event of the turn: `plan` is its text when it is a plan
-    /// event, and `planning` is whether the session is in plan mode now.
-    /// Returns the text to save.
-    pub fn keep<'a>(&mut self, plan: Option<&'a str>, planning: bool) -> Option<&'a str> {
-        if planning {
-            self.drafted |= plan.is_some();
-            return plan;
-        }
-        // Plan mode just went off: the edited text, if any, comes first.
-        let edited = plan.filter(|_| self.drafted);
-        self.drafted = false;
-        edited
     }
 }
 
@@ -226,11 +205,13 @@ mod tests {
     /// read-only, and `cargo test` runs on it with the default settings.
     #[test]
     fn a_leads_first_message_runs_as_chat() {
-        use SessionMode::{Btw, Chat, Plan};
+        use SessionMode::{Btw, Chat};
         assert_eq!(first_mode(None, true), Some(Chat));
         assert_eq!(first_mode(Some(Chat), true), Some(Chat));
         assert_eq!(first_mode(Some(Btw), true), Some(Btw));
-        assert_eq!(first_mode(Some(Plan), true), Some(Plan));
+        // A page that still asks for `plan` gets Chat.
+        let plan: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
+        assert_eq!(first_mode(Some(plan), true), Some(Chat));
         assert_eq!(first_mode(Some(Chat), false), Some(Chat));
         assert_eq!(first_mode(None, false), None);
 
@@ -249,28 +230,21 @@ mod tests {
         );
     }
 
+    /// No plan event is the lead's to keep: a lead's turn, in Chat or in a
+    /// side answer, is offered no plan tool, and todo_write carries its steps.
     #[test]
     fn only_the_leads_own_plan_events_are_kept() {
-        let mut watch = PlanWatch::default();
-        // The draft, shown while the session plans.
-        assert_eq!(watch.keep(None, true), None);
-        assert_eq!(watch.keep(Some("1. Draft"), true), Some("1. Draft"));
-        assert_eq!(watch.keep(None, true), None);
-        // Approved with edits: the edited text is the next event.
-        assert_eq!(watch.keep(Some("1. Edited"), false), Some("1. Edited"));
-        // A helper's plan later in the turn is not the lead's.
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
-
-        // Approved as shown: the next event is something else, and a
-        // helper's plan after it is dropped.
-        let mut watch = PlanWatch::default();
-        assert_eq!(watch.keep(Some("1. Draft"), true), Some("1. Draft"));
-        assert_eq!(watch.keep(None, false), None);
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
-
-        // A turn that never planned keeps nothing.
-        let mut watch = PlanWatch::default();
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
+        for mode in [SessionMode::Chat, SessionMode::Btw] {
+            let gate = crate::agent::shell_gate(grokhub_agent::PermMode::Always, false, mode);
+            let tools = grokhub_agent::schemas_for(&gate);
+            let names: Vec<&str> = tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+                .collect();
+            assert!(names.contains(&"todo_write"), "{mode:?}: {names:?}");
+            assert!(!names.contains(&"exit_plan_mode"), "{mode:?}: {names:?}");
+            assert!(!names.contains(&"enter_plan_mode"), "{mode:?}: {names:?}");
+        }
     }
 
     #[test]

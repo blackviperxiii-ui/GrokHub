@@ -143,3 +143,60 @@ fn only_from_now_on_words_set_a_standing_tier_and_back_to_auto_drops_it() {
     // Care-first lets the Brief pick effort, so words set no tier.
     assert_eq!(standing_ask("from now on, be quick", true, false), None);
 }
+
+#[test]
+fn step_down_due_respects_headroom_and_handles_zero_free_memory() {
+    let below_headroom = Room {
+        free_vram_mb: Some(1_000),
+        free_ram_mb: 0,
+        cpu_busy_pct: Some(5),
+        on_battery: false,
+        unified: false,
+    };
+    assert!(
+        step_down_due(
+            6_000,
+            &Scale {
+                room: Some(below_headroom),
+                ..Scale::default()
+            }
+        ),
+        "free memory below HEADROOM_MB must trigger step_down_due"
+    );
+
+    let zero_room = Room {
+        free_vram_mb: Some(0),
+        free_ram_mb: 0,
+        cpu_busy_pct: Some(5),
+        on_battery: false,
+        unified: false,
+    };
+    assert!(
+        step_down_due(
+            6_000,
+            &Scale {
+                room: Some(zero_room),
+                ..Scale::default()
+            }
+        ),
+        "zero free memory must trigger step_down_due"
+    );
+
+    let plenty = Room {
+        free_vram_mb: Some(HEADROOM_MB),
+        free_ram_mb: 0,
+        cpu_busy_pct: Some(5),
+        on_battery: false,
+        unified: false,
+    };
+    assert!(
+        !step_down_due(
+            6_000,
+            &Scale {
+                room: Some(plenty),
+                ..Scale::default()
+            }
+        ),
+        "full headroom available should keep the running model"
+    );
+}

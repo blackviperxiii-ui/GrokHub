@@ -259,6 +259,9 @@ impl TurnSizer {
     /// route that can carry it (the hand-off itself is the failover step's).
     pub fn observe(&mut self, now_ms: u64, ctx_tokens: u64) -> bool {
         self.calls = self.calls.saturating_add(1);
+        if ctx_tokens > LONG_CTX_TOKENS {
+            self.estimate.needs.long_context = true;
+        }
         if self.estimate.size == TaskSize::Long {
             return false;
         }
@@ -302,6 +305,15 @@ pub fn turn_estimate(
     (slot.1.estimate, upgraded)
 }
 
+/// Read the turn's effective estimate without incrementing call counts (used on failover retries).
+pub fn peek_turn_estimate(key: &str, turn: u64, fresh: SizeEstimate) -> (SizeEstimate, bool) {
+    let turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    match turns.get(key) {
+        Some((t, ts)) if *t == turn => (ts.estimate, false),
+        _ => (fresh, false),
+    }
+}
+
 /// Each chat's latest turn and its size, for the spawn policy: a helper's
 /// caps follow the size of the turn that starts it.
 static LATEST: Mutex<BTreeMap<String, (u64, TaskSize)>> = Mutex::new(BTreeMap::new());
@@ -338,7 +350,9 @@ pub fn note_served(key: &str, turn: u64, output_tokens: u64, free_or_local: bool
     }
 }
 
-static LEARNED: Mutex<Option<(u64, BTreeMap<String, u64>)>> = Mutex::new(None);
+type LearnedCache = (std::path::PathBuf, u64, BTreeMap<String, u64>);
+
+static LEARNED: Mutex<Option<LearnedCache>> = Mutex::new(None);
 
 /// A class's learned output length: the third-quartile output of its
 /// finished calls in the recent spans, or `None` until at least
@@ -347,8 +361,8 @@ static LEARNED: Mutex<Option<(u64, BTreeMap<String, u64>)>> = Mutex::new(None);
 pub fn learned_output_tokens(config_dir: &Path, class: &str, now_ms: u64) -> Option<u64> {
     {
         let cache = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((scanned, map)) = cache.as_ref() {
-            if now_ms.saturating_sub(*scanned) < LEARNED_EVERY_MS {
+        if let Some((dir, scanned, map)) = cache.as_ref() {
+            if dir == config_dir && now_ms >= *scanned && now_ms - *scanned < LEARNED_EVERY_MS {
                 return map.get(class).copied();
             }
         }
@@ -372,7 +386,8 @@ pub fn learned_output_tokens(config_dir: &Path, class: &str, now_ms: u64) -> Opt
         }
     }
     let found = map.get(class).copied();
-    *LEARNED.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms, map));
+    *LEARNED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((config_dir.to_path_buf(), now_ms, map));
     found
 }
 
@@ -558,5 +573,69 @@ mod tests {
         note_served(key, 7, LONG_OUTPUT_TOKENS + 1, false);
         let (est, _) = turn_estimate(key, 8, fresh, 0, 4_000);
         assert_eq!(est.size, TaskSize::Tiny);
+    }
+
+    #[test]
+    fn mid_turn_context_growth_marks_long_context_need_even_when_already_long() {
+        let mut hard = input();
+        hard.d = 0.9;
+        let mut s = TurnSizer::new(estimate(&hard), 0);
+        assert_eq!(s.estimate.size, TaskSize::Long);
+        assert!(!s.estimate.needs.long_context);
+        assert!(!s.observe(10, LONG_CTX_TOKENS + 1));
+        assert!(s.estimate.needs.long_context);
+    }
+
+    #[test]
+    fn learned_output_cache_is_scoped_by_config_dir_and_monotonic_clock() {
+        use crate::harness::{append_span, test_dir, AccessMode, Span};
+        use crate::route::log::{RouteOutcome, RouteRecord, RouteTokens, ROUTE_TRACE};
+
+        let dir_a = test_dir("sizing-learned-a");
+        let dir_b = test_dir("sizing-learned-b");
+        for _ in 0..LEARNED_MIN_SAMPLES {
+            let mut span = Span::soft_allow(
+                ROUTE_TRACE,
+                "model.call",
+                "{}",
+                "ok",
+                "",
+                AccessMode::Supervised,
+                "xai",
+            );
+            span.route = Some(Box::new(RouteRecord {
+                class: "chat:default".into(),
+                outcome: Some(RouteOutcome {
+                    ok: true,
+                    tokens: RouteTokens {
+                        out: 3_333,
+                        ..RouteTokens::default()
+                    },
+                    ..RouteOutcome::default()
+                }),
+                ..RouteRecord::default()
+            }));
+            append_span(&dir_a, &span).unwrap();
+        }
+        assert_eq!(
+            learned_output_tokens(&dir_a, "chat:default", 5_000_000),
+            Some(3_333)
+        );
+        // Different config_dir at the same or earlier timestamp must not read dir_a's cache.
+        assert_eq!(
+            learned_output_tokens(&dir_b, "chat:default", 5_000_000),
+            None
+        );
+        assert_eq!(
+            learned_output_tokens(&dir_b, "chat:default", 1_000_000),
+            None
+        );
+        // Earlier timestamp for dir_a also re-scans cleanly instead of wrapping underflow.
+        assert_eq!(
+            learned_output_tokens(&dir_a, "chat:default", 1_000_000),
+            Some(3_333)
+        );
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

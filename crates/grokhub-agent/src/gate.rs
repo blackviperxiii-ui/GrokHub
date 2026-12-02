@@ -30,8 +30,6 @@ const READONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
-    "enter_plan_mode",
-    "exit_plan_mode",
     "diagnose",
     "local_ai_status",
     "models_check",
@@ -365,8 +363,7 @@ pub(crate) fn native_names() -> Vec<&'static str> {
 pub fn readonly_refusal(name: &str) -> String {
     format!(
         "{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, glob, \
-         web search or a read-only connector tool. To start changing things, call \
-         exit_plan_mode with your plan; building starts at once."
+         web search or a read-only connector tool."
     )
 }
 
@@ -387,19 +384,6 @@ pub fn unattended_deny(name: &str) -> String {
         "edit"
     };
     format!("Tool `{name}` was not executed: Denied by permission policy: deny rule on {label}")
-}
-
-pub fn hard_class_unattended(name: &str, class: crate::harness::HardClass) -> String {
-    let base = format!(
-        "Tool `{name}` was not executed: hard-class {} needs you, and nobody is here to approve it",
-        class.as_str()
-    );
-    match class {
-        crate::harness::HardClass::OutsideValue => {
-            format!("{base}. {}", crate::harness::provenance::UNATTENDED_NOTE)
-        }
-        _ => base,
-    }
 }
 
 pub fn user_rejected(name: &str) -> String {
@@ -505,18 +489,6 @@ pub fn decide_with(
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);
-        }
-        crate::harness::GateOutcome::Park {
-            hard: Some(class), ..
-        } => {
-            // Always cannot skip. Attended parks the card; unattended and plan refuse.
-            if gate.readonly_session {
-                return Decision::Refuse(readonly_refusal(name));
-            }
-            if !gate.attended {
-                return Decision::Refuse(hard_class_unattended(name, class));
-            }
-            return Decision::Ask;
         }
         crate::harness::GateOutcome::AutoBackup { .. } => {
             if gate.readonly_session {
@@ -987,6 +959,8 @@ mod tests {
             ),
             Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
+        // A connector's delete has no rail and nothing can back it up: the
+        // backup rail refuses it. Nothing asks.
         assert_eq!(
             decide_with(
                 &always,
@@ -997,7 +971,7 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Ask
+            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
         );
         let away = gate(PermMode::Always, false, false, true);
         assert_eq!(
@@ -1117,8 +1091,7 @@ mod tests {
             Decision::Refuse(
                 "read-only in this phase: `merge_subagent_work` is not available. Use \
                  read_file, list_dir, grep, glob, web search or a read-only connector \
-                 tool. To start changing things, call exit_plan_mode with your plan; \
-                 building starts at once."
+                 tool."
                     .into()
             )
         );
@@ -1192,8 +1165,7 @@ mod tests {
             Decision::Refuse(
                 "read-only in this phase: `run_terminal_command` is not available. Use \
                  read_file, list_dir, grep, glob, web search or a read-only connector \
-                 tool. To start changing things, call exit_plan_mode with your plan; \
-                 building starts at once."
+                 tool."
                     .into()
             )
         );

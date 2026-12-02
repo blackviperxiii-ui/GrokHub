@@ -1459,7 +1459,13 @@ pub(super) fn serve_request_noting(
             Err(_) => super::local_live::forget_line(&req.conversation_id),
         }
     }
-    out.map_err(ClientError::Protocol)
+    out.map_err(|e| {
+        if cancel.is_cancelled() {
+            ClientError::Cancelled
+        } else {
+            ClientError::Protocol(e)
+        }
+    })
 }
 
 /// Teach the per-task picker how the running model did on this kind of
@@ -1700,5 +1706,53 @@ pub fn scan_pii(text: &str, rt: Option<&dyn LocalRuntime>) -> PiiScan {
         redacted: out,
         regex_hits: hits,
         model_flag,
+    }
+}
+
+#[cfg(test)]
+mod w3_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cancelled_turn_maps_to_client_error_cancelled() {
+        struct CancelRt(CancelToken);
+        impl LocalRuntime for CancelRt {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+            fn chat_tools(
+                &self,
+                _req: &crate::client::ResponsesRequest,
+                _cancel: &CancelToken,
+            ) -> Result<TurnOutput, String> {
+                self.0.cancel();
+                Err("cancelled".into())
+            }
+        }
+
+        let cancel = CancelToken::new();
+        let _on = ForceOn::with(Some(Arc::new(CancelRt(cancel.clone()))));
+        let req = crate::client::ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: vec![crate::client::InputItem::Message {
+                role: "user".into(),
+                content: vec![crate::client::ContentPart::InputText("hello".into())],
+            }],
+            conversation_id: String::new(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let err = serve_request("chat:default", &req, &cancel).unwrap_err();
+        assert!(matches!(err, ClientError::Cancelled), "{err:?}");
     }
 }

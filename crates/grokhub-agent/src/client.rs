@@ -1711,6 +1711,7 @@ impl XaiClient {
 /// [`ClientError::CutOff`] and the turn stops with what was shown.
 fn stream_once_shown(
     cancel: &CancelToken,
+    deadline: Option<std::time::Instant>,
     mut once: impl FnMut(&mut dyn FnMut(StreamEvent)) -> Result<TurnOutput, ClientError>,
     sink: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
@@ -1718,7 +1719,7 @@ fn stream_once_shown(
     let mut shown = false;
     XaiClient::with_retries_noting(
         cancel,
-        None,
+        deadline,
         |_| {
             once(&mut |ev: StreamEvent| {
                 if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
@@ -1792,7 +1793,8 @@ impl ModelClient for XaiClient {
         crate::circuit_breaker::global()
             .check(&cb_key)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let out = stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink);
+        let deadline = req.call_timeout.map(|d| std::time::Instant::now() + d);
+        let out = stream_once_shown(cancel, deadline, |sink| self.once(req, cancel, sink), sink);
         // Every outcome reports, or a half-open probe never ends and the
         // circuit refuses each later call until the app restarts.
         match &out {
@@ -2741,6 +2743,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |sink| {
                 calls += 1;
                 sink(StreamEvent::TextDelta("Here is the plan".into()));
@@ -2760,6 +2763,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |sink| {
                 calls += 1;
                 sink(StreamEvent::ReasoningDelta("hmm".into()));
@@ -2782,6 +2786,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |_| {
                 calls += 1;
                 if calls == 1 {
@@ -3413,5 +3418,23 @@ mod tests {
         assert_eq!(sent[2]["role"], "tool");
         assert_eq!(sent[2]["tool_call_id"], "img_call_1");
         assert!(body.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn stream_once_shown_stops_when_call_deadline_expires() {
+        let cancel = CancelToken::new();
+        let mut calls = 0;
+        let expired = Some(std::time::Instant::now() - Duration::from_secs(1));
+        let out = stream_once_shown(
+            &cancel,
+            expired,
+            |_| {
+                calls += 1;
+                Ok(TurnOutput::default())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(out.unwrap_err(), ClientError::IdleTimeout);
     }
 }

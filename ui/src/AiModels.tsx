@@ -380,7 +380,13 @@ export function AiModels() {
   if (!view) {
     return (
       <section className="ai-models" aria-label="AI models">
-        <StatusLine note={note} />
+        {note ? (
+          <StatusLine note={note} />
+        ) : (
+          <p className="note settings-loading" role="status">
+            Loading AI models…
+          </p>
+        )}
       </section>
     );
   }
@@ -414,9 +420,12 @@ export function AiModels() {
         {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
         {view.providers.map((p) => (
           <li key={p.id} className="card" aria-label={p.id}>
-            <div className="card-title">{p.id}</div>
+            <div className="card-head">
+              <div className="card-title">{p.id}</div>
+              <span className="badge">{p.state}</span>
+            </div>
             <div className="card-status">
-              {p.kind} · {p.dest} · <span className="badge">{p.state}</span>
+              {p.kind} · {p.dest}
             </div>
             <div className="card-buttons">
               {p.hasKey && !p.ready && (
@@ -447,6 +456,7 @@ export function AiModels() {
       <div className="card-buttons">
         <button
           type="button"
+          className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
           disabled={busy || card !== null || signIn !== null}
           onClick={() => void startSignIn()}
         >
@@ -523,7 +533,7 @@ export function AiModels() {
         view.table.map((c) => (
           <div key={c.class} className="card" aria-label={`${c.class} routing`}>
             <div className="card-title">{c.class}</div>
-            <ol>
+            <ol className="routing-list">
               {c.rows.map((r) => (
                 <li key={r.model}>
                   {r.model}

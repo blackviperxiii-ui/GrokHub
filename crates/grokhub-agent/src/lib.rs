@@ -65,6 +65,7 @@ mod prefix_cache;
 pub mod prefix_guard;
 mod prompt;
 pub mod providers;
+mod reflect_pass;
 pub mod repair;
 pub mod repo_map;
 mod repo_rules;
@@ -169,8 +170,8 @@ pub use hooks::{
     discover_hooks, folder_trusted, hooks_by_trust, on_subagent_start, on_subagent_stop,
     set_folder_trust, HookInfo, HookOrigin, HookRun,
 };
-pub use identity::{identity_blocks, SOUL_BYTE_CAP, USER_BYTE_CAP};
-pub use lead::{lead_on, set_lead_session, LeadPhase};
+pub use identity::{identity_blocks, write_user_md, SOUL_BYTE_CAP, USER_BYTE_CAP};
+pub use lead::{lead_on, set_lead_session};
 pub use mcp::{
     alias_elicit, app_call_tool, app_host_initialize, attach_elicit, configured, detach_elicit,
     doctor, import_documents, import_paths, restart, set_workspace, shutdown_all, unalias_elicit,
@@ -201,6 +202,7 @@ pub use prompt::{
     system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
     PromptProfile, DYNAMIC_BOUNDARY,
 };
+pub use reflect_pass::{reflect_sessions, ReflectModel, ReflectPass};
 pub use repo_rules::{
     discover as discover_repo_rules, resolve_preferred_branch,
     task_prefix as repo_rules_task_prefix, RepoRulesBundle, RepoRulesInput, RepoSync, RuleFile,
@@ -226,9 +228,8 @@ pub use session::{
     UserLine, FORGET_BUSY,
 };
 pub use session_tools::{
-    cancel_open_todos, match_workflow, plan_on, seed_from_card, seed_from_workflow,
-    seed_session_from_card, seed_session_from_workflow, set_plan_session, set_todo_status,
-    todos_for, TodoItem,
+    cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
+    seed_session_from_workflow, set_todo_status, todos_for, TodoItem,
 };
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,

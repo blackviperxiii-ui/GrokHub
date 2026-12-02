@@ -292,7 +292,16 @@ pub fn report_for_turn(
     adult_chat: bool,
 ) -> String {
     static LAST: Mutex<Option<(String, u64, String)>> = Mutex::new(None);
-    let key = format!("{conversation}\u{0}{text}\u{0}{adult_chat}");
+    let usable = providers::usable(config_dir, providers::CALL_DATA);
+    let provs: Vec<String> = providers::load_providers(config_dir)
+        .into_iter()
+        .map(|p| format!("{}:{}:{}", p.id, p.base_url, usable.contains(&p.id) as u8))
+        .collect();
+    let key = format!(
+        "{}\u{0}{conversation}\u{0}{text}\u{0}{adult_chat}\u{0}{}",
+        config_dir.display(),
+        provs.join(",")
+    );
     let now = grokhub_core::now_ms();
     let lock = || LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((k, at, r)) = lock().as_ref() {
@@ -451,5 +460,30 @@ mod tests {
             Some("anthropic/claude-haiku-5.5")
         );
         assert_eq!(test_model(&reg, "openrouter"), None);
+    }
+
+    #[test]
+    fn report_for_turn_invalidates_when_provider_state_changes_within_ttl() {
+        let dir = crate::harness::test_dir("check-ttl-invalidate");
+        crate::harness::use_key_store_for(
+            &dir,
+            std::sync::Arc::new(crate::harness::MemoryKeyStore::new()),
+        );
+        providers::use_vault_for(&dir, std::sync::Arc::new(providers::MemoryVault::default()));
+        let p =
+            providers::add_provider(&dir, "https://openrouter.ai/api/v1", "sk-or-test-key-1", 1)
+                .unwrap();
+        let before = report_for_turn(&dir, "conv-ttl", "is openrouter working?", false);
+        assert!(before.contains("not allowed yet"), "{before}");
+
+        crate::harness::grant_destination(
+            &dir,
+            &p.dest(),
+            providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+        let after = report_for_turn(&dir, "conv-ttl", "is openrouter working?", false);
+        assert!(!after.contains("not allowed yet"), "{after}");
     }
 }

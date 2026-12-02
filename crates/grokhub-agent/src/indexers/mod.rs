@@ -42,8 +42,14 @@ use std::sync::Arc;
 
 use grokhub_core::amr::{
     migrate_profile, scope_node_id, write_rollups, AmrError, AmrStore, Node, NodeDraft, NodeType,
-    RollupFact, Sensitivity, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE, SCOPE_SOURCE_PREFIX,
+    RollupFact, RollupWrite, Sensitivity, FILES_ROLLUP_SOURCE, HISTORY_ROLLUP_SOURCE,
+    LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, REACTIONS_ROLLUP_KEY, REACTIONS_ROLLUP_SOURCE,
+    ROLLUP_SLOTS, SCOPE_SOURCE_PREFIX,
 };
+
+/// Every rollup `source` starts with this ([`FILES_ROLLUP_SOURCE`],
+/// [`HISTORY_ROLLUP_SOURCE`], the library's).
+const ROLLUP_SOURCE_PREFIX: &str = "scope-summary:";
 
 use crate::harness::{self as hx, ConsentLedger, Scope, Step};
 use fs::IndexFs;
@@ -193,6 +199,8 @@ pub struct TickEnv<'a> {
 pub struct Scheduler {
     cursor: usize,
     last_run: BTreeMap<String, u64>,
+    /// When the reaction How to help lines were last written.
+    reactions_run: Option<u64>,
     pub rescan_ms: u64,
 }
 
@@ -201,6 +209,7 @@ impl Default for Scheduler {
         Self {
             cursor: 0,
             last_run: BTreeMap::new(),
+            reactions_run: None,
             rescan_ms: RESCAN_MS,
         }
     }
@@ -334,6 +343,7 @@ impl Scheduler {
         // The one-time "About you" cleanup. A locked store waits for unlock
         // and is retried on a later tick; nothing is touched until then.
         let _ = migrate_profile(&scope_store(env.config_dir), env.now_ms);
+        self.reaction_facts(env);
         let granted = granted(&ledger);
         self.last_run
             .retain(|k, _| granted.iter().any(|(s, _)| s.key() == *k));
@@ -390,6 +400,29 @@ impl Scheduler {
             );
         }
         out
+    }
+}
+
+impl Scheduler {
+    /// The How to help lines from chat reactions, once a rescan: none while
+    /// learning is paused or the learn engine isn't running. A failed write
+    /// (a locked store) is tried again on the next tick.
+    fn reaction_facts(&mut self, env: &TickEnv<'_>) {
+        if self
+            .reactions_run
+            .is_some_and(|at| env.now_ms.saturating_sub(at) < self.rescan_ms)
+            || grokhub_core::learn::hub::paused()
+        {
+            return;
+        }
+        let Some(facts) = grokhub_core::learn::hub::read(|e| {
+            grokhub_core::amr::reactions_rollup(e.beliefs().iter(), env.now_ms)
+        }) else {
+            return;
+        };
+        if write_reaction_facts(env.config_dir, &facts, env.now_ms).is_ok() {
+            self.reactions_run = Some(env.now_ms);
+        }
     }
 }
 
@@ -545,6 +578,9 @@ pub struct IndexedFact {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeIndex {
     pub facts: BTreeMap<String, Vec<IndexedFact>>,
+    /// Rollup summary facts (`scope-summary:` sources) by node id. Their
+    /// source names no grant, so [`Self::for_grant`] finds a grant's by slot id.
+    pub rollups: BTreeMap<String, IndexedFact>,
     /// Sealed nodes that stayed shut (locked keyring).
     pub locked: usize,
 }
@@ -553,7 +589,17 @@ impl ScopeIndex {
     /// Every fact a scope taught that isn't forgotten, a paused one too: what
     /// a Scopes row lists and what its "Forget these" tombstones.
     pub fn load(config_dir: &Path) -> Self {
-        Self::of(scope_store(config_dir).live_from_source(SCOPE_SOURCE_PREFIX))
+        let store = scope_store(config_dir);
+        let mut index = Self::of(store.live_from_source(SCOPE_SOURCE_PREFIX));
+        // The same load: its locked count is already in `index.locked`.
+        let (summaries, _) = store.live_from_source(ROLLUP_SOURCE_PREFIX);
+        for n in summaries {
+            let line = n.body.lines().next().unwrap_or("").trim().to_string();
+            index
+                .rollups
+                .insert(n.id.clone(), IndexedFact { id: n.id, line });
+        }
+        index
     }
 
     /// The facts recall may hand the model: [`Self::load`] without a paused,
@@ -576,12 +622,89 @@ impl ScopeIndex {
         for list in facts.values_mut() {
             list.sort_by(|a, b| a.line.cmp(&b.line));
         }
-        Self { facts, locked }
+        Self {
+            facts,
+            rollups: BTreeMap::new(),
+            locked,
+        }
     }
 
     pub fn for_scope(&self, key: &str) -> &[IndexedFact] {
         self.facts.get(key).map(Vec::as_slice).unwrap_or(&[])
     }
+
+    /// What a Settings row lists and its "Forget these" tombstones: the
+    /// grant's own facts, then its rollup slots in slot order.
+    pub fn for_grant(&self, key: &str) -> Vec<IndexedFact> {
+        let mut out = self.for_scope(key).to_vec();
+        for slot in 1..=ROLLUP_SLOTS {
+            if let Some(fact) = self
+                .rollups
+                .get(&scope_node_id(key, &format!("rollup-{slot}")))
+            {
+                out.push(fact.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Library playtime facts: up to [`ROLLUP_SLOTS`] "Plays <title>" games
+/// facts from the game library ([`grokhub_core::amr::library_rollup`]) in the
+/// library's rollup slots, sealed like every scope fact. With `on` false (the
+/// games signal off) the slots are emptied. A seen line gains evidence, a
+/// slot the user forgot stays forgotten, and a store never made stays unmade
+/// when there is nothing to write.
+pub fn write_library_facts(
+    config_dir: &Path,
+    games: &[grokhub_core::steam::SteamGame],
+    on: bool,
+    now_ms: u64,
+) -> Result<RollupWrite, String> {
+    let facts = if on {
+        grokhub_core::amr::library_rollup(games, now_ms)
+    } else {
+        Vec::new()
+    };
+    let store = scope_store(config_dir);
+    if facts.is_empty() && !store.is_initialized() {
+        return Ok(RollupWrite::default());
+    }
+    store.init().map_err(|e| e.to_string())?;
+    write_rollups(
+        &store,
+        LIBRARY_ROLLUP_KEY,
+        LIBRARY_ROLLUP_SOURCE,
+        &facts,
+        "",
+        now_ms,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The reaction How to help lines ([`grokhub_core::amr::reactions_rollup`])
+/// in their rollup slots, sealed like every scope fact: a seen line gains
+/// evidence, a slot with no line left is deleted, a slot the user forgot
+/// stays forgotten, and a store never made stays unmade with nothing to write.
+pub fn write_reaction_facts(
+    config_dir: &Path,
+    facts: &[RollupFact],
+    now_ms: u64,
+) -> Result<RollupWrite, String> {
+    let store = scope_store(config_dir);
+    if facts.is_empty() && !store.is_initialized() {
+        return Ok(RollupWrite::default());
+    }
+    store.init().map_err(|e| e.to_string())?;
+    write_rollups(
+        &store,
+        REACTIONS_ROLLUP_KEY,
+        REACTIONS_ROLLUP_SOURCE,
+        facts,
+        "",
+        now_ms,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// "Forget these": tombstone every listed fact (AMR M1). The node files stay,

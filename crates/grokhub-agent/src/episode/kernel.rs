@@ -17,14 +17,14 @@ use super::verify::{
 use super::view::{zoom_schema, EpisodeView, Folder, ZOOM_TOOL};
 use super::{
     Episode, EpisodeEnd, OpenPark, StepOutput, StepShape, FANOUT_CAP, GOAL_CAP, OUTPUT_PROMPT_CAP,
-    PARK_PREFIX, REPLAN_END, REPLAN_NOTE, STALL_REPLAN, STEP_UP_STEPS,
+    REPLAN_END, REPLAN_NOTE, STALL_REPLAN, STEP_UP_STEPS,
 };
 use crate::client::{ContentPart, FunctionCall, InputItem, ModelClient, Usage};
 use crate::gate::{self, Decision, Gate, PermAnswer, PermitWait, Waited};
 use crate::harness::{
     self, action_loop, append_span, desk_args, done_without_criteria, hard_class, ladder_span,
-    post_park, AccessMode, Finding, GateOutcome, HardClass, LadderStep, Origin, ParkRequest, Rung,
-    Span, Step, APPROVAL_TTL, RECOVERY_TOOL, VERIFY_TOOL,
+    post_park, AccessMode, Finding, GateOutcome, LadderStep, Origin, ParkRequest, Rung, Span, Step,
+    APPROVAL_TTL, RECOVERY_TOOL, VERIFY_TOOL,
 };
 use crate::route::{
     call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE,
@@ -38,7 +38,7 @@ use grokhub_core::desktop_mcp::{CAPTURE_FAILED_HEAD, HALT_MSG, LOCK_MSG};
 /// Fixed text, so the prompt prefix stays cacheable.
 pub const EPISODE_RULES: &str = "You are on a supervised desktop session the user is watching. \
 Each step you see the episode so far, the current goal step and the latest observation. \
-Call one or a few desktop tools to make progress. A step that sends, pays, deletes, types a credential or cannot be undone waits for the user's click. \
+Call one or a few desktop tools to make progress. A step that sends, pays, deletes, types a credential or cannot be undone runs only inside its rail; a refused step comes back with the reason, so take another way or leave it out. \
 When the goal is met, reply GOAL_COMPLETE with no tool calls; an independent check decides whether it is done.";
 
 /// Detector name on the re-plan span when the checker rejects and no
@@ -51,7 +51,6 @@ pub const CHECKER_ERROR: &str = "checker_error";
 pub const DEAD_WORKER: &str = "worker returned nothing";
 /// A read past [`FANOUT_CAP`] in one fan-out.
 pub const FANOUT_CAPPED: &str = "not run: one fan-out runs at most 20 reads";
-const PARKED: &str = "parked: waiting for your approval";
 /// Ends the step result of a park past the approval TTL: not run, and its
 /// card still waits (a host reads it to tell this from a card that settled).
 pub const STILL_WAITING: &str = "waiting on your card";
@@ -64,8 +63,6 @@ const LOOP_ONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
-    "enter_plan_mode",
-    "exit_plan_mode",
 ];
 /// What a desktop task gets for a merge request. Helpers belong to a chat's
 /// lead, and only its card says whose work goes where.
@@ -1140,24 +1137,26 @@ impl Run<'_, '_> {
         // Read once: the gate and the card must speak of the same control.
         let hinted = self.hinted(call);
         match self.verdict_on(call, hinted.as_ref()) {
-            GateOutcome::Refuse { reason } => {
+            // The hard gate never parks a step: its rail runs it or refuses it.
+            GateOutcome::Refuse { reason }
+            | GateOutcome::Park {
+                hard: Some(_),
+                reason,
+                ..
+            } => {
                 emit(on_event, call, "failed", &reason, None);
-                let class = hard_class(&call.name, &call.arguments).map_or("soft", |c| c.as_str());
+                // A hinted desktop call is classed by the control it lands on.
+                let hinted_class = hinted.as_ref().and_then(|args| {
+                    match harness::desk_classify(&call.name, args) {
+                        harness::HardHit::Class(class) => Some(class),
+                        _ => None,
+                    }
+                });
+                let class = hard_class(&call.name, &call.arguments)
+                    .or(hinted_class)
+                    .map_or("soft", |c| c.as_str());
                 self.record(&shape("deny", None, reason), &args_redacted, class, &id);
                 class == "soft"
-            }
-            GateOutcome::Park {
-                hard: Some(class), ..
-            } => {
-                self.park(call, hinted.as_ref(), class, n, &args_redacted);
-                emit(on_event, call, "completed", PARKED, None);
-                self.record(
-                    &shape("park", None, PARKED.into()),
-                    &args_redacted,
-                    class.as_str(),
-                    &id,
-                );
-                false
             }
             GateOutcome::Park {
                 hard: None, reason, ..
@@ -1431,51 +1430,6 @@ impl Run<'_, '_> {
             Waited::Answer(PermAnswer::Allow | PermAnswer::Always)
         )
     }
-
-    /// Post the card for a hard step. It names what the step does: the
-    /// control a click lands on, the command typed (`hinted`, a desktop
-    /// call's args with the driver's hints), never a credential's value.
-    fn park(
-        &mut self,
-        call: &FunctionCall,
-        hinted: Option<&Value>,
-        class: HardClass,
-        step: u32,
-        args_redacted: &str,
-    ) {
-        let now = self.now();
-        let id = format!("{PARK_PREFIX}{}-{step}", self.ep.id);
-        let action = match (class, hinted) {
-            (HardClass::Credentials, _) => harness::credential_action(
-                &serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({})),
-            ),
-            (_, Some(args)) => harness::desk_action(&call.name, args, class.as_str()),
-            (_, None) => format!("{} {args_redacted}", call.name),
-        };
-        let req = ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: call.name.clone(),
-            action: action.clone(),
-            class: class.as_str().into(),
-            ts_ms: now,
-        };
-        if !self.k.parks.post(&req) {
-            return;
-        }
-        self.ep.parks.push(OpenPark {
-            id,
-            step,
-            tool: call.name.clone(),
-            args: call.arguments.clone(),
-            args_redacted: args_redacted.into(),
-            action,
-            class,
-            parked_ms: now,
-            goal_step: self.ep.goal_step.clone(),
-            waiting: false,
-        });
-    }
 }
 
 /// The step span's result when a park passes the approval TTL unanswered.
@@ -1637,11 +1591,7 @@ fn emit_app(
     } else {
         call.call_id.clone()
     };
-    // A parked call also reads "completed", but show_panel is read-only and
-    // never parks; only a call that ran draws its panel.
-    if detail != PARKED {
-        crate::run::emit_panel(on_event, &id, call, status);
-    }
+    crate::run::emit_panel(on_event, &id, call, status);
     if status == "completed" {
         if let Some(app) = app {
             on_event(LoopEvent::McpApp {

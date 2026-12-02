@@ -153,11 +153,20 @@ fn stamp(config_dir: &Path, sign_in: &SignIn) -> String {
         Some((_, Credential::ApiKey)) => "key",
         _ => "none",
     };
-    format!(
-        "{kind};local={};providers={}",
-        local::available(),
-        providers::load_providers(config_dir).len()
-    )
+    let rows = providers::load_providers(config_dir);
+    let usable = providers::usable(config_dir, providers::CALL_DATA);
+    let prov = if rows.is_empty() {
+        "0".to_string()
+    } else {
+        rows.iter()
+            .map(|p| {
+                let ready = usable.iter().any(|u| u == &p.id);
+                format!("{}:{}:{}", p.id, p.base_url, ready as u8)
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("{kind};local={};providers={prov}", local::available())
 }
 
 /// Ids a default names, kept as ghosts when no source lists them.
@@ -362,5 +371,34 @@ mod tests {
             ),
             "key;local=false;providers=0"
         );
+    }
+
+    #[test]
+    fn stamp_reflects_provider_url_and_usability_changes() {
+        let dir = temp("prov-stamp");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::harness::use_key_store_for(&dir, Arc::new(crate::harness::MemoryKeyStore::new()));
+        providers::use_vault_for(&dir, Arc::new(providers::MemoryVault::default()));
+        let p =
+            providers::add_provider(&dir, "https://openrouter.ai/api/v1", "sk-or-test-key-1", 10)
+                .unwrap();
+        let before = stamp(&dir, &None);
+        assert!(
+            before.contains(&format!("{}:{}:0", p.id, p.base_url)),
+            "{before}"
+        );
+        crate::harness::grant_destination(
+            &dir,
+            &p.dest(),
+            providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+        let after = stamp(&dir, &None);
+        assert!(
+            after.contains(&format!("{}:{}:1", p.id, p.base_url)),
+            "{after}"
+        );
+        assert_ne!(before, after);
     }
 }

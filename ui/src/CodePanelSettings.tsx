@@ -12,9 +12,10 @@ import { folderName } from "./CodeProjects";
 
 export const CODE_PANEL_SETTINGS_TITLE = "Project settings";
 export const LOCAL_NONSTOP_LABEL = "Code tab only: local models and nonstop coding";
-export const BACKUP_RISKY_LABEL = "Backup before risky actions";
 export const HARD_RULE_NOTE =
-  "Hard-class and dangerous commands still ask, even with both toggles on.";
+  "Hard-class and dangerous commands still ask, even with nonstop on.";
+export const BACKUPS_AUTO_NOTE =
+  "Risky actions (deletes, overwrites, mass edits, git reset/clean/checkout over changes, package installs) always save a backup first.";
 export const BACKUPS_EMPTY = "No backups saved for this project yet.";
 
 function strategyLabel(strategy: CodeBackupStrategy): string {
@@ -163,6 +164,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
           {notice}
         </p>
       )}
+      {!state && !error && <p className="empty">Loading project settings…</p>}
 
       {settings && (
         <>
@@ -237,38 +239,13 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
             </div>
           </section>
 
-          <section className="code-settings-card" aria-label={BACKUP_RISKY_LABEL}>
-            <div className="code-toggle-row">
-              <div className="code-toggle-copy">
-                <div className="code-toggle-title">
-                  <span>{BACKUP_RISKY_LABEL}</span>
-                </div>
-                <p className="note">
-                  When Allow always is on, risky actions (deletes, overwrites, mass edits, git reset/clean/checkout
-                  over changes, package installs) save a git stash/snapshot or .loadout-backups copy first, then
-                  continue without prompting.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.backupBeforeRisky}
-                aria-label={BACKUP_RISKY_LABEL}
-                className={`code-switch${settings.backupBeforeRisky ? " on" : ""}`}
-                disabled={saving}
-                onClick={() => void save({ backupBeforeRisky: !settings.backupBeforeRisky })}
-              >
-                {settings.backupBeforeRisky ? "On" : "Off"}
-              </button>
-            </div>
-            <p className="code-safety-rule">{HARD_RULE_NOTE}</p>
-          </section>
-
           <section className="code-settings-card" aria-label="Saved backups">
             <div className="code-backups-head">
               <h4>Backups ({state.backups.length})</h4>
               <span className="note">Never auto-deleted</span>
             </div>
+            <p className="note">{BACKUPS_AUTO_NOTE}</p>
+            <p className="code-safety-rule">{HARD_RULE_NOTE}</p>
             {state.retentionWarning && (
               <p className="code-retention-warn" role="status">
                 {state.retentionWarning}

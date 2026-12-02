@@ -210,7 +210,7 @@ fn notion_reads_run_in_a_read_only_phase_and_reach_the_server() {
 }
 
 /// AC-2: every mode, phase and attendance runs a read; a write in a
-/// read-only phase is refused with the way out.
+/// read-only phase is refused, naming the read-only tools to use instead.
 #[test]
 fn a_read_runs_and_a_write_is_refused_in_every_mode() {
     let _tools = install_test_listing("notion", &notion_listing());
@@ -221,9 +221,12 @@ fn a_read_runs_and_a_write_is_refused_in_every_mode() {
                 assert_eq!(decide(&g, "notion__notion-search"), Decision::Run, "{g:?}");
                 if readonly {
                     match decide(&g, "notion__notion-create-pages") {
-                        Decision::Refuse(why) => {
-                            assert!(why.contains("exit_plan_mode"), "{why}")
-                        }
+                        Decision::Refuse(why) => assert_eq!(
+                            why,
+                            "read-only in this phase: `notion__notion-create-pages` is not \
+                             available. Use read_file, list_dir, grep, glob, web search or a \
+                             read-only connector tool."
+                        ),
                         other => panic!("{g:?}: {other:?}"),
                     }
                 }
@@ -280,7 +283,7 @@ fn use_tool_runs_a_read_and_the_intent_list_holds_only_reads() {
 fn no_added_text_asks_to_switch() {
     let added = [
         crate::gate::readonly_refusal("notion__notion-create-pages"),
-        crate::lead::LEAD_PLAN.to_string(),
+        crate::lead::LEAD_NEXT.to_string(),
         include_str!("../prompt_template.md").to_string(),
     ];
     for text in added {

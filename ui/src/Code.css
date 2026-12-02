@@ -1,0 +1,779 @@
+/* Code workspace elevation layer — consumes existing brand tokens from styles.css. */
+
+/* ==========================================================================
+   1. Split Pane & Agent Header
+   ========================================================================== */
+
+.code-tab.page-shell > .code-agent {
+  gap: var(--space-8);
+  padding-inline-end: var(--space-12);
+}
+
+.code-tab.page-shell > .code-agent > .code-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8) var(--space-12);
+  padding-block-end: var(--space-8);
+  border-block-end: 1px solid var(--border);
+}
+
+.code-agent-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-inline-size: 0;
+}
+
+.code-agent-title-group h3 {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-body);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.code-agent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-inline-size: 0;
+}
+
+.code-agent-meta .note {
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.code-agent-resume {
+  min-block-size: 28px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+}
+
+.code-tab.page-shell > .code-side {
+  padding-inline-start: var(--space-12);
+  border-inline-start: 1px solid var(--border);
+  gap: var(--space-12);
+}
+
+/* ==========================================================================
+   2. Single-row Side Tabs (modern-web-guidance: tabs)
+   ========================================================================== */
+
+.code-tab.page-shell .code-side-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-2);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: var(--space-2) var(--space-2) var(--space-4);
+  margin: calc(-1 * var(--space-2));
+  border-block-end: 1px solid var(--border);
+}
+
+.code-tab.page-shell .code-side-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"] {
+  position: relative;
+  flex: none;
+  white-space: nowrap;
+  min-block-size: 32px;
+  padding: var(--space-4) var(--space-8);
+  letter-spacing: 0.08em;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+  transition:
+    color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"]:hover:not(:disabled):not([aria-selected="true"]) {
+  color: var(--text);
+  background: var(--hover);
+  box-shadow: none;
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"][aria-selected="true"] {
+  color: var(--tab-open-text);
+  background: var(--tab-open-bg);
+  border-color: var(--red);
+  box-shadow: none;
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: var(--space-8);
+  inset-block-end: 0;
+  border-block-end: 2px solid var(--amber);
+  pointer-events: none;
+}
+
+.code-tab.page-shell .code-side-tabs [role="tab"]:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+/* ==========================================================================
+   3. Side Panel Scroll & Layout Containment (fixes flex-shrink overlap)
+   ========================================================================== */
+
+.code-tab.page-shell .code-side-panel {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  padding-inline-end: var(--space-4);
+}
+
+.code-tab.page-shell .code-side-panel > * {
+  flex-shrink: 0;
+}
+
+.code-tab.page-shell .code-side-panel .code-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
+.code-branch-line {
+  font-family: ui-monospace, monospace;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--steel);
+  overflow-wrap: anywhere;
+}
+
+/* Fix .code-split lists inside .code-side-panel (previous .code > .code-split
+   selector missed once .code-side-panel wrapper was added). */
+.code-tab.page-shell .code-side-panel .code-split {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 2fr;
+  gap: var(--space-12);
+  align-items: start;
+  min-block-size: 0;
+}
+
+.code-tab.page-shell .code-side-panel .code-split > * {
+  min-inline-size: 0;
+}
+
+.code-tab.page-shell .code-side-panel .code-split > .rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-inline-size: 0;
+}
+
+.code-tab.page-shell .code-side-panel .code-split > .code-changed {
+  max-block-size: 44vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2);
+  margin: calc(-1 * var(--space-2));
+}
+
+@container code-side (max-width: 540px) {
+  .code-tab.page-shell .code-side-panel .code-split {
+    grid-template-columns: 1fr;
+  }
+
+  .code-tab.page-shell .code-side-panel .code-split > .code-changed {
+    max-block-size: 32vh;
+  }
+}
+
+@media (max-width: 720px) {
+  .code-tab.page-shell .code-side-panel .code-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   4. Changed Files, Diffs, Logs & Commands
+   ========================================================================== */
+
+.code-tab.page-shell .code-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-8);
+  width: 100%;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  text-align: start;
+  font-family: ui-monospace, monospace;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.code-tab.page-shell .code-file:hover:not(:disabled) {
+  background: var(--hover);
+  box-shadow: none;
+}
+
+.code-tab.page-shell .code-file[aria-pressed="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.code-tab.page-shell .code-status {
+  min-inline-size: 5.5em;
+  font-size: var(--font-badge);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  opacity: 1;
+}
+
+.code-tab.page-shell .code-diff,
+.code-tab.page-shell .code-log,
+.code-tab.page-shell .code-command {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-12);
+  color: var(--text);
+}
+
+.code-tab.page-shell .code-diff {
+  max-block-size: 52vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+/* ==========================================================================
+   5. CodeProjects & Sessions
+   ========================================================================== */
+
+.code-projects {
+  gap: var(--space-12);
+}
+
+.code-projects-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.code-projects-summary .card-title {
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+}
+
+.code-projects-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.code-projects-actions button,
+.code-sessions .card-buttons button {
+  min-block-size: 32px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+}
+
+.code-sessions {
+  padding-block-start: var(--space-12);
+  border-block-start: 1px solid var(--border);
+  gap: var(--space-8);
+}
+
+.code-sessions h3 {
+  font-family: var(--font-family-display);
+  font-size: var(--font-body);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.code-skill {
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: var(--space-8) var(--space-12);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.code-skill:hover:not(:disabled) {
+  background: var(--hover);
+  box-shadow: none;
+}
+
+.code-skill[aria-current="true"],
+.code-skill[aria-pressed="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.code-session-row {
+  padding-block: var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.code-session-more {
+  min-block-size: 28px;
+  min-inline-size: 28px;
+  padding: var(--space-2) var(--space-8);
+}
+
+/* ==========================================================================
+   6. CodeEditor & CodeTerminal
+   ========================================================================== */
+
+.code-editor,
+.code-terminal,
+.code-ship,
+.code-revert,
+.code-deploy {
+  margin-block-start: 0;
+  padding-block-start: var(--space-12);
+  border-block-start: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.code-editor h3,
+.code-terminal h3,
+.code-ship h3,
+.code-revert h3,
+.code-deploy h3,
+.code-tests h3,
+.code-skills h3 {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-body);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.code-tree {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2);
+  max-block-size: 56vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.code-tree .code-file {
+  padding: var(--space-4) var(--space-8);
+}
+
+.code-tree .code-file.is-dir {
+  font-weight: 600;
+  color: var(--steel);
+}
+
+.code-editor-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-8);
+  padding-block-end: var(--space-4);
+}
+
+.code-editor-bar button {
+  min-block-size: 30px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+}
+
+.code-editor-dirty {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+.code-editor-host {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.code-editor-host:focus-within {
+  outline: 2px solid var(--red);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+
+.code-terminal-host {
+  height: 38vh;
+  min-block-size: 180px;
+  padding: var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+
+/* ==========================================================================
+   7. CodeShip, CodeRevert, CodeDeploy, Tests, Skills
+   ========================================================================== */
+
+.code-commit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.code-commit-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-8) var(--space-4);
+  border-block-end: 1px solid var(--border);
+}
+
+.code-commit-row:last-child {
+  border-block-end: none;
+}
+
+.code-commit-row code {
+  flex: none;
+  font-size: var(--font-caption);
+  color: var(--steel);
+}
+
+.code-commit-subject {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-activity {
+  gap: 0;
+  border-block-start: 1px solid var(--border);
+}
+
+.code-activity-row {
+  border: none;
+  border-block-end: 1px solid var(--border);
+  border-radius: 0;
+  padding: var(--space-8) var(--space-4);
+}
+
+.code-tests,
+.code-skills {
+  margin-block-start: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.code-skills .rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.code-skills input[type="search"] {
+  width: 100%;
+}
+
+/* ==========================================================================
+   8. CodePanelSettings, CodeSettings & CodeSecrets (Subtract nested boxes)
+   ========================================================================== */
+
+.code-panel-settings {
+  gap: var(--space-16);
+}
+
+.code-panel-settings .code-settings-card {
+  border: none;
+  border-block-start: 1px solid var(--border);
+  border-radius: 0;
+  padding: var(--space-12) 0 0;
+  background: transparent;
+  gap: var(--space-12);
+}
+
+.code-panel-settings .code-backup-list {
+  gap: 0;
+}
+
+.code-panel-settings .code-backup-row {
+  border: none;
+  border-block-end: 1px solid var(--border);
+  border-radius: 0;
+  padding: var(--space-8) var(--space-4);
+}
+
+.code-panel-settings .code-backup-row:last-child {
+  border-block-end: none;
+}
+
+.code-switch {
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.code-switch:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.code-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.code-settings > .code-settings {
+  margin-block-start: var(--space-8);
+  padding-block-start: var(--space-16);
+  border-block-start: 1px solid var(--border);
+}
+
+.code-settings h3 {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-body);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.code-settings fieldset.channel {
+  border: none;
+  border-inline-start: 2px solid var(--border);
+  border-radius: 0;
+  padding: var(--space-4) 0 var(--space-4) var(--space-12);
+  margin: 0;
+  gap: var(--space-8);
+}
+
+.code-settings fieldset.channel legend {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0;
+  margin-block-end: var(--space-4);
+}
+
+.code-secrets .code-secret-list {
+  gap: 0;
+  margin: 0;
+  border-block-start: 1px solid var(--border);
+}
+
+.code-secrets .code-secret-row {
+  border: none;
+  border-block-end: 1px solid var(--border);
+  border-radius: 0;
+  padding: var(--space-8) var(--space-4);
+}
+
+/* ==========================================================================
+   9. ReviewPanel (calm hairline findings instead of heavy nested .card boxes)
+   ========================================================================== */
+
+.code-review {
+  padding-block-start: var(--space-12);
+  border-block-start: 1px solid var(--border);
+  gap: var(--space-12);
+}
+
+.code-review-head {
+  align-items: center;
+}
+
+.code-review-list {
+  gap: var(--space-8);
+}
+
+.code-review-finding.card {
+  border: none;
+  border-inline-start: 3px solid var(--border);
+  border-radius: var(--radius-xs);
+  box-shadow: none;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  padding: var(--space-12);
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+
+.code-review-finding.card[data-severity="high"] {
+  border-inline-start-color: var(--red);
+}
+
+.code-review-finding.card[data-severity="medium"] {
+  border-inline-start-color: var(--amber);
+}
+
+.code-review-finding.card:hover {
+  background: var(--panel);
+}
+
+.code-review-place {
+  padding: var(--space-2) var(--space-8);
+  font-size: var(--font-caption);
+}
+
+/* ==========================================================================
+   10. ProofDrawer, ChangeRows & SessionsBoard
+   ========================================================================== */
+
+.wf-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.wf-step {
+  padding-block: var(--space-4);
+}
+
+.wf-proof summary {
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+  padding: var(--space-2) var(--space-4);
+  display: inline-block;
+}
+
+.wf-proof summary:hover {
+  color: var(--text);
+}
+
+.wf-proof summary:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.change-rows-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.change-rows-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.change-rows-heading {
+  font-size: var(--font-caption);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding-block-end: var(--space-4);
+  border-block-end: 1px solid var(--border);
+}
+
+.change-rows-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-8) 0;
+  border-block-end: 1px solid var(--border);
+}
+
+.change-rows-item:last-child {
+  border-block-end: none;
+}
+
+.sessions-board .board-column {
+  background: color-mix(in srgb, var(--panel) 45%, transparent);
+  border: 1px solid var(--border);
+}
+
+.sessions-board .card.board-card.sessions-tile {
+  box-shadow: none;
+  border-color: var(--border);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+.sessions-board .card.board-card.sessions-tile:is(:hover, :focus-within) {
+  border-color: var(--red);
+}
+
+.sessions-board .sessions-run {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-weight: 500;
+}
+
+.sessions-board .sessions-run.run-running {
+  color: var(--ok);
+}
+
+.sessions-board .sessions-run.run-waiting {
+  color: var(--warn-text);
+}
+
+.sessions-board .sessions-run.run-failed {
+  color: var(--danger-text);
+}
+
+/* ==========================================================================
+   11. Reduced Motion Parallel Path
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  .code-tab.page-shell .code-side-tabs [role="tab"],
+  .code-tab.page-shell .code-file,
+  .code-skill,
+  .code-switch,
+  .code-review-finding.card,
+  .sessions-board .card.board-card.sessions-tile {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .code-tab.page-shell .code-side-tabs [role="tab"],
+:root[data-reduce-motion="true"] .code-tab.page-shell .code-file,
+:root[data-reduce-motion="true"] .code-skill,
+:root[data-reduce-motion="true"] .code-switch,
+:root[data-reduce-motion="true"] .code-review-finding.card,
+:root[data-reduce-motion="true"] .sessions-board .card.board-card.sessions-tile {
+  transition: none;
+}

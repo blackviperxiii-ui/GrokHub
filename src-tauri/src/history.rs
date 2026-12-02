@@ -1285,7 +1285,7 @@ mod tests {
             workspace: workspace.clone(),
             mode: PermMode::Ask,
             desktop: false,
-            session: SessionMode::Plan,
+            session: SessionMode::Chat,
             voice: String::new(),
             voice_session: None,
             suggestions: true,
@@ -1336,7 +1336,7 @@ mod tests {
                 .map(|c| (c.label.as_str(), c.view, c.mode.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("Explain step two", None, "plan"),
+                ("Explain step two", None, "chat"),
                 ("See automations", Some("automations"), ""),
             ]
         );
@@ -1352,7 +1352,7 @@ mod tests {
             ))
         );
         let saved = crate::chips::follow_ups(&config, id, 1).expect("saved");
-        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "plan"));
+        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "chat"));
         assert_eq!(crate::chips::follow_ups(&config, id, 2), None);
     }
 

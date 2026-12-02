@@ -82,3 +82,23 @@ fn results_are_kept_per_model_file_and_an_old_prompt_set_is_due_again() {
     assert!(due(&dir, file));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn concurrent_refusal_saves_keep_all_models() {
+    let dir = std::env::temp_dir().join(format!("grokhub-refusal-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let o = Outcome::from_replies(&[Some("ok".into())], i as u64);
+                save(&d, &format!("model-{i}.gguf"), o).unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(load(&dir).len(), 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}

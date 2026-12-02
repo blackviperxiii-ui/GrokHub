@@ -261,12 +261,12 @@ fn candidates(id: &str) -> Vec<String> {
 
 fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
     let names = |p: &'a Profile| std::iter::once(&p.key).chain(p.aliases.iter());
-    for (i, c) in candidates(id).iter().enumerate() {
-        // Only the full wire id may match a key with a slash; the shorter
-        // forms match slash-less keys (Claude and xAI rows) and aliases.
-        let hit = rows
-            .iter()
-            .find(|p| names(p).any(|n| n.eq_ignore_ascii_case(c) && (i == 0 || !n.contains('/'))));
+    for c in candidates(id) {
+        // Slash-containing candidates (wire or suffix-trimmed wire) may match
+        // vendor/model keys; slashless fallback stems only match slashless keys.
+        let hit = rows.iter().find(|p| {
+            names(p).any(|n| n.eq_ignore_ascii_case(&c) && (c.contains('/') || !n.contains('/')))
+        });
         if hit.is_some() {
             return hit;
         }
@@ -413,8 +413,6 @@ impl Profile {
             tier,
             intelligence,
             roles,
-            caps,
-            lane,
             prompt,
             cached,
             cache_write,
@@ -444,6 +442,48 @@ impl Profile {
             gone_since,
             note
         );
+        if let Some(oc) = &o.caps {
+            let dc = self.caps.get_or_insert_with(Caps::default);
+            if oc.chat.is_some() {
+                dc.chat = oc.chat;
+            }
+            if oc.code.is_some() {
+                dc.code = oc.code;
+            }
+            if oc.tools.is_some() {
+                dc.tools = oc.tools;
+            }
+            if oc.reasoning.is_some() {
+                dc.reasoning = oc.reasoning;
+            }
+            if oc.long_context.is_some() {
+                dc.long_context = oc.long_context;
+            }
+            if oc.vision.is_some() {
+                dc.vision = oc.vision;
+            }
+            if oc.audio.is_some() {
+                dc.audio = oc.audio;
+            }
+        }
+        if let Some(ol) = &o.lane {
+            let dl = self.lane.get_or_insert_with(Lane::default);
+            if ol.reasoning.is_some() {
+                dl.reasoning = ol.reasoning;
+            }
+            if ol.code.is_some() {
+                dl.code = ol.code;
+            }
+            if ol.long_context.is_some() {
+                dl.long_context = ol.long_context;
+            }
+            if ol.tools.is_some() {
+                dl.tools = ol.tools;
+            }
+            if ol.speed_floor.is_some() {
+                dl.speed_floor = ol.speed_floor;
+            }
+        }
         for a in &o.aliases {
             if !self.aliases.contains(a) {
                 self.aliases.push(a.clone());
@@ -622,5 +662,51 @@ mod tests {
     fn a_bad_override_file_is_refused_whole() {
         assert!(parse("schema = 1\n[[model]]\nkey = \"x\"\nprise = 1\n").is_err());
         assert!(parse("schema = 2\n").is_err());
+    }
+
+    #[test]
+    fn dated_openrouter_id_matches_slash_profile_and_partial_overlay_keeps_sibling_caps() {
+        let or = get("openrouter/x-ai/grok-4.7-0414").expect("openrouter vendor/model profile");
+        assert_eq!(or.provider.as_deref(), Some("openrouter"));
+        assert!(or.key.contains('/'));
+
+        let base = vec![Profile {
+            key: "acme/model".into(),
+            caps: Some(Caps {
+                chat: Some(80),
+                code: Some(70),
+                tools: Some(75),
+                ..Caps::default()
+            }),
+            lane: Some(Lane {
+                reasoning: Some(90),
+                code: Some(85),
+                ..Lane::default()
+            }),
+            ..Profile::default()
+        }];
+        let over = parse(
+            r#"
+            schema = 1
+            [[model]]
+            key = "acme/model"
+            [model.caps]
+            code = 99
+            [model.lane]
+            speed_floor = 60
+            "#,
+        )
+        .unwrap();
+        let merged = apply_overrides(&base, &over);
+        let caps = merged[0].caps.as_ref().unwrap();
+        assert_eq!(
+            (caps.chat, caps.code, caps.tools),
+            (Some(80), Some(99), Some(75))
+        );
+        let lane = merged[0].lane.as_ref().unwrap();
+        assert_eq!(
+            (lane.reasoning, lane.code, lane.speed_floor),
+            (Some(90), Some(85), Some(60))
+        );
     }
 }

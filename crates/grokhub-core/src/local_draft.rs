@@ -434,12 +434,15 @@ pub fn load_verdicts(dir: &Path) -> BTreeMap<String, Verdict> {
         .unwrap_or_default()
 }
 
+static VERDICT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save_verdict(dir: &Path, key: &str, v: Verdict) -> std::io::Result<()> {
+    let _guard = VERDICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_verdicts(dir);
     all.insert(key.to_string(), v);
-    std::fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(&all).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join(VERDICTS_FILE), json)
+    crate::pulse_writer::write_atomic(&dir.join(VERDICTS_FILE), &json)
+        .map_err(std::io::Error::other)
 }
 
 /// Whether a launch drafts, and why not.

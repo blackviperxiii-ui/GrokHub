@@ -387,7 +387,7 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .ok_or_else(|| "model download must use HTTPS".to_string())?;
     let host = rest
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "model download URL is missing a host".to_string())?;
@@ -685,7 +685,8 @@ pub fn start_drafter(
     };
     let dir = drafters_dir(&config_dir);
     if let Some(free) = crate::local_ai::free_disk_mb(&crate::local_ai::existing(&dir)) {
-        let need = ls::disk_needed_mb(d);
+        // A resumed drafter download only needs room for what is left.
+        let need = md::space_needed_mb(&dir, d);
         if free < need {
             return Err(disk_short_line(d, free, need));
         }
@@ -883,6 +884,10 @@ mod tests {
             Err("model download host evil.example is not on the allowlist".into())
         );
         assert_eq!(
+            model_download_url_ok("https://evil.example\\@huggingface.co/x.gguf"),
+            Err("model download host evil.example is not on the allowlist".into())
+        );
+        assert_eq!(
             model_download_url_ok("https://localhost:8443/x.gguf"),
             Err("model download host localhost is not allowed".into())
         );
@@ -941,6 +946,27 @@ mod tests {
         let info = engine_info(&dir);
         assert_eq!(info.state, "ready");
         assert!(info.button.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resuming_a_partial_drafter_counts_bytes_already_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-shell-drafter-resume-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = ls::model_by_id("gemma-4-12b-it-abliterated-mtp").unwrap();
+        let full = ls::disk_needed_mb(d);
+        assert_eq!(md::space_needed_mb(&dir, d), full);
+        let part = dir.join(format!("{}.part", d.file));
+        std::fs::File::create(&part)
+            .unwrap()
+            .set_len(100 * MIB)
+            .unwrap();
+        assert_eq!(md::space_needed_mb(&dir, d), full.saturating_sub(100));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

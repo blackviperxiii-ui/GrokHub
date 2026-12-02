@@ -631,7 +631,7 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
     },
     SlashDef {
         cmd: "/view-plan",
-        hint: "Show the plan from Plan mode",
+        hint: "Show a saved plan",
         insert: "/view-plan",
         run_on_pick: true,
     },
@@ -691,7 +691,7 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
     },
     SlashDef {
         cmd: "/plan",
-        hint: "Plan mode",
+        hint: "Answer the next message like any other",
         insert: "/plan",
         run_on_pick: true,
     },

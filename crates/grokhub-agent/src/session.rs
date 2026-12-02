@@ -1066,7 +1066,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     }
     crate::tasks::forget_session(&id);
     crate::session_tools::forget_session(&id);
-    crate::lead::set_lead_session(&id, None);
+    crate::lead::set_lead_session(&id, false);
     bump_history();
     Ok(())
 }
@@ -4622,7 +4622,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_session_clears_todos_plan_and_lead_state() {
+    fn delete_session_clears_todos_and_lead_state() {
         let cfg = crate::harness::test_dir("del-cleanup");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let id = "shell-del-cleanup";
@@ -4639,15 +4639,13 @@ mod tests {
             "hi",
         )
         .unwrap();
-        crate::session_tools::set_plan_session(id, true);
         let sidecar = session_file(id).unwrap().with_extension("todos.json");
         fs::write(&sidecar, "[]").unwrap();
         let _ = crate::session_tools::todos_for(id);
-        crate::lead::set_lead_session(id, Some(crate::lead::LeadPhase::Plan));
+        crate::lead::set_lead_session(id, true);
 
         delete_session(id).unwrap();
         assert!(!sidecar.exists());
-        assert!(!crate::session_tools::plan_on(id));
         assert!(!crate::lead::lead_on(id));
         let _ = fs::remove_dir_all(&cfg);
     }

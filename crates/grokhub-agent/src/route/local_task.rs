@@ -10,7 +10,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use grokhub_core::local_skills::TaskKind;
@@ -181,14 +180,25 @@ pub fn note_reply(config_dir: &Path, model: &Path, kind: TaskKind, ok: bool) {
     let Some(m) = super::local_swap::catalog_for(model) else {
         return;
     };
-    let mut all = marks(config_dir);
+    let mut slot = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = match slot.as_ref() {
+        Some((dir, cached)) if dir == config_dir => cached.clone(),
+        _ => read_marks(config_dir),
+    };
     if !all.note(m.id, kind, ok) {
+        if !matches!(slot.as_ref(), Some((dir, _)) if dir == config_dir) {
+            *slot = Some((config_dir.to_path_buf(), all));
+        }
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(&all) {
-        let _ = std::fs::write(config_dir.join(MARKS_FILE), format!("{json}\n"));
+        let _ = std::fs::create_dir_all(config_dir);
+        let _ = crate::harness::private_write(
+            &config_dir.join(MARKS_FILE),
+            format!("{json}\n").as_bytes(),
+        );
     }
-    *MARKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((config_dir.to_path_buf(), all));
+    *slot = Some((config_dir.to_path_buf(), all));
 }
 
 /// A reply's text answered the ask (not a refusal, not empty).
@@ -222,22 +232,21 @@ impl Default for Routing {
     }
 }
 
-/// 0: not read yet, 1: on, 2: off.
-static DYNAMIC: AtomicU8 = AtomicU8::new(0);
+static DYNAMIC: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
 /// Dynamic is on: the router picks the best model on disk per task. On by
 /// default.
 pub fn dynamic(config_dir: &Path) -> bool {
-    match DYNAMIC.load(Ordering::SeqCst) {
-        1 => true,
-        2 => false,
+    let mut slot = DYNAMIC.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some((dir, on)) if dir == config_dir => *on,
         _ => {
             let on = std::fs::read_to_string(config_dir.join(ROUTING_FILE))
                 .ok()
                 .and_then(|s| serde_json::from_str::<Routing>(&s).ok())
                 .unwrap_or_default()
                 .dynamic;
-            DYNAMIC.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+            *slot = Some((config_dir.to_path_buf(), on));
             on
         }
     }
@@ -246,9 +255,14 @@ pub fn dynamic(config_dir: &Path) -> bool {
 /// Turn Dynamic on or off and save it.
 pub fn set_dynamic(config_dir: &Path, on: bool) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&Routing { dynamic: on }).map_err(|e| e.to_string())?;
-    std::fs::write(config_dir.join(ROUTING_FILE), format!("{json}\n"))
+    std::fs::create_dir_all(config_dir)
         .map_err(|e| format!("couldn't save the Dynamic setting: {e}"))?;
-    DYNAMIC.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+    crate::harness::private_write(
+        &config_dir.join(ROUTING_FILE),
+        format!("{json}\n").as_bytes(),
+    )
+    .map_err(|e| format!("couldn't save the Dynamic setting: {e}"))?;
+    *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = Some((config_dir.to_path_buf(), on));
     Ok(())
 }
 
@@ -324,11 +338,18 @@ mod tests {
     fn dynamic_is_on_by_default_and_saves() {
         let dir = std::env::temp_dir().join(format!("grokhub-dyn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        DYNAMIC.store(0, Ordering::SeqCst);
+        *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
         assert!(dynamic(&dir));
         set_dynamic(&dir, false).expect("save");
-        DYNAMIC.store(0, Ordering::SeqCst);
+        *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
         assert!(!dynamic(&dir), "read back from the file");
+        let fresh_dir = dir.join("nested-fresh-config");
+        assert!(
+            dynamic(&fresh_dir),
+            "config dir change must not inherit stale cache"
+        );
+        set_dynamic(&fresh_dir, false).expect("creates missing dir");
+        assert!(!dynamic(&fresh_dir));
         set_dynamic(&dir, true).expect("save");
         let _ = std::fs::remove_dir_all(&dir);
     }

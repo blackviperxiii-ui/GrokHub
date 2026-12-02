@@ -1614,14 +1614,13 @@ mod tests {
         };
         let (_, history, events) = drive(&dangerous, &dir, true, None, &asker);
         assert_eq!(judge_calls(&dangerous), 0);
-        assert_eq!(asker.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { reason, .. } if reason.is_empty()
-        )));
+        assert_eq!(asker.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         assert!(history.iter().any(|item| matches!(
             item,
-            InputItem::FunctionCallOutput { output, .. } if output.contains("User rejected")
+            InputItem::FunctionCallOutput { output, .. } if output == crate::harness::DISK_RAIL
         )));
 
         let away = LoopFake {

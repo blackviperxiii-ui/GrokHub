@@ -19,10 +19,23 @@ pub struct Notes {
     pub workspace_path: String,
     /// The cabin's AMR store is on, so these files are not what recall reads.
     pub amr: bool,
-    /// Learned-memory writes. Off stops notes, proposals and edits.
+    /// Learned-memory writes. Off stops notes, guesses and edits.
     pub writes_on: bool,
-    /// User-model rows, proposed ones included, newest first.
+    /// User-model rows, newest first. A guess an older build left
+    /// unapproved is one, marked `proposed`.
     pub rows: Vec<Row>,
+    /// The one-time "About you" cleanup, while its Undo lasts.
+    pub cleanup: Option<Cleanup>,
+}
+
+/// "Cleaned up N old entries. Undo" on About you, for 30 days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cleanup {
+    /// Old file, browsing and machine lines the cleanup took out.
+    pub cleaned: usize,
+    /// The last day Undo works, `YYYY-MM-DD` (UTC).
+    pub undo_until: String,
 }
 
 /// One learned line for the memory panel.
@@ -35,6 +48,7 @@ pub struct Row {
     pub source: String,
     /// When the line was written or last changed.
     pub updated: String,
+    /// A guess an older build left unapproved: not used until "Use it".
     pub proposed: bool,
     /// Kept, but chat, the profile block and the nightly review skip it.
     pub paused: bool,
@@ -42,10 +56,13 @@ pub struct Row {
     pub group: String,
     /// Claims this line corrects, joined for the panel.
     pub corrects: String,
+    /// What the fact is about: `games`, `hardware`, … `about`.
+    pub category: String,
+    /// Other names search finds it by ("wow").
+    pub aliases: Vec<String>,
 }
 
 /// The groups a line can be added to, as (key the page sends, name it shows).
-/// "Waiting for your OK" is not one: only learning puts a line there.
 pub const ADD_GROUPS: [(&str, PersonalGroup); 5] = [
     ("about", PersonalGroup::About),
     ("likes", PersonalGroup::Likes),
@@ -82,6 +99,8 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 pub fn load(workspace: &Path) -> Result<Notes, String> {
+    // Every Personal change ends here: USER.md follows the facts.
+    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
     let global = grokhub_agent::global_memory_path();
     let local = grokhub_agent::workspace_memory_path(workspace);
     Ok(Notes {
@@ -92,7 +111,40 @@ pub fn load(workspace: &Path) -> Result<Notes, String> {
         amr: grokhub_agent::amr_enabled(),
         writes_on: grokhub_agent::memory_writes_enabled(),
         rows: learned_rows(),
+        cleanup: cleanup_notice(),
     })
+}
+
+fn cleanup_notice() -> Option<Cleanup> {
+    let notice =
+        grokhub_core::amr::migration_notice(&grokhub_agent::amr_store(), grokhub_core::now_ms())?;
+    Some(Cleanup {
+        cleaned: notice.cleaned,
+        undo_until: grokhub_core::oauth::unix_ms_to_rfc3339(notice.undo_until_ms)
+            .chars()
+            .take(10)
+            .collect(),
+    })
+}
+
+/// Undo the one-time "About you" cleanup: every old line comes back byte
+/// for byte and its summaries go. Only this click undoes it; it is not a web
+/// command.
+#[tauri::command]
+pub(crate) async fn undo_profile_cleanup(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<Notes, String> {
+    let work = crate::workspace(&state);
+    crate::off_main(move || {
+        let store = open_store()?;
+        if !grokhub_core::amr::undo_profile_migration(&store, grokhub_core::now_ms())
+            .map_err(|err| err.to_string())?
+        {
+            return Err("The cleanup can't be undone any more.".into());
+        }
+        load(&work)
+    })
+    .await?
 }
 
 fn learned_rows() -> Vec<Row> {
@@ -108,6 +160,8 @@ fn learned_rows() -> Vec<Row> {
             updated: row.updated,
             proposed: row.proposed,
             corrects: row.beside.join("; "),
+            category: row.category.as_str().to_string(),
+            aliases: row.aliases,
         })
         .collect()
 }
@@ -344,6 +398,10 @@ pub fn set_writes(workspace: &Path, on: bool) -> Result<Notes, String> {
     grokhub_agent::set_memory_writes(on)?;
     load(workspace)
 }
+
+/// A save over the generated USER.md is refused: it follows the facts.
+pub const GENERATED: &str =
+    "USER.md is generated from About you. Change a fact on Personal instead.";
 
 pub const CHANGED: &str =
     "This file changed since you opened it, maybe from chat. Your edit was not saved; the page now shows the new text.";
@@ -998,6 +1056,8 @@ fn prev_exists(name: &str) -> bool {
 }
 
 pub fn load_files() -> Result<MemoryFiles, String> {
+    // The USER.md tab shows the facts as they are now.
+    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
     let soul = tab_path("SOUL.md")?;
     let user = tab_path("USER.md")?;
     let memory = tab_path("MEMORY.md")?;
@@ -1032,7 +1092,11 @@ pub fn load_files() -> Result<MemoryFiles, String> {
 pub fn save_file(name: &str, text: &str, base: &str) -> Result<(MemoryFiles, bool), String> {
     let path = tab_path(name)?;
     let _held = grokhub_agent::lock_notes()?;
-    if read(&path)? != base {
+    let now = read(&path)?;
+    if name == "USER.md" && now.starts_with(grokhub_core::amr::USER_MD_HEAD) {
+        return Err(GENERATED.into());
+    }
+    if now != base {
         return Err(CHANGED.into());
     }
     let stored = grokhub_core::redact_secrets(text);
@@ -1144,9 +1208,39 @@ pub struct ReflectResult {
     pub files: MemoryFiles,
 }
 
-/// Reflect over recent user lines in `chat_id` (or the last open chat): durable
-/// facts become AMR nodes when the memory repo is on, else learn_notes lines.
+/// Reflect over every saved chat, oldest first: each durable fact the user
+/// stated is written, a later line corrects an earlier one (forgetting the
+/// new line undoes it), and scratch chats are skipped. The signed-in model
+/// reads the chats, else Local AI, else the rules. Run from a scratch chat
+/// (`chat_id`), it refuses. With the notes backend on, the facts also go into
+/// the note files, as before.
 pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult, String> {
+    reflect_with(config_dir, chat_id, || reflect_client(config_dir))
+}
+
+/// The model Reflect asks first: the signed-in one online, else Local AI when
+/// it runs. `None` leaves the chats to the rules.
+fn reflect_client(config_dir: &Path) -> Option<(grokhub_agent::XaiClient, &'static str)> {
+    if let Ok((client, _)) = crate::model_client() {
+        let client = crate::with_service_tier(client, config_dir);
+        return Some((client, grokhub_agent::DEFAULT_MODEL));
+    }
+    grokhub_agent::route::local::available().then(|| {
+        // No xAI bearer, so the router answers on the local route.
+        let idle = std::time::Duration::from_secs(120);
+        let client =
+            grokhub_agent::XaiClient::new(String::new(), grokhub_agent::AuthKind::ApiKey, idle);
+        (client, "Local AI")
+    })
+}
+
+/// [`reflect`] with the model to ask. `client` is only called when there is
+/// a chat to read.
+fn reflect_with(
+    config_dir: &Path,
+    chat_id: Option<&str>,
+    client: impl FnOnce() -> Option<(grokhub_agent::XaiClient, &'static str)>,
+) -> Result<ReflectResult, String> {
     if !grokhub_agent::memory_writes_enabled() {
         return Ok(ReflectResult {
             status: "Not learning from chats. Nothing new is saved.".into(),
@@ -1154,71 +1248,51 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
             files: load_files()?,
         });
     }
-    let id = chat_id
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let chat = crate::settings::load(config_dir).last_chat;
-            (!chat.is_empty()).then_some(chat)
-        });
-    if id
-        .as_deref()
-        .is_some_and(grokhub_agent::scratch::is_scratch)
-    {
+    if chat_id.is_some_and(grokhub_agent::scratch::is_scratch) {
         return Ok(ReflectResult {
             status: "Scratch — no reflect".into(),
             diff: String::new(),
             files: load_files()?,
         });
     }
-    let pairs: Vec<(String, String)> = match &id {
-        Some(id) => crate::history::saved(config_dir, id)
-            .map(|info| grokhub_agent::transcript_pairs(&info))
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let facts = grokhub_core::reflect::fact_candidates(&pairs);
-    if facts.is_empty() {
-        return Ok(ReflectResult {
-            status: "Reflect: nothing new".into(),
-            diff: String::new(),
-            files: load_files()?,
+    let sessions = crate::history::all_saved(config_dir);
+    let store = open_store()?;
+    let has_chats = sessions
+        .iter()
+        .any(|info| !grokhub_agent::scratch::is_scratch(&info.id));
+    let reader = if has_chats { client() } else { None };
+    let cancel = grokhub_agent::CancelToken::new();
+    let model = reader
+        .as_ref()
+        .map(|(client, label)| grokhub_agent::ReflectModel {
+            client,
+            cancel: &cancel,
+            model: grokhub_agent::DEFAULT_MODEL,
+            label,
         });
-    }
-    if grokhub_agent::amr_enabled() {
-        let store = open_store()?;
-        let now = grokhub_core::now_ms();
-        let mut added = Vec::new();
-        for fact in &facts {
-            let write = grokhub_core::amr::LineWrite {
-                text: fact,
-                source: "reflect",
-                tags: Vec::new(),
-                confidence: 0.7,
-                revive: false,
-            };
-            if let Ok(grokhub_core::amr::Remembered::New(_)) =
-                grokhub_core::amr::remember_line(&store, &write, now)
-            {
-                added.push(format!("+ {fact}"));
-            }
+    let pass = grokhub_agent::reflect_sessions(&store, &sessions, grokhub_core::now_ms(), model)
+        .map_err(|err| err.to_string())?;
+    let mut diff = pass.diff();
+    if !grokhub_agent::amr_enabled() {
+        let notes_diff = reflect_into_notes(&pass.facts)?;
+        if !notes_diff.is_empty() {
+            diff = [diff, notes_diff]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        let diff = added.join("\n");
-        let status = if diff.is_empty() {
-            "Reflect: nothing new".into()
-        } else {
-            format!(
-                "Reflect: {} new {}",
-                added.len(),
-                if added.len() == 1 { "note" } else { "notes" }
-            )
-        };
-        return Ok(ReflectResult {
-            status,
-            diff,
-            files: load_files()?,
-        });
     }
+    Ok(ReflectResult {
+        status: pass.status(),
+        diff,
+        files: load_files()?,
+    })
+}
+
+/// The notes backend's copy of Reflect: rule-matched `facts` into USER.md,
+/// SOUL.md and MEMORY.md. Returns the files' diff.
+fn reflect_into_notes(facts: &[String]) -> Result<String, String> {
     let day: String = grokhub_core::oauth::unix_ms_to_rfc3339(grokhub_core::now_ms())
         .chars()
         .take(10)
@@ -1228,11 +1302,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
         .filter_map(|m| grokhub_core::learn_notes::note_from_message(m))
         .collect();
     if notes.is_empty() {
-        return Ok(ReflectResult {
-            status: "Reflect: nothing new".into(),
-            diff: String::new(),
-            files: load_files()?,
-        });
+        return Ok(String::new());
     }
     let mut diffs = Vec::new();
     let held = grokhub_agent::lock_notes()?;
@@ -1255,16 +1325,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
         diffs.push(edit.diff);
     }
     drop(held);
-    let diff = diffs.join("\n");
-    Ok(ReflectResult {
-        status: if diff.is_empty() {
-            "Reflect: nothing new".into()
-        } else {
-            "Reflect: notes updated".into()
-        },
-        diff,
-        files: load_files()?,
-    })
+    Ok(diffs.join("\n"))
 }
 
 const PRUNE_OFF: &str = "Memory retention runs in memory repo mode only.";
@@ -1614,13 +1675,14 @@ mod tests {
         assert!(!grokhub_agent::workspace_memory_path(&d.workspace).exists());
     }
 
+    /// A row shows its source, date and category. Nothing writes a proposal
+    /// any more, so the guess an older build left unapproved is seeded as a
+    /// node file; OK makes it a fact in use, and USER.md then lists it.
     #[test]
-    fn a_learned_row_shows_source_and_date_and_ok_uses_an_old_guess() {
+    fn a_learned_row_shows_source_date_and_category_and_ok_uses_an_old_guess() {
         let d = dirs("rows");
         let store = grokhub_agent::amr_store();
         store.init().unwrap();
-        // Nothing writes a waiting guess any more, so an old one is seeded
-        // on disk the way the removed approval queue left it.
         let at = grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000);
         std::fs::write(
             store.root().join("nodes").join("fact-legacy-guess.md"),
@@ -1632,15 +1694,26 @@ mod tests {
         let id = "fact-legacy-guess";
         let notes = load(&d.workspace).unwrap();
         assert!(notes.writes_on);
+        assert_eq!(notes.cleanup, None);
         assert_eq!(notes.rows.len(), 1);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
         assert_eq!(notes.rows[0].source, "you said it in chat (turn 2)");
         assert_eq!(notes.rows[0].updated, at);
+        assert_eq!(notes.rows[0].group, "About you");
+        assert_eq!(notes.rows[0].category, "about");
         assert!(notes.rows[0].proposed);
         let notes = approve_row(&d.workspace, id).unwrap();
         assert_eq!(notes.rows.len(), 1);
         assert!(!notes.rows[0].proposed);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
+        let user_md = grokhub_agent::global_memory_path().with_file_name("USER.md");
+        assert_eq!(
+            std::fs::read_to_string(&user_md).unwrap(),
+            format!(
+                "{}\n\n# User\n\n## About you\n\n- Lunch is at noon on Friday\n",
+                grokhub_core::amr::USER_MD_HEAD
+            )
+        );
         let notes = set_writes(&d.workspace, false).unwrap();
         assert!(!notes.writes_on);
         assert_eq!(
@@ -1861,9 +1934,14 @@ mod tests {
             found.sort();
             found
         };
+        // USER.md is the generated view of the facts.
         assert_eq!(
             holding("quillfeather"),
-            ["amr/index.sqlite".to_string(), format!("amr/nodes/{id}.md")]
+            [
+                "amr/index.sqlite".to_string(),
+                format!("amr/nodes/{id}.md"),
+                "memory/USER.md".to_string()
+            ]
         );
         assert_eq!(
             holding("brambleton"),
@@ -2300,9 +2378,11 @@ mod tests {
             [
                 format!("amr/nodes/{stamps}.md"),
                 "amr/wiki/index.md".to_string(),
-                format!("amr/wiki/{stamps}.md")
+                format!("amr/wiki/{stamps}.md"),
+                "memory/USER.md".to_string()
             ]
         );
+        // A paused line also leaves the generated USER.md.
         pause_row(&d.workspace, &stamps, true).unwrap();
         assert_eq!(
             files_holding(&config, "brambleton"),
@@ -2525,31 +2605,55 @@ mod tests {
     }
 
     #[test]
-    fn reflect_with_no_chat_reports_nothing_new() {
+    fn reflect_with_no_saved_chat_says_there_is_nothing_to_read() {
         let _d = dirs("reflect");
-        let done = reflect(&grokhub_agent::perm::config_dir(), None).unwrap();
-        assert_eq!(done.status, "Reflect: nothing new");
+        let done = reflect_with(&grokhub_agent::perm::config_dir(), None, || None).unwrap();
+        assert_eq!(done.status, "Reflect: no saved chats to read yet");
         assert!(done.diff.is_empty());
     }
 
-    #[test]
-    fn reflect_refuses_a_scratch_chat() {
-        let _d = dirs("reflect-scratch");
-        let done = reflect(
-            &grokhub_agent::perm::config_dir(),
-            Some("shell-scratch-a-b"),
+    fn said(id: &str, text: &str) {
+        let item = |role: &str, text: &str| grokhub_agent::InputItem::Message {
+            role: role.into(),
+            content: vec![grokhub_agent::ContentPart::InputText(text.into())],
+        };
+        grokhub_agent::record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[item("user", text), item("assistant", "Okay.")],
+            &grokhub_agent::Usage::default(),
+            "pool",
+            text,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn reflect_refuses_a_scratch_chat_and_skips_scratch_when_reading_every_chat() {
+        let d = dirs("reflect-scratch");
+        let dir = grokhub_agent::perm::config_dir();
+        let done = reflect_with(&dir, Some("shell-scratch-a-b"), || None).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
-        // Reflect with no chat named falls back to the last chat: a scratch
-        // one is refused the same way.
-        let dir = grokhub_agent::perm::config_dir();
+        // The notes backend (an app.json with no memory_backend) and a
+        // scratch last chat: Reflect still reads every other chat, and the
+        // fact shows on Personal.
+        std::fs::write(dir.join("app.json"), "{}").unwrap();
+        said("shell-scratch-c-d", "I live on Mars");
+        said("shell-b", "I play after the kids are in bed");
         let mut saved = crate::settings::load(&dir);
         saved.last_chat = "shell-scratch-c-d".into();
         crate::settings::save(&dir, &saved).unwrap();
-        let fallback = reflect(&dir, None).unwrap();
-        assert_eq!(fallback.status, "Scratch — no reflect");
+        let done = reflect_with(&dir, None, || None).unwrap();
+        assert_eq!(done.status, "Reflect: checked 1 chat, added 1");
+        let rows: Vec<String> = load(&d.workspace)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(rows, vec!["I play after the kids are in bed".to_string()]);
     }
 
     #[test]

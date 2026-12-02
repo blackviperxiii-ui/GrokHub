@@ -13,9 +13,25 @@ use super::AmrError;
 /// File name under the store root.
 pub const INDEX_FILE: &str = "index.sqlite";
 
-/// One FTS5 table, `nodes_fts(id UNINDEXED, body, tags)`. The `tags`
-/// column holds a node's tags and its aliases, so word search finds a fact
-/// by another name for what it is about.
+const INDEX_SCHEMA_VERSION: i32 = 2;
+
+/// Structured metadata mirrored in `nodes_meta` inside `index.sqlite`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NodeIndexMeta {
+    pub id: String,
+    pub node_type: String,
+    pub category: String,
+    pub why_saved: String,
+    pub learned: String,
+    pub continue_learning: String,
+    pub updated: String,
+}
+
+/// One FTS5 table, `nodes_fts(id UNINDEXED, body, tags, why_saved, learned,
+/// continue_learning, category)`, plus `nodes_meta` for structured contextual
+/// fields. The `tags` column holds a node's tags and its aliases, so word
+/// search finds a fact by another name for what it is about.
 pub struct AmrIndex {
     conn: Connection,
 }
@@ -39,8 +55,88 @@ impl AmrIndex {
     }
 
     fn create(&self) -> Result<(), AmrError> {
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_err)?;
+        if version < INDEX_SCHEMA_VERSION {
+            let had_fts = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='nodes_fts'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            let mut migrated: Vec<(String, String, String)> = Vec::new();
+            if had_fts {
+                if let Ok(mut stmt) = self.conn.prepare("SELECT id, body, tags FROM nodes_fts") {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        migrated.extend(rows.flatten());
+                    }
+                }
+                self.conn
+                    .execute_batch(
+                        "DROP TABLE IF EXISTS nodes_fts; DROP TABLE IF EXISTS nodes_meta;",
+                    )
+                    .map_err(db_err)?;
+            }
+            self.conn
+                .execute_batch(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(\
+                         id UNINDEXED, body, tags, why_saved, learned, continue_learning, category\
+                     );\
+                     CREATE TABLE IF NOT EXISTS nodes_meta (\
+                         id TEXT PRIMARY KEY,\
+                         node_type TEXT NOT NULL DEFAULT '',\
+                         category TEXT NOT NULL DEFAULT '',\
+                         why_saved TEXT NOT NULL DEFAULT '',\
+                         learned TEXT NOT NULL DEFAULT '',\
+                         continue_learning TEXT NOT NULL DEFAULT '',\
+                         updated TEXT NOT NULL DEFAULT ''\
+                     );\
+                     PRAGMA user_version = 2;",
+                )
+                .map_err(db_err)?;
+            for (id, body, tags) in migrated {
+                self.conn
+                    .execute(
+                        "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
+                         VALUES (?1, ?2, ?3, '', '', '', '')",
+                        params![id, body, tags],
+                    )
+                    .map_err(db_err)?;
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO nodes_meta (id) VALUES (?1)",
+                        params![id],
+                    )
+                    .map_err(db_err)?;
+            }
+            return Ok(());
+        }
         self.conn
-            .execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(id UNINDEXED, body, tags);")
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(\
+                     id UNINDEXED, body, tags, why_saved, learned, continue_learning, category\
+                 );\
+                 CREATE TABLE IF NOT EXISTS nodes_meta (\
+                     id TEXT PRIMARY KEY,\
+                     node_type TEXT NOT NULL DEFAULT '',\
+                     category TEXT NOT NULL DEFAULT '',\
+                     why_saved TEXT NOT NULL DEFAULT '',\
+                     learned TEXT NOT NULL DEFAULT '',\
+                     continue_learning TEXT NOT NULL DEFAULT '',\
+                     updated TEXT NOT NULL DEFAULT ''\
+                 );",
+            )
             .map_err(db_err)
     }
 
@@ -48,6 +144,9 @@ impl AmrIndex {
     pub fn replace_all(&self, nodes: &[Node]) -> Result<(), AmrError> {
         self.conn
             .execute("DELETE FROM nodes_fts", [])
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM nodes_meta", [])
             .map_err(db_err)?;
         for node in nodes {
             self.add(node)?;
@@ -57,10 +156,36 @@ impl AmrIndex {
 
     pub fn add(&self, node: &Node) -> Result<(), AmrError> {
         self.remove(&node.id)?;
+        let category = node.category_name();
         self.conn
             .execute(
-                "INSERT INTO nodes_fts (id, body, tags) VALUES (?1, ?2, ?3)",
-                params![node.id, node.body, index_terms(node)],
+                "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    node.id,
+                    node.body,
+                    index_terms(node),
+                    node.why_saved,
+                    node.learned,
+                    node.continue_learning,
+                    category,
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO nodes_meta \
+                 (id, node_type, category, why_saved, learned, continue_learning, updated) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    node.id,
+                    node.node_type.as_str(),
+                    category,
+                    node.why_saved,
+                    node.learned,
+                    node.continue_learning,
+                    node.updated,
+                ],
             )
             .map_err(db_err)?;
         Ok(())
@@ -70,7 +195,38 @@ impl AmrIndex {
         self.conn
             .execute("DELETE FROM nodes_fts WHERE id = ?1", params![id])
             .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM nodes_meta WHERE id = ?1", params![id])
+            .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Read structured metadata for `id` from `nodes_meta`.
+    pub fn meta(&self, id: &str) -> Result<Option<NodeIndexMeta>, AmrError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, node_type, category, why_saved, learned, continue_learning, updated \
+                 FROM nodes_meta WHERE id = ?1",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query_map(params![id], |row| {
+                Ok(NodeIndexMeta {
+                    id: row.get(0)?,
+                    node_type: row.get(1)?,
+                    category: row.get(2)?,
+                    why_saved: row.get(3)?,
+                    learned: row.get(4)?,
+                    continue_learning: row.get(5)?,
+                    updated: row.get(6)?,
+                })
+            })
+            .map_err(db_err)?;
+        match rows.next() {
+            Some(row) => row.map(Some).map_err(db_err),
+            None => Ok(None),
+        }
     }
 
     /// Every indexed id, sorted.

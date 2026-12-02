@@ -57,8 +57,24 @@ fn quoted(text: &str) -> String {
 
 fn page(node: &Node, links: &[(EdgeRel, String)], backlinks: &[(EdgeRel, String)]) -> String {
     let tags: Vec<String> = node.tags.iter().map(|t| quoted(t)).collect();
+    let mut meta = String::new();
+    if !node.category.is_empty() || node.profile.category.is_some() {
+        meta.push_str(&format!("category: {}\n", quoted(node.category_name())));
+    }
+    for (key, value) in [
+        ("why_saved", &node.why_saved),
+        ("learned", &node.learned),
+        ("continue_learning", &node.continue_learning),
+    ] {
+        if !value.trim().is_empty() {
+            meta.push_str(&format!(
+                "{key}: {}\n",
+                quoted(&crate::redact_secrets(value.trim()))
+            ));
+        }
+    }
     let mut out = format!(
-        "---\n{MARK}\nid: {}\ntype: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\ntags: [{}]\n---\n\n{}\n",
+        "---\n{MARK}\nid: {}\ntype: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\ntags: [{}]\n{meta}---\n\n{}\n",
         node.id,
         node.node_type.as_str(),
         quoted(&node.created),
@@ -68,6 +84,30 @@ fn page(node: &Node, links: &[(EdgeRel, String)], backlinks: &[(EdgeRel, String)
         tags.join(", "),
         crate::redact_secrets(node.body.trim()),
     );
+    if node.has_context_fields() {
+        out.push_str("\n## Context\n\n");
+        if !node.why_saved.trim().is_empty() {
+            out.push_str(&format!(
+                "- Why saved: {}\n",
+                crate::redact_secrets(node.why_saved.trim())
+            ));
+        }
+        if !node.learned.trim().is_empty() {
+            out.push_str(&format!(
+                "- Learned: {}\n",
+                crate::redact_secrets(node.learned.trim())
+            ));
+        }
+        if !node.continue_learning.trim().is_empty() {
+            out.push_str(&format!(
+                "- Continue learning: {}\n",
+                crate::redact_secrets(node.continue_learning.trim())
+            ));
+        }
+        out.push_str(
+            "- Boundary: AMR contextual insight (distinct from SOUL.md, MEMORY.md, and USER.md)\n",
+        );
+    }
     if !links.is_empty() {
         out.push_str("\n## Links\n\n");
         for (rel, to) in links {
@@ -502,5 +542,36 @@ mod tests {
         store.set_scratch(true);
         assert_eq!(store.export_wiki(), Err(AmrError::Scratch));
         assert!(!store.wiki_dir().exists());
+    }
+
+    #[test]
+    fn contextual_cards_export_metadata_and_clear_boundaries() {
+        let tmp = Tmp::new("context-wiki");
+        let store = store(&tmp);
+        crate::amr::note_context(
+            &store,
+            &crate::amr::ContextCard {
+                summary: "Prefers dark theme in IDE".into(),
+                why_saved: "Observed consistent UI preference".into(),
+                learned: "User works with dark mode across sessions".into(),
+                continue_learning: "Confirm whether high-contrast themes are preferred".into(),
+                category: "preferences".into(),
+                source: "reflect:t1".into(),
+                ..crate::amr::ContextCard::default()
+            },
+            1_791_374_400_000,
+        )
+        .unwrap();
+        let report = store.export_wiki().unwrap();
+        assert_eq!(report.pages, 1);
+        let id = crate::amr::line_id("Prefers dark theme in IDE");
+        let page = fs::read_to_string(store.wiki_dir().join(format!("{id}.md"))).unwrap();
+        assert!(page.contains("category: \"preferences\"\n"), "{page}");
+        assert!(page.contains("why_saved: "), "{page}");
+        assert!(page.contains("## Context\n"), "{page}");
+        assert!(
+            page.contains("distinct from SOUL.md, MEMORY.md, and USER.md"),
+            "{page}"
+        );
     }
 }

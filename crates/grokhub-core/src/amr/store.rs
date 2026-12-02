@@ -115,6 +115,16 @@ pub struct RecallReport {
     pub why: Option<String>,
 }
 
+/// Structured contextual card metadata attached to a [`Node`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ContextMeta {
+    pub why_saved: String,
+    pub learned: String,
+    pub continue_learning: String,
+    pub category: String,
+}
+
 impl AmrStore {
     /// Point at a root. Does not create it.
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -827,6 +837,20 @@ impl AmrStore {
         draft: &NodeDraft,
         profile: &Profile,
     ) -> Result<NodeId, AmrError> {
+        self.remember_with_meta(draft, profile, &ContextMeta::default())
+    }
+
+    /// [`Self::remember_profile`] with structured contextual metadata
+    /// (`why_saved`, `learned`, `continue_learning`, `category`).
+    pub fn remember_with_meta(
+        &self,
+        draft: &NodeDraft,
+        profile: &Profile,
+        meta: &ContextMeta,
+    ) -> Result<NodeId, AmrError> {
+        if draft.source.trim().is_empty() {
+            return Err(AmrError::BadFrontmatter("empty source".into()));
+        }
         let mut profile = profile.clone();
         if draft.node_type.is_user_model() {
             super::admit::admit(&draft.source, &draft.tags, &draft.body)
@@ -836,15 +860,34 @@ impl AmrStore {
         if !profile.context.is_empty() {
             super::admit::admit("context", &[], &profile.context).map_err(AmrError::Refused)?;
         }
-        self.remember_unchecked(draft, &profile)
+        for field in [&meta.why_saved, &meta.learned, &meta.continue_learning] {
+            if !field.trim().is_empty() {
+                super::admit::admit("context", &draft.tags, field).map_err(AmrError::Refused)?;
+            }
+        }
+        if profile.category.is_none() && !meta.category.trim().is_empty() {
+            profile.category =
+                super::schema::Category::parse(&meta.category.trim().to_ascii_lowercase()).ok();
+        }
+        self.remember_unchecked_with_meta(draft, &profile, meta)
     }
 
     /// [`Self::remember_profile`] without the collection gate: what the
     /// migration's tests seed to stand for an older build's files.
+    #[cfg(test)]
     pub(super) fn remember_unchecked(
         &self,
         draft: &NodeDraft,
         profile: &Profile,
+    ) -> Result<NodeId, AmrError> {
+        self.remember_unchecked_with_meta(draft, profile, &ContextMeta::default())
+    }
+
+    pub(super) fn remember_unchecked_with_meta(
+        &self,
+        draft: &NodeDraft,
+        profile: &Profile,
+        meta: &ContextMeta,
     ) -> Result<NodeId, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
@@ -882,6 +925,11 @@ impl AmrStore {
         for tag in &tags {
             frontmatter_safe("tag", tag)?;
         }
+        let category = if !meta.category.trim().is_empty() {
+            redact_secrets(meta.category.trim())
+        } else {
+            String::new()
+        };
         let node = Node {
             id: id.as_str().to_string(),
             node_type: draft.node_type,
@@ -897,6 +945,10 @@ impl AmrStore {
                 context: redact_secrets(&profile.context),
                 ..profile.clone()
             },
+            why_saved: redact_secrets(meta.why_saved.trim()),
+            learned: redact_secrets(meta.learned.trim()),
+            continue_learning: redact_secrets(meta.continue_learning.trim()),
+            category,
         };
         let plain_path = self.node_path(&id)?;
         let sealed_path = plain_path.with_extension(SEALED_EXT);
@@ -1050,6 +1102,41 @@ impl AmrStore {
             .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
         node.add_evidence(1);
         node.profile.last_seen = crate::oauth::unix_ms_to_rfc3339(now_ms);
+        self.rewrite(&node)?;
+        Ok(node.profile.evidence)
+    }
+
+    /// Merge updated structured contextual metadata into an existing live node
+    /// and bump its evidence count.
+    pub(super) fn touch_context(
+        &self,
+        id: &str,
+        meta: &ContextMeta,
+        now_ms: u64,
+    ) -> Result<u32, AmrError> {
+        let mut node = self
+            .live_node(id)
+            .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+        node.add_evidence(1);
+        let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+        node.profile.last_seen = stamp.clone();
+        node.updated = stamp;
+        if !meta.why_saved.trim().is_empty() {
+            node.why_saved = redact_secrets(meta.why_saved.trim());
+        }
+        if !meta.learned.trim().is_empty() {
+            node.learned = redact_secrets(meta.learned.trim());
+        }
+        if !meta.continue_learning.trim().is_empty() {
+            node.continue_learning = redact_secrets(meta.continue_learning.trim());
+        }
+        if !meta.category.trim().is_empty() {
+            node.category = redact_secrets(meta.category.trim());
+            if node.profile.category.is_none() {
+                node.profile.category =
+                    super::schema::Category::parse(&node.category.to_ascii_lowercase()).ok();
+            }
+        }
         self.rewrite(&node)?;
         Ok(node.profile.evidence)
     }

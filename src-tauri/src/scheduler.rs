@@ -851,8 +851,7 @@ mod tests {
     }
 
     const REFUSED: &str = "read-only in this phase: `write` is not available. \
-         Use read_file, list_dir, grep, glob, web search or a read-only connector tool. \
-         To start changing things, call exit_plan_mode with your plan; building starts at once.";
+         Use read_file, list_dir, grep, glob, web search or a read-only connector tool.";
 
     /// Asks to write a file, then answers with text.
     struct WantsToWrite {

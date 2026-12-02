@@ -285,6 +285,15 @@ fn note_step(key: &str, turn: u64) -> u32 {
     slot.1
 }
 
+/// Read the current step count for `turn` without incrementing it (used on failover retries).
+fn peek_step(key: &str, turn: u64) -> u32 {
+    let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.steps
+        .get(key)
+        .filter(|(t, _)| *t == turn)
+        .map_or(1, |(_, n)| (*n).max(1))
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -430,12 +439,14 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     };
     let until = now_ms.saturating_add(ms);
     cool_until(config_dir, model, until);
-    if rule == "handoff:credit" {
+    if matches!(rule, "handoff:credit" | "handoff:auth") {
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
         } else if !super::local::is_local(model) {
             cool_until(config_dir, "xai/*", until);
         }
+    }
+    if rule == "handoff:credit" {
         let provider_key = if let Some((p, _)) = model.split_once('/') {
             p.to_ascii_lowercase()
         } else if err
@@ -771,10 +782,24 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
     decide_inspect(config_dir, call, now_ms, |_| {})
 }
 
+pub(crate) fn decide_retry(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision {
+    decide_inspect_inner(config_dir, call, now_ms, true, |_| {})
+}
+
 pub(crate) fn decide_inspect(
     config_dir: &Path,
     call: &RouteCall<'_>,
     now_ms: u64,
+    inspect: impl FnOnce(&RouteInput<'_>),
+) -> Decision {
+    decide_inspect_inner(config_dir, call, now_ms, false, inspect)
+}
+
+fn decide_inspect_inner(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+    retry: bool,
     inspect: impl FnOnce(&RouteInput<'_>),
 ) -> Decision {
     let mut laps = Breakdown::start();
@@ -927,8 +952,8 @@ pub(crate) fn decide_inspect(
                     || stage.out_of_budget
                     || stage.low_check
                     || (rejects.unwrap_or(0) > 0 && !verify_ok);
-                if trouble && !new_turn {
-                    super::knn::note_trouble(key);
+                if !retry && trouble && !new_turn {
+                    super::knn::note_trouble(key, turn);
                 }
                 chat_band = Some((band, own));
             }
@@ -954,7 +979,17 @@ pub(crate) fn decide_inspect(
                 steer,
                 goal.as_ref(),
             );
-            let mut pick = ladder::step_holding(key, own, turn, band, start, obs, hold);
+            let mut pick = if retry {
+                Pick {
+                    rung: ladder::current(key, own)
+                        .unwrap_or(start.0)
+                        .clamp(band.floor, band.ceiling.max(band.floor)),
+                    rules: start.1,
+                    ..Pick::default()
+                }
+            } else {
+                ladder::step_holding(key, own, turn, band, start, obs, hold)
+            };
             if call.step_up {
                 // Only this call: the saved state keeps its rung, so the episode drops back after.
                 pick.rung = (pick.rung + 1).min(band.ceiling.max(band.floor));
@@ -970,7 +1005,7 @@ pub(crate) fn decide_inspect(
         chat_band = Some((Band::of(r, bump), base_row.map_or(r.class, |b| b.class)));
     }
     let redo = ask.is_some() && (is_correction(call.text) || super::ask::asks_redo(call.text));
-    if ask.is_some() && !key.is_empty() {
+    if !retry && ask.is_some() && !key.is_empty() {
         // The bank learns from turns the read started, never the holdout's fixed rung.
         match &pick {
             Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
@@ -1060,6 +1095,8 @@ pub(crate) fn decide_inspect(
     let origin = call.origin.unwrap_or_else(current_origin);
     let steps = if key.is_empty() {
         1
+    } else if retry {
+        peek_step(&class_key, turn)
     } else {
         note_step(&class_key, turn)
     };
@@ -1110,10 +1147,14 @@ pub(crate) fn decide_inspect(
     });
     let (size_est, size_upgraded) = if key.is_empty() {
         (fresh_size, false)
+    } else if retry {
+        super::sizing::peek_turn_estimate(&sizing_key(call), turn, fresh_size)
     } else {
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
-    super::sizing::note_latest(call.session, turn, size_est.size);
+    if !retry {
+        super::sizing::note_latest(call.session, turn, size_est.size);
+    }
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
@@ -1219,7 +1260,11 @@ pub(crate) fn decide_inspect(
             && route.provider != super::local::PROVIDER_LOCAL
         {
             route.rule_ids.push("auto:gaming_online".into());
-        } else {
+        } else if is_offline
+            || (!route.no_route
+                && (super::local::is_local(&route.model)
+                    || route.provider == super::local::PROVIDER_LOCAL))
+        {
             route.no_route = true;
             route.rule_ids.push("auto:offline_gaming_hold".into());
         }
@@ -1358,6 +1403,9 @@ pub(crate) fn decide_inspect(
                 || r == "voice:no_local"
                 || r == "code:no_local"
                 || r == "code:local_only:no_coding"
+                || r == "auto:offline_gaming_hold"
+                || r == "bench:all_benched"
+                || r == "chat:code_holds_local"
         })
     {
         let failed = reg
@@ -1807,7 +1855,7 @@ pub fn route_log(
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
         ladder::finish(key, class, done.ok);
         if class == super::ask::CHAT_CLASS {
-            super::knn::note_done(key, done.ok, done.cancelled);
+            super::knn::note_done(key, turn_hash(call.text), done.ok, done.cancelled);
             super::bandit::note_call(key, done.ok, done.cancelled, done.usage.cost_in_usd_ticks);
         }
     }
@@ -2473,7 +2521,7 @@ pub fn stream_routed(
                     out = Err(err);
                     break;
                 }
-                let next_dec = decide(&dir, &call, retry_now);
+                let next_dec = decide_retry(&dir, &call, retry_now);
                 let cand_model = next_dec.send_model(&req.model);
                 let cand_local = next_dec.on_device();
                 let cand_provider = next_dec.on_provider() && !cand_local;
@@ -2505,6 +2553,8 @@ pub fn stream_routed(
                 }) {
                     Some((stand_in, active_effort.clone(), false, true, None))
                 } else if !user_bench.blocks_local()
+                    && !(super::auto_route::is_active(code_local_only)
+                        && super::gaming::is_active())
                     && super::local::available()
                     && (active_on_provider || xai_falls_to_local(&err))
                 {
@@ -2949,6 +2999,46 @@ mod card_964_tests {
         clear_xai_cool(&dir);
         crate::credit_guard::clear_credit_cooldown("xai:oauth");
         assert!(!cooling(&dir, "grok-4.3", now + 1_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_auth_cools_entire_provider_account_and_retry_preserves_steps() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-auth-cool-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = grokhub_core::now_ms();
+        let err = ClientError::Auth {
+            status: 401,
+            message: "invalid api key".into(),
+        };
+        cool_down_for(&dir, "openrouter/openai/gpt-5", &err, now);
+        assert!(cooling(
+            &dir,
+            "openrouter/anthropic/claude-opus",
+            now + 1_000
+        ));
+        assert!(cooling(&dir, "openrouter/meta/llama", now + 1_000));
+
+        let call = RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            session: "s-retry",
+            episode: "e-retry",
+            text: "fix this bug",
+            ..RouteCall::default()
+        };
+        let t = super::super::ladder::turn_hash(call.text);
+        let ck = format!("{}\u{1f}chat:default", call.episode);
+        let _ = decide(&dir, &call, now);
+        assert_eq!(peek_step(&ck, t), 1);
+        let _ = decide_retry(&dir, &call, now + 10);
+        assert_eq!(peek_step(&ck, t), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

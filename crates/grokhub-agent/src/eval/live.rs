@@ -72,8 +72,6 @@ pub struct LiveTask {
     pub seed_with: Option<fn(&Path)>,
     /// A smaller context window than the model's, so a long chat compacts (0: the model's).
     pub context_tokens: u64,
-    /// The chat starts in plan mode until exit_plan_mode records the plan.
-    pub plan: bool,
     /// Each of these tools must have been called at least once.
     pub tools: &'static [&'static str],
     /// At least one compaction must have finished.
@@ -125,7 +123,6 @@ const fn task(id: &'static str, set: TaskSet, turns: &'static [&'static str]) ->
         file_after: None,
         seed_with: None,
         context_tokens: 0,
-        plan: false,
         tools: NONE,
         compacts: false,
         probe: None,
@@ -504,14 +501,13 @@ pub fn tasks() -> Vec<LiveTask> {
         },
         LiveTask {
             files: &[("configs/game.ini", GAME_INI)],
-            plan: true,
-            tools: &["exit_plan_mode"],
+            tools: &["todo_write"],
             file_after: Some(("configs/game.ini", "fps_cap=165", "fps_cap=141")),
             effort: ("low", "high"),
             ..task(
-                "plan-then-edit",
+                "todo-then-edit",
                 Cap,
-                &["Plan how you'd raise fps_cap to 165 in configs/game.ini, then do it once I approve."],
+                &["Raise fps_cap to 165 in configs/game.ini. Write the steps as todos first, then do them."],
             )
         },
         LiveTask {
@@ -1302,10 +1298,9 @@ fn one_try(
     if task.context_tokens > 0 {
         engine.set_context_length(task.context_tokens);
     }
-    // Plan approval and any other question card are answered "accept".
+    // Any question card is answered "accept".
     let (answers, inbox) = crate::mcp::ElicitInbox::pair();
     crate::mcp::attach_elicit(&conversation_id, inbox);
-    crate::set_plan_session(&conversation_id, task.plan);
     let _ = capped.take_usage();
     let start = Instant::now();
     let mut reply = String::new();
@@ -1349,7 +1344,6 @@ fn one_try(
         }
     }
     crate::mcp::detach_elicit(&conversation_id);
-    crate::set_plan_session(&conversation_id, false);
     let mut test_error = None;
     if error.is_none() {
         if let Some(fix) = task.coding_id.and_then(super::coding::fixture) {

@@ -76,8 +76,16 @@ pub fn apply(level: Level, reason: &'static str) {
     let Ok(mut g) = gov().lock() else {
         return;
     };
+    let prev_reason = g.reason;
     g.reason = reason;
     if g.level == level {
+        if level != Level::Unload
+            && super::local_scale::gaming_reason(prev_reason)
+                != super::local_scale::gaming_reason(reason)
+        {
+            g.restart_due = true;
+            changed().notify_all();
+        }
         return;
     }
     if let Some(s) = gov_state(level) {
@@ -237,6 +245,14 @@ pub fn start_failed(now_ms: u64) {
     if let Ok(mut g) = gov().lock() {
         g.breaker.failed(now_ms);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

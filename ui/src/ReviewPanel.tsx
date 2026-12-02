@@ -117,7 +117,7 @@ function FindingCard({
 }) {
   const place = item.lineStart === undefined ? item.file : `${item.file}:${item.lineStart}`;
   return (
-    <li className="card code-review-finding">
+    <li className="card code-review-finding" data-severity={item.severity}>
       <div className="code-review-finding-top">
         <span className="badge">{severityLabel(item.severity)}</span>
         <strong>{item.title}</strong>

@@ -13,7 +13,9 @@ use crate::redact::redact_secrets;
 
 use super::schema::{EdgeRel, Node, NodeDraft, NodeType};
 use super::store::AmrStore;
-use super::write::{hashed_id, line_id, node_type_for, sensitivity_for};
+use super::write::{
+    hashed_id, line_id, node_type_for, remember_context, sensitivity_for, ContextCard, Remembered,
+};
 use super::AmrError;
 
 /// Words that mark a line as holding a credential. The whole line is skipped.
@@ -176,7 +178,26 @@ pub fn detect_correction(text: &str) -> Option<Correction> {
             });
         }
     }
-    None
+    switched(trimmed, &lower)
+}
+
+/// "I switched from Firefox to Zen": the whole line is the fix, and the value
+/// after "from" is the one it replaces.
+fn switched(trimmed: &str, lower: &str) -> Option<Correction> {
+    const VERBS: [&str; 3] = ["switched from ", "moved from ", "changed from "];
+    let (at, verb) = VERBS
+        .iter()
+        .find_map(|verb| lower.find(verb).map(|at| (at, *verb)))?;
+    let from = at + verb.len();
+    let to = from + lower[from..].find(" to ")?;
+    let old = trimmed[from..to].trim();
+    let new = trimmed[to + " to ".len()..].trim();
+    (!old.is_empty() && !new.is_empty() && old.split_whitespace().count() <= 4).then(|| {
+        Correction {
+            fixed: trimmed.to_string(),
+            old_value: Some(old.to_string()),
+        }
+    })
 }
 
 fn split_not(rest: &str) -> Correction {
@@ -190,6 +211,40 @@ fn split_not(rest: &str) -> Correction {
             fixed: rest.to_string(),
             old_value: None,
         },
+    }
+}
+
+/// Note one synthesized contextual card. Refuses scratch, writes-off,
+/// secrets/credentials, "don't remember this", and non-durable chat noise.
+pub fn note_context(store: &AmrStore, card: &ContextCard, now_ms: u64) -> Result<Noted, AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    if !store.memory_writes() {
+        return Ok(Noted::Skipped("memory off"));
+    }
+    for field in [
+        card.summary.as_str(),
+        card.why_saved.as_str(),
+        card.learned.as_str(),
+        card.continue_learning.as_str(),
+    ] {
+        if skip_remember_line(field) {
+            return Ok(Noted::Skipped("don't remember this"));
+        }
+        if let Some(why) = unsafe_to_learn(field) {
+            return Ok(Noted::Skipped(why));
+        }
+    }
+    if card.summary.trim().is_empty() && card.learned.trim().is_empty() {
+        return Ok(Noted::Skipped("empty context card"));
+    }
+    match remember_context(store, card, now_ms) {
+        Ok(Remembered::New(id)) => Ok(Noted::New(id)),
+        Ok(Remembered::Known(id)) => Ok(Noted::Known(id)),
+        Err(AmrError::WritesOff) => Ok(Noted::Skipped("memory off")),
+        Err(AmrError::Refused(_)) => Ok(Noted::Skipped("not a durable contextual insight")),
+        Err(err) => Err(err),
     }
 }
 
@@ -314,8 +369,9 @@ fn note_correction(
     } else {
         EdgeRel::Contradicts
     };
+    // Once per pair: a Reflect rerun must not re-hide a line the user put back.
     for target in targets.iter().filter(|id| id.as_str() != new_id) {
-        store.link(new_id, target, rel)?;
+        store.link_once(new_id, target, rel)?;
     }
     Ok(noted)
 }

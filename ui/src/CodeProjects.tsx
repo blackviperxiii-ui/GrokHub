@@ -408,7 +408,7 @@ export function CodeProjects({
   return (
     <div className="code-projects">
       <header className="code-head">
-        <div>
+        <div className="code-projects-summary">
           <div className="card-title">{current?.name ?? (bound ? folderName(bound) : PROJECTS_NONE_OPEN)}</div>
           {bound && <div className="note">{bound}</div>}
           {current && (
@@ -418,7 +418,7 @@ export function CodeProjects({
             </>
           )}
         </div>
-        <div className="card-buttons">
+        <div className="card-buttons code-projects-actions">
           {bound && list && list.projects.length > 0 && (
             <button type="button" className="quiet" aria-expanded={picking} onClick={() => setPicking((open) => !open)}>
               Switch project

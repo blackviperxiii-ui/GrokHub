@@ -7,9 +7,11 @@ pub const AMR_SCHEMA: u32 = 2;
 
 /// The node kinds. Files use the lowercase names. Spike-5a added the user
 /// model kinds (`routine`, `need`, `mind_prior`) after the first six.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeType {
     Preference,
+    #[default]
     Fact,
     Decision,
     Trail,
@@ -60,7 +62,8 @@ impl NodeType {
 }
 
 /// One fact file. `id` is the filename stem `nodes/<id>.md`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Node {
     pub id: String,
     pub node_type: NodeType,
@@ -78,10 +81,31 @@ pub struct Node {
     /// Schema 2 keys (category, evidence, ...). Each is written only when
     /// set, so a schema 1 file reads back unchanged.
     pub profile: Profile,
+    /// Why this contextual insight was saved (distinct from SOUL/MEMORY/USER).
+    pub why_saved: String,
+    /// What was learned about the user, workflow, or environment.
+    pub learned: String,
+    /// What to keep watching, validating, or improving going forward.
+    pub continue_learning: String,
+    /// Preserved category label (e.g. "games", "workflow", "preferences").
+    pub category: String,
 }
 
 /// What a fact about the user is about. Older nodes read back as `about`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Category {
     Games,
     Hardware,
@@ -91,6 +115,7 @@ pub enum Category {
     People,
     Work,
     HowToHelp,
+    #[default]
     About,
 }
 
@@ -121,6 +146,21 @@ impl Category {
         }
     }
 
+    /// The heading Personal and USER.md show.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Games => "Games",
+            Self::Hardware => "Hardware",
+            Self::Preferences => "Preferences",
+            Self::Goals => "Goals",
+            Self::Habits => "Habits",
+            Self::People => "People",
+            Self::Work => "Work",
+            Self::HowToHelp => "How to help",
+            Self::About => "About you",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, AmrError> {
         Self::ALL
             .into_iter()
@@ -141,7 +181,8 @@ impl Category {
 
 /// The schema 2 frontmatter of a node. Empty strings, `None` and an
 /// `evidence` of 0 mean unset: the key is not written.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Profile {
     pub category: Option<Category>,
     /// One short line on why or where, never a path.
@@ -195,8 +236,27 @@ impl Node {
     pub fn category(&self) -> Category {
         self.profile
             .category
+            .or_else(|| {
+                (!self.category.is_empty())
+                    .then(|| Category::parse(&self.category.to_ascii_lowercase()).ok())
+                    .flatten()
+            })
             .or_else(|| super::lexicon::category_for(&self.body))
             .unwrap_or(Category::About)
+    }
+
+    /// Preserved string category label (`node.category` if set, else `self.category().as_str()`).
+    pub fn category_name(&self) -> &str {
+        if !self.category.is_empty() {
+            &self.category
+        } else {
+            self.category().as_str()
+        }
+    }
+
+    /// True when the node carries structured contextual insight metadata.
+    pub fn has_context_fields(&self) -> bool {
+        !self.why_saved.is_empty() || !self.learned.is_empty() || !self.continue_learning.is_empty()
     }
 
     /// When this fact was last seen: `last_seen`, else `updated`.
@@ -232,7 +292,8 @@ impl Node {
 }
 
 /// A node to write. `remember` redacts `source`, `tags`, and `body`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NodeDraft {
     pub id: String,
     pub node_type: NodeType,
@@ -250,8 +311,10 @@ pub struct NodeDraft {
 
 /// The tier of a learned node. Plain stays readable markdown; personal and
 /// sensitive are sealed at rest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sensitivity {
+    #[default]
     Plain,
     Personal,
     Sensitive,
@@ -352,7 +415,9 @@ impl Node {
             extra.push_str(&format!("sensitivity: {}\n", self.sensitivity.as_str()));
         }
         let p = &self.profile;
-        if let Some(category) = p.category {
+        if !self.category.is_empty() {
+            extra.push_str(&format!("category: {}\n", format_meta_str(&self.category)));
+        } else if let Some(category) = p.category {
             extra.push_str(&format!("category: {}\n", category.as_str()));
         }
         for (key, value) in [
@@ -372,6 +437,15 @@ impl Node {
         }
         if !p.aliases.is_empty() {
             extra.push_str(&format!("aliases: {}\n", format_tags(&p.aliases)));
+        }
+        for (key, value) in [
+            ("why_saved", &self.why_saved),
+            ("learned", &self.learned),
+            ("continue_learning", &self.continue_learning),
+        ] {
+            if !value.is_empty() {
+                extra.push_str(&format!("{key}: {}\n", format_meta_str(value)));
+            }
         }
         format!(
             "---\nid: {id}\ntype: {ty}\ncreated: {created}\nupdated: {updated}\nsource: {source}\nconfidence: {confidence}\ntags: {tags}\n{extra}---\n{body}",
@@ -455,6 +529,23 @@ fn format_tag(tag: &str) -> String {
     out
 }
 
+fn format_meta_str(val: &str) -> String {
+    let trimmed = val.trim();
+    if !trimmed.contains(['\n', '\r']) && !trimmed.starts_with('"') {
+        return trimmed.to_string();
+    }
+    serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn parse_meta_str(raw: &str) -> Result<String, AmrError> {
+    if raw.starts_with('"') {
+        serde_json::from_str::<String>(raw)
+            .map_err(|_| AmrError::BadFrontmatter("metadata string".into()))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
 fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
     let mut id = None;
     let mut node_type = None;
@@ -466,12 +557,16 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
     let mut consent_ref = None;
     let mut sensitivity = None;
     let mut category = None;
+    let mut category_raw = None;
     let mut context = None;
     let mut observed = None;
     let mut last_seen = None;
     let mut evidence = None;
     let mut expires = None;
     let mut aliases = None;
+    let mut why_saved = None;
+    let mut learned = None;
+    let mut continue_learning = None;
     for line in front.lines() {
         if line.trim().is_empty() {
             continue;
@@ -491,8 +586,18 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
             "tags" => set_once(&mut tags, parse_tags(value)?)?,
             "consent_ref" => set_once(&mut consent_ref, value.to_string())?,
             "sensitivity" => set_once(&mut sensitivity, Sensitivity::parse(value)?)?,
-            "category" => set_once(&mut category, Category::parse(value)?)?,
-            "context" => set_once(&mut context, value.to_string())?,
+            "category" => {
+                let raw_cat = parse_meta_str(value)?;
+                if raw_cat.trim().is_empty() {
+                    return Err(AmrError::BadFrontmatter("category".into()));
+                }
+                set_once(&mut category_raw, raw_cat.clone())?;
+                set_once(
+                    &mut category,
+                    Category::parse(&raw_cat.to_ascii_lowercase()).ok(),
+                )?;
+            }
+            "context" => set_once(&mut context, parse_meta_str(value)?)?,
             "observed" => set_once(&mut observed, value.to_string())?,
             "last_seen" => set_once(&mut last_seen, value.to_string())?,
             "evidence" => set_once(
@@ -503,6 +608,9 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
             )?,
             "expires" => set_once(&mut expires, value.to_string())?,
             "aliases" => set_once(&mut aliases, parse_tags(value)?)?,
+            "why_saved" => set_once(&mut why_saved, parse_meta_str(value)?)?,
+            "learned" => set_once(&mut learned, parse_meta_str(value)?)?,
+            "continue_learning" => set_once(&mut continue_learning, parse_meta_str(value)?)?,
             other => return Err(AmrError::BadFrontmatter(other.to_string())),
         }
     }
@@ -520,7 +628,7 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
         consent_ref: consent_ref.unwrap_or_default(),
         sensitivity: sensitivity.unwrap_or(Sensitivity::Plain),
         profile: Profile {
-            category,
+            category: category.flatten(),
             context: context.unwrap_or_default(),
             observed: observed.unwrap_or_default(),
             last_seen: last_seen.unwrap_or_default(),
@@ -528,6 +636,10 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
             expires: expires.unwrap_or_default(),
             aliases: aliases.unwrap_or_default(),
         },
+        why_saved: why_saved.unwrap_or_default(),
+        learned: learned.unwrap_or_default(),
+        continue_learning: continue_learning.unwrap_or_default(),
+        category: category_raw.unwrap_or_default(),
     })
 }
 

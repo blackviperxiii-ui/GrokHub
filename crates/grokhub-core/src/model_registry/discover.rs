@@ -128,6 +128,8 @@ pub fn parse_model_row(row: &Value) -> Option<ModelMeta> {
             ),
             long_context_threshold: u64_of(row, &["long_context_threshold"]),
         },
+        reasoning: bool_of(&caps, &["reasoning", "thinking"])
+            .or_else(|| efforts.as_ref().map(|e| !e.is_empty())),
         efforts,
         default_effort: str_of(&caps, &["default_reasoning_effort"])
             .or_else(|| str_of(row, &["default_reasoning_effort"])),
@@ -136,7 +138,6 @@ pub fn parse_model_row(row: &Value) -> Option<ModelMeta> {
         input_modalities: strings(row.get("input_modalities")),
         output_modalities: strings(row.get("output_modalities")),
         tool_calling: bool_of(&caps, &["function_calling", "tools", "tool_calling"]),
-        reasoning: None,
         structured_output: bool_of(
             &caps,
             &["structured_outputs", "structured_output", "json_schema"],
@@ -346,17 +347,24 @@ pub fn parse_openai_compatible_catalog(
             input_modalities: strings(
                 row.get("architecture")
                     .and_then(|a| a.get("input_modalities")),
-            ),
+            )
+            .or_else(|| strings(row.get("input_modalities"))),
             output_modalities: strings(
                 row.get("architecture")
                     .and_then(|a| a.get("output_modalities")),
-            ),
+            )
+            .or_else(|| strings(row.get("output_modalities"))),
             tool_calling: params.as_ref().map(|p| p.iter().any(|x| x == "tools")),
             reasoning: params.as_ref().map(|p| p.iter().any(|x| x == "reasoning")),
+            structured_output: params.as_ref().map(|p| {
+                p.iter()
+                    .any(|x| x == "structured_outputs" || x == "response_format")
+            }),
             // OpenRouter dates an endpoint it is retiring: routing skips it from then on.
             deprecated: row
                 .get("expiration_date")
-                .is_some_and(|d| !d.is_null())
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
                 .then_some(true),
             ..ModelMeta::default()
         });
@@ -704,5 +712,34 @@ mod tests {
             prices("openrouter/vendor/peak-hours").completion,
             Some(20_000)
         );
+    }
+
+    #[test]
+    fn catalog_parses_structured_output_top_level_modalities_empty_expiration_and_xai_reasoning() {
+        let or_json = r#"{"data":[
+            {
+                "id":"vendor/strict",
+                "supported_parameters":["tools","structured_outputs"],
+                "input_modalities":["text","image"],
+                "output_modalities":["text"],
+                "expiration_date":""
+            }
+        ]}"#;
+        let models = parse_openai_compatible_catalog("openrouter", or_json).unwrap();
+        assert_eq!(models[0].structured_output, Some(true));
+        assert_eq!(
+            models[0].input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        assert_eq!(
+            models[0].output_modalities.as_deref(),
+            Some(&["text".to_string()][..])
+        );
+        assert_eq!(models[0].deprecated, None);
+
+        let xai_json =
+            r#"{"data":[{"id":"grok-4.7","capabilities":{"reasoning_effort":["low","high"]}}]}"#;
+        let xai = parse_xai_catalog(None, Some(xai_json)).unwrap();
+        assert_eq!(xai[0].reasoning, Some(true));
     }
 }

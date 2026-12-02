@@ -659,3 +659,50 @@ fn a_known_game_unloads_at_its_first_sample_and_a_fullscreen_window_still_waits(
         Some(Level::Unload)
     );
 }
+
+#[test]
+fn foreground_only_sample_matches_deny_and_allow_keeps_background_game_or_gpu() {
+    let deny_rules = Rules {
+        deny: vec!["blender".into()],
+        ..Rules::default()
+    };
+    let fg_only = Signals {
+        foreground: Some("blender".into()),
+        ..Signals::default()
+    };
+    assert!(!fg_only.is_empty());
+    assert_eq!(
+        target(&fg_only, &deny_rules),
+        Some(Want {
+            level: Level::Unload,
+            reason: "an app on your deny list is in front",
+        })
+    );
+
+    let allow_rules = Rules {
+        allow: vec!["vlc.exe".into()],
+        ..Rules::default()
+    };
+    let vlc_fs = Signals {
+        foreground: Some("vlc.exe".into()),
+        fullscreen: Some(true),
+        ..Signals::default()
+    };
+    assert_eq!(busy(&vlc_fs, &allow_rules), None);
+    let vlc_with_game = Signals {
+        game: Some(true),
+        ..vlc_fs.clone()
+    };
+    assert_eq!(
+        busy(&vlc_with_game, &allow_rules),
+        Some("a game is running")
+    );
+    let vlc_with_gpu = Signals {
+        external_gpu_pct: Some(85),
+        ..vlc_fs
+    };
+    assert_eq!(
+        busy(&vlc_with_gpu, &allow_rules),
+        Some("another app is keeping the GPU busy")
+    );
+}

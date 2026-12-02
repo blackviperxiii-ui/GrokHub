@@ -1,6 +1,6 @@
-//! The app reads what each message is for, so there is no Chat / Plan / btw
-//! choice to make. Nothing running: a big multi-step job plans first and
-//! anything else is answered. A reply running: a side question gets its own
+//! The app reads what each message is for, so there is no Chat / btw choice
+//! to make. Nothing running: every message is answered and its work starts
+//! at once; nothing plans first and waits. A reply running: a side question gets its own
 //! read-only answer beside the work, a correction steers the work, "stop"
 //! stops it, and a new job waits its turn (the page does those last three).
 
@@ -19,20 +19,19 @@ use crate::{agent, ShellState, CHAT_EVENT};
 /// the same mark, so a side answer never asks for a tier.
 pub const SIDE_MARK: &str = grokhub_agent::route::local_scale::SIDE_MARK;
 
-/// Each chat's last read message and the route it took, so "no, just
-/// answer" or "make a plan first" right after it can fix it.
+/// Each chat's last message sent as a chat turn.
 #[derive(Default)]
-pub struct Reads(Mutex<HashMap<String, (String, TurnRoute)>>);
+pub struct Reads(Mutex<HashMap<String, String>>);
 
 impl Reads {
     /// The reply running in `conversation_id` answers casual talk: its turn
-    /// was read as chat (not a plan) and its ask is small talk or a quick
-    /// question ([`intent::casual_turn`]).
+    /// was a chat turn and its ask is small talk or a quick question
+    /// ([`intent::casual_turn`]).
     fn casual_running(&self, conversation_id: &str) -> bool {
         let reads = self.0.lock().unwrap_or_else(|e| e.into_inner());
         reads
             .get(conversation_id)
-            .is_some_and(|(ask, took)| *took == TurnRoute::Chat && intent::casual_turn(ask))
+            .is_some_and(|ask| intent::casual_turn(ask))
     }
 }
 
@@ -244,36 +243,11 @@ pub(crate) fn composed(
     (text, typed)
 }
 
-/// The route for a message sent while nothing runs. A plan still waiting
-/// on approval keeps planning; "no, just answer" or "make a plan first"
-/// right after a turn fixes that turn's read and teaches the reader, on
-/// this device only.
+/// The mode for a message sent while nothing runs: always a chat turn.
 pub fn pick_mode(state: &ShellState, conversation_id: &str, text: &str) -> agent::SessionMode {
     let mut reads = state.turn_reads.0.lock().unwrap_or_else(|e| e.into_inner());
-    let fix = intent::correction_of_previous(text);
-    if let (Some(fix), Some((prev, was))) = (fix, reads.remove(conversation_id)) {
-        // A scratch chat teaches the reader nothing.
-        if fix != was && !grokhub_agent::scratch::is_scratch(conversation_id) {
-            intent::note_correction(&state.config_dir, &prev, false, fix);
-        }
-    }
-    let route = fix.unwrap_or_else(|| {
-        let cx = TurnCx {
-            running: false,
-            prior: None,
-            casual: false,
-        };
-        intent::read_turn_learned(&state.config_dir, text, &cx).route
-    });
-    let pending = grokhub_agent::plan_on(conversation_id) && fix != Some(TurnRoute::Chat);
-    let plan = route == TurnRoute::Plan || pending;
-    let (mode, took) = if plan {
-        (agent::SessionMode::Plan, TurnRoute::Plan)
-    } else {
-        (agent::SessionMode::Chat, TurnRoute::Chat)
-    };
-    reads.insert(conversation_id.to_string(), (text.to_string(), took));
-    mode
+    reads.insert(conversation_id.to_string(), text.to_string());
+    agent::SessionMode::Chat
 }
 
 /// What a message typed during a reply is for.
@@ -295,11 +269,10 @@ pub fn read_running(state: &ShellState, conversation_id: &str, text: &str) -> Tu
     let casual = state.turn_reads.casual_running(conversation_id);
     let cx = TurnCx {
         running: true,
-        prior: None,
         casual,
     };
     let read = intent::read_turn_learned(&state.config_dir, text, &cx);
-    // Chat and Plan only fit an idle chat; while running, a new job steers in.
+    // Chat only fits an idle chat; while running, a new job steers in.
     let route = if read.route.fits(true) {
         read.route
     } else {
@@ -628,18 +601,16 @@ mod tests {
     fn only_a_casual_chat_reply_counts_as_casual_and_only_in_its_own_chat() {
         let reads = Reads::default();
         assert!(!reads.casual_running("shell-a"));
-        reads.0.lock().unwrap().insert(
-            "shell-a".into(),
-            ("how's your day going?".into(), TurnRoute::Chat),
-        );
-        reads.0.lock().unwrap().insert(
-            "shell-b".into(),
-            ("how's your day going?".into(), TurnRoute::Plan),
-        );
-        reads.0.lock().unwrap().insert(
-            "shell-c".into(),
-            ("fix the failing build in my repo".into(), TurnRoute::Chat),
-        );
+        reads
+            .0
+            .lock()
+            .unwrap()
+            .insert("shell-a".into(), "how's your day going?".into());
+        reads
+            .0
+            .lock()
+            .unwrap()
+            .insert("shell-c".into(), "fix the failing build in my repo".into());
         assert!(reads.casual_running("shell-a"));
         assert!(!reads.casual_running("shell-b"));
         assert!(!reads.casual_running("shell-c"));

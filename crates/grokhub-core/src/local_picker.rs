@@ -409,11 +409,11 @@ pub const OWN_REF_TOK_S: f64 = 60.0;
 /// Rough tok/s for an added file from its size on disk.
 pub fn own_speed(bytes: u64) -> f64 {
     let mb = (bytes / (1_024 * 1_024)).max(1) as f64;
-    OWN_REF_TOK_S * (OWN_REF_MB / mb)
+    (OWN_REF_TOK_S * (OWN_REF_MB / mb)).clamp(1.0, OWN_REF_TOK_S * 2.5)
 }
 
 fn estimate_speed(m: &LocalModel, measured: Option<f64>, p: Option<&Profile>) -> f64 {
-    if let Some(t) = measured {
+    if let Some(t) = measured.filter(|t| t.is_finite() && *t >= 0.0) {
         return t;
     }
     if let Some(p) = p {
@@ -431,19 +431,29 @@ pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf>
     if files.is_empty() {
         return None;
     }
+    let has_nonempty_chat = files
+        .iter()
+        .any(|f| f.bytes > 0 && f.model.is_none_or(|m| m.is_chat()));
     let pool: Vec<(usize, f64, u8)> = files
         .iter()
         .enumerate()
+        .filter(|(_, f)| !has_nonempty_chat || (f.bytes > 0 && f.model.is_none_or(|m| m.is_chat())))
         .map(|(i, f)| {
+            let finite_measured = f.measured.filter(|t| t.is_finite() && *t >= 0.0);
             let (speed, quality) = match f.model {
                 Some(m) => (
-                    estimate_speed(m, f.measured, p),
+                    estimate_speed(m, finite_measured, p),
                     crate::local_skills::resolved(m).quality,
                 ),
-                None => (
-                    f.measured.unwrap_or_else(|| own_speed(f.bytes)),
-                    CAPABLE_QUALITY,
-                ),
+                None => {
+                    let speed = finite_measured.unwrap_or_else(|| own_speed(f.bytes));
+                    let quality = if finite_measured.is_some() || f.bytes >= 256 * 1_024 * 1_024 {
+                        CAPABLE_QUALITY
+                    } else {
+                        0
+                    };
+                    (speed, quality)
+                }
             };
             (i, speed, quality)
         })
