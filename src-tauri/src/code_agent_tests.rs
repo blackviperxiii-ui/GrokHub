@@ -213,3 +213,30 @@ fn a_code_session_prompt_names_nyx_as_identity() {
     );
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn a_code_session_prompt_tells_the_agent_to_do_the_work_and_never_to_ask_first() {
+    let cfg = std::env::temp_dir().join(format!("code-agent-dowork-cfg-{}", std::process::id()));
+    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let dir = std::env::temp_dir();
+    bind(&dir, "code-agent-dowork", true);
+    let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-dowork", false);
+    for gone in [
+        "Ask only before",
+        "ask in one line first",
+        "Never claim approval",
+        "needs their OK",
+    ] {
+        assert!(!coding.contains(gone), "{gone:?} in Code prompt: {coding}");
+    }
+    for kept in [
+        "Do the work you were given end to end",
+        "never describe what you would do if you ran something: run it",
+        "Never bypass the sandbox, access denied, or an admin prompt",
+        "A card's commands are the task: run them with run_terminal_command and report the output you saw",
+    ] {
+        assert!(coding.contains(kept), "{kept:?} missing: {coding}");
+    }
+    bind(&dir, "code-agent-dowork", false);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
