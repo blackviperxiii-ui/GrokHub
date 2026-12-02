@@ -582,8 +582,11 @@ pub fn read_log(config_dir: &Path) -> Vec<Line> {
         .collect()
 }
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 /// Keep the newest [`LOG_CAP`] lines.
 pub fn trim_log(config_dir: &Path) {
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lines = read_log(config_dir);
     if lines.len() <= LOG_CAP {
         return;
@@ -909,7 +912,10 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
     let Some(line) = prev.and_then(|p| settle(&p, redo, now_ms)) else {
         return;
     };
-    let _ = append_line(&log_path(config_dir), &line);
+    {
+        let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = append_line(&log_path(config_dir), &line);
+    }
     if !line.hold {
         with_state(config_dir, |s| {
             s.learn(&line.ctx, &line.arm, line.r);
@@ -1013,11 +1019,18 @@ pub fn steer(
     route
 }
 
+fn evict_oldest_if_full(map: &mut BTreeMap<String, Pending>, key: &str) {
+    if map.len() >= PENDING_CAP
+        && !map.contains_key(key)
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+}
+
 fn put(key: &str, p: Pending) {
     pending(|map| {
-        if map.len() >= PENDING_CAP && !map.contains_key(key) {
-            map.clear();
-        }
+        evict_oldest_if_full(map, key);
         map.insert(key.to_string(), p);
     });
 }

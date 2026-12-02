@@ -296,13 +296,63 @@ fn decode_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("unsupported image format for local vision".into())
 }
 
-fn transcode_webp_via_tool(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Write;
+const TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_webp_transcoder(
+    program: &str,
+    args: &[&str],
+    bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let writer = child.stdin.take().map(|mut stdin| {
+        let payload = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        })
+    });
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let stdout = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    status.filter(|s| s.success()).map(|_| stdout)
+}
+
+fn transcode_webp_via_tool(bytes: &[u8]) -> Result<Vec<u8>, String> {
     // Try ffmpeg first (stdin -> stdout PNG, zero temp files).
-    if let Ok(mut child) = Command::new("ffmpeg")
-        .args([
+    if let Some(out) = run_webp_transcoder(
+        "ffmpeg",
+        &[
             "-v",
             "error",
             "-f",
@@ -314,42 +364,25 @@ fn transcode_webp_via_tool(bytes: &[u8]) -> Result<Vec<u8>, String> {
             "-vcodec",
             "png",
             "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        ],
+        bytes,
+        TRANSCODE_TIMEOUT,
+    ) && is_png(&out)
     {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
-        }
-        if let Ok(out) = child.wait_with_output()
-            && out.status.success()
-            && is_png(&out.stdout)
-        {
-            return Ok(out.stdout);
-        }
+        return Ok(out);
     }
 
     // Fallback: python3 + Pillow if installed (stdin -> stdout PNG).
     const PY_WEBP_TO_PNG: &str = "import io,sys;from PIL import Image;im=Image.open(io.BytesIO(sys.stdin.buffer.read()));b=io.BytesIO();im.save(b,'PNG');sys.stdout.buffer.write(b.getvalue())";
     for py in ["python3", "python"] {
-        if let Ok(mut child) = Command::new(py)
-            .args(["-I", "-B", "-c", PY_WEBP_TO_PNG])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        if let Some(out) = run_webp_transcoder(
+            py,
+            &["-I", "-B", "-c", PY_WEBP_TO_PNG],
+            bytes,
+            TRANSCODE_TIMEOUT,
+        ) && is_png(&out)
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes);
-            }
-            if let Ok(out) = child.wait_with_output()
-                && out.status.success()
-                && is_png(&out.stdout)
-            {
-                return Ok(out.stdout);
-            }
+            return Ok(out);
         }
     }
 
@@ -500,5 +533,18 @@ mod tests {
     fn detects_webp_magic_header() {
         assert!(is_webp(b"RIFF\x12\x00\x00\x00WEBPVP8 "));
         assert!(!is_webp(b"\x89PNG\r\n\x1a\n0000"));
+    }
+
+    #[test]
+    fn run_webp_transcoder_returns_none_when_binary_is_missing() {
+        assert_eq!(
+            run_webp_transcoder(
+                "__grokhub_missing_webp_bin__",
+                &[],
+                b"RIFF\x12\x00\x00\x00WEBPVP8 ",
+                std::time::Duration::from_millis(50)
+            ),
+            None
+        );
     }
 }

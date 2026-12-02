@@ -35,6 +35,10 @@ pub struct FeedbackStore {
     pub schema: u32,
     #[serde(default)]
     pub classes: BTreeMap<String, ClassFeedback>,
+    #[serde(default)]
+    pub last_finished_at: u64,
+    #[serde(default)]
+    pub last_episode_ids: Vec<String>,
 }
 
 impl FeedbackStore {
@@ -92,12 +96,30 @@ pub fn absorb_outcomes(
     now_ms: u64,
 ) {
     let _ = now_ms;
+    let mut max_ts = 0_u64;
+    let mut max_ids: Vec<String> = Vec::new();
     for o in outcomes {
+        if matches!(o.result, OutcomeResult::Pending) {
+            continue;
+        }
         let ep = if o.episode.is_empty() {
             o.task.as_str()
         } else {
             o.episode.as_str()
         };
+        if o.finished_at < store.last_finished_at
+            || (o.finished_at == store.last_finished_at
+                && store.last_episode_ids.iter().any(|id| id == ep))
+        {
+            continue;
+        }
+        if o.finished_at > max_ts {
+            max_ts = o.finished_at;
+            max_ids.clear();
+            max_ids.push(ep.to_string());
+        } else if o.finished_at == max_ts && !max_ids.iter().any(|id| id == ep) {
+            max_ids.push(ep.to_string());
+        }
         let Some(attn) = attn_by_episode.get(ep) else {
             continue;
         };
@@ -119,6 +141,18 @@ pub fn absorb_outcomes(
             && o.reasons.iter().any(|r| r == "verify_ok" || r == "done")
         {
             store.note_over_care(class);
+        }
+    }
+    if !max_ids.is_empty() {
+        if max_ts > store.last_finished_at {
+            store.last_finished_at = max_ts;
+            store.last_episode_ids = max_ids;
+        } else if max_ts == store.last_finished_at {
+            for id in max_ids {
+                if !store.last_episode_ids.contains(&id) {
+                    store.last_episode_ids.push(id);
+                }
+            }
         }
     }
 }
@@ -176,6 +210,39 @@ mod tests {
         };
         absorb_outcomes(&mut s, &[o], &attn, &classes, 2);
         assert!(s.bias("chat:default") > 0);
+        assert_eq!(s.classes["chat:default"].under_care, 1);
+    }
+
+    #[test]
+    fn absorb_outcomes_skips_pending_and_replayed_outcomes() {
+        let mut s = FeedbackStore::default();
+        let mut attn = BTreeMap::new();
+        attn.insert("ep-done".into(), "attn:stay".into());
+        attn.insert("ep-pend".into(), "attn:stay".into());
+        let mut classes = BTreeMap::new();
+        classes.insert("ep-done".into(), "chat:default".into());
+        classes.insert("ep-pend".into(), "chat:default".into());
+        let done = TaskOutcome {
+            episode: "ep-done".into(),
+            task: "chat:default".into(),
+            result: OutcomeResult::Failure,
+            reasons: vec![REASON_CORRECTION.into()],
+            finished_at: 100,
+            ..TaskOutcome::default()
+        };
+        let pend = TaskOutcome {
+            episode: "ep-pend".into(),
+            task: "chat:default".into(),
+            result: OutcomeResult::Pending,
+            reasons: vec![REASON_CORRECTION.into()],
+            finished_at: 200,
+            ..TaskOutcome::default()
+        };
+        absorb_outcomes(&mut s, &[done.clone(), pend.clone()], &attn, &classes, 300);
+        assert_eq!(s.classes["chat:default"].under_care, 1);
+        assert_eq!(s.last_finished_at, 100);
+        assert_eq!(s.last_episode_ids, vec!["ep-done".to_string()]);
+        absorb_outcomes(&mut s, &[done, pend], &attn, &classes, 400);
         assert_eq!(s.classes["chat:default"].under_care, 1);
     }
 }
