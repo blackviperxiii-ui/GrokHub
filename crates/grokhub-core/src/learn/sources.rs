@@ -297,6 +297,13 @@ pub fn interest_topic(topic: &str, liked: bool, at_ms: u64) -> Vec<Signal> {
     out
 }
 
+/// Contextual habits and active `continue_learning` loops from AMR nodes as
+/// hashed-id signals (`context:<cat>/<hash>`, `loop:<cat>/<hash>`). Raw chat
+/// noise and stale/excluded nodes are skipped.
+pub fn context_nodes(nodes: &[crate::amr::Node], at_ms: u64) -> Vec<Signal> {
+    super::habit::context_habit_signals(nodes, at_ms)
+}
+
 /// An automation the person turned on (`Picked`) or off (`Declined`), as
 /// `trait:auto/<hash>` from the automation's app id (never its title).
 pub fn automation_toggle(id: &str, enabled: bool, at_ms: u64) -> Vec<Signal> {

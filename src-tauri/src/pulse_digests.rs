@@ -149,6 +149,11 @@ fn category_scores(config_dir: &Path) -> Vec<(String, i32, bool)> {
         .collect()
 }
 
+fn memory_context(ctx: &Ctx) -> grokhub_core::pulse::PulseMemoryContext {
+    let store = grokhub_core::amr::AmrStore::at(ctx.config_dir.join("amr"));
+    grokhub_core::pulse::PulseMemoryContext::from_store(&store, ctx.now)
+}
+
 fn cards(ctx: &Ctx) -> Vec<UpdateCard> {
     crate::pulse::cards(&ctx.config_dir).unwrap_or_default()
 }
@@ -308,6 +313,16 @@ fn day_brief(ctx: &Ctx) -> usize {
         return 0;
     }
     let all = cards(ctx);
+    let memory = memory_context(ctx);
+    let next_step = memory.continue_learning_entries.first().map(|(cat, goal)| {
+        let title = grokhub_core::pulse::clip_label(goal, 70);
+        db::DayBriefSeed::new(
+            title,
+            format!("Active continue-learning thread ({cat}): {goal}"),
+            format!("Continue learning ({cat}): {goal}"),
+            db::DayBriefSection::NextStep.default_category(),
+        )
+    });
     let input = db::DayBriefInputs {
         day_key: ctx.day.clone(),
         generated_at: ctx.now,
@@ -316,7 +331,7 @@ fn day_brief(ctx: &Ctx) -> usize {
         game_news: gather_cards(&all, Gather::GameNews, ctx.now),
         prints: gather_cards(&all, Gather::Prints, ctx.now),
         backups: gather_cards(&all, Gather::Backups, ctx.now),
-        next_step: None,
+        next_step,
         category_scores: category_scores(&ctx.config_dir),
         tone: db::BriefTone::from(&tone(&ctx.config_dir)),
     };
@@ -380,6 +395,14 @@ fn systems_brief(ctx: &Ctx, sw: &Switches) -> usize {
     let open_decisions: Vec<String> = crate::journal::load(&ctx.config_dir)
         .map(|page| page.active.into_iter().map(|q| q.question).collect())
         .unwrap_or_default();
+    let memory = memory_context(ctx);
+    let mut progress_wins: Vec<String> = memory
+        .continue_learning_entries
+        .iter()
+        .take(3)
+        .map(|(cat, goal)| format!("Continue learning [{cat}]: {goal}"))
+        .collect();
+    progress_wins.extend(memory.learned_insights.iter().take(4).cloned());
     let input = sb::BriefInputs {
         day: ctx.day.clone(),
         generated_at: ctx.now,
@@ -390,7 +413,7 @@ fn systems_brief(ctx: &Ctx, sw: &Switches) -> usize {
         automation_health,
         digest_titles,
         last_dream: None,
-        progress_wins: Vec::new(),
+        progress_wins,
         blocked: Vec::new(),
         open_decisions,
     };
@@ -490,6 +513,20 @@ fn week_recap(ctx: &Ctx) -> usize {
         top_cat.as_deref(),
         top_tasks.first().map(|t| t.label.as_str()),
     );
+    let memory = memory_context(ctx);
+    let mut learned = grokhub_core::learn::hub::score_lines(ctx.now);
+    for (cat, goal) in &memory.continue_learning_entries {
+        if learned.len() >= wr::LEARNED_CAP {
+            break;
+        }
+        learned.push(format!("Continue learning [{cat}]: {goal}"));
+    }
+    for insight in &memory.learned_insights {
+        if learned.len() >= wr::LEARNED_CAP {
+            break;
+        }
+        learned.push(insight.clone());
+    }
     let input = wr::WeekRecapInputs {
         week_key: week_key.clone(),
         generated_at: ctx.now,
@@ -499,7 +536,7 @@ fn week_recap(ctx: &Ctx) -> usize {
         disk_freed_bytes: None,
         top_tasks,
         suggestion,
-        learned: grokhub_core::learn::hub::score_lines(ctx.now),
+        learned,
         tone: wr::RecapTone::from(&tone(&ctx.config_dir)),
     };
     let recap = wr::build_recap(&input);
@@ -542,6 +579,7 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
         .values()
         .flat_map(|e| e.items.iter().cloned())
         .collect();
+    let _ = crate::pulse_feed::sync_memory_interests(&ctx.config_dir, ctx.now);
     let profile =
         grokhub_core::interests::load(&ctx.config_dir.join(grokhub_core::interests::FILE_NAME));
     let ranked = ps::rank_with(

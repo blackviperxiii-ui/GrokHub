@@ -524,14 +524,55 @@ pub fn query_value(text: &str) -> String {
     out
 }
 
+/// Filter a topic list so raw chat banter, QA prompts, and shell commands never
+/// become Pulse search queries.
+pub fn filter_clean_topics(topics: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in topics {
+        let Some(clean) = crate::pulse::clean_pulse_topic(raw) else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Merge existing profile search topics with synthesized contextual focus
+/// topics (`PulseMemoryContext`), filtering out raw chat noise while
+/// preserving explicit ordering and deduplicating case-insensitively.
+pub fn merge_context_topics(
+    profile_topics: &[String],
+    memory: &crate::pulse::PulseMemoryContext,
+) -> Vec<String> {
+    let mut out = filter_clean_topics(profile_topics);
+    for raw in &memory.focus_topics {
+        let Some(clean) = crate::pulse::clean_pulse_topic(raw) else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
 /// Which interest topics this check searches. Keeps the strongest first, then
 /// rotates the remaining slots so weaker interests still get turns.
 pub fn topic_queries(topics: &[String], run_index: u64) -> Vec<String> {
+    let topics = filter_clean_topics(topics);
     if topics.is_empty() {
         return Vec::new();
     }
     if topics.len() <= TOPIC_QUERIES {
-        return topics.to_vec();
+        return topics;
     }
     let mut out = vec![topics[0].clone()];
     let rest = &topics[1..];
@@ -706,10 +747,9 @@ fn push_fresh_query(planned: &mut Vec<String>, raw: &str) {
     if planned.len() >= TOPIC_QUERIES {
         return;
     }
-    let q = crate::interests::clean_topic(raw);
-    if q.is_empty() || !crate::interests::topic_searchable(&q) {
+    let Some(q) = crate::pulse::clean_pulse_topic(raw) else {
         return;
-    }
+    };
     if !planned
         .iter()
         .any(|existing| existing.eq_ignore_ascii_case(&q))
@@ -3600,5 +3640,56 @@ mod tests {
         assert!(reqs
             .iter()
             .any(|r| r.topic.as_deref() == Some("Helldivers 2")));
+    }
+
+    #[test]
+    fn topic_queries_and_fresh_requests_filter_raw_chat_noise_and_keep_contextual_topics() {
+        let memory = crate::pulse::PulseMemoryContext {
+            focus_topics: vec![
+                "tokio".into(),
+                "QA check: reply with just ok".into(),
+                "Helldivers 2".into(),
+            ],
+            ..Default::default()
+        };
+        let merged = merge_context_topics(
+            &[
+                "Rust".into(),
+                "lol".into(),
+                "Run the shell command ls".into(),
+            ],
+            &memory,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "Rust".to_string(),
+                "tokio".to_string(),
+                "Helldivers 2".to_string(),
+            ]
+        );
+
+        let queries = topic_queries(
+            &[
+                "QA check: reply with just ok".into(),
+                "lol".into(),
+                "Rust".into(),
+            ],
+            0,
+        );
+        assert_eq!(queries, vec!["Rust".to_string()]);
+
+        let s = SourceSettings::default();
+        let reqs = fresh_requests(
+            &s,
+            &merged,
+            "QA check: reply with just ok, lol, async closures",
+            &[],
+            NOW,
+        );
+        assert!(reqs.iter().all(|r| {
+            let t = r.topic.as_deref().unwrap_or("");
+            !t.contains("QA check") && !t.eq_ignore_ascii_case("lol")
+        }));
     }
 }
