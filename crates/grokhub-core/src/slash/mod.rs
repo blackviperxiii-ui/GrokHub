@@ -405,6 +405,12 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
         run_on_pick: true,
     },
     SlashDef {
+        cmd: "/reflect",
+        hint: "Reflect this chat into memory",
+        insert: "/reflect",
+        run_on_pick: true,
+    },
+    SlashDef {
         cmd: "/learn chat",
         hint: "Build a skill from this chat",
         insert: "/learn chat",
@@ -978,6 +984,10 @@ mod tests {
         assert_eq!(parse_slash("/learn reflect"), Some(Slash::LearnReflect));
         assert_eq!(parse_slash("/LEARN"), Some(Slash::LearnReflect));
         assert_eq!(parse_slash("/learn now"), Some(Slash::LearnReflect));
+        assert_eq!(parse_slash("/reflect"), Some(Slash::LearnReflect));
+        assert_eq!(parse_slash("/REFLECT"), Some(Slash::LearnReflect));
+        assert_eq!(parse_slash("/reflect now"), Some(Slash::LearnReflect));
+        assert_eq!(parse_slash("/reflect something"), None);
         assert_eq!(
             parse_slash("/learn chat"),
             Some(Slash::LearnSkill("chat".into()))

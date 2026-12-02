@@ -339,6 +339,10 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     },
     ShellCmd {
         desktop_only: true,
+        ..row("/reflect", "Reflect this chat into memory", "/reflect")
+    },
+    ShellCmd {
+        desktop_only: true,
         ..row("/learn chat", "Build a skill from this chat", "/learn chat")
     },
     row("/mcps", "Open Connectors", "/mcps"),
@@ -991,6 +995,8 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
             mine(Op::Learn)
         }
         "/learn" => mine(Op::LearnSkill(rest.to_string())),
+        "/reflect" if rest.is_empty() || rest.eq_ignore_ascii_case("now") => mine(Op::Learn),
+        "/reflect" => Some(Err("Type /reflect on its own.".into())),
         "/plugins" => fx(Effect::OpenSection { section: "labs" }),
         "/download" if rest.is_empty() => fx(Effect::OpenSection { section: "localAi" }),
         "/download" => Some(download_model(rest).map(Action::Effect)),
@@ -1716,6 +1722,16 @@ mod tests {
             ]
         );
         assert_eq!(parse("/learn reflect", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(parse("/reflect", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(parse("/reflect now", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(
+            parse("/reflect extra", false),
+            Err("Type /reflect on its own.".into())
+        );
+        assert_eq!(
+            parse("/reflect", true),
+            Err("/reflect works on your computer.".into())
+        );
         assert_eq!(
             parse("/learn", true),
             Err("/learn works on your computer.".into())
@@ -2124,6 +2140,11 @@ mod tests {
             .find(|h| h.cmd == "/learn reflect")
             .expect("/learn reflect is listed");
         assert_eq!(reflect.disabled, None);
+        let direct_reflect = hits("/reflect", false)
+            .into_iter()
+            .find(|h| h.cmd == "/reflect")
+            .expect("/reflect is listed");
+        assert_eq!(direct_reflect.disabled, None);
         let help = help();
         assert!(help.contains("/imagine — Make an image in chat"));
         assert!(help.contains("/journal — Open the decision journal"));
