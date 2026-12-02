@@ -161,6 +161,9 @@ pub enum UiEvent {
     Text {
         text: String,
     },
+    /// The current attempt's text is dropped. The page cuts the streaming
+    /// bubble back to the text from before that attempt.
+    DraftDropped,
     /// The model's thinking as it streams: shown above the reply, open or
     /// folded, and never part of the reply. The chat saves it for the chat
     /// view only (`history::Role::Thought`).
@@ -581,6 +584,7 @@ fn made_video(tool: &str, status: &str, detail: &str) -> Option<String> {
 pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
+        AcpEvent::DraftDropped => UiEvent::DraftDropped,
         AcpEvent::Thought(text) => UiEvent::Thought { text },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),
@@ -1709,6 +1713,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
         };
         let mut stop = String::new();
         let mut error = None;
+        let mut reply_fold = grokhub_core::chat_view::ReplyAccum::new();
         let mut reply = String::new();
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
@@ -1796,7 +1801,12 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     if text.is_empty() {
                         return;
                     }
-                    reply.push_str(text);
+                    reply_fold.push_text(text);
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::DraftDropped => {
+                    reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
                 // the saved chat never see it. Strip chip trailers so raw
@@ -1827,6 +1837,7 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                         Some((_, kept)) => *kept = row,
                         None => tool_rows.push((id.clone(), row)),
                     }
+                    reply_fold.saw_tool();
                 }
                 UiEvent::Done { stop: s } => {
                     stop = s.clone();
@@ -1846,11 +1857,13 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     if !tail.is_empty() {
                         let tail = grokhub_core::strip_prompt_echo(&tail, &echo);
                         if !tail.is_empty() {
-                            reply.push_str(&tail);
+                            reply_fold.push_text(&tail);
+                            reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
                     reply = grokhub_core::collapse_exact_repeat(&reply);
+                    reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // evidence receipt the harness recorded for it, then the
@@ -1921,7 +1934,8 @@ fn serve(worker: Worker, inbox: PermitInbox, jobs: Receiver<Job>) {
                     replaced_text,
                 } => {
                     if let Some(t) = replaced_text {
-                        reply = t.clone();
+                        reply_fold.replace(t.clone());
+                        reply = reply_fold.text().to_string();
                     }
                     if !paths.is_empty() && !reply.trim().is_empty() {
                         grokhub_agent::grounding::note_unverified(
@@ -2035,6 +2049,22 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
+    #[test]
+    fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
+        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        fold.push_text("A");
+        fold.drop_draft();
+        fold.push_text("B");
+        assert_eq!(fold.text(), "B");
+
+        let mut kept = grokhub_core::chat_view::ReplyAccum::new();
+        kept.push_text("A");
+        kept.saw_tool();
+        kept.push_text("B");
+        assert_eq!(kept.text(), "AB");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

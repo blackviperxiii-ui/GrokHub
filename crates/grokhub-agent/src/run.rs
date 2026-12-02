@@ -199,6 +199,41 @@ fn stop_with_note(history: &mut Vec<InputItem>, on_event: &mut dyn FnMut(LoopEve
     });
 }
 
+/// What replaces a failed attempt in the model's history so the draft is not
+/// treated as the answer.
+const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
+
+/// The announce verb is still unbacked, or the session todo list has open rows.
+fn announced_goal_unfinished(conversation_id: &str, verb_unbacked: bool) -> bool {
+    verb_unbacked
+        || crate::session_tools::todos_for(conversation_id)
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+}
+
+/// Drop the text of an attempt that made no tool call, before a repair continue.
+/// The host cuts the bubble back; the model sees a stub instead of the draft.
+fn drop_failed_draft(
+    history: &mut [InputItem],
+    on_event: &mut dyn FnMut(LoopEvent),
+    attempt_text: &str,
+) {
+    if attempt_text.trim().is_empty() {
+        return;
+    }
+    on_event(LoopEvent::DraftDropped);
+    for item in history.iter_mut().rev() {
+        match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                *content = vec![ContentPart::InputText(DISCARDED_ATTEMPT.into())];
+                return;
+            }
+            InputItem::Message { .. } => return,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     Text(String),
@@ -256,6 +291,10 @@ pub enum LoopEvent {
         id: String,
         app: crate::mcp::McpAppView,
     },
+    /// The current attempt's text is dropped. The host cuts the reply back to
+    /// its length before that attempt. Emitted before a repair continue whose
+    /// attempt made no tool call.
+    DraftDropped,
     /// Grounding check on the final reply: cites repo paths that failed verification.
     /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
     Unverified {
@@ -964,6 +1003,10 @@ fn run_turn(
     let mut unbacked_noted = false;
     // Reply announced an action without running any tool in that step (0.00092).
     let mut announced_noted = false;
+    // The second announced miss gets one repair retry, then the status line.
+    let mut announced_repair = false;
+    // The next model call on a local run must send tool_choice required.
+    let mut require_tool_next = false;
     // A tool failed or an MCP tool search missed and the reply tried to hand work back.
     let mut handback_noted = false;
     let mut mcp_miss_noted = false;
@@ -1349,6 +1392,12 @@ fn run_turn(
         // Each request should extend the last one; a rewrite logs its first changed segment.
         crate::prefix_guard::observe(&guard_key, &req);
         last_tools.clone_from(&req.tools);
+        let _require_tool = if require_tool_next {
+            require_tool_next = false;
+            Some(crate::route::local_http::RequireToolGuard::set())
+        } else {
+            None
+        };
         let remember = input.depth == 0 && offers_spawn(&req.tools);
         let class = crate::route::live::current_class();
         drop(turn_top);
@@ -1697,6 +1746,7 @@ fn run_turn(
                     Err(why) => {
                         text_edit_retries = text_edit_retries.saturating_add(1);
                         if text_edit_retries <= BAD_ARGS_RETRIES {
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&why));
                             continue;
                         }
@@ -1725,12 +1775,14 @@ fn run_turn(
                 && grokhub_core::conversation::takes_credit(&last_assistant)
             {
                 credit_noted = true;
+                drop_failed_draft(history, on_event, &last_assistant);
                 history.push(cabin_note(grokhub_core::conversation::CREDIT_NOTE));
                 continue;
             }
             if notes.is_empty() && !written_handled {
                 written_handled = true;
                 if let Some(note) = handle_written_calls(&last_assistant, fresh, &mut *on_event) {
+                    drop_failed_draft(history, on_event, &last_assistant);
                     history.push(cabin_note(&note));
                     continue;
                 }
@@ -1804,6 +1856,7 @@ fn run_turn(
                                         crate::edit_verify::EditVerifyState::failure_note(&outcome)
                                     {
                                         crate::route::ladder::note_low_check();
+                                        drop_failed_draft(history, on_event, &last_assistant);
                                         history.push(cabin_note(&note));
                                         continue;
                                     }
@@ -1827,6 +1880,7 @@ fn run_turn(
                                              attempts — escalating to frontier model.",
                                             lint.label
                                         )));
+                                        drop_failed_draft(history, on_event, &last_assistant);
                                         history.push(cabin_note(
                                             &crate::edit_verify::escalation_note(
                                                 &command, &output, attempts,
@@ -1915,6 +1969,7 @@ fn run_turn(
                                     crate::edit_verify::EditVerifyState::failure_note(&outcome)
                                 {
                                     crate::route::ladder::note_low_check();
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(&note));
                                     continue;
                                 }
@@ -1936,6 +1991,7 @@ fn run_turn(
                                          attempts — escalating to frontier model.",
                                         cmd.label
                                     )));
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(&crate::edit_verify::escalation_note(
                                         &command, &output, attempts,
                                     )));
@@ -1984,6 +2040,7 @@ fn run_turn(
                     if let Some(note) = crate::post_check::note(&findings) {
                         post_notes += 1;
                         crate::route::ladder::note_low_check();
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(&note));
                         continue;
                     }
@@ -2005,6 +2062,7 @@ fn run_turn(
                         ..Default::default()
                     };
                     crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, &last_assistant);
                     history.push(cabin_note(&gaps.note()));
                     continue;
                 }
@@ -2032,6 +2090,7 @@ fn run_turn(
                                 crate::route::ladder::note_low_check();
                             }
                             pushed_unchecked = unchecked;
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&note));
                             continue;
                         }
@@ -2068,6 +2127,7 @@ fn run_turn(
                                 if !unbacked_noted && ran.iter().all(|r| r.ok) {
                                     unbacked_noted = true;
                                     crate::route::ladder::note_low_check();
+                                    drop_failed_draft(history, on_event, &last_assistant);
                                     history.push(cabin_note(crate::drive::UNBACKED_DONE_NOTE));
                                     continue;
                                 }
@@ -2085,6 +2145,7 @@ fn run_turn(
                         {
                             mcp_miss_noted = true;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&format!(
                                 "A connected server's tools weren't found. Call connection_reload for {server}, then tool_search again. Don't ask the user to restart, reconnect or paste."
                             )));
@@ -2097,6 +2158,7 @@ fn run_turn(
                     {
                         handback_noted = true;
                         crate::route::ladder::note_low_check();
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(crate::drive::HANDBACK_NOTE));
                         continue;
                     }
@@ -2104,9 +2166,26 @@ fn run_turn(
                         if !announced_noted {
                             announced_noted = true;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&format!(
                                 "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
                             )));
+                            continue;
+                        }
+                        // The line would fire again. One repair first, while the
+                        // goal is unfinished, then the existing status line.
+                        if !announced_repair
+                            && announced_goal_unfinished(input.conversation_id, true)
+                        {
+                            announced_repair = true;
+                            crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
+                            if crate::route::live::step_on_device()
+                                || crate::route::local::is_local(input.model)
+                            {
+                                require_tool_next = true;
+                            }
+                            history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
                             continue;
                         }
                         on_event(LoopEvent::Thought(
@@ -2155,6 +2234,7 @@ fn run_turn(
                             close_continued = true;
                             close_steps = steps;
                             crate::route::ladder::note_low_check();
+                            drop_failed_draft(history, on_event, &last_assistant);
                             history.push(cabin_note(&note));
                             continue;
                         }
@@ -2170,6 +2250,7 @@ fn run_turn(
                         crate::hooks::on_stop(input.conversation_id, input.workspace, "Stop", false)
                     {
                         stop_hook_active = true;
+                        drop_failed_draft(history, on_event, &last_assistant);
                         history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
                         continue;
                     }
@@ -16156,6 +16237,231 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     /// Second-time-bug rule (0.00092): verify `announced_not_done` guards every
+    fn visible_reply(events: &[LoopEvent]) -> String {
+        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        for event in events {
+            match event {
+                LoopEvent::Text(text) => fold.push_text(text),
+                LoopEvent::Tool { .. } => fold.saw_tool(),
+                LoopEvent::DraftDropped => fold.drop_draft(),
+                _ => {}
+            }
+        }
+        fold.text().to_string()
+    }
+
+    fn note_bodies(items: &[InputItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                    ContentPart::InputText(text) => {
+                        crate::compact::cabin_note_body(text).map(str::to_string)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_and_call(text: &str, name: &str, arguments: &str) -> ScriptTurn {
+        ScriptTurn {
+            text: text.into(),
+            calls: vec![call("r1", name, arguments)],
+            usage: Usage::default(),
+            truncated: false,
+        }
+    }
+
+    /// AC-1: a nudged draft is dropped. The host-visible reply is only the final attempt.
+    #[test]
+    fn a_nudged_draft_is_replaced_by_the_final_attempt() {
+        let dir = workspace("draft-ac1");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&[
+            "Draft one: I'll check the card.",
+            "Final answer: the card is 0.09.",
+        ]);
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+        let visible = visible_reply(&events);
+        assert_eq!(visible, "Final answer: the card is 0.09.");
+        assert!(!visible.contains("Draft one"), "{visible}");
+        let stored = input_text(&history);
+        assert!(!stored.contains("Draft one"), "{stored}");
+        assert!(stored.contains("(previous attempt discarded)"), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-2: narration, a tool, then the answer stay visible in that order.
+    #[test]
+    fn narration_before_a_tool_call_stays_with_the_answer() {
+        let dir = workspace("draft-ac2");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        std::fs::write(dir.join("probe.txt"), "a\nb\nc\n").unwrap();
+        let script = Script {
+            turns: Mutex::new(vec![
+                text_and_call(
+                    "I'll look that up.",
+                    "read_file",
+                    r#"{"target_file":"probe.txt"}"#,
+                ),
+                ScriptTurn::text("Done: probe.txt has 3 lines."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let visible = visible_reply(&events);
+        let look = visible
+            .find("I'll look that up.")
+            .expect("narration stays visible");
+        let done = visible
+            .find("Done: probe.txt has 3 lines.")
+            .expect("answer stays visible");
+        assert!(look < done, "{visible}");
+        let reads = history
+            .iter()
+            .filter(
+                |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
+            )
+            .count();
+        assert_eq!(reads, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-4: the second announced miss repairs once, then the tool runs.
+    #[test]
+    fn a_second_announced_miss_repairs_once_then_the_tool_runs() {
+        let dir = workspace("draft-ac4");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        std::fs::write(dir.join("probe.txt"), "a\nb\nc\n").unwrap();
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::text("Let me check the card."),
+                ScriptTurn::text("Let me check the card."),
+                text_and_call("", "read_file", r#"{"target_file":"probe.txt"}"#),
+                ScriptTurn::text("probe.txt has 3 lines."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out, history, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let repair = "Make the tool call now. Reply with the tool call only, no text.";
+        assert!(
+            !note_bodies(&seen[1]).iter().any(|note| note == repair),
+            "repair note is not sent before call 2: {:?}",
+            note_bodies(&seen[1])
+        );
+        assert!(
+            note_bodies(&seen[2]).iter().any(|note| note == repair),
+            "repair note before call 3: {:?}",
+            note_bodies(&seen[2])
+        );
+        drop(seen);
+        let reads = history
+            .iter()
+            .filter(
+                |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
+            )
+            .count();
+        assert_eq!(reads, 1);
+        assert_eq!(visible_reply(&events), "probe.txt has 3 lines.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-5: one nudge, one repair, then the existing status line. Three calls.
+    #[test]
+    fn an_announced_stall_repairs_once_then_ends_with_the_status_line() {
+        let dir = workspace("draft-ac5");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&[
+            "Let me check the card.",
+            "Let me check the card.",
+            "Let me check the card.",
+        ]);
+        let (out, _, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 3);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LoopEvent::Thought(text) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
+        )));
+        assert_eq!(
+            crate::drive::UNBACKED_ANNOUNCED_LINE,
+            "Nothing ran this turn: no tool was called to do what was announced."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-6: a plain reply is one call and gets no repair.
+    #[test]
+    fn a_plain_reply_is_one_call_with_no_repair() {
+        let dir = workspace("draft-ac6");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::session_tools::invalidate_todos("conv");
+        let script = said(&["Hello."]);
+        let (out, _, events) = run(
+            &script,
+            &dir,
+            0,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(script.seen.lock().unwrap().len(), 1);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::DraftDropped)));
+        assert_eq!(visible_reply(&events), "Hello.");
+        let stored = events.iter().any(|event| {
+            matches!(event, LoopEvent::Thought(text) if text.contains("Make the tool call now"))
+        });
+        assert!(!stored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `Intent` variant at depth 0 and `if turn.calls.is_empty()` in `run.rs`
     /// has no early `StopReason::EndTurn` return before `announced_not_done`.
     #[test]
