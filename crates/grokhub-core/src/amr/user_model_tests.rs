@@ -190,7 +190,18 @@ fn correction_rules_read_the_usual_phrasings() {
             old_value: Some("soy".into())
         })
     );
+    assert_eq!(
+        detect_correction("I switched from Firefox to Zen."),
+        Some(Correction {
+            fixed: "I switched from Firefox to Zen".into(),
+            old_value: Some("Firefox".into())
+        })
+    );
     assert_eq!(detect_correction("Book the 9:30 standup"), None);
+    assert_eq!(
+        detect_correction("I moved from the plan we made last spring to this"),
+        None
+    );
 }
 
 #[test]
