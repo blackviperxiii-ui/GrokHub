@@ -550,7 +550,7 @@ fn done(
     }
 }
 
-fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String>) -> TurnRead {
+fn read_running(s: &Shape, _own: &str, words: &mut String, rules: &mut Vec<String>) -> TurnRead {
     let lower = s.lower.as_str();
     let text = std::mem::take(words);
     let rules = std::mem::take(rules);
@@ -561,7 +561,7 @@ fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String
     // A side lead ("btw", "quick question") names a side question, unless
     // what follows is a work request ("btw can you refactor the app").
     if let Some(lead) = starts_with_any(lower, SIDE_LEADS) {
-        let rest = shape(own.trim_start()[lead.len()..].trim_start_matches([',', ':', ' ', '-']));
+        let rest = shape(lower[lead.len()..].trim_start_matches([',', ':', ' ', '-']));
         let work = (rest.request || rest.imperative) && rest.work_verbs > 0;
         if !work && s.chars <= SIDE_MAX_CHARS * 2 {
             return done(TurnRoute::Side, 0.9, text, "turn:side:lead", rules);
