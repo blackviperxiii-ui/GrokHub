@@ -114,6 +114,12 @@ fn ask_within(
     rt: Arc<dyn LocalRuntime>,
     text: String,
 ) -> Option<String> {
+    struct LaneGuard(&'static AtomicBool);
+    impl Drop for LaneGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     if lane.swap(true, Ordering::SeqCst) {
         return None;
     }
@@ -121,10 +127,10 @@ fn ask_within(
     let spawned = std::thread::Builder::new()
         .name("prompt-tidy".into())
         .spawn(move || {
+            let _guard = LaneGuard(lane);
             let out = ask(rt.as_ref(), &text);
             drop(rt);
-            // Free the lane before the answer lands, so the next turn may ask.
-            lane.store(false, Ordering::SeqCst);
+            drop(_guard);
             let _ = tx.send(out);
         });
     if spawned.is_err() {
@@ -386,7 +392,10 @@ pub fn restore_typed(items: &mut [InputItem], sent: &str, typed: &str) {
         InputItem::Message { role, content } if role == "user" => Some(content),
         _ => None,
     });
-    let Some(ContentPart::InputText(text)) = first_user.and_then(|c| c.first_mut()) else {
+    let Some(ContentPart::InputText(text)) = first_user.and_then(|c| {
+        c.iter_mut()
+            .find(|p| matches!(p, ContentPart::InputText(_)))
+    }) else {
         return;
     };
     let start = text.len() - crate::prefix_cache::visible_user_text(text).len();
@@ -413,6 +422,51 @@ thread_local! {
 #[cfg(test)]
 fn test_on() -> bool {
     TEST_ON.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod w2_tests {
+    use super::*;
+
+    #[test]
+    fn restore_typed_handles_leading_image_and_ask_within_resets_lane_on_panic() {
+        let mut items = vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![
+                ContentPart::InputImage("data:image/png;base64,AA==".into()),
+                ContentPart::InputText("fixed prompt".into()),
+            ],
+        }];
+        restore_typed(&mut items, "fixed prompt", "typed prompt");
+        let InputItem::Message { content, .. } = &items[0] else {
+            panic!();
+        };
+        assert_eq!(content[1], ContentPart::InputText("typed prompt".into()));
+
+        struct PanicRt;
+        impl LocalRuntime for PanicRt {
+            fn classify(&self, _text: &str, _labels: &[&str]) -> Result<serde_json::Value, String> {
+                panic!("boom");
+            }
+            fn summarize(&self, _text: &str, _max_words: u32) -> Result<serde_json::Value, String> {
+                panic!("boom");
+            }
+            fn difficulty(&self, _text: &str) -> Result<serde_json::Value, String> {
+                panic!("boom");
+            }
+        }
+        static LANE: AtomicBool = AtomicBool::new(false);
+        assert_eq!(
+            ask_within(
+                &LANE,
+                Duration::from_secs(2),
+                Arc::new(PanicRt),
+                "hi".into()
+            ),
+            None
+        );
+        assert!(!LANE.load(Ordering::SeqCst));
+    }
 }
 
 /// Tests only: the switch on for this thread. Dropping it switches it off.

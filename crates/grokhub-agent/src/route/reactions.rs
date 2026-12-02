@@ -158,6 +158,8 @@ pub fn record(
     )
 }
 
+static REACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn record_as(
     config_dir: &Path,
     info: &SessionInfo,
@@ -165,16 +167,19 @@ fn record_as(
     removed: bool,
     paused: bool,
 ) -> Result<SessionInfo, String> {
-    let before = reaction_rows(info);
+    let _guard = REACTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let current = load_session(&info.id).unwrap_or_else(|_| info.clone());
+    let before = reaction_rows(&current);
+    let prev_vote = vote(&before, &entry.message_id).cloned();
     entry.burst =
         (!removed && !paused).then(|| burst_rank(&before, &entry.message_id, entry.ts_ms));
     append_reaction(&info.id, &entry, removed)?;
     let after = load_session(&info.id)?;
-    if !paused {
+    if !paused || (removed && prev_vote.is_some()) {
         let rows = reaction_rows(&after);
         super::bandit::note_reaction(
             config_dir,
-            vote(&before, &entry.message_id),
+            prev_vote.as_ref(),
             vote(&rows, &entry.message_id),
             entry.ts_ms,
         );
@@ -705,5 +710,22 @@ mod tests {
         for io in ["fs::", "append_", "write", "File"] {
             assert!(!lora.contains(io), "lora_candidates names {io}");
         }
+    }
+
+    #[test]
+    fn removing_counted_reaction_while_paused_subtracts_bandit_delta() {
+        let (dir, _cfg) = setup("react-remove-paused");
+        served("shell-rm-paused", &["m-1"]);
+        let add_entry = entry("m-1", "👍", 2, T0);
+        let info = load_session("shell-rm-paused").unwrap();
+        let saved = record_as(&dir, &info, add_entry, false, false).unwrap();
+        assert!(score(&dir, T0) > 0.0);
+
+        let rm_entry = ReactionEntry {
+            ts_ms: T0 + 1,
+            ..entry("m-1", "👍", 2, T0 + 1)
+        };
+        let _ = record_as(&dir, &saved, rm_entry, true, true).unwrap();
+        close(score(&dir, T0 + 2), 0.0, 1e-12);
     }
 }
