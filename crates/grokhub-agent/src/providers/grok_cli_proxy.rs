@@ -97,9 +97,16 @@ pub fn redact_bearer(text: &str) -> String {
     let lower_bytes = lower.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if lower_bytes[i..].starts_with(b"bearer ") {
+        if lower_bytes[i..].starts_with(b"bearer")
+            && bytes
+                .get(i + b"bearer".len())
+                .is_some_and(|b| matches!(*b, b' ' | b'\t'))
+        {
             out.push_str("[redacted]");
-            i += b"bearer ".len();
+            i += b"bearer".len();
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
             while i < bytes.len()
                 && !bytes[i].is_ascii_whitespace()
                 && !matches!(bytes[i], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
@@ -239,9 +246,14 @@ impl GrokCliProxyClient {
         if let Some(limit) = req.call_timeout {
             call = call.timeout(limit);
         }
-        let response = call
-            .send_json(body)
-            .map_err(|e| ProxyError::Fallback(classify_transport(redact_bearer(&e.to_string()))))?;
+        let stop = cancel.stop_switch();
+        let response = http::with_stop(&stop, || call.send_json(body)).map_err(|e| {
+            if cancel.is_cancelled() {
+                ProxyError::Fallback(ClientError::Cancelled)
+            } else {
+                ProxyError::Fallback(classify_transport(redact_bearer(&e.to_string())))
+            }
+        })?;
 
         let status = response.status();
         if status >= 400 {
@@ -266,7 +278,6 @@ impl GrokCliProxyClient {
         let is_html = response
             .header("content-type")
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-        let stop = cancel.stop_switch();
         let mut reader = http::with_stop(&stop, || response.into_reader());
         let mut head = vec![0u8; 512];
         let mut read_len = 0usize;
@@ -280,11 +291,17 @@ impl GrokCliProxyClient {
                     }
                 }
                 Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err(ProxyError::Fallback(ClientError::Cancelled));
+                    }
                     return Err(ProxyError::Fallback(classify_transport(redact_bearer(
                         &err.to_string(),
                     ))));
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(ProxyError::Fallback(ClientError::Cancelled));
         }
         head.truncate(read_len);
         let preview = String::from_utf8_lossy(&head);
@@ -516,10 +533,68 @@ mod tests {
 
     #[test]
     fn redacts_bearer_token_completely_from_logs_and_errors() {
-        let raw = "POST failed with Authorization: Bearer super-secret-oauth-jwt-12345 and bearer another_tok";
+        let raw = "POST failed with Authorization: Bearer super-secret-oauth-jwt-12345 and bearer another_tok and Bearer  spaced_tok and Bearer\ttab_tok";
         let clean = redact_bearer(raw);
         assert!(!clean.contains("Bearer"), "{clean}");
         assert!(!clean.contains("super-secret-oauth-jwt-12345"), "{clean}");
         assert!(!clean.contains("another_tok"), "{clean}");
+        assert!(!clean.contains("spaced_tok"), "{clean}");
+        assert!(!clean.contains("tab_tok"), "{clean}");
+    }
+
+    #[test]
+    fn cancelled_empty_response_returns_cancelled_and_never_trips_pause() {
+        let _lock = TEST_GUARD.lock().unwrap();
+        reset_state();
+
+        let (base, _) = spawn_mock(200, "text/event-stream", "");
+        let dir = temp_config();
+        let client = GrokCliProxyClient::new("oauth-tok-test", &dir, Duration::from_secs(5))
+            .with_loopback_base(&base)
+            .unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let err = client
+            .try_stream(&sample_req(), &cancel, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::Fallback(ClientError::Cancelled)));
+        assert!(!is_paused(grokhub_core::now_ms()));
+
+        // Now test cancellation happening during the head read on a delayed body.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let cancel2 = CancelToken::new();
+        let cancel2_bg = cancel2.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                cancel2_bg.cancel();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let client2 = GrokCliProxyClient::new("oauth-tok-test", &dir, Duration::from_secs(5))
+            .with_loopback_base(&format!("http://{addr}"))
+            .unwrap();
+        let err2 = client2
+            .try_stream(&sample_req(), &cancel2, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(err2, ProxyError::Fallback(ClientError::Cancelled)),
+            "{err2:?}"
+        );
+        assert!(!is_paused(grokhub_core::now_ms()));
+        reset_state();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

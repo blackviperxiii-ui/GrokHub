@@ -687,3 +687,48 @@ fn unjudged_snapshots_do_not_trigger_pass_drop_or_pricier_promotion() {
         }
     ));
 }
+
+#[test]
+fn scorecard_window_handles_future_and_max_timestamps_without_overflow() {
+    let mut steps = steps_for("chat:default", "a", "medium", CARD_MIN_N, 90, 0.010, 2_000);
+    // Future-dated steps (including u64::MAX) must not overflow or leak into scorecards/proposals.
+    steps.push(Step {
+        at: u64::MAX,
+        class: "chat:default".into(),
+        model: "a".into(),
+        effort: Some("low".into()),
+        arm: Arm::Live,
+        pass: Some(true),
+        rework: false,
+        cost_usd: 0.005,
+        latency_ms: 1_000,
+        ..Step::default()
+    });
+    for _ in 0..CARD_MIN_N {
+        steps.push(Step {
+            at: NOW + 1_000,
+            class: "chat:default".into(),
+            model: "a".into(),
+            effort: Some("low".into()),
+            arm: Arm::Live,
+            pass: Some(true),
+            rework: false,
+            cost_usd: 0.005,
+            latency_ms: 1_000,
+            ..Step::default()
+        });
+    }
+    let cards = scorecards(&steps, NOW);
+    assert_eq!(cards.model("chat:default", "a", &steps).n, CARD_MIN_N);
+    let (top, bands) = view("chat:default", "a");
+    let p = propose(
+        &cards,
+        &steps,
+        &TuneState::default(),
+        &top,
+        &bands,
+        &Fake,
+        NOW,
+    );
+    assert!(p.auto.is_empty());
+}

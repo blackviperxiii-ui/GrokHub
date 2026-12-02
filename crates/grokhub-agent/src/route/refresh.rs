@@ -185,9 +185,20 @@ pub fn probe_next(
 ) -> Option<ModelProfile> {
     let path = onboarding_path(config_dir);
     let mut queue: Onboarding = read_json(&path).unwrap_or_default();
-    let id = queue.take_next(now_ms)?;
-    let _ = write_json(&path, &queue);
     let mut reg = load_registry(config_dir);
+    let before_len = queue.queue.len();
+    queue.queue.retain(|id| {
+        reg.get(id)
+            .is_some_and(|r| r.state.routable() || r.breaker.half_open)
+    });
+    let pruned = queue.queue.len() != before_len;
+    let Some(id) = queue.take_next(now_ms) else {
+        if pruned {
+            let _ = write_json(&path, &queue);
+        }
+        return None;
+    };
+    let _ = write_json(&path, &queue);
     let rec = reg.get(&id)?;
     let cost = probe_class(&reg, cred, &id);
     let result = probe(&rec.meta, cost);
@@ -747,6 +758,38 @@ mod tests {
             load_registry(&dir).get("grok-4.7").unwrap().state,
             ModelState::Live
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn probe_next_skips_stale_queued_ids_without_wasting_daily_runs() {
+        let dir = test_dir("route-refresh-stale-queue");
+        let api = Fixed(SourceKind::XaiApi, vec![meta("grok-4.7")], Cell::new(0));
+        run_refresh(&RefreshJob {
+            config_dir: dir.clone(),
+            sources: vec![&api],
+            credential: Credential::Plan,
+            named: vec![],
+            default_model: "grok-4.7".into(),
+            now_ms: 1_000,
+            xai_bearer: None,
+        });
+        let mut queue: Onboarding = read_json(&onboarding_path(&dir)).unwrap();
+        queue.queue.insert(0, "deleted-model".into());
+        write_json(&onboarding_path(&dir), &queue).unwrap();
+
+        let p = probe_next(&dir, Credential::Plan, 2_000, &mut |m, _| {
+            assert_eq!(m.id, "grok-4.7");
+            ProbeResult {
+                status: "ok".into(),
+                ..ProbeResult::default()
+            }
+        })
+        .expect("should skip missing model and probe grok-4.7");
+        assert_eq!(p.model, "grok-4.7");
+        let after: Onboarding = read_json(&onboarding_path(&dir)).unwrap();
+        assert!(after.queue.is_empty());
+        assert_eq!(after.runs_today, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

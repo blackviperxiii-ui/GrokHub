@@ -670,7 +670,12 @@ pub fn tick_under(
     }
     // Ended candidates older than their block, and their history, stay 8 weeks.
     state.candidates.retain(|c| {
-        c.active() || c.ended_at.or(c.promoted_at).unwrap_or(c.created_at) + 8 * WEEK_MS > now_ms
+        c.active()
+            || c.ended_at
+                .or(c.promoted_at)
+                .unwrap_or(c.created_at)
+                .saturating_add(8 * WEEK_MS)
+                > now_ms
     });
     write_json(&state_path(config_dir), &state)?;
     // Built-in attention feedback: learn escalate bias from outcomes (no LLM).
