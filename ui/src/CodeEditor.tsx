@@ -291,6 +291,8 @@ export default function CodeEditor({
     saveRef.current = () => void save();
   });
 
+  const entries = Array.isArray(listing?.entries) ? listing.entries : [];
+
   return (
     <div className="code-editor">
       <h3>{EDITOR_TITLE}</h3>
@@ -303,11 +305,11 @@ export default function CodeEditor({
               </button>
             </li>
           )}
-          {listing?.entries.map((e) => (
+          {entries.map((e) => (
             <li key={e.path}>
               <button
                 type="button"
-                className="code-file quiet"
+                className={`code-file quiet${e.dir ? " is-dir" : ""}`}
                 aria-pressed={!e.dir && e.path === path}
                 onClick={() => (e.dir ? void browse(e.path) : pick(e.path))}
               >
@@ -315,6 +317,8 @@ export default function CodeEditor({
               </button>
             </li>
           ))}
+          {listing === null && !note && <li className="note">Loading files…</li>}
+          {listing && entries.length === 0 && <li className="note">No files in this folder.</li>}
           {listing?.more && <li className="note">This folder has more entries than this list shows.</li>}
         </ul>
         <div className="code-editor-pane">
@@ -322,9 +326,9 @@ export default function CodeEditor({
             <div className="code-editor-bar">
               <span className="code-editor-path">
                 {path}
-                {dirty && <span className="note"> · unsaved</span>}
+                {dirty && <span className="code-editor-dirty"> · unsaved</span>}
               </span>
-              <button type="button" onClick={() => void save()} disabled={!dirty || saving}>
+              <button type="button" className={dirty ? undefined : "quiet"} onClick={() => void save()} disabled={!dirty || saving}>
                 {saving ? "Saving…" : "Save"}
               </button>
             </div>
