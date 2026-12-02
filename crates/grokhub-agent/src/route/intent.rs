@@ -8,15 +8,15 @@
 //!   multi-step job on the computer, plan first ([`TurnRoute::Plan`]);
 //! - a reply running: answer a side question beside the work without
 //!   touching it ([`TurnRoute::Side`]), fold a correction into the work at
-//!   its next step ([`TurnRoute::Steer`]), stop it ([`TurnRoute::Stop`]), or
-//!   line a new job up for after ([`TurnRoute::Queue`]).
+//!   its next step ([`TurnRoute::Steer`]), or stop it ([`TurnRoute::Stop`]).
+//!   Nothing typed mid-turn waits behind the reply: a new job steers in too.
 //!
 //! Pure rules, microseconds, no tokens, no I/O ([`read_turn`]). Misroutes
 //! cost differently, so the bars differ: a real job sent to the side is lost
 //! (side runs can't write), so the side needs the surest read; a question
-//! that lands in the queue costs one tap (Steer now) or a short wait; a chat
-//! turn that should have planned still plans, because the model can enter
-//! plan mode itself. When unsure: chat when idle, queue when running.
+//! steered into the work still gets answered there; a chat turn that should
+//! have planned still plans, because the model can enter plan mode itself.
+//! When unsure: chat when idle, steer when running.
 //!
 //! [`read_turn_learned`] adds this computer's corrections ([`note_correction`]):
 //! a small store keyed by a hash of the message's *shape* (its first words,
@@ -42,19 +42,16 @@ pub enum TurnRoute {
     Side,
     /// A reply is running: fold this into the work at its next step.
     Steer,
-    /// A reply is running: send this after it ends.
-    Queue,
     /// A reply is running: stop it.
     Stop,
 }
 
 impl TurnRoute {
-    pub const ALL: [TurnRoute; 6] = [
+    pub const ALL: [TurnRoute; 5] = [
         TurnRoute::Chat,
         TurnRoute::Plan,
         TurnRoute::Side,
         TurnRoute::Steer,
-        TurnRoute::Queue,
         TurnRoute::Stop,
     ];
 
@@ -64,7 +61,6 @@ impl TurnRoute {
             TurnRoute::Plan => "plan",
             TurnRoute::Side => "side",
             TurnRoute::Steer => "steer",
-            TurnRoute::Queue => "queue",
             TurnRoute::Stop => "stop",
         }
     }
@@ -78,7 +74,7 @@ impl TurnRoute {
     pub fn fits(self, running: bool) -> bool {
         match self {
             TurnRoute::Chat | TurnRoute::Plan => !running,
-            TurnRoute::Side | TurnRoute::Steer | TurnRoute::Queue | TurnRoute::Stop => running,
+            TurnRoute::Side | TurnRoute::Steer | TurnRoute::Stop => running,
         }
     }
 
@@ -90,7 +86,6 @@ impl TurnRoute {
             TurnRoute::Plan => "Making a plan first",
             TurnRoute::Side => "Answering on the side",
             TurnRoute::Steer => "Got it, I'll fold that in after this step",
-            TurnRoute::Queue => "Queued for after this reply",
             TurnRoute::Stop => "Stopped",
         }
     }
@@ -104,8 +99,8 @@ pub struct TurnCx {
     /// The kind of the chat's previous turn, for short follow-ups.
     pub prior: Option<AskKind>,
     /// The running reply is casual talk ([`casual_turn`]), not work. Every
-    /// message typed during it then waits as its own turn with its own reply:
-    /// nothing is answered only off to the side, steered in or folded.
+    /// message typed during it then steers into that reply, so the talk keeps
+    /// one reply: nothing is answered off to the side.
     pub casual: bool,
 }
 
@@ -121,7 +116,7 @@ pub struct TurnRead {
     pub rules: Vec<String>,
 }
 
-/// A side question needs at least this sure a read; below it the message queues.
+/// A side question needs at least this sure a read; below it the message steers in.
 pub const SIDE_BAR: f64 = 0.6;
 /// Plan score needed to plan first instead of answering.
 pub const PLAN_BAR: f64 = 2.5;
@@ -385,8 +380,9 @@ const STEER_INNER: &[&str] = &[
     "the other one",
 ];
 
-/// Leads that line new work up for after the running reply.
-const QUEUE_LEADS: &[&str] = &[
+/// Leads that add work for the running reply to do once its current step is
+/// done: the reply takes it on, nothing waits for a new turn.
+const FOLLOW_ON_LEADS: &[&str] = &[
     "after that",
     "after this",
     "when you're done",
@@ -568,10 +564,10 @@ pub fn read_turn(text: &str, cx: &TurnCx) -> TurnRead {
                     return done(TurnRoute::Side, 1.0, rest, "turn:side:typed", rules);
                 }
                 "side" => return done(TurnRoute::Chat, 1.0, rest, "turn:chat:typed-side", rules),
-                // A typed `/plan` while a reply runs waits its turn with the
-                // command kept, so it still plans when it is sent.
+                // A typed `/plan` while a reply runs steers its job into the
+                // running reply, which can plan it there.
                 _ if cx.running => {
-                    return done(TurnRoute::Queue, 1.0, words, "turn:queue:typed-plan", rules);
+                    return done(TurnRoute::Steer, 1.0, rest, "turn:steer:typed-plan", rules);
                 }
                 _ => return done(TurnRoute::Plan, 1.0, rest, "turn:plan:typed", rules),
             }
@@ -585,15 +581,15 @@ pub fn read_turn(text: &str, cx: &TurnCx) -> TurnRead {
     }
 }
 
-/// A casual chat answers every message in the chat, once and in order: a
-/// side question, a steer or a new ask typed while a reply runs waits as its
-/// own turn. Stop still stops. A typed `/btw` keeps the side card it asked for.
+/// A casual chat keeps one reply: a side question or a new ask typed while
+/// it runs steers into that reply instead of opening a side card. Stop still
+/// stops. A typed `/btw` keeps the side card it asked for.
 fn one_reply_each(mut read: TurnRead, cx: &TurnCx) -> TurnRead {
-    let keep = matches!(read.route, TurnRoute::Stop | TurnRoute::Queue)
+    let keep = matches!(read.route, TurnRoute::Stop | TurnRoute::Steer)
         || read.rules.first().is_some_and(|r| r.ends_with(":typed"));
     if cx.running && cx.casual && !keep {
-        read.route = TurnRoute::Queue;
-        read.rules.insert(0, "turn:queue:casual".into());
+        read.route = TurnRoute::Steer;
+        read.rules.insert(0, "turn:steer:casual".into());
     }
     read
 }
@@ -674,15 +670,15 @@ fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String
             return done(TurnRoute::Side, 0.9, text, "turn:side:lead", rules);
         }
         return done(
-            TurnRoute::Queue,
+            TurnRoute::Steer,
             0.6,
             text,
-            "turn:queue:side-lead-work",
+            "turn:steer:side-lead-work",
             rules,
         );
     }
-    if let Some(_lead) = starts_with_any(lower, QUEUE_LEADS) {
-        return done(TurnRoute::Queue, 0.85, text, "turn:queue:lead", rules);
+    if starts_with_any(lower, FOLLOW_ON_LEADS).is_some() {
+        return done(TurnRoute::Steer, 0.85, text, "turn:steer:follow-on", rules);
     }
     let steer_lead = starts_with_any(lower, STEER_LEADS).is_some();
     let steer_inner = STEER_INNER.iter().any(|p| lower.contains(p));
@@ -710,7 +706,7 @@ fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String
     {
         return done(TurnRoute::Side, 0.6, text, "turn:side:tell", rules);
     }
-    done(TurnRoute::Queue, 0.5, text, "turn:queue", rules)
+    done(TurnRoute::Steer, 0.5, text, "turn:steer", rules)
 }
 
 fn read_idle(s: &Shape, own: &str, cx: &TurnCx, text: String, rules: Vec<String>) -> TurnRead {

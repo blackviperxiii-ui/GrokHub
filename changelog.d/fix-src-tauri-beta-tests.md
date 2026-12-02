@@ -1,0 +1,1 @@
+- Fix `board_cards::names_board_card` word matching so paths and identifiers containing `board` do not trigger false board-card notes, and update `src-tauri` indexer tests to match folder-grant privacy behavior (#2449) with isolated `PlatformDirs`.

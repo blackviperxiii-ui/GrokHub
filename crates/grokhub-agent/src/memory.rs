@@ -3096,11 +3096,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        // Personal shows the line; the user taps Pause ("Keep a line but stop using it").
+        // Installed apps stay off the Personal user-profile hub; pausing still excludes from library recall.
         let (rows, _) = grokhub_core::amr::memory_rows(&store);
         assert!(
-            rows.iter().any(|r| r.id == "scope-apps-arc"),
-            "row on Personal"
+            rows.iter().all(|r| r.id != "scope-apps-arc"),
+            "installed apps stay off Personal"
         );
         grokhub_core::amr::pause_node(&store, "scope-apps-arc", true).unwrap();
         store.forget("scope-apps-dave").unwrap();

@@ -20,7 +20,7 @@ const CASUAL_RUNNING: TurnCx = TurnCx {
 };
 
 #[test]
-fn a_casual_chat_answers_every_message_typed_mid_reply_as_its_own_turn() {
+fn a_casual_chat_steers_every_message_typed_mid_reply_into_its_one_reply() {
     // From a real chat: this question got no reply in the chat at all.
     let q = "How's your day going, other than all that?";
     assert_eq!(
@@ -29,14 +29,15 @@ fn a_casual_chat_answers_every_message_typed_mid_reply_as_its_own_turn() {
         "work: side card"
     );
     let read = read_turn(q, &CASUAL_RUNNING);
-    assert_eq!(read.route, TurnRoute::Queue);
+    assert_eq!(read.route, TurnRoute::Steer);
     assert_eq!(read.text, q, "the words are kept as typed");
-    assert_eq!(read.rules[0], "turn:queue:casual");
+    assert_eq!(read.rules[0], "turn:steer:casual");
     for (text, want) in [
-        ("lol", TurnRoute::Queue),
-        ("yeah same", TurnRoute::Queue),
-        ("actually make it shorter", TurnRoute::Queue),
-        ("btw what's your favorite game?", TurnRoute::Queue),
+        ("lol", TurnRoute::Steer),
+        ("yeah same", TurnRoute::Steer),
+        ("actually make it shorter", TurnRoute::Steer),
+        ("btw what's your favorite game?", TurnRoute::Steer),
+        ("when you're done, tell me a joke", TurnRoute::Steer),
         ("stop", TurnRoute::Stop),
         ("/btw what time is it", TurnRoute::Side),
     ] {
@@ -160,16 +161,16 @@ const RUNNING_SET: &[(&str, TurnRoute)] = &[
     ("put it in the downloads folder instead", TurnRoute::Steer),
     ("that's the wrong one, it's the D drive", TurnRoute::Steer),
     ("only do the first two", TurnRoute::Steer),
-    ("after that, write the docs", TurnRoute::Queue),
-    ("when you're done, clean up my desktop", TurnRoute::Queue),
-    ("next, back up the save files", TurnRoute::Queue),
-    ("write a poem about cats", TurnRoute::Queue),
-    ("build me a website for my shop", TurnRoute::Queue),
-    ("btw can you refactor the whole app", TurnRoute::Queue),
-    ("by the way please install steam", TurnRoute::Queue),
-    ("do the docs next", TurnRoute::Queue),
-    ("can you also check my disk space", TurnRoute::Queue),
-    ("organize my photos by year", TurnRoute::Queue),
+    ("after that, write the docs", TurnRoute::Steer),
+    ("when you're done, clean up my desktop", TurnRoute::Steer),
+    ("next, back up the save files", TurnRoute::Steer),
+    ("write a poem about cats", TurnRoute::Steer),
+    ("build me a website for my shop", TurnRoute::Steer),
+    ("btw can you refactor the whole app", TurnRoute::Steer),
+    ("by the way please install steam", TurnRoute::Steer),
+    ("do the docs next", TurnRoute::Steer),
+    ("can you also check my disk space", TurnRoute::Steer),
+    ("organize my photos by year", TurnRoute::Steer),
 ];
 
 fn misses(set: &[(&str, TurnRoute)], cx: &TurnCx) -> Vec<String> {
@@ -204,7 +205,7 @@ fn every_message_during_a_reply_lands_where_it_should() {
 fn no_job_is_ever_sent_to_the_side() {
     // A side run can't write, so a job read as a side question is lost work.
     for (text, want) in RUNNING_SET {
-        if matches!(want, TurnRoute::Queue | TurnRoute::Steer) {
+        if *want == TurnRoute::Steer {
             let got = read_turn(text, &RUNNING);
             assert_ne!(got.route, TurnRoute::Side, "{text:?} went to the side");
         }
@@ -233,7 +234,7 @@ fn a_typed_btw_answers_on_the_side_and_drops_the_command() {
 }
 
 #[test]
-fn a_typed_plan_plans_now_or_waits_with_its_command() {
+fn a_typed_plan_plans_now_or_steers_its_job_in() {
     let r = read_turn("/plan clean my desktop", &IDLE);
     assert_eq!(
         (r.route, r.text.as_str()),
@@ -242,13 +243,13 @@ fn a_typed_plan_plans_now_or_waits_with_its_command() {
     let q = read_turn("/plan clean my desktop", &RUNNING);
     assert_eq!(
         (q.route, q.text.as_str()),
-        (TurnRoute::Queue, "/plan clean my desktop")
+        (TurnRoute::Steer, "clean my desktop")
     );
 }
 
 #[test]
 fn a_bare_command_is_not_an_override() {
-    assert_eq!(read_turn("/btw", &RUNNING).rules[0], "turn:queue");
+    assert_eq!(read_turn("/btw", &RUNNING).rules[0], "turn:steer");
     assert_eq!(read_turn("/planner", &IDLE).route, TurnRoute::Chat);
 }
 
@@ -259,7 +260,6 @@ fn each_route_has_an_instant_line() {
         TurnRoute::Steer.ack(),
         "Got it, I'll fold that in after this step"
     );
-    assert_eq!(TurnRoute::Queue.ack(), "Queued for after this reply");
     assert_eq!(TurnRoute::Stop.ack(), "Stopped");
     assert_eq!(TurnRoute::Plan.ack(), "Making a plan first");
     assert_eq!(TurnRoute::Chat.ack(), "");
@@ -430,4 +430,34 @@ fn read_intent_table() {
         read_intent("what is the capital of Texas?", &ctx),
         UserIntent::General
     );
+}
+
+#[test]
+fn no_message_typed_mid_reply_is_ever_queued() {
+    // AC-4: queue is no longer a route, whatever the wording or the talk.
+    assert_eq!(TurnRoute::parse("queue"), None);
+    assert!(TurnRoute::ALL.iter().all(|r| r.id() != "queue"));
+    for cx in [RUNNING, CASUAL_RUNNING] {
+        for text in [
+            "when you're done, write the docs",
+            "after that, back up the save files",
+            "only list files under src-tauri",
+            "write a poem about cats",
+            "/plan clean my desktop",
+        ] {
+            let read = read_turn(text, &cx);
+            assert_eq!(
+                read.route,
+                TurnRoute::Steer,
+                "{text:?} casual={}",
+                cx.casual
+            );
+            assert!(
+                read.rules.iter().all(|r| !r.contains("queue")),
+                "{:?}",
+                read.rules
+            );
+            assert_ne!(read.route.ack(), "Queued for after this reply");
+        }
+    }
 }

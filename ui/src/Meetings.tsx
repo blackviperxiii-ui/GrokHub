@@ -83,7 +83,7 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
       <button
         type="button"
         onClick={() => {
-          void navigator.clipboard.writeText(copyText);
+          void navigator.clipboard?.writeText(copyText).catch(() => {});
         }}
       >
         Copy action items
@@ -124,11 +124,21 @@ export function Meetings() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getMeetings("").then((got) => {
-      setPage(got);
-      setNotes(got.live?.liveNotes ?? "");
-      setQuery(got.query);
-    }, fail);
+    let live = true;
+    getMeetings("").then(
+      (got) => {
+        if (!live) return;
+        setPage(got);
+        setNotes(got.live?.liveNotes ?? "");
+        setQuery(got.query);
+      },
+      (err) => {
+        if (live) fail(err);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
   async function run(work: () => Promise<MeetingsPage>, done?: string) {

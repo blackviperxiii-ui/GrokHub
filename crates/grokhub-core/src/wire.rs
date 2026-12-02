@@ -191,6 +191,9 @@ pub enum AcpEvent {
     },
     Thought(String),
     Text(String),
+    /// The current attempt's streamed text is dropped. The host cuts the
+    /// reply back to its length before that attempt.
+    DraftDropped,
     Tool(ToolCard),
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.

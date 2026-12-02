@@ -160,18 +160,32 @@ export function Workboard({
   }, [swept, onSwept]);
 
   // The cabin may save meanwhile: check the file's mtime, reload on a change.
+  const mutationGenRef = useRef(0);
   const stamp = page?.stamp;
   useEffect(() => {
     if (stamp === undefined) return;
+    let live = true;
     const timer = window.setInterval(() => {
+      const gen = mutationGenRef.current;
       workboardStamp().then(
         (current) => {
-          if (current !== stamp) getWorkboard().then(setPage, () => {});
+          if (!live || gen !== mutationGenRef.current) return;
+          if (current !== stamp) {
+            getWorkboard().then(
+              (next) => {
+                if (live && gen === mutationGenRef.current) setPage(next);
+              },
+              () => {},
+            );
+          }
         },
         () => {},
       );
     }, STAMP_EVERY_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [stamp]);
 
   // The Activity dock asked for a card: open it once per request.
@@ -182,6 +196,7 @@ export function Workboard({
   }
 
   async function run(work: () => Promise<BoardPage>, done?: string) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       setPage(await work());
@@ -217,6 +232,7 @@ export function Workboard({
   }
 
   async function startWork(start: () => Promise<BoardWork>) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       const started = await start();
@@ -232,6 +248,7 @@ export function Workboard({
   }
 
   async function resume(card: BoardCard) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       // A cabin chat is not one of this app's: the card resumes in a new one.

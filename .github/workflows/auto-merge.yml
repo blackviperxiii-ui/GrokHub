@@ -1,9 +1,16 @@
 name: auto-merge
-# Squash auto-merge for PRs into beta unless held. Never checks out PR code;
-# required status checks still gate the actual merge.
+# Opt-in squash auto-merge for same-repo PRs into beta. The job enables
+# squash auto-merge only when the PR carries merge-ok and no skip applies.
+# Without merge-ok it disables auto-merge (the log reason contains
+# "missing merge-ok") and never enables it or squash-merges. hold, visual,
+# needs-windows-shots, draft, and CHANGES_REQUESTED still win when merge-ok
+# is present.
+# This file never creates or applies the merge-ok label.
 # pull_request, not pull_request_target: pull_request_target only runs from the
 # default branch (main), so this file never fired while it lived on beta alone.
 # Fork PRs are skipped by the job's same-repo check.
+# The checkout step fetches only the decision helper. Credentials are not
+# persisted. The helper performs no GitHub calls; this script does.
 # AUTO_MERGE_TOKEN (optional, fine-grained, contents + pull requests write) makes
 # the merge count as a push that starts beta workflows; github.token merges
 # don't start them.
@@ -14,7 +21,7 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
   # CI's last job calls this once the PR's gate finished, so a PR that was
-  # already green when auto-merge was asked for still merges.
+  # already green when auto-merge was asked for still merges (only with merge-ok).
   workflow_call:
 permissions: {}
 jobs:
@@ -23,6 +30,7 @@ jobs:
     # Concurrency is on the job, not the workflow: a skipped bot-review run
     # still joins a workflow-level group and cancels a ready_for_review run
     # before auto-merge can enable (#2189). A skipped job holds no group.
+    # Base main never enters this job, with or without merge-ok.
     if: >-
       github.event.pull_request.base.ref == 'beta' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -36,42 +44,47 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      - name: Decision helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/auto_merge_decision.js
+          sparse-checkout-cone-mode: false
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ secrets.AUTO_MERGE_TOKEN || github.token }}
           script: |
-            const HOLD = ['needs-windows-shots', 'visual', 'hold'];
+            const { decideAutoMerge, assessChecks, changesRequestedByOwner } = require('./.github/scripts/auto_merge_decision.js');
             const { owner, repo } = context.repo;
             const number = context.payload.pull_request.number;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
-            const disable = async (why) => {
+            const load = async () => {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number });
+              const decision = decideAutoMerge({
+                state: pr.state,
+                baseRef: pr.base.ref,
+                draft: pr.draft,
+                labels: pr.labels.map(l => l.name),
+                changesRequested: changesRequestedByOwner(reviews, owner),
+                title: pr.title,
+                number,
+                body: pr.body,
+              });
+              return { pr, decision };
+            };
+            const disable = async (pr, why) => {
               core.info('disable: ' + why);
               if (!pr.auto_merge) return;
               await github.graphql('mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}', { id: pr.node_id });
             };
-            if (pr.state !== 'open' || pr.base.ref !== 'beta') return core.info('not an open beta PR');
-            if (pr.draft) return disable('draft');
-            const held = pr.labels.map(l => l.name).filter(n => HOLD.includes(n));
-            if (held.length) return disable('hold label: ' + held.join(','));
-            const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number });
-            const latest = {};
-            for (const r of reviews) {
-              const who = r.user?.login || '';
-              if (r.state === 'COMMENTED' || r.state === 'PENDING') continue;
-              if (who === owner || /copilot/i.test(who)) latest[who] = r.state;
-            }
-            if (Object.values(latest).includes('CHANGES_REQUESTED')) return disable('changes requested');
-            const body = (pr.body || '').split(/\r?\n/)
-              .filter(l => !/^\s*(co-authored-by|signed-off-by|reviewed-by|acked-by|tested-by|helped-by|suggested-by|reported-by)\s*:/i.test(l))
-              // Agent attribution lines (requester name, session links) stay in the
-              // PR, not in beta's history.
-              .filter(l => !/^\s*(_Requested by\b|<!--.*-->\s*$)/.test(l) && !/claude\.ai\/code\//.test(l))
-              .join('\n').replace(/\n{3,}/g, '\n\n').trim();
-            const title = `${pr.title} (#${number})`;
+            const { pr, decision } = await load();
+            if (decision.action === 'skip') return core.info(decision.reason);
+            if (decision.action !== 'enable') return disable(pr, decision.reason);
+            if (decision.mergeMethod !== 'SQUASH') return disable(pr, 'refusing merge method ' + decision.mergeMethod);
+            const title = decision.commitHeadline;
+            const body = decision.commitBody;
             try {
-              await github.graphql(`mutation($id:ID!,$head:GitObjectID!,$title:String!,$body:String!){
-                enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH,expectedHeadOid:$head,commitHeadline:$title,commitBody:$body}){clientMutationId}}`,
-                { id: pr.node_id, head: pr.head.sha, title, body });
+              await github.graphql('mutation($id:ID!,$head:GitObjectID!,$title:String!,$body:String!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH,expectedHeadOid:$head,commitHeadline:$title,commitBody:$body}){clientMutationId}}', { id: pr.node_id, head: pr.head.sha, title, body });
               return core.info('squash auto-merge enabled');
             } catch (e) {
               // GitHub refuses auto-merge on a PR that can already merge
@@ -86,17 +99,22 @@ jobs:
             // wait for them a bounded while (20 x 30s) instead of giving up.
             for (let tries = 0; ; tries++) {
               const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pr.head.sha, per_page: 100 });
-              const others = runs.filter(r => !/auto-merge/i.test(r.name));
-              const waiting = others.filter(r => r.status !== 'completed').map(r => r.name);
-              const red = others.filter(r => r.status === 'completed' && !['success', 'skipped', 'neutral'].includes(r.conclusion)).map(r => r.name);
               const { data: st } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: pr.head.sha });
-              if (red.length || st.state === 'failure' || st.state === 'error') return core.info('not merging, red: ' + red.join(', ') + ' status=' + st.state);
-              if (!waiting.length && !(st.total_count && st.state === 'pending')) break;
-              if (tries >= 19) return core.info('not merging yet, still waiting on: ' + waiting.join(', '));
-              core.info('waiting on: ' + waiting.join(', '));
-              await new Promise(r => setTimeout(r, 30000));
+              const gate = assessChecks({ runs, combinedState: st.state, combinedTotal: st.total_count });
+              if (!gate.merge && !gate.waiting) return core.info(gate.reason);
+              if (gate.waiting) {
+                if (tries >= 19) return core.info(gate.reason);
+                core.info('waiting on: ' + gate.waitingNames.join(', '));
+                await new Promise(r => setTimeout(r, 30000));
+                continue;
+              }
+              break;
             }
-            const { data: now } = await github.rest.pulls.get({ owner, repo, pull_number: number });
-            if (now.state !== 'open' || now.draft || now.head.sha !== pr.head.sha) return core.info('PR changed while waiting; not merging');
-            await github.rest.pulls.merge({ owner, repo, pull_number: number, merge_method: 'squash', sha: pr.head.sha, commit_title: title, commit_message: body });
+            const again = await load();
+            if (again.decision.action === 'disable') await disable(again.pr, again.decision.reason);
+            if (again.pr.head.sha !== pr.head.sha || again.decision.action !== 'enable') {
+              return core.info(again.pr.head.sha !== pr.head.sha ? 'PR changed while waiting; not merging' : again.decision.reason);
+            }
+            if (again.decision.mergeMethod !== 'SQUASH') return disable(again.pr, 'refusing merge method ' + again.decision.mergeMethod);
+            await github.rest.pulls.merge({ owner, repo, pull_number: number, merge_method: 'squash', sha: pr.head.sha, commit_title: again.decision.commitHeadline, commit_message: again.decision.commitBody });
             core.info('squash merged (already green)');
