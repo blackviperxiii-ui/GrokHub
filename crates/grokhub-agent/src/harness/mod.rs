@@ -91,8 +91,8 @@ pub mod weekly_review;
 
 pub use access::{always_does_not_imply_full, AccessMode};
 pub use approval::{
-    always_keeps_access, apply_access, decide, decide_harness, hard_card_key, resolve_park,
-    GateOutcome, HardAnswer, HardPark, Step, APPROVAL_TTL,
+    always_keeps_access, apply_access, decide, decide_harness, GateOutcome, Step, APPROVAL_TTL,
+    BACKUP_RAIL, DISK_RAIL, RUNS_LATER_RAIL,
 };
 pub use at_rest::{
     forget_key_store_for, has_sealed_data, keyring_name_for, open_with, read_key, recheck_keyring,

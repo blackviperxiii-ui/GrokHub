@@ -5332,9 +5332,9 @@ mod tests {
             );
             assert!(
                 !dir.join("package.json").exists(),
-                "a file that runs later needs a yes: {seen:?}"
+                "a file that runs later is refused: {seen:?}"
             );
-            assert_eq!(seen[1], crate::gate::user_rejected("write"));
+            assert_eq!(seen[1], crate::harness::RUNS_LATER_RAIL);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
         })
@@ -5614,7 +5614,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(
-                joined_outputs(&history).contains(&crate::gate::user_rejected("write")),
+                joined_outputs(&history).contains(crate::harness::RUNS_LATER_RAIL),
                 "{}",
                 joined_outputs(&history)
             );
@@ -5741,7 +5741,7 @@ mod tests {
                 "{all}"
             );
             assert_eq!(written, None, "{all}");
-            assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
         })
         .join()
         .unwrap();
@@ -5757,7 +5757,7 @@ mod tests {
                 "{all}"
             );
             assert_eq!(written, None, "{all}");
-            assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
         })
         .join()
         .unwrap();
@@ -6071,7 +6071,7 @@ mod tests {
         let (all, marked, written) = later_run_takes_a_background_result("fencelaterpage", true);
         assert!(marked, "{all}");
         assert_eq!(written, None, "{all}");
-        assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+        assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
     }
 
     #[test]
@@ -6179,7 +6179,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(!dir.join("package.json").exists(), "{told}");
-            assert_eq!(told, crate::gate::user_rejected("write"));
+            assert_eq!(told, crate::harness::RUNS_LATER_RAIL);
             let _ = drain_side_events();
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);

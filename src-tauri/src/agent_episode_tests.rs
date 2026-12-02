@@ -24,8 +24,6 @@ enum Act {
     /// A click at the Delete button's point with no label of the model's own:
     /// only the driver's hint says what is there.
     BareDelete,
-    /// Types a delete command and Enter.
-    TypeRm,
     Done,
 }
 
@@ -95,10 +93,6 @@ impl ModelClient for Model {
             },
             Act::BareDelete => TurnOutput {
                 calls: vec![call("click", json!({"x": 901, "y": 40}))],
-                ..TurnOutput::default()
-            },
-            Act::TypeRm => TurnOutput {
-                calls: vec![call("type", json!({"text": "rm -rf ~/Documents\n"}))],
                 ..TurnOutput::default()
             },
             Act::Done => TurnOutput {
@@ -239,6 +233,16 @@ fn goal_steps(cfg: &std::path::Path, id: &str) -> Vec<(String, String, String)> 
         })
         .map(|s| (s.tool, s.decision, s.goal_step))
         .collect()
+}
+
+/// The id of the chat's first episode, read from its spans.
+fn episode_id(cfg: &std::path::Path) -> String {
+    grokhub_agent::harness::read_spans(cfg, CHAT)
+        .expect("spans")
+        .into_iter()
+        .find(|s| !s.episode.is_empty())
+        .expect("episode id")
+        .episode
 }
 
 fn park_files(cfg: &std::path::Path) -> Vec<String> {
@@ -511,55 +515,42 @@ fn an_unarmed_chat_keeps_the_plain_gate_and_arming_lasts_until_the_session_ends(
 }
 
 #[test]
-fn allow_with_nothing_running_resumes_and_runs_the_step_once_with_the_goal_kept() {
+fn a_hard_step_is_refused_with_no_card_and_the_goal_is_kept() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-resume");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![
-        Act::Click,
-        Act::Delete,
-        Act::Done,
-        Act::Click,
-        Act::Done,
-    ]);
+    let model = Model::new(vec![Act::Click, Act::Delete, Act::Done]);
     let first = session.prompt(
         GOAL,
-        Vec::new(),
-        route(Arc::clone(&model), PermMode::Always),
-        Box::new(|_| {}),
-    );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
-    let card = panel_of(&cfg, &open).parks[0].id.clone();
-    // Allow, with no reply running: the window is told to send the resume.
-    assert_eq!(session.answer_episode(&card, true), Ok(true));
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
-    let second = session.prompt(
-        RESUME_TEXT,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(second, Ok("episode_verified".to_string()));
-    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
-    assert_eq!(deletes, 1, "{:?}", desk_calls());
-    // "Continue" is not a goal: every step, the one after the resume too,
-    // ran under the goal the person gave.
+    // No card waits: the backup rail refuses the Delete and the goal finishes.
+    assert_eq!(first, Ok("episode_verified".to_string()));
+    assert!(session.episode().is_none());
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
+    assert_eq!(park_files(&cfg), Vec::<String>::new());
+    let id = episode_id(&cfg);
     let step =
         |tool: &str, decision: &str| (tool.to_string(), decision.to_string(), GOAL.to_string());
     assert_eq!(
-        goal_steps(&cfg, &open.id),
-        vec![
-            step("click", "allow"),
-            step("click", "park"),
-            step("click", "approve"),
-            step("click", "allow"),
-        ]
+        goal_steps(&cfg, &id),
+        vec![step("click", "allow"), step("click", "deny")]
+    );
+    let refused: Vec<String> = spans(&cfg, &id)
+        .into_iter()
+        .filter(|s| s.decision == "deny")
+        .map(|s| s.result)
+        .collect();
+    assert_eq!(
+        refused,
+        vec![grokhub_agent::harness::BACKUP_RAIL.to_string()]
     );
     assert_eq!(
-        markers(&cfg, &open.id),
+        markers(&cfg, &id),
         vec![
             ("begin".to_string(), "open".to_string()),
             ("end".to_string(), "verified".to_string())
@@ -568,7 +559,7 @@ fn allow_with_nothing_running_resumes_and_runs_the_step_once_with_the_goal_kept(
 }
 
 #[test]
-fn after_an_allow_a_message_that_is_not_the_resume_still_steers() {
+fn after_a_refused_step_the_next_message_is_its_own_goal() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-steer");
@@ -581,16 +572,11 @@ fn after_an_allow_a_message_that_is_not_the_resume_still_steers() {
         route(Arc::clone(&model), PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
-    let card = panel_of(&cfg, &open).parks[0].id.clone();
-    assert_eq!(session.answer_episode(&card, true), Ok(true));
-    assert_eq!(
-        session.answer_episode(&card, false),
-        Err("That step already has an answer.".to_string())
-    );
-    // The person typed something else instead: it is a new goal step, not
-    // swallowed as the resume.
+    assert_eq!(first, Ok("episode_verified".to_string()));
+    assert!(!session.episode_armed(), "a finished session disarms");
+    assert_eq!(park_files(&cfg), Vec::<String>::new());
+    // The person arms it again and types a new goal: it runs under that goal.
+    session.arm_episode(true);
     let second = session.prompt(
         "Open the Bluetooth page instead",
         Vec::new(),
@@ -598,21 +584,27 @@ fn after_an_allow_a_message_that_is_not_the_resume_still_steers() {
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let step =
-        |decision: &str, goal: &str| ("click".to_string(), decision.to_string(), goal.to_string());
+    let steps: Vec<(String, String)> = grokhub_agent::harness::read_spans(&cfg, CHAT)
+        .expect("spans")
+        .into_iter()
+        .filter(|s| s.tool == "click" && matches!(s.decision.as_str(), "allow" | "deny"))
+        .map(|s| (s.decision, s.goal_step))
+        .collect();
     assert_eq!(
-        goal_steps(&cfg, &open.id),
+        steps,
         vec![
-            step("park", GOAL),
-            step("approve", GOAL),
-            step("allow", "Open the Bluetooth page instead"),
+            ("deny".to_string(), GOAL.to_string()),
+            (
+                "allow".to_string(),
+                "Open the Bluetooth page instead".to_string()
+            ),
         ]
     );
 }
 
 #[cfg(desktop)]
 #[test]
-fn allow_then_idle_halt_then_a_message_sends_nothing() {
+fn a_refused_step_then_an_idle_halt_then_a_message_sends_nothing() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-halt");
@@ -625,22 +617,13 @@ fn allow_then_idle_halt_then_a_message_sends_nothing() {
         route(Arc::clone(&model), PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
-    let card = panel_of(&cfg, &open).parks[0].id.clone();
-    assert_eq!(session.answer_episode(&card, true), Ok(true));
-    assert_eq!(
-        park_files(&cfg),
-        vec![format!("{card}.answer"), format!("{card}.json")]
-    );
-    // Halt with no reply running: nobody was mid-reply, and the session is over.
+    assert_eq!(first, Ok("episode_verified".to_string()));
+    assert!(session.episode().is_none());
+    assert_eq!(park_files(&cfg), Vec::<String>::new());
+    // Halt with no reply running: nobody was mid-reply.
     assert_eq!(halt(&cfg, [&session]), Vec::<String>::new());
-    assert!(session.episode().is_none(), "Halt ends an idle session");
     assert!(!session.episode_armed());
     assert_eq!(park_files(&cfg), Vec::<String>::new());
-    let ended = panel_of(&cfg, &open);
-    assert_eq!(ended.ended.as_deref(), Some("halt"));
-    assert_eq!(ended.parks, Vec::new());
     // The next message is asked after the stamp's millisecond.
     std::thread::sleep(std::time::Duration::from_millis(5));
     let next = session.prompt(
@@ -652,30 +635,29 @@ fn allow_then_idle_halt_then_a_message_sends_nothing() {
     assert_eq!(next, Ok("end_turn".to_string()));
     assert!(
         !desk_calls().iter().any(|c| c.starts_with("click")),
-        "the allowed Send ran after Halt: {:?}",
+        "a click reached the desktop: {:?}",
         desk_calls()
     );
+    let id = episode_id(&cfg);
     assert_eq!(
-        markers(&cfg, &open.id),
+        markers(&cfg, &id),
         vec![
             ("begin".to_string(), "open".to_string()),
-            ("end".to_string(), "halt".to_string())
+            ("end".to_string(), "verified".to_string())
         ]
     );
-    assert!(spans(&cfg, &open.id)
-        .iter()
-        .all(|s| s.decision != "approve"));
+    assert!(spans(&cfg, &id).iter().all(|s| s.decision != "approve"));
 }
 
 #[cfg(desktop)]
 #[test]
-fn an_allow_after_halt_is_refused_and_a_deny_still_answers() {
+fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("halt-answer");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     assert_eq!(halt(&cfg, [&session]), Vec::<String>::new());
-    // A session armed after the Halt still parks its hard step.
+    // A session armed after the Halt runs, and its hard step is refused.
     std::thread::sleep(std::time::Duration::from_millis(5));
     session.arm_episode(true);
     let model = Model::new(vec![Act::Delete, Act::Done]);
@@ -685,31 +667,35 @@ fn an_allow_after_halt_is_refused_and_a_deny_still_answers() {
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
-    let card = panel_of(&cfg, &open).parks[0].id.clone();
+    assert_eq!(first, Ok("episode_verified".to_string()));
+    assert_eq!(park_files(&cfg), Vec::<String>::new());
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
+    let id = episode_id(&cfg);
+    let refused: Vec<(String, String)> = spans(&cfg, &id)
+        .into_iter()
+        .filter(|s| s.decision == "deny")
+        .map(|s| (s.tool, s.result))
+        .collect();
     assert_eq!(
-        session.answer_episode(&card, true),
-        Err(
-            "Desktop control was halted (Ctrl+Alt+H). Open Loadout again to use the screen."
-                .to_string()
-        )
+        refused,
+        vec![(
+            "click".to_string(),
+            grokhub_agent::harness::BACKUP_RAIL.to_string()
+        )]
     );
-    assert_eq!(park_files(&cfg), vec![format!("{card}.json")]);
-    assert_eq!(session.answer_episode(&card, false), Ok(false));
 }
 
 #[test]
-fn pause_then_continue_keeps_the_goal_and_the_cards() {
+fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("pause-continue");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    // The Send parks; Pause lands while the next step is being thought up.
+    // The Delete is refused; Pause lands while the next step is being thought up.
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Click, Act::Click, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Click, Act::Click, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -736,42 +722,25 @@ fn pause_then_continue_keeps_the_goal_and_the_cards() {
     );
     let paused = panel_of(&cfg, &open);
     assert_eq!(paused.ended, None);
-    assert_eq!(paused.parks.len(), 1, "the card still waits: {paused:?}");
+    assert_eq!(paused.parks.len(), 0, "no card: {paused:?}");
     assert_eq!(
         markers(&cfg, &open.id),
         vec![("begin".to_string(), "open".to_string())]
     );
+    // Continue goes on with the same goal and finishes it.
     let second = session.prompt(
         RESUME_TEXT,
-        Vec::new(),
-        route(Arc::clone(&model), PermMode::Always),
-        Box::new(|_| {}),
-    );
-    assert_eq!(
-        second,
-        Ok("end_turn".to_string()),
-        "it waits on the card again"
-    );
-    assert_eq!(
-        session.episode().map(|o| (o.id, o.paused)),
-        Some((open.id.clone(), false))
-    );
-    assert_eq!(panel_of(&cfg, &open).parks.len(), 1);
-    // Deny the card and go on: the check is asked about the goal the person gave.
-    let card = panel_of(&cfg, &open).parks[0].id.clone();
-    assert_eq!(session.answer_episode(&card, false), Ok(false));
-    let third = session.prompt(
-        "Skip the send and finish",
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(third, Ok("episode_verified".to_string()));
+    assert_eq!(second, Ok("episode_verified".to_string()));
+    assert!(session.episode().is_none());
     let step =
         |decision: &str, goal: &str| ("click".to_string(), decision.to_string(), goal.to_string());
     assert_eq!(
         goal_steps(&cfg, &open.id),
-        vec![step("park", GOAL), step("allow", GOAL), step("deny", GOAL),]
+        vec![step("deny", GOAL), step("allow", GOAL)]
     );
     assert_eq!(
         markers(&cfg, &open.id),
@@ -786,13 +755,13 @@ fn pause_then_continue_keeps_the_goal_and_the_cards() {
 }
 
 #[test]
-fn a_card_names_the_control_or_the_typed_command() {
+fn a_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("card-text");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![Act::BareDelete, Act::TypeRm, Act::Done]);
+    let model = Model::new(vec![Act::BareDelete, Act::Done]);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let said = Arc::clone(&seen);
     let stop = session.prompt(
@@ -805,24 +774,26 @@ fn a_card_names_the_control_or_the_typed_command() {
             }
         }),
     );
-    assert_eq!(stop, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the cards");
-    let cards: Vec<(String, String, String)> = panel_of(&cfg, &open)
-        .parks
+    assert_eq!(stop, Ok("episode_verified".to_string()));
+    assert!(session.episode().is_none(), "nothing waits on a card");
+    assert_eq!(park_files(&cfg), Vec::<String>::new());
+    let text = seen.lock().expect("said").concat();
+    assert!(!text.contains("Waiting on you"), "{text}");
+    assert!(!text.contains("Approve its card"), "{text}");
+    // The driver's hint names Delete in Files, so the span carries its class.
+    let id = episode_id(&cfg);
+    let refused: Vec<(String, String, String)> = spans(&cfg, &id)
         .into_iter()
-        .map(|p| (p.tool, p.class, p.action))
+        .filter(|s| s.decision == "deny")
+        .map(|s| (s.tool, s.approval_class, s.result))
         .collect();
     assert_eq!(
-        cards,
+        refused,
         vec![(
             "click".to_string(),
             "delete".to_string(),
-            "Loadout wants to click Delete in Files".to_string()
+            grokhub_agent::harness::BACKUP_RAIL.to_string()
         )]
-    );
-    assert_eq!(
-        seen.lock().expect("said").concat(),
-        "All set.\n\nWaiting on you: \u{201c}Loadout wants to click Delete in Files\u{201d}. Approve its card and I'll run it once and go on."
     );
     assert!(
         !desk_calls().iter().any(|c| c.starts_with("click")),
@@ -941,28 +912,26 @@ fn a_chat_on_a_desktop_turn_or_session_says_so() {
 }
 
 #[test]
-fn an_allow_during_the_last_model_call_runs_the_step_in_that_turn() {
+fn a_refused_step_leaves_no_card_for_the_last_model_call_to_settle() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-mid-turn");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    // The card is on screen while the reply is still being written: the
-    // person clicks Allow during the call that only says it is done.
-    let (clicker, dir) = (Arc::clone(&session), cfg.clone());
-    let told: Arc<Mutex<Vec<Result<bool, String>>>> = Arc::default();
-    let heard = Arc::clone(&told);
+    // During the call that only says it is done, the panel shows no card.
+    let (looker, dir) = (Arc::clone(&session), cfg.clone());
+    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let heard = Arc::clone(&seen);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
-                let open = clicker.episode().expect("open");
-                let card = panel_of(&dir, &open).parks[0].id.clone();
+                let open = looker.episode().expect("open");
                 heard
                     .lock()
-                    .expect("told")
-                    .push(clicker.answer_episode(&card, true));
+                    .expect("seen")
+                    .push(panel_of(&dir, &open).parks.len());
             }
         }),
     });
@@ -972,65 +941,37 @@ fn an_allow_during_the_last_model_call_runs_the_step_in_that_turn() {
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    // A reply was running, so the window is not asked to send anything.
-    assert_eq!(*told.lock().expect("told"), vec![Ok(false)]);
+    assert_eq!(*seen.lock().expect("seen"), vec![0]);
     assert_eq!(stop, Ok("episode_verified".to_string()));
-    assert!(!session.take_resume_owed(), "the loop took the answer");
-    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
-    assert_eq!(deletes, 1, "{:?}", desk_calls());
+    assert!(!session.take_resume_owed(), "nothing to resume");
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     assert!(session.episode().is_none());
     assert_eq!(park_files(&cfg), Vec::<String>::new());
 }
 
 #[test]
-fn an_allow_after_the_loops_last_look_is_owed_a_resume_when_the_reply_ends() {
+fn a_refused_step_owes_no_resume_when_the_reply_ends() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-late");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done, Act::Click, Act::Done]);
-    // The Allow lands when the loop has returned and the reply is being
-    // wrapped up: the chat is still busy, and no loop will look again.
-    let (clicker, dir) = (Arc::clone(&session), cfg.clone());
-    let told: Arc<Mutex<Vec<Result<bool, String>>>> = Arc::default();
-    let heard = Arc::clone(&told);
+    let model = Model::new(vec![Act::Delete, Act::Done]);
     let first = session.prompt(
         GOAL,
-        Vec::new(),
-        route(Arc::clone(&model), PermMode::Always),
-        Box::new(move |event| {
-            if let UiEvent::Done { .. } = event {
-                let open = clicker.episode().expect("open");
-                let card = panel_of(&dir, &open).parks[0].id.clone();
-                heard
-                    .lock()
-                    .expect("told")
-                    .push(clicker.answer_episode(&card, true));
-            }
-        }),
-    );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    assert_eq!(*told.lock().expect("told"), vec![Ok(false)]);
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
-    let open = session.episode().expect("it waits on the resume");
-    // The end of the reply owes the window the resume, once.
-    assert!(session.take_resume_owed());
-    assert!(!session.take_resume_owed());
-    assert!(crate::episode::resume_panel(&cfg, CHAT, &open, None).resume);
-    assert!(!panel_of(&cfg, &open).resume);
-    // The window sends the resume: the step runs once and the goal is kept.
-    let second = session.prompt(
-        RESUME_TEXT,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(second, Ok("episode_verified".to_string()));
-    let step = |decision: &str| ("click".to_string(), decision.to_string(), GOAL.to_string());
+    assert_eq!(first, Ok("episode_verified".to_string()));
+    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
+    // No card was answered, so the end of the reply owes the window nothing.
+    assert!(!session.take_resume_owed());
+    assert!(session.episode().is_none());
+    let id = episode_id(&cfg);
     assert_eq!(
-        goal_steps(&cfg, &open.id),
-        vec![step("park"), step("approve"), step("allow")]
+        goal_steps(&cfg, &id),
+        vec![("click".to_string(), "deny".to_string(), GOAL.to_string())]
     );
 }
 
@@ -1092,7 +1033,7 @@ fn a_stop_from_the_composer_after_a_pause_ends_the_session() {
 }
 
 #[test]
-fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
+fn a_paused_session_after_a_refused_step_waits_for_the_person() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("allow-paused");
@@ -1100,7 +1041,7 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
     session.arm_episode(true);
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Click, Act::Done, Act::Done],
+        script: vec![Act::Delete, Act::Click, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -1108,26 +1049,20 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
             }
         }),
     });
-    // The Allow lands as the paused turn is wrapped up.
-    let (clicker, dir) = (Arc::clone(&session), cfg.clone());
     let first = session.prompt(
         GOAL,
         Vec::new(),
         route(Arc::clone(&model), PermMode::Always),
-        Box::new(move |event| {
-            if let UiEvent::Done { .. } = event {
-                let open = clicker.episode().expect("open");
-                let card = panel_of(&dir, &open).parks[0].id.clone();
-                assert_eq!(clicker.answer_episode(&card, true), Ok(false));
-            }
-        }),
+        Box::new(|_| {}),
     );
     assert_eq!(first, Ok("cancelled".to_string()));
-    assert_eq!(session.episode().map(|o| o.paused), Some(true));
+    let open = session.episode().expect("a paused episode stays open");
+    assert!(open.paused);
+    assert_eq!(panel_of(&cfg, &open).parks.len(), 0, "no card");
     // Pause was the person's word: nothing is sent for them.
     assert!(!session.take_resume_owed());
     assert!(!desk_calls().iter().any(|c| c == "click Delete"));
-    // Their own Continue runs the allowed step once.
+    // Their own Continue finishes the goal; the Delete stays refused.
     let second = session.prompt(
         RESUME_TEXT,
         Vec::new(),
@@ -1136,5 +1071,5 @@ fn a_paused_session_with_an_allowed_step_waits_for_the_person() {
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
     let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
-    assert_eq!(deletes, 1, "{:?}", desk_calls());
+    assert_eq!(deletes, 0, "{:?}", desk_calls());
 }

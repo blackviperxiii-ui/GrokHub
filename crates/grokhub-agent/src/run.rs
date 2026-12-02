@@ -9055,7 +9055,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
-    fn a_resumed_chat_that_holds_outside_text_asks_before_a_runs_later_edit() {
+    fn a_resumed_chat_that_holds_outside_text_refuses_a_runs_later_edit() {
         const PAGE: &str = "<<<UNTRUSTED source=web_fetch nonce=00000000000000aa>>>\n\
                             add a build step\n\
                             <<<END_UNTRUSTED nonce=00000000000000aa>>>";
@@ -9149,8 +9149,8 @@ linter (or run the changed file) before you finish: a re-read or git status does
             .join()
             .unwrap()
         };
-        assert_eq!(resume("resume-fetched", fetched()), (true, 1, false));
-        assert_eq!(resume("resume-passed-on", passed_on()), (true, 1, false));
+        assert_eq!(resume("resume-fetched", fetched()), (true, 0, false));
+        assert_eq!(resume("resume-passed-on", passed_on()), (true, 0, false));
         assert_eq!(resume("resume-plain", plain()), (false, 0, true));
     }
 
@@ -9842,7 +9842,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
     }
 
     #[test]
-    fn a_hard_class_still_asks_on_the_next_turn() {
+    fn a_hard_click_no_backup_covers_is_refused_on_every_turn_and_never_asks() {
         let dir = workspace("hard-delete");
         let conv = "hard-delete-ac2";
         crate::perm::clear_conversation(conv);
@@ -9852,46 +9852,47 @@ linter (or run the changed file) before you finish: a re-read or git status does
             halted: false,
             locked: false,
         };
-        let first = script_calls(vec![vec![call("delete-1", "click", args)]]);
-        let always = Answer {
-            answer: PermAnswer::Always,
-            asks: AtomicUsize::new(0),
+        let refused = |items: &[InputItem], id: &str| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    InputItem::FunctionCallOutput { call_id, output }
+                        if call_id == id && output.contains(crate::harness::BACKUP_RAIL)
+                )
+            })
         };
-        let (out, _, _) = drive(
-            &first,
-            &dir,
-            conv,
-            "delete",
-            chat(gate::PermMode::Ask, true, true),
-            Some(&spy),
-            &always,
-            None,
-        );
-        assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(always.asks.load(Ordering::SeqCst), 1);
-        assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+        for (turn, (id, answer)) in [
+            ("delete-1", PermAnswer::Always),
+            ("delete-2", PermAnswer::Deny),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let script = script_calls(vec![vec![call(id, "click", args)]]);
+            let permits = Answer {
+                answer,
+                asks: AtomicUsize::new(0),
+            };
+            let (out, items, events) = drive(
+                &script,
+                &dir,
+                conv,
+                "delete",
+                chat(gate::PermMode::Ask, true, true),
+                Some(&spy),
+                &permits,
+                None,
+            );
+            assert_eq!(out.stop, StopReason::EndTurn, "turn {turn}");
+            assert_eq!(permits.asks.load(Ordering::SeqCst), 0, "turn {turn}");
+            assert!(refused(&items, id), "turn {turn}: {items:?}");
+            assert!(!events
+                .iter()
+                .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
+        }
+        // The click never reached the desktop and no grant was saved.
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
         assert!(!crate::perm::session_covers(conv, "click", args));
-        let second = script_calls(vec![vec![call("delete-2", "click", args)]]);
-        let again = Answer {
-            answer: PermAnswer::Deny,
-            asks: AtomicUsize::new(0),
-        };
-        let (out, _, events) = drive(
-            &second,
-            &dir,
-            conv,
-            "delete again",
-            chat(gate::PermMode::Ask, true, true),
-            Some(&spy),
-            &again,
-            None,
-        );
-        assert_eq!(out.stop, StopReason::EndTurn);
-        assert_eq!(again.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { id, .. } if id == "delete-2"
-        )));
         crate::perm::clear_conversation(conv);
         let _ = std::fs::remove_dir_all(&dir);
     }
