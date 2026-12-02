@@ -406,3 +406,21 @@ fn bias_never_unlocks_an_unproven_arm() {
         assert_eq!((got.arm, got.p), (0, 1.0), "seed {seed}");
     }
 }
+
+#[test]
+fn pending_cap_evicts_oldest_instead_of_clearing_all() {
+    let mut map = BTreeMap::new();
+    for i in 0..PENDING_CAP {
+        map.insert(
+            format!("k{i}"),
+            Pending {
+                at: (i + 1) as u64,
+                ..Pending::default()
+            },
+        );
+    }
+    evict_oldest_if_full(&mut map, "new-key");
+    assert_eq!(map.len(), PENDING_CAP - 1);
+    assert!(!map.contains_key("k0"));
+    assert!(map.contains_key("k1"));
+}

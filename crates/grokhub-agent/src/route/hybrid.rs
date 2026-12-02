@@ -132,25 +132,45 @@ pub struct HybridRunOutcome {
     pub todos: Vec<TodoItem>,
 }
 
-fn norm_rel(raw: &str, workspace: &Path) -> String {
+fn norm_rel(raw: &str, workspace: &Path) -> Option<String> {
     let ws_norm = workspace.to_string_lossy().replace('\\', "/");
+    let ws_trimmed = ws_norm.trim_end_matches('/');
     let mut s = raw.trim().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix(&ws_norm) {
+    if !ws_trimmed.is_empty()
+        && let Some(stripped) = s.strip_prefix(ws_trimmed)
+        && (stripped.is_empty() || stripped.starts_with('/'))
+    {
         s = stripped.trim_start_matches('/').to_string();
     }
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
+    let trailing_slash = s.ends_with('/') && s.len() > 1;
+    let mut parts = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
     }
-    s
+    let mut joined = parts.join("/");
+    if trailing_slash && !joined.is_empty() {
+        joined.push('/');
+    }
+    Some(joined)
 }
 
 fn path_in_scope(candidate: &str, allowed_targets: &[String], workspace: &Path) -> bool {
     if allowed_targets.is_empty() {
         return true;
     }
-    let rel = norm_rel(candidate, workspace);
+    let Some(rel) = norm_rel(candidate, workspace) else {
+        return false;
+    };
     allowed_targets.iter().any(|t| {
-        let pat = norm_rel(t, workspace);
+        let Some(pat) = norm_rel(t, workspace) else {
+            return false;
+        };
         let dir_prefix = pat.trim_end_matches('/');
         rel == pat
             || (pat.ends_with('/') && (rel == dir_prefix || rel.starts_with(&pat)))
@@ -660,5 +680,13 @@ mod tests {
         apply_session_step_scope(session, &mut tools);
         let names: Vec<&str> = tools.iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, vec!["read_file", "search_replace"]);
+    }
+
+    #[test]
+    fn path_in_scope_rejects_parent_traversal_escape() {
+        let ws = Path::new("/repo");
+        assert!(!path_in_scope("src/../../etc/passwd", &["src/".into()], ws));
+        assert!(!path_in_scope("../secret", &["src/".into()], ws));
+        assert!(path_in_scope("src/nested/../main.rs", &["src/".into()], ws));
     }
 }

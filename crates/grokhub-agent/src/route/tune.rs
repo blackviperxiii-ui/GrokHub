@@ -105,6 +105,8 @@ pub struct Snap {
     pub n: u32,
     /// VerifyGate pass rate, percent.
     pub pass_pct: f64,
+    #[serde(default)]
+    pub judged_n: u32,
     /// Rework rate, percent.
     pub rework_pct: f64,
     pub cost_per_step: f64,
@@ -138,6 +140,7 @@ impl Snap {
         Self {
             n: n as u32,
             pass_pct: pct(judged.iter().filter(|p| **p).count(), judged.len()),
+            judged_n: judged.len().min(u32::MAX as usize) as u32,
             rework_pct: pct(steps.iter().filter(|s| s.rework).count(), n),
             cost_per_step: if n == 0 {
                 0.0
@@ -151,7 +154,9 @@ impl Snap {
 
     /// `self` is worse than `base` past either quality threshold.
     pub fn quality_fell(&self, base: &Snap) -> bool {
-        base.pass_pct - self.pass_pct > QUALITY_MAX_DROP_PTS
+        (self.judged_n > 0
+            && base.judged_n > 0
+            && base.pass_pct - self.pass_pct > QUALITY_MAX_DROP_PTS)
             || self.rework_pct - base.rework_pct > REWORK_MAX_RISE_PTS
     }
 
@@ -748,6 +753,12 @@ pub fn judge(c: &Candidate, ev: &Evidence, promotions_week: usize, now_ms: u64) 
                 ev.canary.latency_gain_pct(&ev.live),
             );
             if c.cost_rise_pct.is_some() {
+                if ev.canary.judged_n == 0 || ev.live.judged_n == 0 {
+                    return Verdict::Reject {
+                        why: "it cost more without VerifyGate pass evidence".into(),
+                        rollback: false,
+                    };
+                }
                 // Pricier: it must do clearly better, and better than it costs.
                 let gain = ev.canary.pass_pct - ev.live.pass_pct;
                 if gain < PRICIER_MIN_QUALITY_GAIN_PTS || ev.canary.reward() < ev.live.reward() {

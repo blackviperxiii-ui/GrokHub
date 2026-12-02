@@ -7,6 +7,16 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    path.with_file_name(format!(".{name}.{pid}.{seq}.{tag}"))
+}
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -70,9 +80,16 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let tmp = unique_sibling(path, "tmp");
+    if let Err(e) = fs::write(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -121,13 +138,15 @@ pub fn append_observation(config_dir: &Path, obs: &Observation) -> Result<(), St
     append_line(&health_path(config_dir), obs)
 }
 
-/// Take every logged call and empty the file. A bad line is skipped.
+/// Take every logged call and empty the file via atomic rename so concurrent appends are not truncated.
 pub fn take_observations(config_dir: &Path) -> Vec<Observation> {
     let path = health_path(config_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
+    let drain = unique_sibling(&path, "drain");
+    if fs::rename(&path, &drain).is_err() {
         return Vec::new();
-    };
-    let _ = fs::write(&path, b"");
+    }
+    let text = fs::read_to_string(&drain).unwrap_or_default();
+    let _ = fs::remove_file(&drain);
     text.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
@@ -184,5 +203,29 @@ mod tests {
             load_quota(&dir),
             super::super::quota::QuotaLedger::default()
         );
+    }
+
+    #[test]
+    fn take_observations_drains_cleanly_and_allows_subsequent_appends() {
+        let dir = std::env::temp_dir().join(format!("grokhub-obs-drain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let obs = Observation {
+            model: "grok-4.7".into(),
+            ts_ms: 100,
+            status: super::super::health::CallStatus::Ok,
+            latency_ms: 50,
+            served_model: None,
+            endpoint_ok: true,
+            reasoning_tokens: 0,
+            cost_ticks: 0,
+            http: 200,
+        };
+        append_observation(&dir, &obs).unwrap();
+        let taken = take_observations(&dir);
+        assert_eq!(taken.len(), 1);
+        assert!(take_observations(&dir).is_empty());
+        append_observation(&dir, &obs).unwrap();
+        assert_eq!(take_observations(&dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

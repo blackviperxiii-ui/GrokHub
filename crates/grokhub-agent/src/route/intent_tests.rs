@@ -474,3 +474,11 @@ fn no_message_typed_mid_reply_is_ever_queued() {
         }
     }
 }
+
+#[test]
+fn read_running_does_not_panic_when_unicode_lowercase_changes_byte_length() {
+    // U+0130 ('İ', 2 UTF-8 bytes) lowercases to 'i\u{307}' (3 UTF-8 bytes); leading whitespace + 'btw: '
+    // followed immediately by multibyte chars exercises UTF-8 slicing safety in read_running.
+    let read = read_turn("btw: \u{0130} fix the bug", &RUNNING);
+    assert!(matches!(read.route, TurnRoute::Side | TurnRoute::Steer));
+}

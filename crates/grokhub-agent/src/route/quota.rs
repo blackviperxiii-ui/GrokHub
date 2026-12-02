@@ -47,6 +47,30 @@ fn update(config_dir: &Path, change: impl FnOnce(&mut QuotaLedger) -> bool) -> Q
     ledger
 }
 
+fn apply_checked_quota(
+    ledger: &mut QuotaLedger,
+    openrouter: Option<grokhub_core::model_registry::quota::OpenRouterQuota>,
+    xai: Option<grokhub_core::model_registry::quota::XaiQuota>,
+    now_ms: u64,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut xai_unblocked = false;
+    if let Some(read) = openrouter
+        && ledger.openrouter.recheck_at_ms <= now_ms
+    {
+        ledger.openrouter = read;
+        changed = true;
+    }
+    if let Some(read) = xai
+        && ledger.xai.recheck_at_ms <= now_ms
+    {
+        xai_unblocked = !read.blocked();
+        ledger.xai = read;
+        changed = true;
+    }
+    (changed, xai_unblocked)
+}
+
 pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64) -> QuotaLedger {
     // The account reads go out without the writer held, so a slow endpoint
     // never holds up a reply's note; what they found is applied under it.
@@ -72,14 +96,8 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
     }
     let mut xai_unblocked = false;
     update(config_dir, |ledger| {
-        let changed = openrouter.is_some() || xai.is_some();
-        if let Some(read) = openrouter {
-            ledger.openrouter = read;
-        }
-        if let Some(read) = xai {
-            xai_unblocked = !read.blocked();
-            ledger.xai = read;
-        }
+        let (changed, unblocked) = apply_checked_quota(ledger, openrouter, xai, now_ms);
+        xai_unblocked = unblocked;
         changed
     });
     if xai_unblocked {
@@ -371,5 +389,26 @@ mod tests {
             ledger.anthropic.spend.day_ticks,
             1_000_000 * 300 + 1_000_000 * 30 + 1_000_000 * 300 + 1_000_000 * 1500
         );
+    }
+
+    #[test]
+    fn quota_poll_preserves_newer_recheck_stamps() {
+        let mut ledger = QuotaLedger::default();
+        ledger.openrouter.state = OpenRouterState::Negative;
+        ledger.openrouter.recheck_at_ms = NOON + 60_000;
+        ledger.xai.team_blocked = Some(true);
+        ledger.xai.recheck_at_ms = NOON + 60_000;
+
+        let mut fresh_or = grokhub_core::model_registry::quota::OpenRouterQuota::default();
+        fresh_or.state = OpenRouterState::Paid;
+        let mut fresh_xai = grokhub_core::model_registry::quota::XaiQuota::default();
+        fresh_xai.team_blocked = Some(false);
+
+        let (changed, unblocked) =
+            apply_checked_quota(&mut ledger, Some(fresh_or), Some(fresh_xai), NOON);
+        assert!(!changed);
+        assert!(!unblocked);
+        assert_eq!(ledger.openrouter_state(), OpenRouterState::Negative);
+        assert!(ledger.xai.blocked());
     }
 }

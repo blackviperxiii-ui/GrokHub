@@ -290,7 +290,7 @@ pub fn call_model(
             tokens: CallTokens::default(),
         });
     }
-    let text = live::last_user_text(&sent.input).0;
+    let (text, needs_image) = live::last_user_text(&sent.input);
     let mut rc = RouteCall {
         provider: &call.provider,
         class: &call.class,
@@ -300,6 +300,7 @@ pub fn call_model(
         session: &call.session,
         ctx_tokens: crate::compact::estimate_input_tokens(&call.input),
         text: &text,
+        needs_image,
         needs_tools: !call.tools.is_empty(),
         deadline_ms: call.deadline_ms,
         step_up: call.step_up,
@@ -433,7 +434,10 @@ pub fn call_model(
                 break;
             }
             Err(err)
-                if !on_device && !short_retried && live::short_retry_after_wait(&err).is_some() =>
+                if !on_device
+                    && !short_retried
+                    && attempt < 3
+                    && live::short_retry_after_wait(&err).is_some() =>
             {
                 let wait = live::short_retry_after_wait(&err).unwrap();
                 if live::wait_short_retry(wait, cancel) {
@@ -491,6 +495,14 @@ pub fn call_model(
                             .map_or("openrouter", |(p, _)| p)
                             .to_string();
                         sent.model = stand_in;
+                        let (snap_reg, _) = live::snapshot(&dir);
+                        let supported = snap_reg
+                            .get(&sent.model)
+                            .and_then(|r| r.meta.efforts.as_ref());
+                        if !matches!((sent.effort.as_deref(), supported), (Some(e), Some(list)) if list.iter().any(|x| x == e))
+                        {
+                            sent.effort = None;
+                        }
                         on_device = false;
                         on_provider = true;
                         short_retried = false;
@@ -499,6 +511,8 @@ pub fn call_model(
                 }
                 if !bench.blocks_local()
                     && local::available()
+                    && !gaming::is_active()
+                    && !connectivity::is_cloud_only(&call.class)
                     && !active_decision
                         .route
                         .rule_ids
@@ -525,6 +539,7 @@ pub fn call_model(
                     let tier = local::live_tier().to_string();
                     handoff::log_switch(session_key, &sent.model, &tier, &err);
                     sent.model = tier;
+                    sent.effort = None;
                     on_device = true;
                     on_provider = false;
                     active_provider = local::PROVIDER_LOCAL.to_string();
@@ -1300,13 +1315,18 @@ impl Router {
                         && reg.get(m).is_some_and(|r| r.state != ModelState::Degraded))
                     || !healthy.iter().any(|h| *h != m))
         };
+        let bar_none = |m: &str| -> bool {
+            reg.get(m)
+                .and_then(|rec| score::bar(rec, &score_ctx))
+                .is_none()
+        };
         // Stand in for `from`: its redirect successor, then its family chain, then the ranked list.
         let stand_in = |from: &str, rules: &mut Vec<String>, tag: &str| -> ModelPick {
             if policy::is_new_provider(reg, from) && !ids.contains(&from) {
                 // A provider model with no key or no grant for this data: xAI takes it.
                 rules.push("provider:ungranted".into());
             }
-            if let Some(s) = successor(reg, from, &own) {
+            if let Some(s) = successor(reg, from, &own).filter(|s| bar_none(s)) {
                 rules.push(format!("{tag}:redirect"));
                 return ModelPick {
                     model: s,
@@ -1314,7 +1334,7 @@ impl Router {
                     replaced: Some(from.to_string()),
                 };
             }
-            if let Some(base) = fast_base(reg, from).filter(|b| own.contains(b)) {
+            if let Some(base) = fast_base(reg, from).filter(|b| own.contains(b) && bar_none(b)) {
                 rules.push(format!("{tag}:base"));
                 return ModelPick {
                     model: base.to_string(),
@@ -1327,14 +1347,18 @@ impl Router {
             xai_first(&mut ranked);
             let ranked = score::order(ranked, reg, table, &score_ctx, true, rules);
             let chain = policy::fallback_chain(from, pool);
-            match chain.first().or(ranked.first()) {
+            match chain
+                .into_iter()
+                .find(|m| ranked.contains(m))
+                .or_else(|| ranked.first().cloned())
+            {
                 Some(m) => {
                     rules.push(format!("{tag}:fallback"));
-                    if policy::is_new_provider(reg, m) {
+                    if policy::is_new_provider(reg, &m) {
                         rules.push("provider:auto".into());
                     }
                     ModelPick {
-                        model: m.clone(),
+                        model: m,
                         no_route: false,
                         replaced: Some(from.to_string()),
                     }
@@ -1427,6 +1451,7 @@ impl Router {
                 pool.iter()
                     .copied()
                     .filter(|m| *m != away && policy::is_new_provider(reg, m) == theirs)
+                    .filter(|m| bar_none(m))
                     .filter(|m| {
                         !theirs
                             || !providers::is_openrouter_router(
@@ -2140,7 +2165,10 @@ impl Router {
                     }
                 }
             }
-        } else if local::escalate_after_verify(&input.local) {
+        } else if !input.adult
+            && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+            && local::escalate_after_verify(&input.local)
+        {
             // PR E: on-device answer failed verify — pick cloud and name both models.
             let local_tier = input.local.tier.clone();
             verify_reason = local::local_verify_reason();
@@ -2374,7 +2402,10 @@ impl Router {
             .then(|| fast_of(reg, &chosen.model))
             .flatten()
             .filter(|f| {
-                fast_entitled(reg, f) && policy::fits_any_cost(reg, profiles, f, fit, now_ms)
+                fast_entitled(reg, f)
+                    && !input.user_bench.matches_model(f)
+                    && reg.get(f).is_some_and(|r| r.state != ModelState::Degraded)
+                    && policy::fits_any_cost(reg, profiles, f, fit, now_ms)
             })
             .map(str::to_string);
         let (model, base) = match (
@@ -3743,6 +3774,67 @@ mod tests {
         assert!(!r.no_route, "{r:?}");
         assert_eq!(r.provider, "openrouter");
         assert_eq!(r.model, "openrouter/vendor/reasoner");
+    }
+
+    #[test]
+    fn adult_and_local_only_voice_do_not_leak_to_cloud_when_local_verify_failed() {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        for id in ["grok-4.7", "local:small"] {
+            let mut r = grokhub_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.sources = vec![if id == "local:small" {
+                grokhub_core::model_registry::SourceKind::Local
+            } else {
+                grokhub_core::model_registry::SourceKind::XaiApi
+            }];
+            reg.models.insert(id.into(), r);
+        }
+        let none = BTreeMap::new();
+        let mut voice_inp = input("chat:default", "grok-4.7", 0.5);
+        voice_inp.voice_reply = Some(voice_route::ReplyPref::LocalOnly);
+        voice_inp.local = local::LocalGate {
+            enabled: false,
+            tier: "local:small".into(),
+            local_verify_failed: true,
+            ..local::LocalGate::default()
+        };
+        let v = Router::choose(&voice_inp, &reg, &none, &no_table(), 10);
+        assert!(v.no_route, "{v:?}");
+        assert!(v.rule_ids.iter().any(|id| id == "voice:no_local"));
+
+        let mut adult_inp = input("chat:default", "grok-4.7", 0.5);
+        adult_inp.adult = true;
+        adult_inp.local = local::LocalGate {
+            enabled: true,
+            tier: "local:small".into(),
+            local_verify_failed: true,
+            ..local::LocalGate::default()
+        };
+        let a = Router::choose(&adult_inp, &reg, &none, &no_table(), 10);
+        assert!(!a.no_route, "{a:?}");
+        assert_eq!(a.provider, "local");
+        assert!(a.rule_ids.iter().any(|id| id == "adult:local_only"));
+    }
+
+    #[test]
+    fn degraded_or_benched_fast_variant_is_skipped() {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        for (id, state) in [
+            ("grok-4.7", ModelState::Live),
+            ("grok-4.7-fast", ModelState::Degraded),
+        ] {
+            let mut r = grokhub_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.sources = vec![grokhub_core::model_registry::SourceKind::XaiApi];
+            r.state = state;
+            reg.models.insert(id.into(), r);
+        }
+        let mut fast_inp = input("chat:quick", "grok-4.7", 0.1);
+        fast_inp.spend.latency.waiting_live = true;
+        let d = Router::choose(&fast_inp, &reg, &BTreeMap::new(), &no_table(), 10);
+        assert_eq!(d.model, "grok-4.7");
     }
 }
 
