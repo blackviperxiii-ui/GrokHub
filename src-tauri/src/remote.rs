@@ -1356,6 +1356,8 @@ mod tests {
             "export_personal",
             "export_memory_wiki",
             "wipe_personal",
+            // Undo of the About you cleanup restores files: desktop only.
+            "undo_profile_cleanup",
             "save_settings",
             // The web rail shows the profile; changing it stays on the computer.
             "set_profile_name",

@@ -115,6 +115,9 @@ pub fn set_on(config_dir: &Path, on: bool) -> Result<bool, String> {
     let mut state = load(config_dir);
     state.on = on;
     save(config_dir, &state)?;
+    if !on {
+        library_facts(config_dir, &[], false, grokhub_core::now_ms());
+    }
     Ok(on)
 }
 
@@ -122,7 +125,11 @@ pub fn set_signal(config_dir: &Path, id: &str, on: bool) -> Result<(), String> {
     let signal = signal_of(id)?;
     let mut state = load(config_dir);
     state.set_signal(signal, on);
-    save(config_dir, &state)
+    save(config_dir, &state)?;
+    if signal == Signal::Games && !on {
+        library_facts(config_dir, &[], false, grokhub_core::now_ms());
+    }
+    Ok(())
 }
 
 /// Save a finished scan and add its interest tags to Pulse's topics.
@@ -184,6 +191,7 @@ pub fn wipe(
     let mut state = load(config_dir);
     state.wipe();
     save(config_dir, &state)?;
+    library_facts(config_dir, &[], false, grokhub_core::now_ms());
     interests(&mut |profile| {
         let from_pc: Vec<String> = profile
             .topics
@@ -246,10 +254,22 @@ fn scan_now(config_dir: &Path) -> Result<(), String> {
     if !state.on {
         return Ok(());
     }
-    let scan = know_me::scan(&state, &scan_input(config_dir));
-    apply(config_dir, scan, grokhub_core::now_ms(), |f| {
+    let input = scan_input(config_dir);
+    let now = grokhub_core::now_ms();
+    library_facts(config_dir, &input.games, state.enabled(Signal::Games), now);
+    let scan = know_me::scan(&state, &input);
+    apply(config_dir, scan, now, |f| {
         crate::interests::update(config_dir, |p| f(p))
     })
+}
+
+/// About you's "Plays X" facts from the Steam library's playtime. They follow
+/// Know me's Game library switch: off, Know me off or Wipe all empties them.
+/// A failed write leaves the facts as they were; the scan still runs.
+fn library_facts(config_dir: &Path, games: &[grokhub_core::steam::SteamGame], on: bool, now: u64) {
+    if let Err(e) = grokhub_agent::indexers::write_library_facts(config_dir, games, on, now) {
+        eprintln!("know me: library facts not written: {e}");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

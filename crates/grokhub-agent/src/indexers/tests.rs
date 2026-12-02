@@ -866,3 +866,120 @@ fn a_scope_ask_queues_a_card_and_grants_nothing() {
     asks.remove(&Scope::BrowserHistory("firefox".into()));
     assert_eq!(asks.len(), 0);
 }
+
+/// "Forget these" on a folder grant lists its rollup slot (source
+/// `scope-summary:files`), tombstones it, and the rescan never writes it
+/// back. A rollup of another grant is not listed.
+#[test]
+fn forget_these_lists_a_grants_rollup_slot_and_it_stays_forgotten() {
+    let fx = Fixture::new("forget-rollup");
+    let lib = fx.home().join("Games");
+    write(
+        &lib.join("World of Warcraft").join("Data").join("a.idx"),
+        "fixture idx\n",
+    );
+    let scope = Scope::Files(lib.display().to_string());
+    fx.grant(&scope);
+    let mut sched = Scheduler::default();
+    let power = Power(false);
+    assert_eq!(ran(&sched.tick(&fx.env(NOW, false, &power))), (1, 0));
+    let listed = ScopeIndex::load(&fx.cfg).for_grant(&scope.key());
+    let lines: Vec<&str> = listed.iter().map(|f| f.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        vec!["Has World of Warcraft installed on this computer"]
+    );
+    assert_eq!(listed[0].id, scope_node_id(&scope.key(), "rollup-1"));
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant("files:/somewhere/else"),
+        Vec::new()
+    );
+    let ids: Vec<String> = listed.iter().map(|f| f.id.clone()).collect();
+    assert_eq!(forget_facts(&fx.cfg, &ids), Ok(1));
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant(&scope.key()),
+        Vec::new()
+    );
+    assert_eq!(
+        ran(&sched.tick(&fx.env(NOW + RESCAN_MS, false, &power))),
+        (0, 0),
+        "forgotten stays forgotten"
+    );
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant(&scope.key()),
+        Vec::new()
+    );
+}
+
+fn steam_game(name: &str, hours: u64, days_ago: u64) -> grokhub_core::steam::SteamGame {
+    grokhub_core::steam::SteamGame {
+        app_id: 7,
+        name: name.into(),
+        last_played: (NOW - days_ago * 86_400_000) / 1000,
+        playtime_min: hours * 60,
+    }
+}
+
+/// Library playtime facts: the three most played games of the last year are
+/// "Plays <title>" rows under Games on Personal; the same library again only
+/// bumps evidence; the games signal off empties the slots; off on a computer
+/// that never had a store makes none.
+#[test]
+fn library_playtime_writes_plays_facts_and_off_empties_them() {
+    let fx = Fixture::new("library");
+    let games = [
+        steam_game("Hades", 40, 3),
+        steam_game("Dota 2", 900, 20),
+        steam_game("Stardew Valley", 2, 1),
+        steam_game("Balatro", 25, 2),
+        steam_game("Celeste", 15, 9),
+    ];
+    assert_eq!(
+        write_library_facts(&fx.cfg, &[], false, NOW),
+        Ok(RollupWrite::default())
+    );
+    assert!(!fx.cfg.join("amr").exists(), "nothing to write, no store");
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, true, NOW),
+        Ok(RollupWrite {
+            written: 3,
+            seen: 0
+        })
+    );
+    let rows = |fx: &Fixture| -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> =
+            grokhub_core::amr::memory_rows(&scope_store(&fx.cfg))
+                .0
+                .into_iter()
+                .map(|r| (r.text, r.category.as_str()))
+                .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(
+        rows(&fx),
+        vec![
+            ("Plays Balatro".to_string(), "games"),
+            ("Plays Dota 2".to_string(), "games"),
+            ("Plays Hades".to_string(), "games"),
+        ]
+    );
+    assert_eq!(
+        summaries(&fx, grokhub_core::amr::LIBRARY_ROLLUP_SOURCE).len(),
+        3
+    );
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, true, NOW + RESCAN_MS),
+        Ok(RollupWrite {
+            written: 0,
+            seen: 3
+        })
+    );
+    assert_eq!(fx.nodes(), 3);
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, false, NOW + 2 * RESCAN_MS),
+        Ok(RollupWrite::default())
+    );
+    assert_eq!(rows(&fx), Vec::new());
+    assert_eq!(fx.nodes(), 0);
+}

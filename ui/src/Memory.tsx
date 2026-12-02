@@ -14,13 +14,13 @@ import {
   getMemoryFiles,
   pauseMemoryRow,
   reflectMemory,
-  rejectMemoryRow,
   restoreMemoryFile,
   saveMemory,
   saveMemoryFile,
   searchMemory,
   setMemoryWrites,
   tidyMemoryLedger,
+  undoProfileCleanup,
   wipePersonal,
   type MemoryFiles,
   type MemoryHit,
@@ -64,18 +64,54 @@ export const PERSONAL_GROUP_ORDER = [
   "Your routines",
   "What you need",
   "How you like things done",
-  "Waiting for your OK",
 ];
 
-/** Rows whose text, source or group holds every word of `query`. */
+/** About you's categories in page order, as (key the shell sends, name shown). */
+export const CATEGORIES: readonly (readonly [string, string])[] = [
+  ["games", "Games"],
+  ["hardware", "Hardware"],
+  ["preferences", "Preferences"],
+  ["goals", "Goals"],
+  ["habits", "Habits"],
+  ["people", "People"],
+  ["work", "Work"],
+  ["how_to_help", "How to help"],
+  ["about", "About you"],
+];
+
+export function categoryName(key: string): string {
+  return CATEGORIES.find(([k]) => k === key)?.[1] ?? key;
+}
+
+/** Each category that holds a row, with its count, in page order; one the
+ * page doesn't know goes last. */
+export function categoryCounts(rows: MemoryRow[]): [string, string, number][] {
+  const keys = CATEGORIES.map(([key]) => key);
+  for (const row of rows) if (!keys.includes(row.category)) keys.push(row.category);
+  return keys
+    .map((key): [string, string, number] => [
+      key,
+      categoryName(key),
+      rows.filter((row) => row.category === key).length,
+    ])
+    .filter(([, , n]) => n > 0);
+}
+
+/** Rows whose text, other names, category, source or group holds every word
+ * of `query`, so "wow" finds "Plays World of Warcraft". */
 export function searchRows(rows: MemoryRow[], query: string): MemoryRow[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;
   return rows.filter((row) => {
-    const hay = `${row.text} ${row.source} ${row.group}`.toLowerCase();
+    const hay = [row.text, ...row.aliases, categoryName(row.category), row.source, row.group]
+      .join(" ")
+      .toLowerCase();
     return words.every((word) => hay.includes(word));
   });
 }
+
+/** The first line of a USER.md the shell generates from the facts. */
+export const USER_MD_HEAD = "Generated from About you.";
 
 /** Rows by group, in page order, skipping empty groups. */
 export function groupRows(rows: MemoryRow[]): [string, MemoryRow[]][] {
@@ -90,7 +126,7 @@ export function groupRows(rows: MemoryRow[]): [string, MemoryRow[]][] {
 export function rowMeta(row: MemoryRow): string {
   const bits: string[] = [];
   if (row.paused) bits.push("Paused, not used");
-  else if (row.proposed) bits.push("Waiting for your OK");
+  else if (row.proposed) bits.push("A guess, not used");
   bits.push(row.source);
   const day = row.updated.slice(0, 10);
   if (day) bits.push(day);
@@ -130,6 +166,7 @@ export function Memory() {
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
+  const [category, setCategory] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   function showFiles(next: MemoryFiles, keepDraft: boolean) {
@@ -404,7 +441,13 @@ export function Memory() {
     </div>
   );
 
-  const shown = searchRows(notes.rows, find);
+  const counts = categoryCounts(notes.rows);
+  // A category whose last row went shows everything again.
+  const picked = counts.some(([key]) => key === category) ? category : null;
+  const shown = searchRows(notes.rows, find).filter(
+    (row) => picked === null || row.category === picked,
+  );
+  const generated = tab === "USER.md" && tabFile.base.startsWith(USER_MD_HEAD);
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
@@ -426,19 +469,19 @@ export function Memory() {
           <>
             <button
               type="button"
-              aria-label={`OK ${line.text}`}
+              aria-label={`Use it ${line.text}`}
               disabled={!notes.writesOn}
-              onClick={() => void apply(approveMemoryRow(line.id), "Saved.")}
+              onClick={() => void apply(approveMemoryRow(line.id), "In use.")}
             >
-              OK
+              Use it
             </button>
             <button
               type="button"
-              className="quiet"
-              aria-label={`No ${line.text}`}
-              onClick={() => void apply(rejectMemoryRow(line.id), "Dropped.")}
+              className="quiet danger"
+              aria-label={`Forget ${line.text}`}
+              onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
             >
-              No
+              Forget
             </button>
           </>
         ) : editId === line.id ? (
@@ -552,6 +595,25 @@ export function Memory() {
         </button>
       </form>
       <StatusLine note={note} className="note" />
+      {notes.cleanup && (
+        <div className="confirm" role="group" aria-label="Cleanup">
+          <p className="note">
+            Cleaned up {notes.cleanup.cleaned.toLocaleString("en-US")} old{" "}
+            {notes.cleanup.cleaned === 1 ? "entry" : "entries"} from scanned folders, sites and
+            PC readings; a short summary took their place. Undo brings them back until{" "}
+            {notes.cleanup.undoUntil}.
+          </p>
+          {inShell() && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void apply(undoProfileCleanup(), "Undone. The old entries are back.")}
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      )}
       {notes.rows.length === 0 ? (
         <p className="empty">
           Nothing learned yet. {PRODUCT_NAME} builds this profile automatically as you chat so it can adapt to you, or you can add a note above.
@@ -586,23 +648,45 @@ export function Memory() {
               onKeep={(_keep, drop) => void apply(forgetMemoryRow(drop), "Kept one line and forgot the other.")}
             />
           ) : (
-            <>
-              <input
-                aria-label="Search what it knows"
-                placeholder="Search"
-                value={find}
-                onChange={(e) => setFind(e.target.value)}
-              />
-              {shown.length === 0 && <p className="empty">None matched.</p>}
-              {groupRows(shown).map(([group, list]) => (
-                <div key={group} className="memory-group">
-                  <h3>{group}</h3>
-                  <ul className="rows" aria-label={group}>
-                    {list.map(row)}
-                  </ul>
-                </div>
-              ))}
-            </>
+            <div className="memory-about">
+              <nav className="memory-categories" aria-label="Categories">
+                <ul>
+                  {[["", "All", notes.rows.length] as const, ...counts].map(([key, name, n]) => {
+                    const on = (picked ?? "") === key;
+                    return (
+                      <li key={key || "all"}>
+                        <button
+                          type="button"
+                          className="chip"
+                          aria-pressed={on}
+                          onClick={() => setCategory(key || null)}
+                        >
+                          {name} <span className="count">{n}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </nav>
+              <div className="memory-about-rows">
+                <input
+                  type="search"
+                  aria-label="Search what it knows"
+                  placeholder="Search, like wow or gpu"
+                  value={find}
+                  onChange={(e) => setFind(e.target.value)}
+                />
+                {shown.length === 0 && <p className="empty">None matched.</p>}
+                {groupRows(shown).map(([group, list]) => (
+                  <div key={group} className="memory-group">
+                    <h3>{group}</h3>
+                    <ul className="rows" aria-label={group}>
+                      {list.map(row)}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </>
       )}
@@ -651,7 +735,7 @@ export function Memory() {
           <button
             type="button"
             className="quiet"
-            disabled={busy || !memFiles || !tabPrev(memFiles, tab)}
+            disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
             onClick={() => void restoreTab()}
           >
             Restore
@@ -659,12 +743,18 @@ export function Memory() {
           <button
             type="button"
             aria-label={`Save ${tab}`}
-            disabled={saving || tabFile.draft === tabFile.base}
+            disabled={saving || generated || tabFile.draft === tabFile.base}
             onClick={() => void saveTab()}
           >
             Save {tab}
           </button>
         </div>
+        {generated && (
+          <p className="note">
+            Generated from About you, so it can't be edited here. Change a fact above and this file
+            follows.
+          </p>
+        )}
         {memFiles && tab !== "MEMORY.md" && !tabFile.draft.trim() && (
           <p className="note">
             Still the starter template. {PRODUCT_NAME} fills this in as you chat, or write it here.
@@ -730,6 +820,7 @@ export function Memory() {
               <textarea
                 rows={10}
                 aria-label={tab}
+                readOnly={generated}
                 value={tabFile.draft}
                 onChange={(e) => setTabFile((now) => ({ ...now, draft: e.target.value }))}
               />

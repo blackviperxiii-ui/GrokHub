@@ -268,6 +268,7 @@ describe("App pages", () => {
       amr: false,
       writesOn: true,
       rows: [],
+      cleanup: null,
     };
     api.getMemory.mockResolvedValue(notes);
     render(<App />);

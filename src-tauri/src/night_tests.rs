@@ -528,7 +528,7 @@ fn files_holding(root: &Path, needle: &str) -> Vec<String> {
 }
 
 /// The model pass's insight is a guess under the calibrated bar, so it is
-/// not written: the morning card says "Proposed nothing" and quotes nothing,
+/// not written: the morning card says "No new guesses" and quotes nothing,
 /// no file in the config folder holds the insight's words, and Personal's
 /// Wipe takes the memory dream's card off Pulse.
 #[test]
@@ -564,7 +564,7 @@ fn the_model_dreams_under_bar_guess_writes_nothing_and_wipe_takes_the_card_off()
         cards(&d),
         [(
             "Memory dream".to_string(),
-            Some("Proposed nothing. no lesson applied. reflect_min_confidence 0.70".to_string())
+            Some("No new guesses. no lesson applied. reflect_min_confidence 0.70".to_string())
         )]
     );
     let _config = grokhub_agent::perm::ConfigGuard::set(&d);
