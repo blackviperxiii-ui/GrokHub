@@ -811,6 +811,7 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         },
         n_cpu_moe: match (args.n_cpu_moe, t.n_cpu_moe) {
             (Some(a), Some(b)) => Some(a.max(b)),
+            (None, Some(b)) if args.ngl >= t.ngl => Some(b),
             (a, _) => a,
         },
         ..args

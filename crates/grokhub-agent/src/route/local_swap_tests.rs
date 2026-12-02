@@ -1761,3 +1761,85 @@ fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
     };
     assert_eq!(plan(turn4), Plan::Keep);
 }
+
+#[test]
+fn overlapping_guards_use_refcounts_and_coding_only_filters_chat_and_vision() {
+    let latch = RefLatch::new();
+    assert!(!latch.get());
+    latch.arm();
+    latch.arm();
+    assert!(latch.get());
+    latch.release();
+    assert!(latch.get(), "first release must leave outer hold active");
+    latch.release();
+    assert!(!latch.get(), "second release clears latch");
+    latch.release();
+    assert!(!latch.get(), "releasing at zero must not underflow");
+
+    let coding = local_setup::local_models()
+        .iter()
+        .find(|m| local_setup::use_case(m.id) == local_setup::UseCase::Coding)
+        .expect("catalog has a coding model");
+    let non_coding_fast = m(SMALL);
+    assert_ne!(
+        local_setup::use_case(non_coding_fast.id),
+        local_setup::UseCase::Coding
+    );
+    let home_model = m(BIG);
+    let on_disk = vec![
+        (home_model, file(BIG)),
+        (coding, PathBuf::from("/models").join(coding.file)),
+        (non_coding_fast, file(SMALL)),
+    ];
+    let home = file(BIG);
+    let mut ask = now(&home, &on_disk);
+    ask.scale.room = Some(free_room());
+    ask.chat = Some((SpeedQuality::Speed, Source::Words));
+
+    let got_unrestricted = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        false,
+    );
+    assert_ne!(
+        got_unrestricted.as_ref().map(|(p, _)| p.clone()),
+        Some(file(BIG))
+    );
+    let got_coding_only = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        true,
+    );
+    assert_ne!(
+        got_coding_only.as_ref().map(|(p, _)| p.clone()),
+        Some(file(SMALL)),
+        "coding_only must exclude non-coding speed stand-ins"
+    );
+
+    let tight = Now {
+        scale: Scale {
+            room: Some(Room {
+                free_vram_mb: Some(m(MID).run_mb + 2_000),
+                free_ram_mb: 16_000,
+                cpu_busy_pct: Some(5),
+                on_battery: false,
+                unified: false,
+            }),
+            ..Scale::default()
+        },
+        ..now(&home, &on_disk)
+    };
+    let seeing = [MID, SMALL];
+    assert!(vision_plan_with(&tight, &seeing, false).is_some());
+    assert_eq!(
+        vision_plan_with(&tight, &seeing, true),
+        None,
+        "coding_only must reject non-coding vision fallbacks"
+    );
+}

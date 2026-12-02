@@ -1646,3 +1646,32 @@ fn is_coding_model_matches_catalog_coding_models() {
         "Qwen3.5-9B-Ultra-Uncensored-Heretic-Q4_K_M.gguf"
     )));
 }
+
+#[test]
+fn apply_tuned_preserves_n_cpu_moe_when_ngl_is_at_least_tuned() {
+    let mut args = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    args.n_cpu_moe = None;
+    let tuned = Tuned {
+        ngl: args.ngl,
+        n_cpu_moe: Some(12),
+        ctx: args.ctx,
+        kv: args.kv,
+        cpu_only: false,
+        clean: 0,
+    };
+    let out = apply_tuned(args.clone(), &tuned);
+    assert_eq!(out.n_cpu_moe, Some(12));
+
+    let fewer_layers = Tuned {
+        ngl: args.ngl + 4,
+        ..tuned
+    };
+    assert_eq!(apply_tuned(args, &fewer_layers).n_cpu_moe, None);
+}

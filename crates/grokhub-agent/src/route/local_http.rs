@@ -1018,6 +1018,9 @@ fn parse_json_object(text: &str) -> Option<Value> {
     }
     let start = t.find('{')?;
     let end = t.rfind('}')?;
+    if start > end {
+        return None;
+    }
     serde_json::from_str(&t[start..=end]).ok()
 }
 
@@ -1993,5 +1996,15 @@ mod tests {
             .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
             .count();
         assert_eq!(posts, 2);
+    }
+
+    #[test]
+    fn parse_json_object_handles_reversed_braces() {
+        assert!(parse_json_object("} {").is_none());
+        assert!(parse_json_object("}} trailing {").is_none());
+        assert_eq!(
+            parse_json_object("prefix {\"ok\": true} suffix"),
+            Some(json!({"ok": true}))
+        );
     }
 }
