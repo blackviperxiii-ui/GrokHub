@@ -298,7 +298,13 @@ pub fn dispatch_for_job(
                 None => ToolOutput::err(*grokhub_core::desktop_mcp::OFF_MSG),
             }
         }
-        other => ToolOutput::err(gate::readonly_refusal(other)),
+        other => {
+            #[cfg(test)]
+            if let Some(body) = written_stub_result(other) {
+                return ToolOutput::ok(body);
+            }
+            ToolOutput::err(gate::readonly_refusal(other))
+        }
     }
 }
 
@@ -710,6 +716,102 @@ pub fn u32_field(v: &Value, key: &str) -> Option<u32> {
     v.get(key)
         .and_then(|x| x.as_u64())
         .map(|n| n.min(u64::from(u32::MAX)) as u32)
+}
+
+/// Test stand-in for a tool the turn offers but the catalog does not ship
+/// (`notion_query` in the Qwen XML loop tests). One install per test.
+#[cfg(test)]
+mod written_stub {
+    use std::cell::RefCell;
+
+    use serde_json::{json, Value};
+
+    struct Stub {
+        name: String,
+        result: String,
+    }
+
+    thread_local! {
+        static STUBS: RefCell<Vec<Stub>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STUBS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    pub(crate) fn install(rows: &[(&str, &str)]) -> Guard {
+        STUBS.with(|slot| {
+            *slot.borrow_mut() = rows
+                .iter()
+                .map(|(name, result)| Stub {
+                    name: (*name).to_string(),
+                    result: (*result).to_string(),
+                })
+                .collect();
+        });
+        Guard
+    }
+
+    pub(crate) fn known(name: &str) -> bool {
+        STUBS.with(|slot| slot.borrow().iter().any(|stub| stub.name == name))
+    }
+
+    pub(crate) fn result(name: &str) -> Option<String> {
+        STUBS.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|stub| stub.name == name)
+                .map(|stub| stub.result.clone())
+        })
+    }
+
+    pub(crate) fn schemas() -> Vec<Value> {
+        STUBS.with(|slot| {
+            slot.borrow()
+                .iter()
+                .map(|stub| {
+                    json!({
+                        "type": "function",
+                        "name": stub.name,
+                        "description": "Test stand-in for a written tool call.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "path": {"type": "string"},
+                                "target_file": {"type": "string"}
+                            },
+                            "additionalProperties": true
+                        }
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_written_stub(rows: &[(&str, &str)]) -> written_stub::Guard {
+    written_stub::install(rows)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_known(name: &str) -> bool {
+    written_stub::known(name)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_result(name: &str) -> Option<String> {
+    written_stub::result(name)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_schemas() -> Vec<serde_json::Value> {
+    written_stub::schemas()
 }
 
 #[cfg(test)]
