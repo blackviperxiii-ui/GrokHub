@@ -191,14 +191,15 @@ impl HttpConn {
                     } else {
                         params
                     };
-                    self.roundtrip(method, params, timeout)
+                    self.roundtrip_until(method, params, timeout, stop)
                 },
             );
         }
-        let result = self.roundtrip(
+        let result = self.roundtrip_until(
             "tools/call",
             rpc::with_key(json!({"name": name, "arguments": args}), key),
             timeout,
+            stop,
         )?;
         if result.get("resultType").and_then(Value::as_str) == Some("task") {
             return Err(format!(
@@ -269,7 +270,7 @@ impl HttpConn {
                 Body::Stream(reader) => {
                     let (tx, rx) = mpsc::channel();
                     let _reader = thread_reader(reader, tx, self.stop.clone());
-                    Some(self.wait_rx(id, &rx, timeout)?)
+                    Some(self.wait_loop(id, Some(&rx), timeout, &|| false)?)
                 }
             },
             Err(PostErr::Status(code, body))
@@ -297,6 +298,19 @@ impl HttpConn {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.roundtrip_until(method, params, timeout, &|| false)
+    }
+
+    fn roundtrip_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        if stop() {
+            return Err(format!("MCP server `{}` stopped", self.server));
+        }
         self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
         let params = match (self.stateless, self.protocol) {
@@ -314,105 +328,81 @@ impl HttpConn {
             }
             Body::Empty => {
                 if self.legacy {
-                    self.wait_legacy(id, timeout)?
+                    self.wait_loop(id, None, timeout, stop)?
                 } else {
                     return Err(format!("MCP server `{}` stopped", self.server));
                 }
             }
             Body::Stream(reader) => {
                 let (tx, rx) = mpsc::channel();
-                let stop = self.stop.clone();
-                let _reader = thread_reader(reader, tx, stop);
-                self.wait_rx(id, &rx, timeout)?
+                let _reader = thread_reader(reader, tx, self.stop.clone());
+                self.wait_loop(id, Some(&rx), timeout, stop)?
             }
         };
         take_result(&msg)
     }
 
-    /// The reply message for `id` from the legacy SSE stream.
-    fn wait_legacy(&mut self, id: u64, timeout: Duration) -> Result<Value, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(format!("MCP server `{}` timed out", self.server));
+    fn handle_sse_msg(
+        &mut self,
+        id: u64,
+        left: Duration,
+        msg: Result<IoMsg, RecvTimeoutError>,
+    ) -> Option<Result<Value, String>> {
+        match msg {
+            Ok(IoMsg::Msg(msg)) => {
+                if rpc::id_matches(&msg, id) {
+                    return Some(Ok(msg));
+                }
+                if let Some(reply) = super::elicit::answer_elicitation(&self.server, &msg) {
+                    let _ = self.exchange(&reply, left);
+                } else if msg.get("method").is_some() && msg.get("id").is_some() {
+                    let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let _ = self.exchange(
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "error": {"code": -32601, "message": "method not supported"}
+                        }),
+                        left,
+                    );
+                }
+                None
             }
-            let msg = {
-                let rx = self
-                    .legacy_rx
-                    .as_ref()
-                    .ok_or_else(|| format!("MCP server `{}` stopped", self.server))?;
-                rx.recv_timeout(left.min(Duration::from_millis(200)))
-            };
-            match msg {
-                Ok(IoMsg::Msg(msg)) => {
-                    if rpc::id_matches(&msg, id) {
-                        return Ok(msg);
-                    }
-                    if let Some(reply) = super::elicit::answer_elicitation(&self.server, &msg) {
-                        let _ = self.exchange(&reply, left);
-                    } else if msg.get("method").is_some() && msg.get("id").is_some() {
-                        let rid = msg.get("id").cloned().unwrap_or(Value::Null);
-                        let _ = self.exchange(
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": rid,
-                                "error": {"code": -32601, "message": "method not supported"}
-                            }),
-                            left,
-                        );
-                    }
-                }
-                Ok(IoMsg::Endpoint(_)) => continue,
-                Ok(IoMsg::Eof(err)) => return Err(stopped(&self.server, &err)),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(format!("MCP server `{}` stopped", self.server));
-                }
+            Ok(IoMsg::Endpoint(_)) => None,
+            Ok(IoMsg::Eof(err)) => Some(Err(stopped(&self.server, &err))),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                Some(Err(format!("MCP server `{}` stopped", self.server)))
             }
         }
     }
 
-    /// The reply message for `id` from one POST's SSE stream.
-    fn wait_rx(
+    fn wait_loop(
         &mut self,
         id: u64,
-        rx: &Receiver<IoMsg>,
+        rx: Option<&Receiver<IoMsg>>,
         timeout: Duration,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         loop {
+            if stop() {
+                return Err(format!("MCP server `{}` stopped", self.server));
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("MCP server `{}` timed out", self.server));
             }
-            match rx.recv_timeout(left.min(Duration::from_millis(200))) {
-                Ok(IoMsg::Msg(msg)) => {
-                    if rpc::id_matches(&msg, id) {
-                        return Ok(msg);
-                    }
-                    if let Some(reply) = super::elicit::answer_elicitation(&self.server, &msg) {
-                        let _ = self.exchange(&reply, left);
-                    } else if msg.get("method").is_some() && msg.get("id").is_some() {
-                        let rid = msg.get("id").cloned().unwrap_or(Value::Null);
-                        let _ = self.exchange(
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": rid,
-                                "error": {"code": -32601, "message": "method not supported"}
-                            }),
-                            left,
-                        );
-                    }
-                }
-                Ok(IoMsg::Endpoint(_)) => continue,
-                Ok(IoMsg::Eof(err)) => {
-                    return Err(stopped(&self.server, &err));
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(format!("MCP server `{}` stopped", self.server));
-                }
+            let msg = match rx {
+                Some(rx) => rx.recv_timeout(left.min(Duration::from_millis(200))),
+                None => self
+                    .legacy_rx
+                    .as_ref()
+                    .ok_or_else(|| format!("MCP server `{}` stopped", self.server))?
+                    .recv_timeout(left.min(Duration::from_millis(200))),
+            };
+            if let Some(done) = self.handle_sse_msg(id, left, msg) {
+                return done;
             }
         }
     }
@@ -601,6 +591,28 @@ fn open_get(
     }
 }
 
+const HTTP_ERROR_CAP: usize = 64 * 1024;
+
+fn read_response_capped(resp: http::Response, cap: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    resp.into_reader()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if buf.len() > cap {
+        return Err("message too large".into());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_response_prefix(resp: http::Response, cap: usize) -> String {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX);
+    let _ = resp.into_reader().take(limit).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn post_value(
     agent: &http::Agent,
     url: &str,
@@ -619,7 +631,7 @@ fn post_value(
     let resp = match req.send_string(&text) {
         Ok(resp) if resp.status() >= 400 => {
             let code = resp.status();
-            let body = resp.into_string().unwrap_or_default();
+            let body = read_response_prefix(resp, HTTP_ERROR_CAP);
             return Err(PostErr::Status(code, body.trim().to_string()));
         }
         Ok(resp) => resp,
@@ -633,7 +645,7 @@ fn post_value(
             body: Body::Stream(resp.into_reader()),
         });
     }
-    let text = resp.into_string().unwrap_or_default();
+    let text = read_response_capped(resp, MESSAGE_CAP).map_err(PostErr::Transport)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(Posted {
@@ -675,7 +687,7 @@ pub(super) fn is_unauthorized(err: &str) -> bool {
 /// A 4xx/5xx answer (sent with `any_status`) as `HTTP {code}[: body]`.
 fn http_err(resp: http::Response) -> String {
     let code = resp.status();
-    let body = resp.into_string().unwrap_or_default();
+    let body = read_response_prefix(resp, HTTP_ERROR_CAP);
     let body = body.trim();
     if body.is_empty() {
         format!("HTTP {code}")
@@ -1744,6 +1756,51 @@ pub(crate) mod tests {
             let methods: Vec<String> = seen(server).into_iter().map(|(m, _)| m).collect();
             assert_eq!(methods, vec!["server/discover"]);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversize_json_response_fails_instead_of_unbounded_read() {
+        let dir = hx::test_dir("mcp-oversize-json");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = read_req(&sock);
+                let len = super::super::stdio::MESSAGE_CAP + 128;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(hdr.as_bytes());
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut sent = 0;
+                while sent < len {
+                    let n = (len - sent).min(chunk.len());
+                    if sock.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+        });
+        let a = agent(Duration::from_secs(5));
+        let url = format!("http://mcp.example.test:{port}/mcp");
+        let res = post_value(
+            &a,
+            &url,
+            &BTreeMap::new(),
+            &[],
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}),
+            Duration::from_secs(5),
+        );
+        let _ = server.join();
+        let msg = match res {
+            Ok(_) => panic!("expected oversize error"),
+            Err(PostErr::Transport(m)) => m,
+            Err(PostErr::Status(code, b)) => panic!("unexpected status {code}: {b}"),
+        };
+        assert_eq!(msg, "message too large");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
