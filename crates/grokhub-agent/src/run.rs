@@ -1563,8 +1563,10 @@ fn run_turn(
         if !turn.text.is_empty() {
             // Strip Hermes `<think>` (and THINKING:) so stored assistant text
             // never paints raw tags; the panel already got them as Thoughts.
-            let text = grokhub_core::strip_thinking(&grokhub_core::tool_tags::strip_tool_tags(
-                &grokhub_core::strip_turn_labels(&turn.text),
+            let text = grokhub_core::collapse_exact_repeat(&grokhub_core::strip_known_prompt_echo(
+                &grokhub_core::strip_thinking(&grokhub_core::tool_tags::strip_tool_tags(
+                    &grokhub_core::strip_turn_labels(&turn.text),
+                )),
             ));
             if !text.is_empty() {
                 history.push(InputItem::Message {

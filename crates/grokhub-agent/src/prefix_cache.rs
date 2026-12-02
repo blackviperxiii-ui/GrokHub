@@ -144,8 +144,7 @@ impl TurnVolatile {
 }
 
 /// Lead line of a turn whose notes replace the last turn's.
-pub const SUPERSEDES_NOTE: &str =
-    "Notes from earlier turns are old. Follow only these, for this message.";
+pub const SUPERSEDES_NOTE: &str = "Notes below replace only the matching earlier notes. Keep the same voice and everything said earlier.";
 
 /// This turn's talk style or playbook is not in the newest stored user turn's
 /// notes, so the two would steer differently.
@@ -311,6 +310,10 @@ mod tests {
         let hangout = turn("hangout playbook").superseding(&history);
         assert!(hangout.supersedes);
         assert!(hangout.format().starts_with(SUPERSEDES_NOTE));
+        assert!(hangout
+            .format()
+            .contains("Keep the same voice and everything said earlier."));
+        assert!(!hangout.format().contains("Follow only these"));
         let before: Vec<_> = history.clone();
         push_user_turn(&mut history, &hangout, "yeah", None);
         // Append-only: earlier turns go out byte for byte.

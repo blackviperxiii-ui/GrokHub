@@ -870,6 +870,33 @@ describe("Chat", () => {
     finish();
   });
 
+  it("show thinking off draws no Thought card, and on draws that one line", async () => {
+    const line = "I should follow the chip format and the Sarcastic Sidekick rules.";
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const finishOff = holdTurn();
+    const off = render(<Chat onOpenSettings={() => {}} />);
+    const offId = await startTurn("hey, what's up");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(offId, { kind: "thought", text: line });
+    emit(offId, { kind: "text", text: "Rough week, sorry you're sick." });
+    expect(screen.queryAllByText("Thought process")).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.getByText("Rough week, sorry you're sick.")).toBeInTheDocument();
+    finishOff();
+    off.unmount();
+
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: true });
+    const finishOn = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const onId = await startTurn("hey, what's up");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(onId, { kind: "thought", text: line });
+    expect(screen.getAllByText("Thought process")).toHaveLength(1);
+    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    finishOn();
+  });
+
   it("find searches thoughts, and folding them keeps the match the person is on", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -2070,6 +2097,25 @@ describe("Chat", () => {
 });
 
 describe("applyEvent", () => {
+  it("a reply emitted twice in one turn is one bubble, and two turns stay two", () => {
+    let once: Item[] = [{ kind: "user", text: "hey" }];
+    once = applyEvent(once, { kind: "text", text: "Hey there." });
+    once = applyEvent(once, { kind: "text", text: "Hey there." });
+    expect(once.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: "Hey there.", streaming: true },
+    ]);
+    let two: Item[] = [
+      { kind: "user", text: "hey, what's up" },
+      { kind: "assistant", text: "Hey there.", streaming: false },
+      { kind: "user", text: "been sick since friday" },
+    ];
+    two = applyEvent(two, { kind: "text", text: "Rough week, sorry you're sick." });
+    expect(two.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Hey there.",
+      "Rough week, sorry you're sick.",
+    ]);
+  });
+
   it("puts the model line right under the reply it names, above the turn's cards", () => {
     let items: Item[] = [{ kind: "user", text: "be quick: what's DNS?" }];
     items = applyEvent(items, { kind: "text", text: "It maps names to addresses." });

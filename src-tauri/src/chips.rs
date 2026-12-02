@@ -213,9 +213,18 @@ pub fn chat_pairs(info: &grokhub_agent::SessionInfo) -> Vec<(String, String)> {
 /// The reply's chips, from its chips block, or the local reading of the turn
 /// when the block is off or gave none.
 pub fn reply_chips(said: &str, reply: &str, block: &str, failed: bool) -> Vec<QuickChip> {
+    // Small talk, feelings and hanging out never grow a chip, including one
+    // the model wrote and the local fallback.
+    if grokhub_agent::route::intent::small_talk_turn(said) {
+        return Vec::new();
+    }
     let chips = grokhub_core::parse_chip_trailer(block);
     if !chips.is_empty() {
         return chips;
+    }
+    // An empty `<chips></chips>` means "nothing", not "invent some".
+    if grokhub_core::chip_block_empty(block) {
+        return Vec::new();
     }
     grokhub_core::chips::reply_suggestions(said, reply, failed)
 }
@@ -960,12 +969,32 @@ mod tests {
         assert!(chips[0]
             .id
             .starts_with(grokhub_core::chip_trailer::REPLY_CHIP_PREFIX));
-        // No block: the same local reading the shell used before.
-        let local = reply_chips("hi", "Hello!", "", false);
+        // No block, and not small talk: the same local reading the shell used before.
+        let local = reply_chips("how do I do this", "First... Second...", "", false);
         assert_eq!(
             local,
-            grokhub_core::chips::reply_suggestions("hi", "Hello!", false)
+            grokhub_core::chips::reply_suggestions("how do I do this", "First... Second...", false)
         );
+    }
+
+    #[test]
+    fn an_empty_block_and_a_sick_day_offer_no_chips() {
+        let (shown, block) = grokhub_core::split_chip_trailer("Same here.\n<chips>\n</chips>");
+        assert_eq!(shown, "Same here.");
+        assert!(reply_chips("how do I do this", &shown, &block, false).is_empty());
+        let feeling = "ask|I hope you are feeling better soon|feeling better";
+        let chips = reply_chips(
+            "been sick since friday",
+            "Rough week, sorry you're sick.",
+            feeling,
+            false,
+        );
+        assert!(chips.iter().all(|chip| chip.label != "feeling better"));
+        assert!(chips.is_empty());
+        let hey = reply_chips("hey, what's up", "Not much.", feeling, false);
+        assert!(hey.iter().all(|chip| chip.label != "feeling better"));
+        assert!(hey.is_empty());
+        assert!(reply_chips("been sick since friday", "Rough week.", "", true).is_empty());
     }
 
     /// A tap on a reply chip sends its message as the person's own words, and
