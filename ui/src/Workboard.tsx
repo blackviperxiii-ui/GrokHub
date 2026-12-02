@@ -32,11 +32,12 @@ import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
 import { PageShell } from "./LayoutPrimitives";
 import { Menu, MenuItem } from "./Menu";
-import { PageHead } from "./ui";
+import { PageHead, StatusLine, useNote } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
+import "./Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -125,7 +126,7 @@ export function Workboard({
   const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok: noteOk, fail: noteFail, clear: noteClear } = useNote();
   const [busy, setBusy] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState("");
@@ -147,9 +148,9 @@ export function Workboard({
         setPage(next);
         setNow(Date.now());
       },
-      (err) => setNote(String(err)),
+      noteFail,
     );
-  }, []);
+  }, [noteFail]);
 
   useEffect(() => {
     if (page) onCards?.(cardsByChat(page));
@@ -200,10 +201,11 @@ export function Workboard({
     setBusy(true);
     try {
       setPage(await work());
-      setNote(done ?? null);
+      if (done) noteOk(done);
+      else noteClear();
       return true;
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       // The cabin may have changed it; show what the file holds now.
       await getWorkboard().then(setPage, () => {});
       return false;
@@ -237,10 +239,10 @@ export function Workboard({
     try {
       const started = await start();
       setPage(started.page);
-      setNote(null);
+      noteClear();
       onWork(started.prompt);
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       await getWorkboard().then(setPage, () => {});
     } finally {
       setBusy(false);
@@ -255,13 +257,13 @@ export function Workboard({
       const started = await workboardResume(card.id, ownChat(card) ?? newConversationId());
       setPage(started.page);
       if (started.background) {
-        setNote("Resumed in the background from where it left off.");
+        noteOk("Resumed in the background from where it left off.");
         return;
       }
-      setNote(null);
+      noteClear();
       onResume?.({ conversationId: started.conversationId, prompt: started.prompt });
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       // A card that is gone leaves the page: show what the file holds now.
       await getWorkboard().then(setPage, () => {});
     } finally {
@@ -294,26 +296,30 @@ export function Workboard({
 
   return (
     <PageShell className="workboard" aria-label="Workboard">
-      <PageHead title="Workboard" />
-      <div className="workboard-kinds" role="tablist" aria-label="Board kind">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "cards"}
-          className={kind === "cards" ? "active" : undefined}
-          onClick={() => setKind("cards")}
-        >
-          Cards
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "sessions"}
-          className={kind === "sessions" ? "active" : undefined}
-          onClick={() => setKind("sessions")}
-        >
-          Sessions
-        </button>
+      <div className="wb-topbar">
+        <PageHead title="Workboard">
+          Track tasks, active runs, and verified workflows across lanes.
+        </PageHead>
+        <div className="workboard-kinds" role="tablist" aria-label="Board kind">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "cards"}
+            className={kind === "cards" ? "active" : undefined}
+            onClick={() => setKind("cards")}
+          >
+            Cards
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "sessions"}
+            className={kind === "sessions" ? "active" : undefined}
+            onClick={() => setKind("sessions")}
+          >
+            Sessions
+          </button>
+        </div>
       </div>
       {kind === "sessions" ? (
         <SessionsBoard
@@ -323,33 +329,48 @@ export function Workboard({
         />
       ) : (
         <>
-      <form className="workboard-add" onSubmit={(e) => void add(e)}>
-        <input
-          aria-label="Card title"
-          placeholder="Card title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        <input
-          aria-label="Card detail"
-          placeholder="Detail (optional)"
-          value={detail}
-          onChange={(e) => setDetail(e.target.value)}
-        />
-        <WorkflowPicker value={pick} onChange={setPick} />
-        <button type="submit" disabled={busy || !title.trim()}>
-          Add card
-        </button>
-      </form>
-      <p className="card-status">{BOARD_HELP}</p>
-      {note && (
-        <p className="status" role="status">
-          {note}
-        </p>
+      <div className="wb-composer">
+        <form className="workboard-add" onSubmit={(e) => void add(e)}>
+          <input
+            aria-label="Card title"
+            placeholder="Card title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+          <input
+            aria-label="Card detail"
+            placeholder="Detail (optional)"
+            value={detail}
+            onChange={(e) => setDetail(e.target.value)}
+          />
+          <WorkflowPicker value={pick} onChange={setPick} />
+          <button type="submit" className="wb-primary-btn" disabled={busy || !title.trim()}>
+            Add card
+          </button>
+        </form>
+        <div className="wb-help-row">
+          <p className="wb-help-text">{BOARD_HELP}</p>
+        </div>
+      </div>
+      <StatusLine note={note} />
+      {page?.queueNote && <p className="wb-queue-note">{page.queueNote}</p>}
+      {page === null && !note && (
+        <div className="wb-skel-grid" aria-busy="true">
+          <span className="sr-only">Loading the workboard…</span>
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="wb-skel-card" aria-hidden="true">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </div>
       )}
-      {page?.queueNote && <p className="card-status">{page.queueNote}</p>}
-      {page === null && !note && <p className="empty">Loading the workboard…</p>}
-      {page && total === 0 && <p className="empty">{BOARD_EMPTY}</p>}
+      {page && total === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">{BOARD_EMPTY}</p>
+        </div>
+      )}
       {page && total > 0 && (
         <div className="board-columns">
           {page.columns
@@ -366,13 +387,18 @@ export function Workboard({
                 }}
                 onDrop={(e) => drop(e, col.lane)}
               >
-                <h2>
-                  {col.label}
-                  {col.lane === "followUp" &&
-                    col.cards.some((c) => c.fresh) &&
-                    ` · ${col.cards.filter((c) => c.fresh).length} new`}
-                </h2>
-                {col.cards.length === 0 && <p className="card-status">—</p>}
+                <div className="wb-col-head">
+                  <h2>
+                    {col.label}
+                    {col.lane === "followUp" &&
+                      col.cards.some((c) => c.fresh) &&
+                      ` · ${col.cards.filter((c) => c.fresh).length} new`}
+                  </h2>
+                  <span className="wb-col-count" aria-hidden="true">
+                    {col.cards.length}
+                  </span>
+                </div>
+                {col.cards.length === 0 && <p className="wb-lane-empty">No cards</p>}
                 <ul className="rows">
                   {col.cards.map((card, at) => (
                     <BoardCardRow
@@ -406,7 +432,7 @@ export function Workboard({
                       }
                       onNow={() => setNow(Date.now())}
                       onPage={setPage}
-                      onError={(err) => setNote(String(err))}
+                      onError={noteFail}
                     />
                   ))}
                 </ul>
@@ -416,25 +442,29 @@ export function Workboard({
       )}
       {page && page.archived.length > 0 && (
         <div className="board-archived">
-          <button
-            type="button"
-            className="quiet"
-            aria-pressed={showArchived}
-            onClick={() => {
-              setShowArchived((v) => !v);
-              setBulk(null);
-            }}
-          >
-            Archived ({page.archived.length})
-          </button>
-          {showArchived && (
-            <>
+          <div className="wb-archived-bar">
+            <button
+              type="button"
+              className="quiet"
+              aria-pressed={showArchived}
+              onClick={() => {
+                setShowArchived((v) => !v);
+                setBulk(null);
+              }}
+            >
+              Archived ({page.archived.length})
+            </button>
+            {showArchived && (
               <input
                 aria-label="Find an archived card"
                 placeholder="Find an archived card"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
+            )}
+          </div>
+          {showArchived && (
+            <>
               <BulkDelete
                 cards={page.archived}
                 now={now}
@@ -478,7 +508,7 @@ function DeleteButton({ card, busy, onAct }: { card: BoardCard; busy: boolean; o
   const [asking, setAsking] = useState(false);
   if (!asking) {
     return (
-      <button type="button" className="quiet" disabled={busy} onClick={() => setAsking(true)}>
+      <button type="button" className="quiet wb-delete-btn" disabled={busy} onClick={() => setAsking(true)}>
         Delete
       </button>
     );
@@ -594,6 +624,7 @@ function MoveMenu({
       <button
         ref={button}
         type="button"
+        className="quiet"
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={busy}
@@ -1054,7 +1085,7 @@ function BoardCardRow({
       {editing === null && notes === null && (
         <div className="card-buttons">
           {lane !== "done" && (
-            <button type="button" disabled={busy} onClick={onWork}>
+            <button type="button" className="wb-card-primary" disabled={busy} onClick={onWork}>
               Work
             </button>
           )}

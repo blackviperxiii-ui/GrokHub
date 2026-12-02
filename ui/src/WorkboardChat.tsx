@@ -160,11 +160,11 @@ export function CardChat({
         />
         <div className="card-buttons">
           {running ? (
-            <button type="button" disabled={!chat} onClick={() => chat && void cancelChat(chat)}>
+            <button type="button" className="danger" disabled={!chat} onClick={() => chat && void cancelChat(chat)}>
               Stop
             </button>
           ) : (
-            <button type="submit" className="cta" disabled={Boolean(chat) && !draft.trim()}>
+            <button type="submit" className="cta wb-primary-btn" disabled={Boolean(chat) && !draft.trim()}>
               {chat ? "Send" : "Work on it"}
             </button>
           )}

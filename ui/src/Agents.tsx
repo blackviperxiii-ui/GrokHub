@@ -30,6 +30,7 @@ import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
 import { inShell } from "./transport";
 import { PageHead, useModalFocus } from "./ui";
+import "./Workboard.css";
 
 /** How often the page reads the queue again while it is on screen. */
 export const POLL_MS = 2000;
@@ -916,34 +917,65 @@ export function Agents({
       data-layout-shell="true"
       aria-label={onOpenChat ? "Agents" : "Helpers"}
     >
-      {onOpenChat && <PageHead title="Agents">Background jobs and to-dos for the open chat.</PageHead>}
-      <div className="card-buttons">
-        {onOpenChat && (
-          <button type="button" disabled={!conversationId} onClick={onOpenChat}>
-            Open chat
-          </button>
-        )}
-        {running > 0 && (
-          <button
-            type="button"
-            className="danger"
-            disabled={busy !== null}
-            onClick={() => void stop()}
-          >
-            {busy === "*" ? "Stopping…" : "Stop all"}
-          </button>
-        )}
-      </div>
+      {onOpenChat ? (
+        <div className="agents-head">
+          <PageHead title="Agents">Background jobs and to-dos for the open chat.</PageHead>
+          <div className="agents-toolbar">
+            <button type="button" className="wb-primary-btn" disabled={!conversationId} onClick={onOpenChat}>
+              Open chat
+            </button>
+            {running > 0 && (
+              <button
+                type="button"
+                className="danger"
+                disabled={busy !== null}
+                onClick={() => void stop()}
+              >
+                {busy === "*" ? "Stopping…" : "Stop all"}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        running > 0 && (
+          <div className="card-buttons">
+            <button
+              type="button"
+              className="danger"
+              disabled={busy !== null}
+              onClick={() => void stop()}
+            >
+              {busy === "*" ? "Stopping…" : "Stop all"}
+            </button>
+          </div>
+        )
+      )}
       {!onOpenChat && <p className="note">{TASKS_NOTE}</p>}
       {note && (
-        <p className="status" role="status">
+        <p className="status status--error" role="status">
           {note}
         </p>
       )}
-      {!conversationId && <p className="empty">{AGENTS_NO_CHAT}</p>}
-      {conversationId && queue === null && !note && <p className="empty">Loading jobs…</p>}
+      {!conversationId && (
+        <div className="wb-empty-state">
+          <p className="empty">{AGENTS_NO_CHAT}</p>
+        </div>
+      )}
+      {conversationId && queue === null && !note && (
+        <div className="wb-skel-grid" aria-busy="true">
+          <span className="sr-only">Loading jobs…</span>
+          {[0, 1].map((i) => (
+            <div key={i} className="wb-skel-card" aria-hidden="true">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </div>
+      )}
       {queue && tasks.length === 0 && todos.length === 0 && jobs.length === 0 && waiting.length === 0 && !queue.workError && !said && !reviewShown && (
-        <p className="empty">{onOpenChat ? AGENTS_EMPTY : TASKS_EMPTY}</p>
+        <div className="wb-empty-state">
+          <p className="empty">{onOpenChat ? AGENTS_EMPTY : TASKS_EMPTY}</p>
+        </div>
       )}
       {jobs.length > 0 && (
         <>

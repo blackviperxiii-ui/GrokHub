@@ -5,6 +5,8 @@ import {
   type PulseSourcesView,
 } from "./api";
 import { Toggle } from "./Toggle";
+import { StatusLine, useNote } from "./ui";
+import "./Workboard.css";
 
 const DROP_SOURCES = [
   { key: "hackerNews", label: "Hacker News" },
@@ -21,21 +23,21 @@ export const SOURCES_NOTE =
 /** Settings → Pulse: the digest and offer sources, cabin defaults. */
 export function PulseSources() {
   const [view, setView] = useState<PulseSourcesView | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getPulseSources().then(setView, (err) => setNote(String(err)));
-  }, []);
+    getPulseSources().then(setView, fail);
+  }, [fail]);
 
   async function save(next: PulseSourcesView) {
     setView(next);
     setBusy(true);
     try {
       setView(await savePulseSources(next));
-      setNote(null);
+      clear();
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -43,16 +45,28 @@ export function PulseSources() {
 
   if (!view) {
     return (
-      <div className="interests" role="group" aria-label="Pulse sources">
-        <h2>Sources</h2>
-        {note ? <p className="note">{note}</p> : <p className="note">Loading…</p>}
+      <div className="interests pulse-sources" role="group" aria-label="Pulse sources">
+        <div className="wb-section-head">
+          <h2>Sources</h2>
+        </div>
+        {note ? (
+          <StatusLine note={note} />
+        ) : (
+          <div className="wb-skel-card" aria-busy="true">
+            <span className="sr-only">Loading…</span>
+            <div className="wb-skel wb-skel--title" />
+            <div className="wb-skel" />
+          </div>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="interests" role="group" aria-label="Pulse sources">
-      <h2>Sources</h2>
+    <div className="interests pulse-sources" role="group" aria-label="Pulse sources">
+      <div className="wb-section-head">
+        <h2>Sources</h2>
+      </div>
       <p className="note">{SOURCES_NOTE}</p>
       <ul className="labs-list" aria-label="Source switches">
         <li aria-label="Daily drop">
@@ -67,7 +81,7 @@ export function PulseSources() {
           </Toggle>
         </li>
         {DROP_SOURCES.map(({ key, label }) => (
-          <li key={key} aria-label={`Daily drop ${label}`}>
+          <li key={key} className="pulse-source-sub" aria-label={`Daily drop ${label}`}>
             <Toggle
               checked={view.dailyDrop[key]}
               disabled={busy || !view.dailyDrop.enabled}
@@ -128,7 +142,7 @@ export function PulseSources() {
           </Toggle>
         </li>
       </ul>
-      {note && <p className="note">{note}</p>}
+      <StatusLine note={note} />
     </div>
   );
 }
