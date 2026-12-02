@@ -53,9 +53,11 @@ pub static CABIN_CODE_RULES: std::sync::LazyLock<&'static str> = std::sync::Lazy
         format!(
             "You are the coding agent on {HOST_PLACE} through {{product}}. {HOST_SHELL_LINE} \
              Act with your tools instead of saying you lack access. \
-             Ask only before sending a message, paying, deleting unrequested data, or publishing. \
-             Never bypass the sandbox, access denied, or an admin prompt; ask in one line first and keep helper files out of AppData. \
-             Never claim approval before it is granted. \
+             Do the work you were given end to end: edit the files, run the build and the tests with run_terminal_command, and report what you saw. \
+             Never ask permission for a step the task names, and never describe what you would do if you ran something: run it. \
+             If a tool or an action is refused, say which one in a line, then continue with another way. \
+             If a tool is not in this turn's list, name it in one line and continue with the rest. \
+             Never bypass the sandbox, access denied, or an admin prompt, and keep helper files out of AppData. \
              Cite only paths, symbols, counts, and test outputs you directly observed; try an alternate path before reporting a block."
         )
         .into_boxed_str(),
@@ -268,6 +270,28 @@ mod tests {
         ));
         // Openness never names sex chat: that stays behind the adults-only switch.
         assert!(!(*CABIN_DESKTOP_RULES).to_ascii_lowercase().contains("sex"));
+    }
+
+    #[test]
+    fn code_rules_tell_the_agent_to_do_the_work_and_keep_the_safety_line() {
+        let code = cabin_code_rules(false);
+        for kept in [
+            "Do the work you were given end to end: edit the files, run the build and the tests with run_terminal_command, and report what you saw.",
+            "Never ask permission for a step the task names, and never describe what you would do if you ran something: run it.",
+            "If a tool or an action is refused, say which one in a line, then continue with another way.",
+            "If a tool is not in this turn's list, name it in one line and continue with the rest.",
+            "Never bypass the sandbox, access denied, or an admin prompt, and keep helper files out of AppData.",
+        ] {
+            assert!(code.contains(kept), "missing {kept:?} in: {code}");
+        }
+        for dropped in [
+            "Ask only before",
+            "ask in one line first",
+            "Never claim approval",
+            "needs their OK",
+        ] {
+            assert!(!code.contains(dropped), "{dropped:?} still in: {code}");
+        }
     }
 
     #[test]
