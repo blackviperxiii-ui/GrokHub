@@ -151,7 +151,7 @@ impl Record {
             .map(|s| f64::from(s.n))
             .sum::<f64>()
             .max(1.0);
-        let bar = self.stats(promoted).mean * PROMOTE_MARGIN;
+        let bar = promote_bar(self.stats(promoted).mean);
         open.into_iter()
             .map(|l| {
                 let s = self.stats(&l);
@@ -196,12 +196,16 @@ impl Record {
         }
         let promoted = self.promoted.clone().unwrap_or_default();
         let held = self.stats(&promoted);
-        if held.n == 0 || self.stats(arm).mean > held.mean * PROMOTE_MARGIN {
+        if held.n == 0 || self.stats(arm).mean > promote_bar(held.mean) {
             self.promoted = Some(arm.to_string());
         }
         let promoted = self.promoted.clone().unwrap_or_default();
         self.canary = self.next_canary(cands, &promoted);
     }
+}
+
+fn promote_bar(mean: f64) -> f64 {
+    mean + mean.abs().max(1.0) * (PROMOTE_MARGIN - 1.0)
 }
 
 pub fn load(dir: &Path) -> BTreeMap<String, Record> {

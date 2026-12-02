@@ -283,7 +283,7 @@ fn use_tool_runs_a_read_and_the_intent_list_holds_only_reads() {
 fn no_added_text_asks_to_switch() {
     let added = [
         crate::gate::readonly_refusal("notion__notion-create-pages"),
-        crate::lead::LEAD_PLAN.to_string(),
+        crate::lead::LEAD_NEXT.to_string(),
         include_str!("../prompt_template.md").to_string(),
     ];
     for text in added {

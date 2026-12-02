@@ -235,3 +235,36 @@ fn a_low_priority_child_runs_at_nice_ten() {
     let _ = child.wait();
     assert_eq!(nice, 10);
 }
+
+#[test]
+fn help_text_does_not_cache_missing_binary_as_empty() {
+    let dir = crate::harness::test_dir("flags-nocache");
+    let missing = dir.join("missing-llama.exe");
+    let _ = std::fs::remove_file(&missing);
+    assert!(help_text(&missing).is_empty());
+
+    #[cfg(windows)]
+    let bin = dir.join("fake-llama.cmd");
+    #[cfg(not(windows))]
+    let bin = dir.join("fake-llama.sh");
+    let _ = std::fs::remove_file(&bin);
+    #[cfg(windows)]
+    std::fs::write(&bin, "@echo off\r\nexit /b 1\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(help_text(&bin).is_empty());
+
+    #[cfg(windows)]
+    std::fs::write(&bin, "@echo --parallel\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&bin, "#!/bin/sh\necho --parallel\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(engine_options(&bin).contains("--parallel"));
+}

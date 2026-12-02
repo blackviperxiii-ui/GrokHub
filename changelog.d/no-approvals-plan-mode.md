@@ -1,0 +1,1 @@
+- Agent: the Plan mode is gone. Every chat message reads what it needs and does the work in the same turn, `/plan` is answered like any other message, and a chat saved in Plan mode opens as a normal chat.

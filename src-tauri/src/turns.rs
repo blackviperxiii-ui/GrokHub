@@ -1,6 +1,6 @@
-//! The app reads what each message is for, so there is no Chat / Plan / btw
-//! choice to make. Nothing running: a big multi-step job plans first and
-//! anything else is answered. A reply running: a side question gets its own
+//! The app reads what each message is for, so there is no Chat / btw choice
+//! to make. Nothing running: every message is answered and its work starts
+//! at once; nothing plans first and waits. A reply running: a side question gets its own
 //! read-only answer beside the work, a correction steers the work, "stop"
 //! stops it, and a new job waits its turn (the page does those last three).
 

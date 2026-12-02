@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_lead_turn_starts_helpers_on_a_small_message() {
-        use crate::lead::{set_lead_session, LeadPhase};
+        use crate::lead::set_lead_session;
         let session = "policy-lead-small-test";
         crate::route::sizing::note_latest(session, 5, TaskSize::Tiny);
         let general = Ask {
@@ -639,21 +639,21 @@ mod tests {
         };
         let small = "This is a small task. Do it yourself instead of starting a helper.";
         assert_eq!(admit(&general).err().as_deref(), Some(small));
-        set_lead_session(session, Some(LeadPhase::Work));
-        drop(admit(&general).expect("a working lead turn delegates"));
-        set_lead_session(session, Some(LeadPhase::Plan));
-        drop(admit(&general).expect("a planning lead turn delegates"));
+        set_lead_session(session, true);
+        drop(admit(&general).expect("a lead turn delegates"));
+        set_lead_session(session, true);
+        drop(admit(&general).expect("the next lead turn delegates too"));
         // A turn the host did not mark gets the router's size again.
-        set_lead_session(session, None);
+        set_lead_session(session, false);
         assert_eq!(admit(&general).err().as_deref(), Some(small));
     }
 
     #[test]
     fn a_second_equal_message_gets_a_fresh_lead_allowance() {
-        use crate::lead::{set_lead_session, LeadPhase};
+        use crate::lead::set_lead_session;
         let session = "policy-lead-again-test";
         crate::route::sizing::note_latest(session, 5, TaskSize::Tiny);
-        set_lead_session(session, Some(LeadPhase::Work));
+        set_lead_session(session, true);
         let objectives: Vec<String> = (0..11).map(|n| format!("read part {n}")).collect();
         for objective in &objectives[..10] {
             let explore = Ask {
@@ -676,18 +676,18 @@ mod tests {
             )
         );
         // The same message again: the router's turn is unchanged, the host's is new.
-        set_lead_session(session, Some(LeadPhase::Work));
+        set_lead_session(session, true);
         assert!(admit(&eleventh).is_ok());
-        set_lead_session(session, None);
+        set_lead_session(session, false);
     }
 
     /// A lead turn that reads first and then works its rows is one turn:
     /// its explore helpers and its working helpers share one count.
     #[test]
     fn a_reading_lead_turn_keeps_one_helper_count() {
-        use crate::lead::{set_lead_session, LeadPhase};
+        use crate::lead::set_lead_session;
         let session = "policy-lead-approve-test";
-        set_lead_session(session, Some(LeadPhase::Plan));
+        set_lead_session(session, true);
         for n in 0..10 {
             let objective = format!("read part {n}");
             let explore = Ask {
@@ -709,14 +709,14 @@ mod tests {
                  rest yourself."
             )
         );
-        set_lead_session(session, None);
+        set_lead_session(session, false);
     }
 
     #[test]
     fn an_on_device_lead_session_still_never_delegates() {
-        use crate::lead::{set_lead_session, LeadPhase};
+        use crate::lead::set_lead_session;
         let session = "policy-lead-local-test";
-        set_lead_session(session, Some(LeadPhase::Work));
+        set_lead_session(session, true);
         let local = Ask {
             session,
             lead_model: "local:gemma-26b",
@@ -726,7 +726,7 @@ mod tests {
             admit(&local).err().as_deref(),
             Some("Helpers don't run under an on-device lead model. Do this step yourself.")
         );
-        set_lead_session(session, None);
+        set_lead_session(session, false);
     }
 
     #[test]

@@ -205,11 +205,13 @@ mod tests {
     /// read-only, and `cargo test` runs on it with the default settings.
     #[test]
     fn a_leads_first_message_runs_as_chat() {
-        use SessionMode::{Btw, Chat, Plan};
+        use SessionMode::{Btw, Chat};
         assert_eq!(first_mode(None, true), Some(Chat));
         assert_eq!(first_mode(Some(Chat), true), Some(Chat));
         assert_eq!(first_mode(Some(Btw), true), Some(Btw));
-        assert_eq!(first_mode(Some(Plan), true), Some(Plan));
+        // A page that still asks for `plan` gets Chat.
+        let plan: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
+        assert_eq!(first_mode(Some(plan), true), Some(Chat));
         assert_eq!(first_mode(Some(Chat), false), Some(Chat));
         assert_eq!(first_mode(None, false), None);
 
@@ -228,12 +230,11 @@ mod tests {
         );
     }
 
-    /// No plan event is the lead's to keep: a lead's turn, in Chat or in the
-    /// read-only Plan mode, is offered no plan tool, and todo_write carries its
-    /// steps.
+    /// No plan event is the lead's to keep: a lead's turn, in Chat or in a
+    /// side answer, is offered no plan tool, and todo_write carries its steps.
     #[test]
     fn only_the_leads_own_plan_events_are_kept() {
-        for mode in [SessionMode::Chat, SessionMode::Plan] {
+        for mode in [SessionMode::Chat, SessionMode::Btw] {
             let gate = crate::agent::shell_gate(grokhub_agent::PermMode::Always, false, mode);
             let tools = grokhub_agent::schemas_for(&gate);
             let names: Vec<&str> = tools

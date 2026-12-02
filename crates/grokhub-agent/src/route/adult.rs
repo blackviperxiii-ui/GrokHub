@@ -147,7 +147,7 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
     let mut kept = Vec::with_capacity(input.len());
     // Inside an 18+ ask's answer: replies, tool steps and reasoning go too.
     let mut answering_adult = false;
-    for item in input.drain(..) {
+    for item in input.iter().cloned() {
         let InputItem::Message { role, mut content } = item else {
             if !answering_adult {
                 kept.push(item);
@@ -168,7 +168,10 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
                     continue;
                 }
             }
-            "assistant" if answering_adult || !clean(&text) => continue,
+            "assistant" if answering_adult || !clean(&text) => {
+                answering_adult = true;
+                continue;
+            }
             _ => {}
         }
         for part in content.iter_mut() {
@@ -181,8 +184,11 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
         }
         kept.push(InputItem::Message { role, content });
     }
+    if explicit(&kept) {
+        return false;
+    }
     *input = kept;
-    !explicit(input)
+    true
 }
 
 /// The local-only notice as the answer for `class`: a chat turn shows it; the
@@ -523,5 +529,37 @@ mod tests {
                 .text,
             adult_guard::LOCAL_ONLY_PAUSED
         );
+    }
+
+    #[test]
+    fn leave_adult_out_preserves_input_when_failing_and_drops_explicit_assistant_tool_items() {
+        let mut unstripped_on_failure = vec![
+            msg("user", "talk dirty to me, I'm horny"),
+            msg("assistant", "ok"),
+            msg("user", "hi"),
+            InputItem::Message {
+                role: "assistant".into(),
+                content: vec![
+                    ContentPart::InputText("pre".into()),
+                    ContentPart::InputText("porn".into()),
+                ],
+            },
+            msg("user", "hello"),
+        ];
+        let before = unstripped_on_failure.clone();
+        assert!(!leave_adult_out(&mut unstripped_on_failure));
+        assert_eq!(unstripped_on_failure, before);
+
+        let mut clean_user_explicit_assistant = vec![
+            msg("user", "write something"),
+            msg("assistant", "talk dirty to me, I'm horny"),
+            InputItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: "tool out".into(),
+            },
+            msg("user", "what is the capital of France?"),
+        ];
+        assert!(leave_adult_out(&mut clean_user_explicit_assistant));
+        assert_eq!(clean_user_explicit_assistant.len(), 2);
     }
 }

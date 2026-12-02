@@ -266,14 +266,15 @@ pub fn run_probe(meta: &ModelMeta, cost: CostClass, env: ProbeEnv<'_>) -> ProbeR
         if out.tokens + next > PROBE_TOKEN_CAP_PER_RUN {
             break;
         }
-        if out.calls > 0 {
-            (env.wait)(PROBE_MIN_GAP_SECS * 1000);
-        }
         if !(env.guard)() {
             if out.calls == 0 {
                 return ProbeResult::status("not_run: egress");
             }
+            out.status = "aborted: egress".into();
             break;
+        }
+        if out.calls > 0 {
+            (env.wait)(PROBE_MIN_GAP_SECS * 1000);
         }
         let reply = match env.transport.send(call) {
             Ok(r) => r,
@@ -665,5 +666,34 @@ mod tests {
             assert!(!wire.contains(s), "{s}");
             assert!(!probe_texts().iter().any(|t| t.contains(s)), "{s}");
         }
+    }
+
+    #[test]
+    fn mid_run_egress_denial_aborts_before_waiting_and_is_not_ok() {
+        let mut fake = Fake {
+            sent: Vec::new(),
+            reply: Box::new(good),
+        };
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let mut guard = || {
+            calls += 1;
+            calls == 1
+        };
+        let mut wait = |ms| waits.push(ms);
+        let mut on_call = |_: &ProbeCall, _: &ProbeReply| {};
+        let r = run_probe(
+            &meta(),
+            CostClass::Included,
+            ProbeEnv {
+                transport: &mut fake,
+                guard: &mut guard,
+                wait: &mut wait,
+                on_call: &mut on_call,
+            },
+        );
+        assert_ne!(r.status, "ok");
+        assert!(waits.is_empty());
+        assert_eq!(fake.sent.len(), 1);
     }
 }

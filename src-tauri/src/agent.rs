@@ -21,28 +21,27 @@ use serde::Serialize;
 /// that change things ask first; Auto and Always approve more, but hard-class
 /// steps (delete, send, money, credentials) still ask in every mode.
 /// `desktop` is Settings → Let Grok control the desktop: off, the desktop
-/// tools are refused; on, they go through the same hard gate. Plan and btw
-/// are read-only, like the cabin's.
+/// tools are refused; on, they go through the same hard gate. Only btw, the
+/// side ask, is read-only; every other message works.
 pub fn shell_gate(mode: PermMode, desktop: bool, session: SessionMode) -> Gate {
     Gate {
         mode,
-        readonly_session: session != SessionMode::Chat,
+        readonly_session: session == SessionMode::Btw,
         attended: true,
         desktop,
     }
 }
 
 /// How one message runs. The app sends each message as Chat
-/// (`turns::pick_mode`) unless `/plan` or a chip names a mode; btw is a side
-/// answer's read-only run.
+/// (`turns::pick_mode`) unless a chip names btw, a side answer's read-only
+/// run. No mode plans and waits: an older page's `plan` runs as Chat.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionMode {
     /// Grok can change files and run tools, through the approvals.
     #[default]
+    #[serde(alias = "plan")]
     Chat,
-    /// Read-only for this message: Grok reads and changes nothing.
-    Plan,
     /// A look-only side ask: Grok can read but changes nothing.
     Btw,
 }
@@ -52,7 +51,6 @@ impl SessionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::Plan => "plan",
             Self::Btw => "btw",
         }
     }
@@ -1225,7 +1223,7 @@ pub fn halt<'a>(
 impl Drop for Session {
     fn drop(&mut self) {
         grokhub_agent::detach_elicit(&self.id);
-        grokhub_agent::set_lead_session(&self.id, None);
+        grokhub_agent::set_lead_session(&self.id, false);
     }
 }
 
@@ -1585,17 +1583,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         let echo = grokhub_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
-        // A lead session's turn plans or works; a side answer on it is no
-        // lead turn. Set on every message, so an old mark never outlives it.
-        let lead_phase = match route.session {
-            _ if !route.lead => None,
-            SessionMode::Btw => None,
-            SessionMode::Plan => Some(grokhub_agent::LeadPhase::Plan),
-            SessionMode::Chat => Some(grokhub_agent::LeadPhase::Work),
-        };
-        grokhub_agent::set_lead_session(&conversation_id, lead_phase);
+        // A lead session's turn reads and works in one go; a side answer on
+        // it is no lead turn. Set on every message, so an old mark never
+        // outlives it.
+        let lead_turn = route.lead && route.session == SessionMode::Chat;
+        grokhub_agent::set_lead_session(&conversation_id, lead_turn);
         // Where a lead session began: a review reads its change from here.
-        if lead_phase.is_some() {
+        if lead_turn {
             grokhub_agent::review::note_base(&conversation_id, &route.workspace);
         }
         crate::helper_asks::turn_started(&conversation_id);
@@ -1620,10 +1614,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 })
             });
             plan.set_cli(cli);
-            // Read-only in plan mode, as the native gate is. It shows no
-            // card: each call Claude Code asks about is answered at once by
-            // the hard rails, so nothing waits on a person.
-            plan.set_read_only(route.session != SessionMode::Chat);
+            // Read-only for a side answer, as the native gate is. It shows
+            // no card: each call Claude Code asks about is answered at once
+            // by the hard rails, so nothing waits on a person.
+            plan.set_read_only(route.session == SessionMode::Btw);
             // The store decides which session goes on: the one kept for this
             // folder (also after a restart), or a new one when the chat was
             // switched off and on, a message was deleted, or Settings revoked it.
@@ -1737,7 +1731,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             if let UiEvent::Elicit { options, chips, .. } = &mut ui {
                 *chips = elicit_chips(&config_dir, options);
             }
-            if lead_phase.is_some() {
+            if lead_turn {
                 crate::helper_asks::turn_ask(&conversation_id, &ui);
                 if matches!(ui, UiEvent::Permission { .. } | UiEvent::Elicit { .. }) {
                     crate::task_feed::touch(&conversation_id);
@@ -2443,9 +2437,13 @@ mod tests {
         }
     }
 
+    /// Btw refuses a write without asking; an older page's `plan` runs as
+    /// Chat and writes, with no card either way.
     #[test]
-    fn plan_and_btw_refuse_a_write_without_asking() {
-        for chip in [SessionMode::Plan, SessionMode::Btw] {
+    fn only_btw_refuses_a_write_and_plan_runs_as_chat() {
+        let plan: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
+        assert_eq!(plan, SessionMode::Chat);
+        for (chip, refused) in [(SessionMode::Btw, true), (plan, false)] {
             let (workspace, config) = (temp_dir("ro-ws"), temp_dir("ro-cfg"));
             let client = OneTool::new(
                 "write",
@@ -2460,7 +2458,7 @@ mod tests {
                 &config,
             );
             assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
-            assert!(!workspace.join("note.txt").exists(), "{chip:?}");
+            assert_eq!(workspace.join("note.txt").exists(), !refused, "{chip:?}");
             let events = run.events.lock().expect("events");
             assert!(
                 !events
@@ -2468,8 +2466,8 @@ mod tests {
                     .any(|e| matches!(e, UiEvent::Permission { .. })),
                 "{chip:?}: {events:?}"
             );
-            let refused = client.tool_output().expect("tool output");
-            assert!(refused.contains("read-only"), "{chip:?}: {refused}");
+            let output = client.tool_output().expect("tool output");
+            assert_eq!(output.contains("read-only"), refused, "{chip:?}: {output}");
         }
     }
 
@@ -2504,11 +2502,6 @@ mod tests {
         assert!(!output.contains("Plan recorded"), "{output}");
     }
 
-    /// What a read-only (Plan) turn gives back for an exit_plan_mode call.
-    const PLAN_TOOL_READ_ONLY: &str =
-        "read-only in this phase: `exit_plan_mode` is not available. Use read_file, \
-         list_dir, grep, glob, web search or a read-only connector tool.";
-
     const LEAD_DRAFT: &str = "Read the code.\n\nTasks\n1. Write the note";
 
     /// The first request's input, as text.
@@ -2517,11 +2510,10 @@ mod tests {
         format!("{:?}", requests.first().expect("a request").input)
     }
 
-    /// A lead's read-only turn that calls exit_plan_mode saves no plan: the
-    /// call is refused like any other write, and the note reads first then
-    /// works its todo rows.
+    /// A lead turn that calls exit_plan_mode saves no plan: the tool is
+    /// unknown, and the note reads and works its todo rows in the same turn.
     #[test]
-    fn a_lead_plan_is_saved_and_recorded_with_no_card() {
+    fn a_leads_exit_plan_mode_call_saves_no_plan_and_shows_no_card() {
         let (workspace, config) = (temp_dir("lead-ws"), temp_dir("lead-cfg"));
         let id = "lead-plan-test";
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
@@ -2529,7 +2521,7 @@ mod tests {
             Who { id, lead: true },
             PermMode::Ask,
             false,
-            SessionMode::Plan,
+            SessionMode::Chat,
             Arc::clone(&client),
             &workspace,
             &config,
@@ -2554,27 +2546,31 @@ mod tests {
             asked.contains("You are the lead for this session."),
             "{asked}"
         );
-        assert!(asked.contains("This turn reads first"), "{asked}");
+        assert!(
+            asked.contains("Read what you need in this same turn"),
+            "{asked}"
+        );
         assert!(asked.contains("todo_write"), "{asked}");
         assert!(!asked.contains("exit_plan_mode"), "{asked}");
         let output = client.tool_output().expect("tool output");
-        assert!(output.contains(PLAN_TOOL_READ_ONLY), "{output}");
+        assert!(output.contains("unknown tool `exit_plan_mode`"), "{output}");
         drop(run.session);
         assert!(!grokhub_agent::lead_on(id));
     }
 
-    /// Outside a lead, an exit_plan_mode call in a read-only turn is refused
-    /// and saves no file.
+    /// Outside a lead, a message an older page sent as `plan` runs as Chat:
+    /// its exit_plan_mode call is an unknown tool and saves no file.
     #[test]
-    fn a_chat_plan_saves_no_file() {
+    fn an_old_plan_message_runs_as_chat_and_saves_no_file() {
         let (workspace, config) = (temp_dir("chat-plan-ws"), temp_dir("chat-plan-cfg"));
         let id = "chat-plan-test";
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
+        let mode: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
         let run = start_as(
             Who { id, lead: false },
             PermMode::Ask,
             false,
-            SessionMode::Plan,
+            mode,
             Arc::clone(&client),
             &workspace,
             &config,
@@ -2590,7 +2586,7 @@ mod tests {
             .join("plan.approved")
             .exists());
         let output = client.tool_output().expect("tool output");
-        assert!(output.contains(PLAN_TOOL_READ_ONLY), "{output}");
+        assert!(output.contains("unknown tool `exit_plan_mode`"), "{output}");
     }
 
     #[test]
@@ -3225,10 +3221,11 @@ mod tests {
     }
 
     #[test]
-    fn plan_and_btw_gates_are_read_only() {
+    fn only_the_btw_gate_is_read_only() {
+        let plan: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
         for (chip, readonly) in [
             (SessionMode::Chat, false),
-            (SessionMode::Plan, true),
+            (plan, false),
             (SessionMode::Btw, true),
         ] {
             assert_eq!(

@@ -70,7 +70,11 @@ pub fn quality_of(steps: &[Step], model: &str, since_ms: u64) -> Quality {
     if n < CARD_MIN_N {
         return Quality::Unknown;
     }
-    let classes: Vec<&str> = mine.iter().map(|s| s.class.as_str()).collect();
+    let classes: Vec<&str> = mine
+        .iter()
+        .filter(|s| s.pass.is_some())
+        .map(|s| s.class.as_str())
+        .collect();
     let (peer_n, peer_pct) =
         pass_rate(window.filter(|s| s.model != model && classes.contains(&s.class.as_str())));
     if peer_n < CARD_MIN_N {
@@ -188,13 +192,19 @@ pub fn run_probes(config_dir: &Path, reg: &mut Registry, now_ms: u64) -> usize {
         };
         let span_id = format!("probation:{now_ms}:{sent}");
         let outcome = providers::probe_model(config_dir, &id, kind, &span_id);
-        sent += 1;
+        let held_unsent = matches!(&outcome, Err(ClientError::Protocol(_)));
+        if !held_unsent {
+            sent += 1;
+        }
         let passed = match outcome {
             Ok(passed) => passed,
             Err(e) if not_the_models(&e) => {
                 if matches!(
                     e,
-                    ClientError::RateLimited { .. } | ClientError::PaymentRequired { .. }
+                    ClientError::RateLimited { .. }
+                        | ClientError::PaymentRequired { .. }
+                        | ClientError::Auth { .. }
+                        | ClientError::KeyOffer { .. }
                 ) {
                     break;
                 }
@@ -275,5 +285,89 @@ mod tests {
             message: String::new(),
             retry_after_secs: None,
         }));
+    }
+
+    #[test]
+    fn unjudged_steps_do_not_pull_peer_classes_and_run_probes_skips_held_and_stops_on_auth() {
+        use grokhub_core::model_registry::{probation::Probation, Listing, ModelMeta};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let new = "openrouter/vendor/new";
+        let mut steps = many(new, "chat:default", 16, 4, 10);
+        steps.push(step(new, "code:edit", 10, None));
+        steps.extend(many("grok-4.3", "chat:default", 16, 4, 10));
+        steps.extend(many("grok-4.3", "code:edit", 49, 1, 10));
+        assert_eq!(quality_of(&steps, new, 0), Quality::Held);
+
+        struct MockTx(Arc<AtomicUsize>);
+        impl providers::ProviderTransport for MockTx {
+            fn get(&self, _: &str, _: &[(String, String)]) -> Result<providers::HttpReply, String> {
+                Err("unused".into())
+            }
+            fn post(
+                &self,
+                _: &str,
+                _: &[(String, String)],
+                _: &str,
+            ) -> Result<providers::HttpReply, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(providers::HttpReply {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: "bad key".into(),
+                })
+            }
+        }
+
+        let dir = crate::harness::test_dir("trial-auth-held");
+        crate::harness::use_key_store_for(&dir, Arc::new(crate::harness::MemoryKeyStore::new()));
+        providers::use_vault_for(&dir, Arc::new(providers::MemoryVault::default()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        providers::use_transport_for(&dir, Arc::new(MockTx(hits.clone())));
+        let p =
+            providers::add_provider(&dir, "https://openrouter.ai/api/v1", "sk-or-test-key-1", 1)
+                .unwrap();
+
+        let mut reg = Registry::default();
+        let make_trial = |id: &str| ModelMeta {
+            id: id.into(),
+            prices: grokhub_core::model_registry::Prices::default(),
+            ..ModelMeta::default()
+        };
+        reg.apply_refresh(
+            &[Listing::new(
+                p.kind.source_kind(),
+                vec![
+                    make_trial("openrouter/vendor/free-a:free"),
+                    make_trial("openrouter/vendor/free-b:free"),
+                    make_trial("openrouter/vendor/free-c:free"),
+                ],
+            )],
+            &[],
+            1,
+        );
+        for rec in reg.models.values_mut() {
+            rec.state = grokhub_core::model_registry::ModelState::Live;
+            rec.probation = Some(Probation {
+                stage: Stage::Trial,
+                since_ms: 1,
+                ..Probation::default()
+            });
+        }
+        // Without a destination grant, probes are held before wire (`sent == 0`).
+        assert_eq!(run_probes(&dir, &mut reg, 100), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Once granted, 401 Auth counts the single attempt and breaks out immediately.
+        crate::harness::grant_destination(
+            &dir,
+            &p.dest(),
+            providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+        assert_eq!(run_probes(&dir, &mut reg, 200), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

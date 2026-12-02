@@ -302,6 +302,15 @@ pub fn turn_estimate(
     (slot.1.estimate, upgraded)
 }
 
+/// Read the turn's effective estimate without incrementing call counts (used on failover retries).
+pub fn peek_turn_estimate(key: &str, turn: u64, fresh: SizeEstimate) -> (SizeEstimate, bool) {
+    let turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    match turns.get(key) {
+        Some((t, ts)) if *t == turn => (ts.estimate, false),
+        _ => (fresh, false),
+    }
+}
+
 /// Each chat's latest turn and its size, for the spawn policy: a helper's
 /// caps follow the size of the turn that starts it.
 static LATEST: Mutex<BTreeMap<String, (u64, TaskSize)>> = Mutex::new(BTreeMap::new());

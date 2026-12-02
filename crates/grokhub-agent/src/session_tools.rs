@@ -1283,7 +1283,7 @@ mod tests {
     }
 
     /// One turn in `dir` whose model calls `name` with `args`, in a lead
-    /// session (reading phase) or not. Gives the tool outputs, the plan texts
+    /// session or not. Gives the tool outputs, the plan texts
     /// shown and the number of cards shown.
     fn plan_turn_in(
         dir: &Path,
@@ -1292,8 +1292,7 @@ mod tests {
         name: &str,
         args: &str,
     ) -> (String, Vec<String>, usize) {
-        use crate::lead::{set_lead_session, LeadPhase};
-        set_lead_session(session, lead.then_some(LeadPhase::Plan));
+        crate::lead::set_lead_session(session, lead);
         let (mut plans, mut cards) = (Vec::new(), 0);
         let (_out, history) = run(
             dir,
@@ -1309,11 +1308,11 @@ mod tests {
         (outputs(&history), plans, cards)
     }
 
-    /// The rows a reading lead turn writes.
+    /// The rows a lead turn writes.
     const LEAD_ROWS: &str =
         r#"{"todos":[{"id":"task-1","content":"Write the note","status":"pending"}]}"#;
 
-    /// One lead turn (reading phase) that calls `name` with `args`. Gives the
+    /// One lead turn that calls `name` with `args`. Gives the
     /// tool outputs, the plan texts shown, the cards shown and the session.
     fn lead_plan_turn(
         tag: &str,
@@ -1349,11 +1348,11 @@ mod tests {
         .0;
         assert!(text.contains(UNKNOWN_EXIT), "{text}");
         assert_eq!(crate::review::plan_of(&session), None);
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A reading lead turn works its rows in the same turn: an
+    /// A lead turn reads and works its rows in the same turn: an
     /// exit_plan_mode call moves nothing, and the note already holds the steps.
     #[test]
     fn a_lead_plan_moves_the_turn_to_work() {
@@ -1366,17 +1365,17 @@ mod tests {
         let note = crate::lead::turn_note(&session).expect("still a lead");
         assert!(
             note.contains(
-                "This turn reads first, then writes the work as todo_write rows and works \
-                 them now."
+                "Write the work as todo_write rows, then work them now. Keep a list you \
+                 already have and work its open rows. Read what you need in this same turn"
             ),
             "{note}"
         );
         assert!(note.contains("\n1. Call todo_write"), "{note}");
         assert!(!note.contains("exit_plan_mode"), "{note}");
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
     }
 
-    /// A reading lead turn writes its rows with todo_write, and the tool
+    /// A lead turn writes its rows with todo_write, and the tool
     /// gives the rows back.
     #[test]
     fn a_lead_plan_records_with_the_next_steps() {
@@ -1399,7 +1398,7 @@ mod tests {
                 source: None,
             }]
         );
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
     }
 
     #[test]
@@ -1410,7 +1409,7 @@ mod tests {
         assert!(!text.contains("User declined"), "{text}");
         assert_eq!(plans, Vec::<String>::new());
         assert_eq!(cards, 0);
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
     }
 
     /// AC-2: a lead turn that works writes its rows and runs with no plan
@@ -1420,7 +1419,7 @@ mod tests {
         let dir = scratch("leadwork");
         let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
         let session = sid("leadwork");
-        crate::lead::set_lead_session(&session, Some(crate::lead::LeadPhase::Work));
+        crate::lead::set_lead_session(&session, true);
         let (mut plans, mut cards) = (0, 0);
         let rows = r#"{"todos":[{"id":"task-1","content":"Run the tests","status":"pending"}]}"#;
         let (_out, history) = run(
@@ -1451,7 +1450,7 @@ mod tests {
             sent.contains("Write the work as todo_write rows, then work them now."),
             "{sent}"
         );
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1468,12 +1467,12 @@ mod tests {
     }
 
     /// Runs one plain text turn and gives everything the model was sent.
-    fn plain_turn(tag: &str, phase: Option<crate::lead::LeadPhase>) -> String {
+    fn plain_turn(tag: &str, lead: bool) -> String {
         let dir = scratch(tag);
         let session = sid(tag);
-        crate::lead::set_lead_session(&session, phase);
+        crate::lead::set_lead_session(&session, lead);
         let (_out, history) = run(&dir, &session, chat(false, true), Vec::new(), &mut |_| {});
-        crate::lead::set_lead_session(&session, None);
+        crate::lead::set_lead_session(&session, false);
         let _ = std::fs::remove_dir_all(&dir);
         history
             .iter()
@@ -1484,21 +1483,20 @@ mod tests {
 
     #[test]
     fn a_lead_turn_carries_its_note_and_other_turns_do_not() {
-        use crate::lead::LeadPhase;
-        let plan = plain_turn("leadnoteplan", Some(LeadPhase::Plan));
+        let read = plain_turn("leadnoteplan", true);
         assert!(
-            plan.contains("You are the lead for this session."),
-            "{plan}"
+            read.contains("You are the lead for this session."),
+            "{read}"
         );
-        assert!(plan.contains("This turn reads first"), "{plan}");
-        assert!(plan.contains("\n1. Call todo_write"), "{plan}");
-        assert!(!plan.contains("exit_plan_mode"), "{plan}");
         assert!(
-            !plan.contains("Write the work as todo_write rows, then work them now."),
-            "{plan}"
+            read.contains("Read what you need in this same turn"),
+            "{read}"
         );
+        assert!(read.contains("\n1. Call todo_write"), "{read}");
+        assert!(!read.contains("exit_plan_mode"), "{read}");
+        assert!(!read.contains("This turn reads first"), "{read}");
 
-        let work = plain_turn("leadnotework", Some(LeadPhase::Work));
+        let work = plain_turn("leadnotework", true);
         assert!(
             work.contains("You are the lead for this session."),
             "{work}"
@@ -1510,7 +1508,7 @@ mod tests {
         assert!(!work.contains("approved"), "{work}");
         assert!(!work.contains("This turn reads first"), "{work}");
 
-        let off = plain_turn("leadnoteoff", None);
+        let off = plain_turn("leadnoteoff", false);
         assert!(!off.contains("You are the lead"), "{off}");
         assert!(!off.contains("Keep working from the task list"), "{off}");
     }

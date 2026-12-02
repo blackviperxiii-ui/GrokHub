@@ -47,7 +47,7 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/new", "New chat", "/new"),
     row("/clear", "Clear this chat", "/clear"),
     row("/chat", "Just answer the next message", "/chat"),
-    row("/plan", "Plan the next message first", "/plan"),
+    row("/plan", "Answer the next message like any other", "/plan"),
     row("/btw", "Ask on the side while a reply runs", "/btw"),
     row("/remember", "Save a memory note…", "/remember "),
     ShellCmd {
@@ -295,7 +295,7 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/hooks", "Open Connectors", "/hooks"),
     row("/workflow", "Workflows", "/workflow"),
     row("/worktree", "Worktrees", "/worktree"),
-    row("/view-plan", "Show the plan from Plan mode", "/view-plan"),
+    row("/view-plan", "Show a saved plan", "/view-plan"),
     row(
         "/always-approve",
         "Where approvals are set",
@@ -416,7 +416,8 @@ pub enum Effect {
     NewChat,
     /// `/scratch`: start a chat that reads and writes no memory.
     NewScratch,
-    /// `/chat`, `/plan`, `/btw`. Text after the command is sent in that mode.
+    /// `/chat` and `/plan` send as Chat, `/btw` as a side ask. Text after the
+    /// command is sent in that mode. No mode plans and waits.
     Mode {
         mode: &'static str,
         text: Option<String>,
@@ -449,7 +450,7 @@ pub enum Effect {
     Turn { text: String },
     /// `/palette`: open the command palette.
     Palette,
-    /// `/view-plan`: show the latest plan from Plan mode.
+    /// `/view-plan`: show the plan an earlier version saved for this chat.
     ViewPlan,
     /// `/loop <words>`: save the words as an automation, then show the page.
     Loop { seed: String },
@@ -780,7 +781,8 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         "/new" | "/clear" => Effect::NewChat,
         "/scratch" => Effect::NewScratch,
         "/chat" => Effect::Mode { mode: "chat", text },
-        "/plan" => Effect::Mode { mode: "plan", text },
+        // `/plan` is answered like any message: no mode plans and waits.
+        "/plan" => Effect::Mode { mode: "chat", text },
         "/btw" => Effect::Mode { mode: "btw", text },
         "/settings" => Effect::Open { view: "settings" },
         "/memory" => Effect::Open { view: "memory" },
@@ -1165,8 +1167,15 @@ mod tests {
         assert_eq!(
             parse("/plan", false),
             Ok(Action::Effect(Effect::Mode {
-                mode: "plan",
+                mode: "chat",
                 text: None
+            }))
+        );
+        assert_eq!(
+            parse("/plan the backup drive", false),
+            Ok(Action::Effect(Effect::Mode {
+                mode: "chat",
+                text: Some("the backup drive".into())
             }))
         );
         assert_eq!(
@@ -1266,7 +1275,7 @@ mod tests {
         assert_eq!(cmds(&hit), vec!["/history"]);
         assert_eq!(hit[0].disabled, None);
         let help = help();
-        assert!(help.contains("/plan — Plan the next message first"));
+        assert!(help.contains("/plan — Answer the next message like any other"));
         assert!(help.contains("/remember — Save a memory note"));
         assert!(help.contains("/history — Open History"));
         assert!(help.contains("/deep-research — Research a question with cited sources"));

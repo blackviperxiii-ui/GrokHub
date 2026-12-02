@@ -33,7 +33,8 @@ pub const XAI_API_KEY_URL: &str = "https://api.x.ai/v1/api-key";
 /// `grokhub_core::model_registry::quota`). Same guard as the catalog
 /// reads; carries no user data.
 pub fn fetch_xai_api_key(config_dir: &Path, bearer: &str) -> Result<Value, String> {
-    if bearer.trim().is_empty() {
+    let bearer = bearer.trim();
+    if bearer.is_empty() {
         return Err("not signed in".into());
     }
     guard(config_dir, XAI_API_KEY_URL)?;
@@ -90,9 +91,10 @@ pub struct XaiApiSource {
 impl XaiApiSource {
     fn get(&self, url: &str) -> Result<String, String> {
         guard(&self.config_dir, url)?;
+        let bearer = self.bearer.trim();
         let resp = agent(Duration::from_secs(30))
             .get(url)
-            .header("Authorization", &format!("Bearer {}", self.bearer))
+            .header("Authorization", &format!("Bearer {bearer}"))
             .header("User-Agent", USER_AGENT)
             .any_status()
             .call()

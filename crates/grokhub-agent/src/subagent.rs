@@ -756,8 +756,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             None => task,
         }
     };
-    // A review helper has no shell: it is handed the approved plan and the
-    // session's change, with the lead's own words last.
+    // A review helper has no shell: it is handed the session's task list and
+    // change, with the lead's own words on what was asked last.
     let (prompt, review) = if spec.review {
         let (task, run) = crate::review::begin(call.session, call.workspace, &prompt);
         (task, Some(run))
@@ -4897,6 +4897,16 @@ mod tests {
         let sid = session(tag);
         crate::review::note_base(&sid, &project);
         crate::review::save_plan(&sid, "Add a total.", "");
+        crate::session_tools::set_todos_in_cache(
+            &sid,
+            vec![crate::session_tools::TodoItem {
+                id: "task-1".into(),
+                content: "Write the total".into(),
+                status: "completed".into(),
+                how: None,
+                source: None,
+            }],
+        );
         std::fs::write(project.join("total.txt"), "41\n").unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&sent);
@@ -4965,7 +4975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_review_helper_gets_the_plan_and_the_change_and_its_findings_are_recorded() {
+    fn a_review_helper_gets_the_task_list_and_the_change_and_its_findings_are_recorded() {
         let ran = run_review("review-ok", |n, _project| match n {
             // It may not write or run a command.
             0 => calls_turn(
@@ -5003,7 +5013,9 @@ mod tests {
         // change still follow it.
         assert!(
             task.contains(
-                "Approved plan:\nAdd a total.\n\nCommits made since this session began: none\n\n\
+                "Task list:\n- [completed] task-1: Write the total\n\n\
+                 Plan an earlier version saved:\nAdd a total.\n\n\
+                 Commits made since this session began: none\n\n\
                  Changed files (1):\nA total.txt\n\n\
                  The change as a diff from the commit this session began at:\n"
             ),

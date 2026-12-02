@@ -61,11 +61,45 @@ describe("VoiceRouteSettings", () => {
     expect(screen.queryByText(/reply model/i)).toBeNull();
   });
 
-  it("shows save failures cleanly", async () => {
+  it("shows save failures cleanly and keeps the previous state", async () => {
     api.setVoiceRoute.mockRejectedValueOnce(new Error("Could not save voice-route.json"));
     render(<VoiceRouteSettings />);
     const group = await screen.findByRole("group", { name: "Voice routing mode" });
     await userEvent.click(within(group).getByRole("button", { name: "Local only" }));
     expect(await screen.findByText("Could not save voice-route.json")).toHaveClass("note", "error");
+    expect(within(group).getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(group).getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("switch", { name: "Redact PII in dictation" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
+  it("disables controls while a save is in flight so concurrent clicks cannot race", async () => {
+    let resolveSave!: (cfg: VoiceRouteConfig) => void;
+    api.setVoiceRoute.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    render(<VoiceRouteSettings />);
+    const group = await screen.findByRole("group", { name: "Voice routing mode" });
+    const localBtn = within(group).getByRole("button", { name: "Local only" });
+    const sw = screen.getByRole("switch", { name: "Redact PII in dictation" });
+
+    await userEvent.click(localBtn);
+    expect(localBtn).toBeDisabled();
+    expect(sw).toBeDisabled();
+    await userEvent.click(sw);
+    expect(api.setVoiceRoute).toHaveBeenCalledTimes(1);
+
+    resolveSave({ mode: "local_only", redactPii: false });
+    expect(await within(group).findByRole("button", { name: "Local only" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localBtn).not.toBeDisabled();
+    expect(sw).not.toBeDisabled();
   });
 });
