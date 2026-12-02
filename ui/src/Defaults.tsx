@@ -26,7 +26,7 @@ export function Defaults({
   const [note, setNote] = useState<string | null>(null);
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
-  // one takes the fresh value (Stop asking me on a permission card saves it too).
+  // one takes the fresh value (Auto setup can save it too).
   const [seen, setSeen] = useState(settings);
   if (settings !== seen) {
     setSeen(settings);

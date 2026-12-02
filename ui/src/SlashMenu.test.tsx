@@ -36,7 +36,6 @@ vi.mock("./api", async () => {
   saveChatMediaToLibrary: vi.fn(),
   answerElicit: vi.fn(),
   saveSettings: vi.fn(),
-  answerPermission: vi.fn(),
   cancelChat: vi.fn(),
   // No chat saved from an earlier launch.
   getStartChat: () => Promise.resolve(null),
@@ -61,7 +60,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",

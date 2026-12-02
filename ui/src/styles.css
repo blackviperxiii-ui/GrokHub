@@ -4606,10 +4606,6 @@ textarea.code {
   resize: vertical;
 }
 
-.work-chat-ask p {
-  margin: 0 0 var(--space-4);
-}
-
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -4714,14 +4710,6 @@ span.chip.quiet {
 
 .card.elicit .card-buttons input {
   flex: 1 1 200px;
-}
-
-/* The agent window's plan: a document to edit before it is approved. */
-.card.elicit textarea.plan-draft {
-  flex-basis: 100%;
-  box-sizing: border-box;
-  width: 100%;
-  resize: vertical;
 }
 
 .signed-out {

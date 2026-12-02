@@ -47,9 +47,7 @@ describe("Find in this chat", () => {
     expect(itemText({ kind: "tool", id: "t", title: "read_file", status: "done", detail: "src/lib.rs" })).toBe(
       "read_file\nsrc/lib.rs",
     );
-    expect(
-      itemText({ kind: "permission", id: "p", title: "write", action: "note.txt", reason: "", answer: null }),
-    ).toBe("write\nnote.txt");
+    expect(itemText({ kind: "tools", text: "write note.txt" })).toBe("write note.txt");
     expect(itemText({ kind: "halted" })).toBe("");
   });
 });

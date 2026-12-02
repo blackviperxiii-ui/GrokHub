@@ -1,0 +1,1 @@
+- Docs: agent rules now say to open the PR into beta with the hold label, post proof, and stop; the maintainer's integrator verifies and merges (via merge-ok).

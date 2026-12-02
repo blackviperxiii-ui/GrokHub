@@ -72,7 +72,7 @@ pub struct LiveTask {
     pub seed_with: Option<fn(&Path)>,
     /// A smaller context window than the model's, so a long chat compacts (0: the model's).
     pub context_tokens: u64,
-    /// The chat starts in plan mode; the scripted answerer approves the plan.
+    /// The chat starts in plan mode until exit_plan_mode records the plan.
     pub plan: bool,
     /// Each of these tools must have been called at least once.
     pub tools: &'static [&'static str],

@@ -1500,11 +1500,10 @@ async fn chat_turn(
     card_chat::turn_began(&conversation_id);
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     // A session the agent window started, while it shows it, has a lead: it
-    // plans first, until its first plan is approved.
+    // works its task list from the first message, with nothing to approve.
     let lead = state.code_sessions.holds(&conversation_id)
         && lead::is_lead(&state.config_dir, &conversation_id);
-    let approved = lead && lead::approved(&state.config_dir, &conversation_id);
-    let mode = lead::first_mode(mode, lead, approved)
+    let mode = lead::first_mode(mode, lead)
         .unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
     let session = session(state, &conversation_id);
     let config_dir = state.config_dir.clone();
@@ -1833,37 +1832,7 @@ async fn transcribe(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn answer_permission(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    call_id: String,
-    answer: String,
-) -> Result<(), String> {
-    let answer = agent::parse_answer(&answer)?;
-    inbox::answered(&conversation_id, &call_id);
-    let session = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conversation_id)
-        .cloned()
-        .ok_or_else(|| "That chat is closed.".to_string())?;
-    // A notification for this ask comes down, and can't answer it after this.
-    #[cfg(desktop)]
-    os_extras::answered_in_window(&app, &conversation_id, &call_id, || {
-        session.answer(&call_id, answer)
-    });
-    #[cfg(mobile)]
-    {
-        let _ = app;
-        session.answer(&call_id, answer);
-    }
-    Ok(())
-}
-
-/// Answers a plan card, a question or a connector form in an open chat.
+/// Answers a question or a connector form in an open chat.
 #[tauri::command]
 fn answer_elicit(
     state: State<'_, ShellState>,
@@ -1921,29 +1890,14 @@ fn answer_inbox(
             grokhub_agent::harness::answer_park(&state.config_dir, &id, approve)?;
             Ok("answered".to_string())
         }
+        // No step waits on a person's yes now: either button only clears a
+        // permission row.
         "permission" => {
-            let answer = if approve {
-                grokhub_agent::PermAnswer::Allow
-            } else {
-                grokhub_agent::PermAnswer::Deny
-            };
             inbox::answered(&conversation_id, &id);
-            let session = state
-                .chats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&conversation_id)
-                .cloned()
-                .ok_or_else(|| "That chat is closed.".to_string())?;
             #[cfg(desktop)]
-            os_extras::answered_in_window(&app, &conversation_id, &id, || {
-                session.answer(&id, answer)
-            });
+            os_extras::answered_in_window(&app, &conversation_id, &id, || {});
             #[cfg(mobile)]
-            {
-                let _ = app;
-                session.answer(&id, answer);
-            }
+            let _ = app;
             Ok("answered".to_string())
         }
         "elicit" => {
@@ -5266,7 +5220,6 @@ fn start_card_queue(app: AppHandle) {
             };
             let now = grokhub_core::now_ms();
             let mode = match current(&state).approvals {
-                settings::Approvals::Ask => grokhub_core::wire::PermissionMode::Ask,
                 settings::Approvals::Auto => grokhub_core::wire::PermissionMode::Auto,
                 settings::Approvals::Always => grokhub_core::wire::PermissionMode::AlwaysApprove,
             };
@@ -9111,16 +9064,6 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             )?;
             Ok(Value::Null)
         }
-        "answer_permission" => {
-            answer_permission(
-                app.clone(),
-                state,
-                drive(args)?,
-                arg(args, "callId")?,
-                arg(args, "answer")?,
-            )?;
-            Ok(Value::Null)
-        }
         "cancel_chat" => {
             cancel_chat(state, own(args)?);
             Ok(Value::Null)
@@ -10542,7 +10485,6 @@ pub fn run() {
             voice_live::voice_speak,
             voice_live::get_voice_route,
             voice_live::set_voice_route,
-            answer_permission,
             answer_elicit,
             send_hold::undo_send_hold,
             helper_questions,
@@ -11616,7 +11558,8 @@ mod defaults_tests {
         assert!(next.always_collapse_thoughts);
         assert!(next.show_thinking);
         assert_eq!(next.personality, "pirate");
-        let back = with_defaults(next, "", settings::Approvals::Ask, false, false);
+        let back = with_defaults(next, "", settings::Approvals::Always, false, false);
+        assert_eq!(back.approvals, settings::Approvals::Always);
         assert!(!back.always_collapse_thoughts);
         assert!(!back.show_thinking);
         assert_eq!(back.workspace, "");
@@ -11766,7 +11709,7 @@ mod web_command_tests {
         // The arms that steer a reply or answer its asks go through it;
         // stopping a reply stays open to the browser that started the chat.
         let body = remote_call_src();
-        for name in ["answer_elicit", "answer_permission", "steer_chat"] {
+        for name in ["answer_elicit", "steer_chat"] {
             assert!(arm(&body, name).contains("drive(args)?"), "{name}");
             assert!(!arm(&body, name).contains("own(args)?"), "{name}");
         }

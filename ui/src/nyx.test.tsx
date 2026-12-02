@@ -23,7 +23,6 @@ vi.mock("./api", async () => {
   sendChat: api.sendChat,
   getSettings: api.getSettings,
   saveSettings: vi.fn(),
-  answerPermission: vi.fn(),
   answerElicit: vi.fn(),
   cancelChat: vi.fn(),
   closeChat: vi.fn(() => Promise.resolve()),
@@ -80,7 +79,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/user",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -120,18 +119,11 @@ describe("activityOf", () => {
     expect(
       activityOf([{ kind: "tool", id: "t1", title: "web_fetch https://example.com", status: "running", detail: "" }], true),
     ).toBe("tool:web_fetch https://example.com");
+    // No permission card waits in the log, so a finished tool reads as thinking.
     expect(
-      activityOf(
-        [{ kind: "permission", id: "p1", title: "bash", action: "rm -rf build", reason: "", answer: null }],
-        true,
-      ),
-    ).toBe("working");
-    expect(
-      activityOf(
-        [{ kind: "permission", id: "p1", title: "bash", action: "ls", reason: "", answer: "allow" }],
-        true,
-      ),
-    ).toBe("thinking");
+      activityOf([{ kind: "tool", id: "t2", title: "bash", status: "completed", detail: "ls" }], true),
+    ).toBe("tool:bash");
+    expect(activityOf([{ kind: "user", text: "rm -rf build" }], true)).not.toBe("working");
   });
 });
 

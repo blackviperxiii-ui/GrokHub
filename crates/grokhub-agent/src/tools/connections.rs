@@ -1108,6 +1108,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();
@@ -1175,6 +1176,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();
@@ -1236,6 +1238,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();

@@ -66,9 +66,7 @@ fn ask_words(ui: &UiEvent) -> Option<(String, bool)> {
         UiEvent::Elicit {
             server, message, ..
         } => Some((
-            if server == "Plan" {
-                "A plan is ready for your OK".to_string()
-            } else if server == "Question" {
+            if server == "Question" {
                 message
                     .lines()
                     .find(|line| !line.trim().is_empty())

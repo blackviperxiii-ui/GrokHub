@@ -1,0 +1,1 @@
+- The Code tab works on your first message instead of planning and waiting for an OK, and no chat shows a permission card: steps run, or are refused, with the rails (spend caps, refusals, Undo and backups) still in place.

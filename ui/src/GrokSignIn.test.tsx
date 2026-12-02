@@ -28,7 +28,7 @@ const SETTINGS: Settings = {
   signedIn: null,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
