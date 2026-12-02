@@ -226,6 +226,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if !brief.profile.tools.is_empty() {
         crate::run::bind_narrower_tool_set(&conversation_id, &brief.profile.tools);
     }
+    let job_conv_id = conversation_id.clone();
     let job = ChildJob {
         client: Arc::clone(&client),
         permits: call
@@ -297,6 +298,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if crate::tools::fence::holds_outside(&done.text) {
         crate::tools::fence::note_untrusted_seen();
     }
+    crate::run::clear_job_tool_set(&job_conv_id);
     let text = format_result(&done.text, &id, None, &done.stop);
     (ToolOutput::ok(text), done.usage)
 }
@@ -1341,8 +1343,11 @@ fn side_from(session: &str, ev: LoopEvent) -> Option<SideEvent> {
     })
 }
 
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// Forwards a foreground helper's events until it finishes. Past `deadline`
-/// the helper is stopped and the second value is true.
+/// the helper is stopped and the second value is true; if the helper does not
+/// wind down within `CANCEL_GRACE`, `pump` stops waiting and returns `None`.
 fn pump(
     rx: &Receiver<ChildNote>,
     on_event: &mut dyn FnMut(LoopEvent),
@@ -1351,20 +1356,46 @@ fn pump(
     child_cancel: &CancelToken,
     deadline: std::time::Instant,
 ) -> (Option<ChildDone>, bool) {
+    pump_with_grace(
+        rx,
+        on_event,
+        parent_cancel,
+        halt,
+        child_cancel,
+        deadline,
+        CANCEL_GRACE,
+    )
+}
+
+fn pump_with_grace(
+    rx: &Receiver<ChildNote>,
+    on_event: &mut dyn FnMut(LoopEvent),
+    parent_cancel: &CancelToken,
+    halt: &dyn HaltCheck,
+    child_cancel: &CancelToken,
+    deadline: std::time::Instant,
+    grace: Duration,
+) -> (Option<ChildDone>, bool) {
     let mut timed_out = false;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(ChildNote::Event(ev)) => on_event(ev),
             Ok(ChildNote::Finished(done)) => return (Some(done), timed_out),
-            Err(RecvTimeoutError::Timeout) => {
-                if parent_cancel.is_cancelled() || halt.halted() {
-                    child_cancel.cancel();
-                } else if !timed_out && std::time::Instant::now() >= deadline {
-                    timed_out = true;
-                    child_cancel.cancel();
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return (None, timed_out),
+        }
+        let now = std::time::Instant::now();
+        if parent_cancel.is_cancelled() || halt.halted() {
+            child_cancel.cancel();
+            cancel_deadline.get_or_insert_with(|| now + grace);
+        } else if !timed_out && now >= deadline {
+            timed_out = true;
+            child_cancel.cancel();
+            cancel_deadline.get_or_insert_with(|| now + grace);
+        }
+        if cancel_deadline.is_some_and(|give_up| now >= give_up) {
+            return (None, timed_out);
         }
     }
 }
@@ -6817,5 +6848,33 @@ mod tests {
         }
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_with_grace_bounds_wait_when_child_ignores_cancel() {
+        struct NoHalt;
+        impl HaltCheck for NoHalt {
+            fn halted(&self) -> bool {
+                false
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let parent_cancel = CancelToken::new();
+        let child_cancel = CancelToken::new();
+        let started = std::time::Instant::now();
+        let (done, timed_out) = pump_with_grace(
+            &rx,
+            &mut |_| {},
+            &parent_cancel,
+            &NoHalt,
+            &child_cancel,
+            started + Duration::from_millis(10),
+            Duration::from_millis(40),
+        );
+        assert!(done.is_none());
+        assert!(timed_out);
+        assert!(child_cancel.is_cancelled());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(tx);
     }
 }

@@ -51,6 +51,7 @@ type Outcome = Result<(Vec<InputItem>, Compacted), String>;
 struct Job {
     key: String,
     shapes: Vec<Shape>,
+    cancel: CancelToken,
     handle: JoinHandle<Outcome>,
 }
 
@@ -114,7 +115,8 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
         if fits(&list[at].shapes, history) {
             return;
         }
-        list.remove(at);
+        let stale = list.remove(at);
+        stale.cancel.cancel();
     }
     let start = make();
     let shapes = start.history.iter().map(shape).collect();
@@ -126,6 +128,8 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
     let origin = crate::harness::current_origin();
     let recall = crate::harness::current_recall();
     let key = start.key.clone();
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
     let spawned = std::thread::Builder::new()
         .name("grokhub-compact-bg".into())
         .spawn(move || -> Outcome {
@@ -135,11 +139,10 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
             let _recall = crate::harness::RecallScope::enter(recall);
             let mut history = start.history;
             // Its own token: stopping the turn leaves the summary to finish
-            // for the next one.
-            let cancel = CancelToken::new();
+            // for the next one, while replacement/eviction cancels it.
             compact_transcript(
                 &*start.client,
-                &cancel,
+                &worker_cancel,
                 &start.model,
                 start.effort.as_deref(),
                 &start.conversation_id,
@@ -156,11 +159,12 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
     list.push(Job {
         key,
         shapes,
+        cancel,
         handle,
     });
     if list.len() > JOBS {
-        // The oldest is dropped; its thread finishes on its own.
-        list.remove(0);
+        let evicted = list.remove(0);
+        evicted.cancel.cancel();
     }
 }
 
@@ -174,6 +178,10 @@ pub fn take(key: &str, history: &[InputItem]) -> Option<(Vec<InputItem>, Compact
         let at = list.iter().position(|j| j.key == key)?;
         list.remove(at)
     };
+    if !fits(&job.shapes, history) {
+        job.cancel.cancel();
+        return None;
+    }
     let (mut rebuilt, done) = match job.handle.join() {
         Ok(Ok(out)) => out,
         Ok(Err(why)) => {
@@ -182,21 +190,24 @@ pub fn take(key: &str, history: &[InputItem]) -> Option<(Vec<InputItem>, Compact
         }
         Err(_) => return None,
     };
-    if !fits(&job.shapes, history) {
-        return None;
-    }
     rebuilt.extend_from_slice(&history[job.shapes.len()..]);
     crate::image_budget::apply_image_budget(&mut rebuilt);
     Some((rebuilt, done))
 }
 
-/// Drop the job for `key`, if any (its thread finishes on its own).
+/// Drop the job for `key`, if any, cancelling its worker.
 #[cfg(test)]
 pub fn forget(key: &str) {
-    jobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|j| j.key != key);
+    let mut list = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].key == key {
+            let dropped = list.remove(i);
+            dropped.cancel.cancel();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 #[cfg(test)]

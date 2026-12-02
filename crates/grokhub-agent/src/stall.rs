@@ -370,6 +370,9 @@ impl StallTracker {
             self.pending_hint = None;
             return None;
         }
+        if completed_todos < self.last_todo_completed {
+            self.last_todo_completed = completed_todos;
+        }
         if open_todos == 0 {
             self.rounds_without_todo_progress = 0;
             return None;
@@ -790,5 +793,22 @@ mod tests {
                 .is_none());
         }
         assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn todo_reset_lowers_high_water_mark_so_new_completions_reset_stalls() {
+        let mut tracker = StallTracker::default();
+        assert!(tracker.note_round_todos(0, 3).is_none());
+        // Todo list replaced with a smaller set having 0 completed.
+        assert!(tracker.note_round_todos(2, 0).is_none());
+        // Completing 1 todo in the fresh list still counts as progress.
+        assert!(tracker.note_round_todos(1, 1).is_none());
+        for _ in 0..(NO_TODO_PROGRESS_ROUNDS - 1) {
+            assert!(tracker.note_round_todos(1, 1).is_none());
+        }
+        assert!(matches!(
+            tracker.note_round_todos(1, 1),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
     }
 }
