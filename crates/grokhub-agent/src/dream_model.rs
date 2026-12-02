@@ -204,7 +204,7 @@ fn cap_text(text: &str, tokens: u32) -> String {
     text[..end].to_string()
 }
 
-fn strip_fence(text: &str) -> &str {
+pub(crate) fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let without = trimmed
         .strip_prefix("```json")
