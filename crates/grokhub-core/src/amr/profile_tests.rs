@@ -654,3 +654,78 @@ fn user_md_view_lists_facts_in_use_under_category_headings() {
         "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n# User\n\nNothing learned yet.\n"
     );
 }
+
+#[test]
+fn profile_admit_and_user_md_view_reject_chitchat_commands_and_soul_prompts() {
+    let chat = "chat:t1#9";
+    let rejected = [
+        ("lol", Reject::Chitchat),
+        ("haha", Reject::Chitchat),
+        ("sup girl", Reject::Chitchat),
+        ("hey baby girl", Reject::Chitchat),
+        ("sooo how are you", Reject::Chitchat),
+        ("its all good", Reject::Chitchat),
+        ("same just living the dream", Reject::Chitchat),
+        ("look there", Reject::Chitchat),
+        ("Run the shell command dir", Reject::ImperativeCommand),
+        (
+            "QA check: reply with just the word ok.",
+            Reject::ImperativeCommand,
+        ),
+        ("generate 5 pics", Reject::ImperativeCommand),
+        ("generate the images", Reject::ImperativeCommand),
+        (
+            "Don't just plan — drive the desktop now with computer-use. Summarize when done.",
+            Reject::ImperativeCommand,
+        ),
+        ("Use your look_at_screen tool", Reject::ImperativeCommand),
+        ("read the card", Reject::ImperativeCommand),
+        ("continue working that card", Reject::ImperativeCommand),
+        ("you stopped again keep going", Reject::ImperativeCommand),
+        ("how do I clear the cache in my browser", Reject::Question),
+        ("what time is it?", Reject::Question),
+    ];
+    for (body, expected) in rejected {
+        assert_eq!(admit_as(chat, body), Err(expected), "{body:?}");
+    }
+
+    // Boundary check: even if legacy polluted rows exist, user_md_view keeps SOUL directives
+    // and raw chat/command noise out of USER.md.
+    let tmp = Tmp::new("boundary");
+    let store = tmp.store();
+    store
+        .remember_unchecked(
+            &draft(
+                "fact-soul-leak",
+                "chat:t1#1",
+                "- Tone: playful. Light jokes, still helpful.",
+                Sensitivity::Plain,
+            ),
+            &Profile::default(),
+        )
+        .unwrap();
+    store
+        .remember_unchecked(
+            &draft("fact-noise", "chat:t1#2", "sup girl", Sensitivity::Plain),
+            &Profile::default(),
+        )
+        .unwrap();
+    store
+        .remember_unchecked(
+            &draft(
+                "fact-cmd",
+                "chat:t1#3",
+                "QA check: reply with just the word ok.",
+                Sensitivity::Plain,
+            ),
+            &Profile::default(),
+        )
+        .unwrap();
+    remember_line(&store, &line("Prefers dark theme", "chat:t1#4"), NOW).unwrap();
+    let (rows, _) = memory_rows(&store);
+    let view = user_md_view(&rows);
+    assert!(view.contains("Prefers dark theme"), "{view}");
+    assert!(!view.contains("Tone: playful"), "{view}");
+    assert!(!view.contains("sup girl"), "{view}");
+    assert!(!view.contains("QA check"), "{view}");
+}

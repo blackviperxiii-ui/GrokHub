@@ -4,8 +4,8 @@
 
 use sha2::{Digest, Sha256};
 
-use super::schema::{NodeDraft, NodeType, Sensitivity};
-use super::store::AmrStore;
+use super::schema::{Category, NodeDraft, NodeType, Profile, Sensitivity};
+use super::store::{AmrStore, ContextMeta};
 use super::AmrError;
 use crate::redact::redact_secrets;
 
@@ -131,6 +131,138 @@ pub fn remember_line(
             // Seen again: one more piece of evidence. Best effort, as before
             // this counted: a locked keyring or memory off leaves the count.
             let _ = store.touch(&id, now_ms);
+            Ok(Remembered::Known(id))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A synthesized contextual memory card (distinct from SOUL.md / MEMORY.md / USER.md).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ContextCard {
+    /// Synthesized insight statement stored as the card body.
+    pub summary: String,
+    /// Why this contextual insight was saved (distinct from SOUL/MEMORY/USER).
+    pub why_saved: String,
+    /// What was learned about the user, workflow, or environment.
+    pub learned: String,
+    /// What to keep watching, validating, or improving going forward.
+    pub continue_learning: String,
+    /// Category label (e.g. "preferences", "work", "workflow", "habits", "hardware").
+    pub category: String,
+    /// Provenance source (`chat:<thread>#<turn>`, `reflect:...`, `dream:...`, `user`, etc.).
+    pub source: String,
+    /// Optional tags (`["reflect"]`, `["context"]`, etc.).
+    pub tags: Vec<String>,
+    /// Confidence in 0.0..=1.0 (defaults to `0.75`).
+    pub confidence: f32,
+    /// Optional explicit node type override; when `None`, inferred via `user_model_type`.
+    pub node_type: Option<NodeType>,
+    /// Whether an explicit write revives a forgotten card with the same summary.
+    pub revive: bool,
+}
+
+impl Default for ContextCard {
+    fn default() -> Self {
+        Self {
+            summary: String::new(),
+            why_saved: String::new(),
+            learned: String::new(),
+            continue_learning: String::new(),
+            category: String::new(),
+            source: String::new(),
+            tags: Vec::new(),
+            confidence: 0.75,
+            node_type: None,
+            revive: false,
+        }
+    }
+}
+
+/// Persist a synthesized [`ContextCard`] as an AMR node with structured
+/// `why_saved`, `learned`, `continue_learning`, and `category` metadata.
+pub fn remember_context(
+    store: &AmrStore,
+    card: &ContextCard,
+    now_ms: u64,
+) -> Result<Remembered, AmrError> {
+    let raw_summary = if card.summary.trim().is_empty() {
+        card.learned.trim()
+    } else {
+        card.summary.trim()
+    };
+    let summary = raw_summary
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if summary.is_empty() {
+        return Err(AmrError::BadFrontmatter("body".into()));
+    }
+    let source = if card.source.trim().is_empty() {
+        "reflect:context"
+    } else {
+        card.source.trim()
+    };
+    let mut tags = card.tags.clone();
+    if tags.is_empty() {
+        tags.push("context".to_string());
+    }
+    let id = line_id(&summary);
+    let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let node_type = card
+        .node_type
+        .unwrap_or_else(|| super::signal::user_model_type(&summary));
+    let sensitivity = [
+        summary.as_str(),
+        card.why_saved.as_str(),
+        card.learned.as_str(),
+        card.continue_learning.as_str(),
+    ]
+    .into_iter()
+    .map(sensitivity_for)
+    .find(|s| s.sealed())
+    .unwrap_or(Sensitivity::Plain);
+    let draft = NodeDraft {
+        id,
+        node_type,
+        created: stamp.clone(),
+        updated: stamp,
+        source: source.to_string(),
+        confidence: card.confidence,
+        tags,
+        body: format!("{summary}\n"),
+        sensitivity,
+        consent_ref: String::new(),
+    };
+    let cat_trimmed = card.category.trim();
+    let profile = Profile {
+        category: (!cat_trimmed.is_empty())
+            .then(|| Category::parse(&cat_trimmed.to_ascii_lowercase()).ok())
+            .flatten(),
+        ..Profile::default()
+    };
+    let meta = ContextMeta {
+        why_saved: card.why_saved.trim().to_string(),
+        learned: card.learned.trim().to_string(),
+        continue_learning: card.continue_learning.trim().to_string(),
+        category: cat_trimmed.to_string(),
+    };
+    match store.remember_with_meta(&draft, &profile, &meta) {
+        Ok(id) => {
+            let id = id.as_str().to_string();
+            if draft.node_type.is_user_model() {
+                super::user_model::supersede_same_topic(store, &id)?;
+            }
+            Ok(Remembered::New(id))
+        }
+        Err(AmrError::DuplicateId(id)) => {
+            if card.revive {
+                store.revive(&id)?;
+            }
+            let _ = store.touch_context(&id, &meta, now_ms);
             Ok(Remembered::Known(id))
         }
         Err(err) => Err(err),
