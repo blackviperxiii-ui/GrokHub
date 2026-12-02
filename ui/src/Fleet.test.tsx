@@ -211,4 +211,52 @@ describe("Fleet page", () => {
     expect(api.fleetMachines).not.toHaveBeenCalled();
     expect(api.fleetUsage).not.toHaveBeenCalled();
   });
+
+  it("stops showing Checking when initial load fails and ignores stale usage polls after save", async () => {
+    api.fleetMachines.mockRejectedValueOnce("machines offline");
+    api.fleetUsage.mockRejectedValueOnce("usage offline");
+    const first = render(<Fleet />);
+    expect(await screen.findByText("Couldn’t load machines.")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Claude")).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Grok")).getByText("Unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+    first.unmount();
+
+    api.fleetMachines.mockResolvedValue([DESK]);
+    api.fleetUsage.mockResolvedValueOnce(USAGE);
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+
+    let resolveSlowPoll!: (u: FleetUsage) => void;
+    api.fleetUsage.mockReturnValueOnce(new Promise<FleetUsage>((r) => { resolveSlowPoll = r; }));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    const saved: FleetRow = { id: "cursor", windowPct: 55, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: NOW };
+    api.setFleetRow.mockResolvedValueOnce([saved, EMPTY_ROWS[1]]);
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    await userEvent.type(within(cursor).getByLabelText("Short window % used"), "55");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
+    expect(await within(cursor).findByText("Short window: 55% used")).toBeInTheDocument();
+
+    resolveSlowPoll(USAGE);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(within(screen.getByLabelText("Cursor")).getByText("Short window: 55% used")).toBeInTheDocument();
+  });
+
+  it("arranges coding plans in a grid and cancels manual editing on Escape", async () => {
+    const { container } = render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    expect(container.querySelector(".fleet-plans")).toContainElement(screen.getByLabelText("Claude"));
+    expect(container.querySelector(".fleet-plans")).toContainElement(screen.getByLabelText("Grok"));
+    expect(container.querySelector(".fleet-plans")).toContainElement(cursor);
+
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    const shortInput = within(cursor).getByLabelText("Short window % used");
+    shortInput.focus();
+    await userEvent.keyboard("{Escape}");
+    expect(within(cursor).queryByLabelText("Short window % used")).not.toBeInTheDocument();
+    expect(within(cursor).getByRole("button", { name: "Fill in" })).toBeInTheDocument();
+  });
 });

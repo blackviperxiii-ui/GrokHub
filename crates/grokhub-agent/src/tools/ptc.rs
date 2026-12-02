@@ -23,8 +23,34 @@ pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_SCRIPT_BYTES: usize = 32 * 1024;
 pub const MAX_TOOL_CALLS: usize = 32;
 pub const MAX_OUTPUT_CHARS: usize = 16_000;
+const MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES: u64 = 256 * 1024;
 const MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(20);
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((limit + 1) as u64)
+        .read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PTC output line exceeded {limit} bytes"),
+        ));
+    }
+    Ok(Some(line))
+}
+
+fn read_bounded_stderr<R: Read>(reader: R, limit: u64) -> String {
+    let mut buf = String::new();
+    let _ = reader.take(limit).read_to_string(&mut buf);
+    buf
+}
 
 /// Strict allowlist of read-only tools reachable over the PTC RPC bridge.
 /// Mutating, shell, desktop, and network tools are intentionally excluded.
@@ -300,10 +326,9 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let reader_handle = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
+            match read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES) {
+                Ok(None) => break,
+                Ok(Some(line)) => {
                     if line_tx.send(Ok(line)).is_err() {
                         break;
                     }
@@ -317,11 +342,9 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     });
 
     let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut se) = stderr {
-            let _ = se.read_to_string(&mut buf);
-        }
-        buf
+        stderr
+            .map(|se| read_bounded_stderr(se, MAX_STDERR_BYTES))
+            .unwrap_or_default()
     });
 
     let deadline = Instant::now() + timeout;
@@ -333,8 +356,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             let _ = child.kill();
             let _ = child.wait();
             drop(stdin);
-            let _ = reader_handle.join();
-            let _ = stderr_handle.join();
+            drop(line_rx);
             return ToolOutput::err(crate::gate::user_cancelled(NAME));
         }
         let now = Instant::now();
@@ -342,8 +364,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             let _ = child.kill();
             let _ = child.wait();
             drop(stdin);
-            let _ = reader_handle.join();
-            let _ = stderr_handle.join();
+            drop(line_rx);
             return ToolOutput::err(format!(
                 "PTC script timed out after {} ms",
                 timeout.as_millis()
@@ -421,12 +442,11 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
 
     drop(stdin);
     let status = child.wait().ok();
-    let _ = reader_handle.join();
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
     if let Some(out) = final_out {
         return out;
     }
+    let _ = reader_handle.join();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
     let code = status.and_then(|s| s.code()).unwrap_or(1);
     let detail = if stderr_text.trim().is_empty() {
         format!("PTC script exited with status {code} without a result")
@@ -558,5 +578,29 @@ print("HIT_CAP" if hit else "NO_CAP")
         assert!(out.failed);
         assert!(out.text.contains("timed out"), "{}", out.text);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_bounded_line_reads_valid_lines_until_eof_and_rejects_oversized() {
+        let mut ok = BufReader::new(b"abcd\nefgh\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut ok, 5).unwrap().as_deref(),
+            Some("abcd\n")
+        );
+        assert_eq!(
+            read_bounded_line(&mut ok, 5).unwrap().as_deref(),
+            Some("efgh\n")
+        );
+        assert_eq!(read_bounded_line(&mut ok, 5).unwrap(), None);
+
+        let mut too_big = BufReader::new(b"abcdef\n".as_slice());
+        let err = read_bounded_line(&mut too_big, 5).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_bounded_stderr_caps_oversized_output() {
+        let long = "x".repeat(64);
+        assert_eq!(read_bounded_stderr(long.as_bytes(), 16).len(), 16);
     }
 }
