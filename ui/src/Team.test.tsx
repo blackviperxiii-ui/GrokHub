@@ -394,4 +394,35 @@ describe("Team", () => {
     expect(await screen.findByText(TASKS_EMPTY)).toBeInTheDocument();
     expect(api.getAgentTasks).toHaveBeenCalledTimes(1);
   });
+
+  it("shows semantic pills and cancels agent and team forms on Escape", async () => {
+    api.getAgentTasks.mockResolvedValue([
+      {
+        id: "t-err",
+        from: "person",
+        to: "writer",
+        state: "TASK_STATE_FAILED",
+        asked: "Run task",
+        reply: "Stopped",
+        started_ms: 1,
+        ended_ms: 2,
+      },
+    ]);
+    render(<Team />);
+    await screen.findByRole("list", { name: "Task log" });
+    expect((await card("Writer")).getByText("Role")).toBeInTheDocument();
+    expect(within(screen.getByRole("listitem", { name: "You asked Writer" })).getByText("Failed")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "New role" }));
+    const agentForm = screen.getByRole("form", { name: "New role" });
+    within(agentForm).getByLabelText("Name").focus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("form", { name: "New role" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "New team" }));
+    const teamForm = screen.getByRole("form", { name: "New team" });
+    within(teamForm).getByLabelText("Name").focus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("form", { name: "New team" })).toBeNull();
+  });
 });

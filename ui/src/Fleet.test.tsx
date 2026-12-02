@@ -244,4 +244,19 @@ describe("Fleet page", () => {
     await Promise.resolve();
     expect(within(screen.getByLabelText("Cursor")).getByText("Short window: 55% used")).toBeInTheDocument();
   });
+
+  it("arranges coding plans in a grid and cancels manual editing on Escape", async () => {
+    const { container } = render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    expect(container.querySelector(".fleet-plans")).toContainElement(screen.getByLabelText("Claude"));
+    expect(container.querySelector(".fleet-plans")).toContainElement(screen.getByLabelText("Grok"));
+    expect(container.querySelector(".fleet-plans")).toContainElement(cursor);
+
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    const shortInput = within(cursor).getByLabelText("Short window % used");
+    shortInput.focus();
+    await userEvent.keyboard("{Escape}");
+    expect(within(cursor).queryByLabelText("Short window % used")).not.toBeInTheDocument();
+    expect(within(cursor).getByRole("button", { name: "Fill in" })).toBeInTheDocument();
+  });
 });
