@@ -2094,6 +2094,76 @@ describe("Chat", () => {
     screen.getByRole("log").focus();
     expect(screen.getByRole("log")).toHaveFocus();
   });
+
+  describe("model badge on the page", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    /** What the page shows: replies and badges, in document order. */
+    const onPage = () =>
+      Array.from(document.querySelectorAll('.bubble.assistant, [data-role="model-badge"]')).map(
+        (el) =>
+          el.matches('[data-role="model-badge"]')
+            ? `badge:${el.textContent}`
+            : `reply:${el.textContent}`,
+      );
+
+    const answer = async (label: string, ask: string, n: number, who: { model: string; text: string }) => {
+      const finish = holdTurn();
+      await userEvent.type(screen.getByLabelText(label), `${ask}{Enter}`);
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+      emit(id, { kind: "text", text: `Reply ${n}.` });
+      emit(id, { kind: "modelLine", text: who.text, model: who.model });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      return id as string;
+    };
+
+    const FIVE = [QWEN, QWEN, GROK, GROK, QWEN];
+    const FIVE_ON_PAGE = [
+      "reply:Reply 1.",
+      "badge:Qwen3-Coder 30B-A3B",
+      "reply:Reply 2.",
+      "reply:Reply 3.",
+      "badge:Grok 4.7",
+      "reply:Reply 4.",
+      "reply:Reply 5.",
+      "badge:Qwen3-Coder 30B-A3B",
+    ];
+
+    it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer("Message", `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+      const badge = document.querySelector('[data-role="model-badge"]');
+      expect(badge?.tagName).toBe("SPAN");
+      expect(badge).toHaveClass("badge", "model-badge");
+      expect(badge?.closest(".model-badge-wrap")).not.toBeNull();
+    });
+
+    it("Code (embedded) shows the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} embedded />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer(AGENT_PLACEHOLDER, `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+    });
+
+    it("a new chat starts over: its first reply shows the badge again", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const first = await answer("Message", "one", 1, QWEN);
+      await answer("Message", "two", 2, QWEN);
+      expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
+      await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
+      await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+      const next = await answer("Message", "three", 3, QWEN);
+      expect(next).not.toBe(first);
+      expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+  });
 });
 
 describe("applyEvent", () => {
@@ -2181,6 +2251,100 @@ describe("applyEvent", () => {
       { kind: "findings", items: [], fixes: [], doAll: null },
     ]);
     expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
+  });
+
+  describe("model badge: the first reply, then only a change of model", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
+      let next = applyEvent([...items, { kind: "user", text: `ask ${n}` }], {
+        kind: "text",
+        text: `Reply ${n}.`,
+      });
+      next = applyEvent(next, { kind: "modelLine", text: who.text, model: who.model });
+      return applyEvent(next, { kind: "done", stop: "end_turn" });
+    };
+
+    /** The replies and badges in the order they sit in the list. */
+    const sequence = (items: Item[]) =>
+      items.flatMap((item) =>
+        item.kind === "assistant"
+          ? [`reply:${item.text}`]
+          : item.kind === "modelLine"
+            ? [`badge:${item.text}`]
+            : [],
+      );
+
+    it("three replies on one on-device model: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("A, A, B, B, A: badges under replies 1, 3 and 5 only", () => {
+      let items: Item[] = [];
+      [QWEN, QWEN, GROK, GROK, QWEN].forEach((who, i) => {
+        items = reply(items, i + 1, who);
+      });
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+        "badge:Grok 4.7",
+        "reply:Reply 4.",
+        "reply:Reply 5.",
+        "badge:Qwen3-Coder 30B-A3B",
+      ]);
+    });
+
+    it("three replies on grok-4.7: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, GROK);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Grok 4.7",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("a fresh chat's first reply shows the badge even when the last chat ended on that model", () => {
+      let before: Item[] = [];
+      for (const n of [1, 2]) before = reply(before, n, QWEN);
+      const fresh = reply([], 1, QWEN);
+      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
+      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+
+    it("a hidden repeat takes its under-bar marker and warning with it", () => {
+      let items = reply([], 1, QWEN);
+      items = applyEvent(items, { kind: "text", text: "Reply 2." });
+      const again = applyEvent(items, {
+        kind: "modelLine",
+        text: QWEN.text,
+        model: QWEN.model,
+        underBar: true,
+        warning: "The picture wasn't read.",
+      });
+      expect(again).toEqual(items);
+      const switched = applyEvent(items, {
+        kind: "modelLine",
+        text: GROK.text,
+        model: GROK.model,
+        underBar: true,
+      });
+      expect(switched.filter((item) => item.kind === "modelLine")).toEqual([
+        { kind: "modelLine", text: QWEN.text, model: QWEN.model },
+        { kind: "modelLine", text: GROK.text, model: GROK.model, underBar: true },
+      ]);
+    });
   });
 
   it("joins text, starts a new bubble after a tool, and updates a tool card in place", () => {

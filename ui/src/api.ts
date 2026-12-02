@@ -259,9 +259,11 @@ export type ChatEvent =
       undo: string[];
       steps: { title: string; failed: boolean }[];
     }
-  /** Model badge under an on-device reply (Order 0.104): display name, optional
-   * under-bar marker, optional non-routing warning. Before Done; never saved. */
-  | { kind: "modelLine"; text: string; underBar?: boolean; warning?: string }
+  /** Model badge under a reply (Order 0.104): display name, optional
+   * under-bar marker, optional non-routing warning. `model` is the id that
+   * answered; the chat shows the badge on the first reply and when it changes.
+   * Before Done; never saved. */
+  | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
   /** The evidence receipt for the turn that just ended. */
   | {
       kind: "evidence";

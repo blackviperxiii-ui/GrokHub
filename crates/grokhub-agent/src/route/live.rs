@@ -2615,10 +2615,14 @@ pub fn stream_routed(
     note_here(class, &req.conversation_id, active_on_device, must_stay);
     if !class.trim().starts_with("background:") {
         STEP_ON_DEVICE.with(|s| s.set(active_on_device));
-        // A step answered elsewhere: the line under the reply names only the
-        // on-device model that answered the turn's last step.
+        // The line under the reply names the model that answered the turn's
+        // last step: an on-device one keeps its own line (kept by the local
+        // route), a cloud one gets its line here. A helper's steps get none.
         if !active_on_device {
             super::local_live::forget_line(&req.conversation_id);
+            if out.is_ok() && !in_helper() {
+                super::local_live::note_cloud_reply(&req.conversation_id, &active_model);
+            }
         }
     }
     if active_on_device {

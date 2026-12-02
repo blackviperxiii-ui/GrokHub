@@ -470,6 +470,19 @@ function sameTurnReply(items: Item[], text: string): boolean {
   return false;
 }
 
+/** Whether a reply answered by `model` shows the model badge: the first
+ * reply of the chat, or one whose model differs from the previous reply's.
+ * The previous reply's model is the newest badge's, since a reply that
+ * would repeat it is never kept. A reply with no model id always shows. */
+export function modelBadgeShows(items: Item[], model: string | undefined): boolean {
+  if (model === undefined) return true;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "modelLine" && item.model !== undefined) return item.model !== model;
+  }
+  return true;
+}
+
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
   switch (event.kind) {
     case "text": {
@@ -547,8 +560,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "findings":
     case "evidence":
       return [...items, { ...event }];
-    // The model line sits right under the reply it names.
+    // The model line sits right under the reply it names, and only when it
+    // is news: the chat's first, or a different model than the reply before.
     case "modelLine": {
+      if (!modelBadgeShows(items, event.model)) return items;
       let at = items.length;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
