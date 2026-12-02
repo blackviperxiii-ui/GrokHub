@@ -94,12 +94,14 @@ pub use write::{
 /// The dream leaves these alone; "Forget these" in Settings retires them.
 pub const SCOPE_SOURCE_PREFIX: &str = "scope:";
 
-/// A node from this source never shows on Personal or reaches the model: a
-/// folder grant's file lines, per-site browsing lines and machine state are
-/// not facts about the user.
-/// Settings > Permissions still lists them and "Forget these" retires them.
+/// A node from this source never shows on Personal or enters the agent's
+/// `<user>` profile block: installed apps, folder files, per-site browsing
+/// lines and machine state are not facts about who the user is.
+/// Settings > Permissions still lists them ("Forget these" retires them)
+/// and on-demand library queries still read `ScopeIndex::recallable`.
 pub fn is_profile_excluded_source(source: &str) -> bool {
-    source.starts_with("scope:files:")
+    source.starts_with("scope:apps")
+        || source.starts_with("scope:files:")
         || source.starts_with("scope:browser_history:")
         || source.starts_with("scope:system_state")
 }
