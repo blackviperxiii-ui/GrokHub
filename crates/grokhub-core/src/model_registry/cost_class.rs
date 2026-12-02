@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::entitlement::Credential;
-use super::record::{ModelRecord, SourceKind};
+use super::record::{ModelRecord, ModelState, SourceKind};
 use super::Registry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -194,14 +194,25 @@ pub fn probe_class(reg: &Registry, cred: Credential, id: &str) -> CostClass {
     if cred != Credential::Plan {
         return CostClass::Unknown;
     }
-    classify(
+    let class = classify(
         reg,
         id,
         cred,
         false,
         RouteOpts::default(),
         DEFAULT_CEILING_USD_PER_M,
-    )
+    );
+    if class == CostClass::Unknown {
+        if let Some(rec) = reg.get(id) {
+            if rec.state == ModelState::Quarantined
+                && rec.sources.contains(&SourceKind::XaiApi)
+                && fast_base(reg, id).is_none()
+            {
+                return CostClass::Included;
+            }
+        }
+    }
+    class
 }
 
 #[cfg(test)]
@@ -428,5 +439,22 @@ mod tests {
             CostClass::NewProvider
         );
         assert_eq!(CostClass::NewProvider.as_str(), "new_provider");
+    }
+
+    #[test]
+    fn quarantined_plan_xai_model_keeps_included_probe_class() {
+        let mut quarantined = row("grok-4.7", Some(150_000), BOTH);
+        quarantined.state = ModelState::Quarantined;
+        let mut gb_only = row("grok-code-fast", None, &[SourceKind::GrokBuild]);
+        gb_only.state = ModelState::Quarantined;
+        let r = reg(vec![quarantined, gb_only]);
+        assert_eq!(
+            probe_class(&r, Credential::Plan, "grok-4.7"),
+            CostClass::Included
+        );
+        assert_eq!(
+            probe_class(&r, Credential::Plan, "grok-code-fast"),
+            CostClass::Unknown
+        );
     }
 }

@@ -3310,7 +3310,18 @@ fn the_backup_is_the_next_pick_from_the_same_filter() {
         ..super::policy::Fit::default()
     };
     let backup = |primary: &str, n: &providers::PickNeed, ctx| {
-        providers::openrouter_backup(&reg, &none(), &table, "debug", primary, n, fit(ctx), NOW)
+        providers::openrouter_backup(
+            &reg,
+            &none(),
+            &table,
+            &Default::default(),
+            &Default::default(),
+            "debug",
+            primary,
+            n,
+            fit(ctx),
+            NOW,
+        )
     };
     assert_eq!(
         backup(

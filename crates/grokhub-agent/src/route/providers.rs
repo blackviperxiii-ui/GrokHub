@@ -1171,6 +1171,8 @@ pub fn openrouter_backup(
     reg: &Registry,
     profiles: &BTreeMap<String, ModelProfile>,
     table: &super::table::RoutingTable,
+    bench: &super::user_bench::UserBench,
+    or_quota: &grokhub_core::model_registry::quota::OpenRouterQuota,
     class: &str,
     primary: &str,
     need: &PickNeed,
@@ -1185,6 +1187,9 @@ pub fn openrouter_backup(
             id.as_str() != primary
                 && split_provider_model(id).is_some_and(|(p, _)| p == pid)
                 && super::policy::is_new_provider(reg, id)
+                && !r.probation_failed()
+                && !bench.matches_model(id)
+                && or_quota.permits(grokhub_core::model_registry::discover::is_free_model(id))
                 && super::policy::fits_any_cost(reg, profiles, id, fit, now_ms)
                 && auto_pickable(id, &r.meta, need)
         })
@@ -1273,9 +1278,11 @@ pub fn openai_body(model: &str, effort: Option<&str>, req: &ResponsesRequest) ->
             } => {
                 let call = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}});
                 match messages.last_mut() {
-                    Some(m) if m["role"] == "assistant" && m.get("tool_calls").is_some() => {
-                        if let Some(calls) = m["tool_calls"].as_array_mut() {
+                    Some(m) if m["role"] == "assistant" => {
+                        if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
                             calls.push(call);
+                        } else {
+                            m["tool_calls"] = json!([call]);
                         }
                     }
                     _ => messages.push(
@@ -1860,7 +1867,7 @@ impl OpenAiStream {
             .unwrap_or(502);
         let body = json!({ "error": e }).to_string();
         self.error_status = Some((status, body.clone()));
-        error_of(status, &body, true)
+        error_of(status, &body, &[], true)
     }
 
     fn event(&mut self, v: &Value, sink: &mut dyn FnMut(StreamEvent)) -> Result<(), ClientError> {
@@ -2326,9 +2333,22 @@ pub fn is_openrouter_host(host: &str) -> bool {
     host_is(host, "openrouter.ai")
 }
 
+fn retry_after_header(headers: &[(String, String)]) -> Option<u64> {
+    headers.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().parse::<u64>().ok())
+            .flatten()
+    })
+}
+
 /// `openrouter`: the reply came from openrouter.ai, whose 404s name the
 /// account's privacy settings; any other host keeps its own error.
-fn error_of(status: u16, body: &str, openrouter: bool) -> ClientError {
+fn error_of(
+    status: u16,
+    body: &str,
+    headers: &[(String, String)],
+    openrouter: bool,
+) -> ClientError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let msg = v["error"]["message"]
         .as_str()
@@ -2338,10 +2358,21 @@ fn error_of(status: u16, body: &str, openrouter: bool) -> ClientError {
     if openrouter && policy_refusal(status, msg) {
         return ClientError::Protocol(POLICY_REFUSED.to_string());
     }
+    let redacted = grokhub_core::redact_secrets(msg);
+    if status == 400
+        && msg
+            .to_ascii_lowercase()
+            .contains("credit balance is too low")
+    {
+        return ClientError::PaymentRequired {
+            status,
+            message: redacted,
+        };
+    }
     map_http_status(
         status,
-        &grokhub_core::redact_secrets(msg),
-        None,
+        &redacted,
+        retry_after_header(headers),
         AuthKind::ApiKey,
     )
 }
@@ -2387,6 +2418,7 @@ fn prepare_call(
     span_id: &str,
     cancel: &CancelToken,
     stream: bool,
+    park: bool,
 ) -> Result<Prep, ClientError> {
     let (pid, wire_model) = split_provider_model(model)
         .ok_or_else(|| ClientError::Protocol(format!("`{model}` is not a provider model")))?;
@@ -2420,14 +2452,20 @@ fn prepare_call(
         span_id,
         ..EgressReq::new(&url, data)
     };
-    provider_or_park(
-        config_dir,
-        &egress,
-        PROVIDER_TOOL,
-        crate::harness::APPROVAL_TTL,
-        &mut || cancel.is_cancelled(),
-    )
-    .map_err(ClientError::Protocol)?;
+    if park {
+        provider_or_park(
+            config_dir,
+            &egress,
+            PROVIDER_TOOL,
+            crate::harness::APPROVAL_TTL,
+            &mut || cancel.is_cancelled(),
+        )
+        .map_err(ClientError::Protocol)?;
+    } else if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
+        guard_provider(config_dir, &egress)
+    {
+        return Err(ClientError::Protocol(reason));
+    }
     if cancel.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
@@ -2485,7 +2523,7 @@ pub fn call_model(
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, false,
+        config_dir, class, model, effort, req, data, span_id, cancel, false, true,
     )? {
         Prep::Held(turn) => return Ok(*turn),
         Prep::Ready(r) => r,
@@ -2516,7 +2554,7 @@ pub fn call_model(
             &r.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(r.status, &r.body, ready.openrouter));
+        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let mut turn = match ready.p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
@@ -2572,7 +2610,7 @@ pub fn stream_model(
         return Ok(turn);
     }
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, true,
+        config_dir, class, model, effort, req, data, span_id, cancel, true, true,
     )? {
         Prep::Held(turn) => {
             if !turn.text.is_empty() {
@@ -2620,7 +2658,7 @@ pub fn stream_model(
             &s.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(s.status, &text, ready.openrouter));
+        return Err(error_of(s.status, &text, &s.headers, ready.openrouter));
     }
     let headers = std::mem::take(&mut s.headers);
     if ready.p.kind == ProviderKind::OpenAiCompatible {
@@ -2783,6 +2821,7 @@ pub fn probe_model(
         span_id,
         &cancel,
         false,
+        false,
     )? {
         // Held back before the wire (a cancel, a spend hold): that says
         // nothing about the model.
@@ -2812,7 +2851,7 @@ pub fn probe_model(
             &r.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(r.status, &r.body, ready.openrouter));
+        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let turn = match ready.p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
@@ -2857,7 +2896,7 @@ pub fn live_listing(config_dir: &Path, id: &str) -> Result<usize, ClientError> {
         .get(&url, &p.headers(&key))
         .map_err(|e| ClientError::Transport(grokhub_core::redact_secrets(&e)))?;
     if !(200..300).contains(&r.status) {
-        return Err(error_of(r.status, &r.body, p.is_openrouter()));
+        return Err(error_of(r.status, &r.body, &r.headers, p.is_openrouter()));
     }
     let rows = match p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_compatible_catalog(&p.id, &r.body),
@@ -2898,10 +2937,14 @@ fn call_backup(
         ctx_tokens,
         grok_build: false,
     };
+    let bench = super::user_bench::load(config_dir);
+    let quota = grokhub_core::model_registry::store::load_quota(config_dir);
     openrouter_backup(
         reg,
         profiles,
         &super::table::load_table(config_dir),
+        &bench,
+        &quota.openrouter,
         class,
         model,
         &need,
@@ -2952,5 +2995,149 @@ mod tests {
         let mut fold = DummyFold { events: Vec::new() };
         let err = read_stream(Cursor::new(raw), &cancel, &mut |_| {}, &mut fold).unwrap_err();
         assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn openai_body_merges_assistant_text_and_tool_calls_and_errors_keep_retry_after() {
+        let req = ResponsesRequest {
+            text_format: None,
+            model: "openrouter/vendor/m".into(),
+            effort: None,
+            input: vec![
+                InputItem::Message {
+                    role: "assistant".into(),
+                    content: vec![ContentPart::InputText("checking".into())],
+                },
+                InputItem::FunctionCall {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+            conversation_id: String::new(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+        };
+        let body = openai_body("vendor/m", None, &req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["content"], "checking");
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 1);
+
+        let err_429 = error_of(
+            429,
+            r#"{"error":{"message":"slow down"}}"#,
+            &[("Retry-After".into(), "7".into())],
+            false,
+        );
+        assert_eq!(
+            err_429,
+            ClientError::RateLimited {
+                retry_after_secs: Some(7),
+                message: "slow down".into()
+            }
+        );
+
+        let err_credit = error_of(
+            400,
+            r#"{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            err_credit,
+            ClientError::PaymentRequired { status: 400, .. }
+        ));
+    }
+
+    #[test]
+    fn openrouter_backup_respects_bench_quota_and_probation() {
+        use grokhub_core::model_registry::probation::{Probation, Stage};
+        use grokhub_core::model_registry::quota::{OpenRouterQuota, OpenRouterState};
+        use grokhub_core::model_registry::{ModelMeta, ModelRecord, Prices};
+        let mut reg = Registry::default();
+        let mk = |id: &str| ModelRecord {
+            meta: ModelMeta {
+                id: id.into(),
+                prices: Prices {
+                    prompt: Some(1_000),
+                    completion: Some(2_000),
+                    ..Prices::default()
+                },
+                tool_calling: Some(true),
+                reasoning: Some(true),
+                context_length: Some(128_000),
+                ..ModelMeta::default()
+            },
+            sources: vec![grokhub_core::model_registry::SourceKind::OpenAiCompatible],
+            ..ModelRecord::default()
+        };
+        reg.models.insert(
+            "openrouter/v/primary:free".into(),
+            mk("openrouter/v/primary:free"),
+        );
+        let mut prob_fail = mk("openrouter/v/probfail:free");
+        prob_fail.probation = Some(Probation {
+            stage: Stage::Failed,
+            ..Default::default()
+        });
+        reg.models
+            .insert("openrouter/v/probfail:free".into(), prob_fail);
+        reg.models.insert(
+            "openrouter/v/benched:free".into(),
+            mk("openrouter/v/benched:free"),
+        );
+        reg.models
+            .insert("openrouter/v/paid".into(), mk("openrouter/v/paid"));
+        reg.models
+            .insert("openrouter/v/ok:free".into(), mk("openrouter/v/ok:free"));
+
+        let mut bench = super::super::user_bench::UserBench::default();
+        bench.entries.push(super::super::user_bench::BenchEntry {
+            id: "openrouter/v/benched:free".into(),
+            label: "openrouter/v/benched:free".into(),
+            benched_at_ms: 0,
+        });
+        let free_only = OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            free_daily_remaining: Some(10),
+            ..Default::default()
+        };
+        let need = PickNeed {
+            tools: true,
+            reasoning: true,
+            ctx_tokens: 1_000,
+        };
+        let picked = openrouter_backup(
+            &reg,
+            &BTreeMap::new(),
+            &super::super::table::RoutingTable::default(),
+            &bench,
+            &free_only,
+            "debug",
+            "openrouter/v/primary:free",
+            &need,
+            super::super::policy::Fit {
+                needs_tools: true,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert_eq!(picked.as_deref(), Some("openrouter/v/ok:free"));
+    }
+
+    #[test]
+    fn probe_model_fails_fast_without_parking_a_card() {
+        let dir = crate::harness::test_dir("or-probe-no-park");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        use_vault_for(&dir, std::sync::Arc::new(MemoryVault::default()));
+        let p = add_provider(&dir, "https://api.openai.com/v1", "sk-test-key-1234", 1_000).unwrap();
+        let model = format!("{}/gpt-5", p.id);
+        let err = probe_model(&dir, &model, TrialProbe::Text, "span-1").unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+        assert!(crate::harness::pending_parks(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
