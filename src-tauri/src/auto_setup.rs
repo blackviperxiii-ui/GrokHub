@@ -236,7 +236,6 @@ impl Target for Tuner<'_> {
             Key::Suggestions => Value::Bool(b.suggestions),
             Key::Personality => Value::pick(talk_word(&s.personality)),
             Key::Approvals => Value::pick(match s.approvals {
-                Approvals::Ask => "ask",
                 Approvals::Auto => "risky",
                 Approvals::Always => "always",
             }),
@@ -285,12 +284,12 @@ impl Target for Tuner<'_> {
                 s.personality = id.to_string();
             }
             (Key::Approvals, Value::Pick(a)) => {
-                // "Always approve" was the person's own pick: leave it.
+                // Always is the default and the person's own pick: leave it.
                 if s.approvals == Approvals::Always {
                     return false;
                 }
+                // Nothing asks now: only "risky" (Auto) is a pick to make.
                 s.approvals = match a.as_str() {
-                    "ask" => Approvals::Ask,
                     "risky" => Approvals::Auto,
                     _ => return false,
                 };

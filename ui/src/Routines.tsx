@@ -12,7 +12,8 @@ import {
 } from "./routinesApi";
 import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
-import { ago } from "./Workboard";
+import { ago } from "./ago";
+import "./Workboard.css";
 
 export const ROUTINES_NOTE =
   "Routines are fixed steps saved from a chat turn. They run with no model unless a step needs one, so they're fast and cheap.";
@@ -119,9 +120,16 @@ export function Routines() {
 
   return (
     <section className="routines" aria-label="Routines">
-      <h3>Routines</h3>
+      <div className="wb-section-head">
+        <h3>Routines</h3>
+        {rows.length > 0 && <span className="wb-section-meta">{rows.length}</span>}
+      </div>
       <p className="note">{ROUTINES_NOTE}</p>
-      {rows.length === 0 && <p className="empty">{ROUTINES_EMPTY}</p>}
+      {rows.length === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">{ROUTINES_EMPTY}</p>
+        </div>
+      )}
       {note && (
         <p className="note" role="status">
           {note}
@@ -222,7 +230,7 @@ export function Routines() {
                     </>
                   )}
                   {!broken && (
-                    <button type="button" disabled={busy !== null} onClick={() => void run(row.name)}>
+                    <button type="button" className="wb-card-primary" disabled={busy !== null} onClick={() => void run(row.name)}>
                       {busy === row.name ? "Running…" : "Run now"}
                     </button>
                   )}

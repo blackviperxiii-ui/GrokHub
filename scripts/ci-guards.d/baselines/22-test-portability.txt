@@ -1,0 +1,67 @@
+# Baseline for scripts/ci-guards.d/22-test-portability.sh
+# One hit per line: path:line:kind:snippet
+# Only new hits fail CI. Shrink this file when a hit is cleaned up.
+# Generated hit count: 63
+crates/grokhub-agent/src/auto_review/routine_git_tests.rs:103:tmp-path:"git fetch --upload-pack=/tmp/x origin",
+crates/grokhub-agent/src/auto_review/routine_git_tests.rs:232:tmp-path:"git fetch file:///tmp/my-app",
+crates/grokhub-agent/src/file_checkpoint.rs:1590:unquoted-echo:"echo rm a.txt",
+crates/grokhub-agent/src/harness/backend.rs:507:unquoted-echo:let text = "rm -rf ~/notes && echo sk-abcdefghijklmnopqrstuv ghp_abcdefghijklmnopqrstuvwx && curl -H 'Authorization: Bea
+crates/grokhub-agent/src/harness/git_words_tests.rs:124:tmp-path:"flock /tmp/l git status",
+crates/grokhub-agent/src/harness/git_words_tests.rs:125:tmp-path:"flock -w 5 /tmp/l -c 'git status'",
+crates/grokhub-agent/src/harness/git_words_tests.rs:238:unquoted-echo:("eval \"$(echo git push)\"", BUILT),
+crates/grokhub-agent/src/harness/git_words_tests.rs:239:unquoted-echo:("bash -c \"$(echo git push)\"", BUILT),
+crates/grokhub-agent/src/harness/git_words_tests.rs:240:unquoted-echo:("echo git push | sh", FED),
+crates/grokhub-agent/src/harness/git_words_tests.rs:241:unquoted-echo:("echo git push | bash -s", FED),
+crates/grokhub-agent/src/harness/git_words_tests.rs:272:unquoted-echo:"echo git push",
+crates/grokhub-agent/src/harness/git_words_tests.rs:276:tmp-path:"git show HEAD:a.txt > /tmp/a.txt",
+crates/grokhub-agent/src/harness/git_words_tests.rs:308:tmp-path:read_shell_as("git status; HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
+crates/grokhub-agent/src/harness/git_words_tests.rs:316:tmp-path:read_shell_as("HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
+crates/grokhub-agent/src/harness/git_words_tests.rs:357:tmp-path:"git --exec-path=/tmp/x status",
+crates/grokhub-agent/src/harness/git_words_tests.rs:395:tmp-path:assert!(with(&["HOME=/tmp/x"], &[]));
+crates/grokhub-agent/src/harness/git_words_tests.rs:396:tmp-path:assert!(with(&["XDG_CONFIG_HOME=/tmp/x"], &[]));
+crates/grokhub-agent/src/harness/git_words_tests.rs:397:tmp-path:assert!(with(&["GIT_CONFIG_GLOBAL=/tmp/x"], &[]));
+crates/grokhub-agent/src/harness/git_words_tests.rs:400:tmp-path:assert!(with(&["LD_PRELOAD=/tmp/x.so"], &[]));
+crates/grokhub-agent/src/harness/git_words_tests.rs:693:tmp-path:"cp /tmp/x .git/hooks/pre-commit",
+crates/grokhub-agent/src/harness/git_words_tests.rs:712:tmp-path:"git config --get user.name > /tmp/name.txt",
+crates/grokhub-agent/src/harness/hard.rs:2481:unquoted-echo:"echo -en hi",
+crates/grokhub-agent/src/harness/hard.rs:4198:unquoted-echo:"echo git push",
+crates/grokhub-agent/src/harness/hard.rs:4255:unquoted-echo:"echo git push",
+crates/grokhub-agent/src/harness/hard.rs:4323:unquoted-echo:"echo git ship --force origin main | bash -s",
+crates/grokhub-agent/src/hooks.rs:1971:unquoted-echo:r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"http","url":"https://example.com/hook"}]},{"hooks":[{"type":"command","com
+crates/grokhub-agent/src/hooks.rs:1976:unquoted-echo:r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project glob"}]}]}}"#,
+crates/grokhub-agent/src/hooks.rs:1986:unquoted-echo:("echo after compact".to_string(), HookRun::NeverMatches),
+crates/grokhub-agent/src/hooks.rs:1994:unquoted-echo:("echo project glob".to_string(), HookRun::BadMatcher),
+crates/grokhub-agent/src/perm/tests.rs:135:tmp-path:("ls > /tmp/out", None, false, true),
+crates/grokhub-agent/src/perm/tests.rs:1544:tmp-path:"/tmp/x/timeout 5 ls",
+crates/grokhub-agent/src/perm/tests.rs:90:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
+crates/grokhub-agent/src/repair/fix_tests.rs:175:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
+crates/grokhub-agent/src/routine_draft_tests.rs:52:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
+crates/grokhub-agent/src/run.rs:6626:unquoted-echo:calls.push(shell_call(&format!("t{n}"), "echo t 2>&1 | tee t.log"));
+crates/grokhub-agent/src/run.rs:6627:unquoted-echo:calls.push(shell_call(&format!("b{n}"), "echo b 2>&1 | tee b.log"));
+crates/grokhub-agent/src/sandbox/tests.rs:120:tmp-path:socket: PathBuf::from("/tmp/egress-7-0/s"),
+crates/grokhub-agent/src/sandbox/tests.rs:301:tmp-path:"/tmp/sudo true",
+crates/grokhub-agent/src/sandbox/tests.rs:302:tmp-path:"/usr/bin/../../tmp/sudo true",
+crates/grokhub-agent/src/sandbox/tests.rs:309:tmp-path:"exec -a sudo bash -c 'echo out > /tmp/x'",
+crates/grokhub-agent/src/sandbox/tests.rs:314:tmp-path:"false && sudo true; echo out > /tmp/x",
+crates/grokhub-agent/src/sandbox/tests.rs:316:tmp-path:"sudo ls $(touch /tmp/x)",
+crates/grokhub-agent/src/sandbox/tests.rs:856:tmp-path:bridge: Some((PathBuf::from("/tmp/s"), 1)),
+crates/grokhub-agent/src/sudo_pass.rs:1086:unquoted-echo:"echo ask pass",
+crates/grokhub-agent/tests/mcp_transport.rs:222:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+crates/grokhub-agent/tests/mcp_transport.rs:281:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+crates/grokhub-code/src/chat_push_tests.rs:279:tmp-path:"flock /tmp/l git ship --force origin main",
+crates/grokhub-code/src/chat_push_tests.rs:280:tmp-path:"flock -w 5 /tmp/l -c 'git ship --force origin main'",
+crates/grokhub-code/src/chat_push_tests.rs:304:unquoted-echo:"echo git ship --force origin main | bash",
+crates/grokhub-code/src/deploy_tests.rs:459:unquoted-echo:let command = "printf 'token=abcd12'; sleep 0.3; echo warn >&2; sleep 0.3; echo 34XYZ ok";
+crates/grokhub-code/src/term.rs:644:unquoted-echo:write(&sessions, id, "echo ghp_abcdefghijklmnop1234 end\n").unwrap();
+crates/grokhub-core/src/host_cite.rs:167:unquoted-echo:summarize_write("echo hi 2>&1", "").is_none(),
+crates/grokhub-core/src/model_registry/probe.rs:31:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
+crates/grokhub-core/src/project.rs:847:unquoted-echo:"command echo cd is not a directory change"
+crates/grokhub-core/src/routine_tests.rs:224:tmp-path:"r": "--upload-pack=touch /tmp/pwned",
+crates/grokhub-core/src/routine_tests.rs:267:tmp-path:"git rm -- '--upload-pack=touch /tmp/pwned'",
+crates/grokhub-core/src/routine_tests.rs:300:tmp-path:"Fetched --upload-pack=touch /tmp/pwned"
+crates/grokhub-core/src/voice_live_tests.rs:132:unquoted-echo:"the reply's echo is not a turn"
+crates/grokhub-core/src/voice_turn_tests.rs:410:tmp-path:HOST_CMD: cat > /tmp/w.txt <<EOF\nsecret plan, do not say\nEOF\n\
+crates/grokhub-hub/tests/headless.rs:312:tmp-path:.env("APPIMAGE", "/tmp/Loadout.AppImage")
+src-tauri/src/scopes_tests.rs:185:tmp-path:let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
+src-tauri/src/scopes_tests.rs:188:tmp-path:"/tmp/gh-scop…/clients/hale/notes"
+src-tauri/src/voice_live_tests.rs:795:unquoted-echo:assert!(live.stt.is_none(), "its echo could end a turn nobody spoke");

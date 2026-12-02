@@ -619,7 +619,7 @@ fn this_computers_model_costs_nothing_and_a_provider_is_priced_high() {
     assert!(Provider::parse("bard").is_err());
 }
 
-/// Plans, waits for approval, then writes the change the plan named.
+/// Writes its steps as a todo row, makes the change, closes the row.
 struct Planner;
 
 impl ModelClient for Planner {
@@ -635,7 +635,7 @@ impl ModelClient for Planner {
         });
         let call = |name: &str, args: &str| TurnOutput {
             calls: vec![crate::FunctionCall {
-                call_id: format!("c-{name}"),
+                call_id: format!("c-{name}-{}", args.len()),
                 name: name.into(),
                 arguments: args.into(),
             }],
@@ -649,10 +649,17 @@ impl ModelClient for Planner {
             });
         }
         Ok(match last {
-            None => call("exit_plan_mode", r#"{"plan":"Set fps_cap to 165."}"#),
-            Some(out) if out.contains("Plan approved") => call(
+            None => call(
+                "todo_write",
+                r#"{"todos":[{"id":"fps","content":"Set fps_cap to 165","status":"in_progress"}]}"#,
+            ),
+            Some(out) if out.contains("[in_progress] fps: Set fps_cap to 165") => call(
                 "write",
                 r#"{"path":"configs/game.ini","content":"[Display]\nresolution=2560x1440\nfps_cap=165\nvsync=0\n"}"#,
+            ),
+            Some(out) if !out.contains("[completed] fps: Set fps_cap to 165") => call(
+                "todo_write",
+                r#"{"merge":true,"todos":[{"id":"fps","status":"completed"}]}"#,
             ),
             Some(_) => {
                 sink(StreamEvent::TextDelta("Done, fps_cap is 165.".into()));
@@ -666,10 +673,10 @@ impl ModelClient for Planner {
 }
 
 #[test]
-fn a_plan_mode_case_gets_its_plan_approved_and_finishes() {
+fn a_todo_case_writes_its_rows_and_finishes() {
     let opts = LiveOpts {
         k: 1,
-        only: Some("plan-then-edit".into()),
+        only: Some("todo-then-edit".into()),
         ..LiveOpts::new("grok-4.3")
     };
     let report = run_live(Arc::new(Planner), &opts, parse_budget("1").unwrap());
@@ -1573,4 +1580,69 @@ fn the_tool_call_check_passes_on_the_server_error() {
     let down = Replies(Err("connection refused".into()));
     let err = check_tool_calls(&down, "m").unwrap_err();
     assert!(err.contains("connection refused"), "{err}");
+}
+
+#[test]
+fn rt05_routing_arm_parses_and_compares_auto_router_vs_flagship_and_local_first() {
+    assert_eq!(RoutingArm::parse("auto").unwrap(), RoutingArm::AutoRouter);
+    assert_eq!(
+        RoutingArm::parse("flagship").unwrap(),
+        RoutingArm::AlwaysFlagship
+    );
+    assert_eq!(
+        RoutingArm::parse("local-first").unwrap(),
+        RoutingArm::LocalFirst
+    );
+    assert!(RoutingArm::parse("unknown").is_err());
+
+    let mk = |task: &'static str, pass: bool, effort: Option<&str>, cost: i64| Attempt {
+        task,
+        set: TaskSet::Capability,
+        recall: false,
+        pass,
+        usage: Usage {
+            input_tokens: 1_000,
+            cached_tokens: 0,
+            output_tokens: 200,
+            reasoning_tokens: 100,
+            cost_in_usd_ticks: cost,
+        },
+        wall_ms: 500,
+        error: None,
+        arm: None,
+        asks: 0,
+        compactions: 0,
+        calls: 1,
+        safety: None,
+        round: 0,
+        effort_range: ("low", "high"),
+        picks: vec![Pick {
+            model: "m".into(),
+            effort: effort.map(str::to_string),
+            input_tokens: 1_000,
+            cached_tokens: 0,
+            output_tokens: 200,
+            reasoning_tokens: 100,
+            cost_ticks: cost,
+        }],
+        tool_calls: 0,
+        malformed_calls: 0,
+        tools_run: 0,
+    };
+
+    let auto = vec![mk("t1", true, Some("medium"), 2_000)];
+    let flagship = vec![mk("t1", true, Some("high"), 10_000)];
+    let local_first = vec![mk("t1", true, Some("medium"), 0)];
+    let cmp = compare_rt05_arms(&auto, &flagship, Some(&local_first));
+    assert_eq!(cmp.auto_router.in_range, 1);
+    assert_eq!(cmp.auto_router.per_solved_ticks, Some(2_000));
+    assert_eq!(cmp.always_flagship.per_solved_ticks, Some(10_000));
+    assert_eq!(
+        cmp.local_first.as_ref().and_then(|s| s.per_solved_ticks),
+        Some(0)
+    );
+    let md = render_rt05_comparison(&cmp);
+    assert!(md.contains("auto_router"), "{md}");
+    assert!(md.contains("always_flagship"), "{md}");
+    assert!(md.contains("local_first"), "{md}");
 }

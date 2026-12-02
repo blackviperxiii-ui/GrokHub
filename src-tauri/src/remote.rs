@@ -77,7 +77,6 @@ pub const WEB_COMMANDS: &[&str] = &[
     "get_settings",
     "get_profile",
     "send_chat",
-    "answer_permission",
     "answer_elicit",
     "cancel_chat",
     "steer_chat",
@@ -180,6 +179,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Accept as done (`set_mission_done`) stays on the computer; the layout
     // is only which tiles show, so a paired phone may edit it.
     "get_home",
+    "get_home_layout",
+    "get_home_slot",
     "get_mission",
     // Goals are the player's own list; a paired phone may add and move them.
     "get_goals",
@@ -1288,7 +1289,6 @@ mod tests {
     fn the_web_gets_chat_memory_automations_connectors_and_pulse_only() {
         for name in [
             "send_chat",
-            "answer_permission",
             "answer_elicit",
             "get_settings",
             "get_profile",
@@ -1356,6 +1356,8 @@ mod tests {
             "export_personal",
             "export_memory_wiki",
             "wipe_personal",
+            // Undo of the About you cleanup restores files: desktop only.
+            "undo_profile_cleanup",
             "save_settings",
             // The web rail shows the profile; changing it stays on the computer.
             "set_profile_name",
@@ -1579,6 +1581,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "revoke_ai_premium",
+            "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
         }
@@ -1629,14 +1632,13 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 107] = [
+        const REVIEWED: [&str; 108] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
             "add_suggested_automation",
             "answer_elicit",
             "answer_inbox",
-            "answer_permission",
             "apply_memory_raw_tidy",
             "approve_memory_row",
             "cancel_chat",
@@ -1657,6 +1659,8 @@ mod tests {
             "get_feed_prompt",
             "get_goals",
             "get_home",
+            "get_home_layout",
+            "get_home_slot",
             "get_imagine",
             "get_memory",
             "get_memory_files",
@@ -1855,6 +1859,8 @@ mod tests {
     fn the_web_reads_home_and_objectives_but_never_accepts_a_mission() {
         for name in [
             "get_home",
+            "get_home_layout",
+            "get_home_slot",
             "get_mission",
             "get_goals",
             "goal_act",

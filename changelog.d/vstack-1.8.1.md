@@ -1,1 +1,0 @@
-- Built-in skills follow vstack v1.8.1, including log-papercut.

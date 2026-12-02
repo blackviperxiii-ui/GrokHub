@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
 import { Goals } from "./Goals";
-import { NO_STEPS, Weeks, XpBar } from "./Home";
+import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
+import { StatusLine, useNote } from "./ui";
+import "./Workboard.css";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */
 export const STEP_TAGS: Record<StepStatus, string> = {
@@ -48,20 +50,20 @@ export function Objectives({
   onAsk?: (text: string) => void;
 }) {
   const [page, setPage] = useState<MissionPage | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getMission(conversationId).then(setPage, (err) => setNote(String(err)));
-  }, [conversationId]);
+    getMission(conversationId).then(setPage, fail);
+  }, [conversationId, fail]);
 
   async function toggle(done: boolean) {
     setBusy(true);
     try {
       setPage(await setMissionDone(done, conversationId));
-      setNote(done ? "Accepted. The steps count as done." : "Undone. The task no longer counts.");
+      ok(done ? "Accepted. The steps count as done." : "Undone. The task no longer counts.");
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -70,6 +72,7 @@ export function Objectives({
   const mission = page?.mission ?? null;
   const steps = mission?.steps.filter((s) => s.status !== "cancelled") ?? [];
   const current = steps.findIndex((s) => s.status !== "verified");
+  const canAccept = !remote && Boolean(mission?.canAccept);
 
   return (
     <PageShell className="objectives" aria-label="Objectives">
@@ -80,12 +83,15 @@ export function Objectives({
         </div>
         {page && <XpBar xp={page.xp} full />}
       </div>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
+      <StatusLine note={note} />
+      {page === null && !note && (
+        <div className="wb-skel-card" aria-busy="true">
+          <span className="sr-only">Loading objectives…</span>
+          <div className="wb-skel wb-skel--title" />
+          <div className="wb-skel" />
+          <div className="wb-skel wb-skel--short" />
+        </div>
       )}
-      {page === null && !note && <p className="empty">Loading objectives…</p>}
       {page && (
         <div className="card objectives-card">
           <div className="xp-line">
@@ -110,11 +116,21 @@ export function Objectives({
                 ))}
               </ol>
               <div className="card-buttons">
-                <button type="button" className="quiet" onClick={() => onOpenChat(mission.conversationId)}>
+                <button
+                  type="button"
+                  className={canAccept ? "quiet" : "wb-card-primary"}
+                  onClick={() => onOpenChat(mission.conversationId)}
+                >
                   Open the chat
                 </button>
-                {!remote && mission.canAccept && (
-                  <button type="button" disabled={busy} title={ACCEPT_HELP} onClick={() => void toggle(true)}>
+                {canAccept && (
+                  <button
+                    type="button"
+                    className="wb-primary-btn"
+                    disabled={busy}
+                    title={ACCEPT_HELP}
+                    onClick={() => void toggle(true)}
+                  >
                     Accept as done
                   </button>
                 )}
@@ -128,15 +144,17 @@ export function Objectives({
           ) : (
             <p className="home-muted">{NO_STEPS}</p>
           )}
-          <Weeks week={page.xp.week} />
-          {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
+          <div className="objectives-streak-foot">
+            <Weeks week={page.xp.week} />
+            {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
+          </div>
         </div>
       )}
       {page && (
         <Goals
           onAsk={onAsk}
           onChange={() => {
-            getMission(conversationId).then(setPage, (err) => setNote(String(err)));
+            getMission(conversationId).then(setPage, fail);
           }}
         />
       )}

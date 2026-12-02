@@ -285,6 +285,15 @@ fn note_step(key: &str, turn: u64) -> u32 {
     slot.1
 }
 
+/// Read the current step count for `turn` without incrementing it (used on failover retries).
+fn peek_step(key: &str, turn: u64) -> u32 {
+    let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.steps
+        .get(key)
+        .filter(|(t, _)| *t == turn)
+        .map_or(1, |(_, n)| (*n).max(1))
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -430,10 +439,35 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     };
     let until = now_ms.saturating_add(ms);
     cool_until(config_dir, model, until);
-    if rule == "handoff:credit" {
+    if matches!(rule, "handoff:credit" | "handoff:auth") {
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
+        } else if !super::local::is_local(model) {
+            cool_until(config_dir, "xai/*", until);
         }
+    }
+    if rule == "handoff:credit" {
+        let provider_key = if let Some((p, _)) = model.split_once('/') {
+            p.to_ascii_lowercase()
+        } else if err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("spending limit")
+        {
+            "xai:oauth".to_string()
+        } else {
+            "xai".to_string()
+        };
+        crate::credit_guard::record_credit_exhausted(&provider_key, now_ms);
+    }
+}
+
+/// Clear xAI's route cooldown in `config_dir` once a quota check shows credit is available again.
+pub(crate) fn clear_xai_cool(config_dir: &Path) {
+    let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = cooling.get_mut(config_dir) {
+        m.remove("xai/*");
+        m.retain(|k, _| !k.starts_with("grok-"));
     }
 }
 
@@ -464,6 +498,7 @@ pub(crate) fn cooling(config_dir: &Path, model: &str, now_ms: u64) -> bool {
     let hot = |key: &str| m.get(key).is_some_and(|until| now_ms < *until);
     hot(model)
         || (!model.ends_with(":free") && account_key(model).is_some_and(|account| hot(&account)))
+        || (!model.contains('/') && !super::local::is_local(model) && hot("xai/*"))
 }
 
 /// App-side send rate counters are disabled; server responses govern limits.
@@ -657,11 +692,14 @@ impl Decision {
         if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
             return super::local::no_coding_local_fail_reason();
         }
-        if self.budget_pause.is_none()
-            && (rule("code:local_only:heavy_weak") || rule("code:local_only:heavy_stand_in"))
-        {
-            return "Local models only is on, and no installed coding model meets the heavy-skill bar. Install a stronger coding model (about 30B+) or free memory and try again.".to_string();
+        if self.budget_pause.is_none() && rule("chat:code_holds_local") {
+            return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
         }
+        if self.budget_pause.is_none() && rule("auto:offline_gaming_hold") {
+            return super::auto_route::OFFLINE_GAMING_MSG.to_string();
+        }
+        // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
+        // no longer pause — the turn runs with a badge marker instead.
         self.pause_msg().to_string()
     }
 
@@ -724,7 +762,46 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
         .flatten()
 }
 
+pub(crate) fn is_chat_surface(
+    class: &str,
+    session: &str,
+    episode: &str,
+    code_local_only: bool,
+    voice_reply: Option<super::voice_route::ReplyPref>,
+    voice_session_active: bool,
+) -> bool {
+    class_row(class).is_some_and(|r| r.class.starts_with("chat:"))
+        && !code_local_only
+        && !crate::code_guard::is_set(session)
+        && (episode.is_empty() || !crate::code_guard::is_set(episode))
+        && voice_reply.is_none()
+        && !voice_session_active
+}
+
 pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision {
+    decide_inspect(config_dir, call, now_ms, |_| {})
+}
+
+pub(crate) fn decide_retry(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision {
+    decide_inspect_inner(config_dir, call, now_ms, true, |_| {})
+}
+
+pub(crate) fn decide_inspect(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+    inspect: impl FnOnce(&RouteInput<'_>),
+) -> Decision {
+    decide_inspect_inner(config_dir, call, now_ms, false, inspect)
+}
+
+fn decide_inspect_inner(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+    retry: bool,
+    inspect: impl FnOnce(&RouteInput<'_>),
+) -> Decision {
     let mut laps = Breakdown::start();
     let (reg, profiles) = snapshot(config_dir);
     let reg = paced(config_dir, reg, now_ms);
@@ -875,8 +952,8 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
                     || stage.out_of_budget
                     || stage.low_check
                     || (rejects.unwrap_or(0) > 0 && !verify_ok);
-                if trouble && !new_turn {
-                    super::knn::note_trouble(key);
+                if !retry && trouble && !new_turn {
+                    super::knn::note_trouble(key, turn);
                 }
                 chat_band = Some((band, own));
             }
@@ -902,7 +979,17 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
                 steer,
                 goal.as_ref(),
             );
-            let mut pick = ladder::step_holding(key, own, turn, band, start, obs, hold);
+            let mut pick = if retry {
+                Pick {
+                    rung: ladder::current(key, own)
+                        .unwrap_or(start.0)
+                        .clamp(band.floor, band.ceiling.max(band.floor)),
+                    rules: start.1,
+                    ..Pick::default()
+                }
+            } else {
+                ladder::step_holding(key, own, turn, band, start, obs, hold)
+            };
             if call.step_up {
                 // Only this call: the saved state keeps its rung, so the episode drops back after.
                 pick.rung = (pick.rung + 1).min(band.ceiling.max(band.floor));
@@ -918,7 +1005,7 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         chat_band = Some((Band::of(r, bump), base_row.map_or(r.class, |b| b.class)));
     }
     let redo = ask.is_some() && (is_correction(call.text) || super::ask::asks_redo(call.text));
-    if ask.is_some() && !key.is_empty() {
+    if !retry && ask.is_some() && !key.is_empty() {
         // The bank learns from turns the read started, never the holdout's fixed rung.
         match &pick {
             Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
@@ -1008,6 +1095,8 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
     let origin = call.origin.unwrap_or_else(current_origin);
     let steps = if key.is_empty() {
         1
+    } else if retry {
+        peek_step(&class_key, turn)
     } else {
         note_step(&class_key, turn)
     };
@@ -1028,7 +1117,6 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         settings,
         latency,
         background: !facing || spend::background_origin(origin),
-        budget_tight: false,
         grants,
         providers,
     };
@@ -1059,13 +1147,39 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
     });
     let (size_est, size_upgraded) = if key.is_empty() {
         (fresh_size, false)
+    } else if retry {
+        super::sizing::peek_turn_estimate(&sizing_key(call), turn, fresh_size)
     } else {
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
-    super::sizing::note_latest(call.session, turn, size_est.size);
+    if !retry {
+        super::sizing::note_latest(call.session, turn, size_est.size);
+    }
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
+    }
+    local_gate.connector_malformed =
+        super::session_metrics::malformed_over_threshold(config_dir, call.session)
+            || super::session_metrics::malformed_over_threshold(config_dir, call.episode);
+    let services = crate::mcp::connected_service_names();
+    local_gate.connector_ask = Some(super::is_connector_ask(call.text, &services));
+    let chat_online_first = is_chat_surface(
+        call.class,
+        call.session,
+        call.episode,
+        code_local_only,
+        voice_reply.clone(),
+        super::voice_route::session_active(),
+    );
+    let code_holds_local = super::local_sidecar::code_holds_sidecar();
+    let chat_local_fits_beside_code = chat_online_first
+        && code_holds_local
+        && super::local_resident::can_fit_chat_beside_code(config_dir);
+    let auto_on = super::auto_route::is_active(code_local_only);
+    let gaming_guard = auto_on && super::gaming::is_active();
+    if gaming_guard {
+        super::local_prewarm::cancel();
     }
     let input = RouteInput {
         provider: call.provider,
@@ -1097,9 +1211,12 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
         size: Some(size_est),
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
-        local_warm: super::local::warm_runtime().is_some(),
+        // Chat is online-first always and never uses warm-local.
+        local_warm: !chat_online_first && !gaming_guard && super::local::warm_runtime().is_some(),
         light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
-        local_coding_first: !code_local_only
+        local_coding_first: !chat_online_first
+            && !code_local_only
+            && !gaming_guard
             && super::local::warm_runtime().is_some()
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
@@ -1119,11 +1236,44 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
             && tune::in_canary(key, super::trial::CANARY))
         .then_some(key),
         voice_reply,
-        code_local_only,
+        code_local_only: if chat_online_first {
+            false
+        } else {
+            code_local_only
+        },
         heavy_skill,
         user_bench,
+        chat_online_first,
+        code_holds_local,
+        chat_local_fits_beside_code,
     };
+    inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    let is_offline = matches!(
+        super::connectivity::state(),
+        super::connectivity::NetState::Offline
+    ) || input.local.offline_switch;
+    if gaming_guard && !input.code_local_only {
+        if !is_offline
+            && !route.no_route
+            && !super::local::is_local(&route.model)
+            && route.provider != super::local::PROVIDER_LOCAL
+        {
+            route.rule_ids.push("auto:gaming_online".into());
+        } else if is_offline
+            || (!route.no_route
+                && (super::local::is_local(&route.model)
+                    || route.provider == super::local::PROVIDER_LOCAL))
+        {
+            route.no_route = true;
+            route.rule_ids.push("auto:offline_gaming_hold".into());
+        }
+    } else if auto_on && !input.code_local_only {
+        let auto_tag = super::auto_route::live_rule_tag(&input, &route, size_est.size, steps);
+        if !route.rule_ids.iter().any(|r| r == auto_tag) {
+            route.rule_ids.push(auto_tag.into());
+        }
+    }
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
         && !key.is_empty()
     {
@@ -1253,8 +1403,9 @@ pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision 
                 || r == "voice:no_local"
                 || r == "code:no_local"
                 || r == "code:local_only:no_coding"
-                || r == "code:local_only:heavy_weak"
-                || r == "code:local_only:heavy_stand_in"
+                || r == "auto:offline_gaming_hold"
+                || r == "bench:all_benched"
+                || r == "chat:code_holds_local"
         })
     {
         let failed = reg
@@ -1652,7 +1803,6 @@ pub(crate) fn outage_stand_in(
         tools: call.needs_tools,
         reasoning: super::lane_needs_reasoning(call.class),
         ctx_tokens: call.ctx_tokens,
-        ceiling_usd_per_m: spend.settings.ceiling_usd_per_m,
     };
     let pool: Vec<&str> = reg
         .models
@@ -1705,7 +1855,7 @@ pub fn route_log(
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
         ladder::finish(key, class, done.ok);
         if class == super::ask::CHAT_CLASS {
-            super::knn::note_done(key, done.ok, done.cancelled);
+            super::knn::note_done(key, turn_hash(call.text), done.ok, done.cancelled);
             super::bandit::note_call(key, done.ok, done.cancelled, done.usage.cost_in_usd_ticks);
         }
     }
@@ -2073,6 +2223,19 @@ pub fn stream_routed(
     let decision = decide(&dir, &call, now);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
+        if decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local")
+        {
+            let msg = super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
+            sink(StreamEvent::TextDelta(msg.clone()));
+            return Ok(TurnOutput {
+                text: msg,
+                ..TurnOutput::default()
+            });
+        }
         return Err(ClientError::Protocol(decision.pause_text()));
     }
     let effort = decision.send_effort(req.effort.as_deref());
@@ -2233,6 +2396,13 @@ pub fn stream_routed(
                 must_stay,
             );
             super::local_live::note_route_reason(&req.conversation_id, reason);
+            // Order 0.104: under-bar marker on the model badge, not a thread note.
+            let under_bar = active_decision.route.rule_ids.iter().any(|r| {
+                r == "code:local_only:heavy_under_bar"
+                    || r == "code:local_only:heavy_weak"
+                    || r == "code:local_only:heavy_stand_in"
+            });
+            super::local_live::note_under_bar(&req.conversation_id, under_bar);
             if !emitted_fallback_msg
                 && !class.trim().starts_with("background:")
                 && super::local::fallback_active()
@@ -2281,12 +2451,39 @@ pub fn stream_routed(
                 },
             )
         } else {
-            client.stream(&sent, cancel, &mut |ev: StreamEvent| {
-                if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
-                    streamed = true;
+            let proxy_turn = client.oauth_bearer().and_then(|oauth_tok| {
+                if !crate::providers::grok_cli_proxy::should_try(
+                    crate::providers::grok_cli_proxy::is_enabled(),
+                    grokhub_core::now_ms(),
+                ) {
+                    return None;
                 }
-                super::adult::guard(&mut reply, &mut *sink, ev)
-            })
+                let proxy = crate::providers::grok_cli_proxy::GrokCliProxyClient::new(
+                    oauth_tok,
+                    &dir,
+                    Duration::from_secs(120),
+                );
+                let mut proxy_sink = |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev);
+                };
+                match proxy.try_stream(&sent, cancel, &mut proxy_sink) {
+                    Ok(turn) => Some(Ok(turn)),
+                    Err(e) if streamed || cancel.is_cancelled() => Some(Err(e.client_error())),
+                    Err(_) => None,
+                }
+            });
+            match proxy_turn {
+                Some(res) => res,
+                None => client.stream(&sent, cancel, &mut |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev)
+                }),
+            }
         };
         match step_out {
             Ok(turn) => {
@@ -2324,7 +2521,7 @@ pub fn stream_routed(
                     out = Err(err);
                     break;
                 }
-                let next_dec = decide(&dir, &call, retry_now);
+                let next_dec = decide_retry(&dir, &call, retry_now);
                 let cand_model = next_dec.send_model(&req.model);
                 let cand_local = next_dec.on_device();
                 let cand_provider = next_dec.on_provider() && !cand_local;
@@ -2356,9 +2553,29 @@ pub fn stream_routed(
                 }) {
                     Some((stand_in, active_effort.clone(), false, true, None))
                 } else if !user_bench.blocks_local()
+                    && !(super::auto_route::is_active(code_local_only)
+                        && super::gaming::is_active())
                     && super::local::available()
                     && (active_on_provider || xai_falls_to_local(&err))
                 {
+                    if is_chat_surface(
+                        class,
+                        &req.conversation_id,
+                        "",
+                        code_local_only,
+                        super::voice_route::active_reply_pref(&dir),
+                        super::voice_route::session_active(),
+                    ) && super::local_sidecar::code_holds_sidecar()
+                        && !super::local_resident::can_fit_chat_beside_code(&dir)
+                    {
+                        let msg = super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
+                        sink(StreamEvent::TextDelta(msg.clone()));
+                        out = Ok(TurnOutput {
+                            text: msg,
+                            ..TurnOutput::default()
+                        });
+                        break;
+                    }
                     Some((
                         super::local::live_tier().to_string(),
                         sent.effort.clone(),
@@ -2448,10 +2665,14 @@ pub fn stream_routed(
     note_here(class, &req.conversation_id, active_on_device, must_stay);
     if !class.trim().starts_with("background:") {
         STEP_ON_DEVICE.with(|s| s.set(active_on_device));
-        // A step answered elsewhere: the line under the reply names only the
-        // on-device model that answered the turn's last step.
+        // The line under the reply names the model that answered the turn's
+        // last step: an on-device one keeps its own line (kept by the local
+        // route), a cloud one gets its line here. A helper's steps get none.
         if !active_on_device {
             super::local_live::forget_line(&req.conversation_id);
+            if out.is_ok() && !in_helper() {
+                super::local_live::note_cloud_reply(&req.conversation_id, &active_model);
+            }
         }
     }
     if active_on_device {
@@ -2751,6 +2972,73 @@ mod card_964_tests {
             .expect("speed goal injected for active auto voice turn");
         assert_eq!(goal.goal, super::super::goal::Goal::Speed);
         assert_eq!(goal.reason, super::super::voice_route::VOICE_SPEED_REASON);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xai_credit_cooldown_covers_all_xai_models_and_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-xai-cool-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = grokhub_core::now_ms();
+        let err = ClientError::PaymentRequired {
+            status: 402,
+            message: "spending limit".into(),
+        };
+        cool_down_for(&dir, "grok-4.3", &err, now);
+        assert!(cooling(&dir, "grok-4.3", now + 1_000));
+        assert!(cooling(&dir, "grok-3", now + 1_000));
+        assert!(crate::credit_guard::in_credit_cooldown(
+            "xai:oauth",
+            now + 1_000
+        ));
+        clear_xai_cool(&dir);
+        crate::credit_guard::clear_credit_cooldown("xai:oauth");
+        assert!(!cooling(&dir, "grok-4.3", now + 1_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_auth_cools_entire_provider_account_and_retry_preserves_steps() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-auth-cool-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = grokhub_core::now_ms();
+        let err = ClientError::Auth {
+            status: 401,
+            message: "invalid api key".into(),
+        };
+        cool_down_for(&dir, "openrouter/openai/gpt-5", &err, now);
+        assert!(cooling(
+            &dir,
+            "openrouter/anthropic/claude-opus",
+            now + 1_000
+        ));
+        assert!(cooling(&dir, "openrouter/meta/llama", now + 1_000));
+
+        let call = RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            session: "s-retry",
+            episode: "e-retry",
+            text: "fix this bug",
+            ..RouteCall::default()
+        };
+        let t = super::super::ladder::turn_hash(call.text);
+        let ck = format!("{}\u{1f}chat:default", call.episode);
+        let _ = decide(&dir, &call, now);
+        assert_eq!(peek_step(&ck, t), 1);
+        let _ = decide_retry(&dir, &call, now + 10);
+        assert_eq!(peek_step(&ck, t), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

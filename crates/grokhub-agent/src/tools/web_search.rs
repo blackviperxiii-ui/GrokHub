@@ -24,8 +24,11 @@ const QUERY_CAP: usize = 400;
 const OFFLINE_MSG: &str =
     "Web search is unavailable (no network or the search host did not answer). Continue without live sources, or try again when online.";
 
-/// DuckDuckGo answered with its bot challenge. Never reported as "No results".
-pub const DUCKDUCKGO_BLOCKED: &str = "DuckDuckGo blocked this search (anomaly page). Search is blocked. Switch to SearXNG or Brave in Settings.";
+/// How long a source that blocked a search is skipped.
+const BLOCK_MEMORY: Duration = Duration::from_secs(600);
+/// Every source failed: what to do instead. Never points at Settings.
+const ALL_FAILED_NEXT: &str =
+    "Continue with what you already know, or use web_fetch on a URL you already have.";
 
 /// Where the search settings live, named in the tool's errors.
 const SETTINGS_PATH: &str = "Settings → AI models → Web search";
@@ -232,6 +235,51 @@ struct CacheEntry {
 struct SearchState {
     last: Option<Instant>,
     cache: HashMap<String, CacheEntry>,
+    /// Sources that blocked a search lately, per app config folder.
+    blocked: HashMap<(std::path::PathBuf, Source), Instant>,
+}
+
+/// One place a search can go, in the order the chain tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    DuckDuckGoLite,
+    DuckDuckGoHtml,
+    Searxng,
+    Brave,
+    Wikipedia,
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DuckDuckGoLite => "DuckDuckGo Lite",
+            Self::DuckDuckGoHtml => "DuckDuckGo HTML",
+            Self::Searxng => "SearXNG",
+            Self::Brave => "Brave Search",
+            Self::Wikipedia => "Wikipedia",
+        }
+    }
+
+    /// A whole-web index: its empty answer is a real "No results". Wikipedia
+    /// only matches titles, so its empty answer is no answer.
+    fn whole_web(self) -> bool {
+        self != Self::Wikipedia
+    }
+}
+
+/// What one source did with a search.
+enum Answer {
+    Hits(Vec<Hit>),
+    Blocked,
+    Failed(String),
+}
+
+/// Hits, the source that gave them, and the sources that blocked first.
+#[derive(Debug, PartialEq)]
+struct Found {
+    hits: Vec<Hit>,
+    from: Source,
+    blocked: Vec<Source>,
 }
 
 fn state() -> &'static Mutex<SearchState> {
@@ -240,6 +288,7 @@ fn state() -> &'static Mutex<SearchState> {
         Mutex::new(SearchState {
             last: None,
             cache: HashMap::new(),
+            blocked: HashMap::new(),
         })
     })
 }
@@ -248,7 +297,7 @@ pub(crate) fn schema() -> Value {
     json!({
         "type": "function",
         "name": "web_search",
-        "description": "Search the public web and return titles, URLs, and snippets. Default is free DuckDuckGo Lite (no key). Open promising links with web_fetch. Not read-only: it sends a network request. When offline, it reports that search is unavailable instead of failing the turn.",
+        "description": "Search the public web and return titles, URLs, and snippets. Free and keyless by default: DuckDuckGo, then Wikipedia when DuckDuckGo blocks. Open promising links with web_fetch. Not read-only: it sends a network request. When offline, it reports that search is unavailable instead of failing the turn.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -285,8 +334,8 @@ pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) 
     }
     rate_limit();
     match search(query, &settings, &config_dir, fetch, stop) {
-        Ok(hits) => {
-            let text = format_hits(query, &hits);
+        Ok(found) => {
+            let text = format!("{}{}", source_note(&found), format_hits(query, &found.hits));
             cache_put(&cache_key, &text);
             ToolOutput::ok(super::fence::fence("web_search", &text))
         }
@@ -349,23 +398,194 @@ fn search(
     config_dir: &std::path::Path,
     fetch: &dyn PageFetch,
     stop: &dyn Fn() -> bool,
-) -> Result<Vec<Hit>, String> {
+) -> Result<Found, String> {
+    let one = |hits| Found {
+        hits,
+        from: Source::Searxng,
+        blocked: Vec::new(),
+    };
     match settings.backend {
-        Backend::DuckDuckGo => match search_duckduckgo(query, fetch, stop) {
-            Err(err) if err == DUCKDUCKGO_BLOCKED => {
-                if !settings.searxng_url.trim().is_empty() {
-                    search_searxng(query, &settings.searxng_url, fetch, stop)
-                } else if brave_key(config_dir).ok().flatten().is_some() {
-                    search_brave(query, config_dir, fetch, stop)
-                } else {
-                    Err(err)
-                }
-            }
-            other => other,
-        },
-        Backend::Searxng => search_searxng(query, &settings.searxng_url, fetch, stop),
-        Backend::Brave => search_brave(query, config_dir, fetch, stop),
+        Backend::Searxng => search_searxng(query, &settings.searxng_url, fetch, stop).map(one),
+        Backend::Brave => search_brave(query, config_dir, fetch, stop).map(|hits| Found {
+            from: Source::Brave,
+            ..one(hits)
+        }),
+        Backend::DuckDuckGo => search_chain(query, settings, config_dir, fetch, stop),
     }
+}
+
+/// The keyless chain: DuckDuckGo Lite, DuckDuckGo HTML, a saved SearXNG
+/// server or Brave key, then Wikipedia. A block moves on to the next source
+/// and is remembered for [`BLOCK_MEMORY`]; a whole-web "No results" stops.
+fn search_chain(
+    query: &str,
+    settings: &Settings,
+    config_dir: &std::path::Path,
+    fetch: &dyn PageFetch,
+    stop: &dyn Fn() -> bool,
+) -> Result<Found, String> {
+    let mut order = vec![Source::DuckDuckGoLite, Source::DuckDuckGoHtml];
+    if !settings.searxng_url.trim().is_empty() {
+        order.push(Source::Searxng);
+    }
+    if brave_key(config_dir).ok().flatten().is_some() {
+        order.push(Source::Brave);
+    }
+    order.push(Source::Wikipedia);
+    let mut tried = Vec::new();
+    let mut blocked = Vec::new();
+    let mut failed = Vec::new();
+    for source in order {
+        if blocked_lately(config_dir, source) {
+            tried.push(source);
+            blocked.push(source);
+            continue;
+        }
+        if stop() {
+            return Err("search stopped".into());
+        }
+        tried.push(source);
+        let answer = match source {
+            Source::DuckDuckGoLite => keyless(
+                &grokhub_core::pulse_sources::duckduckgo_lite_url(query),
+                grokhub_core::pulse_sources::parse_duckduckgo_lite,
+                fetch,
+                stop,
+            ),
+            Source::DuckDuckGoHtml => keyless(
+                &grokhub_core::pulse_sources::duckduckgo_html_url(query),
+                grokhub_core::pulse_sources::parse_duckduckgo_html,
+                fetch,
+                stop,
+            ),
+            Source::Wikipedia => keyless(
+                &grokhub_core::pulse_sources::wikipedia_opensearch_url(query),
+                grokhub_core::pulse_sources::parse_wikipedia_opensearch,
+                fetch,
+                stop,
+            ),
+            Source::Searxng => keyed(search_searxng(query, &settings.searxng_url, fetch, stop)),
+            Source::Brave => keyed(search_brave(query, config_dir, fetch, stop)),
+        };
+        match answer {
+            Answer::Hits(hits) if !hits.is_empty() || source.whole_web() => {
+                return Ok(Found {
+                    hits,
+                    from: source,
+                    blocked,
+                })
+            }
+            Answer::Hits(_) => {}
+            Answer::Blocked => {
+                remember_block(config_dir, source);
+                blocked.push(source);
+            }
+            // No network reaches the next source either.
+            Answer::Failed(err) if is_offline(&err) => return Err(err),
+            Answer::Failed(_) => failed.push(source),
+        }
+    }
+    Err(all_failed(&tried, &blocked, &failed))
+}
+
+/// One keyless GET, read for a block before it is parsed.
+fn keyless(
+    url: &str,
+    parse: fn(&str, usize) -> Vec<grokhub_core::pulse_sources::WebHit>,
+    fetch: &dyn PageFetch,
+    stop: &dyn Fn() -> bool,
+) -> Answer {
+    if let Err(err) = guard_hop(url, stop) {
+        return Answer::Failed(err);
+    }
+    let resp = match fetch.get(url) {
+        Ok(resp) => resp,
+        Err(err) => return Answer::Failed(err),
+    };
+    let body = String::from_utf8_lossy(&resp.body);
+    if grokhub_core::pulse_sources::search_blocked(resp.status, &body) {
+        return Answer::Blocked;
+    }
+    if !(200..300).contains(&resp.status) {
+        return Answer::Failed(format!("HTTP {}", resp.status));
+    }
+    Answer::Hits(
+        parse(&body, MAX_RESULTS)
+            .into_iter()
+            .map(|h| Hit {
+                title: h.title,
+                url: h.url,
+                snippet: h.snippet,
+            })
+            .collect(),
+    )
+}
+
+/// A saved server or key: a 403 or 429 is a block like any other.
+fn keyed(result: Result<Vec<Hit>, String>) -> Answer {
+    match result {
+        Ok(hits) => Answer::Hits(hits),
+        Err(err) if err == "HTTP 403" || err == "HTTP 429" => Answer::Blocked,
+        Err(err) => Answer::Failed(err),
+    }
+}
+
+fn blocked_lately(config_dir: &std::path::Path, source: Source) -> bool {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.blocked.retain(|_, at| at.elapsed() < BLOCK_MEMORY);
+    g.blocked.contains_key(&(config_dir.to_path_buf(), source))
+}
+
+fn remember_block(config_dir: &std::path::Path, source: Source) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.blocked
+        .insert((config_dir.to_path_buf(), source), Instant::now());
+}
+
+/// Names for a list of sources; both DuckDuckGo endpoints read as one.
+fn names(sources: &[Source]) -> String {
+    let both =
+        sources.contains(&Source::DuckDuckGoLite) && sources.contains(&Source::DuckDuckGoHtml);
+    let mut out: Vec<&str> = Vec::new();
+    for s in sources {
+        let name = match s {
+            Source::DuckDuckGoLite | Source::DuckDuckGoHtml if both => "DuckDuckGo",
+            other => other.label(),
+        };
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.join(", ")
+}
+
+/// The line above the hits when they came from a fallback source.
+fn source_note(found: &Found) -> String {
+    if found.blocked.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Results from {}; {} blocked this search.\n",
+        found.from.label(),
+        names(&found.blocked)
+    )
+}
+
+fn all_failed(tried: &[Source], blocked: &[Source], failed: &[Source]) -> String {
+    let list: Vec<&str> = tried.iter().map(|s| s.label()).collect();
+    let mut out = format!(
+        "Web search found no source that answered. Tried: {}.",
+        list.join(", ")
+    );
+    if !blocked.is_empty() {
+        out.push_str(&format!(" Blocked: {}.", names(blocked)));
+    }
+    if !failed.is_empty() {
+        out.push_str(&format!(" Failed: {}.", names(failed)));
+    }
+    out.push(' ');
+    out.push_str(ALL_FAILED_NEXT);
+    out
 }
 
 fn guard_hop(url: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -427,30 +647,6 @@ fn saved_server_get(base: &str, url: &str) -> Result<super::web_fetch::FetchResp
         Ok(resp) => super::web_fetch::owned_response(resp.status(), resp),
         Err(err) => Err(format!("fetch failed: {err}")),
     }
-}
-
-fn search_duckduckgo(
-    query: &str,
-    fetch: &dyn PageFetch,
-    stop: &dyn Fn() -> bool,
-) -> Result<Vec<Hit>, String> {
-    let url = grokhub_core::pulse_sources::duckduckgo_lite_url(query);
-    let html = get_text(&url, fetch, stop)?;
-    if grokhub_core::pulse_sources::duckduckgo_lite_blocked(&html) {
-        return Err(DUCKDUCKGO_BLOCKED.to_string());
-    }
-    let hits = grokhub_core::pulse_sources::parse_duckduckgo_lite(&html, MAX_RESULTS);
-    if hits.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(hits
-        .into_iter()
-        .map(|h| Hit {
-            title: h.title,
-            url: h.url,
-            snippet: h.snippet,
-        })
-        .collect())
 }
 
 fn search_searxng(
@@ -762,7 +958,7 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     struct FakeFetch {
         body: String,
@@ -858,10 +1054,188 @@ mod tests {
         };
         let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
         assert!(out.failed, "{}", out.text);
-        assert!(out.text.contains("anomaly page"), "{}", out.text);
-        assert!(out.text.contains("Search is blocked"), "{}", out.text);
-        assert!(out.text.contains("SearXNG or Brave"), "{}", out.text);
+        assert!(
+            out.text
+                .contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML, Wikipedia."),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("SearXNG or Brave"), "{}", out.text);
         assert!(!out.text.contains("No results"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const ANOMALY: &str = r#"<html><body><div class="anomaly">Unfortunately, bots use DuckDuckGo, too.</div>
+            <script src="/anomaly.js"></script></body></html>"#;
+    const RUST_HIT: &str = r#"["rust release notes",["Rust 1.100 released"],["The Rust team is happy to announce 1.100."],["https://blog.rust-lang.org/2026/11/27/Rust-1.100.0.html"]]"#;
+
+    /// Answers by host, and counts the calls to each host.
+    struct HostFetch {
+        replies: HashMap<&'static str, (u16, &'static str)>,
+        calls: Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    impl HostFetch {
+        fn new(replies: &[(&'static str, u16, &'static str)]) -> Self {
+            Self {
+                replies: replies.iter().map(|(h, s, b)| (*h, (*s, *b))).collect(),
+                calls: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+        fn count(&self, host: &str) -> usize {
+            *self.calls.lock().unwrap().get(host).unwrap_or(&0)
+        }
+    }
+
+    impl PageFetch for HostFetch {
+        fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, String> {
+            Ok(vec![IpAddr::from([93, 184, 216, 34])])
+        }
+        fn get(&self, url: &str) -> Result<super::super::web_fetch::FetchResp, String> {
+            let host = url
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            *self.calls.lock().unwrap().entry(host.clone()).or_default() += 1;
+            let (status, body) = self
+                .replies
+                .get(host.as_str())
+                .copied()
+                .unwrap_or((404, ""));
+            Ok(super::super::web_fetch::FetchResp {
+                status,
+                location: None,
+                content_type: "text/html".into(),
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn falls_back_after_duckduckgo_block_page_without_settings() {
+        let dir = crate::harness::test_dir("web-search-fallback");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 200, ANOMALY),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("en.wikipedia.org", 200, RUST_HIT),
+        ]);
+        let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("Rust 1.100 released"), "{}", out.text);
+        assert!(out.text.contains("DuckDuckGo blocked"), "{}", out.text);
+        assert!(
+            out.text
+                .contains("https://blog.rust-lang.org/2026/11/27/Rust-1.100.0.html"),
+            "{}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remembers_blocked_provider_for_ten_minutes() {
+        let dir = crate::harness::test_dir("web-search-memory");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 200, ANOMALY),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("en.wikipedia.org", 200, RUST_HIT),
+        ]);
+        // Queries no other test sends, so the shared 90-second cache can't answer.
+        let first = run(
+            &json!({"query": "rust release notes memory"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(!first.failed, "{}", first.text);
+        assert_eq!(fetch.count("lite.duckduckgo.com"), 1);
+        let second = run(
+            &json!({"query": "rust release notes memory 1.100"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(!second.failed, "{}", second.text);
+        assert_eq!(fetch.count("lite.duckduckgo.com"), 1);
+        assert_eq!(fetch.count("html.duckduckgo.com"), 1);
+        assert_eq!(fetch.count("en.wikipedia.org"), 2);
+        assert!(
+            second.text.contains("DuckDuckGo blocked"),
+            "{}",
+            second.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_blocked_lists_tried_sources_and_never_says_settings() {
+        let dir = crate::harness::test_dir("web-search-all-blocked");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 429, "slow down"),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("en.wikipedia.org", 403, "forbidden"),
+        ]);
+        let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
+        assert!(out.failed, "{}", out.text);
+        assert!(
+            out.text
+                .contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML, Wikipedia."),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("Blocked: DuckDuckGo, Wikipedia."),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("web_fetch"), "{}", out.text);
+        assert!(!out.text.contains("in Settings"), "{}", out.text);
+        assert!(!out.text.contains("No results"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_429_is_a_block_not_offline() {
+        let dir = crate::harness::test_dir("web-search-429");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 429, "Too Many Requests"),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("en.wikipedia.org", 200, RUST_HIT),
+        ]);
+        let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
+        assert!(!out.failed, "{}", out.text);
+        assert!(!out.text.contains("unavailable"), "{}", out.text);
+        assert!(out.text.contains("Rust 1.100 released"), "{}", out.text);
+        assert!(out.text.contains("DuckDuckGo blocked"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duckduckgo_no_results_stops_the_chain() {
+        let dir = crate::harness::test_dir("web-search-no-results");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            (
+                "lite.duckduckgo.com",
+                200,
+                "<html><body>No results.</body></html>",
+            ),
+            ("en.wikipedia.org", 200, RUST_HIT),
+        ]);
+        let out = run(&json!({"query": "zzqx nothing here"}), &fetch, &|| false);
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("No results"), "{}", out.text);
+        assert_eq!(fetch.count("html.duckduckgo.com"), 0);
+        assert_eq!(fetch.count("en.wikipedia.org"), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1328,7 +1702,7 @@ mod tests {
         assert_eq!(searxng_url_problem(&settings.searxng_url), None);
         let fetch = FailFetch;
         assert_eq!(
-            search("rust", &settings, &dir, &fetch, &|| false),
+            search("rust", &settings, &dir, &fetch, &|| false).map(|f| f.hits),
             Ok(Vec::new())
         );
         assert_eq!(

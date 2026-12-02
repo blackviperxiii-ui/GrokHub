@@ -22,6 +22,15 @@ pub fn mods_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("mods")
 }
 
+/// Disk cache path for a mod thumbnail URL.
+pub fn icon_path(config_dir: &Path, url: &str) -> PathBuf {
+    let hash = hex::encode(Sha256::digest(url.as_bytes()));
+    mods_dir(config_dir)
+        .join("cache")
+        .join("icons")
+        .join(format!("{}.bin", &hash[..32]))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored<T> {
     at: u64,

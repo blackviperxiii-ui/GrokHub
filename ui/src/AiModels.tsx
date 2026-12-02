@@ -6,8 +6,6 @@ import {
   getAiModels,
   openRouterSignInStatus,
   removeAiProvider,
-  revokeAiPremium,
-  saveAiSpend,
   saveBraveKey,
   saveWebSearch,
   startOpenRouterSignIn,
@@ -26,10 +24,7 @@ import { ClaudePlanCard } from "./ClaudePlan";
 export const KEY_NOTE = "The key is saved to your keyring after you approve the card. It is never shown again.";
 export const ALLOW_NOTE =
   "Your chats and memory would go to this provider. Allow keeps it until you revoke it in Settings → Permissions.";
-export const SPEND_NOTE =
-  "Models over your price limit ask once before Auto uses them. Server responses govern rate and quota limits.";
 export const LOCAL_NOTE = "Models that run on this PC, and whether each task gets its own model, are set in Local AI.";
-export const PREMIUM_NONE = "None. A model over your price limit asks once before Auto uses it.";
 export const BENCHED_NONE = "None. You can tell chat to stop using a model or provider at any time.";
 export const WEB_SEARCH_NOTE =
   "For OpenRouter and the local model. Free DuckDuckGo Lite by default, no account. Grok still uses xAI's own search.";
@@ -167,14 +162,6 @@ function WebSearch({
       )}
     </>
   );
-}
-
-export function capLabel(usd: number): string {
-  return usd === 0 ? "Off" : `$${usd} a week`;
-}
-
-export function ceilingLabel(usd: number): string {
-  return `$${usd} per million`;
 }
 
 function quality(q: number | null): string {
@@ -393,12 +380,17 @@ export function AiModels() {
   if (!view) {
     return (
       <section className="ai-models" aria-label="AI models">
-        <StatusLine note={note} />
+        {note ? (
+          <StatusLine note={note} />
+        ) : (
+          <p className="note settings-loading" role="status">
+            Loading AI models…
+          </p>
+        )}
       </section>
     );
   }
 
-  const { spend } = view;
   return (
     <section className="ai-models" aria-label="AI models">
       <StatusLine note={note} />
@@ -428,9 +420,12 @@ export function AiModels() {
         {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
         {view.providers.map((p) => (
           <li key={p.id} className="card" aria-label={p.id}>
-            <div className="card-title">{p.id}</div>
+            <div className="card-head">
+              <div className="card-title">{p.id}</div>
+              <span className="badge">{p.state}</span>
+            </div>
             <div className="card-status">
-              {p.kind} · {p.dest} · <span className="badge">{p.state}</span>
+              {p.kind} · {p.dest}
             </div>
             <div className="card-buttons">
               {p.hasKey && !p.ready && (
@@ -461,6 +456,7 @@ export function AiModels() {
       <div className="card-buttons">
         <button
           type="button"
+          className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
           disabled={busy || card !== null || signIn !== null}
           onClick={() => void startSignIn()}
         >
@@ -514,26 +510,6 @@ export function AiModels() {
 
       <WebSearch search={view.webSearch} busy={busy} run={run} />
 
-      <h3>Spend limits</h3>
-      <p className="note">{SPEND_NOTE}</p>
-      <div className="card-buttons">
-        <label>
-          Price limit
-          <select
-            aria-label="Price limit"
-            value={spend.priceCeilingUsdPerM}
-            disabled={busy}
-            onChange={(e) => void run(() => saveAiSpend(0, Number(e.target.value)))}
-          >
-            {spend.ceilings.map((c) => (
-              <option key={c} value={c}>
-                {ceilingLabel(c)}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-
       <h3>Benched models</h3>
       <ul className="rows" aria-label="Benched models">
         {view.benched.length === 0 && <li className="empty">{BENCHED_NONE}</li>}
@@ -549,21 +525,6 @@ export function AiModels() {
         ))}
       </ul>
 
-      <h3>Paid upgrades</h3>
-      <ul className="rows" aria-label="Paid upgrades">
-        {view.premium.length === 0 && <li className="empty">{PREMIUM_NONE}</li>}
-        {view.premium.map((g) => (
-          <li key={g.id} className="card" aria-label={g.label}>
-            <div className="card-title">{g.label}</div>
-            <div className="card-buttons">
-              <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => revokeAiPremium(g.id))}>
-                Revoke
-              </button>
-            </div>
-          </li>
-        ))}
-      </ul>
-
       <h3>Routing table</h3>
       <p className="note">{LOCAL_NOTE}</p>
       {view.table.length === 0 ? (
@@ -572,7 +533,7 @@ export function AiModels() {
         view.table.map((c) => (
           <div key={c.class} className="card" aria-label={`${c.class} routing`}>
             <div className="card-title">{c.class}</div>
-            <ol>
+            <ol className="routing-list">
               {c.rows.map((r) => (
                 <li key={r.model}>
                   {r.model}

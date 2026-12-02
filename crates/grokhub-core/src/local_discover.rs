@@ -130,6 +130,7 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
             if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
+            let hex = hex.to_ascii_lowercase();
             let path = root.join("blobs").join(format!("sha256-{hex}"));
             let bytes = fs::metadata(&path).ok()?.len();
             let name = if ns == "library" {
@@ -142,7 +143,7 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
                 path,
                 bytes,
                 source: Source::Ollama,
-                sha256: Some(hex.to_ascii_lowercase()),
+                sha256: Some(hex),
             })
         })
         .collect()
@@ -297,5 +298,28 @@ mod tests {
             .collect();
         assert_eq!(found, vec![models.join(chat.file)]);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn ollama_uppercase_digest_resolves_lowercase_blob() {
+        let root = tmp("ollama-upper");
+        let lower_hex = "ab".repeat(32);
+        let upper_hex = lower_hex.to_ascii_uppercase();
+        put(
+            &root.join(format!("blobs/sha256-{lower_hex}")),
+            b"blob-upper",
+        );
+        let manifest = format!(
+            r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{upper_hex}"}}]}}"#
+        );
+        put(
+            &root.join("manifests/registry.ollama.ai/library/qwen/7b"),
+            manifest.as_bytes(),
+        );
+        let got = scan_ollama(&root);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "qwen:7b");
+        assert_eq!(got[0].sha256.as_deref(), Some(lower_hex.as_str()));
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -35,6 +35,29 @@ impl Drop for Tmp {
     }
 }
 
+/// A line an older build proposed and left waiting for an approve. Nothing
+/// writes these any more; they can still be on disk.
+fn legacy_proposed(store: &AmrStore, text: &str, source: &str, now_ms: u64) -> String {
+    let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let draft = NodeDraft {
+        id: line_id(text),
+        node_type: user_model_type(text),
+        created: stamp.clone(),
+        updated: stamp,
+        source: source.into(),
+        confidence: 0.4,
+        tags: vec![PROPOSED_TAG.into()],
+        body: format!("{text}\n"),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+    store
+        .remember_unchecked(&draft, &Profile::default())
+        .unwrap()
+        .as_str()
+        .to_string()
+}
+
 struct HexSealer;
 
 impl Sealer for HexSealer {
@@ -167,7 +190,18 @@ fn correction_rules_read_the_usual_phrasings() {
             old_value: Some("soy".into())
         })
     );
+    assert_eq!(
+        detect_correction("I switched from Firefox to Zen."),
+        Some(Correction {
+            fixed: "I switched from Firefox to Zen".into(),
+            old_value: Some("Firefox".into())
+        })
+    );
     assert_eq!(detect_correction("Book the 9:30 standup"), None);
+    assert_eq!(
+        detect_correction("I moved from the plan we made last spring to this"),
+        None
+    );
 }
 
 #[test]
@@ -617,20 +651,22 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let store = tmp.store();
     let monday = note_chat(&store, &chat("Lunch is at noon on Monday", 1), NOW).unwrap();
     let monday = monday.id().unwrap().to_string();
-    let proposed = propose_line(
+    let friday = legacy_proposed(
         &store,
         "Lunch is at noon on Friday",
         "chat:t-standup#4",
         NOW + 1,
-    )
-    .unwrap();
-    let friday = proposed.id().unwrap().to_string();
+    );
     assert_eq!(store.recall("lunch").len(), 1);
     assert_eq!(store.recall("lunch")[0].id, monday);
     let (rows, _) = memory_rows(&store);
     let waiting = rows.iter().find(|r| r.id == friday).unwrap();
     assert!(waiting.proposed);
-    assert!(waiting.line().contains("waiting for approval"));
+    assert!(
+        waiting.line().ends_with(" · a guess, not used"),
+        "{}",
+        waiting.line()
+    );
     assert_eq!(waiting.source.target(), "chat:t-standup#4");
     let index = store.rebuild_index().unwrap();
     assert_eq!(index.search("friday").unwrap(), Vec::<String>::new());
@@ -642,7 +678,9 @@ fn a_proposed_line_stays_inactive_until_approve_and_then_supersedes() {
     let (rows, _) = memory_rows(&store);
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].proposed);
-    assert_eq!(rows[0].confidence, REFLECT_MIN_CONFIDENCE);
+    // Approved at the bar, plus one evidence step for the Monday line it
+    // superseded.
+    assert_eq!(rows[0].confidence, REFLECT_MIN_CONFIDENCE + EVIDENCE_STEP);
     let again = approve_node(&store, &friday, NOW + 3).unwrap();
     assert_eq!(again, friday);
     assert_eq!(store.edges().unwrap().len(), 1);
@@ -654,8 +692,7 @@ fn reject_drops_a_proposal_and_leaves_an_active_line() {
     let store = tmp.store();
     let kept = note_chat(&store, &chat("I like dark roast coffee", 1), NOW).unwrap();
     let kept = kept.id().unwrap().to_string();
-    let proposed = propose_line(&store, "I like green tea", "chat:t-standup#2", NOW).unwrap();
-    let proposed = proposed.id().unwrap().to_string();
+    let proposed = legacy_proposed(&store, "I like green tea", "chat:t-standup#2", NOW);
     reject_node(&store, &kept, UserForget::from_click(), NOW).unwrap();
     assert_eq!(store.recall("coffee").len(), 1);
     reject_node(&store, &proposed, UserForget::from_click(), NOW).unwrap();
@@ -1029,4 +1066,124 @@ fn wipe_takes_merged_retired_and_proposed_lines_out_of_the_dream_report() {
         fs::read_to_string(root.join("dreams/2026-10-07.md")).unwrap(),
         text
     );
+}
+
+/// File-grant and machine-state lines are not about the user: they never show
+/// on Personal or reach recall, yet stay on disk for "Forget these".
+#[test]
+fn file_history_and_system_lines_stay_off_personal_and_out_of_recall() {
+    let tmp = Tmp::new("file-grant");
+    let store = tmp.store();
+    let seed = |id: &str, source: &str, body: &str| NodeDraft {
+        id: id.into(),
+        node_type: NodeType::Fact,
+        created: "2026-12-01T00:00:00Z".into(),
+        updated: "2026-12-01T00:00:00Z".into(),
+        source: source.into(),
+        confidence: 0.9,
+        tags: vec![],
+        body: format!("{body}\n"),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+    for draft in [
+        seed(
+            "scope-file-1",
+            "scope:files:/x",
+            "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-file-2",
+            "scope:files:/x",
+            "File Games/World of Warcraft/_retail_/Data/data/0001.idx · 8 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-file-3",
+            "scope:files:/x",
+            "File Games/World of Warcraft/_retail_/Data/data/0002.idx · 8 KB · modified 2026-11-24",
+        ),
+        seed(
+            "scope-system-1",
+            "scope:system_state",
+            "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
+        ),
+        seed(
+            "scope-history-1",
+            "scope:browser_history:firefox",
+            "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+        ),
+        seed(
+            "scope-history-2",
+            "scope:browser_history:firefox",
+            "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+        ),
+        seed("fact-wow", "chat:t1#2", "Plays World of Warcraft"),
+    ] {
+        // An older build wrote these; the gate refuses them now.
+        store
+            .remember_unchecked(&draft, &Profile::default())
+            .unwrap();
+    }
+
+    let (rows, locked) = memory_rows(&store);
+    assert_eq!(locked, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "Plays World of Warcraft");
+    let text = memory_text(&store);
+    assert!(!text.contains("SteamLibrary"), "{text}");
+    assert!(!text.contains("disk C:"), "{text}");
+    assert!(!text.contains("Visited"), "{text}");
+    assert!(!text.contains("fixture-docs.test"), "{text}");
+
+    let opts = RecallOpts {
+        now_ms: NOW,
+        half_life_secs: 0.0,
+        cap: 10,
+        meaning: None,
+    };
+    assert_eq!(
+        store
+            .recall_hybrid(&["call".into(), "duty".into()], &opts)
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .recall_hybrid(&["fixture".into(), "docs".into()], &opts)
+            .len(),
+        0
+    );
+    let wow = store.recall_hybrid(&["warcraft".into()], &opts);
+    assert_eq!(
+        wow.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["fact-wow"]
+    );
+    assert_eq!(store.recallable().0.len(), 1);
+    assert_eq!(store.plain_recallable().len(), 1);
+
+    // Hidden, never deleted: Settings > Permissions still sees them.
+    assert_eq!(store.node_file_count(), 7);
+    assert_eq!(store.live_from_source("scope:files:").0.len(), 3);
+    assert_eq!(
+        store
+            .live_from_source("scope:browser_history:firefox")
+            .0
+            .len(),
+        2
+    );
+    assert!(is_profile_excluded_source("scope:apps"));
+    assert!(is_profile_excluded_source("scope:files:/x"));
+    assert!(is_profile_excluded_source("scope:system_state"));
+    assert!(is_profile_excluded_source("scope:browser_history:firefox"));
+    assert!(!is_profile_excluded_source("chat:t1#2"));
+
+    // Installed apps follow the same rule: hidden from Personal and generic
+    // recall while still listed under Settings > Permissions.
+    store
+        .remember(&seed("scope-apps-1", "scope:apps", "Installed app: Steam"))
+        .unwrap();
+    let (rows, _) = memory_rows(&store);
+    assert!(rows.iter().all(|r| !r.text.contains("Installed app:")));
+    assert_eq!(store.recallable().0.len(), 1);
+    assert_eq!(store.live_from_source("scope:apps").0.len(), 1);
 }

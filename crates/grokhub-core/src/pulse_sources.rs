@@ -388,6 +388,129 @@ fn next_result_snippet(after_link: &str) -> String {
     one_line(&decode_entities(&strip_tags(&body[..end])), 400)
 }
 
+/// DuckDuckGo's HTML endpoint, the second keyless source after Lite.
+pub fn duckduckgo_html_url(query: &str) -> String {
+    format!("https://html.duckduckgo.com/html/?q={}", query_value(query))
+}
+
+/// Parse DuckDuckGo HTML (`result__a` links, `result__snippet` text) into hits.
+pub fn parse_duckduckgo_html(body: &str, max: usize) -> Vec<WebHit> {
+    let mut out: Vec<WebHit> = Vec::new();
+    let mut rest = body;
+    while out.len() < max {
+        let Some(at) = rest.find("<a") else {
+            break;
+        };
+        rest = &rest[at..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=tag_end];
+        rest = &rest[tag_end + 1..];
+        if !tag.contains("result__a") {
+            continue;
+        }
+        let Some(close) = rest.find("</a>") else {
+            break;
+        };
+        let title_raw = &rest[..close];
+        rest = &rest[close + 4..];
+        let Some(url) = html_attr(tag, "href").and_then(|h| unwrap_ddg_url(&h)) else {
+            continue;
+        };
+        let title = one_line(&decode_entities(&strip_tags(title_raw)), 200);
+        if title.is_empty() || out.iter().any(|h| h.url == url) {
+            continue;
+        }
+        let window = rest.get(..4_000).unwrap_or(rest);
+        let window = &window[..window.find("result__a").unwrap_or(window.len())];
+        let snippet = window
+            .find("result__snippet")
+            .and_then(|at| {
+                let after = &window[at..];
+                let body = &after[after.find('>')? + 1..];
+                let end = body.find("</a>").or_else(|| body.find("</div>"))?;
+                Some(one_line(&decode_entities(&strip_tags(&body[..end])), 400))
+            })
+            .unwrap_or_default();
+        out.push(WebHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    out
+}
+
+/// Wikipedia's opensearch API (Wikimedia allows automated use with a named
+/// User-Agent).
+pub fn wikipedia_opensearch_url(query: &str) -> String {
+    format!(
+        "https://en.wikipedia.org/w/api.php?action=opensearch&format=json&namespace=0&limit=8&search={}",
+        query_value(query)
+    )
+}
+
+/// Parse an opensearch reply `[query, [titles], [descriptions], [urls]]`.
+/// Only https links are kept.
+pub fn parse_wikipedia_opensearch(body: &str, max: usize) -> Vec<WebHit> {
+    let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    let list = |i: usize| -> Vec<String> {
+        parts
+            .get(i)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (titles, descs, urls) = (list(1), list(2), list(3));
+    titles
+        .iter()
+        .zip(urls.iter())
+        .enumerate()
+        .filter(|(_, (t, u))| !t.trim().is_empty() && u.starts_with("https://"))
+        .take(max)
+        .map(|(i, (t, u))| WebHit {
+            title: one_line(t, 200),
+            url: u.clone(),
+            snippet: one_line(descs.get(i).map(String::as_str).unwrap_or(""), 400),
+        })
+        .collect()
+}
+
+/// A search reply that is a block, not an answer: rate limited or forbidden,
+/// a challenge or captcha page, DuckDuckGo's anomaly page, or an empty 200.
+/// A page that still has result links is never a block.
+pub fn search_blocked(status: u16, body: &str) -> bool {
+    if matches!(status, 403 | 429) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    let has_results = lower.contains("result-link") || lower.contains("result__a");
+    let challenge = !has_results
+        && (duckduckgo_lite_blocked(body)
+            || [
+                "g-recaptcha",
+                "h-captcha",
+                "hcaptcha",
+                "challenge-platform",
+                "cf-chl",
+            ]
+            .iter()
+            .any(|m| lower.contains(m)));
+    match status {
+        202 => challenge || !has_results,
+        200..=299 => challenge || body.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// Percent-encode for a query value.
 pub fn query_value(text: &str) -> String {
     let mut out = String::new();
@@ -539,6 +662,9 @@ pub struct SourceItem {
     /// Hacker News points or Reddit score. 0 for feeds.
     #[serde(default)]
     pub engagement: u32,
+    /// API URL for fetching top discussion comments when available (HN item or Reddit thread JSON).
+    #[serde(default)]
+    pub discussion_url: Option<String>,
 }
 
 pub fn parse(req: &SourceReq, body: &str) -> Vec<SourceItem> {
@@ -576,6 +702,146 @@ fn one_line(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end_matches([',', ';', ':', '.']))
 }
 
+fn push_fresh_query(planned: &mut Vec<String>, raw: &str) {
+    if planned.len() >= TOPIC_QUERIES {
+        return;
+    }
+    let q = crate::interests::clean_topic(raw);
+    if q.is_empty() || !crate::interests::topic_searchable(&q) {
+        return;
+    }
+    if !planned
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&q))
+    {
+        planned.push(q);
+    }
+}
+
+/// Synthesize up to three time-bounded HN `search_by_date` queries from top
+/// interests, active games, and taste notes when Hacker News search is enabled.
+pub fn fresh_requests(
+    s: &SourceSettings,
+    topics: &[String],
+    taste: &str,
+    games: &[String],
+    now_ms: u64,
+) -> Vec<SourceReq> {
+    if !s.hacker_news {
+        return Vec::new();
+    }
+    let mut planned: Vec<String> = Vec::new();
+    for topic in topics.iter().take(2) {
+        push_fresh_query(&mut planned, topic);
+    }
+    for game in games {
+        push_fresh_query(&mut planned, game);
+    }
+    if !taste.trim().is_empty() {
+        for piece in taste.split(['.', ';', '\n', ',']) {
+            let phrase = piece.trim();
+            if !phrase.is_empty() {
+                push_fresh_query(&mut planned, phrase);
+            }
+        }
+    }
+    for topic in topics.iter().skip(2) {
+        push_fresh_query(&mut planned, topic);
+    }
+    let since = now_ms.saturating_sub(SEARCH_WINDOW_MS) / 1000;
+    planned
+        .into_iter()
+        .take(TOPIC_QUERIES)
+        .map(|topic| SourceReq {
+            kind: SourceKind::HackerNews,
+            url: format!(
+                "https://hn.algolia.com/api/v1/search_by_date?query={}&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10",
+                query_value(&topic)
+            ),
+            name: "Hacker News".into(),
+            topic: Some(topic),
+        })
+        .collect()
+}
+
+/// Extract up to `max_comments` plain, substantive top-level comments from an
+/// HN Algolia item payload (`https://hn.algolia.com/api/v1/items/{id}`).
+pub fn extract_hn_comments(body: &str, max_comments: usize) -> Vec<String> {
+    if max_comments == 0 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for child in v["children"].as_array().into_iter().flatten() {
+        if child["deleted"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let raw = child["text"].as_str().unwrap_or("");
+        let clean = one_line(&decode_entities(&strip_tags(raw)), 360);
+        if clean.chars().count() < 20 {
+            continue;
+        }
+        let author = child["author"].as_str().unwrap_or("").trim();
+        let entry = if author.is_empty() {
+            clean
+        } else {
+            format!("{author}: {clean}")
+        };
+        out.push(entry);
+        if out.len() >= max_comments {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract up to `max_comments` highest-scoring top-level comments from a
+/// Reddit thread JSON payload (`{permalink}.json?limit=5&raw_json=1`).
+pub fn extract_reddit_comments(body: &str, max_comments: usize) -> Vec<String> {
+    if max_comments == 0 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let children = v
+        .get(1)
+        .and_then(|l| l["data"]["children"].as_array())
+        .or_else(|| v["data"]["children"].as_array());
+    let mut scored: Vec<(i64, String)> = Vec::new();
+    for child in children.into_iter().flatten() {
+        if child["kind"].as_str() == Some("more") {
+            continue;
+        }
+        let d = &child["data"];
+        if d["stickied"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let author = d["author"].as_str().unwrap_or("").trim();
+        if author.is_empty() || author == "AutoModerator" || author == "[deleted]" {
+            continue;
+        }
+        let raw = d["body"].as_str().unwrap_or("");
+        if raw.trim() == "[deleted]" || raw.trim() == "[removed]" {
+            continue;
+        }
+        let clean = one_line(&decode_entities(raw), 360);
+        if clean.chars().count() < 20 {
+            continue;
+        }
+        let score = d["score"].as_i64().unwrap_or(0);
+        scored.push((score, format!("u/{author} ({score} pts): {clean}")));
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored
+        .into_iter()
+        .take(max_comments)
+        .map(|(_, line)| line)
+        .collect()
+}
+
 fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -592,6 +858,8 @@ fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             .unwrap_or(discussion);
         let points = hit["points"].as_u64().unwrap_or(0);
         let comments = hit["num_comments"].as_u64().unwrap_or(0);
+        let discussion_url =
+            (!id.is_empty()).then(|| format!("https://hn.algolia.com/api/v1/items/{id}"));
         out.push(SourceItem {
             title,
             url,
@@ -602,6 +870,7 @@ fn parse_hn(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image: None,
             topic: req.topic.clone(),
             engagement: u32::try_from(points).unwrap_or(u32::MAX),
+            discussion_url,
         });
     }
     out
@@ -732,6 +1001,7 @@ fn parse_web_search(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image: None,
             topic: req.topic.clone(),
             engagement: 0,
+            discussion_url: None,
         });
     }
     out
@@ -748,6 +1018,9 @@ fn parse_reddit(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             continue;
         }
         let permalink = d["permalink"].as_str().unwrap_or("");
+        let clean_perm = permalink.trim_end_matches('/');
+        let discussion_url = (permalink.starts_with('/') && !clean_perm.is_empty())
+            .then(|| format!("https://www.reddit.com{clean_perm}.json?limit=5&raw_json=1"));
         let thread = format!("https://www.reddit.com{permalink}");
         let is_self = d["is_self"].as_bool().unwrap_or(false);
         let url = d["url_overridden_by_dest"]
@@ -778,6 +1051,7 @@ fn parse_reddit(req: &SourceReq, body: &str) -> Vec<SourceItem> {
             image,
             topic: req.topic.clone(),
             engagement: u32::try_from(d["score"].as_i64().unwrap_or(0).max(0)).unwrap_or(u32::MAX),
+            discussion_url,
         });
     }
     out
@@ -941,6 +1215,7 @@ fn finish(req: &SourceReq, feed_title: &str, e: Entry) -> SourceItem {
         image: Some(e.image).filter(|u| u.starts_with("https://")),
         topic: req.topic.clone(),
         engagement: 0,
+        discussion_url: None,
     }
 }
 
@@ -2063,6 +2338,7 @@ mod tests {
                 image: Some("https://cw.test/img/lineup.jpg".into()),
                 topic: None,
                 engagement: 0,
+                discussion_url: None,
             }]
         );
     }
@@ -2326,6 +2602,57 @@ mod tests {
     }
 
     #[test]
+    fn duckduckgo_html_hits_parse_title_url_snippet() {
+        let body = r#"<div class="result results_links"><h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fblog.rust-lang.org%2F2026%2F11%2F27%2FRust-1.100.0.html&amp;rut=x">Rust 1.100 released</a></h2>
+            <a class="result__url" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fblog.rust-lang.org%2F2026%2F11%2F27%2FRust-1.100.0.html">blog.rust-lang.org</a>
+            <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The <b>Rust</b> team is happy to announce 1.100.</a></div>
+            <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fb">Beta</a></div>"#;
+        let hits = parse_duckduckgo_html(body, 8);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].title, "Rust 1.100 released");
+        assert_eq!(
+            hits[0].url,
+            "https://blog.rust-lang.org/2026/11/27/Rust-1.100.0.html"
+        );
+        assert_eq!(hits[0].snippet, "The Rust team is happy to announce 1.100.");
+        assert_eq!(hits[1].url, "https://example.org/b");
+        assert_eq!(hits[1].snippet, "");
+        assert_eq!(
+            duckduckgo_html_url("rust lang"),
+            "https://html.duckduckgo.com/html/?q=rust%20lang"
+        );
+    }
+
+    #[test]
+    fn wikipedia_opensearch_keeps_https_titles_with_descriptions() {
+        let body = r#"["rust",["Rust (programming language)","Rust","Bad"],["A systems language.",""],["https://en.wikipedia.org/wiki/Rust_(programming_language)","https://en.wikipedia.org/wiki/Rust","javascript:alert(1)"]]"#;
+        let hits = parse_wikipedia_opensearch(body, 8);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].title, "Rust (programming language)");
+        assert_eq!(hits[0].snippet, "A systems language.");
+        assert_eq!(hits[1].url, "https://en.wikipedia.org/wiki/Rust");
+        assert!(parse_wikipedia_opensearch("not json", 8).is_empty());
+        assert!(parse_wikipedia_opensearch(r#"["q",[],[],[]]"#, 8).is_empty());
+    }
+
+    #[test]
+    fn search_blocked_reads_status_challenge_and_empty_pages() {
+        let anomaly = r#"<div class="anomaly">Unfortunately, bots use DuckDuckGo, too.</div>"#;
+        assert!(search_blocked(200, anomaly));
+        assert!(search_blocked(429, "slow down"));
+        assert!(search_blocked(403, ""));
+        assert!(search_blocked(202, "<html>please wait</html>"));
+        assert!(search_blocked(200, "  \n"));
+        assert!(search_blocked(200, r#"<div class="g-recaptcha"></div>"#));
+        let results =
+            r#"<a class='result-link' href="//duckduckgo.com/l/?uddg=x">captcha tips</a>"#;
+        assert!(!search_blocked(200, results));
+        assert!(!search_blocked(200, "No results."));
+        assert!(!search_blocked(500, "oops"));
+    }
+
+    #[test]
     fn duckduckgo_lite_hits_include_snippets() {
         let body = r#"
             <a rel="nofollow" class='result-link' href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa&amp;rut=x">Alpha</a>
@@ -2454,6 +2781,7 @@ mod tests {
             image: None,
             topic: None,
             engagement: 0,
+            discussion_url: None,
         }
     }
 
@@ -2996,6 +3324,7 @@ mod tests {
                 image: None,
                 topic: None,
                 engagement: 10,
+                discussion_url: None,
             }),
             Some((SourceKind::Reddit, "rust".into()))
         );
@@ -3203,5 +3532,73 @@ mod tests {
             &ranked(item("x", "https://c.test/3", NOW)),
             NOW
         )));
+    }
+
+    #[test]
+    fn hn_and_reddit_items_set_discussion_url_and_extract_top_comments() {
+        let hn_feed = r#"{"hits":[{"title":"Rust release","url":"https://blog.rust-lang.org/1","objectID":"42","points":120,"num_comments":15,"created_at_i":1791700000}]}"#;
+        let hn_items = parse(
+            &req(SourceKind::HackerNews, "Hacker News", Some("Rust")),
+            hn_feed,
+        );
+        assert_eq!(
+            hn_items[0].discussion_url.as_deref(),
+            Some("https://hn.algolia.com/api/v1/items/42")
+        );
+        let hn_thread = r#"{"children":[
+            {"deleted":true,"author":"ghost","text":"Removed comment long enough."},
+            {"author":"short","text":"Cool."},
+            {"author":"alice","text":"<p>We measured a 30% drop in compile time on 16-core CI workers.</p>"},
+            {"author":"bob","text":"<p>Linking with lld pushed incremental builds under 4 seconds.</p>"}
+        ]}"#;
+        let hn_comments = extract_hn_comments(hn_thread, 5);
+        assert_eq!(
+            hn_comments,
+            vec![
+                "alice: We measured a 30% drop in compile time on 16-core CI workers.",
+                "bob: Linking with lld pushed incremental builds under 4 seconds.",
+            ]
+        );
+
+        let reddit_feed = r#"{"data":{"children":[{"data":{"title":"Bevy 0.16 out","url":"https://bevyengine.org/news","permalink":"/r/rust/comments/xyz/bevy_016/","subreddit":"rust","score":450,"created_utc":1791700000,"selftext":""}}]}}"#;
+        let r_items = parse(
+            &req(SourceKind::Reddit, "Reddit", Some("Rust")),
+            reddit_feed,
+        );
+        assert_eq!(
+            r_items[0].discussion_url.as_deref(),
+            Some("https://www.reddit.com/r/rust/comments/xyz/bevy_016.json?limit=5&raw_json=1")
+        );
+        let reddit_thread = r#"[{}, {"data":{"children":[
+            {"kind":"t1","data":{"author":"AutoModerator","score":1,"stickied":true,"body":"Welcome to r/rust, please follow the rules."}},
+            {"kind":"t1","data":{"author":"low_scorer","score":4,"body":"Wait for the next minor patch before upgrading prod."}},
+            {"kind":"t1","data":{"author":"top_dev","score":89,"body":"Render graph scheduling cut frame time by 2.4ms on Vulkan."}},
+            {"kind":"more","data":{}}
+        ]}}]"#;
+        let r_comments = extract_reddit_comments(reddit_thread, 5);
+        assert_eq!(
+            r_comments,
+            vec![
+                "u/top_dev (89 pts): Render graph scheduling cut frame time by 2.4ms on Vulkan.",
+                "u/low_scorer (4 pts): Wait for the next minor patch before upgrading prod.",
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_requests_builds_search_by_date_queries() {
+        let s = SourceSettings::default();
+        let reqs = fresh_requests(
+            &s,
+            &["Rust".into(), "Local LLMs".into(), "Linux".into()],
+            "likes async runtimes",
+            &["Helldivers 2".into()],
+            NOW,
+        );
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.url.contains("search_by_date?query=")));
+        assert!(reqs
+            .iter()
+            .any(|r| r.topic.as_deref() == Some("Helldivers 2")));
     }
 }

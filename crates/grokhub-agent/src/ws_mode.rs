@@ -471,25 +471,44 @@ fn read_turn(
             *accepted = true;
         }
         if kind == "error" {
-            let code = event
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let parsed = crate::credit_guard::parse_error_body(text.as_str());
+            let code = parsed.code.as_deref().unwrap_or("");
             match code {
                 "previous_response_not_found" => return Read::Lost { retry: true },
                 "websocket_connection_limit_reached" => return Read::Lost { retry: false },
                 _ => {}
             }
-            let status = event
+            let raw_status = event
                 .get("status")
                 .and_then(Value::as_u64)
                 .and_then(|s| u16::try_from(s).ok())
-                .unwrap_or(500);
-            let message = event
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("model stream error");
-            let message = grokhub_core::redact_secrets(message);
+                .unwrap_or(if crate::credit_guard::is_spending_limit_code(code) {
+                    402
+                } else {
+                    500
+                });
+            let status = if raw_status == 402
+                || crate::credit_guard::credit_exhausted(raw_status, text.as_str()).is_some()
+            {
+                402
+            } else {
+                raw_status
+            };
+            let message = if status == 402
+                && auth_kind == AuthKind::OAuth
+                && crate::credit_guard::is_spending_limit_code(code)
+            {
+                crate::credit_guard::friendly_credit_notice(
+                    &crate::credit_guard::CreditProvider::Xai,
+                    Some(code),
+                    true,
+                    None,
+                    None,
+                    false,
+                )
+            } else {
+                parsed.message
+            };
             if auth_kind == AuthKind::OAuth && crate::plan_room::plan_refusal(status, &message) {
                 crate::plan_room::note_refused(grokhub_core::now_ms());
             }

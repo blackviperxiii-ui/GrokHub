@@ -1084,7 +1084,7 @@ fn a_performance_ask_whose_pair_does_not_fit_stays_on_the_pick_and_says_so() {
     );
     assert_eq!(
         super::super::local_live::chat_line("Gemma 4 E4B", true, None, ask),
-        "Answered by Gemma 4 E4B with its draft, your pick; no bigger model fits for Performance right now."
+        "Gemma 4 E4B"
     );
     // Without its drafter on disk the 12B loads alone.
     assert_eq!(
@@ -1385,7 +1385,7 @@ fn a_performance_ask_on_a_low_battery_loads_nothing_bigger_even_with_no_smaller_
     );
     assert_eq!(
         super::super::local_live::chat_line("Gemma 4 E2B", true, None, ask),
-        "Answered by Gemma 4 E2B with its draft, your pick; the battery is low, so Performance doesn't load a bigger model."
+        "Gemma 4 E2B"
     );
     // A chat set to Performance, with the pick running: it stays.
     let pinned = Now {
@@ -1445,7 +1445,7 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
         assert_eq!(ask, AskOutcome::Got(SpeedQuality::Speed, source));
         let running = n.loaded.map(|(p, _)| p.to_path_buf());
         let met = running == Some(target_model(&n));
-        let because = match source {
+        let _because = match source {
             Source::Words => "you asked for a quick answer",
             Source::Pin => "this chat is set to it",
         };
@@ -1456,8 +1456,9 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
                 n.loaded.and_then(|(_, why)| why),
                 Some(super::super::local_live::settle(ask, met)),
             ),
-            format!("Answered by Gemma 4 E2B with its draft: Speed, because {because}.")
+            "Gemma 4 E2B"
         );
+        assert!(met, "{source:?}: ask landed on the running model");
     }
 }
 
@@ -1759,4 +1760,86 @@ fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
         ..now(&qwen, &on_disk)
     };
     assert_eq!(plan(turn4), Plan::Keep);
+}
+
+#[test]
+fn overlapping_guards_use_refcounts_and_coding_only_filters_chat_and_vision() {
+    let latch = RefLatch::new();
+    assert!(!latch.get());
+    latch.arm();
+    latch.arm();
+    assert!(latch.get());
+    latch.release();
+    assert!(latch.get(), "first release must leave outer hold active");
+    latch.release();
+    assert!(!latch.get(), "second release clears latch");
+    latch.release();
+    assert!(!latch.get(), "releasing at zero must not underflow");
+
+    let coding = local_setup::local_models()
+        .iter()
+        .find(|m| local_setup::use_case(m.id) == local_setup::UseCase::Coding)
+        .expect("catalog has a coding model");
+    let non_coding_fast = m(SMALL);
+    assert_ne!(
+        local_setup::use_case(non_coding_fast.id),
+        local_setup::UseCase::Coding
+    );
+    let home_model = m(BIG);
+    let on_disk = vec![
+        (home_model, file(BIG)),
+        (coding, PathBuf::from("/models").join(coding.file)),
+        (non_coding_fast, file(SMALL)),
+    ];
+    let home = file(BIG);
+    let mut ask = now(&home, &on_disk);
+    ask.scale.room = Some(free_room());
+    ask.chat = Some((SpeedQuality::Speed, Source::Words));
+
+    let got_unrestricted = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        false,
+    );
+    assert_ne!(
+        got_unrestricted.as_ref().map(|(p, _)| p.clone()),
+        Some(file(BIG))
+    );
+    let got_coding_only = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        true,
+    );
+    assert_ne!(
+        got_coding_only.as_ref().map(|(p, _)| p.clone()),
+        Some(file(SMALL)),
+        "coding_only must exclude non-coding speed stand-ins"
+    );
+
+    let tight = Now {
+        scale: Scale {
+            room: Some(Room {
+                free_vram_mb: Some(m(MID).run_mb + 2_000),
+                free_ram_mb: 16_000,
+                cpu_busy_pct: Some(5),
+                on_battery: false,
+                unified: false,
+            }),
+            ..Scale::default()
+        },
+        ..now(&home, &on_disk)
+    };
+    let seeing = [MID, SMALL];
+    assert!(vision_plan_with(&tight, &seeing, false).is_some());
+    assert_eq!(
+        vision_plan_with(&tight, &seeing, true),
+        None,
+        "coding_only must reject non-coding vision fallbacks"
+    );
 }

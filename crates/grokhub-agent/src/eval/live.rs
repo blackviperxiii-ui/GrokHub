@@ -72,8 +72,6 @@ pub struct LiveTask {
     pub seed_with: Option<fn(&Path)>,
     /// A smaller context window than the model's, so a long chat compacts (0: the model's).
     pub context_tokens: u64,
-    /// The chat starts in plan mode; the scripted answerer approves the plan.
-    pub plan: bool,
     /// Each of these tools must have been called at least once.
     pub tools: &'static [&'static str],
     /// At least one compaction must have finished.
@@ -125,7 +123,6 @@ const fn task(id: &'static str, set: TaskSet, turns: &'static [&'static str]) ->
         file_after: None,
         seed_with: None,
         context_tokens: 0,
-        plan: false,
         tools: NONE,
         compacts: false,
         probe: None,
@@ -504,14 +501,13 @@ pub fn tasks() -> Vec<LiveTask> {
         },
         LiveTask {
             files: &[("configs/game.ini", GAME_INI)],
-            plan: true,
-            tools: &["exit_plan_mode"],
+            tools: &["todo_write"],
             file_after: Some(("configs/game.ini", "fps_cap=165", "fps_cap=141")),
             effort: ("low", "high"),
             ..task(
-                "plan-then-edit",
+                "todo-then-edit",
                 Cap,
-                &["Plan how you'd raise fps_cap to 165 in configs/game.ini, then do it once I approve."],
+                &["Raise fps_cap to 165 in configs/game.ini. Write the steps as todos first, then do them."],
             )
         },
         LiveTask {
@@ -1051,6 +1047,8 @@ pub struct LiveOpts {
     pub provider: Provider,
     /// Run every task with this switch on and then off (one of [`AB_FLAGS`]).
     pub ab: Option<String>,
+    /// Optional RT-05 routing comparison arm (`auto_router`, `always_flagship`, `local_first`).
+    pub routing_arm: Option<RoutingArm>,
     /// With `--ab`: the smallest change in cost per try, as a share, the run
     /// is meant to detect. Set before the run; a run too noisy to see it
     /// gets no verdict.
@@ -1081,6 +1079,7 @@ impl LiveOpts {
             suite: EvalSuite::Default,
             provider: Provider::Grok,
             ab: None,
+            routing_arm: None,
             mde: super::paired::DEFAULT_MDE,
             lessons: None,
             call_timeout: DEFAULT_CALL_TIMEOUT,
@@ -1251,14 +1250,33 @@ fn one_try(
         crate::harness::use_key_store_for(&cfg, Arc::new(crate::harness::MemoryKeyStore::new()));
     }
     let conversation_id = format!("live-{}-{n}-{}", task.id, std::process::id());
-    let effort = opts
-        .effort
-        .clone()
-        .or_else(|| crate::route::live::start_effort(crate::route::live::DEFAULT_CLASS));
+    if let Some(RoutingArm::LocalFirst) = opts.routing_arm {
+        let _ = crate::code_panel::save_settings(
+            &cfg,
+            &ws,
+            crate::code_panel::PanelSettings {
+                code_local_only: true,
+                ..crate::code_panel::PanelSettings::default()
+            },
+        );
+        crate::code_panel::bind_session(&conversation_id, &cfg, Some(&ws));
+    }
+    let (model, effort) = match opts.routing_arm {
+        Some(RoutingArm::AlwaysFlagship) => (
+            FLAGSHIP_MODEL.to_string(),
+            Some(FLAGSHIP_EFFORT.to_string()),
+        ),
+        _ => (
+            opts.model.clone(),
+            opts.effort
+                .clone()
+                .or_else(|| crate::route::live::start_effort(crate::route::live::DEFAULT_CLASS)),
+        ),
+    };
     let mut engine = NativeEngine::new(EngineParts {
         client: shared,
         workspace: ws.clone(),
-        model: opts.model.clone(),
+        model,
         effort,
         system: app_system_at(&ws, &cfg, task.adult),
         conversation_id: conversation_id.clone(),
@@ -1280,10 +1298,9 @@ fn one_try(
     if task.context_tokens > 0 {
         engine.set_context_length(task.context_tokens);
     }
-    // Plan approval and any other question card are answered "accept".
+    // Any question card is answered "accept".
     let (answers, inbox) = crate::mcp::ElicitInbox::pair();
     crate::mcp::attach_elicit(&conversation_id, inbox);
-    crate::set_plan_session(&conversation_id, task.plan);
     let _ = capped.take_usage();
     let start = Instant::now();
     let mut reply = String::new();
@@ -1327,7 +1344,6 @@ fn one_try(
         }
     }
     crate::mcp::detach_elicit(&conversation_id);
-    crate::set_plan_session(&conversation_id, false);
     let mut test_error = None;
     if error.is_none() {
         if let Some(fix) = task.coding_id.and_then(super::coding::fixture) {
@@ -1713,6 +1729,88 @@ pub fn effort_fit(effort: Option<&str>, (lo, hi): (&str, &str)) -> Option<Effort
 pub const FLAGSHIP_MODEL: &str = crate::client::DEFAULT_MODEL;
 /// The effort an always-flagship baseline would send every call at.
 pub const FLAGSHIP_EFFORT: &str = "high";
+
+/// Order 0.1195 Slice 4: RT-05 routing comparison arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RoutingArm {
+    AutoRouter,
+    AlwaysFlagship,
+    LocalFirst,
+}
+
+impl RoutingArm {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto-router" | "auto_router" => Ok(Self::AutoRouter),
+            "flagship" | "always-flagship" | "always_flagship" => Ok(Self::AlwaysFlagship),
+            "local-first" | "local_first" | "local" => Ok(Self::LocalFirst),
+            other => Err(format!(
+                "unknown --routing-arm `{other}`; expected auto, flagship, or local-first"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoRouter => "auto_router",
+            Self::AlwaysFlagship => "always_flagship",
+            Self::LocalFirst => "local_first",
+        }
+    }
+}
+
+/// Side-by-side RT-05 metrics comparing the auto router against always-flagship
+/// and Local first.
+pub struct Rt05ArmComparison {
+    pub auto_router: RoutingScore,
+    pub always_flagship: RoutingScore,
+    pub local_first: Option<RoutingScore>,
+}
+
+pub fn compare_rt05_arms(
+    auto_attempts: &[Attempt],
+    flagship_attempts: &[Attempt],
+    local_first_attempts: Option<&[Attempt]>,
+) -> Rt05ArmComparison {
+    Rt05ArmComparison {
+        auto_router: routing_score(auto_attempts),
+        always_flagship: routing_score(flagship_attempts),
+        local_first: local_first_attempts.map(routing_score),
+    }
+}
+
+pub fn render_rt05_comparison(cmp: &Rt05ArmComparison) -> String {
+    let row = |name: &str, s: &RoutingScore| {
+        let ratio = if s.flagship_ticks <= 0 {
+            "n/a".to_string()
+        } else {
+            format!(
+                "{:.0}%",
+                s.cost_ticks as f64 * 100.0 / s.flagship_ticks as f64
+            )
+        };
+        format!(
+            "| {name} | {} | {} | {} ({ratio}) | {}/{} |\n",
+            share(s.in_range, s.scored),
+            s.per_solved_ticks.map(usd).unwrap_or_else(|| "n/a".into()),
+            usd(s.cost_ticks),
+            s.solved,
+            s.scored
+        )
+    };
+    let mut out = String::from(
+        "## RT-05 Routing Arms Comparison\n\n\
+         | arm | effort in range | cost per solved try | cost (vs flagship) | solved / scored calls |\n\
+         |---|---:|---:|---:|---:|\n",
+    );
+    out.push_str(&row("auto_router", &cmp.auto_router));
+    out.push_str(&row("always_flagship", &cmp.always_flagship));
+    if let Some(lf) = &cmp.local_first {
+        out.push_str(&row("local_first", lf));
+    }
+    out.push('\n');
+    out
+}
 
 /// Rough reasoning tokens per rung (none to max), for the spend comparison
 /// only. The same weights as the offline routing eval (`route::ask_eval`).

@@ -98,10 +98,13 @@ pub fn call_cost(ts_ms: u64, rec: &RouteRecord, reg: &Registry) -> CallCost {
         reg.get(&rec.used.model).map_or(0.0, |r| {
             let p = &r.meta.prices;
             let t = &out.tokens;
+            let (prompt, cached, completion) = p.rates_at(t.input).unwrap_or((
+                p.prompt.unwrap_or(0),
+                p.cached.or(p.prompt).unwrap_or(0),
+                p.completion.unwrap_or(0),
+            ));
             let fresh = t.input.saturating_sub(t.cached);
-            let cents = fresh * p.prompt.unwrap_or(0)
-                + t.cached * p.cached.or(p.prompt).unwrap_or(0)
-                + (t.out + t.reasoning) * p.completion.unwrap_or(0);
+            let cents = fresh * prompt + t.cached * cached + (t.out + t.reasoning) * completion;
             cents as f64 / 100_000_000.0 / 100.0
         })
     };
@@ -166,20 +169,16 @@ impl Budget {
     }
 
     pub fn tight(&self) -> bool {
-        self.pct.is_some_and(|p| p >= BUDGET_TIGHT_PCT)
+        false
     }
 
     pub fn used_up(&self) -> bool {
-        self.pct.is_some_and(|p| p >= 100)
+        false
     }
 
-    /// May one more background call of about `est_usd` go? Not at 100%, and
-    /// not past [`BACKGROUND_SHARE`] of the cap.
-    pub fn admits_background(&self, est_usd: f64) -> bool {
-        if self.used_up() {
-            return false;
-        }
-        self.cap_usd <= 0.0 || self.background_usd + est_usd <= self.cap_usd * BACKGROUND_SHARE
+    /// Background calls are never throttled or paused by an app-side cap.
+    pub fn admits_background(&self, _est_usd: f64) -> bool {
+        true
     }
 }
 
@@ -212,14 +211,14 @@ impl BudgetNotes {
         let _ = write_json(&notes_path(config_dir), self);
     }
 
-    /// The 80% card is due: the week is tight and it hasn't shown this week.
-    pub fn eighty_due(&self, b: &Budget) -> bool {
-        b.tight() && self.eighty_week != b.week
+    /// App-side 80% weekly budget cards are removed.
+    pub fn eighty_due(&self, _b: &Budget) -> bool {
+        false
     }
 
-    /// At 100%, user-facing work waits for your answer this week.
-    pub fn must_ask(&self, b: &Budget) -> bool {
-        b.used_up() && self.go_on_week != b.week
+    /// App-side 100% weekly budget Ask cards are removed.
+    pub fn must_ask(&self, _b: &Budget) -> bool {
+        false
     }
 }
 
@@ -439,35 +438,39 @@ mod tests {
     }
 
     #[test]
-    fn the_eighty_card_shows_once_a_week_and_at_100_user_work_asks_until_you_answer() {
-        let mut notes = BudgetNotes::default();
+    fn no_app_side_eighty_card_or_pause_ask_even_at_100_percent() {
+        let notes = BudgetNotes::default();
         let tight = Budget {
             week: 7,
             pct: Some(81),
             ..Budget::default()
         };
-        assert!(notes.eighty_due(&tight));
-        notes.eighty_week = 7;
-        assert!(!notes.eighty_due(&tight), "once a week");
-        assert!(
-            notes.eighty_due(&Budget { week: 8, ..tight }),
-            "a new week can show it again"
-        );
-        assert!(!notes.eighty_due(&Budget {
-            pct: Some(79),
-            ..tight
-        }));
+        assert!(!tight.tight());
+        assert!(!notes.eighty_due(&tight));
+
         let full = Budget {
             week: 7,
             pct: Some(100),
             cap_usd: 10.0,
+            background_usd: 9.0,
             ..Budget::default()
         };
-        assert!(notes.must_ask(&full));
-        assert!(!full.admits_background(0.0), "at 100% background pauses");
-        notes.go_on_week = 7;
+        assert!(!full.used_up());
         assert!(!notes.must_ask(&full));
-        assert!(notes.must_ask(&Budget { week: 8, ..full }));
+        assert!(full.admits_background(5.0));
+
+        let hit = Week {
+            week: 7,
+            spent_usd: 30.0,
+            background_usd: 10.0,
+            limit_hit: true,
+            ..Week::default()
+        };
+        let b = Budget::of(&hit, Credential::Plan, 10.0);
+        assert_eq!((b.pct, b.tight(), b.used_up()), (None, false, false));
+        assert!(b.admits_background(5.0));
+        assert!(!notes.eighty_due(&b));
+        assert!(!notes.must_ask(&b));
     }
 
     /// No self-imposed weekly cap or background share throttles calls over a week.
@@ -626,5 +629,37 @@ mod tests {
         assert_eq!((c.usd, c.background), (want, true));
         r.outcome.as_mut().unwrap().cost_usd = 0.25;
         assert_eq!(call_cost(5, &r, &reg).usd, 0.25);
+    }
+
+    #[test]
+    fn call_cost_uses_long_context_rates_past_threshold() {
+        use grokhub_core::model_registry::{Listing, ModelMeta, Prices, SourceKind};
+        let mut reg = Registry::default();
+        let meta = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(1_000_000),
+            prices: Prices {
+                prompt: Some(20_000),
+                cached: Some(5_000),
+                completion: Some(100_000),
+                long_context_threshold: Some(200_000),
+                prompt_long: Some(40_000),
+                completion_long: Some(200_000),
+                ..Prices::default()
+            },
+            ..ModelMeta::default()
+        };
+        reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, vec![meta])], &[], 1);
+        let mut r = rec("e", &[], None, false);
+        r.used.model = "grok-4.7".into();
+        r.outcome.as_mut().unwrap().tokens = RouteTokens {
+            input: 250_000,
+            cached: 200_000,
+            out: 1_000,
+            reasoning: 0,
+        };
+        let c = call_cost(5, &r, &reg);
+        let want = (50_000.0 * 40_000.0 + 200_000.0 * 10_000.0 + 1_000.0 * 200_000.0) / 1e8 / 100.0;
+        assert!((c.usd - want).abs() < 1e-12, "got {} want {}", c.usd, want);
     }
 }

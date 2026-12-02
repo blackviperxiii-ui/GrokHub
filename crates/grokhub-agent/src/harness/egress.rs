@@ -110,16 +110,14 @@ impl EgressBasis {
 /// (lowercase, no user info, port, path, or query), or `hub`.
 pub fn egress_dest(target: &str) -> String {
     let t = target.trim();
-    let rest = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .or_else(|| t.strip_prefix("wss://"))
-        .or_else(|| t.strip_prefix("ws://"))
-        // The email channel's IMAP and SMTP sockets.
-        .or_else(|| t.strip_prefix("imaps://"))
-        .or_else(|| t.strip_prefix("smtps://"));
+    let lower = t.to_ascii_lowercase();
+    let rest = [
+        "https://", "http://", "wss://", "ws://", "imaps://", "smtps://",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix));
     let Some(rest) = rest else {
-        let key: String = t.to_ascii_lowercase().chars().take(80).collect();
+        let key: String = lower.chars().take(80).collect();
         return grokhub_core::redact_secrets(&key);
     };
     // WHATWG URLs (what ureq parses) end the authority at `\` too, so
@@ -131,7 +129,7 @@ pub fn egress_dest(target: &str) -> String {
     } else {
         authority.split(':').next().unwrap_or("").to_string()
     };
-    grokhub_core::redact_secrets(&host.to_ascii_lowercase())
+    grokhub_core::redact_secrets(&host)
 }
 
 pub fn is_local_dest(dest: &str) -> bool {
@@ -423,7 +421,7 @@ pub fn record_approved_once(config_dir: &Path, req: &EgressReq<'_>) -> Result<()
 /// on Allow, else nothing is sent and the reason comes back.
 pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String> {
     match guard_egress(config_dir, req) {
-        GateOutcome::Allow => Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(()),
         GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } => Err(reason),
     }
 }
@@ -527,7 +525,7 @@ fn park_unless_allowed(
     // The card goes to the app's inbox, where the person sees it.
     let config_dir = &shared_dir(config_dir);
     let (reason, class) = match outcome {
-        GateOutcome::Allow => return Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => return Ok(()),
         GateOutcome::Refuse { reason } => return Err(reason),
         GateOutcome::Park { reason, hard, .. } => (reason, hard.unwrap_or(HardClass::Send)),
     };
@@ -1172,6 +1170,10 @@ mod tests {
                 ("api.x.ai".into(), "model_host".into()),
                 ("example.org".into(), "public".into())
             ]
+        );
+        assert_eq!(
+            egress_dest("HTTPS://Example.ORG/secret?tok=1"),
+            "example.org"
         );
     }
 }

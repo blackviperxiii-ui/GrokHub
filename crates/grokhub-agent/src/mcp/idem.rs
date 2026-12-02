@@ -36,7 +36,7 @@ fn open() -> &'static Mutex<HashMap<String, Open>> {
 
 /// Read-only and idempotent tools need no key.
 pub(crate) fn needs_key(hints: &ToolHints) -> bool {
-    !hints.read_only && hints.idempotent != Some(true)
+    !hints.says_read_only() && hints.idempotent != Some(true)
 }
 
 /// One call's identity: server, tool and arguments with their keys sorted.
@@ -177,7 +177,7 @@ mod tests {
     fn only_calls_that_can_change_things_get_a_key() {
         assert!(needs_key(&ToolHints::default()));
         assert!(!needs_key(&ToolHints {
-            read_only: true,
+            read_only: Some(true),
             ..ToolHints::default()
         }));
         assert!(!needs_key(&ToolHints {

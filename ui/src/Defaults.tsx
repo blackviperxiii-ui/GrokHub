@@ -5,6 +5,7 @@ import { PRODUCT_NAME } from "./brand";
 import { Toggle } from "./Toggle";
 
 const ALWAYS_COLLAPSE = "Always collapse";
+const SHOW_THINKING = "Show thinking";
 
 /** Settings → Defaults: where the agent works, how chat handles changes and
  * whether thoughts start folded, saved with the button. There is no model or effort here: the router picks
@@ -21,10 +22,11 @@ export function Defaults({
   const [workspace, setWorkspace] = useState(settings.workspace);
   const [approvals, setApprovals] = useState<Approvals>(settings.approvals);
   const [collapse, setCollapse] = useState(Boolean(settings.alwaysCollapseThoughts));
+  const [thinking, setThinking] = useState(Boolean(settings.showThinking));
   const [note, setNote] = useState<string | null>(null);
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
-  // one takes the fresh value (Stop asking me on a permission card saves it too).
+  // one takes the fresh value (Auto setup can save it too).
   const [seen, setSeen] = useState(settings);
   if (settings !== seen) {
     setSeen(settings);
@@ -32,6 +34,9 @@ export function Defaults({
     if (approvals === seen.approvals) setApprovals(settings.approvals);
     if (collapse === Boolean(seen.alwaysCollapseThoughts)) {
       setCollapse(Boolean(settings.alwaysCollapseThoughts));
+    }
+    if (thinking === Boolean(seen.showThinking)) {
+      setThinking(Boolean(settings.showThinking));
     }
   }
 
@@ -46,6 +51,8 @@ export function Defaults({
         <dd>{APPROVALS[settings.approvals].label}</dd>
         <dt>{ALWAYS_COLLAPSE}</dt>
         <dd>{settings.alwaysCollapseThoughts ? "On" : "Off"}</dd>
+        <dt>{SHOW_THINKING}</dt>
+        <dd>{settings.showThinking ? "On" : "Off"}</dd>
       </dl>
     );
   }
@@ -53,10 +60,11 @@ export function Defaults({
   async function save(event: FormEvent) {
     event.preventDefault();
     try {
-      const next = await saveDefaults(workspace.trim(), approvals, collapse);
+      const next = await saveDefaults(workspace.trim(), approvals, collapse, thinking);
       setWorkspace(next.workspace);
       setApprovals(next.approvals);
       setCollapse(Boolean(next.alwaysCollapseThoughts));
+      setThinking(Boolean(next.showThinking));
       onSaved?.(next);
       setNote("Defaults saved.");
     } catch (err) {
@@ -92,6 +100,10 @@ export function Defaults({
         {ALWAYS_COLLAPSE}
       </Toggle>
       <p className="note">Thoughts start collapsed in every session. Expand opens one at a time.</p>
+      <Toggle checked={thinking} onChange={setThinking}>
+        {SHOW_THINKING}
+      </Toggle>
+      <p className="note">Hangout shows a Thought process card while a reply is running. Off by default.</p>
       <button type="submit">Save defaults</button>
       {note && (
         <p className="note" role="status">

@@ -20,6 +20,7 @@ const READONLY: &[&str] = &[
     "glob",
     "lsp",
     "repo_map",
+    "board_cards",
     "get_command_or_subagent_output",
     "scheduler_list",
     "search_tool",
@@ -29,8 +30,6 @@ const READONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
-    "enter_plan_mode",
-    "exit_plan_mode",
     "diagnose",
     "local_ai_status",
     "models_check",
@@ -137,16 +136,24 @@ pub enum PermAnswer {
     Cancel,
 }
 
+/// Maximum wait time for a native Chat/Code approval card before parking the step.
+pub const APPROVAL_WAIT_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waited {
     Answer(PermAnswer),
     Cancelled,
     Halted,
+    TimedOut,
 }
 
 pub trait PermitWait: Send {
     fn wait(&self, call_id: &str, cancel: &CancelToken, halted: &dyn Fn() -> bool) -> Waited;
     fn drain(&self) {}
+    /// False for a host that shows no card: an ask is refused at once.
+    fn asks(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -162,6 +169,8 @@ pub struct PermitInbox {
     parked: Mutex<Vec<PermitNote>>,
     /// Call ids someone waits on now. `drain` keeps their answers.
     waiting: Mutex<Vec<String>>,
+    /// Maximum wait duration before [`Waited::TimedOut`] parks the step.
+    ttl: Duration,
 }
 
 /// Answers kept for other waiters, at most; the oldest goes first.
@@ -174,8 +183,15 @@ impl PermitInbox {
             rx: Mutex::new(rx),
             parked: Mutex::new(Vec::new()),
             waiting: Mutex::new(Vec::new()),
+            ttl: APPROVAL_WAIT_TTL,
         };
         (tx, inbox)
+    }
+
+    #[cfg(test)]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     fn park(&self, note: PermitNote) {
@@ -227,6 +243,7 @@ impl PermitWait for PermitInbox {
             .unwrap_or_else(|err| err.into_inner())
             .push(call_id.to_string());
         let _waiting = Waiting(self, call_id.to_string());
+        let started = std::time::Instant::now();
         loop {
             if cancel.is_cancelled() {
                 return Waited::Cancelled;
@@ -236,6 +253,9 @@ impl PermitWait for PermitInbox {
             }
             if let Some(answer) = self.take_parked(call_id) {
                 return Waited::Answer(answer);
+            }
+            if started.elapsed() >= self.ttl {
+                return Waited::TimedOut;
             }
             let rx = self.rx.lock().unwrap_or_else(|err| err.into_inner());
             match rx.recv_timeout(Duration::from_millis(30)) {
@@ -263,6 +283,28 @@ impl PermitWait for ClosedPermits {
         }
         Waited::Answer(PermAnswer::Deny)
     }
+}
+
+/// The permits of a host that asks nobody. A step the gate would ask about
+/// is refused with [`no_card`] before anything waits.
+pub struct NoCards;
+
+impl PermitWait for NoCards {
+    fn wait(&self, call_id: &str, cancel: &CancelToken, halted: &dyn Fn() -> bool) -> Waited {
+        ClosedPermits.wait(call_id, cancel, halted)
+    }
+
+    fn asks(&self) -> bool {
+        false
+    }
+}
+
+/// Why a step that needs a person's yes did not run where nobody is asked.
+pub fn no_card(name: &str) -> String {
+    format!(
+        "Tool `{name}` was not executed: it needs a person's yes, and nobody is asked here. \
+         Do the work another way, or say what is left."
+    )
 }
 
 pub fn is_readonly(name: &str) -> bool {
@@ -317,8 +359,12 @@ pub(crate) fn native_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// A write refused in a read-only phase, with the way forward.
 pub fn readonly_refusal(name: &str) -> String {
-    format!("{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, or glob.")
+    format!(
+        "{READ_ONLY_PHASE}: `{name}` is not available. Use read_file, list_dir, grep, glob, \
+         web search or a read-only connector tool."
+    )
 }
 
 pub fn mcp_policy_deny(name: &str) -> String {
@@ -340,19 +386,6 @@ pub fn unattended_deny(name: &str) -> String {
     format!("Tool `{name}` was not executed: Denied by permission policy: deny rule on {label}")
 }
 
-pub fn hard_class_unattended(name: &str, class: crate::harness::HardClass) -> String {
-    let base = format!(
-        "Tool `{name}` was not executed: hard-class {} needs you, and nobody is here to approve it",
-        class.as_str()
-    );
-    match class {
-        crate::harness::HardClass::OutsideValue => {
-            format!("{base}. {}", crate::harness::provenance::UNATTENDED_NOTE)
-        }
-        _ => base,
-    }
-}
-
 pub fn user_rejected(name: &str) -> String {
     format!("User rejected the execution for tool `{name}`")
 }
@@ -368,6 +401,10 @@ pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
 
 pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFlags>) -> Decision {
+    #[cfg(test)]
+    if crate::tools::written_stub_known(name) {
+        return Decision::Run;
+    }
     if is_readonly(name) || crate::self_manage::is_read(name) {
         return Decision::Run;
     }
@@ -449,24 +486,18 @@ pub fn decide_with(
     let step = crate::harness::Step::Tool { name, arguments };
     let outcome =
         grokhub_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
-    match outcome {
+    let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);
         }
-        crate::harness::GateOutcome::Park {
-            hard: Some(class), ..
-        } => {
-            // Always cannot skip. Attended parks the card; unattended and plan refuse.
+        crate::harness::GateOutcome::AutoBackup { .. } => {
             if gate.readonly_session {
                 return Decision::Refuse(readonly_refusal(name));
             }
-            if !gate.attended {
-                return Decision::Refuse(hard_class_unattended(name, class));
-            }
-            return Decision::Ask;
+            true
         }
-        _ => {}
-    }
+        _ => false,
+    };
     if let Some(decision) = crate::mcp::permission(gate, name, arguments, latched_always, policy) {
         return decision;
     }
@@ -489,7 +520,14 @@ pub fn decide_with(
     if name == crate::tools::run_routine::NAME && !gate.readonly_session {
         return Decision::Run;
     }
-    let base = decide(gate, name, latched_always, desk);
+    let base = if auto_backup_covered
+        && !gate.attended
+        && matches!(gate.mode, PermMode::Auto | PermMode::Always)
+    {
+        Decision::Run
+    } else {
+        decide(gate, name, latched_always, desk)
+    };
     match policy {
         Some(policy) => crate::perm::govern(base, gate, name, arguments, workspace, policy),
         None => base,
@@ -508,6 +546,37 @@ mod tests {
             attended,
             desktop,
         }
+    }
+
+    #[test]
+    fn a_code_tab_first_turn_runs_cargo_test() {
+        // The Code tab's first message runs as Chat (not read-only), with an
+        // approvals setting that asks nobody about a soft step.
+        let ws = std::path::Path::new("/home/user/my-app");
+        let args = r#"{"command":"cargo test"}"#;
+        for mode in [PermMode::Always, PermMode::Auto] {
+            let code_tab = gate(mode, false, true, false);
+            assert_eq!(
+                decide_with(
+                    &code_tab,
+                    "run_terminal_command",
+                    args,
+                    false,
+                    None,
+                    ws,
+                    None
+                ),
+                Decision::Run
+            );
+        }
+        // Only a plan-mode turn is read-only, and only it gets this text.
+        let plan = gate(PermMode::Always, true, true, false);
+        let Decision::Refuse(text) =
+            decide_with(&plan, "run_terminal_command", args, false, None, ws, None)
+        else {
+            panic!("plan mode refuses a command");
+        };
+        assert!(text.starts_with("read-only in this phase"), "{text}");
     }
 
     #[test]
@@ -876,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_class_parks_under_always() {
+    fn a_hard_send_runs_on_its_rail_under_always() {
         let always = gate(PermMode::Always, false, true, true);
         assert_eq!(
             decide_with(
@@ -888,8 +957,10 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Ask
+            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
+        // A connector's delete has no rail and nothing can back it up: the
+        // backup rail refuses it. Nothing asks.
         assert_eq!(
             decide_with(
                 &always,
@@ -900,15 +971,12 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Ask
+            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
         );
         let away = gate(PermMode::Always, false, false, true);
         assert_eq!(
             decide_with(&away, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse(
-                "Tool `hard_send_stub` was not executed: hard-class send needs you, and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
         // Soft write under Always still runs: the gate only tightens hard class.
         assert_eq!(
@@ -988,30 +1056,42 @@ mod tests {
     }
 
     #[test]
+    fn permit_inbox_wait_times_out_at_ttl_instead_of_hanging() {
+        let (_tx, inbox) = PermitInbox::pair();
+        let inbox = inbox.with_ttl(Duration::from_millis(25));
+        let cancel = CancelToken::new();
+        assert_eq!(
+            inbox.wait("pending-card", &cancel, &|| false),
+            Waited::TimedOut
+        );
+    }
+
+    #[test]
     fn a_merge_request_always_asks_and_is_refused_when_nobody_can_answer() {
         let call = r#"{"work":"mb3x9k2a-7q1z"}"#;
         let ws = Path::new("/home/user/my-app");
         let ask = |gate: &Gate, latched: bool| {
             decide_with(gate, "merge_subagent_work", call, latched, None, ws, None)
         };
-        // Always, and an Always answer given earlier in the run, still ask.
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
-            assert_eq!(ask(&gate(mode, false, true, false), false), Decision::Ask);
-            assert_eq!(ask(&gate(mode, false, true, false), true), Decision::Ask);
+        // Ask mode asks; Auto and Always run behind MergeWork auto-backup instead of parking.
+        assert_eq!(
+            ask(&gate(PermMode::Ask, false, true, false), false),
+            Decision::Ask
+        );
+        for mode in [PermMode::Auto, PermMode::Always] {
+            assert_eq!(ask(&gate(mode, false, true, false), false), Decision::Run);
+            assert_eq!(ask(&gate(mode, false, true, false), true), Decision::Run);
         }
         assert_eq!(
             ask(&gate(PermMode::Always, false, false, false), true),
-            Decision::Refuse(
-                "Tool `merge_subagent_work` was not executed: hard-class merge_work needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Run
         );
         assert_eq!(
             ask(&gate(PermMode::Always, true, true, false), true),
             Decision::Refuse(
                 "read-only in this phase: `merge_subagent_work` is not available. Use \
-                 read_file, list_dir, grep, or glob."
+                 read_file, list_dir, grep, glob, web search or a read-only connector \
+                 tool."
                     .into()
             )
         );
@@ -1020,54 +1100,72 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_own_push_always_asks_and_is_refused_when_nobody_can_answer() {
+    fn an_agents_own_push_and_pr_run_on_the_ship_rail_attended_or_not() {
         let ws = Path::new("/home/user/my-app");
         let run = |gate: &Gate, cmd: &str, latched: bool| {
             let call = serde_json::json!({ "command": cmd }).to_string();
             decide_with(gate, "run_terminal_command", &call, latched, None, ws, None)
         };
-        // Always, and an Always answer given earlier in the run, still ask.
+        // A push to a named work branch and a PR carry no hard card: in every
+        // mode, attended or not, each gets what a plain commit gets from the
+        // person's own permission mode, and Always runs them unattended.
         for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
-            for cmd in ["git -C . push origin x", "gh pr create --fill"] {
-                assert_eq!(
-                    run(&gate(mode, false, true, false), cmd, false),
-                    Decision::Ask
-                );
-                assert_eq!(
-                    run(&gate(mode, false, true, false), cmd, true),
-                    Decision::Ask
-                );
+            for attended in [true, false] {
+                for latched in [true, false] {
+                    let commit = run(
+                        &gate(mode, false, attended, false),
+                        "git commit -m x",
+                        latched,
+                    );
+                    for cmd in [
+                        "git -C . push origin x",
+                        "gh pr create --fill",
+                        "gh pr merge 3",
+                    ] {
+                        assert_eq!(
+                            run(&gate(mode, false, attended, false), cmd, latched),
+                            commit,
+                            "{mode:?} attended={attended} latched={latched}: {cmd}"
+                        );
+                    }
+                }
             }
         }
+        for cmd in [
+            "git -C . push origin x",
+            "gh pr create --fill",
+            "gh pr merge 3",
+        ] {
+            assert_eq!(
+                run(&gate(PermMode::Always, false, false, false), cmd, false),
+                Decision::Run,
+                "{cmd}"
+            );
+            assert_eq!(
+                run(&gate(PermMode::Auto, false, true, false), cmd, false),
+                Decision::Run,
+                "{cmd}"
+            );
+        }
+        // A push with no named branch is refused with what to do instead.
         assert_eq!(
             run(
                 &gate(PermMode::Always, false, false, false),
                 "git push",
                 true
             ),
-            Decision::Refuse(
-                "Tool `run_terminal_command` was not executed: hard-class ship needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
+            Decision::Refuse("ship rail: name the branch: `git push <remote> <branch>`".into())
         );
         assert_eq!(
             run(
-                &gate(PermMode::Auto, false, false, false),
-                "gh pr merge 3",
-                false
+                &gate(PermMode::Always, true, true, false),
+                "git push origin x",
+                true
             ),
             Decision::Refuse(
-                "Tool `run_terminal_command` was not executed: hard-class ship needs you, \
-                 and nobody is here to approve it"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run(&gate(PermMode::Always, true, true, false), "git push", true),
-            Decision::Refuse(
                 "read-only in this phase: `run_terminal_command` is not available. Use \
-                 read_file, list_dir, grep, or glob."
+                 read_file, list_dir, grep, glob, web search or a read-only connector \
+                 tool."
                     .into()
             )
         );

@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatEvent } from "./api";
+import css from "./styles.css?raw";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
@@ -52,22 +53,83 @@ const EVIDENCE: EvidenceEvent = {
 };
 
 describe("ModelLine", () => {
-  it("says which model answered, with the tier a chat asked for in red", () => {
-    const { container } = render(
-      <ModelLine text="Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer." />,
+  it("renders a badge with the model name and no Answered by sentence", () => {
+    const { container } = render(<ModelLine text="Qwen3-Coder 30B" />);
+    const badge = container.querySelector('[data-role="model-badge"]');
+    expect(badge).toHaveTextContent("Qwen3-Coder 30B");
+    expect(badge).toHaveClass("badge", "model-badge");
+    expect(container.querySelector('[data-role="model-line"]')?.textContent).not.toMatch(
+      /Answered by/,
     );
-    const line = container.querySelector('[data-role="model-line"]');
-    expect(line).toHaveTextContent(
-      "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
-    );
-    expect(line).toHaveClass("note", "model-line");
-    expect(line?.querySelector(".model-tier")?.textContent).toBe("Speed");
+    expect(badge?.getAttribute("data-under-bar")).toBeNull();
   });
 
-  it("marks no tier when the line names none", () => {
-    const { container } = render(<ModelLine text="Answered by Gemma 4 E4B, your pick." />);
-    expect(container.querySelector('[data-role="model-line"]')).toHaveTextContent("Answered by Gemma 4 E4B, your pick.");
-    expect(container.querySelector(".model-tier")).toBeNull();
+  it("marks under-bar only when underBar is true", () => {
+    const { container, rerender } = render(<ModelLine text="Qwen3-Coder 14B" underBar />);
+    expect(container.querySelector('[data-role="model-badge"]')).toHaveAttribute(
+      "data-under-bar",
+      "true",
+    );
+    rerender(<ModelLine text="Qwen3-Coder 30B" underBar={false} />);
+    expect(
+      container.querySelector('[data-role="model-badge"]')?.getAttribute("data-under-bar"),
+    ).toBeNull();
+  });
+
+  it("keeps the badge markup and the rules that paint it exactly as they were", () => {
+    const { container } = render(<ModelLine text="Grok 4.7" />);
+    const wrap = container.querySelector(".model-badge-wrap");
+    expect(wrap).toHaveAttribute("data-role", "model-line");
+    const badge = wrap?.querySelector('[data-role="model-badge"]');
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.className).toBe("badge model-badge");
+
+    const body = (selector: string) => {
+      const start = css.indexOf(`\n${selector} {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      return css.slice(css.indexOf("{", start) + 1, css.indexOf("}", start)).trim();
+    };
+    expect(body(".badge")).toBe(
+      [
+        "font-size: var(--font-caption);",
+        "border: 1px solid var(--border);",
+        "border-radius: 999px;",
+        "padding: 0 8px;",
+      ].join("\n  "),
+    );
+    expect(body(".badge.model-badge")).toBe(
+      [
+        "font-size: var(--font-badge);",
+        "color: var(--muted);",
+        "border-color: var(--border);",
+        "max-width: 100%;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+      ].join("\n  "),
+    );
+    expect(body(".model-badge-wrap")).toBe(
+      [
+        "display: flex;",
+        "flex-wrap: wrap;",
+        "align-items: center;",
+        "gap: 8px;",
+        "margin: 2px 0 8px;",
+      ].join("\n  "),
+    );
+  });
+
+  it("keeps non-routing warnings beside the badge", () => {
+    const { container } = render(
+      <ModelLine
+        text="Gemma 4 E2B"
+        warning="The picture wasn't read: the model that answered on this computer can't see pictures."
+      />,
+    );
+    expect(container.querySelector('[data-role="model-badge"]')).toHaveTextContent("Gemma 4 E2B");
+    expect(container.querySelector('[data-role="model-warning"]')).toHaveTextContent(
+      "The picture wasn't read: the model that answered on this computer can't see pictures.",
+    );
   });
 });
 

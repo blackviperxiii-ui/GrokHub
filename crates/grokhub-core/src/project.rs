@@ -554,7 +554,14 @@ fn peel_host_path_token(tok: &str) -> String {
     let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
     if let Some((_, v)) = t.split_once('=') {
         let v = v.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-        if v.starts_with('/') || v.starts_with("~/") || v.starts_with("$HOME") || v.contains('/') {
+        let vl = v.to_ascii_lowercase();
+        if v.starts_with('/')
+            || v.starts_with("~/")
+            || v.starts_with("$HOME")
+            || v.starts_with("${HOME}")
+            || vl.starts_with("%userprofile%")
+            || v.contains('/')
+        {
             return v.to_string();
         }
     }
@@ -596,10 +603,21 @@ pub fn expand_host_path_token_in(tok: &str, home: Option<&str>) -> Option<String
     if let Some(rest) = tok
         .strip_prefix("$HOME/")
         .or_else(|| tok.strip_prefix("$HOME\\"))
+        .or_else(|| tok.strip_prefix("${HOME}/"))
+        .or_else(|| tok.strip_prefix("${HOME}\\"))
     {
         return Some(join_home(rest));
     }
-    if tok == "~" || tok == "$HOME" {
+    if tok.len() > "%USERPROFILE%".len()
+        && tok[.."%USERPROFILE%".len()].eq_ignore_ascii_case("%USERPROFILE%")
+    {
+        let tail = &tok["%USERPROFILE%".len()..];
+        if let Some(rest) = tail.strip_prefix('/').or_else(|| tail.strip_prefix('\\')) {
+            return Some(join_home(rest));
+        }
+    }
+    if tok == "~" || tok == "$HOME" || tok == "${HOME}" || tok.eq_ignore_ascii_case("%USERPROFILE%")
+    {
         return Some(home.to_string());
     }
     if let Some(rest) = tok.strip_prefix('~') {
@@ -663,7 +681,10 @@ fn host_cd_argv<'a>(bits: &'a [&'a str]) -> Option<&'a [&'a str]> {
 
 fn host_cd_dest_leaves(cmd: &str, root: &str, home: Option<&str>) -> bool {
     for seg in cmd.split(['&', '|', ';']) {
-        let bits: Vec<&str> = seg.split_whitespace().collect();
+        let bits: Vec<&str> = seg
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .filter(|s| !s.is_empty())
+            .collect();
         let Some(after_cd) = host_cd_argv(&bits) else {
             continue;
         };
@@ -697,7 +718,10 @@ pub fn host_cmd_leaves_project_in(cmd: &str, project_root: &str, home: Option<&s
     if host_cd_dest_leaves(cmd, &root, home) {
         return true;
     }
-    for tok in cmd.split_whitespace() {
+    for tok in cmd
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ';'))
+        .filter(|s| !s.is_empty())
+    {
         let peeled = peel_host_path_token(tok);
         let path = if let Some(p) = expand_host_path_token_in(tok, home) {
             normalize_host_path(&p)
@@ -1248,5 +1272,20 @@ mod tests {
             Err("need a folder name")
         );
         assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn project_fence_catches_redirection_braced_env_windows_env_and_subshell_cd() {
+        for cmd in [
+            "cat</etc/passwd",
+            "cat ${HOME}/secrets",
+            r"type %USERPROFILE%\secrets",
+            "(cd ..)",
+        ] {
+            assert!(
+                host_cmd_leaves_project_in(cmd, "/home/j/proj", Some("/home/j")),
+                "expected outside project for {cmd}"
+            );
+        }
     }
 }

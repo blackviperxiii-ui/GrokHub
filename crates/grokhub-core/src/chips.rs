@@ -466,6 +466,11 @@ pub struct ChipSignals<'a> {
     pub anticheat: bool,
     /// The name of a file waiting in the attach tray (name only, no path).
     pub attachment: Option<&'a str>,
+    /// True when the active turn cannot invoke tools (e.g. tools stripped /
+    /// disabled for the current surface or model).
+    pub tools_unreachable: bool,
+    /// True when no connected MCP/connector tools are reachable this turn.
+    pub connector_tools_unreachable: bool,
 }
 
 /// Under this share free, a drive counts as nearly full.
@@ -1293,7 +1298,25 @@ fn finish_job_prompt(chat: &[(String, String)]) -> &'static str {
     }
 }
 
-fn chips_from_last_assistant(chat: &[(String, String)]) -> Vec<QuickChip> {
+fn chat_mentions_connector(chat: &[(String, String)]) -> bool {
+    let combined =
+        format!("{}\n{}", last_of(chat, "user"), last_of(chat, "assistant")).to_ascii_lowercase();
+    regexish(
+        &combined,
+        &[
+            "notion",
+            "mcp connection",
+            "connector",
+            "use mcp",
+            "use the connection",
+        ],
+    )
+}
+
+fn chips_from_last_assistant(
+    chat: &[(String, String)],
+    finish_tools_reachable: bool,
+) -> Vec<QuickChip> {
     let asst = last_of(chat, "assistant");
     if asst.len() < 24 {
         return vec![];
@@ -1316,13 +1339,6 @@ fn chips_from_last_assistant(chat: &[(String, String)]) -> Vec<QuickChip> {
         ],
     );
     let has_host = regexish(&asst, &["HOST_CMD", "HOST_RESULT", "desktop host"]);
-    let is_plan = regexish(
-        &asst.to_ascii_lowercase(),
-        &["i'll", "i will", "let me", "would you like me to"],
-    ) && regexish(
-        &asst.to_ascii_lowercase(),
-        &["check", "probe", "investigate", "run"],
-    );
     let mut out = vec![];
     if has_error {
         out.push(chip(
@@ -1355,14 +1371,12 @@ fn chips_from_last_assistant(chat: &[(String, String)]) -> Vec<QuickChip> {
             "Code follow-up",
         ));
     }
-    if has_host || is_plan {
+    // A reply that only says what it will do gets no chip to make it act: a
+    // chat works in the same turn, so no plan waits on a tap.
+    if has_host && finish_tools_reachable {
         out.push(chip(
             "last-run-host",
-            if is_plan {
-                "Finish — run tools now"
-            } else {
-                "Run diagnostics now"
-            },
+            "Run diagnostics now",
             finish_tools_prompt(chat),
             ChipKind::Chat,
             97.0,
@@ -1453,7 +1467,8 @@ fn chips_from_other_threads(threads: &[ChipThread]) -> Vec<QuickChip> {
             "From a previous chat",
         ));
         if i == 0 && last_asst.len() >= 24 && is_plain_text(last_asst) {
-            let follow = chips_from_last_assistant(&[("assistant".into(), last_asst.to_string())]);
+            let follow =
+                chips_from_last_assistant(&[("assistant".into(), last_asst.to_string())], true);
             if let Some(mut c) = follow.into_iter().next() {
                 c.id = format!("prev-act-{i}");
                 c.score = 84.0 - (i as f32);
@@ -2003,10 +2018,10 @@ fn boost_matching(memory: &mut ChipMemory, text: &str, now_ms: u64) {
     memory.updated_at = now_ms;
 }
 
-/// Cabin verbs that are worth remembering as a next-chip. Not /update, /clear, /new.
+/// Cabin verbs that are worth remembering as a next-chip. Not /update, /clear,
+/// /new, nor /plan, which is answered like any message.
 pub fn home_slash_cmd(kind: &str) -> Option<&'static str> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "plan" | "/plan" => Some("/plan"),
         "reflect" | "/learn" | "learn" => Some("/learn"),
         "imagine" | "/imagine" => Some("/imagine"),
         "skill" | "grok_skills" | "/skill" | "/skills" | "skills" => Some("/skills"),
@@ -2062,14 +2077,6 @@ fn home_project_title(raw: &str) -> String {
 
 fn slash_home_chip(cmd: &str, score: f32) -> Option<QuickChip> {
     match home_slash_cmd(cmd)? {
-        "/plan" => Some(chip(
-            "home-slash-plan",
-            "/plan",
-            "/plan",
-            ChipKind::Chat,
-            score,
-            "Last slash",
-        )),
         "/learn" => Some(chip(
             "home-slash-learn",
             "/learn",
@@ -2113,10 +2120,6 @@ fn home_signal_chips(input: &ChipInput<'_>) -> Vec<QuickChip> {
     }
     if let Some(c) = slash_home_chip(input.last_slash, 106.0) {
         out.push(c);
-    } else if input.session_mode.eq_ignore_ascii_case("plan") {
-        if let Some(c) = slash_home_chip("/plan", 100.0) {
-            out.push(c);
-        }
     }
     if input.skill_count > 0 || input.last_surface.trim().eq_ignore_ascii_case("skills") {
         out.push(chip(
@@ -2224,7 +2227,6 @@ fn signal_chips(input: &ChipInput<'_>) -> Vec<QuickChip> {
 fn apply_home_signal_boost(chips: &mut [QuickChip], input: &ChipInput<'_>) {
     let slash = home_slash_cmd(input.last_slash).unwrap_or("");
     let surface = input.last_surface.trim().to_ascii_lowercase();
-    let session = input.session_mode.trim().to_ascii_lowercase();
     // A live-state chip's label names a game or an app ("Imagine Earth").
     for c in chips.iter_mut().filter(|c| !live_state_id(&c.id)) {
         let id = c.id.to_ascii_lowercase();
@@ -2266,9 +2268,6 @@ fn apply_home_signal_boost(chips: &mut [QuickChip], input: &ChipInput<'_>) {
             if id.contains("night") || label.contains("night job") || id.contains("github") {
                 c.score -= 40.0;
             }
-        }
-        if session == "plan" && val == "/plan" {
-            c.score += 8.0;
         }
         if !home_project_title(input.last_project).is_empty()
             && (id.starts_with("prev-") || id == "home-continue" || label.starts_with("continue "))
@@ -2995,7 +2994,23 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         ));
     }
 
-    chips.extend(chips_from_last_assistant(input.chat));
+    // Only Ask reads without acting; a saved `plan` mode runs as Chat.
+    let read_only_mode = input.session_mode.trim().eq_ignore_ascii_case("ask");
+    let wants_gui = last_user_wants_gui(input.chat)
+        || regexish(
+            &last_of(input.chat, "assistant"),
+            &["HOST_CMD", "HOST_RESULT", "desktop host"],
+        );
+    let wants_connector = chat_mentions_connector(input.chat);
+    let finish_tools_reachable = input.ai_ready
+        && !read_only_mode
+        && !input.signals.tools_unreachable
+        && !(wants_gui && input.signals.anticheat)
+        && !(wants_connector && input.signals.connector_tools_unreachable);
+    chips.extend(chips_from_last_assistant(
+        input.chat,
+        finish_tools_reachable,
+    ));
     chips.extend(chips_from_other_threads(input.other_threads));
     if ctx.incomplete {
         chips.push(chip(
@@ -4793,6 +4808,52 @@ mod tests {
         );
     }
 
+    /// A reply that only says what it will do gets no "Finish — run tools
+    /// now" chip: the chat works in the same turn. A reply that ran a host
+    /// step still offers "Run diagnostics now" while tools reach, and a saved
+    /// `plan` mode runs as Chat, so it keeps that chip; only Ask hides it.
+    #[test]
+    fn a_plan_reply_gets_no_finish_chip_and_host_chips_follow_reach() {
+        let mem = ChipMemory::default();
+        let said = [
+            msg("user", "use the notion connection to get my card"),
+            msg(
+                "assistant",
+                "I'll check the Notion Command Center and run the search now.",
+            ),
+        ];
+        let chips = build_quick_chips(input(&said, "", &mem, &[], &[]));
+        assert!(
+            !chips
+                .iter()
+                .any(|c| c.label == "Finish — run tools now" || c.id == "last-run-host"),
+            "{:?}",
+            labels(&chips)
+        );
+
+        let ran = [
+            msg("user", "use the notion connection to get my card"),
+            msg(
+                "assistant",
+                "HOST_RESULT: the Notion search came back with two cards.",
+            ),
+        ];
+        let run_chip = |mode: &'static str, tools: bool, connectors: bool| {
+            let mut inp = input(&ran, "", &mem, &[], &[]);
+            inp.session_mode = mode;
+            inp.signals.tools_unreachable = !tools;
+            inp.signals.connector_tools_unreachable = !connectors;
+            build_quick_chips(inp)
+                .iter()
+                .any(|c| c.id == "last-run-host" && c.label == "Run diagnostics now")
+        };
+        assert!(run_chip("", true, true));
+        assert!(run_chip("plan", true, true));
+        assert!(!run_chip("ask", true, true));
+        assert!(!run_chip("", false, true));
+        assert!(!run_chip("", true, false));
+    }
+
     #[test]
     fn previous_reply_outcome_boosts_the_habit() {
         let mut mem = ChipMemory::default();
@@ -4848,34 +4909,35 @@ mod tests {
     #[test]
     fn home_slash_and_surface_rank_next_chips() {
         let mut mem = ChipMemory::default();
-        remember_home_slash(&mut mem, "plan", 10);
+        remember_home_slash(&mut mem, "reflect", 10);
         remember_home_surface(&mut mem, "imagine", 11);
-        assert_eq!(mem.last_slash.as_deref(), Some("/plan"));
+        assert_eq!(mem.last_slash.as_deref(), Some("/learn"));
         assert_eq!(mem.last_surface.as_deref(), Some("imagine"));
         remember_home_slash(&mut mem, "/update", 12);
+        remember_home_slash(&mut mem, "/plan", 13);
         assert_eq!(
             mem.last_slash.as_deref(),
-            Some("/plan"),
-            "junk slashes stay out"
+            Some("/learn"),
+            "junk slashes and /plan stay out"
         );
 
         let mut inp = input(&[], "", &mem, &[], &[]);
-        inp.last_slash = "/plan";
+        inp.last_slash = "/learn";
         inp.last_surface = "imagine";
         let chips = build_quick_chips(inp);
         let shown = labels(&chips);
         assert!(
             chips
                 .iter()
-                .any(|c| c.value == "/plan" && c.label == "/plan"),
-            "last slash /plan must surface: {shown:?}"
+                .any(|c| c.value == "/learn" && c.label == "/learn"),
+            "last slash /learn must surface: {shown:?}"
         );
         assert!(
             chips.iter().any(|c| c.label == "Open Imagine"),
             "last Imagine surface must keep Imagine: {shown:?}"
         );
         assert!(
-            chips.iter().find(|c| c.value == "/plan").map(|c| c.score)
+            chips.iter().find(|c| c.value == "/learn").map(|c| c.score)
                 > chips
                     .iter()
                     .find(|c| c.label == "Quick brief")
@@ -4931,19 +4993,21 @@ mod tests {
 
         let mut plan = input(&[], "", &mem, &[], &[]);
         plan.session_mode = "plan";
+        plan.last_slash = "/plan";
         let chips = build_quick_chips(plan);
         assert!(
-            chips
+            !chips
                 .iter()
-                .any(|c| c.label == "/plan" && c.value == "/plan"),
-            "last session Plan offers /plan: {:?}",
+                .any(|c| c.label == "/plan" || c.value == "/plan"),
+            "a saved plan mode offers no /plan chip: {:?}",
             labels(&chips)
         );
     }
 
     #[test]
     fn home_slash_cmd_keeps_cabin_verbs() {
-        assert_eq!(home_slash_cmd("plan"), Some("/plan"));
+        assert_eq!(home_slash_cmd("plan"), None);
+        assert_eq!(home_slash_cmd("/plan"), None);
         assert_eq!(home_slash_cmd("reflect"), Some("/learn"));
         assert_eq!(home_slash_cmd("/learn"), Some("/learn"));
         assert_eq!(home_slash_cmd("imagine"), Some("/imagine"));

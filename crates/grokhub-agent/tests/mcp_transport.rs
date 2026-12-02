@@ -214,7 +214,7 @@ fn a_2025_11_25_stdio_server_gives_structured_and_linked_results_inside_the_fenc
     let listed = mcp::tool_list();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].display_name(), "Echo Weather");
-    assert!(listed[0].hints.read_only);
+    assert_eq!(listed[0].hints.read_only, Some(true));
     assert_eq!(listed[0].hints.open_world, Some(false));
     assert_eq!(listed[0].icons[0].src, "https://example.com/echo.png");
     let output = run_call(&dir, true, &mut |_| {});
@@ -1560,7 +1560,7 @@ impl ModelClient for ApprovalScript {
                 calls: vec![FunctionCall {
                     call_id: "hard-1".into(),
                     name: "run_terminal_command".into(),
-                    arguments: r#"{"command":"rm -rf old"}"#.into(),
+                    arguments: r#"{"command":"shred --version"}"#.into(),
                 }],
                 usage: Usage::default(),
                 ..Default::default()

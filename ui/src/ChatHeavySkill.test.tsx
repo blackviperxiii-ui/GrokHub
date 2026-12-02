@@ -29,8 +29,8 @@ vi.mock("./api", async (load) => {
     getStartChat: () => Promise.resolve(null),
     loadChat: vi.fn(),
     slashHits: () => Promise.resolve([]),
-    runSlash: (line: string) => Promise.resolve({ kind: "queue" as const, text: line }),
-    readTurn: (text: string) => Promise.resolve({ route: "queue" as const, text, ack: "" }),
+    runSlash: (line: string) => Promise.resolve({ kind: "turn" as const, text: line }),
+    readTurn: (text: string) => Promise.resolve({ route: "steer" as const, text, ack: "" }),
     composerGhostSuggest: () => Promise.resolve(""),
     getBehavior: () =>
       Promise.resolve({
@@ -42,14 +42,13 @@ vi.mock("./api", async (load) => {
           quietStart: "",
           quietEnd: "",
           dailyTokenBudget: 0,
-          pauseOverBudget: false,
           lane: "coding" as const,
         },
         budgets: [],
       }),
     sendChat: api.sendChat,
     answerHeavySkillConfirm: api.answerHeavySkillConfirm,
-    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "ask" } as Settings),
+    getSettings: () => Promise.resolve({ hasApiKey: true, approvals: "always" } as Settings),
     closeChat: () => Promise.resolve(),
     onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
       api.handler = handler;

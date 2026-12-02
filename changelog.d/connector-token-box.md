@@ -1,1 +1,0 @@
-- Connectors: servers that take a pasted token (GitHub, Exa) show a token box with Save token on their row instead of a Sign in button that could never work.

@@ -280,9 +280,30 @@ pub fn page(s: &Sources) -> UpdatesPage {
                 .and_then(|_| chip(offer, label, heavy && s.gaming)),
         });
     }
+    let driver = s
+        .gpu_driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("GPU driver {d}"));
     if let Some(d) = &s.drivers {
-        groups.push(drivers_group(d, s.gaming));
+        let mut group = drivers_group(d, s.gaming);
+        if let (Drivers::UpToDate, Some(version)) = (d, &driver) {
+            group.line = format!("{version} is up to date");
+        }
+        groups.push(group);
     }
+    UpdatesPage {
+        headline: waiting_line(s),
+        groups,
+        // The drivers row names the version once drivers were checked.
+        driver: driver.filter(|_| s.drivers.is_none()),
+    }
+}
+
+/// "N waiting", counting every item the Updates page lists, or "Up to date".
+/// Home's tile shows the same line.
+pub fn waiting_line(s: &Sources) -> String {
     let waiting = usize::from(s.loadout_newer.is_some())
         + s.steam.as_ref().map_or(0, Vec::len)
         + [&s.system, &s.apps, &s.windows]
@@ -293,19 +314,10 @@ pub fn page(s: &Sources) -> UpdatesPage {
             Some(Drivers::Ready { items, .. } | Drivers::Windows { items }) => items.len(),
             _ => 0,
         };
-    UpdatesPage {
-        headline: if waiting == 0 {
-            "Up to date".into()
-        } else {
-            format!("{waiting} waiting")
-        },
-        groups,
-        driver: s
-            .gpu_driver
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(|d| format!("GPU driver {d}")),
+    if waiting == 0 {
+        "Up to date".into()
+    } else {
+        format!("{waiting} waiting")
     }
 }
 

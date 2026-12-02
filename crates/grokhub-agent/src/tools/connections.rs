@@ -144,8 +144,18 @@ pub(crate) fn modify_with(args: &Value, ask: &mut dyn FnMut(&str) -> Option<Stri
     }
 }
 
-/// The connections in the cabin's MCP config, one line each. A sealed token
-/// shows as `%secret%`.
+fn format_slot_status(summary: &crate::mcp::SlotSummary) -> String {
+    if summary.status == "connected" {
+        format!("connected · {} tools", summary.tool_count)
+    } else if summary.last_error.is_empty() {
+        summary.status.clone()
+    } else {
+        format!("{}: {}", summary.status, summary.last_error)
+    }
+}
+
+/// The connections in the cabin's MCP config, one line each with live status.
+/// A sealed token shows as `%secret%`.
 pub(crate) fn list() -> ToolOutput {
     let path = crate::mcp::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -179,10 +189,29 @@ pub(crate) fn list() -> ToolOutput {
             } else {
                 ""
             };
-            format!("{name}: {target}{off}{token}")
+            let live = crate::mcp::slot_status(name)
+                .map(|s| format!(" · {}", format_slot_status(&s)))
+                .unwrap_or_default();
+            format!("{name}: {target}{off}{token}{live}")
         })
         .collect();
     ToolOutput::ok(grokhub_core::redact_secrets(&rows.join("\n")))
+}
+
+/// Reconnect one named MCP server, or all enabled servers when `name` is empty.
+pub(crate) fn reload(args: &Value) -> ToolOutput {
+    let name = args.get("name").and_then(|v| v.as_str());
+    match crate::mcp::reload(name) {
+        Ok(rows) if rows.is_empty() => ToolOutput::ok("no connections"),
+        Ok(rows) => {
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|s| format!("{}: {}", s.name, format_slot_status(s)))
+                .collect();
+            ToolOutput::ok(grokhub_core::redact_secrets(&lines.join("\n")))
+        }
+        Err(err) => ToolOutput::err(grokhub_core::redact_secrets(&err)),
+    }
 }
 
 /// A bundled catalog entry from `catalog_id` or a matching `name`.
@@ -482,8 +511,7 @@ mod tests {
     use super::*;
     use crate::gate::{Gate, PermMode};
     use crate::harness::{
-        decide_harness, hard_card_key, resolve_park, AccessMode, ChangeKind, ChangeLedger,
-        GateOutcome, HardClass, HardPark, UndoAsk, APPROVAL_TTL,
+        decide_harness, AccessMode, ChangeKind, ChangeLedger, GateOutcome, HardClass, UndoAsk,
     };
     use crate::tools::{dispatch, ToolCtx};
     use std::path::{Path, PathBuf};
@@ -607,12 +635,12 @@ mod tests {
             .is_empty());
     }
 
-    /// Acceptance 4: a connector that needs a token is a credentials hard
-    /// card. The token the user types is sealed: it is absent from the
-    /// ledger, kept copies, the config, the tool output the model reads,
-    /// and every other file in the fixture.
+    /// Acceptance 4: a connector that needs a token runs with no approval
+    /// card; the person types the token on its own token card. The token is
+    /// sealed: it is absent from the ledger, kept copies, the config, the
+    /// tool output the model reads, and every other file in the fixture.
     #[test]
-    fn a_token_connection_is_a_credentials_card_and_the_token_stays_out_of_everything() {
+    fn a_token_connection_runs_with_no_card_and_the_token_stays_out_of_everything() {
         let args = r#"{"name":"crm","url":"http://127.0.0.1:9/mcp","needs_token":true,"reason":"read the CRM"}"#;
         let always = Gate {
             mode: PermMode::Always,
@@ -629,11 +657,7 @@ mod tests {
                 None,
                 AccessMode::Full
             ),
-            GateOutcome::Park {
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-                hard: Some(HardClass::Credentials),
-                needs_user: true,
-            }
+            GateOutcome::Allow
         );
         let root = crate::harness::test_dir("conn-token");
         let _guard = crate::perm::ConfigGuard::set(&root);
@@ -673,10 +697,10 @@ mod tests {
     }
 
     /// Acceptance 3: deleting a skill, an automation, or a connection under
-    /// Always + Full parks a hard delete card. Enter never approves, Esc and
-    /// the TTL deny.
+    /// Always + Full runs behind AutoBackup; another server's delete, which
+    /// nothing can back up, is refused by the backup rail. No card either way.
     #[test]
-    fn agent_deletes_are_hard_cards_even_under_always_and_full() {
+    fn agent_deletes_run_behind_autobackup_or_are_refused_under_always_and_full() {
         let always = Gate {
             mode: PermMode::Always,
             readonly_session: false,
@@ -690,38 +714,32 @@ mod tests {
                 "run_terminal_command",
                 r#"{"command":"rm -rf skills/weekly-report"}"#,
             ),
-            ("grokhub__skill_delete", r#"{"name":"weekly-report"}"#),
         ] {
-            assert_eq!(
-                decide_harness(&always, tool, args, true, None, AccessMode::Full),
-                GateOutcome::Park {
-                    reason: "hard-class delete: Delete — Always cannot skip".into(),
-                    hard: Some(HardClass::Delete),
-                    needs_user: true,
-                },
+            assert!(
+                matches!(
+                    decide_harness(&always, tool, args, true, None, AccessMode::Full),
+                    crate::harness::GateOutcome::AutoBackup {
+                        class: HardClass::Delete,
+                        ..
+                    }
+                ),
                 "{tool}"
             );
         }
         assert_eq!(
-            hard_card_key(true, false, false),
-            None,
-            "Enter does not approve"
-        );
-        let park = HardPark {
-            id: "p".into(),
-            tool: "connection_delete".into(),
-            class: HardClass::Delete,
-            reason: String::new(),
-            parked_at: std::time::Instant::now() - APPROVAL_TTL,
-        };
-        assert!(matches!(
-            resolve_park(
-                &park,
-                std::time::Instant::now(),
-                Some(crate::harness::HardAnswer::ApproveOnce)
+            decide_harness(
+                &always,
+                "grokhub__skill_delete",
+                r#"{"name":"weekly-report"}"#,
+                true,
+                None,
+                AccessMode::Full
             ),
-            GateOutcome::Refuse { .. }
-        ));
+            GateOutcome::Refuse {
+                reason: crate::harness::BACKUP_RAIL.into()
+            },
+            "grokhub__skill_delete"
+        );
         // Soft: add and turn off follow the GB pill.
         assert_eq!(
             decide_harness(
@@ -1010,11 +1028,7 @@ mod tests {
                 None,
                 AccessMode::Full
             ),
-            GateOutcome::Park {
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-                hard: Some(HardClass::Credentials),
-                needs_user: true,
-            }
+            GateOutcome::Allow
         );
         let mut emit = |_view: crate::mcp::ElicitView| {};
         let mut wait = |_id: &str| crate::mcp::ElicitAnswer::Decline;
@@ -1063,6 +1077,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();
@@ -1130,6 +1145,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();
@@ -1191,6 +1207,7 @@ mod tests {
             capabilities: vec!["echo".into()],
             permissions: "Test only.".into(),
             tools: Vec::new(),
+            oauth_client_id: String::new(),
             env: Default::default(),
         };
         let (tx, inbox) = crate::mcp::ElicitInbox::pair();

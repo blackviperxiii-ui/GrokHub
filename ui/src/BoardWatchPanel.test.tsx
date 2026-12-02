@@ -1,13 +1,21 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BoardActivity, BoardPick, BoardWatchSave, BoardWatchView } from "./api";
+import type {
+  BoardActivity,
+  BoardPick,
+  BoardStartedCard,
+  BoardWatchMark,
+  BoardWatchSave,
+  BoardWatchView,
+} from "./api";
 
 const api = vi.hoisted(() => ({
   boardWatchView: vi.fn<() => Promise<BoardWatchView>>(),
   boardWatchSave: vi.fn<(input: BoardWatchSave) => Promise<BoardWatchView>>(),
   boardWatchBoards: vi.fn<(provider: string, query: string) => Promise<BoardPick[]>>(),
+  boardWatchMark: vi.fn<(input: BoardWatchMark) => Promise<BoardWatchView>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -15,6 +23,7 @@ vi.mock("./api", () => api);
 import {
   ACTIVITY_EMPTY,
   BOARD_WATCH_APPROVAL,
+  BOARD_WATCH_DONE_NOTE,
   BOARD_WATCH_GITHUB_MINE,
   BOARD_WATCH_OBSIDIAN_MINE,
   BOARD_WATCH_OFF,
@@ -38,6 +47,7 @@ function view(over: Partial<BoardWatchView> = {}): BoardWatchView {
     assigneeKind: "select",
     providers: ["notion"],
     activities: [],
+    cards: [],
     ...over,
   };
 }
@@ -51,6 +61,7 @@ describe("BoardWatchPanel", () => {
     api.boardWatchView.mockReset();
     api.boardWatchSave.mockReset();
     api.boardWatchBoards.mockReset();
+    api.boardWatchMark.mockReset();
   });
 
   it("starts off, with no board and no activity", async () => {
@@ -177,6 +188,39 @@ describe("BoardWatchPanel", () => {
       CARD,
     ]);
     expect(items[5].querySelector("time")).toHaveAttribute("dateTime", "2023-11-14T22:13:20.000Z");
+  });
+
+  it("marks a started card done from its row and says Done follows the button", async () => {
+    const started: BoardStartedCard = {
+      key: "notion\u001fcollection://board\u001fcard-mine",
+      projectId: "proj-1",
+      card: { id: "card-mine", title: "Fix login", url: CARD, assignee: "Code", status: "Ready" },
+      session: "shell-board-1",
+      prUrl: "https://github.com/acme/widgets/pull/7",
+      closed: false,
+    };
+    const board = { enabled: true, boardId: BOARD, mine: "Code" };
+    api.boardWatchView.mockResolvedValue(view({ ...board, cards: [started] }));
+    api.boardWatchMark.mockResolvedValue(view({ ...board, activities: [row("done", "Fix login", AT)] }));
+    render(<BoardWatchPanel />);
+    const cards = await screen.findByRole("region", { name: "Started cards" });
+    expect(within(cards).getByText(BOARD_WATCH_DONE_NOTE)).toBeInTheDocument();
+    expect(within(cards).getByText("Fix login")).toBeInTheDocument();
+    expect(within(cards).getByRole("link", { name: "card" })).toHaveAttribute("href", CARD);
+    expect(within(cards).getByRole("link", { name: "PR" })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/widgets/pull/7",
+    );
+    expect(within(cards).getByRole("button", { name: "Mark Fix login blocked" })).toBeEnabled();
+    await userEvent.click(within(cards).getByRole("button", { name: "Mark Fix login done" }));
+    expect(api.boardWatchMark).toHaveBeenCalledWith({
+      projectId: "proj-1",
+      cardId: "card-mine",
+      state: "done",
+    });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Started cards" })).toBeNull());
+    const log = screen.getByRole("region", { name: "Board watcher activity" });
+    expect(within(log).getByRole("listitem")).toHaveTextContent("DoneFix login");
   });
 
   it("shows two watcher errors from the same poll as two lines", async () => {

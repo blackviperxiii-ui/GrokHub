@@ -34,7 +34,7 @@ pub struct MeetingConsent {
     #[serde(default)]
     pub record: bool,
     /// Mask personal data in notes, Talk and speech lines before they are
-    /// stored, and send xAI STT `redact=pii`.
+    /// stored.
     #[serde(default)]
     pub redact_pii: bool,
 }

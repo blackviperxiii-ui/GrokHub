@@ -9,7 +9,9 @@ import {
   type WorkflowProof,
 } from "./api";
 import { CheckTimeline } from "./CheckTimeline";
+import { ExternalLink } from "./ui";
 import { PILL_LABEL, gatePill, railState, triesLabel, type WorkflowCard } from "./WorkflowRail";
+import "./Code.css";
 
 export type Evidence =
   | { kind: "link"; href: string }
@@ -31,20 +33,27 @@ export function classify(proof: WorkflowProof, line: string): Evidence {
 }
 
 function Shot({ id, path }: { id: string; path: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const key = `${id}\0${path}`;
+  const [loaded, setLoaded] = useState<{ key: string; src: string | null; failed: boolean } | null>(
+    null,
+  );
   useEffect(() => {
     let live = true;
     workflowEvidenceImage(id, path).then(
-      (url) => live && setSrc(url),
-      () => live && setFailed(true),
+      (url) => live && setLoaded({ key, src: url, failed: false }),
+      () => live && setLoaded({ key, src: null, failed: true }),
     );
     return () => {
       live = false;
     };
-  }, [id, path]);
-  if (src) return <img className="wf-shot" src={src} alt={`Screenshot ${path}`} />;
-  return <span className="card-status">{failed ? `Screenshot not shown: ${path}` : path}</span>;
+  }, [id, path, key]);
+  const current = loaded?.key === key ? loaded : null;
+  if (current?.src) return <img className="wf-shot" src={current.src} alt={`Screenshot ${path}`} />;
+  return (
+    <span className="card-status">
+      {current?.failed ? `Screenshot not shown: ${path}` : path}
+    </span>
+  );
 }
 
 /** One check's evidence, with a reviewer's reason quoted. */
@@ -61,11 +70,7 @@ export function ProofList({ id, proof }: { id: string; proof: WorkflowProof }) {
           const e = classify(proof, line);
           return (
             <li key={i} className={`wf-evidence-${e.kind}`}>
-              {e.kind === "link" && (
-                <a href={e.href} target="_blank" rel="noreferrer">
-                  {e.href}
-                </a>
-              )}
+              {e.kind === "link" && <ExternalLink href={e.href}>{e.href}</ExternalLink>}
               {e.kind === "screenshot" && <Shot id={id} path={e.path} />}
               {(e.kind === "log" || e.kind === "diff") && <pre>{e.text}</pre>}
               {e.kind === "text" && <span>{e.text}</span>}
@@ -94,14 +99,21 @@ export function WorkflowDetail({
   onPage: (page: BoardPage) => void;
   onError: (err: unknown) => void;
 }) {
-  const [pipe, setPipe] = useState<WorkflowPipeline | null>(null);
-  const [asking, setAsking] = useState<number | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
+  const [pipeState, setPipeState] = useState<{ cardId: string; pipe: WorkflowPipeline } | null>(
+    null,
+  );
+  const [askingState, setAskingState] = useState<{ cardId: string; step: number } | null>(null);
+  const [saidState, setSaidState] = useState<{ cardId: string; text: string } | null>(null);
+  const pipe = pipeState?.cardId === card.id ? pipeState.pipe : null;
+  const asking = askingState?.cardId === card.id ? askingState.step : null;
+  const said = saidState?.cardId === card.id ? saidState.text : null;
+  const setAsking = (step: number | null) =>
+    setAskingState(step === null ? null : { cardId: card.id, step });
 
   useEffect(() => {
     let live = true;
     workflowPipeline(card.id).then(
-      (p) => live && setPipe(p),
+      (p) => live && setPipeState({ cardId: card.id, pipe: p }),
       (err) => live && onError(err),
     );
     return () => {
@@ -115,8 +127,8 @@ export function WorkflowDetail({
     onChecking(step);
     try {
       const out = await workflowRunGate(card.id, answer);
-      setPipe(out.pipeline);
-      setSaid(out.message);
+      setPipeState({ cardId: card.id, pipe: out.pipeline });
+      setSaidState(out.message ? { cardId: card.id, text: out.message } : null);
       setAsking(null);
       onPage(await getWorkboard());
     } catch (err) {
@@ -171,10 +183,20 @@ export function WorkflowDetail({
                   <div className="card-title">Approve {step.text}?</div>
                   {full?.doneWhen && <p className="card-reason">{full.doneWhen}</p>}
                   <div className="card-buttons">
-                    <button type="button" className="cta" onClick={() => void check(i, true)}>
+                    <button
+                      type="button"
+                      className="cta"
+                      disabled={busy || checking !== null}
+                      onClick={() => void check(i, true)}
+                    >
                       Allow once
                     </button>
-                    <button type="button" className="quiet danger" onClick={() => void check(i, false)}>
+                    <button
+                      type="button"
+                      className="quiet danger"
+                      disabled={busy || checking !== null}
+                      onClick={() => void check(i, false)}
+                    >
                       Deny
                     </button>
                   </div>

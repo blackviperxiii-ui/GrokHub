@@ -13,6 +13,8 @@ mod http;
 mod idem;
 mod names;
 mod oauth;
+#[cfg(test)]
+mod readonly_tests;
 mod rpc;
 mod stdio;
 
@@ -141,11 +143,47 @@ fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
         .any(|k| k.eq_ignore_ascii_case("authorization"))
 }
 
+/// Said when the GitHub MCP turns a request away and no token was found.
+const GITHUB_NEEDS_TOKEN: &str =
+    "GitHub needs a sign-in: use Sign in on its row under MCPs & Connectors, or save a token under Settings > Connectors > GitHub.";
+
+/// The catalog's GitHub MCP address. An entry at this address signs in in the
+/// browser, or borrows the token saved under Connectors > GitHub.
+fn catalog_github_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        grokhub_core::mcp_catalog::bundled()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == "github")
+            .map(|entry| entry.url)
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `url` is `github_url`, a trailing slash aside.
+fn is_github_url(url: &str, github_url: &str) -> bool {
+    !github_url.is_empty() && url.trim_end_matches('/') == github_url.trim_end_matches('/')
+}
+
+/// The token saved under Settings > Connectors > GitHub, if any.
+fn connectors_github_token() -> Option<zeroize::Zeroizing<String>> {
+    crate::route::providers::named_key(
+        &perm::config_dir(),
+        crate::route::providers::NamedKey::GithubToken,
+    )
+    .ok()
+    .flatten()
+}
+
 fn sign_in_state(name: &str, def: &ServerDef) -> SignIn {
     let TransportDef::Http { url, .. } = &def.transport else {
         return SignIn::NotOffered;
     };
     if def.token_ref.is_some() || has_auth_header(&def.headers) {
+        return SignIn::NotOffered;
+    }
+    if is_github_url(url, catalog_github_url()) && connectors_github_token().is_some() {
         return SignIn::NotOffered;
     }
     match oauth::load(name).filter(|s| s.resource == grokhub_core::mcp_oauth::resource_for(url)) {
@@ -244,7 +282,7 @@ pub fn lent_tools() -> Vec<LentTool> {
             qualified: tool.qualified,
             description: tool.description,
             input_schema: tool.schema,
-            read_only: tool.hints.read_only,
+            read_only: tool.hints.says_read_only(),
         })
         .collect()
 }
@@ -279,6 +317,8 @@ struct SlotInner {
     conn: Option<SharedConn>,
     /// When `raw` was last listed, for the server's `ttlMs`.
     listed_at: Option<std::time::Instant>,
+    /// When the last connect attempt failed, for [`RELIST_WAIT`] retry backoff.
+    failed_at: Option<std::time::Instant>,
 }
 
 impl SlotInner {
@@ -294,6 +334,7 @@ impl SlotInner {
             attempt: 0,
             conn: None,
             listed_at: None,
+            failed_at: None,
         }
     }
 
@@ -531,6 +572,7 @@ pub fn shutdown_all() {
     held.slots.clear();
     held.loaded = false;
     tasks::clear_memory();
+    crate::circuit_breaker::global().reset_prefix("mcp:");
 }
 
 fn tool_offered(def: &ServerDef, raw: &str) -> bool {
@@ -549,6 +591,37 @@ fn doctor_tools(def: &ServerDef, listed: &[ToolRec]) -> Vec<DoctorTool> {
             enabled: tool_offered(def, &tool.raw),
         })
         .collect()
+}
+
+/// Names of enabled / active MCP connector services available to turns.
+/// Under test tool overrides, returns only the overridden server names so live
+/// host `mcp.json` entries never leak into isolated tests.
+pub fn connected_service_names() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for t in tools {
+            if !config::is_desktop_server(&t.server) {
+                names.insert(t.server);
+            }
+        }
+        return names.into_iter().collect();
+    }
+    let workspace = {
+        let held = lock_state();
+        workspace_of(&held)
+    };
+    let mut names: std::collections::BTreeSet<String> = config::load_servers_for(&workspace)
+        .into_iter()
+        .filter(|(name, def)| def.enabled && !config::is_desktop_server(name))
+        .map(|(name, _)| name)
+        .collect();
+    for t in model_tools() {
+        if !config::is_desktop_server(&t.server) {
+            names.insert(t.server);
+        }
+    }
+    names.into_iter().collect()
 }
 
 pub fn configured() -> Vec<DoctorRow> {
@@ -644,6 +717,101 @@ pub fn doctor() -> Vec<DoctorRow> {
     rows
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotSummary {
+    pub name: String,
+    pub status: String,
+    pub tool_count: usize,
+    pub last_error: String,
+}
+
+fn slot_summary(name: &str, inner: &SlotInner) -> SlotSummary {
+    if !inner.def.enabled {
+        return SlotSummary {
+            name: name.to_string(),
+            status: "disabled".into(),
+            tool_count: 0,
+            last_error: String::new(),
+        };
+    }
+    let status = if inner.conn.is_some() && inner.last_error.is_none() {
+        "connected"
+    } else if inner.connecting {
+        "connecting"
+    } else if inner
+        .last_error
+        .as_deref()
+        .is_some_and(grokhub_core::offline::is_refusal)
+    {
+        "paused"
+    } else if inner.last_error.is_some() {
+        "error"
+    } else {
+        "stopped"
+    };
+    let offered = doctor_tools(&inner.def, &inner.tools)
+        .into_iter()
+        .filter(|tool| tool.enabled)
+        .count();
+    SlotSummary {
+        name: name.to_string(),
+        status: status.into(),
+        tool_count: offered,
+        last_error: inner.last_error.clone().unwrap_or_default(),
+    }
+}
+
+/// Live status for one configured server without triggering pings or new spawns.
+pub(crate) fn slot_status(name: &str) -> Option<SlotSummary> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let count = tools.iter().filter(|t| t.server == name).count();
+        return (count > 0).then(|| SlotSummary {
+            name: name.to_string(),
+            status: "connected".into(),
+            tool_count: count,
+            last_error: String::new(),
+        });
+    }
+    let slots = slots_now();
+    let slot = slots.get(name)?;
+    let inner = lock_slot(slot);
+    Some(slot_summary(name, &inner))
+}
+
+/// Live statuses for all non-desktop servers (plus connected desktop servers).
+pub(crate) fn all_slot_statuses() -> Vec<SlotSummary> {
+    #[cfg(test)]
+    if let Some(tools) = test_snapshot() {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for t in tools {
+            if !config::is_desktop_server(&t.server) {
+                *counts.entry(t.server).or_insert(0) += 1;
+            }
+        }
+        return counts
+            .into_iter()
+            .map(|(name, tool_count)| SlotSummary {
+                name,
+                status: "connected".into(),
+                tool_count,
+                last_error: String::new(),
+            })
+            .collect();
+    }
+    let slots = slots_now();
+    slots
+        .into_iter()
+        .filter_map(|(name, slot)| {
+            let inner = lock_slot(&slot);
+            if config::is_desktop_server(&name) && inner.conn.is_none() {
+                return None;
+            }
+            Some(slot_summary(&name, &inner))
+        })
+        .collect()
+}
+
 pub fn restart(name: &str) -> Result<(), String> {
     let (slots, workspace) = load_slots();
     let Some(slot) = slots.get(name).cloned() else {
@@ -656,12 +824,14 @@ pub fn restart(name: &str) -> Result<(), String> {
         }
         inner.conn.take();
         inner.tried = false;
+        inner.failed_at = None;
         inner.last_error = None;
         inner.raw.clear();
         inner.tools.clear();
     }
     connect_if_needed(&slot, &workspace);
     requalify(&slots);
+    refresh_open_chats();
     let inner = lock_slot(&slot);
     if inner.conn.is_none() {
         return Err(inner
@@ -670,6 +840,31 @@ pub fn restart(name: &str) -> Result<(), String> {
             .unwrap_or_else(|| format!("MCP server `{name}` stopped")));
     }
     Ok(())
+}
+
+/// Reload one named MCP server, or every enabled server when `name` is empty.
+pub(crate) fn reload(name: Option<&str>) -> Result<Vec<SlotSummary>, String> {
+    if let Some(target) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        restart(target)?;
+        return Ok(slot_status(target).into_iter().collect());
+    }
+    let (slots, _) = load_slots();
+    let mut errors = Vec::new();
+    for (server, slot) in &slots {
+        let enabled = lock_slot(slot).def.enabled;
+        if !enabled {
+            continue;
+        }
+        if let Err(err) = restart(server) {
+            errors.push(format!("{server}: {err}"));
+        }
+    }
+    refresh_open_chats();
+    let summaries = all_slot_statuses();
+    if !errors.is_empty() && summaries.iter().all(|s| s.status != "connected") {
+        return Err(errors.join("\n"));
+    }
+    Ok(summaries)
 }
 
 /// The browser attach changed: each running Playwright server starts again
@@ -693,6 +888,24 @@ pub fn browser_attach_changed() -> Vec<String> {
         .into_iter()
         .filter(|name| restart(name).is_ok())
         .collect()
+}
+
+/// The OAuth client id the bundled catalog carries for the server at `url`,
+/// used when its sign-in has no dynamic client registration.
+fn catalog_client_id(url: &str) -> Option<String> {
+    client_id_in(&grokhub_core::mcp_catalog::bundled().entries, url)
+}
+
+fn client_id_in(entries: &[grokhub_core::mcp_catalog::CatalogEntry], url: &str) -> Option<String> {
+    let wanted = url.trim_end_matches('/');
+    entries
+        .iter()
+        .find(|e| {
+            e.transport == "http"
+                && !e.oauth_client_id.trim().is_empty()
+                && e.url.trim_end_matches('/') == wanted
+        })
+        .map(|e| e.oauth_client_id.clone())
 }
 
 /// Sign in to an HTTP server in the browser `open` launches, then reconnect
@@ -727,6 +940,7 @@ pub fn sign_in_until(
         std::time::Duration::from_secs(oauth::LOOPBACK_SECS),
         stop,
         oauth::Seal::UserFinished,
+        catalog_client_id(&url).as_deref(),
     )?;
     restart(name)?;
     Ok(line)
@@ -816,6 +1030,7 @@ pub fn set_enabled(name: &str, on: bool) -> Result<String, String> {
     })?;
     invalidate();
     shutdown_all();
+    refresh_open_chats();
     Ok(line)
 }
 
@@ -923,6 +1138,7 @@ pub fn set_tool_enabled(server: &str, tool: &str, on: bool) -> Result<String, St
         held.r#gen = r#gen;
         held.mtime = mtime;
     }
+    refresh_open_chats();
     Ok(line)
 }
 
@@ -1030,13 +1246,27 @@ pub fn save_key(name: &str, key: &str) -> Result<String, String> {
 
 /// MCP schemas for the native engine. `native` is how many desktop tools
 /// it registers beside them; past [`DEFER_AFTER`] in all, MCP tools hide
-/// behind `search_tool` and `use_tool`.
-pub(crate) fn schema_tools(native: usize) -> Vec<Value> {
+/// behind `search_tool` and `use_tool`, except the `loaded` ones (the named
+/// or card connector's tools this chat preloaded), which keep full schemas.
+pub(crate) fn schema_tools(native: usize, loaded: &[String]) -> Vec<Value> {
     let tools = model_tools();
     if tools.len() + native > DEFER_AFTER {
-        return vec![search_schema(), use_schema()];
+        let mut out = discovery_schemas().to_vec();
+        out.extend(
+            tools
+                .iter()
+                .filter(|tool| loaded.contains(&tool.qualified))
+                .map(one_schema),
+        );
+        return out;
     }
     tools.iter().map(one_schema).collect()
+}
+
+/// `search_tool` and `use_tool`: how the model reaches an MCP tool it was
+/// not offered in full.
+pub(crate) fn discovery_schemas() -> [Value; 2] {
+    [search_schema(), use_schema()]
 }
 
 /// The MCP schemas each chat was offered, so a server that connects mid-turn
@@ -1068,20 +1298,30 @@ pub(crate) fn begin_turn(session: &str) {
     }
 }
 
+/// Mark every tracked open chat's MCP schema snapshot stale so a connect,
+/// reconnect, sign-in, or toggle takes effect by the next user turn.
+pub(crate) fn refresh_open_chats() {
+    let mut chats = frozen_chats();
+    for chat in chats.values_mut() {
+        chat.refresh = true;
+    }
+}
+
 /// [`schema_tools`] frozen per chat: the first request's list holds for the
 /// rest of that user turn. At the next turn, tools the chat already had keep
 /// their place, gone ones leave and new ones join at the end. An empty
 /// `session` gets the live list.
+#[cfg(test)]
 pub(crate) fn chat_schema_tools(session: &str, native: usize) -> Vec<Value> {
     if session.is_empty() {
-        return schema_tools(native);
+        return schema_tools(native, &[]);
     }
     if let Some(chat) = frozen_chats().get(session) {
         if !chat.refresh {
             return chat.schemas.clone();
         }
     }
-    let now = schema_tools(native);
+    let now = schema_tools(native, &[]);
     let mut chats = frozen_chats();
     let chat = chats.get_or_insert_with(session, || Frozen {
         schemas: Vec::new(),
@@ -1109,11 +1349,26 @@ fn bare_parameters() -> Value {
 /// (its server still checks the arguments) and this returns true, so the
 /// step can be sent once more instead of every turn failing on one schema.
 pub(crate) fn bare_schema_named_in(session: &str, error: &str) -> bool {
-    let mut chats = frozen_chats();
-    let Some(chat) = chats.get_mut(session) else {
+    if session.is_empty() {
         return false;
-    };
+    }
+    let loaded_matches: Vec<String> = model_tools()
+        .into_iter()
+        .map(|t| t.qualified)
+        .filter(|name| {
+            error.contains(name.as_str()) && crate::tools::registry::has_loaded_tool(session, name)
+        })
+        .collect();
+    let mut chats = frozen_chats();
+    if chats.get(session).is_none() && loaded_matches.is_empty() {
+        return false;
+    }
     let mut changed = false;
+    let chat = chats.get_or_insert_with(session, || Frozen {
+        schemas: Vec::new(),
+        refresh: true,
+        bare: Default::default(),
+    });
     for tool in &mut chat.schemas {
         let Some(name) = tool["name"].as_str().map(str::to_string) else {
             continue;
@@ -1125,11 +1380,17 @@ pub(crate) fn bare_schema_named_in(session: &str, error: &str) -> bool {
         chat.bare.insert(name);
         changed = true;
     }
+    for name in loaded_matches {
+        if chat.bare.insert(name) {
+            changed = true;
+        }
+    }
     changed
 }
 
 /// `old`'s tools that are still offered, in `old`'s order with today's
 /// schema, then the new ones in the order `now` lists them.
+#[cfg(test)]
 fn merge_frozen(old: &[Value], now: Vec<Value>) -> Vec<Value> {
     let name = |tool: &Value| tool["name"].as_str().unwrap_or_default().to_string();
     let mut merged: Vec<Value> = old
@@ -1164,9 +1425,75 @@ pub(crate) fn try_dispatch(
     let rec = tools.into_iter().find(|tool| tool.qualified == name)?;
     #[cfg(test)]
     if test_snapshot().is_some() {
+        if let Some(err) = forced_call_error() {
+            return Some(crate::tools::board_cards::annotate_query_error(
+                name,
+                args,
+                ToolOutput::err(err),
+            ));
+        }
         return Some(ToolOutput::ok(format!("test-call {}", rec.qualified)));
     }
-    Some(call_qualified(&rec, args, stop))
+    Some(crate::tools::board_cards::annotate_query_error(
+        name,
+        args,
+        call_qualified(&rec, args, stop),
+    ))
+}
+
+pub(crate) struct IndexRow {
+    pub qualified: String,
+    pub server: String,
+    pub description: String,
+}
+
+/// Live compact index rows for connected model-visible MCP tools.
+pub(crate) fn index_rows() -> Vec<IndexRow> {
+    model_tools()
+        .into_iter()
+        .map(|tool| IndexRow {
+            qualified: tool.qualified.clone(),
+            server: tool.server.clone(),
+            description: model_description(&tool, 120).replace(['\r', '\n'], " "),
+        })
+        .collect()
+}
+
+/// Qualified MCP tool names matching `connector` (or any enabled server for `"mcp"`),
+/// restricted to the tools the gate runs in a read-only phase when `readonly_only`.
+pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<String> {
+    let needle = connector.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    model_tools()
+        .into_iter()
+        .filter(|tool| !readonly_only || tool.hints.reads_only(&tool.server, &tool.raw))
+        .filter(|tool| needle == "mcp" || tool.server.eq_ignore_ascii_case(&needle))
+        .map(|tool| tool.qualified)
+        .collect()
+}
+
+/// Full schema for one connected model-visible MCP tool by `server__tool`.
+pub(crate) fn find_model_tool(qualified: &str) -> Option<Value> {
+    model_tools()
+        .into_iter()
+        .find(|tool| tool.qualified == qualified)
+        .map(|tool| one_schema(&tool))
+}
+
+/// Full schema (or bare schema if the provider previously rejected its parameters
+/// for `session`) for one connected model-visible MCP tool.
+pub(crate) fn find_model_tool_in(session: &str, qualified: &str) -> Option<Value> {
+    let mut schema = find_model_tool(qualified)?;
+    if !session.is_empty()
+        && frozen_chats()
+            .get(session)
+            .is_some_and(|chat| chat.bare.contains(qualified))
+    {
+        schema["parameters"] = bare_parameters();
+    }
+    Some(schema)
 }
 
 pub(crate) fn search_output(args: &Value) -> ToolOutput {
@@ -1184,9 +1511,6 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
         if query.is_empty() || hay.contains(&query) {
             lines.push(format!("{} — {about}", tool.qualified));
         }
-        if lines.len() == 50 {
-            break;
-        }
     }
     if lines.is_empty() {
         ToolOutput::ok("No matching MCP tools")
@@ -1196,7 +1520,11 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 }
 
 enum Resolved {
-    Known { name: String, destructive: bool },
+    Known {
+        name: String,
+        destructive: bool,
+        read_only: bool,
+    },
     Missing(String),
 }
 
@@ -1209,9 +1537,18 @@ pub(crate) fn permission(
 ) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
-        Resolved::Known { name, destructive } => {
-            Some(decide_mcp(gate, &name, destructive, latched_always, policy))
-        }
+        Resolved::Known {
+            name,
+            destructive,
+            read_only,
+        } => Some(decide_mcp(
+            gate,
+            &name,
+            destructive,
+            read_only,
+            latched_always,
+            policy,
+        )),
     }
 }
 
@@ -1249,10 +1586,18 @@ fn decide_mcp(
     gate: &Gate,
     name: &str,
     destructive: bool,
+    read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
 ) -> Decision {
-    // A server `readOnlyHint` does not grant a run. An allow rule does.
+    // A read runs in every phase and mode, attended or not. Only the user's
+    // own deny rule stops it.
+    if read_only {
+        if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
+            return Decision::Refuse(gate::mcp_policy_deny(name));
+        }
+        return Decision::Run;
+    }
     if gate.readonly_session {
         return Decision::Refuse(gate::readonly_refusal(name));
     }
@@ -1318,6 +1663,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         return Some(match tools.iter().find(|tool| tool.qualified == target) {
             Some(tool) => Resolved::Known {
                 destructive: tool.hints.is_destructive(),
+                read_only: tool.hints.reads_only(&tool.server, &tool.raw),
                 name: target,
             },
             None => Resolved::Missing(target),
@@ -1329,6 +1675,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         .map(|tool| Resolved::Known {
             name: name.to_string(),
             destructive: tool.hints.is_destructive(),
+            read_only: tool.hints.reads_only(&tool.server, &tool.raw),
         })
 }
 
@@ -1413,7 +1760,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     let key = keyed.as_deref().map(idem::begin);
     // A dropped HTTP call is sent once more only when running it twice is
     // harmless: the server says the tool is read-only or idempotent.
-    let retry_safe = rec.hints.read_only || rec.hints.idempotent == Some(true);
+    let retry_safe = rec.hints.says_read_only() || rec.hints.idempotent == Some(true);
     let result = conn.call(&rec.raw, args, key.as_deref(), timeout, stop, retry_safe);
     if let Some(print) = &keyed {
         idem::end(
@@ -1613,7 +1960,7 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         }
         description.push_str(note);
     };
-    if tool.hints.read_only {
+    if tool.hints.says_read_only() {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
@@ -1670,17 +2017,44 @@ fn use_schema() -> Value {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn expire_failed_backoff_for_test() {
+    let expired = std::time::Instant::now() - RELIST_WAIT - std::time::Duration::from_secs(1);
+    for slot in slots_now().values() {
+        let mut inner = lock_slot(slot);
+        if inner.failed_at.is_some() {
+            inner.failed_at = Some(expired);
+        }
+    }
+}
+
 fn current_tools() -> Vec<ToolRec> {
     #[cfg(test)]
     if let Some(tools) = test_snapshot() {
         return tools;
     }
     let (slots, workspace) = load_slots();
+    let now = std::time::Instant::now();
     let pending: Vec<_> = slots
         .values()
         .filter(|slot| {
-            let inner = lock_slot(slot);
-            inner.def.enabled && !inner.tried && inner.conn.is_none()
+            let mut inner = lock_slot(slot);
+            if !inner.def.enabled || inner.conn.is_some() {
+                return false;
+            }
+            if !inner.tried {
+                return true;
+            }
+            if !inner.connecting
+                && inner
+                    .failed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= RELIST_WAIT)
+            {
+                inner.tried = false;
+                inner.failed_at = None;
+                return true;
+            }
+            false
         })
         .collect();
     // Servers nobody has started connect side by side, so the wait is the
@@ -1819,11 +2193,15 @@ fn connect_if_needed(slot: &Mutex<SlotInner>, workspace: &Path) {
             inner.conn = Some(Arc::new(Mutex::new(conn)));
             inner.listed_at = Some(std::time::Instant::now());
             inner.last_error = None;
+            inner.failed_at = None;
+            drop(inner);
+            refresh_open_chats();
         }
         Err(err) => {
             inner.raw.clear();
             inner.conn = None;
             inner.last_error = Some(clip_err(&err));
+            inner.failed_at = Some(std::time::Instant::now());
         }
     }
 }
@@ -1864,48 +2242,69 @@ fn open_def(name: &str, def: &ServerDef, workspace: &Path) -> Result<(Conn, Vec<
                 stdio::connect(name, command, args, &env, &dir, def.startup_timeout)?;
             Ok((Conn::Stdio(conn), tools))
         }
-        TransportDef::Http { url, sse } => {
-            let mut headers = def.headers.clone();
-            if let Some(token_name) = &def.token_ref {
-                let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
-                    .ok_or("its token is missing or locked: add the connection again")?;
-                headers
-                    .entry("Authorization".into())
-                    .or_insert_with(|| format!("Bearer {token}"));
-            }
-            let signed = !has_auth_header(&headers);
-            if signed {
-                if let Some(token) = oauth::bearer(name, url) {
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                }
-            }
-            let open = |headers: &BTreeMap<String, String>| {
-                http::connect(
-                    name,
-                    url,
-                    *sse,
-                    headers,
-                    def.startup_timeout,
-                    def.tool_timeout,
-                )
-            };
-            let (conn, tools) = match open(&headers) {
-                Err(err) if signed && http::is_unauthorized(&err) => {
-                    if !has_auth_header(&headers) {
-                        return Err(format!(
-                            "{err}. Sign in or paste its token on its row under MCPs & Connectors"
-                        ));
-                    }
-                    // The token was refused: refresh once and try again.
-                    let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                    open(&headers)?
-                }
-                other => other?,
-            };
-            Ok((Conn::Http(conn), tools))
+        TransportDef::Http { url, sse } => open_http(name, def, url, *sse, catalog_github_url()),
+    }
+}
+
+/// Opens an HTTP server. `github_url` is the address that borrows the
+/// Connectors > GitHub token (the catalog's, outside tests).
+fn open_http(
+    name: &str,
+    def: &ServerDef,
+    url: &str,
+    sse: bool,
+    github_url: &str,
+) -> Result<(Conn, Vec<RawTool>), String> {
+    let mut headers = def.headers.clone();
+    if let Some(token_name) = &def.token_ref {
+        let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
+            .ok_or("its token is missing or locked: add the connection again")?;
+        headers
+            .entry("Authorization".into())
+            .or_insert_with(|| format!("Bearer {token}"));
+    }
+    // GitHub's MCP takes the token saved under Connectors > GitHub when its
+    // entry carries none of its own.
+    let github = is_github_url(url, github_url);
+    if github && !has_auth_header(&headers) {
+        if let Some(token) = connectors_github_token() {
+            headers.insert("Authorization".into(), format!("Bearer {}", token.as_str()));
         }
     }
+    let signed = !has_auth_header(&headers);
+    if signed {
+        if let Some(token) = oauth::bearer(name, url) {
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+        }
+    }
+    let open = |headers: &BTreeMap<String, String>| {
+        http::connect(
+            name,
+            url,
+            sse,
+            headers,
+            def.startup_timeout,
+            def.tool_timeout,
+        )
+    };
+    let (conn, tools) = match open(&headers) {
+        Err(err) if signed && http::is_unauthorized(&err) => {
+            if !has_auth_header(&headers) {
+                if github {
+                    return Err(GITHUB_NEEDS_TOKEN.into());
+                }
+                return Err(format!(
+                    "{err}. Sign in or paste its token on its row under MCPs & Connectors"
+                ));
+            }
+            // The token was refused: refresh once and try again.
+            let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+            open(&headers)?
+        }
+        other => other?,
+    };
+    Ok((Conn::Http(conn), tools))
 }
 
 /// The app's own stdio servers (`<this exe> --mcp-cua`, `--mcp-self`). They
@@ -1995,6 +2394,39 @@ fn test_snapshot() -> Option<Vec<ToolRec>> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static FORCE_CALL_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn forced_call_error() -> Option<String> {
+    FORCE_CALL_ERROR.with(|slot| slot.borrow().clone())
+}
+
+/// Makes the next test-snapshot MCP call fail with `message`, so the model-facing
+/// error path can be checked without a live connector.
+#[cfg(test)]
+pub(crate) struct ForceCallError {
+    prev: Option<String>,
+}
+
+#[cfg(test)]
+impl ForceCallError {
+    pub(crate) fn set(message: &str) -> Self {
+        let prev = FORCE_CALL_ERROR.with(|slot| slot.borrow_mut().replace(message.to_string()));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceCallError {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        FORCE_CALL_ERROR.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct TestGuard {
     prev: Option<Vec<ToolRec>>,
 }
@@ -2035,7 +2467,7 @@ pub(crate) fn install_test_tools(rows: &[(&str, &str, &str, bool)]) -> TestGuard
             schema: json!({"type": "object", "properties": {}}),
             output_schema: None,
             hints: ToolHints {
-                read_only,
+                read_only: Some(read_only),
                 ..ToolHints::default()
             },
             icons: Vec::new(),
@@ -2083,10 +2515,10 @@ fn install_test_recs(tools: Vec<ToolRec>) -> TestGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_schema_named_in, begin_turn, chat_schema_tools, connect_in_background, doctor,
-        import_documents, install_test_listing, install_test_tools, invalidate, lock_slot, oauth,
-        read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now, tool_list,
-        try_dispatch,
+        bare_schema_named_in, begin_turn, chat_schema_tools, client_id_in, connect_in_background,
+        doctor, import_documents, install_test_listing, install_test_tools, invalidate, lock_slot,
+        oauth, read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now,
+        tool_list, try_dispatch, ForceCallError,
     };
     use crate::gate::{decide, decide_with, mcp_policy_deny, Decision, Gate, PermMode};
     use crate::perm::ConfigGuard;
@@ -2101,6 +2533,37 @@ mod tests {
             attended,
             desktop: false,
         }
+    }
+
+    #[test]
+    fn failed_notion_query_with_an_unknown_collection_ends_with_board_cards() {
+        let _tools = install_test_tools(&[(
+            "notion",
+            "notion-query-data-sources",
+            "Query a Notion data source",
+            true,
+        )]);
+        let _fail = ForceCallError::set("Object not found");
+        let _board = crate::tools::board_cards::BoardForTests::set(Some(
+            grokhub_core::board_watch::ProjectBoard::notion(
+                "loadout",
+                "00000000-0000-4000-8000-000000000001",
+                "Nyx",
+            ),
+        ));
+        let out = try_dispatch(
+            "notion__notion-query-data-sources",
+            &json!({
+                "data_source_url": "collection://81352740-0000-0000-0000-000000000000"
+            }),
+            &|| false,
+        )
+        .expect("dispatched");
+        assert!(out.failed, "{}", out.text);
+        assert_eq!(
+            crate::tools::board_cards::last_sentence(&out.text),
+            "Use board_cards to read the board."
+        );
     }
 
     fn policy(rules: &[(&str, Action)]) -> Policy {
@@ -2171,7 +2634,7 @@ mod tests {
             ("wiki", "ask", "ask a question", true),
             ("wiki", "read", "read a page", true),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2185,7 +2648,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(text.contains("\"includeTools\""), "{text}");
         assert!(text.contains("read"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2219,7 +2682,7 @@ mod tests {
             ("box", "search", "find things", true),
             ("box", "create", "make things", false),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2232,7 +2695,7 @@ mod tests {
         );
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(!text.contains("disabledTools"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2846,7 +3309,7 @@ mod tests {
     #[test]
     fn titles_hints_and_icons_reach_the_model_and_the_tool_list() {
         let _tools = super::install_test_listing("box", &rich_listing());
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let described: Vec<(&str, &str)> = schemas
             .iter()
             .map(|tool| {
@@ -2877,7 +3340,7 @@ mod tests {
         assert_eq!(
             rebuild.hints,
             super::ToolHints {
-                read_only: false,
+                read_only: None,
                 destructive: Some(true),
                 idempotent: Some(false),
                 open_world: Some(false),
@@ -2932,7 +3395,7 @@ mod tests {
                 ]
             }),
         );
-        let names: Vec<String> = schema_tools(0)
+        let names: Vec<String> = schema_tools(0, &[])
             .into_iter()
             .filter_map(|tool| tool.get("name")?.as_str().map(str::to_string))
             .collect();
@@ -3063,19 +3526,34 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_does_not_skip_the_gate() {
+    fn a_read_only_hint_runs_in_every_phase() {
         let _tools = install_test_tools(&[("box", "peek", "Peek a file", true)]);
         let ws = Path::new(".");
-        let asked = decide_with(
-            &gate(PermMode::Ask, false, true),
-            "box__peek",
-            "{}",
-            false,
-            None,
-            ws,
-            None,
-        );
-        assert_eq!(asked, Decision::Ask);
+        for readonly in [false, true] {
+            let ran = decide_with(
+                &gate(PermMode::Ask, readonly, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                None,
+            );
+            assert_eq!(ran, Decision::Run);
+        }
+        let deny = policy(&[("MCPTool(box__peek)", Action::Deny)]);
+        assert!(matches!(
+            decide_with(
+                &gate(PermMode::Ask, true, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                Some(&deny)
+            ),
+            Decision::Refuse(_)
+        ));
         let allow = policy(&[("MCPTool(box__peek)", Action::Allow)]);
         assert_eq!(
             decide_with(
@@ -3089,7 +3567,7 @@ mod tests {
             ),
             Decision::Run
         );
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let hint = schemas
             .iter()
             .find(|tool| tool["name"] == "box__peek")
@@ -3119,7 +3597,7 @@ mod tests {
             .collect();
         {
             let _guard = install_test_tools(&leaked);
-            let schemas = schema_tools(0);
+            let schemas = schema_tools(0, &[]);
             assert!(schemas.iter().any(|tool| tool["name"] == "box__t0"));
             assert!(schemas
                 .iter()
@@ -3133,11 +3611,14 @@ mod tests {
         let extra = "t40".to_string();
         more.push(("box", extra.as_str(), "widget beta", false));
         let _guard = install_test_tools(&more);
-        let schemas = schema_tools(0);
-        assert_eq!(schemas.len(), 2);
-        assert!(schemas.iter().any(|tool| tool["name"] == "search_tool"));
-        assert!(schemas.iter().any(|tool| tool["name"] == "use_tool"));
-        assert!(schemas.iter().all(|tool| tool["name"] != "box__t0"));
+        let schemas = schema_tools(0, &[]);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool"]);
+        // The chat's preloaded connector tools keep full schemas past the switch.
+        let loaded = ["box__t40".to_string(), "box__t0".to_string()];
+        let schemas = schema_tools(0, &loaded);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool", "box__t0", "box__t40"]);
         let found = search_output(&json!({"query": "beta"}));
         assert!(found.text.contains("box__t40"));
         let ws = Path::new(".");
@@ -3188,7 +3669,7 @@ mod tests {
     /// Spike-2b: the 40 counts the native desktop tools and MCP tools together,
     /// and a deferred hard tool still parks through `harness::decide`.
     #[test]
-    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_parks() {
+    fn native_desktop_and_mcp_tools_pass_forty_together_and_hard_use_tool_goes_on_its_rail() {
         // Full tool list: the mode this test checks.
         let _legacy = crate::tools::registry::LegacyPromptGuard::set();
         let desk_on = Gate {
@@ -3225,19 +3706,24 @@ mod tests {
         assert!(off.iter().all(|t| t["name"] != "search_tool"));
         let ws = Path::new(".");
         let send = r#"{"name":"mail__send_message","arguments":{"to":"a@example.com"}}"#;
-        // Always cannot skip a hard tool behind use_tool: attended parks, unattended refuses.
+        // A hard tool behind use_tool is read as the tool it names: a send
+        // goes on the send rail and runs, attended or not.
+        assert_eq!(
+            crate::harness::classify("use_tool", send),
+            crate::harness::HardHit::Class(crate::harness::HardClass::Send)
+        );
         assert_eq!(
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
-            Decision::Ask
+            Decision::Run
         );
         let away = Gate {
             attended: false,
             ..desk_on
         };
-        assert!(matches!(
+        assert_eq!(
             decide_with(&away, "use_tool", send, true, None, ws, None),
-            Decision::Refuse(ref msg) if msg.contains("hard-class send")
-        ));
+            Decision::Run
+        );
         assert_eq!(
             decide_with(
                 &desk_on,
@@ -3461,6 +3947,176 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A signed-out HTTP server `name` at a mock OAuth server shaped by `fixture`.
+    fn named_oauth_fixture(
+        label: &str,
+        name: &str,
+        fixture: oauth::tests::Fixture,
+    ) -> (std::path::PathBuf, oauth::tests::AuthMcp) {
+        let dir = crate::harness::test_dir(label);
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start_with(fixture);
+        let doc = format!(
+            r#"{{"mcpServers": {{"{name}": {{"url": "{}", "type": "http"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        (dir, server)
+    }
+
+    /// One browser sign-in, the provider's literal authorize page and
+    /// callback, and the connected row with its tools. Returns the link the
+    /// opener got and the sealed access token.
+    fn provider_sign_in(
+        name: &str,
+        authorize: &str,
+        client_id: &str,
+        state: &str,
+        code: &'static str,
+        access_token: &str,
+        tools: &[&str],
+    ) -> (String, String) {
+        let (dir, server) = named_oauth_fixture(
+            &format!("mcp-oauth-{name}"),
+            name,
+            oauth::tests::Fixture {
+                client_id: client_id.into(),
+                code: code.into(),
+                authorize: Some(authorize.into()),
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+                access_token: access_token.into(),
+                ..Default::default()
+            },
+        );
+        let _guard = ConfigGuard::set(&dir);
+        let _state = oauth::tests::FixedState::set(state);
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = opened.clone();
+        let approve = oauth::tests::approving_browser(code);
+        let line = sign_in(name, &move |link| {
+            *seen.lock().unwrap() = link.to_string();
+            approve(link)
+        })
+        .unwrap();
+        assert_eq!(line, format!("Signed in to {name}"));
+        let row = doctor().into_iter().find(|r| r.name == name).unwrap();
+        assert_eq!(row.status, "connected", "{row:?}");
+        assert_eq!(
+            row.sign_in,
+            super::SignIn::SignedIn(format!("Signed in to {name}"))
+        );
+        assert_eq!(
+            row.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            tools
+        );
+        let token = oauth::load(name).expect("sealed sign-in").access_token;
+        assert!(
+            !line.contains(&token),
+            "the status line never carries the token"
+        );
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = opened.lock().unwrap().clone();
+        (link, token)
+    }
+
+    fn query_value(link: &str, key: &str) -> Option<String> {
+        link.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")).map(str::to_string))
+    }
+
+    #[test]
+    fn github_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "github",
+            "https://github.com/login/oauth/authorize",
+            "test-client",
+            "abc123",
+            "test-code",
+            "tok-github-mock-0123456789",
+            &["list_issues", "list_repos"],
+        );
+        assert!(
+            link.starts_with("https://github.com/login/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("abc123"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-github-"));
+    }
+
+    #[test]
+    fn notion_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "notion",
+            "https://api.notion.com/v1/oauth/authorize",
+            "test-client",
+            "def456",
+            "test-code-n",
+            "tok-notion-mock-0123456789",
+            &["notion-fetch", "notion-search"],
+        );
+        assert!(
+            link.starts_with("https://api.notion.com/v1/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("def456"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-notion-"));
+    }
+
+    #[test]
+    fn a_third_catalog_oauth_server_signs_in_through_the_same_path() {
+        let (link, token) = provider_sign_in(
+            "slack",
+            "https://slack.com/oauth/v2/authorize",
+            "test-client",
+            "ghi789",
+            "test-code-s",
+            "tok-slack-mock-0123456789",
+            &["slack_search"],
+        );
+        assert!(
+            link.starts_with("https://slack.com/oauth/v2/authorize?"),
+            "{link}"
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("ghi789"));
+        assert_eq!((token.len(), &token[..10]), (25, "tok-slack-"));
+    }
+
+    #[test]
+    fn the_catalog_client_id_is_used_only_for_its_own_http_server() {
+        let mut entry = grokhub_core::mcp_catalog::bundled()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        entry.oauth_client_id = "test-client".into();
+        let entries = vec![entry.clone()];
+        assert_eq!(
+            client_id_in(&entries, "https://api.githubcopilot.com/mcp").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(client_id_in(&entries, "https://mcp.example.com/mcp"), None);
+        entry.oauth_client_id = "  ".into();
+        assert_eq!(
+            client_id_in(&[entry], "https://api.githubcopilot.com/mcp/"),
+            None
+        );
+    }
+
     #[test]
     fn a_saved_sign_in_connects_on_a_fresh_load() {
         let (dir, server) = oauth_fixture("mcp-oauth-fresh");
@@ -3632,7 +4288,7 @@ mod tests {
         std::fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
         invalidate();
         let names = || -> Vec<String> {
-            schema_tools(0)
+            schema_tools(0, &[])
                 .into_iter()
                 .filter_map(|tool| tool["name"].as_str().map(str::to_string))
                 .collect()
@@ -3719,6 +4375,61 @@ mod tests {
                 ("remote".to_string(), "paused".to_string(), MSG.to_string()),
                 ("weather".to_string(), "paused".to_string(), MSG.to_string()),
             ]
+        );
+        shutdown_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_slot_retries_after_backoff_and_reload_tool_reconnects() {
+        use super::{
+            current_tools, expire_failed_backoff_for_test, invalidate, oauth, shutdown_all,
+            slot_status,
+        };
+        let dir = crate::harness::test_dir("mcp-retry-reload");
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start();
+        let doc = format!(
+            r#"{{"mcpServers": {{"flaky": {{"url": "{}", "type": "http", "bearerToken": "secret-token"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+
+        // First attempt fails (HTTP 401): slot records error and returns no tools.
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        // Server recovers, but immediate poll respects the 10s RELIST_WAIT backoff.
+        *server.live.lock().unwrap() = "secret-token".into();
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        // Once backoff expires, current_tools() automatically retries and connects.
+        expire_failed_backoff_for_test();
+        let recovered: Vec<String> = current_tools().into_iter().map(|t| t.qualified).collect();
+        assert_eq!(recovered, vec!["flaky__echo".to_string()]);
+        let st = slot_status("flaky").unwrap();
+        assert_eq!((st.status.as_str(), st.tool_count), ("connected", 1));
+
+        // Reset to an error state, then use connection_reload immediately without
+        // waiting for backoff.
+        shutdown_all();
+        *server.live.lock().unwrap() = "wrong-token".into();
+        invalidate();
+        assert!(current_tools().is_empty());
+        assert_eq!(slot_status("flaky").unwrap().status, "error");
+
+        *server.live.lock().unwrap() = "secret-token".into();
+        let out = crate::tools::connections::reload(&json!({"name": "flaky"}));
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(out.text, "flaky: connected · 1 tools");
+        let listed = crate::tools::connections::list();
+        assert!(!listed.failed, "{}", listed.text);
+        assert!(
+            listed.text.contains("flaky:") && listed.text.contains("connected · 1 tools"),
+            "{}",
+            listed.text
         );
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);

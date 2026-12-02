@@ -390,53 +390,6 @@ pub fn apply_service_tier(body: &mut Value, tier: ServiceTier) {
     }
 }
 
-/// Action mode for xAI's hosted server-side `image_generation` tool.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ServerImageAction {
-    #[default]
-    Auto,
-    Generate,
-    Edit,
-}
-
-impl ServerImageAction {
-    pub fn as_wire(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Generate => "generate",
-            Self::Edit => "edit",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "generate" => Some(Self::Generate),
-            "edit" => Some(Self::Edit),
-            _ => None,
-        }
-    }
-}
-
-/// Hosted server-side `image_generation` tool declaration for `/v1/responses`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ServerImageGenerationTool {
-    pub action: ServerImageAction,
-}
-
-impl ServerImageGenerationTool {
-    pub fn wire(&self) -> Value {
-        json!({
-            "type": "image_generation",
-            "action": self.action.as_wire(),
-        })
-    }
-}
-
-pub fn is_server_image_generation_tool(tool: &Value) -> bool {
-    tool.get("type").and_then(Value::as_str) == Some("image_generation")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -452,16 +405,6 @@ pub struct ResponsesRequest {
     pub call_timeout: Option<Duration>,
     /// A strict JSON schema for the reply ([`TextFormat`]). `None` for free text.
     pub text_format: Option<TextFormat>,
-}
-
-impl ResponsesRequest {
-    /// Configure xAI's hosted server-side `image_generation` tool (`auto`,
-    /// `generate`, or `edit`), replacing any existing declaration.
-    pub fn with_server_image_generation(mut self, action: ServerImageAction) -> Self {
-        self.tools.retain(|t| !is_server_image_generation_tool(t));
-        self.tools.push(ServerImageGenerationTool { action }.wire());
-        self
-    }
 }
 
 /// One call to xAI's server-side compaction.
@@ -708,6 +651,9 @@ pub fn map_http_status(
     match status {
         401 | 403 if kind == AuthKind::OAuth => ClientError::KeyOffer { status, message },
         401 | 403 => ClientError::Auth { status, message },
+        429 if crate::credit_guard::credit_exhausted(429, &message).is_some() => {
+            ClientError::PaymentRequired { status, message }
+        }
         429 => ClientError::RateLimited {
             retry_after_secs,
             message,
@@ -868,6 +814,17 @@ pub trait ModelClient {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError>;
+
+    /// Which xAI credential meter this client carries, if known.
+    fn auth_kind(&self) -> Option<AuthKind> {
+        None
+    }
+
+    /// Signed-in OAuth bearer for isolated same-account routes (`grok_cli_proxy`).
+    /// Never logged or included in errors.
+    fn oauth_bearer(&self) -> Option<&str> {
+        None
+    }
 
     /// True when [`ModelClient::compact`] can reach xAI's compaction endpoint.
     fn compacts_server_side(&self) -> bool {
@@ -1235,7 +1192,7 @@ const BATCH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BATCH_REPLY_CAP: u64 = 8 * 1024 * 1024;
 
 /// `http://127.0.0.1:<port>/…` or `http://localhost:<port>/…` only.
-fn loopback_http(url: &str) -> bool {
+pub(crate) fn loopback_http(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
@@ -1446,14 +1403,39 @@ impl XaiClient {
                     grokhub_core::now_ms(),
                 );
                 let retry_after = retry_after_header(&resp);
-                let message = read_error_body(resp);
+                let parsed = read_error_parts(resp);
+                let mut status_for_map = status;
+                let mut message = parsed.message;
+                if status == 402
+                    && self.auth_kind == AuthKind::OAuth
+                    && parsed
+                        .code
+                        .as_deref()
+                        .is_some_and(crate::credit_guard::is_spending_limit_code)
+                {
+                    message = crate::credit_guard::friendly_credit_notice(
+                        &crate::credit_guard::CreditProvider::Xai,
+                        parsed.code.as_deref(),
+                        true,
+                        None,
+                        None,
+                        false,
+                    );
+                } else if status == 429
+                    && parsed
+                        .code
+                        .as_deref()
+                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
+                {
+                    status_for_map = 402;
+                }
                 if self.auth_kind == AuthKind::OAuth
-                    && crate::plan_room::plan_refusal(status, &message)
+                    && crate::plan_room::plan_refusal(status_for_map, &message)
                 {
                     crate::plan_room::note_refused(grokhub_core::now_ms());
                 }
                 Err(map_http_status(
-                    status,
+                    status_for_map,
                     &message,
                     retry_after,
                     self.auth_kind,
@@ -1729,6 +1711,7 @@ impl XaiClient {
 /// [`ClientError::CutOff`] and the turn stops with what was shown.
 fn stream_once_shown(
     cancel: &CancelToken,
+    deadline: Option<std::time::Instant>,
     mut once: impl FnMut(&mut dyn FnMut(StreamEvent)) -> Result<TurnOutput, ClientError>,
     sink: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
@@ -1736,7 +1719,7 @@ fn stream_once_shown(
     let mut shown = false;
     XaiClient::with_retries_noting(
         cancel,
-        None,
+        deadline,
         |_| {
             once(&mut |ev: StreamEvent| {
                 if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
@@ -1772,6 +1755,15 @@ impl std::fmt::Debug for XaiClient {
 }
 
 impl ModelClient for XaiClient {
+    fn auth_kind(&self) -> Option<AuthKind> {
+        Some(self.auth_kind)
+    }
+
+    fn oauth_bearer(&self) -> Option<&str> {
+        (self.auth_kind == AuthKind::OAuth && !self.bearer.trim().is_empty())
+            .then_some(self.bearer.as_str())
+    }
+
     fn stream(
         &self,
         req: &ResponsesRequest,
@@ -1801,7 +1793,8 @@ impl ModelClient for XaiClient {
         crate::circuit_breaker::global()
             .check(&cb_key)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let out = stream_once_shown(cancel, |sink| self.once(req, cancel, sink), sink);
+        let deadline = req.call_timeout.map(|d| std::time::Instant::now() + d);
+        let out = stream_once_shown(cancel, deadline, |sink| self.once(req, cancel, sink), sink);
         // Every outcome reports, or a half-open probe never ends and the
         // circuit refuses each later call until the app restarts.
         match &out {
@@ -1971,7 +1964,7 @@ fn sleep_cancellable(total: Duration, cancel: &CancelToken) -> bool {
     !cancel.is_cancelled()
 }
 
-fn retry_after_header(resp: &grokhub_core::http::Response) -> Option<u64> {
+pub(crate) fn retry_after_header(resp: &grokhub_core::http::Response) -> Option<u64> {
     resp.header("retry-after")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
@@ -2017,23 +2010,15 @@ pub fn take_watermarked() -> bool {
     WATERMARKED.with(|s| s.replace(false))
 }
 
-fn read_error_body(resp: grokhub_core::http::Response) -> String {
+pub(crate) fn read_error_parts(
+    resp: grokhub_core::http::Response,
+) -> crate::credit_guard::ParsedApiError {
     let mut buf = String::new();
     let _ = resp.into_reader().take(4096).read_to_string(&mut buf);
-    let trimmed = buf.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(msg) = v
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-        {
-            return msg.to_string();
-        }
-    }
-    trimmed.chars().take(500).collect()
+    crate::credit_guard::parse_error_body(&buf)
 }
 
-fn classify_transport(msg: String) -> ClientError {
+pub(crate) fn classify_transport(msg: String) -> ClientError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
         if lower.contains("connect") || lower.contains("dns") {
@@ -2070,7 +2055,7 @@ const READ_POLL: Duration = Duration::from_millis(250);
 /// How long a stream may go quiet before it counts as stalled. High and
 /// xhigh effort can think in silence for minutes, so they get two and a half
 /// times the base (120 s becomes 300 s).
-fn idle_for(effort: Option<&str>, base: Duration) -> Duration {
+pub(crate) fn idle_for(effort: Option<&str>, base: Duration) -> Duration {
     match effort.map(str::trim) {
         Some("high" | "xhigh") => base.saturating_mul(5) / 2,
         _ => base,
@@ -2118,7 +2103,7 @@ fn pump(
     rx
 }
 
-fn read_sse(
+pub(crate) fn read_sse(
     reader: impl Read + Send + 'static,
     cancel: &CancelToken,
     idle: Duration,
@@ -2758,6 +2743,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |sink| {
                 calls += 1;
                 sink(StreamEvent::TextDelta("Here is the plan".into()));
@@ -2777,6 +2763,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |sink| {
                 calls += 1;
                 sink(StreamEvent::ReasoningDelta("hmm".into()));
@@ -2799,6 +2786,7 @@ mod tests {
         let mut calls = 0;
         let out = stream_once_shown(
             &cancel,
+            None,
             |_| {
                 calls += 1;
                 if calls == 1 {
@@ -3414,23 +3402,10 @@ mod tests {
     }
 
     #[test]
-    fn server_image_generation_tool_serializes_every_action_and_replays_tool_call_id() {
-        for (raw_action, expected) in [("auto", "auto"), ("generate", "generate"), ("edit", "edit")]
-        {
-            let parsed = ServerImageAction::parse(raw_action).expect("valid action");
-            let req = grok_req("grok-4.7", Some("low")).with_server_image_generation(parsed);
-            let body = responses_body(&req);
-            assert_eq!(
-                body["tools"],
-                json!([{ "type": "image_generation", "action": expected }])
-            );
-        }
-        assert!(ServerImageAction::parse("invalid").is_none());
-
+    fn a_server_image_call_and_its_tool_output_replay_with_the_call_id() {
         let call_item = r#"{"id":"img_call_1","type":"image_generation_call","status":"completed","result":"https://cdn.example/out.png"}"#;
         let tool_output = r#"{"type":"message","role":"tool","tool_call_id":"img_call_1","content":[{"type":"output_text","text":"generated image"}]}"#;
-        let mut req =
-            grok_req("grok-4.7", Some("low")).with_server_image_generation(ServerImageAction::Edit);
+        let mut req = grok_req("grok-4.7", Some("low"));
         req.input
             .push(InputItem::reasoning(call_item, "grok-4.7").unwrap());
         req.input
@@ -3443,5 +3418,23 @@ mod tests {
         assert_eq!(sent[2]["role"], "tool");
         assert_eq!(sent[2]["tool_call_id"], "img_call_1");
         assert!(body.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn stream_once_shown_stops_when_call_deadline_expires() {
+        let cancel = CancelToken::new();
+        let mut calls = 0;
+        let expired = Some(std::time::Instant::now() - Duration::from_secs(1));
+        let out = stream_once_shown(
+            &cancel,
+            expired,
+            |_| {
+                calls += 1;
+                Ok(TurnOutput::default())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(out.unwrap_err(), ClientError::IdleTimeout);
     }
 }

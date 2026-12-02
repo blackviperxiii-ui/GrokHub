@@ -91,6 +91,7 @@ fn connection_and_usage_read_like_the_desktop_app() {
     assert_eq!(v.text.caption, "Online · local AI ready");
     let u = usage_from(3.5, Some(42), 80, None);
     assert_eq!(u.text.big, "$3.50");
+    assert_eq!(usage_from(12.40, None, 80, None).text.big, "$12.40");
     assert_eq!(u.text.detail.as_deref(), Some("Prompt cache 42% (low)"));
     assert_eq!(usage_from(0.0, None, 80, None).text.tone, Tone::Quiet);
     let with_share = usage_from(
@@ -307,8 +308,12 @@ fn pc_loadout_shows_temps_and_what_starts_with_the_pc() {
 
 #[test]
 fn chat_side_gets_the_same_pc_loadout_tile_on_its_own() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_snapshots_for_test();
     let d = std::env::temp_dir().join(format!("shell-pc-tile-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
+    assert_eq!(pc_tile(&d).state, TileState::Warming);
+    warm_for_test(empty_machine_for_test(), PcExtras::default());
     let v = pc_tile(&d);
     assert_eq!(v.state, TileState::Ready);
     assert_eq!(
@@ -404,9 +409,23 @@ fn updates_opens_its_page_and_shows_what_the_page_last_found() {
         ..Sources::default()
     };
     let v = updates_view("3.5.0", Some(&read));
-    assert_eq!(v.text.big, "2 waiting");
+    // The same count the Updates page heads with: one game and two packages.
+    assert_eq!(v.text.big, "3 waiting");
     assert_eq!(v.text.caption, "Hades II · 2 system packages");
     assert_eq!(v.text.detail.as_deref(), Some("GPU driver 560.35"));
+    assert_eq!(
+        grokhub_core::home::updates::page(&read).headline,
+        v.text.big
+    );
+
+    let apps_only = Sources {
+        version: "3.5.0".into(),
+        apps: Some(Found::items(vec![UpdateItem::named("7-Zip")])),
+        ..Sources::default()
+    };
+    let v = updates_view("3.5.0", Some(&apps_only));
+    assert_eq!(v.text.big, "1 waiting");
+    assert_eq!(v.text.caption, "App, Windows or driver updates are waiting");
 }
 
 #[test]
@@ -507,4 +526,191 @@ fn the_local_ai_tile_says_off_when_the_switch_is_off() {
             "with nothing installed the tile offers Set up either way"
         );
     }
+}
+
+#[test]
+fn cold_start_layout_page_is_fast_warming_and_spawns_zero_probes() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_snapshots_for_test();
+    grokhub_agent::device::reset_probe_spawn_count();
+
+    let d = std::env::temp_dir().join(format!("shell-cold-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let settings = crate::settings::ShellSettings::default();
+    let src = crate::home::Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: grokhub_core::LocalClock {
+            now_ms: NOW,
+            weekday: 1,
+            hour: 9,
+            minute: 0,
+        },
+        viewer: Viewer::Desktop,
+        conversation_id: None,
+    };
+
+    let t0 = std::time::Instant::now();
+    let page = crate::home::layout_page(&src);
+    let elapsed = t0.elapsed();
+
+    let modules: Vec<&str> = page.slots.iter().map(|s| s.module.as_str()).collect();
+    assert_eq!(modules, vec!["objectives", "pc_loadout", "up_next"]);
+    let pc = &page.slots[1];
+    match &pc.tile {
+        crate::home::Tile::View { view } => {
+            assert_eq!(view.state, TileState::Warming);
+            assert_eq!(serde_json::to_value(view.state).unwrap(), "warming");
+        }
+        other => panic!("expected view tile for pc_loadout, got {other:?}"),
+    }
+    assert_eq!(
+        grokhub_agent::device::probe_spawn_count(),
+        0,
+        "cold-start layout_page must start 0 child processes"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "cold-start layout_page took {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn blocked_warmer_probe_never_stalls_slot_reads_and_is_single_flight() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_snapshots_for_test();
+    let d = std::env::temp_dir().join(format!("shell-blocked-warm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let settings = crate::settings::ShellSettings::default();
+    let src = crate::home::Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: grokhub_core::LocalClock {
+            now_ms: NOW,
+            weekday: 1,
+            hour: 9,
+            minute: 0,
+        },
+        viewer: Viewer::Desktop,
+        conversation_id: None,
+    };
+
+    let seed = local_ai::Machine {
+        ram_mb: Some(32_768),
+        free_disk_mb: Some(128_000),
+        ..empty_machine_for_test()
+    };
+    warm_for_test(seed, PcExtras::default());
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runs_bg = std::sync::Arc::clone(&runs);
+
+    let worker = std::thread::spawn(move || {
+        warm_machine_single_flight_with(|| {
+            runs_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            local_ai::Machine {
+                ram_mb: Some(65_536),
+                free_disk_mb: Some(256_000),
+                ..empty_machine_for_test()
+            }
+        });
+    });
+
+    started_rx.recv().unwrap();
+
+    // Another refresh attempt while one is already in-flight must be skipped.
+    let ran_second = warm_machine_single_flight_with(|| {
+        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        empty_machine_for_test()
+    });
+    assert!(!ran_second);
+
+    for i in 0..5 {
+        let t0 = std::time::Instant::now();
+        let tile = crate::home::slot_tile("pc_loadout", &src);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "call {i} took {elapsed:?}, expected < 50ms"
+        );
+        match tile {
+            crate::home::Tile::View { view } => {
+                assert_eq!(view.state, TileState::Ready);
+                assert!(view.text.caption.contains("32 GB RAM"), "{:?}", view.text);
+            }
+            other => panic!("expected view tile, got {other:?}"),
+        }
+    }
+
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn home_reads_never_hit_network_with_closed_loopback_env() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_snapshots_for_test();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let prev = std::env::var_os(crate::pulse_feed::NET_ENV);
+    unsafe {
+        std::env::set_var(
+            crate::pulse_feed::NET_ENV,
+            format!("http://127.0.0.1:{closed_port}"),
+        );
+    }
+
+    let d = std::env::temp_dir().join(format!("shell-nonet-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let settings = crate::settings::ShellSettings::default();
+    let src = crate::home::Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: grokhub_core::LocalClock {
+            now_ms: NOW,
+            weekday: 1,
+            hour: 9,
+            minute: 0,
+        },
+        viewer: Viewer::Desktop,
+        conversation_id: None,
+    };
+
+    let t0 = std::time::Instant::now();
+    let page = crate::home::layout_page(&src);
+    assert_eq!(page.slots.len(), 3);
+    for m in grokhub_core::home::REGISTRY {
+        let _ = crate::home::slot_tile(m.id, &src);
+    }
+    let elapsed = t0.elapsed();
+
+    match prev {
+        Some(v) => unsafe { std::env::set_var(crate::pulse_feed::NET_ENV, v) },
+        None => unsafe { std::env::remove_var(crate::pulse_feed::NET_ENV) },
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "layout + all slot reads took {elapsed:?}"
+    );
 }

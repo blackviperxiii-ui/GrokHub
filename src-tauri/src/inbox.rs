@@ -22,7 +22,8 @@ use crate::agent::UiEvent;
 pub struct Decision {
     /// The ask's id: a tool call id, an elicit id, or a park id.
     pub id: String,
-    /// "permission", "elicit" or "park".
+    /// "permission", "elicit", "park", or "unsent" (a held send the app
+    /// closed on: it never left).
     pub kind: String,
     /// The chat the ask belongs to. Empty for a harness park, which belongs
     /// to a desktop session rather than a chat.
@@ -65,9 +66,7 @@ fn ask_words(ui: &UiEvent) -> Option<(String, bool)> {
         UiEvent::Elicit {
             server, message, ..
         } => Some((
-            if server == "Plan" {
-                "A plan is ready for your OK".to_string()
-            } else if server == "Question" {
+            if server == "Question" {
                 message
                     .lines()
                     .find(|line| !line.trim().is_empty())
@@ -223,6 +222,17 @@ fn build(
     }
     rows.extend(permissions);
     rows.extend(elicits);
+    rows.extend(
+        grokhub_agent::harness::send_hold::unsent(config_dir)
+            .into_iter()
+            .map(|held| Decision {
+                id: held.id,
+                kind: "unsent".to_string(),
+                chat_id: held.chat,
+                what: clip(&format!("Not sent: {}", held.label)),
+                hard: false,
+            }),
+    );
     rows
 }
 

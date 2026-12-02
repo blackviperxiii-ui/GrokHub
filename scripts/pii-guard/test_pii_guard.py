@@ -105,6 +105,17 @@ class PiiGuard(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("message: blocked personal word", out)
 
+    def test_a_task_board_link_in_the_pr_body_or_a_message_fails(self):
+        page = "https://www.notion.so/team/Card-0123456789abcdef"
+        rc, out = self.guard(env={"PR_BODY": f"## Why\n\nCard: {page}\n"})
+        self.assertEqual(rc, 1)
+        self.assertIn("PR body:3: private task-board link", out)
+        self.assertEqual(self.guard(env={"PR_BODY": "Talks to https://mcp.notion.com/mcp"})[0], 0)
+        self.commit(f"Fix login\n\nFrom https://notion.com/p/0123abcd")
+        rc, out = self.guard("HEAD~1")
+        self.assertEqual(rc, 1)
+        self.assertIn("message: private task-board link", out)
+
     def test_a_base_git_cannot_read_fails_closed(self):
         rc, out = self.guard("origin/no-such-branch")
         self.assertEqual(rc, 2)

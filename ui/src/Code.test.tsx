@@ -58,7 +58,6 @@ vi.mock("./Chat", async () => {
   let made = 0;
   interface StubProps {
     embedded?: boolean;
-    lead?: boolean;
     active?: boolean;
     prefill?: { text: string; conversationId?: string; send?: boolean };
     open?: { id: string };
@@ -67,13 +66,13 @@ vi.mock("./Chat", async () => {
     onRan?: () => void;
     deleted?: { n: number };
   }
-  function Chat({ embedded, lead, active, prefill, open, onConversation, onBusy, onRan, deleted }: StubProps) {
+  function Chat({ embedded, active, prefill, open, onConversation, onBusy, onRan, deleted }: StubProps) {
     const [busy, setBusy] = useState(false);
     const id = open?.id ?? prefill?.conversationId ?? "shell-first";
     useEffect(() => onConversation?.(id), [id, onConversation]);
     useEffect(() => onBusy?.(busy), [busy, onBusy]);
     return (
-      <div data-testid="agent-chat" data-embedded={String(embedded)} data-lead={String(lead)} data-active={String(active)}>
+      <div data-testid="agent-chat" data-embedded={String(embedded)} data-active={String(active)}>
         <span>session {id}</span>
         <span>{prefill?.send ? `sent [${prefill.text}]` : `box [${prefill?.text ?? ""}]`}</span>
         <span>deleted {deleted?.n ?? 0}</span>
@@ -289,6 +288,7 @@ describe("Code tab", () => {
       assigneeKind: "select",
       providers: ["notion"],
       activities: [],
+      cards: [],
     });
     api.boardWatchSave.mockReset();
     api.boardWatchBoards.mockReset();
@@ -1102,7 +1102,7 @@ describe("Code tab", () => {
     expect(await screen.findByText("Works in demo")).toBeInTheDocument();
   });
 
-  it("tells the agent window whether its session has a lead, after the session has its folder", async () => {
+  it("tells the Tasks panel whether its session has a lead, after the session has its folder", async () => {
     api.codeRepo.mockResolvedValue(repo());
     api.codeSessionLead.mockImplementation((id) => Promise.resolve(id === "shell-first"));
     render(<Tab shown />);
@@ -1110,8 +1110,8 @@ describe("Code tab", () => {
     const tasks = screen.getByTestId("agent-tasks");
     // Until the answer is in, the Tasks panel keeps its timed read.
     expect(tasks).toHaveAttribute("data-live", "false");
-    await waitFor(() => expect(chat).toHaveAttribute("data-lead", "true"));
-    expect(tasks).toHaveAttribute("data-live", "true");
+    await waitFor(() => expect(tasks).toHaveAttribute("data-live", "true"));
+    expect(chat).not.toHaveAttribute("data-lead");
     expect(api.codeSessionLead).toHaveBeenLastCalledWith("shell-first");
     expect(api.codeSessionBind.mock.invocationCallOrder[0]).toBeLessThan(
       api.codeSessionLead.mock.invocationCallOrder[0],
@@ -1120,8 +1120,7 @@ describe("Code tab", () => {
     await userEvent.click(barButton("stub open session"));
     await waitFor(() => expect(chat).toHaveTextContent("session chat-7"));
     await waitFor(() => expect(api.codeSessionLead).toHaveBeenLastCalledWith("chat-7"));
-    expect(chat).toHaveAttribute("data-lead", "false");
-    expect(tasks).toHaveAttribute("data-live", "false");
+    await waitFor(() => expect(tasks).toHaveAttribute("data-live", "false"));
   });
 
   it("the Tasks panel's ask is sent in the lead's own session, and a session with no lead has none", async () => {
@@ -1407,5 +1406,35 @@ describe("Code tab", () => {
     await settle();
     expect(screen.queryByText(CODE_REVIEW_FALLBACK)).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Code review" })).not.toBeInTheDocument();
+  });
+
+  it("navigates side tabs with ArrowRight, ArrowLeft, End, and Home", async () => {
+    localStorage.removeItem(CODE_SIDE_TAB_KEY);
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    render(<Code shown onOpenSettings={() => {}} />);
+    const projectsTab = screen.getByRole("tab", { name: "Projects" });
+    projectsTab.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Editor" })).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Editor" }));
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(screen.getByRole("tab", { name: "Helpers" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.keyboard("{Home}");
+    expect(projectsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("keeps only one primary CTA in Tests while confirming", async () => {
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", needsConfirm: true, remembered: null });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await openSideTab("Tests");
+    const runBtn = await screen.findByRole("button", { name: "Run tests" });
+    expect(runBtn).toHaveClass("cta");
+    await userEvent.click(runBtn);
+    const confirm = await screen.findByRole("group", { name: CODE_CONFIRM });
+    expect(runBtn).not.toHaveClass("cta");
+    expect(within(confirm).getByRole("button", { name: "Run tests" })).toHaveClass("cta");
   });
 });

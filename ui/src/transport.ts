@@ -7,9 +7,11 @@
 // The pairing code is a secret. It lives in this module's memory only, never
 // in localStorage, sessionStorage, IndexedDB or a cookie, so a reload asks for
 // it again.
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PRODUCT_NAME } from "./brand";
+
+export { convertFileSrc, type UnlistenFn };
 
 export const REMOTE_PREFIX = "/remote/v1";
 export const REMOTE_KIND = "grokhub-remote";
@@ -153,6 +155,8 @@ async function readFrames(body: ReadableStream<Uint8Array>, now: Link) {
     }
   } catch {
     // Aborted or dropped.
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -169,11 +173,12 @@ function saw(now: Link, frame: string) {
  * False means the wait ran out while still paired: the events never came.
  */
 function caughtUp(now: Link, seq: number): Promise<boolean> {
-  if (now.seen >= seq) return Promise.resolve(true);
+  if (now.seen >= seq || now.stream.signal.aborted) return Promise.resolve(true);
   return new Promise((done) => {
     const finish = () => {
       clearTimeout(timer);
       now.waiting.delete(check);
+      now.stream.signal.removeEventListener("abort", finish);
       done(now.seen >= seq || now.stream.signal.aborted);
     };
     const check = () => {
@@ -181,6 +186,7 @@ function caughtUp(now: Link, seq: number): Promise<boolean> {
     };
     const timer = setTimeout(finish, CATCH_UP_MS);
     now.waiting.add(check);
+    now.stream.signal.addEventListener("abort", finish, { once: true });
   });
 }
 
@@ -252,4 +258,10 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): Prom
   return Promise.resolve(() => {
     set.delete(fn);
   });
+}
+
+/** Lazy Tauri webview handle for desktop-only drag/drop events inside the shell. */
+export async function currentWebview() {
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview();
 }

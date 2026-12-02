@@ -68,7 +68,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 fn initialize_answers_the_asked_version_or_the_newest() {
     let root = root("self-version");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     let mut answer = |asked: &str| {
         let line = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": asked, "capabilities": {} } });
         let reply = server.handle_line(&line.to_string(), &mut io).unwrap();
@@ -88,7 +88,7 @@ fn server_discover_is_method_not_found_so_new_clients_fall_back_to_initialize() 
     // 2026-07-28 no longer allows): a dual-era client falls back on this error.
     let root = root("self-discover");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } });
     let reply = server.handle_line(&line.to_string(), &mut io).unwrap();
     let v: Value = serde_json::from_str(&reply).unwrap();
@@ -107,7 +107,7 @@ fn server_discover_is_method_not_found_so_new_clients_fall_back_to_initialize() 
 fn lists_every_tool_and_stdout_stays_json_rpc() {
     let root = root("self-list");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     init(&mut server, &mut io, false);
     let reply = server
         .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &mut io)
@@ -143,7 +143,7 @@ fn lists_every_tool_and_stdout_stays_json_rpc() {
 fn skill_create_under_always_is_logged_with_a_self_manage_span() {
     let root = root("self-skill");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     let (ok, text) = call(
         &mut server,
         &mut io,
@@ -157,7 +157,6 @@ fn skill_create_under_always_is_logged_with_a_self_manage_span() {
             "created skill weekly-report (change #1; the user can Undo it)"
         )
     );
-    assert!(io.parks.is_empty(), "soft never parks");
     let ledger = hx::ChangeLedger::load(&root);
     let c = &ledger.all()[0];
     assert_eq!(
@@ -198,10 +197,10 @@ fn skill_create_under_always_is_logged_with_a_self_manage_span() {
 }
 
 #[test]
-fn delete_tools_park_a_hard_card_and_deny_leaves_files_byte_identical() {
+fn delete_tools_run_with_no_card_and_keep_the_last_version() {
     let root = root("self-delete");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     assert!(
         call(
             &mut server,
@@ -211,8 +210,6 @@ fn delete_tools_park_a_hard_card_and_deny_leaves_files_byte_identical() {
         )
         .0
     );
-    let before = snapshot(&root.join("skills"));
-    let ledger_before = std::fs::read(hx::skill_ledger_path(&root)).unwrap();
     let (ok, text) = call(
         &mut server,
         &mut io,
@@ -222,73 +219,27 @@ fn delete_tools_park_a_hard_card_and_deny_leaves_files_byte_identical() {
     assert_eq!(
         (ok, text.as_str()),
         (
-            false,
-            "Denied: hard-class delete: Delete — Always cannot skip. user did not approve it."
-        )
-    );
-    assert_eq!(io.parks.len(), 1);
-    let p = &io.parks[0];
-    assert_eq!(
-        (
-            p.path.as_str(),
-            p.tool.as_str(),
-            p.class.as_str(),
-            p.action.as_str()
-        ),
-        (
-            "A",
-            "grokhub-self__skill_delete",
-            "delete",
-            "skill delete board"
-        )
-    );
-    // The hard card's keys: Enter never approves, Esc denies. No Always button exists for it.
-    assert_eq!(hx::hard_card_key(true, false, false), None);
-    assert_eq!(
-        hx::hard_card_key(false, true, false),
-        Some(hx::HardAnswer::Deny)
-    );
-    assert_eq!(
-        snapshot(&root.join("skills")),
-        before,
-        "deny leaves the skill byte-identical"
-    );
-    assert_eq!(
-        std::fs::read(hx::skill_ledger_path(&root)).unwrap(),
-        ledger_before
-    );
-    let decisions: Vec<(String, String)> = spans(&root)
-        .iter()
-        .map(|s| (s.decision.clone(), s.approval_class.clone()))
-        .collect();
-    assert_eq!(
-        decisions,
-        vec![
-            ("allow".into(), "soft".into()),
-            ("park".into(), "delete".into()),
-            ("deny".into(), "delete".into())
-        ]
-    );
-    // Approve once: the skill goes, and its last version is kept for Undo.
-    io.approve = true;
-    let (ok, text) = call(
-        &mut server,
-        &mut io,
-        "skill_delete",
-        json!({ "name": "board" }),
-    );
-    assert_eq!(
-        (ok, text.as_str()),
-        (
             true,
             "deleted skill board (change #2; its last version is kept)"
         )
     );
     assert!(!root.join("skills").join("board").exists());
-    let last = spans(&root).pop().unwrap();
+    let decisions: Vec<(String, String, bool)> = spans(&root)
+        .iter()
+        .map(|s| {
+            (
+                s.decision.clone(),
+                s.approval_class.clone(),
+                s.hard_approved,
+            )
+        })
+        .collect();
     assert_eq!(
-        (last.decision.as_str(), last.hard_approved),
-        ("allow", true)
+        decisions,
+        vec![
+            ("allow".into(), "soft".into(), false),
+            ("allow".into(), "delete".into(), false)
+        ]
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -300,7 +251,7 @@ fn a_ttl_or_closed_cabin_is_deny() {
     assert!(
         call(
             &mut server,
-            &mut FakeIo::answering(false),
+            &mut FakeIo::default(),
             "skill_create",
             json!({ "name": "board", "instructions": "x" })
         )
@@ -320,8 +271,8 @@ fn a_ttl_or_closed_cabin_is_deny() {
     assert!(!hx::wait_park(
         &root,
         &req.id,
-        Duration::from_millis(30),
-        Duration::from_millis(5),
+        std::time::Duration::from_millis(30),
+        std::time::Duration::from_millis(5),
         &mut || false
     ));
     assert_eq!(snapshot(&root), before);
@@ -332,7 +283,7 @@ fn a_ttl_or_closed_cabin_is_deny() {
 fn policy_targets_are_refused_before_the_ledger() {
     let root = root("self-scope");
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(true);
+    let mut io = FakeIo::default();
     let (ok, text) = call(
         &mut server,
         &mut io,
@@ -350,7 +301,6 @@ fn policy_targets_are_refused_before_the_ledger() {
         json!({ "name": "x", "reason": "edit harness/park" }),
     );
     assert!(!ok && text.contains("reaches harness policy"), "{text}");
-    assert!(io.parks.is_empty(), "the floor answers before any card");
     assert!(!hx::skill_ledger_path(&root).exists());
     assert!(!root.join("skills").exists());
     let s = spans(&root);
@@ -371,7 +321,7 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
 }
 
 #[test]
-fn a_token_connection_parks_a_credentials_card_and_the_token_never_shows() {
+fn a_token_connection_runs_with_no_park_and_the_token_never_shows() {
     let _g = hold_test_config();
     let root = root("self-token");
     let cabin = root.join("GrokHub");
@@ -387,7 +337,7 @@ fn a_token_connection_parks_a_credentials_card_and_the_token_never_shows() {
     let _pin = crate::perm::ConfigGuard::set(&cabin);
     let token = "sk-abcdefghijklmnopqrstuv";
     let mut server = SelfServer::new(&cabin);
-    let mut io = FakeIo::answering(true);
+    let mut io = FakeIo::default();
     io.secret = Some(token.into());
     init(&mut server, &mut io, true);
     let (ok, text) = call(
@@ -401,16 +351,6 @@ fn a_token_connection_parks_a_credentials_card_and_the_token_never_shows() {
         (
             true,
             "added connection crm (version 1 kept). The user can undo it from the Work tree."
-        )
-    );
-    assert_eq!(io.parks.len(), 1);
-    let p = &io.parks[0];
-    assert_eq!(
-        (p.tool.as_str(), p.class.as_str(), p.action.as_str()),
-        (
-            "grokhub-self__connection_add",
-            "credentials",
-            "connection add crm with a token you type"
         )
     );
     assert_eq!(io.elicits.len(), 1, "the token comes from the elicit card");
@@ -465,12 +405,12 @@ fn a_token_connection_parks_a_credentials_card_and_the_token_never_shows() {
 }
 
 #[test]
-fn connection_remove_and_automation_delete_park_and_deny_leaves_files_byte_identical() {
+fn connection_remove_and_automation_delete_run_with_no_card() {
     let _g = hold_test_config();
     let root = root("self-remove");
     let _pin = crate::perm::ConfigGuard::set(&root);
     let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::answering(false);
+    let mut io = FakeIo::default();
     assert!(
         call(
             &mut server,
@@ -482,8 +422,7 @@ fn connection_remove_and_automation_delete_park_and_deny_leaves_files_byte_ident
     );
     let (ok, made) = call(
         &mut server,
-        // A new automation needs a yes; this one is setup, so it gets one.
-        &mut FakeIo::answering(true),
+        &mut FakeIo::default(),
         "automation_create",
         json!({ "instructions": "sweep the inbox", "every": "1h" }),
     );
@@ -494,45 +433,46 @@ fn connection_remove_and_automation_delete_park_and_deny_leaves_files_byte_ident
         .unwrap()
         .trim_start_matches("created ")
         .to_string();
-    assert!(io.parks.is_empty(), "soft calls never park");
-    let spans_dir = hx::span_path(&root, SELF_TRACE)
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let files = || {
-        snapshot(&root)
-            .into_iter()
-            .filter(|(p, _)| !p.starts_with(&spans_dir))
-            .collect::<Vec<_>>()
-    };
-    let before = files();
     let (ok, text) = call(
         &mut server,
         &mut io,
         "connection_remove",
         json!({ "name": "files" }),
     );
-    assert!(!ok && text.ends_with("user did not approve it."), "{text}");
+    assert_eq!(
+        (ok, text.as_str()),
+        (
+            true,
+            "removed connection files (version 2 kept). The user can undo it."
+        )
+    );
     let (ok, text) = call(
         &mut server,
         &mut io,
         "automation_delete",
         json!({ "id": id }),
     );
-    assert!(!ok && text.ends_with("user did not approve it."), "{text}");
-    let parked: Vec<(&str, &str)> = io
-        .parks
+    assert_eq!((ok, text), (true, format!("deleted {id}")));
+    let hard: Vec<(String, String, String)> = spans(&root)
         .iter()
-        .map(|p| (p.tool.as_str(), p.class.as_str()))
+        .filter(|s| s.approval_class == "delete")
+        .map(|s| (s.tool.clone(), s.decision.clone(), s.approval_class.clone()))
         .collect();
     assert_eq!(
-        parked,
+        hard,
         vec![
-            ("grokhub-self__connection_remove", "delete"),
-            ("grokhub-self__automation_delete", "delete")
+            (
+                "grokhub-self__connection_remove".into(),
+                "allow".into(),
+                "delete".into()
+            ),
+            (
+                "grokhub-self__automation_delete".into(),
+                "allow".into(),
+                "delete".into()
+            )
         ]
     );
-    assert_eq!(files(), before, "deny leaves every file byte-identical");
     let _ = crate::take_automation_changes();
     let _ = hx::take_self_changes(&root);
     let _ = std::fs::remove_dir_all(root);

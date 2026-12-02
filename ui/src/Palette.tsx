@@ -411,7 +411,11 @@ export function Palette({
             </li>
           ))}
         </ul>
-        {none && <p className="palette-none">No page matches “{query.trim()}”.</p>}
+        {none && (
+          <p className="palette-none">
+            No page matches “{query.trim()}”. Try a page name, a setting, or a /command.
+          </p>
+        )}
         <button type="button" className="quiet" onClick={onClose}>
           Close
         </button>

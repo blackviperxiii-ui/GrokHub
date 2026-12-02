@@ -55,6 +55,7 @@ const WRAPPED: &[(&str, usize, &str)] = &[
     ("grokhub-core/src/game_watch_league.rs", 1, "RiotLoopback: League's live client API on 127.0.0.1 only (loopback_self_signed: loopback-only resolver, https only, no redirects); no egress line (on-device)"),
     ("grokhub-agent/src/board_github.rs", 1, "Code-tab GitHub board watcher: guard_quiet (the saved token, no chat data) before http::agent; api.github.com only, public_only, no redirects"),
     ("grokhub-agent/src/client.rs", 1, "XaiClient::post_guarded (turns, /v1/responses/compact, Batch API submits): XAI_MODEL_ENDPOINTS or batch_url + guard_egress (chat, personal) to api.x.ai; get_guarded (Batch API status and results): batch_url + guard_egress (no user data), same agent"),
+    ("grokhub-agent/src/providers/grok_cli_proxy.rs", 1, "GrokCliProxyClient::try_stream (unofficial SuperGrok CLI proxy): offline::check_url + guard_egress (chat, personal) before http::agent; loopback override is test-only"),
     ("grokhub-agent/src/ws_mode.rs", 1, "WsPool::turn's socket (WebSocket mode): only XaiClient::over_socket calls it, after guard_egress (chat, personal) for the same endpoint; api.x.ai, or a loopback ws URL in tests"),
     ("grokhub-agent/src/mcp/http.rs", 1, "connect / ping: guard_quiet (no user data); call: guard_or_park"),
     ("grokhub-agent/src/route/providers.rs", 1, "ProviderSource::fetch / call_model: guard_provider / provider_or_park (your grant, else a hard send card)"),

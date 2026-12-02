@@ -1,2 +1,0 @@
-- Added `text` edit-format fallback (`SEARCH/REPLACE` and whole-file blocks) routing through existing `search_replace`/`write` checkpoints and verification with strict exact-match validation.
-- Added per-model native tool allowlisting in `model_registry::profile` so allowlisted/capable models stay `native` while unlisted local models default to `text` instead of being excluded from tool-requiring coding turns.

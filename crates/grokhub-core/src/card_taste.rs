@@ -32,6 +32,10 @@ pub const AVOID_AT: f64 = -0.2;
 pub const LIKE_AT: f64 = 0.2;
 /// A card scoring at or below this is held off the page.
 pub const HIDE_AT: f64 = -1.5;
+/// Half-life for decaying old reaction events in `card-taste.json` (30 days).
+pub const DECAY_HALF_LIFE_MS: u64 = 30 * 86_400_000;
+/// Minimum weight retained by very old events so persistent signals don't vanish.
+const DECAY_FLOOR: f64 = 0.15;
 /// How far a point of score moves a card on the page, in ms (6 hours).
 pub const RANK_MS_PER_POINT: f64 = 6.0 * 3_600_000.0;
 /// The most a score moves a card, in points.
@@ -149,6 +153,31 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+fn recency_decay(at_ms: u64, now_ms: u64) -> f64 {
+    if now_ms == 0 || at_ms == 0 || at_ms >= now_ms {
+        return 1.0;
+    }
+    let age = (now_ms - at_ms) as f64;
+    (0.5_f64)
+        .powf(age / DECAY_HALF_LIFE_MS as f64)
+        .max(DECAY_FLOOR)
+}
+
+fn preferences_from_weights(weights: &BTreeMap<String, f64>) -> Preferences {
+    let mut liked = Vec::new();
+    let mut avoided = Vec::new();
+    for (t, v) in weights {
+        if *v >= LIKE_AT {
+            liked.push((t.clone(), *v));
+        } else if *v <= AVOID_AT {
+            avoided.push((t.clone(), *v));
+        }
+    }
+    liked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    avoided.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    Preferences { liked, avoided }
+}
+
 impl Taste {
     /// Note a reaction. Dismiss never calls this.
     pub fn record(&mut self, card_id: &str, traits: Vec<String>, reaction: Reaction, now_ms: u64) {
@@ -186,8 +215,9 @@ impl Taste {
         }
     }
 
-    /// Every trait's weight, refit from all reactions. Deterministic.
-    pub fn weights(&self) -> BTreeMap<String, f64> {
+    /// Every trait's weight, refit from all reactions decayed toward `now_ms`.
+    /// Deterministic.
+    pub fn weights_at(&self, now_ms: u64) -> BTreeMap<String, f64> {
         let mut w: BTreeMap<String, f64> = BTreeMap::new();
         for e in &self.events {
             for t in &e.traits {
@@ -200,7 +230,8 @@ impl Taste {
         for _ in 0..STEPS {
             let mut grad: BTreeMap<String, f64> = w.keys().map(|k| (k.clone(), 0.0)).collect();
             for e in &self.events {
-                let (y, weight) = e.reaction.lean();
+                let (y, base_weight) = e.reaction.lean();
+                let weight = base_weight * recency_decay(e.at_ms, now_ms);
                 let margin: f64 = e.traits.iter().map(|t| w[t]).sum();
                 // d/dw of weight·log(1 + exp(-y·margin)).
                 let g = -y * weight * sigmoid(-y * margin);
@@ -217,21 +248,21 @@ impl Taste {
         w
     }
 
+    /// Every trait's weight, refit relative to the latest event timestamp.
+    pub fn weights(&self) -> BTreeMap<String, f64> {
+        let latest = self.events.iter().map(|e| e.at_ms).max().unwrap_or(0);
+        self.weights_at(latest)
+    }
+
+    /// The fit as liked and avoided traits, decayed relative to `now_ms`.
+    pub fn preferences_at(&self, now_ms: u64) -> Preferences {
+        preferences_from_weights(&self.weights_at(now_ms))
+    }
+
     /// The fit as liked and avoided traits. Card plumbing (kind, source,
     /// category) stays in the score but only tagged traits are listed.
     pub fn preferences(&self) -> Preferences {
-        let mut liked = Vec::new();
-        let mut avoided = Vec::new();
-        for (t, v) in self.weights() {
-            if v >= LIKE_AT {
-                liked.push((t, v));
-            } else if v <= AVOID_AT {
-                avoided.push((t, v));
-            }
-        }
-        liked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        avoided.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        Preferences { liked, avoided }
+        preferences_from_weights(&self.weights())
     }
 
     /// A card's score from fitted `weights`: the sum over its traits.
@@ -299,6 +330,275 @@ pub fn rank_live(cards: Vec<UpdateCard>, now_ms: u64) -> Vec<UpdateCard> {
     }
     crate::learn::hub::read(|e| rank_from_beliefs(cards.clone(), e.beliefs(), now_ms))
         .unwrap_or(cards)
+}
+
+/// Unified taste and signal snapshot across `interests.json`, `card-taste.json`,
+/// `pulse-sources.json`, and `reactions.json` so query planning and live feed
+/// ranking pull from one coherent signal path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PulseSignals {
+    pub taste_weights: BTreeMap<String, f64>,
+    pub preferences: Preferences,
+    pub interest_weights: Vec<(String, f64)>,
+    pub muted_topics: Vec<String>,
+    pub source_bias: BTreeMap<String, i32>,
+    pub quiet_categories: Vec<String>,
+}
+
+fn trait_topic_value(trait_key: &str) -> Option<&str> {
+    trait_key
+        .strip_prefix("topic:")
+        .or_else(|| trait_key.strip_prefix("subject:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+impl PulseSignals {
+    /// Build a unified signal snapshot from already-loaded stores.
+    pub fn from_stores(
+        profile: &crate::interests::InterestProfile,
+        taste: &Taste,
+        source_bias: &BTreeMap<String, i32>,
+        reactions: &crate::reactions::Reactions,
+        now_ms: u64,
+    ) -> Self {
+        let taste_weights = taste.weights_at(now_ms);
+        let preferences = preferences_from_weights(&taste_weights);
+        let mut interest_weights = Vec::new();
+        let mut muted_topics = Vec::new();
+        for t in &profile.topics {
+            if t.muted {
+                let lower = t.topic.trim().to_lowercase();
+                if !lower.is_empty() && !muted_topics.contains(&lower) {
+                    muted_topics.push(lower);
+                }
+                continue;
+            }
+            let norm = ((f64::from(t.weight) - 50.0) / 50.0).clamp(-0.6, 1.0)
+                + if t.pinned { 0.4 } else { 0.0 };
+            if norm.abs() > 0.05 {
+                interest_weights.push((t.topic.clone(), norm));
+            }
+        }
+        let mut norm_bias = BTreeMap::new();
+        for (k, v) in source_bias {
+            let key = k.trim().to_lowercase();
+            if !key.is_empty() && *v != 0 {
+                norm_bias.insert(key, *v);
+            }
+        }
+        let quiet_categories = reactions
+            .categories
+            .iter()
+            .filter(|(_, score)| score.quiet)
+            .map(|(cat, _)| cat.trim().to_lowercase())
+            .filter(|cat| !cat.is_empty())
+            .collect();
+        Self {
+            taste_weights,
+            preferences,
+            interest_weights,
+            muted_topics,
+            source_bias: norm_bias,
+            quiet_categories,
+        }
+    }
+
+    /// Load all signal stores from `config_dir` (missing or legacy files default
+    /// cleanly) into one [`PulseSignals`] snapshot.
+    pub fn load(config_dir: &Path, now_ms: u64) -> Self {
+        let profile = crate::interests::load(&config_dir.join(crate::interests::FILE_NAME));
+        let taste = load(config_dir);
+        let cache =
+            crate::pulse_sources::load_cache(&config_dir.join(crate::pulse_sources::CACHE_FILE));
+        let reactions = crate::reactions::load(&config_dir.join(crate::reactions::FILE_NAME));
+        Self::from_stores(&profile, &taste, &cache.source_bias, &reactions, now_ms)
+    }
+
+    /// Merge `base_topics` (from `interests.json`) with liked/avoided topic and
+    /// subject traits from `card-taste.json` while excluding muted topics.
+    pub fn search_topics(&self, base_topics: &[String]) -> Vec<String> {
+        let mut avoided: Vec<String> = self.muted_topics.clone();
+        for (t, _) in &self.preferences.avoided {
+            if let Some(val) = trait_topic_value(t) {
+                let lower = val.to_lowercase();
+                if !avoided.contains(&lower) {
+                    avoided.push(lower);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let push_unique = |raw: &str, out: &mut Vec<String>, seen: &mut Vec<String>| {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_lowercase();
+            if trimmed.is_empty()
+                || avoided.iter().any(|a| a == &lower)
+                || seen.iter().any(|s| s == &lower)
+            {
+                return;
+            }
+            seen.push(lower);
+            out.push(trimmed.to_string());
+        };
+        for topic in base_topics {
+            push_unique(topic, &mut out, &mut seen);
+        }
+        for (t, _) in &self.preferences.liked {
+            if let Some(val) = trait_topic_value(t) {
+                let cleaned = crate::interests::clean_topic(val);
+                if crate::interests::topic_searchable(&cleaned) {
+                    push_unique(&cleaned, &mut out, &mut seen);
+                }
+            }
+        }
+        if out.is_empty() && !base_topics.is_empty() {
+            return base_topics.to_vec();
+        }
+        out
+    }
+
+    /// Writer "More of / Less of" summary derived from the same decayed taste fit.
+    pub fn writer_line(&self) -> String {
+        writer_line(&self.preferences)
+    }
+}
+
+fn card_haystack(card: &UpdateCard) -> String {
+    let mut parts = Vec::with_capacity(6);
+    parts.push(card.title.as_str());
+    if let Some(body) = card.body.as_deref() {
+        parts.push(body);
+    }
+    if let Some(because) = card.pulse.because.as_deref() {
+        parts.push(because);
+    }
+    if let Some(details) = card.details.as_deref() {
+        parts.push(details);
+    }
+    let mut out = parts.join(" ");
+    for t in &card.pulse.traits {
+        if let Some(val) = trait_topic_value(t) {
+            out.push(' ');
+            out.push_str(val);
+        }
+    }
+    out
+}
+
+/// Score a card using `learn::hub` trait beliefs (if present and non-zero) with
+/// fallback to decayed `card-taste.json` weights, plus `interests.json` weights
+/// and mutes, `pulse-sources.json` `source_bias`, and quieted reaction categories.
+pub fn score_with_signals(
+    card: &UpdateCard,
+    beliefs: Option<&crate::learn::Beliefs>,
+    signals: &PulseSignals,
+    now_ms: u64,
+) -> f64 {
+    let traits = card_traits(card);
+    let mut score = 0.0;
+    for t in &traits {
+        let belief = beliefs
+            .and_then(|b| {
+                crate::learn::sources::trait_id(t).and_then(|id| {
+                    crate::learn::Subject::new("trait", &id)
+                        .and_then(|s| b.get(&s))
+                        .map(|bl| belief_weight(bl, now_ms))
+                })
+            })
+            .unwrap_or(0.0);
+        if belief != 0.0 {
+            score += belief;
+        } else if let Some(w) = signals.taste_weights.get(t) {
+            score += *w;
+        }
+    }
+
+    if !signals.muted_topics.is_empty() || !signals.interest_weights.is_empty() {
+        let haystack = card_haystack(card);
+        if signals
+            .muted_topics
+            .iter()
+            .any(|m| crate::interests::names_topic(&haystack, m))
+        {
+            score += HIDE_AT - 0.1;
+        } else {
+            let mut topic_boost = 0.0;
+            for (topic, weight) in &signals.interest_weights {
+                if crate::interests::names_topic(&haystack, topic) {
+                    topic_boost += *weight;
+                }
+            }
+            score += topic_boost.clamp(-0.8, 1.2);
+        }
+    }
+
+    if !signals.source_bias.is_empty() {
+        let source_key = card
+            .pulse
+            .source_name
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(bias) = source_key.and_then(|k| signals.source_bias.get(&k).copied()) {
+            score += (f64::from(bias) * 0.2).clamp(-0.8, 0.8);
+        }
+    }
+
+    if !signals.quiet_categories.is_empty()
+        && crate::reactions::card_category_tag(card).is_some_and(|(cat, _)| {
+            signals
+                .quiet_categories
+                .contains(&cat.trim().to_lowercase())
+        })
+    {
+        score -= 0.6;
+    }
+
+    score
+}
+
+/// Rank feed cards from unified [`PulseSignals`] and optional engine beliefs.
+/// Cards scoring at or below [`HIDE_AT`] leave the page; no signal keeps order.
+pub fn rank_from_signals(
+    cards: Vec<UpdateCard>,
+    beliefs: Option<&crate::learn::Beliefs>,
+    signals: &PulseSignals,
+    now_ms: u64,
+) -> Vec<UpdateCard> {
+    let scored: Vec<(f64, UpdateCard)> = cards
+        .into_iter()
+        .map(|c| {
+            let s = score_with_signals(&c, beliefs, signals, now_ms);
+            (s, c)
+        })
+        .collect();
+    if scored.iter().all(|(s, _)| *s == 0.0) {
+        return scored.into_iter().map(|(_, c)| c).collect();
+    }
+    let mut ranked: Vec<(i64, UpdateCard)> = scored
+        .into_iter()
+        .filter_map(|(s, c)| (s > HIDE_AT).then(|| (rank_time(c.created_at, s), c)))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
+
+/// [`rank_from_signals`] using the live learning engine when started, otherwise
+/// falling back directly to the on-disk unified [`PulseSignals`].
+pub fn rank_live_with_signals(
+    cards: Vec<UpdateCard>,
+    signals: &PulseSignals,
+    now_ms: u64,
+) -> Vec<UpdateCard> {
+    if crate::learn::hub::started() {
+        if let Some(ranked) = crate::learn::hub::read(|e| {
+            rank_from_signals(cards.clone(), Some(e.beliefs()), signals, now_ms)
+        }) {
+            return ranked;
+        }
+    }
+    rank_from_signals(cards, None, signals, now_ms)
 }
 
 /// Home's capped lean on the same trait beliefs (±[`HOME_BELIEF_CAP`]).

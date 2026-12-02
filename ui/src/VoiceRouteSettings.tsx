@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { getVoiceRoute, setVoiceRoute, type VoiceRouteConfig, type VoiceRouteMode } from "./api";
+import { Toggle } from "./Toggle";
+
+export const REDACT_DICTATION_TITLE = "Redact PII in dictation";
+export const REDACT_DICTATION_HINT =
+  "Off until you turn it on. Push to talk and voice mode ask xAI speech to text to replace names, contact details, card numbers and bank numbers with tags such as [NAME_1]. Speech heard on this computer is not masked.";
 
 // No per-stage source picker: Auto picks speech to text, the reply model and
 // the voice. Local only is the privacy setting that keeps all three here.
@@ -19,6 +24,7 @@ const MODE_OPTIONS: readonly [VoiceRouteMode, string, string][] = [
 export function VoiceRouteSettings() {
   const [config, setConfig] = useState<VoiceRouteConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (typeof getVoiceRoute !== "function") return;
@@ -38,13 +44,16 @@ export function VoiceRouteSettings() {
   if (!config) return null;
 
   async function save(next: VoiceRouteConfig) {
+    if (busy) return;
+    setBusy(true);
     setError(null);
-    setConfig(next);
     try {
       const saved = await setVoiceRoute(next);
       setConfig(saved);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -61,12 +70,21 @@ export function VoiceRouteSettings() {
             type="button"
             className="quiet"
             aria-pressed={config.mode === mode}
+            disabled={busy}
             onClick={() => void save({ ...config, mode })}
           >
             {label}
           </button>
         ))}
       </div>
+      <Toggle
+        checked={config.redactPii}
+        disabled={busy}
+        onChange={(on) => void save({ ...config, redactPii: on })}
+      >
+        {REDACT_DICTATION_TITLE}
+      </Toggle>
+      <p className="note">{REDACT_DICTATION_HINT}</p>
       {error && (
         <p className="note error" role="status">
           {error}

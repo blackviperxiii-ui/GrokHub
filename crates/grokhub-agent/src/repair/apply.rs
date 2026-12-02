@@ -4,8 +4,9 @@
 //! restore point (file backups always, a system snapshot when there is one)
 //! and writes its span before anything else. [`ApplyRun::next_action`] walks the
 //! steps one at a time: each goes through `harness::decide` again; soft ones
-//! go to Grok Build (path B, under the pill), hard ones park a hard card, and
-//! hard-floor ones are never run. The cabin never runs a step itself and never
+//! go to Grok Build (path B, under the pill), hard ones go the same way
+//! after the restore point with no card, and a step a rail refuses is skipped
+//! and never run. The cabin never runs a step itself and never
 //! types into a password, polkit or UAC prompt: the user does.
 //!
 //! Verify re-runs the probe that found the problem. Only a passing re-check
@@ -19,9 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::harness::{
-    self, AccessMode, GateOutcome, HardClass, Origin, Span, UndoAsk, VERIFY_TOOL,
-};
+use crate::harness::{self, AccessMode, GateOutcome, Origin, Span, UndoAsk, VERIFY_TOOL};
 
 use super::fix::{gate_text, FixPlan, StepClass};
 use super::interpret::Severity;
@@ -62,19 +61,9 @@ pub struct ApplyCtx<'a> {
 /// What the cabin does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Send `prompt` to Grok Build. `approved` when the user clicked Approve
-    /// on this step's hard card, so GB's own Allow card asks once.
-    Gb {
-        prompt: String,
-        command: String,
-        approved: bool,
-    },
-    /// Park a hard card for this step and wait for the click.
-    Park {
-        class: HardClass,
-        command: String,
-        plain: String,
-    },
+    /// Send `prompt` to Grok Build. A hard step runs after the restore
+    /// point, with no card.
+    Gb { prompt: String, command: String },
     /// Re-run this probe off the UI thread, then call [`ApplyRun::record_verify`].
     Verify(ProbeId),
     /// Nothing more to do. [`ApplyRun::result_text`] says how it went.
@@ -85,7 +74,6 @@ pub enum Action {
 enum Phase {
     Ready,
     AwaitGb,
-    AwaitCard,
     AwaitVerify,
     Done,
 }
@@ -106,7 +94,8 @@ struct Queued {
 pub enum StepMark {
     Pending,
     Running,
-    /// Parked on its card, waiting for the person's OK.
+    /// Waiting for the person's OK. The hard gate no longer parks, so the
+    /// fix itself never sets this.
     NeedsOk,
     Done,
     Failed,
@@ -136,9 +125,8 @@ pub struct ApplyRun {
     access: AccessMode,
     queue: Vec<Queued>,
     cursor: usize,
-    approved: Option<usize>,
     phase: Phase,
-    /// Why the run stopped before the end (a denied card, a failed step, Halt).
+    /// Why the run stopped before the end (a failed step, Halt).
     pub stopped: Option<String>,
     /// The re-check's answer, once it ran.
     pub verified: Option<bool>,
@@ -213,7 +201,6 @@ impl ApplyRun {
             access: ctx.access,
             queue,
             cursor: 0,
-            approved: None,
             phase: Phase::Ready,
             stopped: None,
             verified: None,
@@ -306,17 +293,9 @@ impl ApplyRun {
         while let Some(q) = self.queue.get(self.cursor).cloned() {
             let n = self.cursor + 1;
             let args = json!({ "step": n, "command": q.command }).to_string();
-            let outcome = match harness::decide(harness::Step::Repair { command: &q.gate }) {
-                // The app's own snapshot step, made from no model text: the admin prompt
-                // Windows shows for it is the ask, so it does not park on a second one.
-                GateOutcome::Park {
-                    hard: Some(HardClass::SystemAdmin),
-                    ..
-                } if q.restore => GateOutcome::Allow,
-                outcome => outcome,
-            };
-            match outcome {
-                GateOutcome::Refuse { reason } => {
+            match harness::decide(harness::Step::Repair { command: &q.gate }) {
+                // The hard gate never parks: a rail runs a step or refuses it.
+                GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
                     self.write(Span::deny(
                         &self.session_id,
                         REPAIR_TOOL,
@@ -327,19 +306,7 @@ impl ApplyRun {
                     self.set_mark(StepMark::Skipped);
                     self.cursor += 1;
                 }
-                GateOutcome::Park { hard, .. } if self.approved != Some(self.cursor) => {
-                    let class = hard.unwrap_or(HardClass::IrreversibleOs);
-                    self.write(Span::hard_park(&self.session_id, REPAIR_TOOL, &args, class));
-                    self.phase = Phase::AwaitCard;
-                    self.set_mark(StepMark::NeedsOk);
-                    return Action::Park {
-                        class,
-                        command: q.command,
-                        plain: q.plain,
-                    };
-                }
                 hit => {
-                    let approved = self.approved == Some(self.cursor);
                     let mut span = Span::soft_allow(
                         &self.session_id,
                         REPAIR_TOOL,
@@ -349,12 +316,8 @@ impl ApplyRun {
                         self.access,
                         "grok-build",
                     );
-                    if let GateOutcome::Park {
-                        hard: Some(class), ..
-                    } = hit
-                    {
+                    if let GateOutcome::AutoBackup { class, .. } = hit {
                         span.approval_class = class.as_str().into();
-                        span.hard_approved = true;
                     }
                     self.write(span.on_path("B"));
                     self.phase = Phase::AwaitGb;
@@ -362,7 +325,6 @@ impl ApplyRun {
                     return Action::Gb {
                         prompt: gb_prompt(&q.command, n, total, q.elevated),
                         command: q.command,
-                        approved,
                     };
                 }
             }
@@ -406,23 +368,8 @@ impl ApplyRun {
             }
         }
         self.cursor += 1;
-        self.approved = None;
         self.phase = Phase::Ready;
         ok
-    }
-
-    /// The user's click on this step's hard card. Deny stops the fix.
-    pub fn answer_hard(&mut self, approve: bool) {
-        if self.phase == Phase::Done {
-            return;
-        }
-        if approve {
-            self.approved = Some(self.cursor);
-        } else {
-            self.stopped =
-                Some("You said no to a step, so I stopped there. Nothing after it ran.".into());
-        }
-        self.phase = Phase::Ready;
     }
 
     /// Halt or a closed cabin: stop with a span.

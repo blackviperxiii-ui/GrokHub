@@ -91,7 +91,7 @@ export function ChatTabs({
   }, [activeId]);
 
   async function switchTo(id: string) {
-    if (id === activeId) return;
+    if (busy || id === activeId) return;
     try {
       await chatTabSwitch(id);
       onSwitch(id);

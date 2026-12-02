@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use grokhub_core::connectivity::ConnectivityState;
 
 /// How the agent router sees the network for model calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NetState {
+    #[default]
     Online = 0,
     Degraded = 1,
     Offline = 2,
@@ -81,7 +82,16 @@ pub fn set_state(s: NetState) {
 
 /// Mirror [`grokhub_core::connectivity::state`] into the router atom.
 pub fn sync_from_core() {
-    set_state(NetState::from_core(grokhub_core::connectivity::state()));
+    sync_state(grokhub_core::connectivity::state());
+}
+
+fn sync_state(core: ConnectivityState) {
+    if core != ConnectivityState::Offline
+        && STATE.load(Ordering::SeqCst) == NetState::Degraded as u8
+    {
+        return;
+    }
+    set_state(NetState::from_core(core));
 }
 
 /// Called when the cabin connectivity engine publishes a new live state.
@@ -329,5 +339,24 @@ mod tests {
             .call()
             .err()
             .unwrap()
+    }
+
+    #[test]
+    fn sync_from_core_preserves_degraded_unless_offline() {
+        let prev_net = NetState::from_u8(STATE.load(Ordering::SeqCst));
+        set_state(NetState::Degraded);
+        sync_state(ConnectivityState::Online);
+        assert_eq!(
+            NetState::from_u8(STATE.load(Ordering::SeqCst)),
+            NetState::Degraded
+        );
+
+        sync_state(ConnectivityState::Offline);
+        assert_eq!(
+            NetState::from_u8(STATE.load(Ordering::SeqCst)),
+            NetState::Offline
+        );
+
+        set_state(prev_net);
     }
 }

@@ -794,11 +794,239 @@ pub(crate) fn host_cmd_heredoc_delim(line: &str) -> Option<String> {
     }
 }
 
+/// Eight or more consecutive words copied from the turn's prompt rules.
+const ECHO_RUN: usize = 8;
+
+/// Prompt text a reply or a thought must not repeat, including the chip rule
+/// that used to say to end every reply with a hidden block.
+const ECHO_SEEDS: &[&str] = &[
+    "End every reply with a hidden block the app turns into tap buttons",
+    "Notes from earlier turns are old. Follow only these, for this message.",
+];
+
+/// Word lists the echo strip matches against.
+pub struct PromptEcho {
+    sources: Vec<Vec<String>>,
+    grams: std::collections::HashMap<String, Vec<(u16, u16)>>,
+}
+
+fn echo_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}' {
+            word.push(ch.to_ascii_lowercase());
+        } else if !word.is_empty() {
+            out.push(std::mem::take(&mut word));
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+fn echo_index(sources: Vec<Vec<String>>) -> PromptEcho {
+    let mut grams = std::collections::HashMap::new();
+    for (si, src) in sources.iter().enumerate() {
+        if src.len() < ECHO_RUN {
+            continue;
+        }
+        for off in 0..=src.len() - ECHO_RUN {
+            let key = src[off..off + ECHO_RUN].join(" ");
+            grams
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((si as u16, off as u16));
+        }
+    }
+    PromptEcho { sources, grams }
+}
+
+fn known_echo() -> &'static PromptEcho {
+    use std::sync::OnceLock;
+    static CELL: OnceLock<PromptEcho> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let mut raw = vec![
+            crate::chip_trailer::CHIP_TRAILER_RULE.to_string(),
+            crate::conversation::CORE.to_string(),
+            include_str!("../assets/playbooks/chat-hangout.toml").to_string(),
+        ];
+        raw.extend(ECHO_SEEDS.iter().map(|s| (*s).to_string()));
+        for preset in crate::personality::builtins() {
+            raw.push(preset.tone_rules);
+        }
+        echo_index(
+            raw.into_iter()
+                .map(|text| echo_words(&text))
+                .filter(|words| words.len() >= ECHO_RUN)
+                .collect(),
+        )
+    })
+}
+
+/// Rules for this turn, plus the standing prompt text, as word runs.
+pub fn prompt_echo_index(extra: &[&str]) -> PromptEcho {
+    if extra.is_empty() {
+        return PromptEcho {
+            sources: known_echo().sources.clone(),
+            grams: known_echo().grams.clone(),
+        };
+    }
+    let mut sources = known_echo().sources.clone();
+    for text in extra {
+        let words = echo_words(text);
+        if words.len() >= ECHO_RUN {
+            sources.push(words);
+        }
+    }
+    echo_index(sources)
+}
+
+/// Drop any run of 8 or more consecutive words copied from `index`.
+/// Text with nothing copied is returned unchanged.
+pub fn strip_prompt_echo(text: &str, index: &PromptEcho) -> String {
+    let spans = echo_spans(text);
+    if spans.len() < ECHO_RUN {
+        return text.to_string();
+    }
+    let mut drop = vec![false; spans.len()];
+    let words: Vec<&str> = spans.iter().map(|span| span.2.as_str()).collect();
+    for i in 0..=words.len() - ECHO_RUN {
+        let key = words[i..i + ECHO_RUN].join(" ");
+        let Some(hits) = index.grams.get(&key) else {
+            continue;
+        };
+        for &(si, off) in hits {
+            let src = &index.sources[si as usize];
+            let mut n = ECHO_RUN;
+            let mut at = off as usize + ECHO_RUN;
+            while i + n < words.len() && at < src.len() && words[i + n] == src[at] {
+                n += 1;
+                at += 1;
+            }
+            for flag in &mut drop[i..i + n] {
+                *flag = true;
+            }
+        }
+    }
+    if drop.iter().all(|flag| !flag) {
+        return text.to_string();
+    }
+    if drop.iter().all(|flag| *flag) {
+        return String::new();
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for (i, span) in spans.iter().enumerate() {
+        if drop[i] {
+            for byte in &mut bytes[span.0..span.1] {
+                *byte = b' ';
+            }
+            // The period that closed the echoed sentence is not a word.
+            if span.1 < bytes.len() && matches!(bytes[span.1], b'.' | b'!' | b'?' | b',') {
+                bytes[span.1] = b' ';
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same strip against the standing rules (chip rule, core, hangout playbook, tones).
+pub fn strip_known_prompt_echo(text: &str) -> String {
+    strip_prompt_echo(text, known_echo())
+}
+
+/// Word spans as byte offsets plus the lowercase word.
+fn echo_spans(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, ch) in text.char_indices() {
+        if ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}' {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(from) = start.take() {
+            out.push((from, i, text[from..i].to_ascii_lowercase()));
+        }
+    }
+    if let Some(from) = start {
+        out.push((from, text.len(), text[from..].to_ascii_lowercase()));
+    }
+    out
+}
+
+/// The reply the host shows, with a failed attempt cut back to the length
+/// before that attempt. Text before a tool stays: the next text after a tool
+/// starts a new attempt, and a drop removes only that attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplyAccum {
+    reply: String,
+    /// Length kept when the current attempt is dropped.
+    mark: usize,
+    /// A tool was seen; the next text starts a new attempt.
+    after_tool: bool,
+}
+
+impl ReplyAccum {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.reply
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        if self.after_tool {
+            self.mark = self.reply.len();
+            self.after_tool = false;
+        }
+        self.reply.push_str(text);
+    }
+
+    pub fn saw_tool(&mut self) {
+        self.after_tool = true;
+    }
+
+    pub fn drop_draft(&mut self) {
+        self.reply.truncate(self.mark);
+        self.after_tool = false;
+    }
+
+    /// Swap the whole reply (a heavy-skill replacement) and treat it as kept.
+    pub fn replace(&mut self, text: impl Into<String>) {
+        self.reply = text.into();
+        self.mark = self.reply.len();
+        self.after_tool = false;
+    }
+}
+
+/// A reply that is the same sentence twice (`Hey there.Hey there.`) keeps one.
+pub fn collapse_exact_repeat(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 2 || !chars.len().is_multiple_of(2) {
+        return text.to_string();
+    }
+    let mid = chars.len() / 2;
+    if chars[..mid] != chars[mid..] {
+        return text.to_string();
+    }
+    let unit: String = chars[..mid].iter().collect();
+    if unit.trim_end().ends_with(['.', '!', '?']) {
+        return unit;
+    }
+    text.to_string()
+}
+
 /// Drop “an image is attached” narration. Cabin eyes / a drop already sent the frame.
 /// Also strips raw `<chips>` markup so reply-chip trailers never show in the
-/// thought process.
+/// thought process, and any run of prompt text the model echoed.
 pub fn scrub_thought(text: &str) -> String {
-    let text = crate::turn_timeline::thought_text(text);
+    let text = strip_known_prompt_echo(text);
+    let text = crate::turn_timeline::thought_text(&text);
     let (text, _) = crate::chip_trailer::split_chip_trailer(&text);
     let mut out = String::new();
     for chunk in split_thought_chunks(&text) {
@@ -1236,6 +1464,24 @@ mod tests {
 
     fn kinds(v: &[ChatView]) -> Vec<ChatKind> {
         v.iter().map(|x| x.kind).collect()
+    }
+
+    #[test]
+    fn prompt_echo_drops_the_hidden_block_sentence_and_keeps_the_sick_line() {
+        let echo = "End every reply with a hidden block the app turns into tap buttons";
+        assert_eq!(strip_known_prompt_echo(echo), "");
+        assert_eq!(
+            strip_known_prompt_echo("Rough week, sorry you're sick."),
+            "Rough week, sorry you're sick."
+        );
+        let mixed = format!("{echo}. Rough week, sorry you're sick.");
+        assert_eq!(
+            strip_known_prompt_echo(&mixed),
+            "Rough week, sorry you're sick."
+        );
+        assert_eq!(collapse_exact_repeat("Hey there.Hey there."), "Hey there.");
+        assert_eq!(collapse_exact_repeat("Hey there."), "Hey there.");
+        assert_eq!(collapse_exact_repeat("haha"), "haha");
     }
 
     #[test]

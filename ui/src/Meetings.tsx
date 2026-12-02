@@ -22,7 +22,7 @@ export const RECORD_HINT =
 
 export const REDACT_PII_TITLE = "Redact PII in transcripts";
 export const REDACT_PII_HINT =
-  "Off by default. When on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved, and xAI speech-to-text replaces personal data in the transcript it returns.";
+  "Off by default. When on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved.";
 
 /** Allow counts only from the pointer: Enter or Space on a focused Allow does nothing. */
 function pointer(e: MouseEvent) {
@@ -83,7 +83,7 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
       <button
         type="button"
         onClick={() => {
-          void navigator.clipboard.writeText(copyText);
+          void navigator.clipboard?.writeText(copyText).catch(() => {});
         }}
       >
         Copy action items
@@ -124,11 +124,21 @@ export function Meetings() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getMeetings("").then((got) => {
-      setPage(got);
-      setNotes(got.live?.liveNotes ?? "");
-      setQuery(got.query);
-    }, fail);
+    let live = true;
+    getMeetings("").then(
+      (got) => {
+        if (!live) return;
+        setPage(got);
+        setNotes(got.live?.liveNotes ?? "");
+        setQuery(got.query);
+      },
+      (err) => {
+        if (live) fail(err);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
   async function run(work: () => Promise<MeetingsPage>, done?: string) {

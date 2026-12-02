@@ -164,8 +164,11 @@ fn multi_agent_effort_is_four_agents_unless_a_granted_flagship_turn_climbs_to_hi
     // A cheap turn never asks for 16 agents.
     assert_eq!(effort("chat:quick", Spend::default()), four);
     assert_eq!(effort("chat:default", Spend::default()), four);
-    // plan starts at High, but 16 agents is a premium route: no grant, 4 agents.
-    assert_eq!(effort("plan", Spend::default()), four);
+    // plan starts at High, and without in-app spend/money gates (#2447) routes to 16 agents directly.
+    assert_eq!(
+        effort("plan", Spend::default()),
+        (Some("high".to_string()), Some("multi_agent:16".to_string()))
+    );
     let granted = Spend {
         grants: vec!["premium:grok-4.20-multi-agent+agents16".into()],
         ..Spend::default()

@@ -210,6 +210,187 @@ impl Stall {
     }
 }
 
+/// Identical calls in a row before triggering recovery.
+pub const SAME_CALL_STALL: u32 = 3;
+/// Identical failing calls in a row before triggering recovery.
+pub const SAME_ERROR_STALL: u32 = 2;
+/// Rounds with open todos and zero completed progress before triggering recovery.
+pub const NO_TODO_PROGRESS_ROUNDS: u32 = 6;
+
+/// Ordered 5-step stall recovery ladder (no silent "stop just to be safe").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryStep {
+    RetryWithHint(String),
+    SwitchTool(String),
+    ReplanStep(String),
+    EscalateOnline(String),
+    Blocked(String),
+}
+
+impl RecoveryStep {
+    /// Human/model-readable guidance message for this rung.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::RetryWithHint(m)
+            | Self::SwitchTool(m)
+            | Self::ReplanStep(m)
+            | Self::EscalateOnline(m)
+            | Self::Blocked(m) => m.as_str(),
+        }
+    }
+}
+
+/// Unified tracker across repeated calls, repeated errors, tool timeouts, and flat todos.
+/// Waits (`Did::Waited`) are neutral and never advance stall counters.
+#[derive(Debug, Default)]
+pub struct StallTracker {
+    last_call_key: Option<String>,
+    same_call_count: u32,
+    last_error_key: Option<String>,
+    same_error_count: u32,
+    last_todo_completed: usize,
+    rounds_without_todo_progress: u32,
+    ladder_rung: u8,
+    pending_hint: Option<String>,
+}
+
+impl StallTracker {
+    pub fn rung(&self) -> u8 {
+        self.ladder_rung
+    }
+
+    pub fn take_pending_hint(&mut self) -> Option<String> {
+        self.pending_hint.take()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn advance(&mut self, cause: &str, min_rung: u8) -> RecoveryStep {
+        let next = self.ladder_rung.saturating_add(1).max(min_rung).min(5);
+        self.ladder_rung = next;
+        let step = match next {
+            1 => RecoveryStep::RetryWithHint(format!(
+                "Stall recovery (1/5 retry with hint): {cause}. Adjust parameters or arguments instead of repeating the same call."
+            )),
+            2 => RecoveryStep::SwitchTool(format!(
+                "Stall recovery (2/5 switch tool): {cause}. Switch to an equivalent built-in or connector tool rather than retrying the same path."
+            )),
+            3 => RecoveryStep::ReplanStep(format!(
+                "Stall recovery (3/5 replan): {cause}. Replan this step with a smaller, concrete sub-goal and update todo_write."
+            )),
+            4 => RecoveryStep::EscalateOnline(format!(
+                "Stall recovery (4/5 escalate online): {cause}. Escalate to a stronger online route before giving up."
+            )),
+            _ => RecoveryStep::Blocked(format!(
+                "Blocked after 5 recovery attempts: {cause}. Tell the user exactly what is blocked and what is needed to continue."
+            )),
+        };
+        if !matches!(step, RecoveryStep::Blocked(_)) {
+            self.pending_hint = Some(step.message().to_string());
+        }
+        step
+    }
+
+    /// Observe a single completed/failed call.
+    pub fn note_call(
+        &mut self,
+        tool: &str,
+        args: &str,
+        did: Did,
+        output: &ToolOutput,
+    ) -> Option<RecoveryStep> {
+        if did == Did::Waited || (tool == TASK_READ && still_running(args, &output.text)) {
+            return None;
+        }
+        let timed_out = output.failed && {
+            let low = output.text.to_ascii_lowercase();
+            low.contains("timed out") || low.contains("timeout")
+        };
+
+        let call_key = format!("{}::{}", tool.trim(), args.trim());
+        if self.last_call_key.as_deref() == Some(&call_key) {
+            self.same_call_count = self.same_call_count.saturating_add(1);
+        } else {
+            self.last_call_key = Some(call_key);
+            self.same_call_count = 1;
+        }
+
+        if timed_out {
+            return Some(self.advance(&format!("tool `{tool}` timed out"), 2));
+        }
+
+        if self.same_call_count >= SAME_CALL_STALL {
+            return Some(self.advance(
+                &format!(
+                    "tool `{tool}` repeated {} times with identical arguments",
+                    self.same_call_count
+                ),
+                1,
+            ));
+        }
+
+        if output.failed {
+            let first_err = output.text.lines().next().unwrap_or("error").trim();
+            let err_key = format!("{}::{first_err}", tool.trim());
+            if self.last_error_key.as_deref() == Some(&err_key) {
+                self.same_error_count = self.same_error_count.saturating_add(1);
+            } else {
+                self.last_error_key = Some(err_key);
+                self.same_error_count = 1;
+            }
+            if self.same_error_count >= SAME_ERROR_STALL {
+                return Some(
+                    self.advance(&format!("tool `{tool}` failed twice with `{first_err}`"), 1),
+                );
+            }
+            return None;
+        }
+
+        if matches!(did, Did::Changed | Did::Worked) {
+            self.same_error_count = 0;
+            self.last_error_key = None;
+            self.ladder_rung = 0;
+            self.pending_hint = None;
+        }
+        None
+    }
+
+    /// Observe round-end todo counts. Only advances when open todos exist with zero completions.
+    pub fn note_round_todos(
+        &mut self,
+        open_todos: usize,
+        completed_todos: usize,
+    ) -> Option<RecoveryStep> {
+        if completed_todos > self.last_todo_completed {
+            self.last_todo_completed = completed_todos;
+            self.rounds_without_todo_progress = 0;
+            self.ladder_rung = 0;
+            self.pending_hint = None;
+            return None;
+        }
+        if completed_todos < self.last_todo_completed {
+            self.last_todo_completed = completed_todos;
+        }
+        if open_todos == 0 {
+            self.rounds_without_todo_progress = 0;
+            return None;
+        }
+        self.rounds_without_todo_progress = self.rounds_without_todo_progress.saturating_add(1);
+        if self.rounds_without_todo_progress >= NO_TODO_PROGRESS_ROUNDS {
+            self.rounds_without_todo_progress = 0;
+            return Some(self.advance(
+                &format!(
+                    "{NO_TODO_PROGRESS_ROUNDS} rounds with {open_todos} open todo(s) and no completed progress"
+                ),
+                1,
+            ));
+        }
+        None
+    }
+}
+
 /// A look's text and any image: a screenshot's text never changes, its image does.
 fn hash(output: &ToolOutput) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -519,5 +700,115 @@ mod tests {
             Did::of("image_generate", r#"{"prompt":"x"}"#, &ok),
             Did::Worked
         );
+    }
+
+    #[test]
+    fn repeated_call_3_times_walks_recovery_ladder_1_through_5_blocked() {
+        let mut tracker = StallTracker::default();
+        let out = ToolOutput::ok("same output");
+        assert!(tracker
+            .note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out)
+            .is_none());
+        assert!(tracker
+            .note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out)
+            .is_none());
+
+        assert!(matches!(
+            tracker.note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
+        assert!(matches!(
+            tracker.note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out),
+            Some(RecoveryStep::SwitchTool(_))
+        ));
+        assert!(matches!(
+            tracker.note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out),
+            Some(RecoveryStep::ReplanStep(_))
+        ));
+        assert!(matches!(
+            tracker.note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out),
+            Some(RecoveryStep::EscalateOnline(_))
+        ));
+        assert!(matches!(
+            tracker.note_call("read_file", r#"{"p":"a"}"#, Did::Looked, &out),
+            Some(RecoveryStep::Blocked(msg)) if msg.contains("read_file")
+        ));
+        assert_eq!(tracker.rung(), 5);
+    }
+
+    #[test]
+    fn repeated_error_twice_and_tool_timeout_trigger_recovery_ladder() {
+        let mut tracker = StallTracker::default();
+        let err = ToolOutput::err("connection refused");
+        assert!(tracker
+            .note_call("web_fetch", r#"{"url":"http://x"}"#, Did::Nothing, &err)
+            .is_none());
+        assert!(matches!(
+            tracker.note_call("web_fetch", r#"{"url":"http://y"}"#, Did::Nothing, &err),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
+
+        let mut timeout_tracker = StallTracker::default();
+        let to = ToolOutput::err("command timed out after 120s");
+        assert!(matches!(
+            timeout_tracker.note_call("run_terminal_command", r#"{"cmd":"x"}"#, Did::Nothing, &to),
+            Some(RecoveryStep::SwitchTool(_))
+        ));
+    }
+
+    #[test]
+    fn waits_are_neutral_and_todo_progress_resets_rounds_counter() {
+        let mut tracker = StallTracker::default();
+        let wait_out = ToolOutput::ok("status: running");
+        for _ in 0..10 {
+            assert!(tracker
+                .note_call(TASK_READ, r#"{"id":"b1"}"#, Did::Waited, &wait_out)
+                .is_none());
+        }
+        assert_eq!(tracker.rung(), 0);
+
+        for _ in 0..5 {
+            assert!(tracker.note_round_todos(2, 0).is_none());
+        }
+        assert!(matches!(
+            tracker.note_round_todos(2, 0),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
+        assert!(tracker.note_round_todos(1, 1).is_none());
+        assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn still_running_task_polls_stay_with_idle_stall_guard() {
+        let mut tracker = StallTracker::default();
+        let running = ToolOutput::ok("status: running");
+        let bare = r#"{"task_id":"b1"}"#;
+        let quick = r#"{"task_id":"b1","timeout_ms":1}"#;
+        for _ in 0..10 {
+            assert!(tracker
+                .note_call(TASK_READ, bare, Did::Looked, &running)
+                .is_none());
+            assert!(tracker
+                .note_call(TASK_READ, quick, Did::Looked, &running)
+                .is_none());
+        }
+        assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn todo_reset_lowers_high_water_mark_so_new_completions_reset_stalls() {
+        let mut tracker = StallTracker::default();
+        assert!(tracker.note_round_todos(0, 3).is_none());
+        // Todo list replaced with a smaller set having 0 completed.
+        assert!(tracker.note_round_todos(2, 0).is_none());
+        // Completing 1 todo in the fresh list still counts as progress.
+        assert!(tracker.note_round_todos(1, 1).is_none());
+        for _ in 0..(NO_TODO_PROGRESS_ROUNDS - 1) {
+            assert!(tracker.note_round_todos(1, 1).is_none());
+        }
+        assert!(matches!(
+            tracker.note_round_todos(1, 1),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
     }
 }

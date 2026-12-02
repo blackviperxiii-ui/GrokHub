@@ -2,6 +2,168 @@
 
 ## Unreleased
 
+## 3.9.0 — YYYY-MM-DD
+
+- Folder and browsing-history access no longer turns your files or sites into About you memories; old entries are hidden and get cleaned up in the next update.
+- Desktop `type` of a hard delete (`rm -rf ~/old`) runs under AutoBackup FileSnapshot: copy the folder, delete it, verify, one-click Undo — no permission card, no re-plan stall.
+- Credentials rail: a secret store read (`secret-tool`, `security find-generic-password`, a keyring file) or a tool named for secrets runs without a card, and its output reaches the model with keys, tokens and passwords masked. A secret written into the step, a network program in the same command, or setting or feeding an account password is refused. A send whose words hold a secret is refused. Typing into a password field and adding a connection that needs a token keep their card.
+- Home now renders its shell, chips, and slot frames immediately via `get_home_layout` while slow hardware, library, and system tiles load independently behind it via `get_home_slot`.
+- Moved Windows PC hardware, temperature, startup apps, drive, Steam library, audio, and clip probes into a single-flight background warmer so Home and Chat reads never block or hold static mutexes across child processes.
+- Bounded OS probe commands (`nvidia-smi` 3s, `vulkaninfo` 4s, `powershell` 5s, `reg` 2s) with `output_within`, switched Windows `ram_mb`/`free_disk_mb` in `local_ai` to native APIs, and added a CI ratchet guard (`27-unbounded-commands.sh`).
+- Deduplicated Chat landing PC snapshot polling between `ChatSide` and `ChatSnapshot`, added always-on `startup.log` timing marks, and queued early startup notifications until the webview signals `ui_ready`.
+- Agent: a payment tool now runs on a money rail instead of a card. It runs when it names its amount in US dollars and stays under $25 for one payment and $100 over any 24 hours; the daily tally is kept on disk, so a restart does not reset it. A payment over a limit, in another currency or with no amount is refused with the reason. A pay click or keystroke still shows its card. Model usage is not counted and never capped.
+- Agent: a step that names something only outside text named now runs on a rail instead of a card. An email address or phone number from outside text is refused. A site from outside text is checked: a look-alike name, a command that runs code fetched from it, or one that posts or uploads to it is refused; anything else runs inside the sandbox.
+- Pulse Downloads tidy cards hand their real file list and criteria into chat, and drop approval-only wording for restore-from-Recycle-Bin copy.
+- Rails lock-in: a step a rail can't check is refused with a reason, never asked. A send by click, keystroke or typing in an app (or a send tool Loadout can't hold) is refused, and the model sends with a connector's send tool, which is held for Undo, counted and recipient-checked. A payment by click, keystroke, command or desktop step shows no amount, so it is refused. Typing into a password field, or showing, copying or exporting a password, is refused, including a saved-password slot. Adding a connection that needs a token keeps its card, where the person types the token. The lock-in tests now assert each rail's refusal.
+- A hard step that its rail lets run (a push to a work branch, a held send, a secret store read) now runs inside the command sandbox. Only a hard step a person approved on a card, or a whole-command privilege raise, runs on the whole machine.
+- Internal: the send hold's Undo command lives in its own shell module, keeping `lib.rs` under its command ratchet.
+- Sends Loadout makes itself (a connector's send tool or a shell mail command) no longer stop for your approval. They run on a rail instead: every one waits 10 seconds with an Undo, in attended and unattended runs alike; at most 5 go out a minute and 30 an hour; and a recipient or other address that appears only in outside text the run read is refused. A send by click or keystroke in another app still shows its card.
+- The agent's own pushes and pull requests no longer stop for your approval. They run on a rail instead: a push must name a work branch, is never forced and never goes to main or master; a merge never uses `--admin`; GitHub writes leave main, branch protection and rulesets alone. Anything off the rail, or a command the agent can't fully read, is refused with a reason it can act on.
+- Sends Loadout makes itself (connector mail, chat and post tools, shell mail) now wait 10 seconds after you approve them, with a "Sending… Undo" bar in the chat. Only your click can undo. A send the app closed on during the wait shows in the decision inbox as "Not sent" and never goes out on its own.
+- Windows shell sandbox falls back immediately to the restricted token in the same call when MXC fails to start PowerShell, persists failed OS builds to `mxc-probe.json`, removes rerun/approval wording, and adds `28-no-tool-rerun-handback.sh`.
+
+- Shell (Tauri): `grokhub-shell-v3.9.0-linux-amd64.deb`, `grokhub-shell-v3.9.0-linux-amd64.AppImage`, `GrokHub-Shell-Setup-3.9.0.exe` and `grokhub-shell-v3.9.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.9.0`.
+
+## 3.8.0 — 2026-12-01
+
+- Local models only runs a heavy skill on the strongest installed local that fits memory instead of blocking under the 30B bar; the model badge shows the name (with an under-bar marker when below 30B) instead of an "Answered by" routing line.
+- Converted 32 blocking disk/process `#[tauri::command]` handlers in `src-tauri/src/lib.rs` (settings save, auto-setup, attachment staging, slash hits, automations CRUD/queries, memory operations/exports, and diagnostics/error report I/O) from sync main-thread execution to `async fn` + `off_main()` (`tauri::async_runtime::spawn_blocking`), making `attach::Trays` cheaply cloneable (`Arc<Mutex<_>>`).
+- Added `scripts/ci-guards.d/24-sync-commands.sh` and `scripts/ci-guards.d/baselines/24-sync-commands.txt` to fail CI on any new unlisted sync `#[tauri::command]` (every allowlisted entry requires a `# <reason>` comment).
+- Added fail-closed regression cases in `scripts/test-ci-guards.sh` and a main-thread offload benchmark test in `src-tauri/src/attach.rs`.
+- Routed `ui/src/pcFilesApi.ts`, `ui/src/phoneSmoke.ts`, `ui/src/McpAppHost.tsx`, `ui/src/api.ts` (`currentWebview`), and remaining `UnlistenFn` type imports through `ui/src/transport.ts`.
+- Added ESLint `no-restricted-imports` in `ui/eslint.config.mjs` forbidding direct `@tauri-apps/api/*` imports outside `src/transport.ts` (and `@tauri-apps/api/window` for frameless chrome in `src/WindowControls.tsx`).
+- Added `ui/src/transportLint.test.ts` verifying direct Tauri API imports fail lint while `./transport` passes.
+- Added `scripts/ci-guards.d/26-feature-folders.sh` and `scripts/ci-guards.d/baselines/26-feature-folders-ui.txt` (`416` existing top-level `ui/src/` files, `557` existing `#[tauri::command]` handlers in `src-tauri/src/lib.rs`) to fail CI on new top-level `ui/src/` files or new command definitions directly inside `src-tauri/src/lib.rs`.
+- Added fail-closed regression cases in `scripts/test-ci-guards.sh` verifying flat `ui/src/` files and new `lib.rs` commands fail while `ui/src/features/<name>/` and `src-tauri/src/<name>/` modules pass.
+- Added the `Where code goes` section to `AGENTS.md`.
+- Code tab: catalog `tools` badge models route as native, resume keeps the original Ask, steers stay last, and Notion MCP is offered first for Command Center asks; the agent knows it is Nyx.
+- Chat and Code: consecutive tool calls fold into one collapsed "Used N tools" row (same deck fold as Thought); Code thoughts stay on ThoughtCard after a run.
+- Mods list rows stretch to full column width, and thumbnails keep real Nexus pictures (letter tiles only as fallback).
+- Mods list cards now fetch and cache thumbnails from sanctioned mod CDNs through Rust into CSP-safe `data:` URLs with clean placeholder fallbacks.
+- Moved `Not interested`, `Snooze`, `Save`, `Ignore for now`, and `Remind me later` into the `⋯` corner menu so primary card action rows stay compact (2–3 buttons per card type) and wrap cleanly without horizontal scrolling.
+- Added a visible `Dismiss` (`×`) button on every Pulse card (Feed and For You ideas) that removes the card cleanly with zero taste, interest, or proactive ranking penalty.
+- Updated Pulse Feed and For You grids to fill wide screens cleanly (`auto-fill`, `grid-auto-flow: dense`, `.has-media` spanning 2 columns on wide screens) and added a `layout-sweep` overflow guard for Pulse card action rows.
+- Wired `Act::Love`, `Act::Save`, `Act::Dislike`, and `Act::NotThis` on `pulse:writer:*` Feed cards into `interests::feedback_anchored`, `source_bias`, `queue_related`, and `follow_place`.
+- Included single-word `InterestSource::KnowMe` tags in `searchable_interest()` (`search_topics()`).
+- Wired multi-chat `observe_chat` + `promote_from_evidence` into non-scratch chats, added periodic memory/saved/PC tag re-sync with stale topic decay (`sync_from`, `sync_know_me`, `decay_stale`), and included `probe_queries` in Pulse research lookups.
+- Added cooldown-gated, quiet-hours-safe `wake_debounced()` on explicit interest add/pin and Feed card Likes.
+- Added time-bounded `fresh_requests()` (`hn.algolia.com/api/v1/search_by_date`) query synthesis from top interests, taste notes, and active games.
+- Added fallback non-`<p>` article text extraction in `page_context()` (stripping `<script>`, `<style>`, `<nav>`, `<header>`, and `<footer>`) so JS/div-heavy layouts yield full content.
+- Extracted top HN and Reddit comments (`extract_hn_comments`, `extract_reddit_comments`) into `Research` text, raised `PAGE_READS` to `4`, expanded `PAGE_TEXT_CHARS` (`4500`), `RESEARCH_TEXT_CHARS` (`5500`), and `SNIPPET_CHARS` (`1200`), and validated `grounded_details` against unclipped `full_text`.
+- Raised Feed synthesis effort to `"medium"` and stopped burning unseen/uncited picks in `pulse-sources.json` when `parse_written` fails with `UNREADABLE`, `NO_SOURCE`, or `REPEAT`.
+- Added 30-day recency decay (`DECAY_HALF_LIFE_MS`, `weights_at`, `preferences_at`) to `card_taste::Taste` so recent reactions outweigh stale ones.
+- Introduced `card_taste::PulseSignals` (`from_stores`, `load`, `search_topics`, `writer_line`) unifying `interests.json`, `card-taste.json`, `pulse-sources.json`, and `reactions.json` into one coherent signal path while keeping `Dismiss` strictly zero-penalty.
+- Wired `PulseSignals` into live feed ranking (`pulse::build` via `rank_live_with_signals`) and query generation/writer steering (`pulse_feed::write_post`) so topic weights, mutes, source bias, and taste weights drive both search queries and card ranking.
+- Chat New Chat and Code New Session no longer reset each other's active thread or history; only Code-bound sessions appear in the Code session list.
+- Router: with local-only off, quality ranking picks the best online card for chat, image, Code, and flagship lanes (plan/design/repair), not only code.
+- CI: the web and desktop smokes follow the Pulse corner menu (Not interested and Dismiss), PRs into beta run the web smoke and the shell's tests, the language-server tests run one at a time and the speed budget test runs alone, and the coding eval links each test build to a new file so Windows can't lock it.
+- Fix Obsidian board watcher Windows path URLs and restore the desktop-only net_watch gate so Android phone-smoke builds again.
+- Code tab: per-project board watcher config, an off-by-default toggle, and an activity log with a time and a card link.
+- Code tab board watcher can follow a GitHub project or a repository's issues with the saved GitHub sign-in. Mine is an assignee or a label. The switch still defaults off.
+- Code tab can watch a Notion board for cards assigned to it, claim one at a time, and open a Code session. The switch defaults off.
+- Code tab board watcher reads an Obsidian Kanban vault and writes status back on the card.
+- Code tab: import recent Claude Code session context (read-only) into a Loadout thread.
+- Code tab local-only stays on the Code tab. Chat and Pulse keep their own route, and a one-time migration moves a Code-toggle value off the app-wide switch.
+- Code tab: archive or delete one project session from its row menu. Archive keeps the chat and lists it under Archived; delete asks first, stops a running reply, and removes the session files.
+- Code tab on the local model: the always-on coding skills now ride in their own prompt section, so an on-device window too small for them (8k, or a 16k pool two requests share) drops them like other guidance instead of failing the first ask with "Context size has been exceeded". Bigger windows and online models still get them.
+- Code tab: viper-mode is a heavy skill (0.063 confirm, no silent Hermes stand-in); Code sessions keep Notion MCP, drop chat tone and chip trailers from thoughts; local-only picks coding-tagged abliterated models only; with local-only off, quality ranking prefers the best online code card. Catalog: swap HF 401 GGUFs (Phi-4-mini, Granite 4.2 3B/8B, DeepSeek R1-0528) to public mradermacher mirrors; 401/403/404 download errors say the file isn't available; `scripts/catalog-hf-head.sh` + ci-guards HEAD every catalog URL.
+- Connectors: servers that take a pasted token (GitHub, Exa) show a token box with Save token on their row instead of a Sign in button that could never work.
+- Agent: auto-run detected lint (clippy / eslint / ruff) before the edit-verify test step; skip cleanly when none is found.
+- live_eval `--efforts` compares pass rate, tokens, wall time, and USD side by side; Meetings extracts `{owner, action, due, source_quote}` items from a finished transcript.
+- Restricted `explore` subagents to the read-only search tool set (`read_file`, `list_dir`, `grep`, `glob`, `repo_map`, `lsp`) with short summary handoff back to the parent context.
+- Added `exploreModel` configuration lookup in `subagent_policy::explore_model_for` so `explore` helpers use the configured small/fast model when available and fall back to the main model otherwise.
+- Image tools run only when the user asks for a picture, never show an approval card, and wait for a busy local model to free memory instead of failing with an 8 GB message.
+- Add a bounded per-endpoint circuit breaker across MCP, local LLM, and remote xAI endpoints, plus a bounded mid-turn steering interjection queue and active-turn Steer UI controls.
+- CI: the Rust test pick for a pull request always includes grokhub-core, grokhub-agent and xtask, whose guard tests read other crates' files, and the embedded-file guard now reads includes that rustfmt splits over several lines.
+- CI: PRs into beta that touch only ui/ and changelog fragments skip the Rust clippy and test jobs, changelog fragments and ui/ no longer widen the Rust test pick, and ui-shots runs as three parallel parts.
+- Live eval `--provider local` first asks the model for one tool call and stops with the cause when the local server doesn't return it as a structured call, instead of scoring every coding task as failed.
+- The coding eval report counts tries that made no tool call, and says so when no try made one, since that run measured the model server rather than the model.
+- Local Code turns keep going after tool results: llama-server's HTTP error is shown, assistant content is a string, and tool results that overflow the context are shortened and retried once.
+- `lsp` now works in every folder. In a folder you have not trusted in Hooks it starts the language server sandboxed, with build scripts, proc macros and cargo check off.
+- Added read-only `lsp` tool supporting `diagnostics`, `definition`, `references`, and `hover` over installed language servers (`rust-analyzer`, `typescript-language-server`, `pyright-langserver`) with lazy per-session lifecycle, fallback guidance to `grep` / `repo_map`, and 40 KB capped output.
+- MCP connectors connect after sign-in and on launch, and a failed connect shows on the row.
+- Added server-side `image_generation` tool configuration (`action: auto|generate|edit`) and `tool_call_id` replay support across multi-turn image edit conversations while preserving Loadout's post-image-generation stop guard.
+- Extended `grok-imagine-image-2.0` and `grok-imagine-video-1.5` request builders and media tools with `last_frame_url`, `last_frame_file_id`, validated `keyframes` (max 4), `reference_audios`, Files API `file_id` inputs, and `storage_options`.
+- Auto mode runs tools without approval cards; Code local-only weak/no-coding turns fail clearly in-thread instead of confirm cards (never silent Hermes).
+- Local Ollama requests send `options.num_ctx` sized to the prompt plus reply budget (never below the live window, never above the model max), so Ollama no longer silently truncates past its 4k default.
+- Fix system prompt so real OS paths sit before personality (voice), restoring the order the cabin tests expect after the prompt-cache prefix change.
+- Meetings can redact PII in xAI speech transcripts (off by default). Settings → Account can opt into xAI Priority processing on `/v1/responses` (higher token cost; off by default).
+- Keep the system prompt's static prefix byte-identical across turns, and omit tool-calling instructions on no-tool turns so xAI prompt-cache hits stay high.
+- The `lsp` tool starts a language server only in a folder you trust in Hooks, since language servers run code from the folder (build scripts, macros); in other folders it points the agent to `grep` and `repo_map`.
+- A helper's language server now stops when the helper finishes, instead of running until its parent chat is deleted or the app quits.
+- `lsp` works in folders whose path has spaces or non-ASCII characters: diagnostics are no longer lost and locations show as project-relative paths.
+- Once a language server has run for about 20 seconds, `lsp` diagnostics on a clean file answer in about a second instead of always waiting 12 seconds, also for servers that answer diagnostics on request. A just-started server still gets the full wait, so its slow first check is not reported as "No diagnostics".
+- After an xAI outage, a recovery request that ends in an error reply, a Stop, or a cut-off no longer leaves every later xAI request refused until the app restarts.
+- A hosted model that only shows a file in its reply (for example a `file:` code block) no longer has that text written to disk; edit blocks in reply text apply only for models that use the text tool adapter.
+- A steer sent while the agent runs lint and tests after an edit, checks whether it is done, or runs a Stop hook now reaches the model in the same turn instead of being dropped.
+- A project with a ruff config but no ruff installed now skips auto-lint and still runs its tests, instead of spending every fix attempt on "command not found".
+- When a heavy-skill report is replaced for citing files the run never read, the message now lists those files as not read in this run instead of saying they don't exist.
+- Board watch writes back: a PR its Code session opens is linked on the card, and Started cards in the Code tab have Done and Blocked buttons.
+- GitHub issue boards read every open issue (up to 1,000), and project boards read up to 100 items, so a card past the first 50 is no longer missed.
+- An Obsidian card link opens the note in Obsidian.
+- Outside links open only as web pages or Obsidian notes, checked in the app as well as the page.
+- Code tab board watcher: cards in Done or Blocked stay where they are; the watcher no longer moves them back to In Progress or opens a session for them.
+- Code tab board watcher: a Notion board with a Person assignee and Mine set to "me" now finds and claims your cards.
+- Code tab board watcher: when the watcher cannot read a card back after claiming it, the card goes back to its lane and the next poll picks it up again, instead of sitting in In Progress.
+- Code tab board watcher: a poll interval over 30 minutes no longer stops the watcher after a failed poll.
+- Code tab board watcher: two boards with the same card id (such as one Obsidian block id in two vault files) now start both cards, each in its own Code session. Cards started before the update are not started again.
+- Code tab board watcher: a skip that repeats on every poll keeps one activity line with the latest time, so it no longer pushes the claimed and started lines out of the log.
+- Code tab board watcher: a card lease file left empty by a crash is retaken after 90 seconds instead of holding the card forever.
+- Code tab board watcher: claiming an Obsidian card keeps the note's file permissions and its CRLF line endings.
+- Code tab board watcher: two errors from the same poll show as two activity lines.
+- Import Claude session: a session over 8 MB imports its most recent turns instead of failing as too large.
+- Import Claude session: the picker no longer lists sessions from a sibling folder, such as `app-old` for `app`.
+- Meetings: with Redact PII in transcripts on, emails, phone numbers, card numbers and addresses in notes, Talk and speech lines are masked before they are saved.
+- Speech to text: when the Meetings settings file cannot be read, dictation is sent with PII redaction on instead of silently without it.
+- Speech to text: PII redaction no longer asks xAI to send the original words back alongside the redacted transcript.
+- Meetings: action items no longer turn lines such as "Welcome to the standup" or "Revenue will grow by 10%" into items with a made-up owner, and updating the live notes no longer repeats or merges items.
+- Code tab review: a finding with no line number, line numbers sent as text, or braces in the reply's closing words no longer turn the whole review into plain text.
+- Code tab review: switching projects clears the old project's review, so its findings no longer open files in the new project.
+- Code tab review: "Opened <file> at line N." shows only when the editor opened the file; otherwise you see why it could not.
+- Code tab review: after Ask the agent to review, a reply to a different message you sent is no longer shown as the review.
+- Code tab board watcher: a card whose start fails on every poll keeps one claimed line and one error line in the activity log, so it no longer pushes other cards' claimed and started lines out.
+- The Import Claude session picker reads only the newest sessions from this workspace's folders instead of every transcript on disk.
+- A Windows container command that itself exits with 0xC0000142 keeps its output and exit code; only a PowerShell that never started turns the container off.
+- Removed unused code: the nested submenu primitive, the unused code-review parser and a few dead helpers.
+- Windows: the rename update points a taskbar pin of the old app at the new one, recreates moved Start menu and desktop shortcuts so they start in the new folder, and stores the uninstall entry's install folder without quote marks.
+- The window can no longer be made narrower than 640 px, the narrowest width every page is checked at.
+- The model library lists downloads from before the catalog moved to public mirrors under Older downloads, with a one-press Remove, so about 16 GB of files that no longer run is no longer hidden.
+- Removed the unused hosted image-generation tool declaration.
+- Home's Updates tile and the Updates & Drivers page count what's waiting the same way, and a checked GPU driver shows its version on its own row instead of beside the count.
+- Right-click on empty space no longer opens the webview's browser menu; text fields and selected text keep it.
+- The Code tab's message list and its agent/editor divider show a focus ring, and the project buttons wrap at large text sizes.
+- Home, History and Workboard load as their own chunks again.
+- pii-guard also fails a PR whose body or commit messages link a private task-board page.
+- Speech to text: Redact PII now also asks xAI to mask card numbers, card expiry dates and security codes, bank account numbers and routing numbers.
+- Settings → Local AI: new Redact PII in dictation switch for push to talk and voice mode. The Meetings switch Redact PII in transcripts now only masks meeting lines. If you had the Meetings switch on, dictation redaction stays on after the update.
+- Windows: Updates & Drivers and repair checks no longer pop a PowerShell window over the app while they read.
+- CI: the catalog Hugging Face check fails only when a file is gated or gone (401/403/404); an unreachable host now warns instead of failing every PR.
+- QA walkthrough fixes: reject invalid or path-traversal workflow IDs on reset, kill the full child process tree when a workflow command gate times out, cap LSP message framing size and clean up displaced LSP clients, restrict workflow screenshot proof reads to regular files from screenshot checks, route Connector tool-picker and workflow proof external links through `ExternalLink`, prevent double-submit and stale state in workflow approvals and live chat steering, and skip disabled items during Menu arrow navigation.
+- A connector sign-in the user just finished connects without a second approval. A failed, canceled, agent-started, or background refresh still keeps its gate.
+- Beta pre-release builds that have started now finish instead of being cancelled by the next beta merge, so a busy beta still publishes builds.
+- Release: the Windows and macOS installers build the hub sidecar inside the app's own build, so the app reuses every crate the two share instead of compiling them a second time.
+- Loadout menus: safe-triangle hover corridor for nested submenus so diagonal pointer motion keeps the open submenu instead of switching early.
+- Self-heal pipeline: every error gets a category and fingerprint, bounded local heal playbooks, and a redacted on-device report store (no chat, prompts, or file contents; nothing sent off-device).
+- CI: give the Settings nav walk 15s on Windows so main's release-sidecar build cannot flake the 5s default.
+- Code tab Review asks for structured JSON, shows a verdict badge and clickable `file:line` findings, and keeps a markdown fallback when the reply is not JSON.
+- Added `text` edit-format fallback (`SEARCH/REPLACE` and whole-file blocks) routing through existing `search_replace`/`write` checkpoints and verification with strict exact-match validation.
+- Added per-model native tool allowlisting in `model_registry::profile` so allowlisted/capable models stay `native` while unlisted local models default to `text` instead of being excluded from tool-requiring coding turns.
+- Tool output (shell, read, grep, fetch) is capped by a budget from the live context window (10% as tokens, min 1k, max 20k chars); shell keeps head/tail and the spill-file cut. Override with `tool_output_budget.toml` `max_chars`.
+- Built-in skills follow vstack v1.8.1, including log-papercut.
+- Windows: where the Windows 11 process container can't start PowerShell (exit 0xC0000142), the agent's terminal command now says to run it again and the next one runs with the restricted token, instead of every command failing.
+- Windows: Apps & features lists the publisher as Loadout instead of grokhub. Updates keep installing into the folder an earlier version used, and the old registry key is removed.
+- Windows: an update now moves a pre-rename install's Start menu and desktop shortcuts and its start-at-login entry to Loadout, and removes the old program folder and its Apps entry. App data is not touched.
+- Tests: portable `echo_line` / `fail_with` / tmp helpers, with a CI ratchet against unquoted multi-word `echo`, `/tmp/`, and hand-joined `/` path asserts.
+- Workboard: a workflow card shows its steps as a rail on the card, each step passed, doing, checking, failed or blocked, with "2/3 tries" once a check ran. A blocked card says why in one sentence with Retry, which starts the step over. The open card lists each step's check (Pass, Fail, Waiting, Needs you; Needs you opens the usual approval card), its proof (log tail, screenshot, link, a reviewer's reason) and every check newest first with who checked and when. Pick a workflow when you add or edit a card; none is the default.
+- Workboard: a card can run a gated workflow. Each step has what done means and a check (a command, a file, CI on GitHub, a screenshot against its reference, a second model's review, or your OK), and moves on only when its check passes, with the result kept as proof. A failed check goes back to the step with its reason; after three tries the card is Blocked. Ships four workflows: plan to done, a code change, a driver update with a benchmark before and after, and a game mod install.
+- Workflows: build your own in Settings > Playbooks (add, reorder and remove steps, pick each step's check, set the retry cap), edit a copy of a built-in one, and share one as a single file. An import lists every command it runs and needs your yes; a hard-class command not marked risky is refused. New built-ins: shader cache clear, and app update. Check-ins after a pass, a fail or a block speak in your personality, and a blocked workflow shows in Pulse as needing you.
+- xAI client: keep a completed SSE turn through a later socket drop, parse `\r\n` SSE frames, reject unsafe REST resource ids, surface `x-watermark`, and drop retired `grok-build-0.1` from the known catalog.
+- Plugins: one-click official xAI marketplace catalog (`xai-official`), SHA-pinned git installs, and an update badge when the index pin moves.
+
+- Shell (Tauri): `grokhub-shell-v3.8.0-linux-amd64.deb`, `grokhub-shell-v3.8.0-linux-amd64.AppImage`, `GrokHub-Shell-Setup-3.8.0.exe` and `grokhub-shell-v3.8.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.8.0`.
+
 ## 3.7.0 — 2026-11-27
 
 - Share an agent with a paired computer: on the Team page, an agent's form lists the computers paired under Devices > Share, and the ones you tick can message that agent over the app's hub (A2A at `/a2a/v1`). It answers read only, with your sign-in, and the task log names the computer. Stopping share, or unticking a computer, stops its running turns.

@@ -1447,6 +1447,7 @@ mod tests {
             id: content.into(),
             content: content.into(),
             status: status.into(),
+            ..TodoItem::default()
         }
     }
 

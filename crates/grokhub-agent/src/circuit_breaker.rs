@@ -64,6 +64,7 @@ struct Entry {
     consecutive_failures: u32,
     opened_at: Option<Instant>,
     probe_in_flight: bool,
+    probe_started_at: Option<Instant>,
     last_touched: u64,
 }
 
@@ -74,6 +75,7 @@ impl Default for Entry {
             consecutive_failures: 0,
             opened_at: None,
             probe_in_flight: false,
+            probe_started_at: None,
             last_touched: 0,
         }
     }
@@ -148,6 +150,7 @@ impl CircuitBreakerRegistry {
                 if elapsed >= cooldown {
                     entry.state = CircuitState::HalfOpen;
                     entry.probe_in_flight = true;
+                    entry.probe_started_at = Some(now);
                     Ok(())
                 } else {
                     let rem = cooldown.saturating_sub(elapsed);
@@ -160,8 +163,14 @@ impl CircuitBreakerRegistry {
                 }
             }
             CircuitState::HalfOpen => {
-                if !entry.probe_in_flight {
+                let stale = entry.probe_in_flight
+                    && !cooldown.is_zero()
+                    && entry
+                        .probe_started_at
+                        .is_some_and(|started| now.saturating_duration_since(started) >= cooldown);
+                if !entry.probe_in_flight || stale {
                     entry.probe_in_flight = true;
+                    entry.probe_started_at = Some(now);
                     Ok(())
                 } else {
                     Err(CircuitOpenError {
@@ -188,6 +197,7 @@ impl CircuitBreakerRegistry {
         entry.consecutive_failures = 0;
         entry.opened_at = None;
         entry.probe_in_flight = false;
+        entry.probe_started_at = None;
     }
 
     /// End a half-open probe that said nothing about the endpoint's health
@@ -199,6 +209,7 @@ impl CircuitBreakerRegistry {
         if let Some(entry) = guard.entries.get_mut(endpoint) {
             if entry.state == CircuitState::HalfOpen {
                 entry.probe_in_flight = false;
+                entry.probe_started_at = None;
             }
         }
     }
@@ -219,6 +230,7 @@ impl CircuitBreakerRegistry {
             entry.state = CircuitState::Open;
             entry.opened_at = Some(now);
             entry.probe_in_flight = false;
+            entry.probe_started_at = None;
         }
     }
 
@@ -260,6 +272,11 @@ impl CircuitBreakerRegistry {
     pub fn reset(&self, endpoint: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.remove(endpoint);
+    }
+
+    pub fn reset_prefix(&self, prefix: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.retain(|k, _| !k.starts_with(prefix));
     }
 
     pub fn reset_all(&self) {
@@ -396,5 +413,24 @@ mod tests {
             reg.state_at("local:http://127.0.0.1:8765", t0),
             CircuitState::Closed
         );
+    }
+
+    #[test]
+    fn wedged_half_open_probe_expires_after_cooldown() {
+        let reg = CircuitBreakerRegistry::new(CircuitConfig {
+            failure_threshold: 2,
+            cooldown: Duration::from_secs(10),
+            max_endpoints: 8,
+        });
+        let ep = "xai:https://api.x.ai/v1/responses";
+        let t0 = Instant::now();
+        reg.record_failure_at(ep, t0);
+        reg.record_failure_at(ep, t0);
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(reg.check_at(ep, t1), Ok(()));
+        assert!(reg.check_at(ep, t1 + Duration::from_secs(9)).is_err());
+        // Original probe never reported within cooldown; allow a fresh probe.
+        assert_eq!(reg.check_at(ep, t1 + Duration::from_secs(10)), Ok(()));
+        assert!(reg.check_at(ep, t1 + Duration::from_secs(10)).is_err());
     }
 }

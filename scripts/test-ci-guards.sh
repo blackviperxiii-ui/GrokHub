@@ -58,6 +58,7 @@ jobs:
   changes:
     outputs:
       code: \${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true' }}
+      rust: \${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true' }}
       windows: \${{ github.event_name != 'pull_request' || steps.filter.outputs.windows == 'true' || steps.paths.outputs.embedded == 'true' }}
     steps:
       - id: paths
@@ -114,7 +115,7 @@ failed=0
 run_guard() {
   local expect="$1" name="$2" shim="${3:-}" rc=0
   PATH="$TMP/shim:$PATH" FAIL_GIT_SUBCMD="$shim" FAIL_GIT_ARGS="${FAIL_GIT_ARGS:-}" GITHUB_EVENT_NAME=pull_request \
-    GITHUB_BASE_REF=beta GITHUB_PR_LABELS="${LABELS:-none}" \
+    GITHUB_BASE_REF=beta GITHUB_PR_LABELS="${LABELS:-none}" LIB_RS_COMMANDS_MAX="${LIB_RS_COMMANDS_MAX:-557}" \
     bash "$W/scripts/ci-guards.sh" >"$TMP/out.log" 2>&1 || rc=$?
   if { [[ "$expect" == pass && $rc -eq 0 ]] || [[ "$expect" == fail && $rc -ne 0 ]]; }; then
     echo "ok   $name"
@@ -140,6 +141,74 @@ fresh_pr
 printf '// harmless\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "baseline harmless PR passes"
+
+# ---- 22-test-portability: unquoted multi-word echo vs quoted --------------
+# The fixture copies the real baseline; only *new* hits fail the ratchet.
+fresh_pr
+mkdir -p "$W/crates/grokhub-core/src"
+printf '#[test]\nfn bad() {\n    let _ = "echo 2 tests failed";\n}\n' \
+  >"$W/crates/grokhub-core/src/port_tests.rs"
+commit_pr
+run_guard fail "unquoted multi-word echo in a test file fails"
+
+fresh_pr
+mkdir -p "$W/crates/grokhub-core/src"
+printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
+  >"$W/crates/grokhub-core/src/port_tests.rs"
+commit_pr
+run_guard pass "quoted multi-word echo in a test file passes"
+
+# ---- 24-sync-commands: unlisted sync command fails, reasoned/async pass --
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn new_sync() {}\n' >"$W/src-tauri/src/cmd.rs"
+commit_pr
+run_guard fail "unlisted sync tauri command fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn bad_entry() {}\n' >"$W/src-tauri/src/cmd.rs"
+printf 'src-tauri/src/cmd.rs:bad_entry\n' >>"$W/scripts/ci-guards.d/baselines/24-sync-commands.txt"
+commit_pr
+run_guard fail "allowlisted sync tauri command without reason fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nfn listed_sync() {}\n' >"$W/src-tauri/src/cmd.rs"
+printf 'src-tauri/src/cmd.rs:listed_sync # in-memory: test\n' >>"$W/scripts/ci-guards.d/baselines/24-sync-commands.txt"
+commit_pr
+run_guard pass "allowlisted sync tauri command with reason passes"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nasync fn ok_async() {}\n' >"$W/src-tauri/src/cmd.rs"
+commit_pr
+run_guard pass "new async tauri command passes without allowlist"
+
+# ---- 26-feature-folders: new flat ui/src or lib.rs commands fail; feature folders pass --
+fresh_pr
+mkdir -p "$W/ui/src"
+printf 'export const x = 1;\n' >"$W/ui/src/NewWidget.tsx"
+commit_pr
+run_guard fail "new top-level file in ui/src fails"
+
+fresh_pr
+mkdir -p "$W/ui/src/features/widget"
+printf 'export const x = 1;\n' >"$W/ui/src/features/widget/Widget.tsx"
+commit_pr
+run_guard pass "new file under ui/src/features/ passes"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf '#[tauri::command]\nasync fn extra() {}\n' >"$W/src-tauri/src/lib.rs"
+commit_pr
+LIB_RS_COMMANDS_MAX=0 run_guard fail "new tauri command in lib.rs above ratchet fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src/widget"
+printf '#[tauri::command]\nasync fn ok_mod() {}\n' >"$W/src-tauri/src/widget/mod.rs"
+commit_pr
+LIB_RS_COMMANDS_MAX=0 run_guard pass "new tauri command in feature module passes"
 
 run_guard fail "git grep error fails" grep
 run_guard fail "git diff error fails" diff
@@ -207,9 +276,9 @@ commit_pr
 run_guard fail "final sigma and sigma, one name on Windows, fail"
 
 fresh_pr
-mkdir -p "$W/ui/src/Panel" "$W/ui/src/games"
+mkdir -p "$W/ui/src/features/case_test/Panel" "$W/ui/src/features/case_test/games"
 for f in ChatFindBar.tsx chatFind.ts chatFind.test.ts types.d.ts types.ts Panel.tsx Panel/index.tsx Games.tsx games/Wow.tsx straße.ts strasse.ts; do
-  printf 'export {};\n' >"$W/ui/src/$f"
+  printf 'export {};\n' >"$W/ui/src/features/case_test/$f"
 done
 commit_pr
 run_guard pass "distinct module names, a .d.ts beside its module, a same-case folder index, a folder without one, and ß beside ss pass"
@@ -500,6 +569,44 @@ fresh_pr
 sed -i "/^      windows: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
 commit_pr
 run_guard fail "a windows output that ignores the embedded filter is rejected"
+
+fresh_pr
+sed -i "/^      rust: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
+commit_pr
+run_guard fail "a rust output that ignores the embedded filter is rejected"
+
+# The Rust jobs and the test picker skip ui/ and changelog.d/, so crates may
+# not embed from there; the shell (src-tauri/) may.
+fresh_pr
+printf 'const A: &str = include_str!("../../../../ui/src/paletteSynonyms.json");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding a file under ui/ fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../changelog.d/x.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding from changelog.d/ through a computed path fails"
+
+fresh_pr
+mkdir -p "$W/src-tauri/src"
+printf 'const A: &str = include_str!("../../ui/src/paletteSynonyms.json");\n' >"$W/src-tauri/src/frame.rs"
+commit_pr
+run_guard pass "the shell embedding a file under ui/ passes"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../ui/src/paletteSynonyms.json"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "a crate embedding from ui/ through a computed path rustfmt split over lines fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../README.md"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard fail "embedding Markdown through a computed path rustfmt split over lines fails"
+
+fresh_pr
+printf 'const A: &str = include_str!(concat!(env!("OUT_DIR"), "/gui/strings.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+commit_pr
+run_guard pass "a computed path with gui/ in it is not taken for ui/"
 
 REL_YML="$W/.github/workflows/release.yml"
 

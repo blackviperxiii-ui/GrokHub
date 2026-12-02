@@ -95,7 +95,12 @@ impl Ran {
         };
         // Only a command's output is read (test summaries, git's lines), and
         // a background read's or a subagent's, for how its task ended.
-        let output = if command.is_empty() && name != BACKGROUND_READ && name != "spawn_subagent" {
+        let output = if command.is_empty()
+            && name != BACKGROUND_READ
+            && name != "spawn_subagent"
+            && name != crate::tools::registry::TOOL_SEARCH
+            && name != "search_tool"
+        {
             String::new()
         } else {
             head_and_tail(output)
@@ -1574,6 +1579,175 @@ pub fn connections(reply: &str, ran: &[Ran], checked: bool) -> Vec<Finding> {
     out
 }
 
+pub const UNREAD_CARD: &str = "card";
+pub const UNREAD_FILE: &str = "file";
+
+/// Status line when the model repeats a claim of having read external data
+/// after the one note, still calling no tool that could back it.
+pub const NOTHING_READ_LINE: &str = "Nothing was read this turn: the claim above is unverified.";
+
+/// First-person openers; the noun they claim follows within [`CLAIM_WINDOW`] words.
+const CLAIM_LEADS: &[&str] = &[
+    "i see the",
+    "i found the",
+    "i read the",
+    "i checked the",
+    "i pulled up",
+];
+
+/// Present-tense openers that already name what they claim to have read.
+const CLAIM_SAYS: &[(&str, &str)] = &[
+    ("the card says", "card"),
+    ("the issue says", "issue"),
+    ("the file says", "file"),
+];
+
+/// Nouns that need a card source: the board, Notion or GitHub.
+const CARD_NOUNS: &[&str] = &["card", "ticket", "issue", "board", "notion", "pr"];
+
+/// Nouns that need a file source: a read, a search, a listing or a command.
+const FILE_NOUNS: &[&str] = &["file", "log", "code", "repo"];
+
+const CLAIM_WINDOW: usize = 4;
+
+/// Words before a claim that make it a plan, a condition or a hedge.
+const CLAIM_HEDGES: &[&str] = &["if", "when", "once", "until", "unless", "whether", "before"];
+
+/// Tools that read files: a read, a search, a listing, a command.
+const FILE_SOURCES: &[&str] = &[
+    "read_file",
+    "grep",
+    "list_dir",
+    "glob",
+    "repo_map",
+    "run_terminal_command",
+];
+
+/// The tool a call went to: `use_tool` names its connector tool in its arguments.
+fn called_tool(r: &Ran) -> String {
+    if r.name != "use_tool" {
+        return r.name.clone();
+    }
+    serde_json::from_str::<serde_json::Value>(&r.args)
+        .ok()
+        .and_then(|v| {
+            v.get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+fn card_source(name: &str) -> bool {
+    name == "board_cards"
+        || name.starts_with("notion__")
+        || name
+            .split_once("__")
+            .is_some_and(|(server, _)| server.to_lowercase().contains("github"))
+}
+
+/// A successful call this run that could have read data of `kind`.
+fn read_backs(kind: &str, ran: &[Ran]) -> bool {
+    ran.iter().filter(|r| r.ok).any(|r| {
+        let name = called_tool(r);
+        if kind == UNREAD_CARD {
+            card_source(&name)
+        } else {
+            FILE_SOURCES.contains(&name.as_str())
+        }
+    })
+}
+
+/// The kind of data, and the noun, a sentence claims to have read.
+fn claimed_read(sentence: &str) -> Option<(&'static str, String)> {
+    let low = sentence.to_lowercase().replace('\u{2019}', "'");
+    let is_word_start = |at: usize| {
+        low[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+    };
+    for (phrase, noun) in CLAIM_SAYS {
+        if low.match_indices(phrase).any(|(at, _)| is_word_start(at)) {
+            let kind = if *noun == "file" {
+                UNREAD_FILE
+            } else {
+                UNREAD_CARD
+            };
+            return Some((kind, (*noun).to_string()));
+        }
+    }
+    for lead in CLAIM_LEADS {
+        for (at, _) in low.match_indices(lead) {
+            if !is_word_start(at) {
+                continue;
+            }
+            let before: Vec<&str> = low[..at].split_whitespace().collect();
+            if before
+                .iter()
+                .any(|w| CLAIM_HEDGES.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
+            {
+                continue;
+            }
+            let words: Vec<&str> = low[at + lead.len()..]
+                .split_whitespace()
+                .take(CLAIM_WINDOW)
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+                .collect();
+            for (i, word) in words.iter().enumerate() {
+                let plural = word.strip_suffix('s').unwrap_or(word);
+                if *word == "pull" && words.get(i + 1).is_some_and(|n| n.starts_with("request")) {
+                    return Some((UNREAD_CARD, "pull request".into()));
+                }
+                if let Some(noun) = CARD_NOUNS.iter().find(|n| **n == *word || **n == plural) {
+                    // "I found the issue" in a debugging turn is a diagnosis; a
+                    // tracker issue is named by where or which it is.
+                    let tracker_issue = words.get(i + 1).is_some_and(|next| {
+                        matches!(*next, "on" | "in" | "from" | "at" | "number")
+                            || (!next.is_empty() && next.chars().all(|c| c.is_ascii_digit()))
+                    });
+                    if *noun == "issue" && !tracker_issue {
+                        continue;
+                    }
+                    return Some((UNREAD_CARD, (*noun).to_string()));
+                }
+                if let Some(noun) = FILE_NOUNS.iter().find(|n| **n == *word || **n == plural) {
+                    return Some((UNREAD_FILE, (*noun).to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The reply says it saw or read a card, ticket, issue, board, PR, file, log,
+/// code or repo, and no successful call this run of the right source kind
+/// read one. A card claim needs `board_cards`, a Notion tool or a GitHub tool;
+/// a file claim needs a read, a search, a listing or a command. A hedge, a
+/// question or a plan ("let me pull up the card") is no claim. One finding
+/// per kind; its detail is the note the model gets.
+pub fn unread_data(reply: &str, ran: &[Ran]) -> Vec<Finding> {
+    let mut out: Vec<Finding> = Vec::new();
+    for sentence in sentences(reply) {
+        if unsure(&sentence) {
+            continue;
+        }
+        let Some((kind, noun)) = claimed_read(&sentence) else {
+            continue;
+        };
+        if kinds_has(&out, kind) || read_backs(kind, ran) {
+            continue;
+        }
+        out.push(Finding {
+            kind,
+            detail: format!(
+                "You said you saw the {noun} but no tool read it this turn. Run the tool now, or say you haven't checked yet."
+            ),
+        });
+    }
+    out
+}
+
 fn kinds_has(found: &[Finding], kind: &str) -> bool {
     found.iter().any(|f| f.kind == kind)
 }
@@ -2051,5 +2225,108 @@ mod tests {
         ] {
             assert!(is_test_command(command), "{command}");
         }
+    }
+    const CARD_CLAIM: &str =
+        "Yeah, I see the card... It's that thing about checking out the agent code structure";
+
+    fn tool(name: &str, ok: bool) -> Ran {
+        Ran::new(name, "{}", ok, "{\"title\":\"Nyx trial 1\"}")
+    }
+
+    #[test]
+    fn a_card_claim_with_no_tool_result_is_a_card_finding() {
+        let found = unread_data(CARD_CLAIM, &[]);
+        assert_eq!(kinds(&found), vec!["card"]);
+        assert_eq!(
+            found[0].detail,
+            "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet."
+        );
+    }
+
+    #[test]
+    fn only_a_successful_call_of_the_right_source_backs_a_card_claim() {
+        assert!(unread_data(CARD_CLAIM, &[tool("board_cards", true)]).is_empty());
+        assert!(unread_data(CARD_CLAIM, &[tool("notion__notion-fetch", true)]).is_empty());
+        assert!(unread_data(CARD_CLAIM, &[tool("github__get_issue", true)]).is_empty());
+        let via_use_tool = Ran::new(
+            "use_tool",
+            r#"{"name":"notion__notion-fetch","arguments":{}}"#,
+            true,
+            "ok",
+        );
+        assert!(unread_data(CARD_CLAIM, &[via_use_tool]).is_empty());
+        assert_eq!(
+            kinds(&unread_data(CARD_CLAIM, &[tool("read_file", true)])),
+            vec!["card"]
+        );
+        assert_eq!(
+            kinds(&unread_data(CARD_CLAIM, &[tool("board_cards", false)])),
+            vec!["card"]
+        );
+        assert_eq!(
+            kinds(&unread_data(
+                CARD_CLAIM,
+                &[tool("notion__notion-fetch", false)]
+            )),
+            vec!["card"]
+        );
+    }
+
+    #[test]
+    fn hedges_plans_questions_and_plain_statements_are_no_claim() {
+        for reply in [
+            "I haven't checked the card yet.",
+            "Let me pull up the card.",
+            "I can't see the card from here.",
+            "Which card do you mean?",
+            "The card format is a title plus a Result field.",
+            "Once I see the card I'll start.",
+            "If I found the file I would edit it.",
+            "I found the issue: the loop never ends.",
+            "I see the issue with your loop.",
+        ] {
+            assert!(unread_data(reply, &[]).is_empty(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_file_claim_needs_a_read_a_search_a_listing_or_a_command() {
+        let reply = "I read the file and it has three tests.";
+        assert_eq!(kinds(&unread_data(reply, &[])), vec!["file"]);
+        for name in ["read_file", "grep", "list_dir", "run_terminal_command"] {
+            assert!(unread_data(reply, &[tool(name, true)]).is_empty(), "{name}");
+        }
+        assert_eq!(
+            kinds(&unread_data(reply, &[tool("read_file", false)])),
+            vec!["file"]
+        );
+        assert_eq!(
+            kinds(&unread_data(reply, &[tool("board_cards", true)])),
+            vec!["file"]
+        );
+    }
+
+    #[test]
+    fn other_claim_phrases_and_nouns_are_read() {
+        for (reply, kind) in [
+            ("The card says to fix the parser.", "card"),
+            ("The issue says it fails on Windows.", "card"),
+            ("The file says the port is 8080.", "file"),
+            ("I pulled up the ticket.", "card"),
+            ("I checked the pull request.", "card"),
+            ("I found the issue on GitHub.", "card"),
+            ("I found the issue #12 on the board.", "card"),
+            ("I checked the log.", "file"),
+            ("I see the repo is a Rust workspace.", "file"),
+        ] {
+            assert_eq!(kinds(&unread_data(reply, &[])), vec![kind], "{reply}");
+        }
+        let both = unread_data("I see the card. I read the file.", &[]);
+        assert_eq!(kinds(&both), vec!["card", "file"]);
+    }
+
+    #[test]
+    fn a_read_of_the_file_reply_from_a_real_read_is_unchanged() {
+        assert!(unread_data("I read probe.txt: 3 lines.", &[tool("read_file", true)]).is_empty());
     }
 }

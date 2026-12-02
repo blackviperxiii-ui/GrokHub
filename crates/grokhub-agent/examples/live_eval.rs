@@ -3,7 +3,7 @@
 //!
 //! GROKHUB_EVAL_API_KEY=... cargo run -p grokhub-agent --example live_eval -- \
 //!     --budget-usd 1.00 [--k 3] [--model grok-4.3] [--effort low] \
-//!     [--efforts low,medium,high,xhigh] [--only recall] \
+//!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|local-first] \
 //!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills] \
 //!     [--ablate-skill <skill-name>] [--skill-override <path>] [--out report.md]
 //!
@@ -128,6 +128,10 @@ fn main() {
                 efforts = Some(grokhub_agent::parse_efforts(&value).unwrap_or_else(|e| fail(&e)));
             }
             "--only" => opts.only = Some(value),
+            "--routing-arm" => {
+                opts.routing_arm =
+                    Some(grokhub_agent::RoutingArm::parse(&value).unwrap_or_else(|e| fail(&e)));
+            }
             "--ab" => {
                 ab_flag(&value).unwrap_or_else(|e| fail(&e));
                 opts.ab = Some(value);

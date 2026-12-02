@@ -787,6 +787,17 @@ struct ToolOutputSummaryCall {
     usage: Usage,
 }
 
+fn preview_slice(output: &str, cap: usize) -> (&str, bool) {
+    if output.len() <= cap {
+        return (output, false);
+    }
+    let mut end = cap;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&output[..end], true)
+}
+
 fn request_tool_output_summary(
     client: &dyn ModelClient,
     cancel: &CancelToken,
@@ -802,11 +813,7 @@ fn request_tool_output_summary(
         return Err(CompactError::Cancelled);
     }
     let preview_cap = 48_000usize;
-    let (preview, clipped) = if output.len() > preview_cap {
-        (output.get(..preview_cap).unwrap_or(output), true)
-    } else {
-        (output, false)
-    };
+    let (preview, clipped) = preview_slice(output, preview_cap);
     let clip_note = if clipped {
         "\n(note: body truncated for the summary call; the full text is spooled on disk)\n"
     } else {
@@ -3864,5 +3871,18 @@ mod tests {
             projected_prompt_tokens(&items, Some((150_000, 5))),
             all * 4 / 3
         );
+    }
+
+    #[test]
+    fn preview_slice_truncates_on_utf8_char_boundary() {
+        let mut s = "a".repeat(7);
+        s.push('é'); // 2 bytes at indices 7..9
+        s.push_str("tail");
+        let (slice, clipped) = preview_slice(&s, 8);
+        assert!(clipped);
+        assert_eq!(slice, "aaaaaaa");
+        let (full, clipped_full) = preview_slice(&s, s.len());
+        assert!(!clipped_full);
+        assert_eq!(full, s);
     }
 }

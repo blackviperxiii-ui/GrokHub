@@ -50,6 +50,7 @@ import { CodeRevert } from "./CodeRevert";
 import { inShell } from "./transport";
 import { useCardFocus } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
+import "./Code.css";
 
 /** Right-column panes (former under-stack panels). */
 export type CodeSideTab = "projects" | "editor" | "tests" | "skills" | "helpers" | "settings";
@@ -195,7 +196,7 @@ export function Code({
   /** The session in the agent window, and the folder it works in. */
   const [session, setSession] = useState<string>();
   const [folder, setFolder] = useState("");
-  /** The session started here, so it has a lead and its plan can be edited. */
+  /** The session started here, so it has a lead: the Tasks panel follows it live. */
   const [lead, setLead] = useState(false);
   const [left, setLeft] = useState<CodeLeftOff | null>(null);
   const [busy, setBusy] = useState(false);
@@ -258,7 +259,7 @@ export function Code({
   }, []);
 
   /** A saved project session: always opens in the agent window. Hangout Chat
-   * no longer lists these; App vacates Chat when the agent takes the same id. */
+   * no longer lists these; Chat and Code keep independent session ids. */
   function openSession(id: string) {
     const show = () => setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
     codeSessionBind(id).then(show, show);
@@ -446,31 +447,32 @@ export function Code({
           stop and a reply landing on another tab would be lost. */}
       <aside className="code-agent" aria-label="Agent window">
         <header className="code-head">
-          <h3>{AGENT_TITLE}</h3>
-          {localOnlyRoute && (
-            <span className="code-route-chip local" data-route="local" aria-label="Model route: Local">
-              Local
-            </span>
-          )}
-          {folder && (
-            <span className="note" title={folder}>
-              {worksIn(folder)}
-            </span>
-          )}
+          <div className="code-agent-title-group">
+            <h3>{AGENT_TITLE}</h3>
+            {localOnlyRoute && (
+              <span className="code-route-chip local" data-route="local" aria-label="Model route: Local">
+                Local
+              </span>
+            )}
+            {folder && (
+              <span className="note" title={folder}>
+                {worksIn(folder)}
+              </span>
+            )}
+          </div>
           {left && (
-            <span className="note" title={left.goal}>
-              {leftOffLine(left)}
-            </span>
-          )}
-          {left && (
-            <button type="button" className="quiet" disabled={busy} onClick={resume}>
-              {RESUME}
-            </button>
+            <div className="code-agent-meta">
+              <span className="note" title={left.goal}>
+                {leftOffLine(left)}
+              </span>
+              <button type="button" className="quiet code-agent-resume" disabled={busy} onClick={resume}>
+                {RESUME}
+              </button>
+            </div>
           )}
         </header>
         <Chat
           embedded
-          lead={lead}
           active={shown}
           prefill={prefill}
           open={open}
@@ -515,7 +517,27 @@ export function Code({
       />
       <Activity mode={shown ? "visible" : "hidden"}>
         <section className="code code-side" aria-label="Code">
-          <div className="code-side-tabs" role="tablist" aria-label="Code panels">
+          <div
+            className="code-side-tabs"
+            role="tablist"
+            aria-label="Code panels"
+            onKeyDown={(event) => {
+              const idx = CODE_SIDE_TABS.findIndex((t) => t.id === sideTab);
+              if (idx < 0) return;
+              let nextIdx = -1;
+              if (event.key === "ArrowRight") nextIdx = (idx + 1) % CODE_SIDE_TABS.length;
+              else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + CODE_SIDE_TABS.length) % CODE_SIDE_TABS.length;
+              else if (event.key === "Home") nextIdx = 0;
+              else if (event.key === "End") nextIdx = CODE_SIDE_TABS.length - 1;
+              if (nextIdx < 0) return;
+              event.preventDefault();
+              const nextTab = CODE_SIDE_TABS[nextIdx];
+              selectSideTab(nextTab.id);
+              const target = document.getElementById(`code-side-tab-${nextTab.id}`);
+              target?.focus();
+              target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }}
+          >
             {CODE_SIDE_TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -525,7 +547,10 @@ export function Code({
                 aria-selected={sideTab === tab.id}
                 aria-controls={`code-side-panel-${tab.id}`}
                 tabIndex={sideTab === tab.id ? 0 : -1}
-                onClick={() => selectSideTab(tab.id)}
+                onClick={(event) => {
+                  selectSideTab(tab.id);
+                  event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                }}
               >
                 {tab.label}
               </button>
@@ -806,6 +831,7 @@ function CodeWorkspace({
     stopAsked.current = false;
     try {
       const result = await codeTestRun(cmd, confirmed);
+      if (!result) throw new Error("No test result returned.");
       setLog(
         result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
       );
@@ -860,7 +886,7 @@ function CodeWorkspace({
           </label>
           <button
             type="button"
-            className={command.trim() ? "code-run cta" : "code-run"}
+            className={command.trim() && !confirming ? "code-run cta" : "code-run"}
             onClick={() => void requestRun()}
             disabled={running || !command.trim()}
           >
@@ -969,7 +995,7 @@ function CodeWorkspace({
       <header className="code-head">
         <div>
           {repo?.isRepo && (
-            <div className="note">
+            <div className="code-branch-line">
               {repo.branch ? `On ${repo.branch}` : "Detached HEAD"}
               {repo.upstream ? ` → ${repo.upstream}` : ""}
               {sync}

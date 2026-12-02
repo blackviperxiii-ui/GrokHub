@@ -93,6 +93,7 @@ pub fn apply_sample(body: &mut Value, model: &str) {
 #[derive(Debug, Default)]
 pub struct LoopGuard {
     tokens: Vec<String>,
+    ws_run: usize,
     stopped: bool,
 }
 
@@ -106,6 +107,7 @@ impl LoopGuard {
         if self.stopped || token.is_empty() {
             return false;
         }
+        self.ws_run = 0;
         self.tokens.push(token.to_string());
         if run_len(&self.tokens) >= SAME_TOKEN_LIMIT || phrase_repeated(&self.tokens) {
             self.stopped = true;
@@ -115,6 +117,24 @@ impl LoopGuard {
             self.tokens.drain(0..extra);
         }
         true
+    }
+
+    /// Track consecutive whitespace characters and stop if they hit `SAME_TOKEN_LIMIT`.
+    /// Returns the byte length of `ws` that fit before stopping.
+    fn push_whitespace(&mut self, ws: &str) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        let mut kept_bytes = 0;
+        for (idx, ch) in ws.char_indices() {
+            self.ws_run += 1;
+            if self.ws_run >= SAME_TOKEN_LIMIT {
+                self.stopped = true;
+                return idx;
+            }
+            kept_bytes = idx + ch.len_utf8();
+        }
+        kept_bytes
     }
 }
 
@@ -126,7 +146,8 @@ pub fn keep_prefix<'a>(guard: &mut LoopGuard, piece: &'a str) -> &'a str {
     }
     let spans = token_spans(piece);
     if spans.is_empty() {
-        return piece;
+        let end = guard.push_whitespace(piece);
+        return &piece[..end];
     }
     let mut end = 0;
     let mut kept_all = true;
@@ -141,8 +162,13 @@ pub fn keep_prefix<'a>(guard: &mut LoopGuard, piece: &'a str) -> &'a str {
             break;
         }
     }
-    // A piece that was kept in full still has the space after its last word.
+    // A piece that was kept in full still tracks any trailing whitespace run.
     if kept_all {
+        let tail = &piece[end..];
+        let kept_ws = guard.push_whitespace(tail);
+        if guard.stopped() {
+            return &piece[..end + kept_ws];
+        }
         return piece;
     }
     &piece[..end]
@@ -326,5 +352,24 @@ mod tests {
         apply_sample(&mut open, "local");
         assert_eq!(open["max_tokens"], json!(2048));
         assert_eq!(open["repetition_penalty"].as_f64(), Some(1.1));
+    }
+
+    #[test]
+    fn repeated_whitespace_deltas_trigger_loop_guard() {
+        let mut guard = LoopGuard::default();
+        for i in 0..80 {
+            let chunk = keep_prefix(&mut guard, "\n");
+            if i >= SAME_TOKEN_LIMIT - 1 {
+                assert!(guard.stopped());
+                assert_eq!(chunk, "");
+            }
+        }
+        assert!(guard.stopped());
+
+        let mut single_chunk = LoopGuard::default();
+        let repeated = "\n".repeat(80);
+        let kept = keep_prefix(&mut single_chunk, &repeated);
+        assert!(single_chunk.stopped());
+        assert_eq!(kept.chars().count(), SAME_TOKEN_LIMIT - 1);
     }
 }

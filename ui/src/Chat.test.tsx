@@ -3,7 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { DELETE_ASK_QUESTION, DELETE_MESSAGE_LABEL, DELETE_REPLY_QUESTION, MESSAGE_MENU_LABEL } from "./DeleteMessage";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  Answer,
   Approvals,
   ChatEnvelope,
   ChatEvent,
@@ -39,7 +38,6 @@ const api = vi.hoisted(() => ({
         quietStart: "",
         quietEnd: "",
         dailyTokenBudget: 0,
-        pauseOverBudget: false,
         lane: "coding",
       },
       budgets: [],
@@ -50,11 +48,12 @@ const api = vi.hoisted(() => ({
     vi.fn<
       (tray: boolean, ws: string, approvals: Approvals, desk: boolean) => Promise<Settings>
     >(),
-  answerPermission: vi.fn<(id: string, callId: string, answer: Answer) => Promise<void>>(),
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
   steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
-  readTurn: vi.fn((text: string) => Promise.resolve({ route: "queue", text, ack: "Queued for after this reply" })),
+  readTurn: vi.fn((text: string) =>
+    Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
+  ),
   sideChat:
     vi.fn<(id: string, sideId: string, question: string, ask: string, soFar: string) => Promise<string>>(),
   tellMain: vi.fn<(id: string, question: string, answer: string) => Promise<{ text: string; steered: boolean }>>(),
@@ -118,6 +117,7 @@ vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
   getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
   onTasksChanged: () => Promise.resolve(() => {}),
+  workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),
   stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
   commandBoxApprove: api.commandBoxApprove,
@@ -131,7 +131,6 @@ vi.mock("./api", () => ({
   getBehavior: api.getBehavior,
   composerGhostSuggest: api.composerGhostSuggest,
   saveSettings: api.saveSettings,
-  answerPermission: api.answerPermission,
   cancelChat: api.cancelChat,
   chatPicture: api.chatPicture,
   steerChat: api.steerChat,
@@ -206,10 +205,7 @@ import {
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
-  STOP_ASKING_DONE,
   type Item,
-  waitingLine,
-  type QueueAct,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 
@@ -229,7 +225,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -298,7 +294,6 @@ describe("Chat", () => {
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
     for (const fn of [
       api.sendChat,
-      api.answerPermission,
       api.cancelChat,
       api.closeChat,
       api.answerElicit,
@@ -323,7 +318,6 @@ describe("Chat", () => {
         quietStart: "",
         quietEnd: "",
         dailyTokenBudget: 0,
-        pauseOverBudget: false,
         lane: "coding",
       },
       budgets: [],
@@ -343,7 +337,6 @@ describe("Chat", () => {
         quietStart: "",
         quietEnd: "",
         dailyTokenBudget: 0,
-        pauseOverBudget: false,
         lane: "coding",
       },
       budgets: [],
@@ -383,7 +376,6 @@ describe("Chat", () => {
         quietStart: "",
         quietEnd: "",
         dailyTokenBudget: 0,
-        pauseOverBudget: false,
         lane: "coding",
       },
       budgets: [],
@@ -842,6 +834,8 @@ describe("Chat", () => {
       detail: `IMAGINE: ${made}`,
       picture: made,
     });
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     const picture = await screen.findByRole("img", { name: "The picture this made" });
     expect(picture).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     expect(api.chatPicture.mock.calls).toEqual([[made]]);
@@ -862,11 +856,40 @@ describe("Chat", () => {
       detail: "IMAGINE: /etc/a.png",
       picture: "/etc/a.png",
     });
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     await waitFor(() => expect(api.chatPicture).toHaveBeenCalledWith("/etc/a.png"));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
     expect(screen.getByText("IMAGINE: /etc/a.png")).toBeInTheDocument();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
+  });
+
+  it("show thinking off draws no Thought card, and on draws that one line", async () => {
+    const line = "I should follow the chip format and the Sarcastic Sidekick rules.";
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const finishOff = holdTurn();
+    const off = render(<Chat onOpenSettings={() => {}} />);
+    const offId = await startTurn("hey, what's up");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(offId, { kind: "thought", text: line });
+    emit(offId, { kind: "text", text: "Rough week, sorry you're sick." });
+    expect(screen.queryAllByText("Thought process")).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.getByText("Rough week, sorry you're sick.")).toBeInTheDocument();
+    finishOff();
+    off.unmount();
+
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: true });
+    const finishOn = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const onId = await startTurn("hey, what's up");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(onId, { kind: "thought", text: line });
+    expect(screen.getAllByText("Thought process")).toHaveLength(1);
+    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    finishOn();
   });
 
   it("find searches thoughts, and folding them keeps the match the person is on", async () => {
@@ -906,6 +929,7 @@ describe("Chat", () => {
 
     expect(screen.getAllByText("Thought process")).toHaveLength(2);
     expect(screen.getByText("Need a snapshot.")).toBeVisible();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
     expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
     const [first] = screen.getAllByRole("button", { name: "Collapse" });
     expect(first).toHaveAttribute("aria-expanded", "true");
@@ -915,17 +939,19 @@ describe("Chat", () => {
     expect(screen.queryByText("Now write.")).toBeNull();
     expect(screen.queryByText("Thought process")).toBeNull();
     expect(screen.getAllByText("Thought")).toHaveLength(2);
-    const expands = screen.getAllByRole("button", { name: "Expand" });
-    expect(expands).toHaveLength(2);
-    await userEvent.click(expands[0]);
+    // Two thought rows + one tools row, all collapsed.
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
+    const thoughtExpand = screen.getAllByText("Thought")[0].closest('[data-role="thought"]')!
+      .querySelector("button")!;
+    await userEvent.click(thoughtExpand);
     expect(screen.getByText("Need a snapshot.")).toBeVisible();
     expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(1);
+    expect(screen.getAllByText("Thought")).toHaveLength(1);
     expect(screen.getByText("Done.")).toBeVisible();
     // Collapse on the one opened by hand folds it again with the rest.
     await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
   });
 
   it("after Collapse a new thought in that chat starts folded, and a fresh chat starts open", async () => {
@@ -938,7 +964,8 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
     emit(id, { kind: "thought", text: "Plan two." });
     expect(screen.queryByText("Plan two.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    // Two thoughts + one tools row.
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
@@ -967,6 +994,120 @@ describe("Chat", () => {
     expect(screen.getByText("Thought")).toBeVisible();
     expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Done.")).toBeVisible();
+  });
+
+  it("three consecutive tools fold into one Used 3 tools row, collapsed with no ToolCard detail", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("use tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "completed", detail: "query" });
+    emit(id, { kind: "tool", id: "t3", title: "write_file", status: "completed", detail: "b.txt" });
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    const row = screen.getByText("Used 3 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(row).toHaveAttribute("data-role", "tools");
+    expect(within(row).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".card.tool")).toBeNull();
+    expect(screen.queryByText("a.txt")).toBeNull();
+    await userEvent.click(within(row).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("read_file")).toBeVisible();
+    expect(screen.getByText("web_search")).toBeVisible();
+    expect(screen.getByText("write_file")).toBeVisible();
+    expect(screen.getByText("a.txt")).toBeVisible();
+    expect(document.querySelectorAll(".card.tool")).toHaveLength(3);
+  });
+
+  it("one tool reads Used 1 tool", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("one tool");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.queryByText("Used 1 tools")).toBeNull();
+  });
+
+  it("a thought between tool calls makes two Used N tools groups", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("split tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "thought", text: "Next." });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    emit(id, { kind: "tool", id: "t3", title: "write_file", status: "done", detail: "" });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+  });
+
+  it("a permission card between calls stays visible outside the tools group", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("ask first");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, {
+      kind: "permission",
+      id: "p1",
+      title: "Run shell",
+      action: "ls",
+      reason: "list files",
+    });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    expect(screen.getAllByText(/^Used 1 tool$/)).toHaveLength(2);
+    expect(screen.getByText("Run shell")).toBeVisible();
+    expect(screen.getByText("ls")).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("the tools fold state survives a re-render the same way thoughts do", async () => {
+    const finish = holdTurn();
+    const view = render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("fold tools");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "completed", detail: "q" });
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("read_file")).toBeVisible();
+    view.rerender(<Chat onOpenSettings={() => {}} />);
+    expect(screen.getByText("read_file")).toBeVisible();
+    expect(within(screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement).getByRole("button", { name: "Collapse" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  it("Code agent window after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await userEvent.type(screen.getByLabelText("Message the agent"), "code run{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+    const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+    emit(id, { kind: "thought", text: "I will read the file." });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "main.rs" });
+    emit(id, { kind: "tool", id: "t2", title: "edit_file", status: "completed", detail: "patched" });
+    emit(id, { kind: "text", text: "Patched." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(screen.queryByText("I will read the file.")).toBeNull();
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(document.querySelector(".card.tool")).toBeNull();
+    const thought = screen.getByText("Thought").closest('[data-role="thought"]') as HTMLElement;
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(within(thought).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Patched.")).toBeVisible();
   });
 
   it("a secret typed on a form card is scrubbed from the reply already on the page", async () => {
@@ -1408,7 +1549,7 @@ describe("Chat", () => {
   });
 
   it("/deep-research sends the line as typed and runs no second command", async () => {
-    api.runSlash.mockReset().mockResolvedValue({ kind: "queue", text: "/deep-research harbor tides" });
+    api.runSlash.mockReset().mockResolvedValue({ kind: "turn", text: "/deep-research harbor tides" });
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "/deep-research harbor tides{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
@@ -1543,68 +1684,45 @@ describe("Chat", () => {
     expect(mine.querySelector("strong, b")).toBeNull();
   });
 
-  it("shows a permission card and Allow once answers it", async () => {
+  it("a permission event draws no card: nothing waits for an OK", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write a note");
 
-    emit(id, {
-      kind: "permission",
-      id: "call-1",
-      title: "write",
-      action: "note.txt",
-      reason: "",
-    });
-    const card = screen.getByRole("group", { name: "Approve write" });
-    expect(card).toHaveTextContent("Loadout wants to run write");
-    expect(card).toHaveTextContent("note.txt");
-
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenCalledWith(id, "call-1", "allow");
-    expect(card).toHaveTextContent("Allowed once");
+    emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
+    expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
+    expect(screen.queryByText("Loadout wants to run")).toBeNull();
+    expect(screen.queryByText("note.txt")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   });
 
-  it("an answer that doesn't reach the agent gives the buttons back", async () => {
+  it("a permission event leaves no Allow, Deny or Always allow to press", async () => {
     holdTurn();
-    api.answerPermission.mockRejectedValueOnce("Can't reach Loadout on your computer. Is it open?");
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write a note");
 
     emit(id, { kind: "permission", id: "call-9", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-
-    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach Loadout on your computer.");
-    const card = screen.getByRole("group", { name: "Approve write" });
-    expect(card).not.toHaveTextContent("Allowed once");
-    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "call-9", "allow");
-    expect(card).toHaveTextContent("Allowed once");
+    const names = screen.getAllByRole("button").map((button) => button.textContent);
+    for (const name of ["Allow once", "Deny", "Always allow", "Stop asking me"]) {
+      expect(names).not.toContain(name);
+    }
   });
 
-  it("Deny and Always allow send their answers", async () => {
+  it("an answered event marks nothing Denied or Always allowed", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("go");
 
     emit(id, { kind: "permission", id: "a", title: "write", action: "a.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Deny" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "a", "deny");
-    expect(screen.getByText("Denied")).toBeInTheDocument();
-
-    emit(id, {
-      kind: "permission",
-      id: "b",
-      title: "run_terminal_command",
-      action: "ls",
-      reason: "",
-    });
-    await userEvent.click(screen.getByRole("button", { name: "Always allow" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "b", "always");
-    expect(screen.getByText("Always allowed")).toBeInTheDocument();
+    emit(id, { kind: "answered", id: "a", answer: "deny" });
+    emit(id, { kind: "permission", id: "b", title: "run_terminal_command", action: "ls", reason: "" });
+    emit(id, { kind: "answered", id: "b", answer: "always" });
+    expect(screen.queryByText("Denied")).toBeNull();
+    expect(screen.queryByText("Always allowed")).toBeNull();
   });
 
-  it("a merge request's card says what it is and offers only Allow once and Deny", async () => {
+  it("a merge request draws no card either", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("merge it");
@@ -1616,19 +1734,11 @@ describe("Chat", () => {
       action: "3 files (1 new, 2 changed, 0 deleted) into /home/user/my-app: Fix the parser",
       reason: "",
     });
-    const card = screen.getByRole("group", { name: "Approve merge_subagent_work" });
-    expect(card.textContent).toBe(
-      "Loadout wants to merge a helper's work into the project" +
-        "3 files (1 new, 2 changed, 0 deleted) into /home/user/my-app: Fix the parser" +
-        "Allow onceDeny",
-    );
-    expect(within(card).getAllByRole("button").map((button) => button.textContent)).toEqual(["Allow once", "Deny"]);
-
-    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "m1", "allow");
+    expect(screen.queryByRole("group", { name: "Approve merge_subagent_work" })).toBeNull();
+    expect(screen.queryByText("Loadout wants to merge a helper's work into the project")).toBeNull();
   });
 
-  it("a card nobody answered is retired when the turn ends", async () => {
+  it("a turn that ends after a permission event leaves no Not run line", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write it");
@@ -1637,12 +1747,12 @@ describe("Chat", () => {
     await userEvent.click(screen.getByRole("button", { name: "Stop" }));
     finish();
 
-    expect(await screen.findByText("Not run: the turn ended")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeVisible());
+    expect(screen.queryByText("Not run: the turn ended")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
-    expect(api.answerPermission).not.toHaveBeenCalled();
   });
 
-  it("Halt retires every waiting card as halted and says so once", async () => {
+  it("Halt retires a waiting question as halted, draws no permission card, and says so once", async () => {
     let finish: (stop: string) => void = () => {};
     api.sendChat.mockImplementation(() => new Promise<string>((resolve) => (finish = resolve)));
     render(<Chat onOpenSettings={() => {}} />);
@@ -1663,12 +1773,11 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "halted" });
     await act(async () => finish("halted"));
 
-    expect(screen.getByText("Not run: halted")).toBeInTheDocument();
+    expect(screen.queryByText("Not run: halted")).toBeNull();
     expect(screen.getByText("Not answered: halted.")).toBeInTheDocument();
     expect(screen.getAllByText(HALTED_LINE)).toHaveLength(1);
     expect(screen.getByText(HALTED_LINE)).toHaveAttribute("role", "status");
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
-    expect(api.answerPermission).not.toHaveBeenCalled();
   });
 
   it("a turn that comes back halted settles its cards even if the done event was missed", async () => {
@@ -1677,15 +1786,25 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("type it");
 
-    emit(id, { kind: "permission", id: "e", title: "type", action: "hi", reason: "" });
+    emit(id, {
+      kind: "elicit",
+      id: "ask-e",
+      server: "Question",
+      message: "Which window?",
+      mode: "form",
+      url: "",
+      fieldName: "answer",
+      fieldTitle: "Your answer",
+      secret: false,
+    });
     await act(async () => finish("halted"));
 
-    expect(screen.getByText("Not run: halted")).toBeInTheDocument();
+    expect(screen.getByText("Not answered: halted.")).toBeInTheDocument();
     expect(screen.getByText(HALTED_LINE)).toBeInTheDocument();
-    expect(screen.queryByText("Not run: the turn ended")).toBeNull();
+    expect(screen.queryByText("Not answered: the turn ended.")).toBeNull();
   });
 
-  it("a Deny from a notification shows on its card", async () => {
+  it("a Deny from a notification draws no card", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("write both");
@@ -1694,24 +1813,18 @@ describe("Chat", () => {
     emit(id, { kind: "permission", id: "n2", title: "edit", action: "m.txt", reason: "" });
     emit(id, { kind: "answered", id: "n1", answer: "deny" });
 
-    expect(screen.getByRole("group", { name: "Approve write" })).toHaveTextContent("Denied");
-    const other = screen.getByRole("group", { name: "Approve edit" });
-    expect(other).not.toHaveTextContent("Denied");
-    expect(screen.getAllByRole("button", { name: "Allow once" })).toHaveLength(1);
-    expect(api.answerPermission).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Approve edit" })).toBeNull();
+    expect(screen.queryByText("Denied")).toBeNull();
   });
 
-  it("an answer that comes after the turn ended leaves the card ended", () => {
-    const ended: Item[] = [
-      { kind: "permission", id: "a", title: "write", action: "", reason: "", answer: "ended" },
-      { kind: "permission", id: "b", title: "write", action: "", reason: "", answer: "allow" },
+  it("permission and answered events add nothing to the log", () => {
+    const items: Item[] = [
+      { kind: "user", text: "go" },
+      { kind: "assistant", text: "Done.", streaming: false },
     ];
-    expect(applyEvent(ended, { kind: "answered", id: "a", answer: "deny" })).toEqual(ended);
-    const halted: Item[] = [{ kind: "permission", id: "h", title: "type", action: "", reason: "", answer: "halted" }];
-    expect(applyEvent(halted, { kind: "answered", id: "h", answer: "deny" })).toEqual(halted);
-    expect(applyEvent(ended, { kind: "answered", id: "b", answer: "deny" })[1]).toMatchObject({
-      answer: "deny",
-    });
+    expect(applyEvent(items, { kind: "permission", id: "a", title: "write", action: "", reason: "" })).toEqual(items);
+    expect(applyEvent(items, { kind: "answered", id: "a", answer: "deny" })).toEqual(items);
   });
 
   it("a reply that hasn't started shows a thinking orb, and a lookup tool a searching one", async () => {
@@ -1759,7 +1872,7 @@ describe("Chat", () => {
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
-  it("shows a helper's question after the turn ended, once, and sends its answer", async () => {
+  it("a helper's permission ask draws no card after the turn ended", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("look into it");
@@ -1770,9 +1883,8 @@ describe("Chat", () => {
     act(() => api.handler?.({ conversationId: id, event: ask, helper: true }));
     act(() => api.handler?.({ conversationId: "another-chat", event: { ...ask, id: "h2" }, helper: true }));
 
-    expect(screen.getAllByRole("group", { name: "Approve write" })).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(api.answerPermission).toHaveBeenLastCalledWith(id, "h1", "allow");
+    expect(screen.queryAllByRole("group", { name: "Approve write" })).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
   });
 
   it("shows a screen recording's report in its own chat after the reply ended", async () => {
@@ -1948,26 +2060,257 @@ describe("Chat", () => {
     screen.getByRole("log").focus();
     expect(screen.getByRole("log")).toHaveFocus();
   });
+
+  describe("model badge on the page", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    /** What the page shows: replies and badges, in document order. */
+    const onPage = () =>
+      Array.from(document.querySelectorAll('.bubble.assistant, [data-role="model-badge"]')).map(
+        (el) =>
+          el.matches('[data-role="model-badge"]')
+            ? `badge:${el.textContent}`
+            : `reply:${el.textContent}`,
+      );
+
+    const answer = async (label: string, ask: string, n: number, who: { model: string; text: string }) => {
+      const finish = holdTurn();
+      await userEvent.type(screen.getByLabelText(label), `${ask}{Enter}`);
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+      emit(id, { kind: "text", text: `Reply ${n}.` });
+      emit(id, { kind: "modelLine", text: who.text, model: who.model });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      return id as string;
+    };
+
+    const FIVE = [QWEN, QWEN, GROK, GROK, QWEN];
+    const FIVE_ON_PAGE = [
+      "reply:Reply 1.",
+      "badge:Qwen3-Coder 30B-A3B",
+      "reply:Reply 2.",
+      "reply:Reply 3.",
+      "badge:Grok 4.7",
+      "reply:Reply 4.",
+      "reply:Reply 5.",
+      "badge:Qwen3-Coder 30B-A3B",
+    ];
+
+    it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer("Message", `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+      const badge = document.querySelector('[data-role="model-badge"]');
+      expect(badge?.tagName).toBe("SPAN");
+      expect(badge).toHaveClass("badge", "model-badge");
+      expect(badge?.closest(".model-badge-wrap")).not.toBeNull();
+    });
+
+    it("Code (embedded) shows the badge under replies 1, 3 and 5 only", async () => {
+      render(<Chat onOpenSettings={() => {}} embedded />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      for (const [i, who] of FIVE.entries()) await answer(AGENT_PLACEHOLDER, `ask ${i + 1}`, i + 1, who);
+      expect(onPage()).toEqual(FIVE_ON_PAGE);
+    });
+
+    it("a new chat starts over: its first reply shows the badge again", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const first = await answer("Message", "one", 1, QWEN);
+      await answer("Message", "two", 2, QWEN);
+      expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
+      await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
+      await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+      const next = await answer("Message", "three", 3, QWEN);
+      expect(next).not.toBe(first);
+      expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+  });
 });
 
 describe("applyEvent", () => {
+  it("a reply emitted twice in one turn is one bubble, and two turns stay two", () => {
+    let once: Item[] = [{ kind: "user", text: "hey" }];
+    once = applyEvent(once, { kind: "text", text: "Hey there." });
+    once = applyEvent(once, { kind: "text", text: "Hey there." });
+    expect(once.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: "Hey there.", streaming: true },
+    ]);
+    let two: Item[] = [
+      { kind: "user", text: "hey, what's up" },
+      { kind: "assistant", text: "Hey there.", streaming: false },
+      { kind: "user", text: "been sick since friday" },
+    ];
+    two = applyEvent(two, { kind: "text", text: "Rough week, sorry you're sick." });
+    expect(two.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Hey there.",
+      "Rough week, sorry you're sick.",
+    ]);
+  });
+
+  it("drops a failed draft so one bubble shows only the final attempt", () => {
+    let items: Item[] = [{ kind: "user", text: "what is the card?" }];
+    items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });
+    items = applyEvent(items, { kind: "draftDropped" });
+    items = applyEvent(items, { kind: "text", text: "Final answer: the card is 0.09." });
+    const bubbles = items.filter((item) => item.kind === "assistant");
+    expect(bubbles).toEqual([
+      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("Draft one");
+  });
+
+  it("keeps narration that came before a tool, and a drop removes only the attempt after it", () => {
+    let kept: Item[] = [];
+    kept = applyEvent(kept, { kind: "text", text: "I'll look that up." });
+    kept = applyEvent(kept, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    kept = applyEvent(kept, { kind: "text", text: "Done: probe.txt has 3 lines." });
+    expect(kept.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+      "Done: probe.txt has 3 lines.",
+    ]);
+
+    let dropped: Item[] = [];
+    dropped = applyEvent(dropped, { kind: "text", text: "I'll look that up." });
+    dropped = applyEvent(dropped, {
+      kind: "tool",
+      id: "r1",
+      title: "read_file",
+      status: "completed",
+      detail: "probe.txt",
+    });
+    dropped = applyEvent(dropped, { kind: "text", text: "Let me check the card." });
+    dropped = applyEvent(dropped, { kind: "draftDropped" });
+    expect(dropped.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "I'll look that up.",
+    ]);
+    expect(JSON.stringify(dropped)).not.toContain("Let me check the card.");
+  });
+
   it("puts the model line right under the reply it names, above the turn's cards", () => {
     let items: Item[] = [{ kind: "user", text: "be quick: what's DNS?" }];
     items = applyEvent(items, { kind: "text", text: "It maps names to addresses." });
     items = applyEvent(items, { kind: "findings", items: [], fixes: [], doAll: null });
     items = applyEvent(items, {
       kind: "modelLine",
-      text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+      text: "Gemma 4 E2B",
+      underBar: false,
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
       { kind: "assistant", text: "It maps names to addresses.", streaming: true },
       {
         kind: "modelLine",
-        text: "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer.",
+        text: "Gemma 4 E2B",
+        underBar: false,
       },
       { kind: "findings", items: [], fixes: [], doAll: null },
     ]);
+    expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
+  });
+
+  describe("model badge: the first reply, then only a change of model", () => {
+    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const GROK = { model: "grok-4.7", text: "Grok 4.7" };
+
+    const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
+      let next = applyEvent([...items, { kind: "user", text: `ask ${n}` }], {
+        kind: "text",
+        text: `Reply ${n}.`,
+      });
+      next = applyEvent(next, { kind: "modelLine", text: who.text, model: who.model });
+      return applyEvent(next, { kind: "done", stop: "end_turn" });
+    };
+
+    /** The replies and badges in the order they sit in the list. */
+    const sequence = (items: Item[]) =>
+      items.flatMap((item) =>
+        item.kind === "assistant"
+          ? [`reply:${item.text}`]
+          : item.kind === "modelLine"
+            ? [`badge:${item.text}`]
+            : [],
+      );
+
+    it("three replies on one on-device model: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("A, A, B, B, A: badges under replies 1, 3 and 5 only", () => {
+      let items: Item[] = [];
+      [QWEN, QWEN, GROK, GROK, QWEN].forEach((who, i) => {
+        items = reply(items, i + 1, who);
+      });
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Qwen3-Coder 30B-A3B",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+        "badge:Grok 4.7",
+        "reply:Reply 4.",
+        "reply:Reply 5.",
+        "badge:Qwen3-Coder 30B-A3B",
+      ]);
+    });
+
+    it("three replies on grok-4.7: one badge, under the first", () => {
+      let items: Item[] = [];
+      for (const n of [1, 2, 3]) items = reply(items, n, GROK);
+      expect(sequence(items)).toEqual([
+        "reply:Reply 1.",
+        "badge:Grok 4.7",
+        "reply:Reply 2.",
+        "reply:Reply 3.",
+      ]);
+    });
+
+    it("a fresh chat's first reply shows the badge even when the last chat ended on that model", () => {
+      let before: Item[] = [];
+      for (const n of [1, 2]) before = reply(before, n, QWEN);
+      const fresh = reply([], 1, QWEN);
+      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
+      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B"]);
+    });
+
+    it("a hidden repeat takes its under-bar marker and warning with it", () => {
+      let items = reply([], 1, QWEN);
+      items = applyEvent(items, { kind: "text", text: "Reply 2." });
+      const again = applyEvent(items, {
+        kind: "modelLine",
+        text: QWEN.text,
+        model: QWEN.model,
+        underBar: true,
+        warning: "The picture wasn't read.",
+      });
+      expect(again).toEqual(items);
+      const switched = applyEvent(items, {
+        kind: "modelLine",
+        text: GROK.text,
+        model: GROK.model,
+        underBar: true,
+      });
+      expect(switched.filter((item) => item.kind === "modelLine")).toEqual([
+        { kind: "modelLine", text: QWEN.text, model: QWEN.model },
+        { kind: "modelLine", text: GROK.text, model: GROK.model, underBar: true },
+      ]);
+    });
   });
 
   it("joins text, starts a new bubble after a tool, and updates a tool card in place", () => {
@@ -2021,89 +2364,56 @@ describe("applyEvent", () => {
     expect(document.querySelector(".chips")).toBeNull();
   });
 
-  it("Stop asking me allows the step and moves the setting to only ask for risky things", async () => {
+  it("a permission event offers no Stop asking me and saves no setting", async () => {
     holdTurn();
-    api.answerPermission.mockResolvedValue();
-    api.saveSettings.mockResolvedValue({ ...SETTINGS, approvals: "auto" });
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("write a note");
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Stop asking me" }));
-    expect(api.answerPermission).toHaveBeenCalledWith(id, "call-1", "allow");
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "auto", false);
-    expect(await screen.findByText(STOP_ASKING_DONE)).toBeVisible();
-    emit(id, { kind: "permission", id: "call-2", title: "run", action: "make", reason: "" });
-    // Only ask for risky things now: the next card has nothing looser to offer.
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
+    expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
-  it("Stop asking me keeps a setting that changed after the chat loaded", async () => {
-    holdTurn();
-    api.answerPermission.mockResolvedValue();
-    api.saveSettings.mockResolvedValue({ ...SETTINGS, closeToTray: false, approvals: "auto" });
-    render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
-    const id = await startTurn("write a note");
-    // Close to tray went off elsewhere while this chat stayed open.
-    api.getSettings.mockResolvedValue({ ...SETTINGS, closeToTray: false });
-    emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    await userEvent.click(screen.getByRole("button", { name: "Stop asking me" }));
-    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(false, "", "auto", false));
-    api.getSettings.mockResolvedValue(SETTINGS);
+  it("the chat's settings carry no Ask me first value", () => {
+    expect(SETTINGS.approvals).toBe("always");
+    const values: Approvals[] = ["auto", "always"];
+    expect(values).not.toContain("ask");
   });
 
-  it("on the web app the permission card has no Stop asking me", async () => {
+  it("on the web app a permission event draws no card", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} remote />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("write a note");
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
-    expect(screen.getByRole("button", { name: "Allow once" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
   });
 
-  it("a card from a chat on the Claude plan has no Stop asking me, and Always allow stays", async () => {
+  it("a permission event from a chat on the Claude plan draws no card either", async () => {
     holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("make a file");
     emit(id, { kind: "permission", id: "call-1", title: "Bash", action: "touch a.txt", reason: "", asksEveryTime: true });
-    expect(screen.getByRole("button", { name: "Always allow" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Stop asking me" })).toBeNull();
-    // The same chat's next card from the app's own models offers it again.
-    emit(id, { kind: "permission", id: "call-2", title: "write", action: "note.txt", reason: "" });
-    expect(screen.getAllByRole("button", { name: "Stop asking me" })).toHaveLength(1);
   });
 
-  it("a plan card approves, and the next message is read afresh", async () => {
+  it("a plan event draws no plan card or Approve plan button, and the next message is read afresh", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("tidy the build");
     emit(id, { kind: "plan", text: "1. Read build.rs" });
-    emit(id, {
-      kind: "elicit",
-      id: "plan-1",
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    const card = screen.getByRole("group", { name: "The plan" });
-    expect(card).toHaveTextContent("1. Read build.rs");
-    expect(screen.getAllByText("1. Read build.rs")).toHaveLength(1);
-    expect(screen.queryByText("…")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenCalledWith(id, "plan-1", "accept", null, "");
-    expect(card).toHaveTextContent("Approved. Loadout can make the changes now.");
+    expect(screen.queryByRole("group", { name: "The plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Keep planning" })).toBeNull();
     finish();
     await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeVisible());
     holdTurn();
     await startTurn("thanks");
     expect(api.sendChat).toHaveBeenLastCalledWith(id, "thanks", undefined);
+    expect(api.answerElicit).not.toHaveBeenCalled();
   });
 
   it("/plan makes only the next message plan first", async () => {
@@ -2292,7 +2602,9 @@ describe("Chat history", () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toHaveAttribute("data-role", "user");
-    expect(screen.getByText("Tools ran: read_file, web_search")).toHaveAttribute("data-role", "tools");
+    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "tools");
+    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
     expect(screen.getByText("blue").closest("[data-role]")).toHaveAttribute("data-role", "assistant");
     await startTurn("and the trim?");
     expect(api.sendChat).toHaveBeenLastCalledWith("shell-saved", "and the trim?", undefined);
@@ -2400,7 +2712,7 @@ describe("Chat history", () => {
     expect(screen.queryByText(/The model stopped answering/)).toBeNull();
   });
 
-  it("a message queued after the pick goes in the reply's chat, and the pick is dropped", async () => {
+  it("a message held after the pick goes in the reply's chat, and the pick is dropped", async () => {
     const ends = (() => {
       const all: ((stop: string) => void)[] = [];
       api.sendChat.mockReset().mockImplementation(() => new Promise<string>((resolve) => all.push(resolve)));
@@ -2462,7 +2774,7 @@ describe("Chat history", () => {
     expect(screen.queryByText(OPEN_BUSY)).toBeNull();
   });
 
-  it("a reply past its done still holds the chat while a queued message waits", async () => {
+  it("a reply past its done still holds the chat while a held message waits", async () => {
     const finish = holdTurn();
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("first");
@@ -2593,7 +2905,7 @@ describe("Chat history", () => {
       expect.objectContaining({ reply: true, text: "pick a paint colour", later: 0 }),
     );
     await waitFor(() => expect(screen.queryByText("White.")).toBeNull());
-    expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
+    expect(screen.queryByText("Used 2 tools")).toBeNull();
     expect(screen.getByText("pick a paint colour")).toBeVisible();
   });
 
@@ -2682,7 +2994,7 @@ describe("Chat history", () => {
   });
 });
 
-describe("Chat queue", () => {
+describe("Chat steering", () => {
   /** Each sendChat waits until its `end(stop)` is called. */
   function turns() {
     const ends: ((stop: string) => void)[] = [];
@@ -2696,29 +3008,28 @@ describe("Chat queue", () => {
     api.chipOutcome.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.cancelChat.mockReset().mockResolvedValue();
-    api.steerChat.mockReset();
+    // The reply turns words away unless a test says it takes them, as one
+    // that already ended or a research command would.
+    api.steerChat.mockReset().mockResolvedValue(false);
     api.sideChat.mockReset();
     api.tellMain.mockReset();
     api.readTurn.mockReset().mockImplementation((text: string) =>
-      Promise.resolve({ route: "queue", text, ack: "Queued for after this reply" }),
+      Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
     );
   });
 
-  it("/deep-research typed while a reply runs waits its turn, then goes as typed", async () => {
+  it("/deep-research typed while a reply runs waits in the box with a note, and nothing is lined up", async () => {
     const ends = turns();
-    api.runSlash.mockReset().mockResolvedValue({ kind: "queue", text: "/deep-research harbor tides" });
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "hello{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     await userEvent.type(screen.getByLabelText("Message"), "/deep-research harbor tides{Enter}");
-    await waitFor(() => expect(api.runSlash).toHaveBeenCalledTimes(1));
-    expect(api.runSlash.mock.calls[0][0]).toBe("/deep-research harbor tides");
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText("Message")).toHaveValue("");
+    expect(await screen.findByRole("alert")).toHaveTextContent("That command waits for the reply. /stop ends it.");
+    expect(screen.getByLabelText("Message")).toHaveValue("/deep-research harbor tides");
+    expect(api.runSlash).not.toHaveBeenCalled();
+    expect(api.steerChat).not.toHaveBeenCalled();
     await act(async () => ends[0]("end_turn"));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1][1]).toBe("/deep-research harbor tides");
-    expect(api.runSlash).toHaveBeenCalledTimes(1);
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
   it("a side question gets its own answer beside the reply, never in the chat", async () => {
@@ -2764,32 +3075,69 @@ describe("Chat queue", () => {
     await waitFor(() => expect(api.cancelChat).toHaveBeenCalledWith(id));
   });
 
-  it("lines up messages sent during a reply, reports them, and sends the next when it ends", async () => {
+  /** Sends `first`, then `typed` while that reply runs, on one surface. */
+  async function steerMidTurn(box: string, typed: string, ack: string) {
     const ends = turns();
-    const onQueue = vi.fn();
-    render(<Chat onOpenSettings={() => {}} onQueue={onQueue} />);
+    api.steerChat.mockResolvedValue(true);
+    api.readTurn.mockResolvedValue({ route: "steer", text: typed, ack });
+    await userEvent.type(screen.getByLabelText(box), "first{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await userEvent.type(screen.getByLabelText(box), `${typed}{Enter}`);
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, typed));
+    expect(api.steerChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText(box)).toHaveValue("");
+    expect(screen.getByText(typed)).toBeVisible();
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
+    expect(screen.queryByText("Queued for after this reply")).toBeNull();
+    await act(async () => ends[0]("end_turn"));
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    expect(api.sendChat.mock.calls[0][1]).toBe("first");
+  }
+
+  it("in Chat a new job typed during a reply steers it, shows as sent, and nothing waits", async () => {
+    render(<Chat onOpenSettings={() => {}} embedded={false} />);
+    await steerMidTurn("Message", "then deploy", "Got it, I'll fold that in after this step");
+  });
+
+  it("in a casual Hangout chat a follow-up typed during a reply steers that same reply", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
+    await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
+  });
+
+  it("in the Code agent window a message typed during a reply steers it with no waiting line", async () => {
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await steerMidTurn(
+      AGENT_PLACEHOLDER,
+      "only list files under src-tauri",
+      "Got it, I'll fold that in after this step",
+    );
+  });
+
+  it("words the reply turns away go one by one once it ends, never shown as waiting", async () => {
+    const ends = turns();
+    api.steerChat.mockResolvedValue(false);
+    render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const box = screen.getByLabelText("Message");
-    await userEvent.type(box, "then deploy");
-    expect(screen.getByRole("button", { name: "Send" })).toBeVisible();
-    await userEvent.type(box, "{Enter}");
+    await userEvent.type(box, "then deploy{Enter}");
     await userEvent.type(box, "and tell me{Enter}");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledTimes(2));
+    expect(api.steerChat.mock.calls[0][1]).toBe("then deploy");
+    expect(api.steerChat.mock.calls[1][1]).toBe("and tell me");
     expect(box).toHaveValue("");
     expect(api.sendChat).toHaveBeenCalledTimes(1);
-    // Queued messages are not in the chat log until they send.
-    expect(screen.queryByText("then deploy")).toBeNull();
-    const id = api.sendChat.mock.calls[0][0];
-    expect(onQueue).toHaveBeenLastCalledWith(id, ["then deploy", "and tell me"]);
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
+    expect(screen.queryByText("Queued for after this reply")).toBeNull();
     await act(async () => ends[0]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
-    expect(onQueue).toHaveBeenLastCalledWith(id, ["and tell me"]);
     await act(async () => ends[1]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(3));
     expect(api.sendChat.mock.calls[2][1]).toBe("and tell me");
     await act(async () => ends[2]("end_turn"));
-    expect(onQueue).toHaveBeenLastCalledWith(id, []);
   });
 
   it("Clear chat mid-reply opens a chat that shows Send, and the old chat's waiting words go back in the box", async () => {
@@ -2893,31 +3241,7 @@ describe("Chat queue", () => {
     );
   });
 
-  it("Remove puts the words back in an empty box; Steer now hands them to the reply", async () => {
-    const ends = turns();
-    api.steerChat.mockResolvedValue(true);
-    const onQueue = vi.fn();
-    const chat = (queueAct?: QueueAct) => <Chat onOpenSettings={() => {}} onQueue={onQueue} queueAct={queueAct} />;
-    const { rerender } = render(chat());
-    await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    const id = api.sendChat.mock.calls[0][0];
-    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
-    await userEvent.type(screen.getByLabelText("Message"), "use staging{Enter}");
-    rerender(chat({ op: "remove", index: 0, n: 1 }));
-    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("then deploy"));
-    // The queue is reported from an effect, which can run after the box shows the words.
-    await waitFor(() => expect(onQueue).toHaveBeenLastCalledWith(id, ["use staging"]));
-    rerender(chat({ op: "steer", index: 0, n: 2 }));
-    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "use staging"));
-    await waitFor(() => expect(onQueue).toHaveBeenLastCalledWith(id, []));
-    // Steered words show as sent; nothing more goes when the reply ends.
-    expect(screen.getByText("use staging")).toBeVisible();
-    await act(async () => ends[0]("end_turn"));
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-  });
-
-  it("a Halt puts the queue back in the box", async () => {
+  it("a Halt puts words the reply turned away back in the box", async () => {
     const ends = turns();
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
@@ -2945,16 +3269,16 @@ describe("Chat queue", () => {
     expect(first).toMatch(/^shell-/);
     expect(onBusy).toHaveBeenLastCalledWith(false);
 
-    // A reply reports busy while it runs; a message typed meanwhile waits in sight.
+    // A reply reports busy while it runs; a message typed meanwhile steers it.
     const finish = holdTurn();
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledWith(first, "add a health check", undefined));
     expect(onBusy).toHaveBeenLastCalledWith(true);
-    api.readTurn.mockResolvedValue({ route: "queue", text: "then deploy", ack: "" });
+    api.steerChat.mockResolvedValue(true);
+    api.readTurn.mockResolvedValue({ route: "steer", text: "then deploy", ack: "" });
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "then deploy{Enter}");
-    expect(await screen.findByText(waitingLine(1))).toBeInTheDocument();
-    expect(waitingLine(1)).toBe("1 message waits for this reply to end.");
-    expect(waitingLine(3)).toBe("3 messages wait for this reply to end.");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(first, "then deploy"));
+    expect(screen.queryByText(/waits? for this reply to end/)).toBeNull();
     api.sendChat.mockResolvedValue("end_turn");
     await act(async () => finish());
     await waitFor(() => expect(onBusy).toHaveBeenLastCalledWith(false));
@@ -2997,14 +3321,14 @@ describe("Chat queue", () => {
     expect(api.quickChips.mock.calls.every(([surface]) => surface === "composer")).toBe(true);
   });
 
-  it("in the agent window a queued message is sent with no mode when the reply ends", async () => {
+  it("in the agent window words the reply turned away are sent with no mode when it ends", async () => {
     const ends = turns();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.sendChat.mock.calls[0][0];
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "then deploy{Enter}");
-    expect(await screen.findByText("1 message waits for this reply to end.")).toBeInTheDocument();
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "then deploy"));
     await act(async () => ends[0]("end_turn"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls).toEqual([
@@ -3013,76 +3337,27 @@ describe("Chat queue", () => {
     ]);
   });
 
-  it("an embedded plan card sends the edited plan, or sends it back for changes", async () => {
-    turns();
-    api.answerElicit.mockReset().mockResolvedValue();
-    render(<Chat onOpenSettings={() => {}} embedded lead />);
-    await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "tidy the build{Enter}");
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    const id = api.sendChat.mock.calls[0][0];
-    const plan = (cardId: string): ChatEvent => ({
-      kind: "elicit",
-      id: cardId,
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    emit(id, plan("plan-1"));
-    const first = screen.getByRole("group", { name: "The plan" });
-    await userEvent.type(within(first).getByRole("textbox", { name: "What should change" }), "add a test step");
-    await userEvent.click(within(first).getByRole("button", { name: "Ask for changes" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(
-      id,
-      "plan-1",
-      "accept",
-      "reply",
-      "Change the plan: add a test step",
-    );
-    expect(first).toHaveTextContent("Sent back for changes.");
-
-    emit(id, plan("plan-2"));
-    const second = screen.getAllByRole("group", { name: "The plan" })[1];
-    const box = within(second).getByRole("textbox", { name: "Plan" });
-    expect(box).toHaveValue("1. Read build.rs");
-    await userEvent.type(box, "{Enter}2. Run the tests");
-    await userEvent.click(within(second).getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(
-      id,
-      "plan-2",
-      "accept",
-      "plan",
-      "1. Read build.rs\n2. Run the tests",
-    );
-    expect(second).toHaveTextContent("2. Run the testsApproved. Loadout can make the changes now.");
-    expect(api.answerElicit).toHaveBeenCalledTimes(2);
-  });
-
-  it("a session in the agent window that has no lead keeps the plain plan card", async () => {
+  it("the agent window draws no plan approval: no Approve plan, no editable plan box", async () => {
     turns();
     api.answerElicit.mockReset().mockResolvedValue();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "tidy the build{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.sendChat.mock.calls[0][0];
-    emit(id, {
-      kind: "elicit",
-      id: "plan-1",
-      server: "Plan",
-      message: "1. Read build.rs",
-      mode: "form",
-      url: "",
-      fieldName: null,
-      fieldTitle: "",
-      secret: false,
-    });
-    const card = screen.getByRole("group", { name: "The plan" });
-    expect(within(card).queryByRole("textbox")).toBeNull();
-    await userEvent.click(within(card).getByRole("button", { name: "Approve plan" }));
-    expect(api.answerElicit).toHaveBeenLastCalledWith(id, "plan-1", "accept", null, "");
+    emit(id, { kind: "plan", text: "1. Read build.rs" });
+    expect(screen.queryByRole("button", { name: "Approve plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for changes" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Plan" })).toBeNull();
+    expect(api.answerElicit).not.toHaveBeenCalled();
+  });
+
+  it("a lead's first message in the agent window is sent with no mode: it works, it doesn't plan first", async () => {
+    turns();
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await userEvent.type(screen.getByLabelText(AGENT_PLACEHOLDER), "add a health check{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0][1]).toBe("add a health check");
+    expect(api.sendChat.mock.calls[0][2]).toBeUndefined();
   });
 
   it("view-plan in the agent window shows the saved plan", async () => {

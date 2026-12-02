@@ -1,0 +1,145 @@
+# Sync #[tauri::command] allowlist (ratchet for UI-thread responsiveness).
+# Format: <path>:<fn_name> # <reason>
+# Convert entries to async fn + off_main() as batches land, and shrink this list.
+src-tauri/src/change_rows.rs:change_row_keep # todo(io-batch-2): change row persistence
+src-tauri/src/change_rows.rs:change_row_restore # todo(io-batch-2): change row restore
+src-tauri/src/change_rows.rs:change_row_undo # todo(io-batch-2): change row revert
+src-tauri/src/change_rows.rs:get_change_rows # todo(io-batch-2): read change rows
+src-tauri/src/lib.rs:add_channel_webhook # todo(io-batch-2): channel webhook config write
+src-tauri/src/lib.rs:add_personal_fact # todo(io-batch-2): personal fact memory write
+src-tauri/src/lib.rs:allow_email_sender # todo(io-batch-2): email allowlist config write
+src-tauri/src/lib.rs:allow_routine # todo(io-batch-2): routine permission write
+src-tauri/src/lib.rs:answer_elicit # in-memory: delivers reply over oneshot channel
+src-tauri/src/lib.rs:answer_heavy_skill_confirm # in-memory: delivers confirmation to waiting run
+src-tauri/src/lib.rs:answer_inbox # in-memory: resolves inbox prompt channel
+src-tauri/src/lib.rs:apply_memory_raw_tidy # todo(io-batch-2): memory raw tidy file write
+src-tauri/src/lib.rs:apply_routine_fix # todo(io-batch-2): routine fix file write
+src-tauri/src/lib.rs:approve_channel_code # todo(io-batch-2): channel pairing file write
+src-tauri/src/lib.rs:approve_memory_row # todo(io-batch-2): memory ledger write
+src-tauri/src/lib.rs:budget_card # in-memory: reads cached session token budget
+src-tauri/src/lib.rs:cancel_chat # in-memory: triggers active turn cancellation token
+src-tauri/src/lib.rs:cancel_delete_all # in-memory: clears pending wipe confirmation flag
+src-tauri/src/lib.rs:cancel_local_drafter_download # in-memory: cancels download atomic token
+src-tauri/src/lib.rs:cancel_local_engine_download # in-memory: cancels download atomic token
+src-tauri/src/lib.rs:clear_api_key # todo(io-batch-2): keychain credential removal
+src-tauri/src/lib.rs:close_chat # in-memory: removes session from ShellState map
+src-tauri/src/lib.rs:code_session_bind # in-memory: updates code session folder map
+src-tauri/src/lib.rs:code_session_lead # todo(io-batch-2): updates code lead state
+src-tauri/src/lib.rs:code_session_left # in-memory: updates code session pane state
+src-tauri/src/lib.rs:code_session_plan # todo(io-batch-2): updates code plan state
+src-tauri/src/lib.rs:code_session_resume # todo(io-batch-2): resumes code session state
+src-tauri/src/lib.rs:code_term_resize # in-memory: sends PTY resize signal
+src-tauri/src/lib.rs:code_term_write # in-memory: writes bytes to PTY handle
+src-tauri/src/lib.rs:confirm_adult # todo(io-batch-2): persists adult mode toggle
+src-tauri/src/lib.rs:decision_inbox # in-memory: returns pending inbox questions
+src-tauri/src/lib.rs:delete_personality # todo(io-batch-2): deletes personality file
+src-tauri/src/lib.rs:desktop_nyx_drag # webview: repositions overlay window on main thread
+src-tauri/src/lib.rs:desktop_nyx_get # in-memory: returns desktop pet state
+src-tauri/src/lib.rs:desktop_nyx_look # in-memory: updates pet look state
+src-tauri/src/lib.rs:desktop_nyx_set_hit # webview: updates window click-through region
+src-tauri/src/lib.rs:desktop_nyx_talk # in-memory: queues pet speech bubble
+src-tauri/src/lib.rs:dismiss_memory_raw_tidy # todo(io-batch-2): persists dismissed tidy prompt
+src-tauri/src/lib.rs:dismiss_routine_fix # todo(io-batch-2): dismisses routine fix state
+src-tauri/src/lib.rs:duplicate_personality # todo(io-batch-2): duplicates personality file
+src-tauri/src/lib.rs:duplicate_playbook # todo(io-batch-2): duplicates playbook file
+src-tauri/src/lib.rs:edit_memory_row # todo(io-batch-2): rewrites memory ledger entry
+src-tauri/src/lib.rs:episode_arm # in-memory: arms desktop control episode state
+src-tauri/src/lib.rs:episode_armed # in-memory: reads desktop control arm flag
+src-tauri/src/lib.rs:episode_pause # in-memory: pauses active episode flag
+src-tauri/src/lib.rs:forget_all_devices # todo(io-batch-2): clears paired devices file
+src-tauri/src/lib.rs:forget_memory_row # todo(io-batch-2): removes memory ledger entry
+src-tauri/src/lib.rs:get_automations_service # todo(io-batch-2): queries OS service state
+src-tauri/src/lib.rs:get_background # in-memory: reads cached background settings
+src-tauri/src/lib.rs:get_behavior # in-memory: reads cached behavior settings
+src-tauri/src/lib.rs:get_bot_desktop # in-memory: reads desktop bot settings view
+src-tauri/src/lib.rs:get_browser_attach # todo(io-batch-2): reads browser bridge config
+src-tauri/src/lib.rs:get_capabilities # in-memory: returns static platform capabilities
+src-tauri/src/lib.rs:get_channels # todo(io-batch-2): reads channel pairing config
+src-tauri/src/lib.rs:get_chat_archive # in-memory: reads archive retention setting
+src-tauri/src/lib.rs:get_code_ship # todo(io-batch-2): reads code ship status
+src-tauri/src/lib.rs:get_devices # todo(io-batch-2): reads paired devices list
+src-tauri/src/lib.rs:get_diagnostics # in-memory: reads diagnostics opt-in state
+src-tauri/src/lib.rs:get_halt_keys # in-memory: reads configured global halt keys
+src-tauri/src/lib.rs:get_memory_retention # in-memory: reads memory retention setting
+src-tauri/src/lib.rs:get_update_status # in-memory: reads cached updater state
+src-tauri/src/lib.rs:get_web_access # in-memory: reads cached web access settings
+src-tauri/src/lib.rs:grok_sign_out # todo(io-batch-2): clears keychain OAuth session
+src-tauri/src/lib.rs:halt_desktop # in-memory: trips global halt atomic flag
+src-tauri/src/lib.rs:helper_questions # in-memory: reads pending helper questions
+src-tauri/src/lib.rs:home_setup_steps # todo(io-batch-2): reads setup checklist files
+src-tauri/src/lib.rs:imagine_cancel # in-memory: cancels image generation token
+src-tauri/src/lib.rs:mcp_app_initialize # in-memory: returns static MCP app host info
+src-tauri/src/lib.rs:model_resume # in-memory: delivers resume trigger to session
+src-tauri/src/lib.rs:nyx_look # in-memory: reads avatar look config
+src-tauri/src/lib.rs:nyx_tiles # todo(io-batch-2): lists bundled avatar tile info
+src-tauri/src/lib.rs:open_data_folder # os-shell: reveals data folder in OS file manager
+src-tauri/src/lib.rs:open_external # os-shell: opens vetted external URL via OS handler
+src-tauri/src/lib.rs:open_files_folder # os-shell: reveals files folder in OS file manager
+src-tauri/src/lib.rs:open_saved # os-shell: opens saved file via OS handler
+src-tauri/src/lib.rs:open_url # os-shell: opens validated http/https URL via OS handler
+src-tauri/src/lib.rs:pause_memory_row # todo(io-batch-2): updates memory ledger pause state
+src-tauri/src/lib.rs:pause_model_downloads # in-memory: toggles download pause atomic flag
+src-tauri/src/lib.rs:phone_smoke_report # in-memory: records mobile smoke report line
+src-tauri/src/lib.rs:quiet_chip # in-memory: computes quiet hours chip label
+src-tauri/src/lib.rs:record_status # in-memory: reads audio recording status state
+src-tauri/src/lib.rs:record_stop # in-memory: stops audio recording handle
+src-tauri/src/lib.rs:reject_memory_row # todo(io-batch-2): rejects memory ledger proposal
+src-tauri/src/lib.rs:remove_attachment # in-memory: drops staged attachment entry
+src-tauri/src/lib.rs:remove_channel_webhook # todo(io-batch-2): removes channel webhook config
+src-tauri/src/lib.rs:reply_pick # in-memory: delivers reply chip pick
+src-tauri/src/lib.rs:report_error # todo(io-batch-2): appends crash report to disk
+src-tauri/src/lib.rs:reset_playbook # todo(io-batch-2): resets playbook file
+src-tauri/src/lib.rs:reveal_saved # os-shell: reveals saved file in OS file manager
+src-tauri/src/lib.rs:revoke_routine # todo(io-batch-2): revokes routine permission
+src-tauri/src/lib.rs:save_behavior # todo(io-batch-2): saves behavior settings to disk
+src-tauri/src/lib.rs:save_code_ship # todo(io-batch-2): saves code ship config to disk
+src-tauri/src/lib.rs:save_defaults # todo(io-batch-2): saves default settings to disk
+src-tauri/src/lib.rs:save_dock_layout # webview: reads layout and persists dock settings
+src-tauri/src/lib.rs:save_personality # todo(io-batch-2): writes personality file
+src-tauri/src/lib.rs:save_playbook # todo(io-batch-2): writes playbook file
+src-tauri/src/lib.rs:set_api_key # todo(io-batch-2): writes keychain API credential
+src-tauri/src/lib.rs:set_automations_service # todo(io-batch-2): configures OS background service
+src-tauri/src/lib.rs:set_channel_asks # todo(io-batch-2): writes channel asks config
+src-tauri/src/lib.rs:set_chat_archive # todo(io-batch-2): saves chat archive setting
+src-tauri/src/lib.rs:set_diagnostics # todo(io-batch-2): saves diagnostics opt-in
+src-tauri/src/lib.rs:set_dock_panels # todo(io-batch-2): saves dock panel toggles
+src-tauri/src/lib.rs:set_dynamic_chat # todo(io-batch-2): saves dynamic chat setting
+src-tauri/src/lib.rs:set_explicit_personalities # todo(io-batch-2): saves personality setting
+src-tauri/src/lib.rs:set_memory_retention # todo(io-batch-2): saves retention setting
+src-tauri/src/lib.rs:set_memory_writes # todo(io-batch-2): writes memory writes flag
+src-tauri/src/lib.rs:set_personality # todo(io-batch-2): saves selected personality
+src-tauri/src/lib.rs:set_quip_heat # todo(io-batch-2): saves quip heat setting
+src-tauri/src/lib.rs:set_routine_on # todo(io-batch-2): updates routine trigger file
+src-tauri/src/lib.rs:set_scheduler_clock # in-memory: updates scheduler clock offset
+src-tauri/src/lib.rs:set_theme # webview: updates theme and saves setting
+src-tauri/src/lib.rs:set_update_channel # todo(io-batch-2): saves update channel setting
+src-tauri/src/lib.rs:set_web_access # todo(io-batch-2): saves web access setting
+src-tauri/src/lib.rs:start_local_drafter_download # in-memory: spawns background download thread
+src-tauri/src/lib.rs:start_local_engine_download # in-memory: spawns background download thread
+src-tauri/src/lib.rs:steer_chat # in-memory: pushes steer text into active session
+src-tauri/src/lib.rs:take_skill_install_offer # todo(io-batch-2): writes installed skill state
+src-tauri/src/lib.rs:team_computers # in-memory: returns connected peer state
+src-tauri/src/lib.rs:undo_routine # todo(io-batch-2): reverts routine file change
+src-tauri/src/lib.rs:unpair_channel_sender # todo(io-batch-2): updates channel pairings file
+src-tauri/src/lib.rs:vstack_sync_status # todo(io-batch-2): reads vstack sync metadata
+src-tauri/src/mods_install.rs:mods_cancel # in-memory: sets active mod install cancel flag
+src-tauri/src/mods_install.rs:mods_drop_request # in-memory: clears pending mod confirmation
+src-tauri/src/os_extras.rs:get_autostart # todo(io-batch-2): reads OS autostart state
+src-tauri/src/os_extras.rs:set_autostart # todo(io-batch-2): updates OS autostart setting
+src-tauri/src/os_extras.rs:set_notifications # todo(io-batch-2): updates OS notification setting
+src-tauri/src/os_extras.rs:set_summon_hotkey # webview: registers global summon shortcut
+src-tauri/src/self_improve.rs:get_self_improve # todo(io-batch-2): reads self-improve history
+src-tauri/src/self_improve.rs:self_improve_issue # os-shell: opens prefilled GitHub issue URL
+src-tauri/src/self_improve.rs:self_improve_revert # todo(io-batch-2): reverts self-improve change
+src-tauri/src/self_improve.rs:set_self_improve_quiet # todo(io-batch-2): saves self-improve mute flag
+src-tauri/src/turns.rs:read_turn # in-memory: acknowledges last read turn
+src-tauri/src/turns.rs:tell_main # in-memory: forwards prompt text to main window
+src-tauri/src/voice_live.rs:get_voice_route # in-memory: reads cached voice route
+src-tauri/src/voice_live.rs:set_voice_route # in-memory: updates cached voice route
+src-tauri/src/voice_live.rs:voice_live_finish # in-memory: closes live audio stream
+src-tauri/src/voice_live.rs:voice_live_push # in-memory: enqueues PCM audio frame
+src-tauri/src/voice_live.rs:voice_live_stop # in-memory: stops live voice session
+src-tauri/src/voice_live.rs:voice_reply_feed # in-memory: feeds TTS audio chunk
+src-tauri/src/voice_live.rs:voice_reply_finish # in-memory: finishes TTS stream
+src-tauri/src/voice_live.rs:voice_reply_hush # in-memory: interrupts TTS playback
+src-tauri/src/send_hold/mod.rs:undo_send_hold # in-memory: flips one Undo flag under a mutex

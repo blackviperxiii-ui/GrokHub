@@ -163,6 +163,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
           {notice}
         </p>
       )}
+      {!state && !error && <p className="empty">Loading project settings…</p>}
 
       {settings && (
         <>

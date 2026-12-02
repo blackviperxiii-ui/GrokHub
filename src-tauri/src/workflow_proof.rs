@@ -34,15 +34,18 @@ pub fn evidence_image(config_dir: &Path, id: &str, path: &str) -> Result<String,
         .steps
         .iter()
         .flat_map(|s| &s.proof)
+        .filter(|p| p.kind == grokhub_core::workflow::GateKind::ScreenshotDiff)
         .flat_map(|p| &p.evidence)
         .any(|e| e == path);
     if !listed {
         return Err("That file is not proof on this card.".into());
     }
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("The screenshot won't open: {e}"))?
-        .len();
-    if size > IMAGE_MAX {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("That proof is not a regular file.".into());
+    }
+    if meta.len() > IMAGE_MAX {
         return Err("The screenshot is too big to show here.".into());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
@@ -137,6 +140,29 @@ mod tests {
         assert_eq!(
             evidence_image(&dir, &id, &text.display().to_string()),
             Err("That proof is not a PNG or JPEG.".to_string())
+        );
+    }
+
+    #[test]
+    fn refuses_non_screenshot_proof_evidence() {
+        let dir = temp_dir("file-exists");
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, PNG).unwrap();
+        workboard::add(&dir, "File", "").unwrap();
+        let evidence = shot.display().to_string();
+        let (id, _) = workboard::change(&dir, |cards| {
+            let mut step = WorkStep::new("File", grokhub_core::StepStatus::Done);
+            step.proof = vec![
+                Proof::new(GateKind::FileExists, Verdict::Pass, "found", "file")
+                    .with_evidence(vec![evidence]),
+            ];
+            cards[0].steps = vec![step];
+            Ok(cards[0].id.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            evidence_image(&dir, &id, &shot.display().to_string()),
+            Err("That file is not proof on this card.".to_string())
         );
     }
 }

@@ -10,7 +10,7 @@ export const REDACTED = "[redacted]";
 const MIN_CHARS = 4;
 
 /** `items` with `value` replaced in the model's words, its thoughts, and
- * the tool and permission cards. The person's own messages stay as typed.
+ * the tool cards. The person's own messages stay as typed.
  * Items without it are returned as they were. */
 export function scrubHeld(items: Item[], value: string): Item[] {
   const held = value.trim();
@@ -30,13 +30,6 @@ export function scrubHeld(items: Item[], value: string): Item[] {
         const [title, status, detail] = [clean(item.title), clean(item.status), clean(item.detail)];
         if (title !== item.title || status !== item.status || detail !== item.detail) {
           next = { ...item, title, status, detail };
-        }
-        break;
-      }
-      case "permission": {
-        const [title, action, reason] = [clean(item.title), clean(item.action), clean(item.reason)];
-        if (title !== item.title || action !== item.action || reason !== item.reason) {
-          next = { ...item, title, action, reason };
         }
         break;
       }

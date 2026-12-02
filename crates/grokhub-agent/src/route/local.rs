@@ -848,6 +848,10 @@ pub struct LocalGate {
     /// The model loaded now reads pictures: its launch carries its vision
     /// projector, the same launch a step that rides on it uses.
     pub sees_pictures: bool,
+    /// Order 0.119: override for whether the turn asks for a connected MCP service.
+    pub connector_ask: Option<bool>,
+    /// Order 0.119: active local session malformed-tool rate is over threshold.
+    pub connector_malformed: bool,
 }
 
 impl LocalGate {
@@ -867,6 +871,8 @@ impl LocalGate {
             sees_pictures: super::local_sidecar::loaded()
                 .and_then(|l| l.launch)
                 .is_some_and(|l| l.projector.is_some()),
+            connector_ask: None,
+            connector_malformed: false,
         }
     }
 }
@@ -1357,6 +1363,13 @@ pub(super) fn serve_request_noting(
     let Some(rt) = runtime() else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
+    if crate::code_guard::is_set(&req.conversation_id)
+        || crate::code_panel::call_code_local_only(&req.conversation_id, "")
+    {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Code);
+    } else if class_norm == super::ask::CHAT_CLASS && !super::local_sidecar::code_holds_sidecar() {
+        super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Chat);
+    }
     // The prompt calls the assistant Grok: the device is told which model it
     // is (the file the running sidecar loaded), so it says so when asked.
     let mut req = req.clone();
@@ -1378,14 +1391,35 @@ pub(super) fn serve_request_noting(
     // (the oldest turns first) instead of being refused for its length.
     let n_ctx = rt
         .context_tokens()
+        .or_else(|| {
+            super::local_sidecar::loaded()
+                .and_then(|l| l.launch)
+                .map(|a| u64::from(a.ctx))
+                .filter(|&c| c > 0)
+        })
         .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+    super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
     // Code tab sessions also keep MCP connectors (Notion Command Center).
+    // Order 0.109: a Command Center ask puts Notion MCP tools first.
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
-        let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
-        crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
-        crate::tools::coding::apply_lean_prompt(&mut req.input);
+        if crate::slim_profile::should_apply(
+            &crate::perm::config_dir(),
+            &req.conversation_id,
+            live_tier(),
+        ) {
+            crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
+            super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
+            crate::slim_profile::apply_slim_local_profile(&mut req.input, &text);
+        } else {
+            let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
+            crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
+            if keep_mcp {
+                crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
+            }
+            crate::tools::coding::apply_lean_prompt(&mut req.input);
+        }
     }
     // A picture ask, or a computer that can draw, keeps the picture tool
     // even on a small window, and the device is told it can draw.
@@ -1425,7 +1459,13 @@ pub(super) fn serve_request_noting(
             Err(_) => super::local_live::forget_line(&req.conversation_id),
         }
     }
-    out.map_err(ClientError::Protocol)
+    out.map_err(|e| {
+        if cancel.is_cancelled() {
+            ClientError::Cancelled
+        } else {
+            ClientError::Protocol(e)
+        }
+    })
 }
 
 /// Teach the per-task picker how the running model did on this kind of
@@ -1666,5 +1706,53 @@ pub fn scan_pii(text: &str, rt: Option<&dyn LocalRuntime>) -> PiiScan {
         redacted: out,
         regex_hits: hits,
         model_flag,
+    }
+}
+
+#[cfg(test)]
+mod w3_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cancelled_turn_maps_to_client_error_cancelled() {
+        struct CancelRt(CancelToken);
+        impl LocalRuntime for CancelRt {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+            fn chat_tools(
+                &self,
+                _req: &crate::client::ResponsesRequest,
+                _cancel: &CancelToken,
+            ) -> Result<TurnOutput, String> {
+                self.0.cancel();
+                Err("cancelled".into())
+            }
+        }
+
+        let cancel = CancelToken::new();
+        let _on = ForceOn::with(Some(Arc::new(CancelRt(cancel.clone()))));
+        let req = crate::client::ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: vec![crate::client::InputItem::Message {
+                role: "user".into(),
+                content: vec![crate::client::ContentPart::InputText("hello".into())],
+            }],
+            conversation_id: String::new(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let err = serve_request("chat:default", &req, &cancel).unwrap_err();
+        assert!(matches!(err, ClientError::Cancelled), "{err:?}");
     }
 }

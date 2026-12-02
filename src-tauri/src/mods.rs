@@ -235,7 +235,12 @@ pub fn mod_row(m: &ModSummary) -> ModRow {
         likes: m.likes,
         updated: m.updated,
         page_url: web_page(&m.page_url),
-        icon_url: m.icon_url.clone(),
+        icon_url: m
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         categories: m.categories.clone(),
     }
 }

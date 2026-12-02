@@ -11,6 +11,7 @@ pub mod adult;
 pub mod ask;
 pub mod ask_set;
 pub mod attention;
+pub mod auto_route;
 pub mod bandit;
 pub mod boundary;
 pub mod budget;
@@ -23,11 +24,13 @@ pub mod connectivity;
 pub mod difficulty;
 pub mod feedback;
 pub mod frontier_usage;
+pub mod gaming;
 pub mod goal;
 pub mod guard;
 pub mod handoff;
 pub mod heal;
 pub mod host;
+pub mod hybrid;
 pub mod identity;
 pub mod intent;
 pub mod knn;
@@ -69,6 +72,7 @@ pub mod match_ask;
 pub mod policy;
 pub mod providers;
 pub mod quota;
+pub mod reactions;
 pub mod refresh;
 pub mod score;
 pub mod session_metrics;
@@ -92,9 +96,7 @@ use serde_json::Value;
 
 use std::collections::BTreeMap;
 
-use grokhub_core::model_registry::cost_class::{
-    fast_base, fast_entitled, fast_of, route_key, usd_per_m, CostClass, RouteOpts,
-};
+use grokhub_core::model_registry::cost_class::{fast_base, fast_entitled, fast_of, CostClass};
 use grokhub_core::model_registry::discover::split_provider_model;
 use grokhub_core::model_registry::profile::{ModelProfile, RuntimeSettings};
 use grokhub_core::model_registry::seed::{LONG_CONTEXT_TOKENS, MILLION_CONTEXT};
@@ -107,6 +109,7 @@ use crate::client::{
 };
 use crate::CancelToken;
 
+pub use intent::{read_intent, IntentCtx, UserIntent};
 pub use live::{route_log, RouteCall, RouteDone};
 pub use log::{Chosen, RouteRecord};
 
@@ -122,6 +125,10 @@ pub const CLASS_COMPACT: &str = "background:compact";
 
 /// Effort for background calls (judge and fold). A constant, not a setting.
 pub const BACKGROUND_EFFORT: &str = "low";
+
+/// Plain Chat reply when offline/no online route and Code holds the local sidecar.
+pub const CHAT_CODE_HOLDS_LOCAL_MSG: &str =
+    "No online model is available and the local model is in use by Code.";
 
 /// One model call: who answers it and what it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,7 +290,7 @@ pub fn call_model(
             tokens: CallTokens::default(),
         });
     }
-    let text = live::last_user_text(&sent.input).0;
+    let (text, needs_image) = live::last_user_text(&sent.input);
     let mut rc = RouteCall {
         provider: &call.provider,
         class: &call.class,
@@ -293,6 +300,7 @@ pub fn call_model(
         session: &call.session,
         ctx_tokens: crate::compact::estimate_input_tokens(&call.input),
         text: &text,
+        needs_image,
         needs_tools: !call.tools.is_empty(),
         deadline_ms: call.deadline_ms,
         step_up: call.step_up,
@@ -313,6 +321,19 @@ pub fn call_model(
     let decision = live::decide(&dir, &rc, now);
     if decision.paused() {
         route_log(&dir, &rc, &decision, &RouteDone::unseen());
+        if decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local")
+        {
+            let out = TurnOutput {
+                text: CHAT_CODE_HOLDS_LOCAL_MSG.into(),
+                ..TurnOutput::default()
+            };
+            let tokens = CallTokens::of(&sent, &out.usage);
+            return Ok(Routed { out, tokens });
+        }
         return Err(ClientError::Protocol(decision.pause_text()));
     }
     sent.effort = decision.send_effort(call.effort.as_deref());
@@ -385,6 +406,12 @@ pub fn call_model(
                 must_stay,
             );
             local_live::note_route_reason(&call.conversation_id, r);
+            let under_bar = active_decision.route.rule_ids.iter().any(|rule| {
+                rule == "code:local_only:heavy_under_bar"
+                    || rule == "code:local_only:heavy_weak"
+                    || rule == "code:local_only:heavy_stand_in"
+            });
+            local_live::note_under_bar(&call.conversation_id, under_bar);
             local::serve(&call.class, &text, cancel)
         } else if on_provider {
             let span_id = format!("{session_key}:{now}:{attempt}");
@@ -407,7 +434,10 @@ pub fn call_model(
                 break;
             }
             Err(err)
-                if !on_device && !short_retried && live::short_retry_after_wait(&err).is_some() =>
+                if !on_device
+                    && !short_retried
+                    && attempt < 3
+                    && live::short_retry_after_wait(&err).is_some() =>
             {
                 let wait = live::short_retry_after_wait(&err).unwrap();
                 if live::wait_short_retry(wait, cancel) {
@@ -465,6 +495,14 @@ pub fn call_model(
                             .map_or("openrouter", |(p, _)| p)
                             .to_string();
                         sent.model = stand_in;
+                        let (snap_reg, _) = live::snapshot(&dir);
+                        let supported = snap_reg
+                            .get(&sent.model)
+                            .and_then(|r| r.meta.efforts.as_ref());
+                        if !matches!((sent.effort.as_deref(), supported), (Some(e), Some(list)) if list.iter().any(|x| x == e))
+                        {
+                            sent.effort = None;
+                        }
                         on_device = false;
                         on_provider = true;
                         short_retried = false;
@@ -473,11 +511,35 @@ pub fn call_model(
                 }
                 if !bench.blocks_local()
                     && local::available()
+                    && !gaming::is_active()
+                    && !connectivity::is_cloud_only(&call.class)
+                    && !active_decision
+                        .route
+                        .rule_ids
+                        .iter()
+                        .any(|r| r == "code:connector_online")
                     && (on_provider || live::xai_falls_to_local(&err))
                 {
+                    if live::is_chat_surface(
+                        &call.class,
+                        &call.session,
+                        &call.conversation_id,
+                        rc.code_local_only,
+                        voice_route::active_reply_pref(&dir),
+                        voice_route::session_active(),
+                    ) && local_sidecar::code_holds_sidecar()
+                        && !local_resident::can_fit_chat_beside_code(&dir)
+                    {
+                        out = Ok(TurnOutput {
+                            text: CHAT_CODE_HOLDS_LOCAL_MSG.into(),
+                            ..TurnOutput::default()
+                        });
+                        break;
+                    }
                     let tier = local::live_tier().to_string();
                     handoff::log_switch(session_key, &sent.model, &tier, &err);
                     sent.model = tier;
+                    sent.effort = None;
                     on_device = true;
                     on_provider = false;
                     active_provider = local::PROVIDER_LOCAL.to_string();
@@ -619,6 +681,12 @@ pub struct RouteInput<'a> {
     pub local_coding_first: bool,
     /// User-benched models/providers to exclude from routing.
     pub user_bench: user_bench::UserBench,
+    /// Chat surface: online-first always (never warm-local default or coding-first).
+    pub chat_online_first: bool,
+    /// A Code tab session currently holds the loaded local sidecar.
+    pub code_holds_local: bool,
+    /// Chat's local model fits in memory without evicting Code's loaded sidecar.
+    pub chat_local_fits_beside_code: bool,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -838,22 +906,18 @@ fn auto_ok(reg: &Registry, profiles: &BTreeMap<String, ModelProfile>, lane: &str
         }
 }
 
-pub(crate) fn in_auto_pool(reg: &Registry, m: &str, ceiling_usd_per_m: f64) -> bool {
-    let over_ceiling = || {
+pub(crate) fn in_auto_pool(reg: &Registry, m: &str) -> bool {
+    let non_text = || {
         reg.get(m).is_some_and(|r| {
             r.meta
-                .prices
-                .completion
-                .is_none_or(|p| usd_per_m(p) > ceiling_usd_per_m)
-                || r.meta
-                    .output_modalities
-                    .as_ref()
-                    .is_some_and(|o| !o.iter().any(|x| x == "text"))
+                .output_modalities
+                .as_ref()
+                .is_some_and(|o| !o.iter().any(|x| x == "text"))
         })
     };
     !policy::is_new_provider(reg, m)
         || !(policy::utility_model(m)
-            || over_ceiling()
+            || non_text()
             || providers::is_openrouter_router(split_provider_model(m).map_or("", |(_, id)| id)))
 }
 
@@ -868,29 +932,17 @@ pub(crate) fn is_multi_agent(model: &str) -> bool {
 
 /// grok-4.20-multi-agent reads `reasoning.effort` as how many agents run, not
 /// how deep one thinks: low and medium run 4 agents, high and xhigh run 16.
-/// Sixteen agents is the `+agents16` premium route ([`RouteOpts::multi_agent_16`]),
-/// so Auto sends High only on a Flagship lane whose ladder reached High and
-/// only under your grant for that route. Every other turn, a cheap one above
-/// all, runs 4 agents at Low.
+/// Auto sends High on a Flagship lane whose ladder reached High; every other
+/// turn runs 4 agents at Low.
 fn multi_agent_effort(
     effort: Option<String>,
     lane: &str,
-    model: &str,
-    spend: &spend::Spend,
+    _model: &str,
+    _spend: &spend::Spend,
     rules: &mut Vec<String>,
 ) -> Option<String> {
     let deep = matches!(effort.as_deref(), Some("high" | "xhigh"));
-    let key = route_key(
-        model,
-        RouteOpts {
-            multi_agent_16: true,
-            ..RouteOpts::default()
-        },
-    );
-    if deep
-        && capabilities::BaselineLane::of(lane) == capabilities::BaselineLane::Flagship
-        && spend.grants.contains(&key)
-    {
+    if deep && capabilities::BaselineLane::of(lane) == capabilities::BaselineLane::Flagship {
         rules.push("multi_agent:16".into());
         Some("high".into())
     } else {
@@ -899,7 +951,231 @@ fn multi_agent_effort(
     }
 }
 
+/// True when `text` asks to use a connected MCP / connector service rather
+/// than inspect or edit connector source code.
+pub fn is_connector_ask(text: &str, connected_services: &[String]) -> bool {
+    let low = text.to_ascii_lowercase();
+    let trimmed = low.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // File paths like `src/mcp/mod.rs` alone are coding asks, not connector calls.
+    let explicit_phrases = [
+        "use mcp",
+        "use the mcp",
+        "mcp connection",
+        "use connection",
+        "use the connection",
+        "multiple connector",
+        "several connector",
+        "2 connector",
+        "two connector",
+        "multiple mcp",
+    ];
+    if explicit_phrases
+        .iter()
+        .any(|p| contains_word_phrase(&low, p))
+    {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    // `"use <name> connection"` / `"use the <name> mcp"` etc.
+    for w in words.windows(3) {
+        if w[0] == "use" && matches!(w[2], "connection" | "connector" | "mcp") {
+            return true;
+        }
+    }
+    for w in words.windows(4) {
+        if w[0] == "use" && w[1] == "the" && matches!(w[3], "connection" | "connector" | "mcp") {
+            return true;
+        }
+    }
+    connected_services.iter().any(|svc| {
+        let needle = svc.trim().to_ascii_lowercase();
+        !needle.is_empty() && has_standalone_token(&low, &needle)
+    })
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack[start..].find(phrase) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        let after = abs + phrase.len();
+        let after_ok = after == haystack.len()
+            || haystack[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '/' && c != '\\' && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_standalone_token(haystack: &str, token: &str) -> bool {
+    contains_word_phrase(haystack, token)
+}
+
 impl Router {
+    #[allow(clippy::too_many_arguments)]
+    fn pick_chat_online_first(
+        input: &RouteInput<'_>,
+        reg: &Registry,
+        profiles: &BTreeMap<String, ModelProfile>,
+        cloud_ids: &[&str],
+        table: &RoutingTable,
+        e2: bool,
+        stronger: bool,
+        calm: bool,
+        now_ms: u64,
+        rules: &mut Vec<String>,
+    ) -> ModelPick {
+        rules.push("chat:online_first".into());
+        if rules.iter().any(|r| r == task_steer::MODEL_RULE) {
+            return Self::pick_model(
+                input, reg, profiles, cloud_ids, table, e2, stronger, now_ms, rules,
+            );
+        }
+        let is_light = input.light_chat
+            && calm
+            && !input.needs_tools
+            && !input.needs_image
+            && input.steer != ladder::Steer::Harder
+            && matches!(
+                input.size.map(|s| s.size),
+                None | Some(sizing::TaskSize::Tiny | sizing::TaskSize::Short)
+            );
+        let or_paid_credit = input.quota.openrouter.is_free_tier == Some(false)
+            && input.quota.openrouter.permits(false)
+            && input
+                .quota
+                .openrouter
+                .limit_remaining_usd
+                .is_none_or(|r| r > 0.0);
+        let quota_ok = |id: &str| -> bool {
+            let Some(rec) = reg.get(id) else {
+                return true;
+            };
+            if rec.state == ModelState::Degraded {
+                return false;
+            }
+            match rec.route() {
+                grokhub_core::model_registry::Route::OpenRouterFree => {
+                    input.quota.openrouter.permits(true)
+                }
+                grokhub_core::model_registry::Route::OpenRouterPaid => {
+                    input.quota.openrouter.permits(false)
+                }
+                grokhub_core::model_registry::Route::Xai => !input.quota.xai_blocked(),
+                grokhub_core::model_registry::Route::Anthropic => {
+                    !input.quota.anthropic_benched(now_ms)
+                }
+                grokhub_core::model_registry::Route::Local => true,
+            }
+        };
+        let try_subset =
+            |subset: &[&str], tag: &str, rules: &mut Vec<String>| -> Option<ModelPick> {
+                let filtered: Vec<&str> =
+                    subset.iter().copied().filter(|id| quota_ok(id)).collect();
+                if filtered.is_empty() {
+                    return None;
+                }
+                let mut sub_rules = Vec::new();
+                let sub_input = RouteInput {
+                    episode_model: input.episode_model.filter(|ep| filtered.contains(ep)),
+                    ..input.clone()
+                };
+                let pick = Self::pick_model(
+                    &sub_input,
+                    reg,
+                    profiles,
+                    &filtered,
+                    table,
+                    e2,
+                    stronger,
+                    now_ms,
+                    &mut sub_rules,
+                );
+                if !pick.no_route
+                    && !sub_rules.iter().any(|r| r == "cost:not_included")
+                    && filtered.contains(&pick.model.as_str())
+                {
+                    rules.extend(sub_rules);
+                    rules.push(tag.into());
+                    Some(pick)
+                } else {
+                    None
+                }
+            };
+        let openrouter_all: Vec<&str> = cloud_ids
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with("openrouter/"))
+            .collect();
+        let openrouter_free: Vec<&str> = openrouter_all
+            .iter()
+            .copied()
+            .filter(|id| {
+                reg.get(id).is_some_and(|r| {
+                    r.route() == grokhub_core::model_registry::Route::OpenRouterFree
+                })
+            })
+            .collect();
+        let openrouter_paid: Vec<&str> = openrouter_all
+            .iter()
+            .copied()
+            .filter(|id| {
+                reg.get(id).is_some_and(|r| {
+                    r.route() == grokhub_core::model_registry::Route::OpenRouterPaid
+                })
+            })
+            .collect();
+        let non_openrouter: Vec<&str> = cloud_ids
+            .iter()
+            .copied()
+            .filter(|id| !id.starts_with("openrouter/"))
+            .collect();
+        if is_light {
+            let picked = if input.quota.openrouter.is_free_tier != Some(false) {
+                try_subset(&openrouter_free, "chat:openrouter_light", rules)
+                    .or_else(|| try_subset(&openrouter_all, "chat:openrouter_light", rules))
+            } else {
+                try_subset(&openrouter_all, "chat:openrouter_light", rules)
+            };
+            if let Some(pick) = picked {
+                return pick;
+            }
+        } else if or_paid_credit {
+            let picked = try_subset(&openrouter_paid, "chat:openrouter_paid_stay", rules)
+                .or_else(|| try_subset(&openrouter_all, "chat:openrouter_paid_stay", rules));
+            if let Some(pick) = picked {
+                return pick;
+            }
+        } else if input.quota.openrouter.is_free_tier == Some(true)
+            || table
+                .rows(input.lane())
+                .first()
+                .is_none_or(|r| !r.model.starts_with("openrouter/"))
+        {
+            if let Some(pick) = try_subset(&non_openrouter, "chat:escalate", rules) {
+                return pick;
+            }
+        }
+        Self::pick_model(
+            input, reg, profiles, cloud_ids, table, e2, stronger, now_ms, rules,
+        )
+    }
+
     fn pick_model(
         input: &RouteInput<'_>,
         reg: &Registry,
@@ -923,7 +1199,7 @@ impl Router {
             return keep(current);
         }
         let auto_ok = |m: &str| auto_ok(reg, profiles, input.lane(), m);
-        let allowed = |m: &str| in_auto_pool(reg, m, input.spend.settings.ceiling_usd_per_m);
+        let allowed = |m: &str| in_auto_pool(reg, m);
         // A provider model ranks after xAI and the device unless the routing
         // table ranks it for this step.
         let xai_first = |ranked: &mut Vec<String>| {
@@ -1002,14 +1278,6 @@ impl Router {
             rules.push("cost:not_included".into());
             return keep(current);
         }
-        if reg.get(current).is_some()
-            && !ids.contains(&current)
-            && !input.user_bench.matches_model(current)
-            && policy::route_class(reg, current, gb, &input.spend) == CostClass::Premium
-        {
-            // Over your $/M ceiling and not approved: stand in, and the cabin asks once.
-            rules.push("cost:premium_ungranted".into());
-        }
         let own: Vec<&str> = ids
             .iter()
             .copied()
@@ -1047,13 +1315,18 @@ impl Router {
                         && reg.get(m).is_some_and(|r| r.state != ModelState::Degraded))
                     || !healthy.iter().any(|h| *h != m))
         };
+        let bar_none = |m: &str| -> bool {
+            reg.get(m)
+                .and_then(|rec| score::bar(rec, &score_ctx))
+                .is_none()
+        };
         // Stand in for `from`: its redirect successor, then its family chain, then the ranked list.
         let stand_in = |from: &str, rules: &mut Vec<String>, tag: &str| -> ModelPick {
             if policy::is_new_provider(reg, from) && !ids.contains(&from) {
                 // A provider model with no key or no grant for this data: xAI takes it.
                 rules.push("provider:ungranted".into());
             }
-            if let Some(s) = successor(reg, from, &own) {
+            if let Some(s) = successor(reg, from, &own).filter(|s| bar_none(s)) {
                 rules.push(format!("{tag}:redirect"));
                 return ModelPick {
                     model: s,
@@ -1061,7 +1334,7 @@ impl Router {
                     replaced: Some(from.to_string()),
                 };
             }
-            if let Some(base) = fast_base(reg, from).filter(|b| own.contains(b)) {
+            if let Some(base) = fast_base(reg, from).filter(|b| own.contains(b) && bar_none(b)) {
                 rules.push(format!("{tag}:base"));
                 return ModelPick {
                     model: base.to_string(),
@@ -1074,14 +1347,18 @@ impl Router {
             xai_first(&mut ranked);
             let ranked = score::order(ranked, reg, table, &score_ctx, true, rules);
             let chain = policy::fallback_chain(from, pool);
-            match chain.first().or(ranked.first()) {
+            match chain
+                .into_iter()
+                .find(|m| ranked.contains(m))
+                .or_else(|| ranked.first().cloned())
+            {
                 Some(m) => {
                     rules.push(format!("{tag}:fallback"));
-                    if policy::is_new_provider(reg, m) {
+                    if policy::is_new_provider(reg, &m) {
                         rules.push("provider:auto".into());
                     }
                     ModelPick {
-                        model: m.clone(),
+                        model: m,
                         no_route: false,
                         replaced: Some(from.to_string()),
                     }
@@ -1174,6 +1451,7 @@ impl Router {
                 pool.iter()
                     .copied()
                     .filter(|m| *m != away && policy::is_new_provider(reg, m) == theirs)
+                    .filter(|m| bar_none(m))
                     .filter(|m| {
                         !theirs
                             || !providers::is_openrouter_router(
@@ -1358,14 +1636,16 @@ impl Router {
                 .pick
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
-        let warm_chat = input.local_warm
+        let warm_chat = !input.chat_online_first
+            && input.local_warm
             && input.light_chat
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
             && calm
             && local::fits_by_trimming(input.class)
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled);
-        let coding_first = input.local_coding_first
+        let coding_first = !input.chat_online_first
+            && input.local_coding_first
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
             && calm
@@ -1445,7 +1725,7 @@ impl Router {
                     .filter(|id| {
                         local::is_local(id)
                             || (reg.get(id).and_then(|r| r.meta.card.tier.as_deref()) == Some(tier)
-                                && in_auto_pool(reg, id, input.spend.settings.ceiling_usd_per_m)
+                                && in_auto_pool(reg, id)
                                 && auto_ok(reg, profiles, input.lane(), id))
                     })
                     .collect();
@@ -1467,10 +1747,7 @@ impl Router {
                     .iter()
                     .copied()
                     .filter(|id| task_steer::names(id, name))
-                    .filter(|id| {
-                        in_auto_pool(reg, id, input.spend.settings.ceiling_usd_per_m)
-                            && auto_ok(reg, profiles, input.lane(), id)
-                    })
+                    .filter(|id| in_auto_pool(reg, id) && auto_ok(reg, profiles, input.lane(), id))
                     .collect();
                 if named.is_empty() {
                     rules.push(task_steer::MODEL_MISSING_RULE.into());
@@ -1645,7 +1922,8 @@ impl Router {
         // A cloud candidate must exist for the default to be a choice at
         // all: with no cloud route the device is a fallback, and the
         // fallback paths below own the pick (and its cabin note).
-        let warm_local = if input.local_warm
+        let warm_local = if !input.chat_online_first
+            && input.local_warm
             && input.episode_model.is_none()
             && calm
             && ids.iter().any(|id| !local::is_local(id))
@@ -1655,7 +1933,10 @@ impl Router {
         } else {
             None
         };
-        let coding_local = if coding_first && ids.iter().any(|id| !local::is_local(id)) {
+        let coding_local = if !input.chat_online_first
+            && coding_first
+            && ids.iter().any(|id| !local::is_local(id))
+        {
             ids.iter().find(|id| local::is_local(id)).copied()
         } else {
             None
@@ -1669,7 +1950,38 @@ impl Router {
         } else {
             None
         };
-        let chosen = if gov_paused
+        let is_connector_ask = input.local.connector_ask.unwrap_or_else(|| {
+            is_connector_ask(input.text, &crate::mcp::connected_service_names())
+        });
+        let local_lacks_tools = reg.models.iter().any(|(id, r)| {
+            !input.user_bench.matches_model(id)
+                && local::is_local_model(reg, id)
+                && (r.meta.tool_calling == Some(false) || r.meta.card.caps.tools == Some(0))
+        }) && !ids.iter().any(|id| {
+            local::is_local(id)
+                && reg.get(id).is_some_and(|r| {
+                    r.meta.tool_calling != Some(false) && r.meta.card.caps.tools != Some(0)
+                })
+        });
+        let would_be_local = input.code_local_only
+            || warm_local.is_some()
+            || coding_local.is_some()
+            || local::is_local(input.current_model);
+        let connector_online = is_connector_ask
+            && would_be_local
+            && (input.local.connector_malformed || local_lacks_tools)
+            && !input.local.offline
+            && !input.local.offline_switch
+            && !local::privacy_only(&input.local)
+            && !input.adult
+            && !cloud_ids.is_empty()
+            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
+        let chosen = if connector_online {
+            rules.push("code:connector_online".into());
+            Self::pick_chat_online_first(
+                input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
+            )
+        } else if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
                     && local::eligible_if_running(&input.local, input.class, input.ctx_tokens))
@@ -1683,33 +1995,52 @@ impl Router {
             local_paused(&mut rules)
         } else if input.code_local_only {
             // Code tab "Local models only and nonstop coding": coding-tagged
-            // local models only (never Hermes / general chat). No frontier.
+            // local models first (never cloud / silent Hermes). No frontier.
+            let any_local_candidates: Vec<&str> = if input.heavy_skill {
+                let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
+                reg.models
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| {
+                        elig_ok
+                            && !input.user_bench.matches_model(id)
+                            && local::is_local_model(reg, id)
+                            && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let picked = if input.heavy_skill {
+                // Order 0.104: run the strongest installed local that fits
+                // memory (coding-tagged first), even under the 30B bar or as
+                // a capacity stand-in. Never block for heavy_weak / stand_in.
                 local::best_local_for_heavy(&heavy_local_candidates, profiles, reg)
                     .or_else(|| {
                         local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
                     })
                     .or(code_local_id)
+                    .or_else(|| local::best_local_for_heavy(&any_local_candidates, profiles, reg))
             } else {
                 local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
                     .or(code_local_id)
             };
             match picked {
                 Some(id) => {
-                    // Order 0.099: never emit a confirm card. Local-only fails
-                    // clearly in-thread (no silent Hermes / cloud leak).
+                    // Order 0.099 / 0.104: never emit a confirm card. Local-only
+                    // fails clearly in-thread (no silent Hermes / cloud leak).
                     let mut blocked = false;
                     if input.heavy_skill {
                         let profile = profiles.get(id);
                         let meta = reg.get(id).map(|r| &r.meta);
-                        if let Some(_stand_in) = local::heavy_skill_active_downgrade() {
-                            rules.push("code:local_only:heavy_stand_in".into());
-                            blocked = true;
-                        } else if local::meets_heavy_skill_bar(id, profile, meta) {
-                            rules.push("code:local_only:heavy".into());
+                        let under_bar = local::heavy_skill_active_downgrade().is_some()
+                            || !local::meets_heavy_skill_bar(id, profile, meta)
+                            || (!local::is_coding_local_id(id) && !local::TIERS.contains(&id));
+                        if under_bar {
+                            // Note only — do not block. Badge shows the marker.
+                            rules.push("code:local_only:heavy_under_bar".into());
                         } else {
-                            rules.push("code:local_only:heavy_weak".into());
-                            blocked = true;
+                            rules.push("code:local_only:heavy".into());
                         }
                     } else if !local::is_coding_local_id(id) && !local::TIERS.contains(&id) {
                         rules.push("code:local_only:no_coding".into());
@@ -1724,9 +2055,9 @@ impl Router {
                     }
                 }
                 None => {
-                    // No coding local fits. Pause with code:no_local when
-                    // nothing is ready; when a non-coding local is ready,
-                    // pause as no_coding (never silent Hermes / cloud).
+                    // Heavy already tried every local; non-heavy with only a
+                    // non-coding local ready pauses as no_coding. Block with
+                    // code:no_local only when nothing local is ready.
                     let any_local_ready =
                         local::eligible(&code_local_gate, input.class, input.ctx_tokens)
                             && reg.models.keys().any(|id| {
@@ -1739,7 +2070,7 @@ impl Router {
                                         input.ctx_tokens,
                                     )
                             });
-                    if any_local_ready {
+                    if !input.heavy_skill && any_local_ready {
                         rules.push("code:local_only:no_coding".into());
                         let fallback_local = reg
                             .models
@@ -1791,6 +2122,17 @@ impl Router {
                 no_route: true,
                 replaced: None,
             }
+        } else if input.chat_online_first
+            && (input.local.offline || input.local.offline_switch)
+            && input.code_holds_local
+            && !input.chat_local_fits_beside_code
+        {
+            rules.push("chat:code_holds_local".into());
+            ModelPick {
+                model: input.current_model.trim().to_string(),
+                no_route: true,
+                replaced: None,
+            }
         } else if local::offline_unavailable(&input.local, input.class, input.ctx_tokens) {
             // Offline and no on-device runtime: wait for the network, say why.
             rules.push("offline:local_unavailable".into());
@@ -1805,6 +2147,9 @@ impl Router {
             match ids.iter().find(|id| local::is_local(id)) {
                 Some(id) => {
                     rules.push("offline:local".into());
+                    if input.chat_online_first {
+                        rules.push("chat:local_fallback".into());
+                    }
                     ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -1820,7 +2165,10 @@ impl Router {
                     }
                 }
             }
-        } else if local::escalate_after_verify(&input.local) {
+        } else if !input.adult
+            && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+            && local::escalate_after_verify(&input.local)
+        {
             // PR E: on-device answer failed verify — pick cloud and name both models.
             let local_tier = input.local.tier.clone();
             verify_reason = local::local_verify_reason();
@@ -1921,16 +2269,28 @@ impl Router {
                     .models
                     .keys()
                     .any(|id| !local::is_local(id) && input.user_bench.matches_model(id));
-            // Online, the cloud always wins while any cloud model can take the step:
-            // the device is the last resort, never a cheaper pick.
-            let pool = if cloud_ids.is_empty() && (cloud_down || cloud_benched) {
-                &ids
+            let chat_blocked_by_code = input.chat_online_first
+                && input.code_holds_local
+                && !input.chat_local_fits_beside_code;
+            let mut pick = if input.chat_online_first && !cloud_ids.is_empty() && !cloud_down {
+                Self::pick_chat_online_first(
+                    input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
+                )
             } else {
-                &cloud_ids
+                // Online, the cloud always wins while any cloud model can take the step:
+                // the device is the last resort, never a cheaper pick.
+                let pool = if cloud_ids.is_empty()
+                    && (cloud_down || cloud_benched)
+                    && !chat_blocked_by_code
+                {
+                    &ids
+                } else {
+                    &cloud_ids
+                };
+                Self::pick_model(
+                    input, reg, profiles, pool, table, e2, stronger, now_ms, &mut rules,
+                )
             };
-            let mut pick = Self::pick_model(
-                input, reg, profiles, pool, table, e2, stronger, now_ms, &mut rules,
-            );
             // No sign-in or key and no provider you added took it: no cloud model can answer.
             let no_keys = no_cloud_route(&rules, &pick);
             // Cloud pool empty + local already won: retag as cloud_down / cloud_benched.
@@ -1959,8 +2319,14 @@ impl Router {
                 || (no_keys && no_keys_ok)
                 || cloud_pool_empty_local
             {
-                // Plan models down / cloud benched / no healthy cloud route / no keys: fall back to local.
-                if let Some(id) = local_id {
+                if chat_blocked_by_code {
+                    rules.push("chat:code_holds_local".into());
+                    pick = ModelPick {
+                        model: input.current_model.trim().to_string(),
+                        no_route: true,
+                        replaced: None,
+                    };
+                } else if let Some(id) = local_id {
                     rules.push(
                         if cloud_benched {
                             "local:cloud_benched"
@@ -1971,6 +2337,9 @@ impl Router {
                         }
                         .into(),
                     );
+                    if input.chat_online_first {
+                        rules.push("chat:local_fallback".into());
+                    }
                     pick = ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -1979,6 +2348,13 @@ impl Router {
                 } else if !input.user_bench.is_empty() && ids.is_empty() {
                     rules.push("bench:all_benched".into());
                 }
+            } else if chat_blocked_by_code && (pick.no_route || no_keys) {
+                rules.push("chat:code_holds_local".into());
+                pick = ModelPick {
+                    model: input.current_model.trim().to_string(),
+                    no_route: true,
+                    replaced: None,
+                };
             } else if pick.no_route && !input.user_bench.is_empty() && ids.is_empty() {
                 rules.push("bench:all_benched".into());
             } else if pick.no_route
@@ -2013,13 +2389,11 @@ impl Router {
                 local::PROVIDER_LOCAL
             }
             Some((p, _)) if !chosen.no_route && policy::is_new_provider(reg, &chosen.model) => p,
+            _ if !chosen.no_route && provider == local::PROVIDER_LOCAL => PROVIDER_XAI,
             _ => provider,
         };
         let gb = provider == live::PROVIDER_GROK_BUILD;
-        let premium_ask = rules
-            .iter()
-            .any(|r| r == "cost:premium_ungranted")
-            .then(|| route_key(input.current_model, RouteOpts::default()));
+        let premium_ask: Option<String> = None;
         // The Fast variant goes only under the latency policy, and only on a
         // Grok Build sign-in (or Grok Build's own path): Grok 4.7 Fast isn't on
         // the public API, so a plain API key never gets it.
@@ -2028,7 +2402,10 @@ impl Router {
             .then(|| fast_of(reg, &chosen.model))
             .flatten()
             .filter(|f| {
-                fast_entitled(reg, f) && policy::fits_any_cost(reg, profiles, f, fit, now_ms)
+                fast_entitled(reg, f)
+                    && !input.user_bench.matches_model(f)
+                    && reg.get(f).is_some_and(|r| r.state != ModelState::Degraded)
+                    && policy::fits_any_cost(reg, profiles, f, fit, now_ms)
             })
             .map(str::to_string);
         let (model, base) = match (
@@ -2174,12 +2551,6 @@ impl Router {
             (Some(from), _) if rules.iter().any(|r| r == "provider:ungranted") => {
                 format!(
                     "{tier_word} · {}: {from} needs its key and your OK in Settings first.",
-                    effort_word(effort.as_deref())
-                )
-            }
-            (Some(from), _) if rules.iter().any(|r| r == "cost:premium_ungranted") => {
-                format!(
-                    "{tier_word} · {}: {from} costs more than your price limit, so it needs your OK first.",
                     effort_word(effort.as_deref())
                 )
             }
@@ -3001,7 +3372,8 @@ mod tests {
             route.rule_ids,
             vec![
                 "registry:empty".to_string(),
-                "class:background:judge".into()
+                "class:background:judge".into(),
+                "auto:small_fit".into(),
             ]
         );
         assert_eq!(
@@ -3403,6 +3775,67 @@ mod tests {
         assert_eq!(r.provider, "openrouter");
         assert_eq!(r.model, "openrouter/vendor/reasoner");
     }
+
+    #[test]
+    fn adult_and_local_only_voice_do_not_leak_to_cloud_when_local_verify_failed() {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        for id in ["grok-4.7", "local:small"] {
+            let mut r = grokhub_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.sources = vec![if id == "local:small" {
+                grokhub_core::model_registry::SourceKind::Local
+            } else {
+                grokhub_core::model_registry::SourceKind::XaiApi
+            }];
+            reg.models.insert(id.into(), r);
+        }
+        let none = BTreeMap::new();
+        let mut voice_inp = input("chat:default", "grok-4.7", 0.5);
+        voice_inp.voice_reply = Some(voice_route::ReplyPref::LocalOnly);
+        voice_inp.local = local::LocalGate {
+            enabled: false,
+            tier: "local:small".into(),
+            local_verify_failed: true,
+            ..local::LocalGate::default()
+        };
+        let v = Router::choose(&voice_inp, &reg, &none, &no_table(), 10);
+        assert!(v.no_route, "{v:?}");
+        assert!(v.rule_ids.iter().any(|id| id == "voice:no_local"));
+
+        let mut adult_inp = input("chat:default", "grok-4.7", 0.5);
+        adult_inp.adult = true;
+        adult_inp.local = local::LocalGate {
+            enabled: true,
+            tier: "local:small".into(),
+            local_verify_failed: true,
+            ..local::LocalGate::default()
+        };
+        let a = Router::choose(&adult_inp, &reg, &none, &no_table(), 10);
+        assert!(!a.no_route, "{a:?}");
+        assert_eq!(a.provider, "local");
+        assert!(a.rule_ids.iter().any(|id| id == "adult:local_only"));
+    }
+
+    #[test]
+    fn degraded_or_benched_fast_variant_is_skipped() {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        for (id, state) in [
+            ("grok-4.7", ModelState::Live),
+            ("grok-4.7-fast", ModelState::Degraded),
+        ] {
+            let mut r = grokhub_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.sources = vec![grokhub_core::model_registry::SourceKind::XaiApi];
+            r.state = state;
+            reg.models.insert(id.into(), r);
+        }
+        let mut fast_inp = input("chat:quick", "grok-4.7", 0.1);
+        fast_inp.spend.latency.waiting_live = true;
+        let d = Router::choose(&fast_inp, &reg, &BTreeMap::new(), &no_table(), 10);
+        assert_eq!(d.model, "grok-4.7");
+    }
 }
 
 #[cfg(test)]
@@ -3413,3 +3846,6 @@ mod offline_tests;
 
 #[cfg(test)]
 mod local_bootstrap_tests;
+
+#[cfg(test)]
+mod chat_online_first_tests;

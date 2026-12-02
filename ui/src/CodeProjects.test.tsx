@@ -15,6 +15,9 @@ const api = vi.hoisted(() => ({
   claudeSessionsList: vi.fn<() => Promise<import("./api").ClaudeSessionRow[]>>(),
   claudeSessionImport: vi.fn<(path: string) => Promise<import("./api").ClaudeImport>>(),
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
+  getQueue: vi.fn<(conversationId: string) => Promise<import("./api").Queue>>(),
+  sessionToggleTodo: vi.fn<(conversationId: string, index: number, done: boolean) => Promise<import("./api").TodoWire[]>>(),
+  workboardAddFromSession: vi.fn<(conversationId: string, title?: string) => Promise<import("./api").BoardPage>>(),
 }));
 
 const sessions = vi.hoisted(() => ({
@@ -30,7 +33,7 @@ vi.mock("./codeSessionArchive", async () => {
   const actual = await vi.importActual<typeof import("./codeSessionArchive")>("./codeSessionArchive");
   return { ...actual, ...sessions };
 });
-vi.mock("./History", () => ({ whenLabel: (updated: number) => `at ${updated}` }));
+vi.mock("./when", () => ({ whenLabel: (updated: number) => `at ${updated}` }));
 
 import {
   CodeProjects,
@@ -41,6 +44,7 @@ import {
   projectRulesLine,
   projectSessions,
   ARCHIVE,
+  ADD_TO_BOARD,
   ARCHIVED_EMPTY,
   DELETE_SESSION,
   IMPORT_CLAUDE,
@@ -136,6 +140,13 @@ describe("CodeProjects", () => {
       context: "## Imported Claude Code session\n\nTitle: Fix the auth bug\n",
     });
     api.claudeSessionPick.mockResolvedValue(null);
+    api.workboardAddFromSession.mockResolvedValue({
+      columns: [],
+      archived: [],
+      stamp: 1,
+      swept: null,
+      queueNote: null,
+    });
   });
 
   it("names the open project and lists only its sessions, newest first", async () => {
@@ -505,5 +516,34 @@ describe("helpers", () => {
         matchesWorkspace: true,
       }),
     ).toBe("3 turns · at 99");
+  });
+
+  it("offers Add to board in session actions and links the session", async () => {
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    await userEvent.click(within(list).getByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: ADD_TO_BOARD }));
+    expect(api.workboardAddFromSession).toHaveBeenCalledWith("c", "Chat c");
+  });
+
+  it("shows a compact done/total pill for Code session todos and expands TodoPlan inline", async () => {
+    api.getQueue.mockResolvedValue({
+      tasks: [],
+      todos: [
+        { id: "1", content: "Inspect logs", status: "completed", how: "tail", state: "done" },
+        { id: "2", content: "Fix bug", status: "in_progress", state: "running" },
+      ],
+    });
+    api.sessionToggleTodo.mockResolvedValue([
+      { id: "1", content: "Inspect logs", status: "completed", how: "tail" },
+      { id: "2", content: "Fix bug", status: "completed" },
+    ]);
+    show();
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    expect(pill).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(pill);
+    expect(pill).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(screen.getByRole("checkbox", { name: "Fix bug" }));
+    expect(api.sessionToggleTodo).toHaveBeenCalledWith("c", 1, true);
   });
 });

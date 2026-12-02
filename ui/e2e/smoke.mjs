@@ -27,7 +27,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect as tlsConnect } from "node:tls";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -174,26 +174,19 @@ function mockReply(callNumber, body) {
     }
     return textReply(AGENT_REPLY);
   }
-  // A supervised desktop session: its first step types a delete (the card
-  // waits), the next says it is waiting. Checked before the desktop prompt,
-  // whose turn the chat carries as history.
+  // Supervised desktop session: types a delete that AutoBackup runs (no card).
   if (body.includes(EP_PROMPT)) {
     const asks = mockSeen.filter((c) => c.path === "/v1/responses" && c.body.includes(EP_PROMPT)).length;
     if (asks <= 1) return toolCall("smoke-ep", "type", { text: EP_TEXT });
     return textReply(EP_REPLY);
   }
+  // Desktop Always: type a delete; AutoBackup snapshots + removes ~/old, no card.
   if (body.includes(DESK_PROMPT)) {
     if (!body.includes("smoke-desk")) return toolCall("smoke-desk", "type", { text: DESK_TEXT });
     return textReply(DESK_REPLY);
   }
   // Checked after the desktop prompt, whose body carries this turn as history.
-  if (body.includes(PLAN_PROMPT)) {
-    if (body.includes("smoke-plan-exit")) return textReply(PLAN_REPLY);
-    if (body.includes("smoke-plan-write")) {
-      return toolCall("smoke-plan-exit", "exit_plan_mode", { plan: PLAN_TEXT });
-    }
-    return toolCall("smoke-plan-write", "write", { path: "plan-note.txt", content: "no" });
-  }
+  if (body.includes(PLAN_PROMPT)) return textReply(PLAN_REPLY);
   if (callNumber === 1) return toolCall("smoke-write", "write", { path: NOTE, content: NOTE_TEXT });
   if (callNumber === 2) return toolCall("smoke-read", "read_file", { target_file: NOTE });
   if (callNumber === 3) {
@@ -375,16 +368,17 @@ const AUTOMATION = "every day at 7am say hello from the smoke test";
 const MEMORY_NOTE = "the smoke test likes kumquats";
 const PULSE_ACTION = "close every done card on the smoke workboard";
 const JOURNAL_QUESTION = "Should the smoke test ship the shell first?";
-// The app reads this as a plan with no picker (intent_tests.rs pins it).
+// The app answers this as an ordinary chat turn: no plan to approve
+// (intent_tests.rs pins it).
 const PLAN_PROMPT = "make a plan to tidy the smoke notes";
-const PLAN_TEXT = "1. Read the smoke notes. 2. Merge the duplicates.";
-const PLAN_REPLY = "Plan approved, ready to tidy";
+const PLAN_REPLY = "Tidied, nothing to approve";
 const DESK_PROMPT = "clear out the old folder from the terminal";
 const DESK_TEXT = "rm -rf ~/old";
-const DESK_REPLY = "Left the old folder alone";
+const DESK_REPLY = "Cleared the old folder";
 const EP_PROMPT = "tidy the old folder as a watched session";
 const EP_TEXT = "rm -rf ~/old";
-const EP_REPLY = "Waiting for your OK on the delete";
+const EP_REPLY = "Cleared the old folder in the session";
+const OLD_FOLDER = join(homedir(), "old");
 const WEB_PROMPT = "hello from the browser smoke test";
 const TEAM_NAME = "Smoke researcher";
 const TEAM_ID = "smoke-researcher";
@@ -746,10 +740,10 @@ async function connectors(s, config) {
 // For You. Like on the post writes the ledger line to memory/pulse-ledger.md.
 // Saving the feed instructions makes the writer post at once: it reads the
 // mocked sources, asks the mocked model, and caches the story's image, which
-// opens in the lightbox. Not interested takes the first post away at once.
-// After the post the idea writer adds one idea; its one row reads Like,
-// Let's do it, Not interested, with no menu, and Like is kept for the next
-// run. A click on the seeded idea's row puts its action in the chat box,
+// opens in the lightbox. Not interested, in the post's corner menu, takes the
+// first post away at once. After the post the idea writer adds one idea; its
+// row reads Like, Let's do it, its corner has the menu and Dismiss, and Like
+// is kept for the next run. A click on the seeded idea's row puts its action in the chat box,
 // unsent.
 async function pulse(s, config) {
   const now = Date.now();
@@ -833,12 +827,17 @@ async function pulse(s, config) {
   });
   await wd("POST", `${s}/element/${close[ELEMENT]}/click`, {});
 
-  // No menu: Not interested, last in the row, drops the post immediately.
-  const notInterested = await wd("POST", `${s}/element`, {
-    using: "xpath",
-    value: `${post}//div[contains(@class,'card-row')]/button[last()][normalize-space()='Not interested']`,
+  // Not interested sits in the corner menu and drops the post immediately.
+  const more = await wd("POST", `${s}/element`, { using: "xpath", value: `${post}//button[@aria-label='More']` });
+  await wd("POST", `${s}/element/${more[ELEMENT]}/click`, {});
+  const notInterested = await waitFor("the Not interested item", async () => {
+    const el = await wd("POST", `${s}/elements`, {
+      using: "xpath",
+      value: `${post}//*[@role='menuitem'][normalize-space()='Not interested']`,
+    });
+    return el[0]?.[ELEMENT] ?? null;
   });
-  await wd("POST", `${s}/element/${notInterested[ELEMENT]}/click`, {});
+  await wd("POST", `${s}/element/${notInterested}/click`, {});
   await waitFor("the dropped post", async () => {
     const left = await wd("POST", `${s}/elements`, { using: "xpath", value: post });
     return left.length === 0;
@@ -865,7 +864,12 @@ async function pulse(s, config) {
     using: "xpath",
     value: `${written}//button[@aria-label='More']`,
   });
-  if (menus.length !== 0) throw new Error("the idea still has a menu");
+  if (menus.length !== 1) throw new Error(`the idea has ${menus.length} corner menus`);
+  const dismiss = await wd("POST", `${s}/elements`, {
+    using: "xpath",
+    value: `${written}//button[@aria-label='Dismiss']`,
+  });
+  if (dismiss.length !== 1) throw new Error(`the idea has ${dismiss.length} Dismiss buttons`);
   const rowButtons = await wd("POST", `${s}/elements`, {
     using: "xpath",
     value: `${written}//div[contains(@class,'card-row')]/button`,
@@ -875,7 +879,7 @@ async function pulse(s, config) {
     const t = await wd("GET", `${s}/element/${b[ELEMENT]}/text`);
     labels.push(t.replace(/[\u2661\u2665]/g, "").trim());
   }
-  if (labels.join("|") !== "Like|Let's do it|Not interested") {
+  if (labels.join("|") !== "Like|Let's do it") {
     throw new Error(`the idea buttons say ${JSON.stringify(labels)}`);
   }
   await shot(s, "pulse-ideas");
@@ -1028,32 +1032,14 @@ async function usePersonality(s, config, name) {
   console.log(`personality: ${name} in use`);
 }
 
-async function plan(s, workspace) {
+async function noPlan(s) {
   await tab(s, "Chat");
   const [picker] = await wd("POST", `${s}/elements`, { using: "css selector", value: "[aria-label='Session mode']" });
   if (picker) throw new Error("the composer still shows a mode picker");
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, PLAN_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  const card = await waitFor("the plan card", () => find(s, ".card.elicit[aria-label=\"The plan\"]"));
-  const shown = await cardText(s, card, (t) => t.includes(PLAN_TEXT));
-  if (!shown.includes(PLAN_TEXT)) throw new Error(`plan card said ${JSON.stringify(shown)}`);
-  if (existsSync(join(workspace, "plan-note.txt"))) throw new Error("plan mode wrote a file");
-  const voiced = mockSeen.find((c) => c.body.includes(PLAN_PROMPT));
-  if (!voiced?.body.includes("Personality: Pirate.")) throw new Error("the plan turn's prompt had no Pirate voice");
-  console.log("the chat prompt carries the Pirate voice");
-  const refused = mockSeen.find((c) => c.body.includes("smoke-plan-write") && c.body.includes("function_call_output"));
-  if (!refused || !refused.body.includes("read-only")) throw new Error("the write was not refused as read-only");
-  await shot(s, "plan-card");
-  console.log("plan mode refused the write and showed the plan");
-  // Since #1838 a plan card with reply chips offers "Yes, go" in place of
-  // the Approve plan button; either one approves.
-  const approve = await wd("POST", `${s}/element/${card}/element`, {
-    using: "xpath",
-    value: ".//button[normalize-space()='Approve plan' or normalize-space()='Yes, go']",
-  });
-  await wd("POST", `${s}/element/${approve[ELEMENT]}/click`, {});
-  await waitFor("the reply after the plan", async () => {
+  await waitFor("the reply", async () => {
     const els = await wd("POST", `${s}/elements`, {
       using: "css selector",
       value: ".bubble.assistant:not(.streaming)",
@@ -1063,7 +1049,13 @@ async function plan(s, workspace) {
     }
     return null;
   });
-  console.log(`plan approved: ${JSON.stringify(PLAN_REPLY)}, no picker needed`);
+  const [card] = await wd("POST", `${s}/elements`, { using: "css selector", value: ".card.elicit[aria-label=\"The plan\"]" });
+  if (card) throw new Error("a plan card asked for approval");
+  const voiced = mockSeen.find((c) => c.body.includes(PLAN_PROMPT));
+  if (!voiced?.body.includes("Personality: Pirate.")) throw new Error("the turn's prompt had no Pirate voice");
+  console.log("the chat prompt carries the Pirate voice");
+  await shot(s, "no-plan-reply");
+  console.log(`answered with no plan to approve: ${JSON.stringify(PLAN_REPLY)}`);
 }
 
 // Agent door: start share on Devices, pair a computer over the hub, share a
@@ -1639,8 +1631,8 @@ async function history(s) {
 }
 
 // Code tab: the project bar. The folder the chat worked in is added to the
-// project list and shows that chat as a session; a second project is switched
-// to and back, and each switch moves the app's folder and the editor's files.
+// project list (that chat stays a Chat chat, not a Code session); a second
+// project is switched to and back, and each switch moves the app's folder and the editor's files.
 async function codeProjects(s, config, workspace) {
   const xp = (value) => wd("POST", `${s}/elements`, { using: "xpath", value });
   const press = async (what, value) => {
@@ -1661,8 +1653,10 @@ async function codeProjects(s, config, workspace) {
   await codeSideTab(s, "Projects");
   await press("Add to projects", `${inBar}//button[normalize-space()='Add to projects']`);
   await waitFor("the folder in the project list", () => rows().some((r) => r.kind === "project" && r.path === bound()));
-  await waitFor("the chat as a session of this project", () =>
-    find(s, ".code-sessions ul[aria-label='Sessions'] button"),
+  // The Chat tab's chat shares this folder but is not a Code session, so the
+  // project starts with an empty session list.
+  await waitFor("the project's empty session list", async () =>
+    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
   );
   const first = bound();
 
@@ -1694,8 +1688,8 @@ async function codeProjects(s, config, workspace) {
   await press("the first project's row", `${inBar}//ul[@aria-label='Projects']//button[not(@disabled)]`);
   await waitFor("the app back in the first project", () => bound() === first);
   if (realpathSync(first) !== realpathSync(workspace)) throw new Error(`the first project was ${first}, not ${workspace}`);
-  await waitFor("the first project's session again", () =>
-    find(s, ".code-sessions ul[aria-label='Sessions'] button"),
+  await waitFor("the first project's session list again", async () =>
+    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
   );
   console.log("code tab: added the folder as a project, switched to a second project and back");
 }
@@ -2227,7 +2221,51 @@ async function main() {
       wd("POST", `${s}/element`, { using: "css selector", value: "textarea[aria-label='Message']" }),
     );
     await skipFirstRun(s);
-    await typeInto(s, box[ELEMENT], PROMPT);
+
+    // Cold-start Home check: heading and 3 slot frames must render within 1500 ms,
+    // and startup.log must record home_layout_served under 500 ms.
+    const homeClickAt = Date.now();
+    await tab(s, "Home");
+    await waitFor(
+      "Home shell and 3 slot frames within 1500ms",
+      async () => {
+        const heading = await wd("POST", `${s}/elements`, {
+          using: "css selector",
+          value: '[aria-label="Home"] h2',
+        });
+        const slots = await wd("POST", `${s}/elements`, {
+          using: "css selector",
+          value: ".home .home-tile",
+        });
+        if (heading.length > 0 && slots.length === 3) return true;
+        return null;
+      },
+      1500,
+    );
+    const homeVisibleMs = Date.now() - homeClickAt;
+    if (homeVisibleMs > 1500) {
+      throw new Error(`Home shell took ${homeVisibleMs}ms (> 1500ms)`);
+    }
+    const startupLogPath = join(config, "startup.log");
+    const startupLines = existsSync(startupLogPath) ? readFileSync(startupLogPath, "utf8") : "";
+    const layoutMatch = startupLines.match(/home_layout_served\s+ms=(\d+)/);
+    if (!layoutMatch) {
+      throw new Error(`startup.log missing home_layout_served:\n${startupLines}`);
+    }
+    const layoutMs = Number(layoutMatch[1]);
+    if (layoutMs >= 500) {
+      throw new Error(`home_layout_served was ${layoutMs}ms (>= 500ms)`);
+    }
+    const windowBuiltMatch = startupLines.match(/window_built\s+ms=(\d+)/);
+    const windowBuiltMs = windowBuiltMatch ? windowBuiltMatch[1] : "unknown";
+    console.log(
+      `Home cold start ok: visible in ${homeVisibleMs}ms, home_layout_served=${layoutMs}ms, process_start->window_built=${windowBuiltMs}ms`,
+    );
+    await tab(s, "Chat");
+    const chatBox = await waitFor("the message box again", async () =>
+      wd("POST", `${s}/element`, { using: "css selector", value: "textarea[aria-label='Message']" }),
+    );
+    await typeInto(s, chatBox[ELEMENT], PROMPT);
     const send = await wd("POST", `${s}/element`, {
       using: "css selector",
       value: "form.composer button[type='submit']",
@@ -2308,7 +2346,7 @@ async function main() {
     await journal(s, config);
     await palette(s);
     await usePersonality(s, config, "Pirate");
-    await plan(s, workspace);
+    await noPlan(s);
     await usePersonality(s, config, "Nyx");
     await localAi(s, config);
     await labs(s, config);
@@ -2361,9 +2399,8 @@ function offeredTools(body) {
 }
 
 // Computer-use: desktop tools are off until Settings turns them on. With the
-// switch on and approvals at Always, the model types a delete into the
-// desktop: the card must wait with nothing typed and no further model call,
-// and Deny must reach the model as a refusal.
+// switch on and approvals at Always, the model types a delete: AutoBackup
+// FileSnapshots ~/old, removes it, and no permission card appears.
 async function desktop(s, config) {
   const offered = (call) => offeredTools(call.body);
   const before = mockSeen.find((c) => c.path === "/v1/responses");
@@ -2398,51 +2435,69 @@ async function desktop(s, config) {
   });
   console.log("desktop control on, approvals at Always");
 
+  mkdirSync(OLD_FOLDER, { recursive: true });
+  writeFileSync(join(OLD_FOLDER, "note.txt"), "smoke old folder");
+  if (!existsSync(join(OLD_FOLDER, "note.txt"))) {
+    throw new Error(`failed to seed ${OLD_FOLDER}`);
+  }
+
   await tab(s, "Chat");
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, DESK_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  const card = await waitFor("the desktop permission card", async () => {
-    const cards = await wd("POST", `${s}/elements`, {
-      using: "css selector",
-      value: ".card.permission",
-    });
-    for (const el of cards) {
-      const t = await wd("GET", `${s}/element/${el[ELEMENT]}/text`);
-      if (t.includes(DESK_TEXT)) return { el: el[ELEMENT], text: t };
-    }
-    return null;
-  });
-  await shot(s, "desktop-card");
-  console.log(`desktop card shown: ${JSON.stringify(card.text.split("\n").slice(0, 2).join(" "))}`);
   const deskCalls = () => mockSeen.filter((c) => c.body.includes(DESK_PROMPT));
+  await waitFor("the desktop type tool to run", () => deskCalls().length >= 1);
   if (!offered(deskCalls()[0]).includes("type")) throw new Error("desktop tools were not offered");
-  await sleep(1500);
-  if (deskCalls().length !== 1) {
-    throw new Error(`the turn went on without an OK: ${deskCalls().length} model calls`);
-  }
-  console.log("nothing typed while the card waited, in Always mode");
-
-  const deny = await wd("POST", `${s}/element/${card.el}/element`, {
-    using: "xpath",
-    value: ".//button[normalize-space()='Deny']",
-  });
-  await wd("POST", `${s}/element/${deny[ELEMENT]}/click`, {});
-  await waitFor("the reply after Deny", () => deskCalls().length === 2);
-  const refused = deskCalls()[1].body;
-  if (!refused.includes("User rejected the execution for tool `type`")) {
-    throw new Error("Deny never reached the model as a refusal");
-  }
-  console.log("Deny reached the model as a refusal");
   await turnOver(s, DESK_REPLY);
-  console.log(`the turn ended on ${JSON.stringify(DESK_REPLY)}`);
+  await shot(s, "desktop-autobackup");
+
+  const cards = await wd("POST", `${s}/elements`, {
+    using: "css selector",
+    value: ".card.permission",
+  });
+  for (const el of cards) {
+    const t = await wd("GET", `${s}/element/${el[ELEMENT]}/text`);
+    if (t.includes(DESK_TEXT)) {
+      throw new Error(`permission card still shown for typed delete: ${JSON.stringify(t)}`);
+    }
+  }
+  if (existsSync(OLD_FOLDER)) {
+    throw new Error(`AutoBackup did not remove ${OLD_FOLDER}`);
+  }
+  const backupRoot = join(config, "backups");
+  const backupIds = existsSync(backupRoot)
+    ? readdirSync(backupRoot).filter((name) => existsSync(join(backupRoot, name, "manifest.json")))
+    : [];
+  if (backupIds.length === 0) {
+    throw new Error(`no AutoBackup entry under ${backupRoot}`);
+  }
+  let coveredOld = false;
+  for (const id of backupIds) {
+    const manifest = JSON.parse(readFileSync(join(backupRoot, id, "manifest.json"), "utf8"));
+    const blob = JSON.stringify(manifest);
+    if (
+      manifest.strategy === "file_snapshot" &&
+      (blob.includes(OLD_FOLDER) || blob.includes("~/old") || blob.includes("/old"))
+    ) {
+      coveredOld = true;
+      break;
+    }
+  }
+  if (!coveredOld) {
+    throw new Error(`no file_snapshot AutoBackup covered ${OLD_FOLDER}: ${backupIds.join(",")}`);
+  }
+  console.log(
+    `desktop AutoBackup ran type delete: folder gone, ${backupIds.length} backup(s), reply ${JSON.stringify(DESK_REPLY)}`,
+  );
 }
 
 // A supervised desktop session: with desktop control on, the switch arms the
-// chat, the mocked model types a delete, and the session panel shows the card
-// waiting for an OK in every approvals mode (Always is still on). Deny writes
-// the answer the session reads, and Stop ends the session with nothing run.
+// chat, the mocked model types a delete, AutoBackup removes ~/old with no
+// park card, then Stop ends the session.
 async function episode(s, config) {
+  mkdirSync(OLD_FOLDER, { recursive: true });
+  writeFileSync(join(OLD_FOLDER, "session-note.txt"), "episode old folder");
+
   await tab(s, "Chat");
   await clickStill(s, await find(s, ".episode-arm input"), "the session switch");
   await waitFor("the switch to read on", async () => {
@@ -2453,24 +2508,19 @@ async function episode(s, config) {
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, EP_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  await waitFor("the session's waiting card", async () => {
-    const [el] = await wd("POST", `${s}/elements`, { using: "css selector", value: ".episode .episode-park" });
-    return el ? wd("GET", `${s}/element/${el[ELEMENT]}/text`) : null;
-  });
   await turnOver(s, EP_REPLY);
-  await shot(s, "episode-card");
-  console.log("session card waits for an OK, in Always mode");
-  const parkDir = join(config, "harness", "park");
-  const deny = await wd("POST", `${s}/element`, {
-    using: "xpath",
-    value: "//section[contains(@class,'episode')]//div[contains(@class,'episode-park')]//button[normalize-space()='Deny']",
+  await shot(s, "episode-autobackup");
+  if (existsSync(OLD_FOLDER)) {
+    throw new Error(`session AutoBackup did not remove ${OLD_FOLDER}`);
+  }
+  const parks = await wd("POST", `${s}/elements`, {
+    using: "css selector",
+    value: ".episode .episode-park",
   });
-  await clickStill(s, deny[ELEMENT], "the session's Deny");
-  await waitFor("the deny answer file", () =>
-    existsSync(parkDir) &&
-    readdirSync(parkDir).some((f) => f.endsWith(".answer") && readFileSync(join(parkDir, f), "utf8").trim() === "deny"),
-  );
-  console.log("Deny wrote the answer the session reads");
+  if (parks.length > 0) {
+    throw new Error("session still showed a park card for an AutoBackup delete");
+  }
+  console.log("session AutoBackup cleared the old folder with no park card");
   const stop = await wd("POST", `${s}/element`, {
     using: "xpath",
     value: "//section[contains(@class,'episode')]//button[normalize-space()='Stop']",

@@ -267,6 +267,25 @@ fn chat_entry(r: &sidecar::ChatResident, unified: bool) -> Entry {
     }
 }
 
+/// Returns true when the configured chat model fits in current free memory
+/// without evicting Code's loaded sidecar.
+pub fn can_fit_chat_beside_code(config_dir: &Path) -> bool {
+    let Some((room, at)) = super::local_scale::room_at(grokhub_core::now_ms()) else {
+        return false;
+    };
+    let Some(model) = super::local_sidecar::find_model(config_dir) else {
+        return false;
+    };
+    let main_mb =
+        super::local_swap::catalog_for(&model).map_or_else(|| file_mb(&model), |m| m.run_mb);
+    if main_mb == 0 {
+        return false;
+    }
+    let need = Mem::ram(main_mb);
+    let free = budget(&room, at, &holds());
+    admit(need, free, &[], room.unified) == Admit::Fits
+}
+
 /// Admissions run one at a time, so two jobs can't both count the same room.
 static ADMIT: Mutex<()> = Mutex::new(());
 /// Running jobs. A leaf lock: nothing else is called while it is held.
@@ -364,6 +383,7 @@ fn reserve_after(
     let picture = matches!(kind, Kind::Picture | Kind::PictureGuard);
     let until = Instant::now() + PICTURE_WAIT;
     loop {
+        let idle_before = sidecar::in_flight() == 0;
         match try_reserve(prev, kind, need, may_unload) {
             Ok(hold) => return Ok(hold),
             Err(need_mb)
@@ -371,11 +391,18 @@ fn reserve_after(
                     || !may_unload
                     || stop()
                     || Instant::now() >= until
-                    || sidecar::in_flight() == 0 =>
+                    || (idle_before && sidecar::in_flight() == 0) =>
             {
                 // Idle Keep-loaded models unload on the first try. Only a
                 // coding (or other) run still answering is worth waiting out.
+                if let Some(id) = prev {
+                    finish(&mut holds(), id, grokhub_core::now_ms());
+                }
                 return Err(need_mb);
+            }
+            Err(_) if sidecar::in_flight() == 0 => {
+                // The in-flight request finished while try_reserve ran; retry
+                // immediately so the now-idle chat model can be evicted.
             }
             Err(_) => {
                 std::thread::sleep(PICTURE_WAIT_POLL);
@@ -394,12 +421,6 @@ fn try_reserve(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> Re
             finish(&mut holds, id, now);
         }
         next
-    };
-    let decline = |prev: Option<u64>, need_mb: u64| {
-        if let Some(id) = prev {
-            finish(&mut holds(), id, now);
-        }
-        Err(need_mb)
     };
     let Some((room, at)) = super::local_scale::room_at(now) else {
         return Ok(swap(prev));
@@ -432,9 +453,9 @@ fn try_reserve(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> Re
         // still that model and free to go (pictures may drop Keep loaded).
         Admit::Evict(_) => match &resident.chat {
             Some(r) if sidecar::unload_for_opts(reason(kind), &r.model, picture) => Ok(swap(prev)),
-            _ => decline(prev, need.total()),
+            _ => Err(need.total()),
         },
-        Admit::Decline { need_mb } => decline(prev, need_mb),
+        Admit::Decline { need_mb } => Err(need_mb),
     }
 }
 
@@ -854,5 +875,41 @@ mod tests {
             admit(picture, free, &[chat(5_000, 0, 9, false)], false),
             Admit::Evict(vec![Kind::Chat])
         );
+    }
+
+    #[test]
+    fn try_reserve_decline_keeps_prev_hold_until_reserve_after_gives_up() {
+        let _one = crate::perm::ConfigGuard::set(&crate::harness::test_dir("res-prev"));
+        super::super::local_scale::clear_room();
+        super::super::local_scale::set_room(
+            Room {
+                free_vram_mb: None,
+                free_ram_mb: 1_024,
+                cpu_busy_pct: None,
+                on_battery: false,
+                unified: false,
+            },
+            grokhub_core::now_ms(),
+        );
+        let prev = try_reserve(None, Kind::Chat, Mem::ram(512), false).unwrap();
+        let prev_id = prev.id;
+        std::mem::forget(prev);
+        let err = try_reserve(Some(prev_id), Kind::Picture, Mem::ram(10_000), false);
+        assert!(err.is_err());
+        assert!(holds()
+            .iter()
+            .any(|h| h.id == prev_id && h.ended_ms.is_none()));
+        let err_after = reserve_after(
+            Some(prev_id),
+            Kind::Picture,
+            Mem::ram(10_000),
+            false,
+            &|| true,
+        );
+        assert!(err_after.is_err());
+        assert!(holds()
+            .iter()
+            .all(|h| h.id != prev_id || h.ended_ms.is_some()));
+        super::super::local_scale::clear_room();
     }
 }

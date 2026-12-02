@@ -86,6 +86,10 @@ pub struct Todo {
     pub id: String,
     pub content: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// The helper the task was handed to, by its task id (`s3`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -390,7 +394,7 @@ pub struct ReviewView {
     pub findings: Vec<ReviewFinding>,
     pub blockers: u32,
     pub at_ms: u64,
-    /// False when the session had no approved plan to review against.
+    /// False when the session had no task list or saved plan to review against.
     pub plan_given: bool,
     /// True when the helper was shown only part of the change.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -510,6 +514,8 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
                 id: todo.id,
                 content: todo.content,
                 status: todo.status,
+                how: todo.how,
+                source: todo.source,
             }
         })
         .collect();
@@ -701,6 +707,8 @@ mod tests {
                     status: "completed".into(),
                     owner: None,
                     state: TodoState::Done,
+                    how: None,
+                    source: None,
                 },
                 // The session is not running, so nothing works on it now.
                 Todo {
@@ -709,6 +717,8 @@ mod tests {
                     status: "in_progress".into(),
                     owner: None,
                     state: TodoState::Planned,
+                    how: None,
+                    source: None,
                 },
             ]
         );

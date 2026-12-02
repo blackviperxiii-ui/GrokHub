@@ -102,7 +102,7 @@ pub fn grok_build_click(req: ClickRequest<'_>) -> ClickOutcome {
             let _ = append_span(req.config_dir, &span);
             ClickOutcome::Parked(reason)
         }
-        GateOutcome::Allow => {
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => {
             let output = (req.execute)(req.x, req.y);
             let result = if output.failed {
                 format!("failed: {}", output.text)
@@ -543,10 +543,10 @@ mod tests {
         let typed = serde_json::json!({ "text": "rm -f disposable.txt" });
         assert_eq!(
             desk_decide("type", &typed),
-            GateOutcome::Park {
-                reason: "hard-class delete: Delete — Always cannot skip".into(),
-                hard: Some(crate::harness::HardClass::Delete),
-                needs_user: true,
+            GateOutcome::AutoBackup {
+                class: crate::harness::HardClass::Delete,
+                strategy: crate::harness::BackupStrategy::FileSnapshot,
+                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
             }
         );
         assert_eq!(

@@ -14,7 +14,7 @@ use std::io::Write;
 
 use crate::hub_sync::HubMemoryFile;
 
-use super::schema::{EdgeRel, Node, NodeDraft, NodeType, Sensitivity};
+use super::schema::{Category, EdgeRel, Node, NodeDraft, NodeType, Sensitivity};
 use super::store::AmrStore;
 use super::write::line_id;
 use super::AmrError;
@@ -22,8 +22,13 @@ use super::AmrError;
 /// Lowest confidence reflect proposes for USER.md.
 pub const REFLECT_MIN_CONFIDENCE: f32 = 0.7;
 
-/// A background guess. Recall skips it until [`approve_node`].
+/// An older build's background guess, waiting for an approve that no longer
+/// exists. Recall still skips it. Nothing new is written with this tag: a
+/// guess goes live at or over the calibrated threshold or is not written.
 pub const PROPOSED_TAG: &str = "proposed";
+
+/// Two facts in one category whose lines encode this close are one fact.
+pub const NEAR_DUP_COSINE: f32 = 0.92;
 
 /// Set when a person approves a proposed line.
 const APPROVED_TAG: &str = "approved";
@@ -183,17 +188,26 @@ pub struct MemoryRow {
     pub confidence: f32,
     pub sensitivity: Sensitivity,
     pub updated: String,
-    /// Waiting in the approval queue. Recall skips it.
+    /// A guess an older build left unapproved. Recall skips it.
     pub proposed: bool,
     /// The user paused it on Personal. Recall, the USER block and dreams skip it.
     pub paused: bool,
     /// Claims this row corrects or contradicts, in edge order.
     pub beside: Vec<String>,
+    /// What the fact is about (`about` for older nodes).
+    pub category: Category,
+    /// How many times it was seen.
+    pub evidence: u32,
+    /// When it was last seen.
+    pub last_seen: String,
+    /// Other names search finds it by ("wow" for "World of Warcraft").
+    pub aliases: Vec<String>,
 }
 
 impl MemoryRow {
     /// `- <text> · why: [<label>](<target>) · <updated>`.
-    /// A correction adds `· corrects: …`. A proposal adds `· waiting for approval`.
+    /// A correction adds `· corrects: …`. A guess an older build left
+    /// unapproved adds `· a guess, not used`.
     pub fn line(&self) -> String {
         let mut out = format!(
             "- {} · why: [{}]({}) · {}",
@@ -207,7 +221,7 @@ impl MemoryRow {
             out.push_str(&self.beside.join("; "));
         }
         if self.proposed {
-            out.push_str(" · waiting for approval");
+            out.push_str(" · a guess, not used");
         }
         if self.paused {
             out.push_str(" · paused");
@@ -222,9 +236,6 @@ impl MemoryRow {
 
     /// Which Personal group the row shows under.
     pub fn group(&self) -> PersonalGroup {
-        if self.proposed {
-            return PersonalGroup::Waiting;
-        }
         match self.node_type {
             NodeType::Preference => PersonalGroup::Likes,
             NodeType::Routine => PersonalGroup::Routines,
@@ -243,17 +254,15 @@ pub enum PersonalGroup {
     Routines,
     Needs,
     Thinking,
-    Waiting,
 }
 
 impl PersonalGroup {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::About,
         Self::Likes,
         Self::Routines,
         Self::Needs,
         Self::Thinking,
-        Self::Waiting,
     ];
 
     /// The heading Personal shows.
@@ -264,7 +273,6 @@ impl PersonalGroup {
             Self::Routines => "Your routines",
             Self::Needs => "What you need",
             Self::Thinking => "How you like things done",
-            Self::Waiting => "Waiting for your OK",
         }
     }
 
@@ -275,7 +283,7 @@ impl PersonalGroup {
             Self::Routines => NodeType::Routine,
             Self::Needs => NodeType::Need,
             Self::Thinking => NodeType::MindPrior,
-            Self::About | Self::Waiting => NodeType::Fact,
+            Self::About => NodeType::Fact,
         }
     }
 }
@@ -354,7 +362,13 @@ pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
         }
         out.push_str(&format!("\n## {}\n\n", group.label()));
         for r in mine {
-            let paused = if r.paused { " (paused)" } else { "" };
+            let paused = if r.paused {
+                " (paused)"
+            } else if r.proposed {
+                " (a guess, not used)"
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "- {}{paused} · {} · {}\n",
                 r.text,
@@ -370,6 +384,42 @@ pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
         out.push_str(&format!(
             "\n{locked} private notes are locked and not listed.\n"
         ));
+    }
+    out
+}
+
+/// The first line of the generated USER.md. A USER.md that starts with it
+/// was written by [`user_md_view`]; any other was written by hand.
+pub const USER_MD_HEAD: &str =
+    "Generated from About you. Change a fact on Personal; edits here are replaced.";
+
+/// USER.md as a read-only view of the facts: [`USER_MD_HEAD`], then each
+/// category's facts under its heading, in [`Category::ALL`] order. Only rows
+/// in use go in, and never a sealed one: the file is plain text on disk.
+pub fn user_md_view(rows: &[MemoryRow]) -> String {
+    let mut out = format!("{USER_MD_HEAD}\n\n# User\n");
+    let shown: Vec<&MemoryRow> = rows
+        .iter()
+        .filter(|r| r.in_use() && !r.sensitivity.sealed() && !r.text.trim().is_empty())
+        .collect();
+    for category in Category::ALL {
+        let mut lines: Vec<&str> = Vec::new();
+        for row in shown.iter().filter(|r| r.category == category) {
+            let text = row.text.trim();
+            if !lines.contains(&text) {
+                lines.push(text);
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {}\n\n", category.label()));
+        for line in lines {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if shown.is_empty() {
+        out.push_str("\nNothing learned yet.\n");
     }
     out
 }
@@ -411,9 +461,24 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
 }
 
 /// Learned user-model rows (fact, preference, routine, need, mind prior),
-/// newest first. Forgotten and superseded nodes are left out; sealed ones
-/// show only while they open. The count is sealed nodes that stayed shut.
+/// newest first. Forgotten, superseded and stale nodes are left out; sealed
+/// ones show only while they open. The count is sealed nodes that stayed shut.
 pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    rows_where(store, &|n| !n.is_stale(now))
+}
+
+/// The Stale filter: rows [`memory_rows`] leaves out because they went
+/// stale by `now_ms` (past `expires`, or long unseen for their category).
+/// Nothing is deleted by going stale.
+pub fn stale_rows(store: &AmrStore, now_ms: u64) -> Vec<MemoryRow> {
+    rows_where(store, &|n| n.is_stale(now_ms)).0
+}
+
+fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>, usize) {
     let loaded = store.load_live();
     let superseded = store.superseded_ids();
     let edges = store.edges().unwrap_or_default();
@@ -428,7 +493,12 @@ pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
     let mut rows: Vec<MemoryRow> = loaded
         .nodes
         .iter()
-        .filter(|n| n.node_type.is_user_model() && !superseded.contains(&n.id))
+        .filter(|n| {
+            n.node_type.is_user_model()
+                && !superseded.contains(&n.id)
+                && !super::is_profile_excluded_source(&n.source)
+                && keep(n)
+        })
         .map(|n| {
             let mut beside = Vec::new();
             for edge in edges.iter().filter(|e| {
@@ -450,6 +520,10 @@ pub fn memory_rows(store: &AmrStore) -> (Vec<MemoryRow>, usize) {
                 proposed: n.tags.iter().any(|t| t == PROPOSED_TAG),
                 paused: store.is_paused(&n.id),
                 beside,
+                category: n.category(),
+                evidence: n.profile.evidence(),
+                last_seen: n.last_seen().to_string(),
+                aliases: n.profile.aliases.clone(),
             }
         })
         .collect();
@@ -582,28 +656,41 @@ pub fn reject_node(
     forget_node(store, id, ask, now_ms)
 }
 
-/// One active user-model line per topic. `new_id` supersedes every other
-/// active line whose [`topic_slug`] matches and whose text differs.
-/// Returns the ids it superseded.
+/// One active user-model line per fact. The user's nicknames are given to
+/// the new line first (see `apply_nicknames`). Then `new_id` supersedes every other
+/// active line in its category that is the same fact in other words: the
+/// same [`canonical_topic`] (`WoW` and `World of Warcraft` match), or, while
+/// the store has an encoder, a cosine at or over [`NEAR_DUP_COSINE`]. The
+/// newer text wins and keeps the sum of the evidence and the higher
+/// confidence. Returns the ids it superseded.
 pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String>, AmrError> {
+    apply_nicknames(store, new_id);
     let (nodes, _) = store.recallable();
     let Some(new_node) = nodes.iter().find(|n| n.id == new_id) else {
         return Ok(Vec::new());
     };
-    let topic = topic_slug(&new_node.body);
-    if topic.is_empty() {
-        return Ok(Vec::new());
-    }
+    let topic = canonical_topic(&new_node.body);
     let new_body = norm_line(&new_node.body);
+    let category = new_node.category();
+    let encode = |text: &str| store.encoder().and_then(|e| e(first_line(text).as_str()));
+    let new_vec = encode(&new_node.body);
+    let same_fact = |other: &Node| {
+        (!topic.is_empty() && canonical_topic(&other.body) == topic)
+            || new_vec.as_ref().is_some_and(|v| {
+                encode(&other.body)
+                    .is_some_and(|o| crate::static_embed::cosine(v, &o) >= NEAR_DUP_COSINE)
+            })
+    };
     let edges = store.edges().unwrap_or_default();
+    let mut merged = new_node.clone();
     let mut out = Vec::new();
-    for other in nodes
-        .iter()
-        .filter(|n| n.id != new_id && n.node_type.is_user_model() && topic_slug(&n.body) == topic)
-    {
-        if norm_line(&other.body) == new_body {
-            continue;
-        }
+    for other in nodes.iter().filter(|n| {
+        n.id != new_id
+            && n.node_type.is_user_model()
+            && n.category() == category
+            && norm_line(&n.body) != new_body
+            && same_fact(n)
+    }) {
         let already = edges
             .iter()
             .any(|e| e.from == new_id && e.to == other.id && e.rel == EdgeRel::Supersedes);
@@ -611,9 +698,160 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
             continue;
         }
         store.link(new_id, &other.id, EdgeRel::Supersedes)?;
+        merged.confidence = merged.confidence.max(other.confidence);
+        merged.add_evidence(other.profile.evidence());
         out.push(other.id.clone());
     }
+    if merged != *new_node {
+        store.rewrite(&merged)?;
+    }
     Ok(out)
+}
+
+/// [`topic_slug`] after known short names are spelled out, so "Plays WoW"
+/// and "Plays World of Warcraft" share a topic.
+pub fn canonical_topic(text: &str) -> String {
+    let spelled: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            super::lexicon::spelled_out(w)
+                .map(str::to_string)
+                .unwrap_or_else(|| w.to_string())
+        })
+        .collect();
+    topic_slug(&spelled.join(" "))
+}
+
+/// The user's own names ("X is my name for Y") as aliases. A new nickname
+/// line gives X to every live fact that says Y; any other new fact gets the
+/// nicknames for what it says. Runs on every user-model write that goes
+/// through [`supersede_same_topic`]. Best effort: a fact that can't be
+/// rewritten (a locked keyring) keeps the aliases it had.
+fn apply_nicknames(store: &AmrStore, new_id: &str) {
+    let (nodes, _) = store.recallable();
+    let Some(new_node) = nodes.iter().find(|n| n.id == new_id) else {
+        return;
+    };
+    if !new_node.node_type.is_user_model() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = nodes
+        .iter()
+        .filter(|n| n.node_type.is_user_model())
+        .filter_map(|n| super::lexicon::nickname(&n.body))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let targets: Vec<&Node> = match super::lexicon::nickname(&new_node.body) {
+        Some(_) => nodes
+            .iter()
+            .filter(|n| n.id != new_id && n.node_type.is_user_model())
+            .collect(),
+        None => vec![new_node],
+    };
+    for node in targets {
+        if super::lexicon::nickname(&node.body).is_some() {
+            continue;
+        }
+        let mut profile = node.profile.clone();
+        super::lexicon::fill(&mut profile, &node.body, &pairs);
+        if profile != node.profile {
+            let mut node = node.clone();
+            node.profile = profile;
+            let _ = store.rewrite(&node);
+        }
+    }
+}
+
+/// Facts recalled into a turn that its reply used ([`super::reply_uses`]):
+/// each one's `last_seen` moves to `now_ms`, so a fact in use never goes
+/// stale. `injected` is the recalled lines; a fact counts when one of its
+/// body lines is among them. Best effort per fact (a locked keyring leaves
+/// that one). Returns the ids it marked.
+pub fn mark_recall_used(
+    store: &AmrStore,
+    injected: &[String],
+    reply: &str,
+    now_ms: u64,
+) -> Vec<String> {
+    if reply.trim().is_empty() || injected.is_empty() || !store.memory_writes() {
+        return Vec::new();
+    }
+    let injected: Vec<String> = injected.iter().map(|l| norm_line(l)).collect();
+    let (nodes, _) = store.recallable();
+    let mut out = Vec::new();
+    for node in nodes.iter().filter(|n| n.node_type.is_user_model()) {
+        let recalled = node
+            .body
+            .lines()
+            .map(norm_line)
+            .any(|line| !line.is_empty() && injected.contains(&line));
+        let mut aliases = node.profile.aliases.clone();
+        aliases.extend(super::lexicon::aliases_for(&node.body));
+        if recalled
+            && super::lexicon::reply_uses(&node.body, &aliases, reply)
+            && store.mark_seen(&node.id, now_ms).is_ok()
+        {
+            out.push(node.id.clone());
+        }
+    }
+    out
+}
+
+/// Most facts of one category the USER block holds.
+pub const USER_PER_CATEGORY: usize = 5;
+
+/// The USER block's facts: in each category the best `per_category` rows by
+/// confidence × recency (recency halves every `half_life_secs` since the row
+/// was last seen), then taken round robin across categories, best first, so
+/// one busy category never crowds the others out. Rows not in use are left
+/// out.
+pub fn best_per_category(
+    rows: Vec<MemoryRow>,
+    now_ms: u64,
+    half_life_secs: f64,
+    per_category: usize,
+) -> Vec<MemoryRow> {
+    let score = |row: &MemoryRow| {
+        let seen = crate::pulse_sources::parse_date_ms(&row.last_seen).unwrap_or(0);
+        let age = now_ms.saturating_sub(seen) as f64 / 1000.0;
+        let recency = if half_life_secs > 0.0 {
+            0.5f64.powf(age / half_life_secs)
+        } else {
+            1.0
+        };
+        f64::from(row.confidence) * recency
+    };
+    let mut by_category: Vec<Vec<(f64, MemoryRow)>> = Category::ALL
+        .iter()
+        .map(|category| {
+            let mut group: Vec<(f64, MemoryRow)> = rows
+                .iter()
+                .filter(|r| r.in_use() && r.category == *category)
+                .map(|r| (score(r), r.clone()))
+                .collect();
+            group.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+            });
+            group.truncate(per_category);
+            group
+        })
+        .collect();
+    let mut out = Vec::new();
+    for round in 0..per_category {
+        let mut this_round: Vec<(f64, MemoryRow)> = by_category
+            .iter_mut()
+            .filter_map(|group| group.get(round).cloned())
+            .collect();
+        this_round.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.extend(this_round.into_iter().map(|(_, row)| row));
+    }
+    out
 }
 
 /// Topic key for a line. Times, weekdays and stopwords drop out, so

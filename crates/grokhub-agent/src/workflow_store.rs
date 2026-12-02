@@ -130,6 +130,9 @@ pub fn save(config_dir: &Path, t: Template) -> Result<Template, String> {
 /// Remove the user's file: an edited shipped workflow goes back to the
 /// shipped one, and one of the user's own is gone.
 pub fn reset(config_dir: &Path, id: &str) -> Result<(), String> {
+    if !grokhub_core::playbook::id_ok(id) || id.len() > wf::ID_MAX {
+        return Err(format!("`{id}` is not a valid workflow id"));
+    }
     let path = file_for(config_dir, id);
     if !path.exists() {
         return Err(format!("`{id}` has no copy of yours to reset"));
@@ -276,5 +279,15 @@ mod tests {
         assert_eq!(edited.template.retry.max, 5);
         reset(&cfg, "app-update").unwrap();
         assert_eq!(find(&cfg, "app-update").unwrap().retry.max, 2);
+    }
+
+    #[test]
+    fn reset_rejects_path_traversal_ids() {
+        let cfg = test_dir("wf-store-traversal");
+        let outside = cfg.join("outside.toml");
+        std::fs::write(&outside, "keep = true\n").unwrap();
+        assert!(reset(&cfg, "../outside").is_err());
+        assert!(reset(&cfg, "/tmp/anything").is_err());
+        assert!(outside.exists(), "outside .toml file must not be deleted");
     }
 }

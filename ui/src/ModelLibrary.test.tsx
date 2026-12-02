@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   downloadModels: vi.fn<(ids: string[]) => Promise<LibraryView>>(),
   pauseModelDownloads: vi.fn<() => Promise<void>>(),
   removeLibraryModel: vi.fn<(id: string) => Promise<LibraryView>>(),
+  removeRetiredModel: vi.fn<(file: string) => Promise<LibraryView>>(),
   searchHfGguf: vi.fn(),
   listHfGgufFiles: vi.fn(),
   downloadHfGguf: vi.fn(),
@@ -74,6 +75,7 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     },
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
+    retired: [],
     ...over,
   };
 }
@@ -97,6 +99,18 @@ describe("ModelLibrary", () => {
     expect(screen.queryByRole("button", { name: "Download lineup" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Download everything that fits (2 models, 8.4 GB in all.)" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp"]);
+  });
+
+  it("lists a download from an older catalog and removes it in one press", async () => {
+    const old = { file: "granite-4.2-8b-heretic-Q4_K_M.gguf", replacedBy: "IBM Granite 4.2 8B", mb: 4870 };
+    api.getModelLibrary.mockResolvedValue(library({ retired: [old] }));
+    api.removeRetiredModel.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    const section = await screen.findByRole("region", { name: "Older downloads" });
+    expect(section).toHaveTextContent("granite-4.2-8b-heretic-Q4_K_M.gguf (4.8 GB, was IBM Granite 4.2 8B)");
+    await userEvent.click(within(section).getByRole("button", { name: `Remove ${old.file}` }));
+    expect(api.removeRetiredModel).toHaveBeenCalledWith(old.file);
+    expect(screen.queryByRole("region", { name: "Older downloads" })).toBeNull();
   });
 
   it("shows the tabs and the rows, with In use and Download", async () => {

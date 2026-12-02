@@ -1090,10 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn learn_with_no_saved_chat_says_nothing_new() {
+    fn learn_with_no_saved_chat_says_there_is_nothing_to_read() {
         let h = home("learn");
-        assert_eq!(text(go(&h, "/learn")), "Reflect: nothing new");
-        assert_eq!(text(go(&h, "/learn reflect")), "Reflect: nothing new");
+        let none = "Reflect: no saved chats to read yet";
+        assert_eq!(text(go(&h, "/learn")), none);
+        assert_eq!(text(go(&h, "/learn reflect")), none);
+        assert_eq!(text(go(&h, "/reflect")), none);
     }
 
     #[test]

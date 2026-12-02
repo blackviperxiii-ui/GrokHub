@@ -44,6 +44,7 @@ pub mod channel;
 pub mod chat;
 pub mod chat_bubble;
 pub mod chat_job;
+pub mod chat_meta;
 pub mod chat_view;
 pub mod chip_health;
 pub mod chip_rank;
@@ -248,6 +249,7 @@ pub mod systems_brief;
 pub mod talk;
 pub mod task;
 pub mod telephony;
+pub mod test_support;
 pub mod thread_tab;
 pub mod tool_engine;
 pub mod tool_tags;
@@ -345,14 +347,10 @@ pub use autonomy::{
 pub use bg_task::{bg_result_body, bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
 pub use board_watch::{
     activities as board_watch_activities, exercise_contract, load_config as load_board_watch,
-    queue_write as queue_board_write, release_lease as release_board_lease,
-    save_config as save_board_watch, set_enabled as set_board_watch_enabled,
-    tick as tick_board_watch, try_acquire as try_board_lease,
-    upsert_project as upsert_board_project, wait_after as board_watch_wait,
-    watcher_id as board_watcher_id, Activity as BoardActivity, BoardProvider, BoardState,
+    queue_write as queue_board_write, set_enabled as set_board_watch_enabled,
+    tick as tick_board_watch, upsert_project as upsert_board_project,
+    wait_after as board_watch_wait, Activity as BoardActivity, BoardProvider, BoardState,
     ClaimProof, ProjectBoard, Registry as BoardRegistry, StartOrder, StartPermission,
-    Tick as BoardTick, WatchConfig as BoardWatchConfig, CONFIG_FILE as BOARD_WATCH_CONFIG,
-    DEFAULT_POLL_MS as BOARD_WATCH_POLL_MS, STATE_FILE as BOARD_WATCH_STATE,
 };
 pub use browser::{
     browser_windshield_line, cdp_activate_payload, cdp_new_tab_path, cdp_page_close_payload,
@@ -405,15 +403,16 @@ pub use chat_job::{
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
-    chat_find_step, cluster_gap, effective_thought_fold, is_skill_saved_mark, is_workload_user,
-    merge_thinking, merge_thinking_capped, message_origin, quote_for_reply, refresh_last_stretch,
-    scrolled_off_tail, scrub_thought, session_thoughts_start_collapsed, stretch_saved_skill,
-    strip_thinking, thought_body_key, thought_control_act, thought_fold_controls,
-    thought_fold_draws, thought_fold_transition, thought_shows_acts, thought_shows_label,
-    visible_chat, visible_chat_refs, visible_turn_count, visible_turn_count_from, BubbleDelete,
-    ChatKind, ChatView, MessageOrigin, ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct,
-    CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES, CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE,
-    THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
+    chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
+    is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
+    prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
+    session_thoughts_start_collapsed, stretch_saved_skill, strip_known_prompt_echo,
+    strip_prompt_echo, strip_thinking, thought_body_key, thought_control_act,
+    thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
+    thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
+    visible_turn_count_from, BubbleDelete, ChatKind, ChatView, MessageOrigin, PromptEcho,
+    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES,
+    CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
 };
 pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
@@ -426,7 +425,7 @@ pub use chip_store::{
     CHIP_LOG_MAX, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
-    chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
+    chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
     ChipTrailerFilter, CHIP_TRAILER_RULE,
 };
 pub use chips::{
@@ -870,10 +869,10 @@ pub use work_item::{
 };
 pub use work_triage::{CardFlow, FlowKind};
 pub use workboard::{
-    abandon_inflight_card, apply_assistant_work_marks, apply_work_update,
-    automation_needs_follow_up, card_notes_hash, card_work_prompt, clean_card_notes,
-    extract_work_pins, extract_work_updates, file_follow_up, file_idea_todo, follow_up_title,
-    idea_todo_title, inflight_card_title, interrupt_inflight_card, parse_work_pin,
+    abandon_inflight_card, active_card_for_thread, apply_assistant_work_marks, apply_work_update,
+    automation_needs_follow_up, card_notes_hash, card_pin_block, card_work_prompt,
+    clean_card_notes, extract_work_pins, extract_work_updates, file_follow_up, file_idea_todo,
+    follow_up_title, idea_todo_title, inflight_card_title, interrupt_inflight_card, parse_work_pin,
     parse_work_update, release_inflight_card, resume_inflight_card, settle_inflight_card,
     take_card_notes_block, todo_task_line, upsert_inflight_card, BoardCard, BoardStatus,
     KanbanColumn, CARD_NOTES_MAX, FOLLOW_UP_REPORT_MAX,

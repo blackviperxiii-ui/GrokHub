@@ -1,15 +1,17 @@
 //! SOUL and USER for the volatile prompt tail.
 //!
 //! The stable cabin rules stay byte-stable for the prefix cache. These blocks
-//! sit after voice and notes and before the safety closer. USER is approved
-//! active user-model rows when AMR is on, otherwise USER.md. A `proposed` tag
+//! sit after voice and notes and before the safety closer. USER is the best
+//! active user-model rows per category when AMR is on, otherwise USER.md. A `proposed` tag
 //! and a superseded row stay out. Every byte is redacted before the cap.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use grokhub_core::amr::{memory_rows, AmrStore};
+use grokhub_core::amr::{
+    best_per_category, memory_rows, user_md_view, AmrStore, USER_MD_HEAD, USER_PER_CATEGORY,
+};
 
 /// SOUL.md after redaction, about 1.5 KB.
 pub const SOUL_BYTE_CAP: usize = 1_536;
@@ -42,14 +44,87 @@ fn user_block(config_dir: &Path) -> String {
     file_block(config_dir, "USER.md", USER_BYTE_CAP)
 }
 
+/// The best facts per category ([`best_per_category`]: confidence ×
+/// recency, at most [`USER_PER_CATEGORY`] each, round robin), whole lines
+/// only, until the next would pass [`USER_BYTE_CAP`], then listed under
+/// their Personal group headings. Not every row.
 fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let store = user_store(config_dir);
     let (rows, _) = memory_rows(&store);
-    rows.into_iter()
-        .filter(|row| row.in_use())
-        .map(|row| row.text)
-        .filter(|text| !text.trim().is_empty())
-        .collect()
+    let best = best_per_category(
+        rows,
+        grokhub_core::now_ms(),
+        crate::memory::HALF_LIFE_SECS,
+        USER_PER_CATEGORY,
+    );
+    let mut used = 0usize;
+    let mut picked: Vec<(grokhub_core::amr::PersonalGroup, String)> = Vec::new();
+    for row in best {
+        let text = row.text.trim().to_string();
+        if text.is_empty() || picked.iter().any(|(_, t)| *t == text) {
+            continue;
+        }
+        let cost = text.len() + 3;
+        if used + cost > USER_BYTE_CAP {
+            continue;
+        }
+        used += cost;
+        picked.push((row.group(), text));
+    }
+    let mut out = Vec::new();
+    for group in grokhub_core::amr::PersonalGroup::ALL {
+        let items: Vec<&str> = picked
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("{}:", group.label()));
+        for item in items {
+            out.push(format!("- {item}"));
+        }
+    }
+    out
+}
+
+/// Bring `{config}/memory/USER.md` up to date as the generated, read-only
+/// view of the facts ([`user_md_view`]) while AMR is on. Call it after a
+/// batch of writes. A hand-written (or missing) USER.md is left alone while
+/// no fact would go in, and is copied to `USER.md.prev` (the tab's Restore
+/// copy) before it is first replaced. With AMR off, or a USER.md that is a
+/// link, nothing is written. True when the file changed.
+pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
+    if !crate::memory::amr_enabled_at(config_dir) {
+        return Ok(false);
+    }
+    let dir = config_dir.join("memory");
+    let path = dir.join("USER.md");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(false);
+    }
+    let (rows, _) = memory_rows(&user_store(config_dir));
+    let view = user_md_view(&rows);
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    if current == view {
+        return Ok(false);
+    }
+    let generated = current.starts_with(USER_MD_HEAD);
+    if !generated && !rows.iter().any(|r| r.in_use() && !r.sensitivity.sealed()) {
+        return Ok(false);
+    }
+    if !generated && !current.trim().is_empty() {
+        fs::write(dir.join("USER.md.prev"), &current).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("USER.md.tmp");
+    fs::write(&tmp, &view).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn user_store(config_dir: &Path) -> AmrStore {
@@ -89,7 +164,7 @@ fn clip_str(text: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use crate::perm::ConfigGuard;
-    use grokhub_core::amr::{propose_line, remember_line, EdgeRel, LineWrite};
+    use grokhub_core::amr::{propose_line, remember_line, EdgeRel, LineWrite, Noted};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,6 +178,26 @@ mod tests {
         fs::create_dir_all(dir.join("memory")).unwrap();
         let guard = ConfigGuard::set(&dir);
         (dir, guard)
+    }
+
+    /// A node file as an older build left it on disk, written straight to
+    /// `nodes/` (the collection gate refuses these lines today). `extra` is
+    /// more frontmatter, each line ending in a newline.
+    fn raw_node(dir: &Path, id: &str, source: &str, tags: &str, extra: &str, body: &str) {
+        let text = format!(
+            "---\nid: {id}\ntype: fact\ncreated: 2026-12-01T00:00:00Z\nupdated: 2026-12-01T00:00:00Z\nsource: {source}\nconfidence: 0.9\ntags: [{tags}]\n{extra}---\n{body}\n"
+        );
+        fs::write(dir.join("amr").join("nodes").join(format!("{id}.md")), text).unwrap();
+    }
+
+    /// A row an older build left `proposed`; and a guess under the bar now
+    /// writes nothing.
+    fn legacy_proposed(dir: &Path, store: &AmrStore, text: &str) {
+        assert_eq!(
+            propose_line(store, text, "chat:t", 1),
+            Ok(Noted::Skipped("below the confidence bar"))
+        );
+        raw_node(dir, "fact-legacy-proposed", "chat:t", "proposed", "", text);
     }
 
     fn line<'a>(text: &'a str) -> LineWrite<'a> {
@@ -163,11 +258,7 @@ mod tests {
         .unwrap();
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
-        let proposed = propose_line(&store, "prefers secret triangles", "chat:t", 1).unwrap();
-        assert!(
-            proposed.id().is_some(),
-            "the proposed row must be stored: {proposed:?}"
-        );
+        legacy_proposed(&dir, &store, "prefers secret triangles");
         let old = remember_line(&store, &line("keeps a paper notebook"), 1).unwrap();
         let new = remember_line(&store, &line("keeps a slate board"), 2).unwrap();
         store.link(new.id(), old.id(), EdgeRel::Supersedes).unwrap();
@@ -177,7 +268,7 @@ mod tests {
         assert!(!block.contains("paper notebook"), "{block}");
         assert!(!block.contains("secret triangles"), "{block}");
         assert!(!block.contains("from the markdown file only"), "{block}");
-        assert!(!block.contains("waiting for approval"), "{block}");
+        assert!(!block.contains("a guess, not used"), "{block}");
         // A line paused on Personal leaves the block until it is used again.
         let paused = remember_line(&store, &line("rides a blue bike"), 3).unwrap();
         assert!(identity_blocks(&dir).contains("rides a blue bike"));
@@ -201,11 +292,7 @@ mod tests {
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
         remember_line(&store, &line("keeps a slate board"), 1).unwrap();
-        let proposed = propose_line(&store, "prefers secret triangles", "chat:t", 2).unwrap();
-        assert!(
-            proposed.id().is_some(),
-            "the proposed row must be stored: {proposed:?}"
-        );
+        legacy_proposed(&dir, &store, "prefers secret triangles");
         crate::memory::set_memory_writes(false).unwrap();
         let block = identity_blocks(&dir);
         assert!(block.contains("keeps a slate board"), "{block}");
@@ -297,5 +384,223 @@ mod tests {
         println!(
             "identity_latency p50 {grown_ms:.3} ms vs baseline {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms samples {SAMPLES}"
         );
+    }
+    #[test]
+    fn file_history_and_system_lines_never_reach_the_user_block() {
+        let (dir, _guard) = temp_cfg("file-grant");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        // Lines an older build wrote: the gate refuses them now, so they go
+        // straight to disk, as a store from before the cleanup holds them.
+        for (id, source, body) in [
+            (
+                "scope-file-1",
+                "scope:files:/x",
+                "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-file-2",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0001.idx · 8 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-file-3",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0002.idx · 8 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-system-1",
+                "scope:system_state",
+                "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
+            ),
+            (
+                "scope-history-1",
+                "scope:browser_history:firefox",
+                "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+            ),
+            (
+                "scope-history-2",
+                "scope:browser_history:firefox",
+                "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+            ),
+            ("scope-apps-1", "scope:apps", "Installed app: Steam"),
+        ] {
+            raw_node(&dir, id, source, "", "", body);
+        }
+        // A games fact now, not at the epoch: games go stale a year unseen.
+        let now = grokhub_core::now_ms();
+        remember_line(&store, &line("Plays World of Warcraft"), now).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("About you:\n- Plays World of Warcraft"),
+            "{block}"
+        );
+        for never in [
+            "SteamLibrary",
+            "Installed app: Steam",
+            ".idx",
+            "disk C:",
+            "Visited",
+            "fixture-docs.test",
+        ] {
+            assert!(!block.contains(never), "{never} in {block}");
+        }
+        assert_eq!(store.node_file_count(), 8, "hidden, never deleted");
+        let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &ids), Ok(3));
+        let history: Vec<String> = ["scope-history-1", "scope-history-2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &history), Ok(2));
+    }
+
+    /// The USER block holds the best facts per category by confidence ×
+    /// recency, not every row: eight facts about the user give their five
+    /// most confident, and the one games fact still gets its place.
+    #[test]
+    fn the_user_block_keeps_the_best_facts_per_category_not_every_row() {
+        let (dir, _guard) = temp_cfg("best");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = grokhub_core::now_ms();
+        let facts = [
+            ("Keeps a slate board", 0.95),
+            ("Rides a blue bike", 0.9),
+            ("Drinks oolong tea", 0.85),
+            ("Bakes sourdough bread", 0.8),
+            ("Grows basil indoors", 0.75),
+            ("Collects brass compasses", 0.6),
+            ("Sketches lighthouses", 0.55),
+            ("Knits wool scarves", 0.5),
+        ];
+        for (text, confidence) in facts {
+            let w = LineWrite {
+                confidence,
+                ..line(text)
+            };
+            remember_line(&store, &w, now).unwrap();
+        }
+        let low = LineWrite {
+            confidence: 0.5,
+            ..line("Plays World of Warcraft")
+        };
+        remember_line(&store, &low, now).unwrap();
+        let block = identity_blocks(&dir);
+        for kept in [
+            "Keeps a slate board",
+            "Rides a blue bike",
+            "Drinks oolong tea",
+            "Bakes sourdough bread",
+            "Grows basil indoors",
+            "Plays World of Warcraft",
+        ] {
+            assert!(block.contains(kept), "{kept} missing from {block}");
+        }
+        for dropped in [
+            "Collects brass compasses",
+            "Sketches lighthouses",
+            "Knits wool scarves",
+        ] {
+            assert!(!block.contains(dropped), "{dropped} in {block}");
+        }
+        let user = block.split("<user>\n").nth(1).unwrap();
+        assert!(
+            user.len() <= USER_BYTE_CAP + "\n</user>".len(),
+            "{}",
+            user.len()
+        );
+    }
+
+    /// AC-5: a fact superseded by a near-duplicate and a habit unseen for
+    /// 181 days leave the USER block; a habit seen 179 days ago stays.
+    #[test]
+    fn superseded_and_stale_facts_leave_the_user_block() {
+        let (dir, _guard) = temp_cfg("stale");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = grokhub_core::now_ms();
+        remember_line(&store, &line("Plays WoW"), now).unwrap();
+        remember_line(&store, &line("Plays World of Warcraft"), now + 1).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let seen = |days: u64| {
+            format!(
+                "category: habits\nlast_seen: {}\n",
+                grokhub_core::oauth::unix_ms_to_rfc3339(now - days * day)
+            )
+        };
+        raw_node(
+            &dir,
+            "fact-chess",
+            "chat:t",
+            "",
+            &seen(181),
+            "Plays chess on Sundays",
+        );
+        raw_node(
+            &dir,
+            "fact-run",
+            "chat:t",
+            "",
+            &seen(179),
+            "Runs every morning",
+        );
+        let block = identity_blocks(&dir);
+        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(block.contains("Runs every morning"), "{block}");
+        assert!(!block.contains("Plays WoW"), "{block}");
+        assert!(!block.contains("chess"), "{block}");
+        assert_eq!(store.node_file_count(), 4, "hidden, never deleted");
+    }
+
+    /// AC-10: after the AC-6 writes, `{config}/memory/USER.md` is the facts
+    /// under category headings, starting with the "Generated from About you"
+    /// line. The hand-written file it replaces is kept as `USER.md.prev`, and
+    /// is left alone while no fact would go in. With AMR off nothing is written.
+    #[test]
+    fn user_md_is_generated_from_the_facts_and_a_hand_written_one_is_kept() {
+        let (dir, _guard) = temp_cfg("user-md");
+        let user_md = dir.join("memory").join("USER.md");
+        let hand = "# User\n\n- Call me Sam\n";
+        fs::write(&user_md, hand).unwrap();
+        let store = user_store(&dir);
+        store.init().unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false), "no fact yet");
+        assert_eq!(fs::read_to_string(&user_md).unwrap(), hand);
+        let now = grokhub_core::now_ms();
+        for text in [
+            "Plays World of Warcraft",
+            "Has an RTX 4080",
+            "Likes roguelikes",
+        ] {
+            remember_line(&store, &line(text), now).unwrap();
+        }
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(
+            fs::read_to_string(&user_md).unwrap(),
+            "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n\
+             # User\n\n\
+             ## Games\n\n- Plays World of Warcraft\n\n\
+             ## Hardware\n\n- Has an RTX 4080\n\n\
+             ## About you\n\n- Likes roguelikes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("USER.md.prev")).unwrap(),
+            hand
+        );
+        assert_eq!(write_user_md(&dir), Ok(false), "already up to date");
+
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"files\"}\n").unwrap();
+        remember_line(&store, &line("Runs every morning"), now).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false));
+        assert!(!fs::read_to_string(&user_md)
+            .unwrap()
+            .contains("Runs every morning"));
     }
 }

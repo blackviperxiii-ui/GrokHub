@@ -1,1 +1,0 @@
-- Code tab on the local model: the always-on coding skills now ride in their own prompt section, so an on-device window too small for them (8k, or a 16k pool two requests share) drops them like other guidance instead of failing the first ask with "Context size has been exceeded". Bigger windows and online models still get them.

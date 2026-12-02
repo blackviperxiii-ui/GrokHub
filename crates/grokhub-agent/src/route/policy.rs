@@ -365,14 +365,14 @@ pub fn fits_any_cost(
 
 /// The cost class of `id`'s plain route for this sign-in (R2b). On the GB
 /// path, Grok Build's own plan list is the pool.
-pub fn route_class(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> CostClass {
+pub fn route_class(reg: &Registry, id: &str, grok_build: bool, _spend: &Spend) -> CostClass {
     classify(
         reg,
         id,
         reg.entitlement.credential,
         grok_build,
         RouteOpts::default(),
-        spend.settings.ceiling_usd_per_m,
+        0.0,
     )
 }
 
@@ -448,18 +448,25 @@ pub fn outranked_by_plan_upgrade(
 /// A model id's family and version: `grok-4.7` is (`grok-*`, [4, 7]),
 /// `grok-4-fast` is (`grok-*-fast`, [4]). `None` without a version.
 pub fn family(id: &str) -> Option<(String, Vec<u32>)> {
-    let parts: Vec<&str> = id.trim().split('-').collect();
-    let at = parts.iter().position(|p| {
+    let is_ver = |p: &str| {
         !p.is_empty()
             && p.split('.')
                 .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    })?;
-    let version = parts[at]
-        .split('.')
+    };
+    let parts: Vec<&str> = id.trim().split('-').collect();
+    let at = parts.iter().position(|p| is_ver(p))?;
+    let mut end = at + 1;
+    while parts.get(end).is_some_and(|p| is_ver(p)) {
+        end += 1;
+    }
+    let version = parts[at..end]
+        .iter()
+        .flat_map(|p| p.split('.'))
         .filter_map(|n| n.parse().ok())
         .collect();
-    let mut key: Vec<&str> = parts.clone();
-    key[at] = "*";
+    let mut key = parts[..at].to_vec();
+    key.push("*");
+    key.extend_from_slice(&parts[end..]);
     Some((key.join("-"), version))
 }
 
@@ -788,5 +795,23 @@ mod tests {
             10
         ));
         assert!(fits_any_cost(&reg, &profiles, "grok-4.7", fit, 10));
+    }
+
+    #[test]
+    fn hyphenated_versions_share_family_and_fallback_chain() {
+        assert_eq!(
+            family("anthropic/claude-sonnet-5-5"),
+            Some(("anthropic/claude-sonnet-*".into(), vec![5, 5]))
+        );
+        assert_eq!(
+            fallback_chain(
+                "anthropic/claude-sonnet-5-5",
+                &["anthropic/claude-sonnet-5-3", "anthropic/claude-sonnet-5-4",]
+            ),
+            vec![
+                "anthropic/claude-sonnet-5-4".to_string(),
+                "anthropic/claude-sonnet-5-3".to_string(),
+            ]
+        );
     }
 }

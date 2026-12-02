@@ -55,6 +55,9 @@ fn is_generic_heading(h: &str) -> bool {
         || t == "who you are"
         || t == "long-term memory"
         || t == "memory"
+        || crate::amr::Category::ALL
+            .iter()
+            .any(|c| c.label().eq_ignore_ascii_case(&t))
 }
 
 fn is_placeholder_name(s: &str) -> bool {
@@ -138,6 +141,18 @@ mod tests {
             "the USER.md template heading must not become Hello, User"
         );
         assert_eq!(greeting_name("", "Tester"), "Tester");
+        assert_eq!(
+            greeting_name(
+                "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n# User\n\n## Games\n\n- Plays chess\n\n## About you\n\n- Name: Sam\n",
+                "Tester"
+            ),
+            "Sam",
+            "a generated USER.md's category headings are not a name"
+        );
+        assert_eq!(
+            greeting_name("# User\n\n## Games\n\n- Plays chess\n", "Tester"),
+            "Tester"
+        );
         assert_eq!(greeting_name("", ""), "");
         assert_eq!(
             greeting_name("Named: my project\n", "Tester"),

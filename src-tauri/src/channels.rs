@@ -196,11 +196,24 @@ fn workers() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, Worker>> {
 
 /// The page as it is now. `store` says which bots have a token.
 pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> ChannelsView {
-    let running = workers();
-    let channels = KINDS
-        .iter()
-        .map(|&kind| {
-            let worker = running.get(&kind);
+    let worker_states: Vec<_> = {
+        let running = workers();
+        KINDS
+            .iter()
+            .map(|&kind| {
+                let worker = running.get(&kind);
+                (
+                    kind,
+                    worker.is_some_and(|w| w.running.load(Ordering::SeqCst)),
+                    worker
+                        .and_then(|w| w.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+                )
+            })
+            .collect()
+    };
+    let channels = worker_states
+        .into_iter()
+        .map(|(kind, running, problem)| {
             let spec = kind.spec();
             ChannelView {
                 kind,
@@ -209,13 +222,11 @@ pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> C
                 setup_hint: spec.setup_hint,
                 live: spec.live,
                 connected: matches!(channels_net::load_token(store, kind), Ok(Some(_))),
-                running: worker.is_some_and(|w| w.running.load(Ordering::SeqCst)),
-                problem: worker
-                    .and_then(|w| w.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+                running,
+                problem,
             }
         })
         .collect();
-    drop(running);
     let trust = DmTrust::load(config_dir);
     let now = grokhub_core::now_ms();
     let pending = trust

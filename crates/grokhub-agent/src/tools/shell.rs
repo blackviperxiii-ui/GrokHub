@@ -28,7 +28,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, asks the user."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine (prompts for confirmation when required)."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -1115,6 +1115,138 @@ fn take_buf(buf: &Mutex<CapBuf>) -> Vec<u8> {
     .bytes()
 }
 
+/// A process whose DLLs failed to initialize exits with this NTSTATUS.
+#[cfg(any(windows, test))]
+const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+
+/// How a process container's command ended.
+#[cfg(any(windows, test))]
+enum ContainerEnd {
+    Ran(ToolOutput),
+    /// PowerShell died starting up inside the container (some Windows builds
+    /// refuse its DLLs there) before it printed anything, so the command
+    /// never ran.
+    DidNotStart,
+}
+
+#[cfg(any(windows, test))]
+const MXC_FALLBACK_NOTE: &str =
+    "[sandbox] The process container could not start PowerShell here (0xC0000142); this ran under the restricted token.";
+
+/// Test seam for spawning a Windows MXC process container, testable on every OS.
+#[cfg(any(windows, test))]
+trait ContainerSpawn {
+    fn spawn_container(
+        &self,
+        cwd: &Path,
+        command: &str,
+        plan: &crate::sandbox::Plan,
+    ) -> Result<BgProc, String>;
+}
+
+#[cfg(any(windows, test))]
+fn prepend_fallback_note(mut out: ToolOutput) -> ToolOutput {
+    if out.text.is_empty() {
+        out.text = MXC_FALLBACK_NOTE.to_string();
+    } else {
+        out.text = format!("{MXC_FALLBACK_NOTE}\n{}", out.text);
+    }
+    out
+}
+
+/// Execute `command`: tries MXC process container when `plan.isolation.is_some()`
+/// (or `force_container` in tests), and falls back in the same call to the
+/// restricted-token `run_restricted` path on `DidNotStart` or container spawn error.
+#[cfg(any(windows, test))]
+fn run_with_fallback<F>(
+    cwd: &Path,
+    command: &str,
+    timeout_ms: u64,
+    stop: &dyn Fn() -> bool,
+    plan: Option<&crate::sandbox::Plan>,
+    spawner: &dyn ContainerSpawn,
+    on_container_fail: &dyn Fn(),
+    run_restricted: F,
+) -> Result<ToolOutput, String>
+where
+    F: FnOnce(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
+{
+    if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
+        match spawner.spawn_container(cwd, command, plan) {
+            Ok(bg) => match wait_container(bg, timeout_ms, stop) {
+                ContainerEnd::Ran(out) => return Ok(out),
+                ContainerEnd::DidNotStart => {
+                    on_container_fail();
+                    let mut fallback_plan = plan.clone();
+                    fallback_plan.isolation = None;
+                    return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                }
+            },
+            Err(_) => {
+                on_container_fail();
+                let mut fallback_plan = plan.clone();
+                fallback_plan.isolation = None;
+                return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+            }
+        }
+    }
+    run_restricted(plan)
+}
+
+/// Run a container's command to its end, a stop or the timeout. Exit code
+/// 0xC0000142 with no output at all is PowerShell failing to start; with
+/// output, it is the command's own exit code.
+#[cfg(any(windows, test))]
+fn wait_container(mut bg: BgProc, timeout_ms: u64, stop: &dyn Fn() -> bool) -> ContainerEnd {
+    enum End {
+        Exited(u32),
+        TimedOut,
+        Killed,
+    }
+    let out_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let err_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let readers = [
+        spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
+        spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
+    ];
+    let started = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    let end = loop {
+        if stop() {
+            bg.kill_tree();
+            break End::Killed;
+        }
+        if started.elapsed() >= limit {
+            bg.kill_tree();
+            break End::TimedOut;
+        }
+        match bg.poll() {
+            WaitPoll::Running => std::thread::sleep(POLL),
+            WaitPoll::Exited(code) => {
+                bg.disarm();
+                break End::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
+            }
+            WaitPoll::Failed(err) => {
+                bg.kill_tree();
+                return ContainerEnd::Ran(finish(&format!("wait failed: {err}"), &[], true));
+            }
+        }
+    };
+    let drained = drain_readers(&readers, stop, DRAIN_GRACE);
+    let mut raw = merge_output(take_buf(&out_buf), take_buf(&err_buf));
+    if drained && raw.is_empty() && matches!(end, End::Exited(STATUS_DLL_INIT_FAILED)) {
+        return ContainerEnd::DidNotStart;
+    }
+    if !drained {
+        raw.extend_from_slice(HELD_OPEN.as_bytes());
+    }
+    ContainerEnd::Ran(match end {
+        End::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
+        End::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
+        End::Killed => finish("killed", &raw, true),
+    })
+}
+
 #[cfg(unix)]
 struct Group {
     pgid: i32,
@@ -1334,6 +1466,47 @@ pub(crate) fn plain_dir(path: &str) -> String {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
         _ => path.to_string(),
     }
+}
+
+/// Opens every agent and hook script: UTF-8 in and out, so text that
+/// isn't ASCII survives the pipes (Windows PowerShell 5.1 otherwise uses
+/// the console's OEM code page and the output decodes as `?`), and no
+/// progress records, which reach a piped stderr as CLIXML noise. Plain
+/// .NET calls, so no module loads for it. On a line of its own, so an
+/// error shows the command's whole line and the right column. Each
+/// switch is tried on its own, so one that fails leaves the others.
+#[cfg(any(windows, test))]
+const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
+
+/// Closes every agent and hook script so the process exit code is the exit
+/// code of the last command the agent wrote, as in bash. Windows PowerShell
+/// 5.1 otherwise ends a `-EncodedCommand` run with 1 whenever `$?` is false,
+/// and wraps each stderr line of `native 2>&1` (cargo's progress, say) as an
+/// error record that turns `$?` false although the program exited 0.
+///
+/// - `$?` true: the last statement worked, so 0. A `$LASTEXITCODE` left by an
+///   earlier program never leaks into a later cmdlet.
+/// - `$?` false and the last program's code is not 0: that code.
+/// - `$?` false, a program ran and exited 0, and the newest error record is
+///   absent or came from a program's stderr: 0. Only stderr text failed `$?`.
+/// - Anything else (a failed cmdlet, `Write-Error`, no program run): 1.
+///
+/// An `exit N` in the command ends the process before this runs.
+#[cfg(any(windows, test))]
+const PS_EXIT_EPILOGUE: &str = "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\nif ($GrokHubOk) { exit 0 }\nif ($GrokHubCode -is [int] -and $GrokHubCode -ne 0) { exit $GrokHubCode }\nif ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\nexit 1\n";
+
+/// `command` followed by the exit-code epilogue, on a line of its own so a
+/// trailing `#` comment cannot swallow it.
+#[cfg(any(windows, test))]
+fn with_exit_epilogue(command: &str) -> String {
+    format!("{command}\n{PS_EXIT_EPILOGUE}")
+}
+
+/// The whole script PowerShell runs for `command`: the prelude, the command,
+/// then the epilogue.
+#[cfg(any(windows, test))]
+fn ps_script(command: &str) -> String {
+    format!("{PS_PRELUDE}{}", with_exit_epilogue(command))
 }
 
 #[cfg(test)]
@@ -1596,22 +1769,302 @@ mod tests {
         assert!(out.text.starts_with("killed"), "{}", out.text);
     }
 
-    /// Where the process container can't start PowerShell, the first try says
-    /// to run it again and the second runs with the restricted token.
+    #[test]
+    fn the_powershell_script_for_cargo_test_is_the_prelude_the_command_and_the_exit_epilogue() {
+        let expected = concat!(
+            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n",
+            "cargo test\n",
+            "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\n",
+            "if ($GrokHubOk) { exit 0 }\n",
+            "if ($GrokHubCode -is [int] -and $GrokHubCode -ne 0) { exit $GrokHubCode }\n",
+            "if ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\n",
+            "exit 1\n",
+        );
+        assert_eq!(super::ps_script("cargo test"), expected);
+    }
+
+    #[test]
+    fn a_command_ending_in_a_comment_keeps_the_epilogue_on_its_own_line() {
+        let script = super::with_exit_epilogue("cargo test # all of it");
+        assert_eq!(
+            script.lines().next(),
+            Some("cargo test # all of it"),
+            "{script}"
+        );
+        assert_eq!(
+            script.lines().nth(1),
+            Some("$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }"),
+            "{script}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bash_command_that_exits_4_still_reports_4() {
+        let dir = scratch("bash-exit-4");
+        let out = run(&dir, &json!({"command": "bash -c \"exit 4\""}), &|| false);
+        assert!(out.failed, "{}", out.text);
+        assert!(out.text.starts_with("exit 4"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first line of a shell result, `exit N`, for a command run through
+    /// the real tool on Windows PowerShell.
+    #[cfg(windows)]
+    fn windows_exit_line(tag: &str, command: &str) -> String {
+        let dir = scratch(tag);
+        let out = run(&dir, &json!({"command": command}), &|| false);
+        let _ = std::fs::remove_dir_all(dir);
+        out.text.lines().next().unwrap_or_default().to_string()
+    }
+
     #[cfg(windows)]
     #[test]
-    fn an_echo_prints_by_the_second_try_where_the_container_cannot_start_it() {
-        let dir = scratch("container-echo");
+    fn windows_powershell_exit_codes_are_those_of_the_last_command() {
+        for (command, line) in [
+            (r#"cmd /c "exit 0""#, "exit 0"),
+            (r#"cmd /c "echo err 1>&2 & exit 0""#, "exit 0"),
+            (r#"cmd /c "echo err 1>&2 & exit 0" 2>&1"#, "exit 0"),
+            (
+                r#"cmd /c "echo err 1>&2 & exit 0" 2>&1 | Select-Object -Last 1"#,
+                "exit 0",
+            ),
+            (r#"cmd /c "exit 3""#, "exit 3"),
+            (r#"cmd /c "exit 3"; Get-Date"#, "exit 0"),
+            ("Write-Error boom", "exit 1"),
+            ("exit 7", "exit 7"),
+        ] {
+            assert_eq!(windows_exit_line("exit-codes", command), line, "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tool_result_shows_exit_3_for_a_failing_command_and_exit_0_for_a_passing_one() {
+        let dir = scratch("exit-result");
+        let bad = run(&dir, &json!({"command": r#"cmd /c "exit 3""#}), &|| false);
+        assert!(bad.failed, "{}", bad.text);
+        assert!(bad.text.starts_with("exit 3"), "{}", bad.text);
+        let good = run(&dir, &json!({"command": r#"cmd /c "exit 0""#}), &|| false);
+        assert!(!good.failed, "{}", good.text);
+        assert!(good.text.starts_with("exit 0"), "{}", good.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_command_keeps_the_exit_code() {
+        let filler = "a".repeat(14_000);
+        let command = format!("$x = '{filler}'; cmd /c \"exit 5\"");
+        assert_eq!(windows_exit_line("exit-long", &command), "exit 5");
+    }
+
+    /// Where the process container can't start PowerShell, the first try falls
+    /// back immediately to the restricted token without a rerun hand-back.
+    #[cfg(windows)]
+    #[test]
+    fn an_echo_prints_on_the_first_try_where_the_container_cannot_start_it() {
+        let dir = scratch("container-echo-first");
         let args = json!({"command": "echo container-check"});
         let first = run(&dir, &args, &|| false);
-        let out = if first.text.contains("container-check") {
-            first
-        } else {
-            assert!(first.text.contains("run it again"), "{}", first.text);
-            run(&dir, &args, &|| false)
-        };
+        assert!(!first.failed, "{}", first.text);
+        assert!(first.text.contains("container-check"), "{}", first.text);
+        let forbidden_rerun = ["run it ", "again"].concat();
+        assert!(!first.text.contains(&forbidden_rerun), "{}", first.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn container_0xc0000142_shell_run_prints_on_first_try() {
+        let cfg = scratch("container-0xc0000142-cfg");
+        let ws = scratch("container-0xc0000142-ws");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        crate::sandbox::mxc::reset_broken_for_test();
+        let _fail = super::win::FakeFailedContainerGuard::arm();
+
+        let args = json!({"command": "echo container-check"});
+        let out = run(&ws, &args, &|| false);
         assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
         assert!(out.text.contains("container-check"), "{}", out.text);
+        let forbidden_rerun = ["run it ", "again"].concat();
+        assert!(!out.text.contains(&forbidden_rerun), "{}", out.text);
+
+        let build = crate::sandbox::mxc::current_os_build().expect("Windows build");
+        assert!(crate::sandbox::mxc::probe_says_broken(&cfg, &build));
+        let _ = std::fs::remove_dir_all(cfg);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn container_did_not_start_falls_back_to_restricted_output_on_first_call() {
+        struct DidNotStartSpawn;
+        impl super::ContainerSpawn for DidNotStartSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Ok(exited_container(super::STATUS_DLL_INIT_FAILED, b""))
+            }
+        }
+        let dir = scratch("seam-did-not-start");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let saw_isolation = std::sync::atomic::AtomicBool::new(true);
+        let out = super::run_with_fallback(
+            &dir,
+            "echo container-check",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &DidNotStartSpawn,
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |fb| {
+                saw_isolation.store(
+                    fb.and_then(|p| p.isolation.as_ref()).is_some(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(super::ToolOutput::ok("exit 0\ncontainer-check"))
+            },
+        )
+        .unwrap();
+        assert!(broke.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!saw_isolation.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!out.failed);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("container-check"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_spawn_error_falls_back_to_restricted_output_on_first_call() {
+        struct ErrorSpawn;
+        impl super::ContainerSpawn for ErrorSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Err("the Windows process container did not start: 0x80070005".into())
+            }
+        }
+        let dir = scratch("seam-spawn-err");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let out = super::run_with_fallback(
+            &dir,
+            "echo container-check",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &ErrorSpawn,
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |_| Ok(super::ToolOutput::ok("exit 0\ncontainer-check")),
+        )
+        .unwrap();
+        assert!(broke.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!out.failed);
+        assert!(
+            out.text.starts_with(super::MXC_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("container-check"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_forbidden_rerun_or_approval_strings_in_sandbox_or_shell() {
+        let forbidden = [
+            ["run it ", "again"].concat(),
+            ["gate ", "asks"].concat(),
+            ["asks the ", "user"].concat(),
+        ];
+        for (name, src) in [
+            ("tools/shell.rs", include_str!("shell.rs")),
+            ("sandbox/mxc.rs", include_str!("../sandbox/mxc.rs")),
+            ("sandbox/mod.rs", include_str!("../sandbox/mod.rs")),
+        ] {
+            for needle in &forbidden {
+                assert!(
+                    !src.to_ascii_lowercase().contains(needle),
+                    "{name} still contains forbidden string {needle:?}"
+                );
+            }
+        }
+    }
+
+    fn exited_container(code: u32, stdout: &'static [u8]) -> super::BgProc {
+        use super::{BgProc, WaitPoll};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let code = i32::from_ne_bytes(code.to_ne_bytes());
+        BgProc {
+            stdout: Some(Box::new(std::io::Cursor::new(stdout))),
+            stderr: Some(Box::new(std::io::empty())),
+            armed: Arc::new(AtomicBool::new(true)),
+            kill: Arc::new(|| {}),
+            wait: Mutex::new(Box::new(move || WaitPoll::Exited(code))),
+        }
+    }
+
+    #[test]
+    fn a_command_exiting_0xc0000142_with_output_keeps_its_output_and_exit_code() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"child dll init failed\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("a command that printed output was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 3221225794\nchild dll init failed");
+        assert!(out.failed);
+    }
+
+    #[test]
+    fn powershell_exiting_0xc0000142_with_no_output_is_a_container_that_did_not_start() {
+        let bg = exited_container(super::STATUS_DLL_INIT_FAILED, b"");
+        assert!(matches!(
+            super::wait_container(bg, 5_000, &|| false),
+            super::ContainerEnd::DidNotStart
+        ));
+    }
+
+    #[test]
+    fn a_container_command_that_exits_0_returns_its_output() {
+        let bg = exited_container(0, b"container-check\n");
+        let super::ContainerEnd::Ran(out) = super::wait_container(bg, 5_000, &|| false) else {
+            panic!("exit 0 was read as a container that did not start");
+        };
+        assert_eq!(out.text, "exit 0\ncontainer-check");
+        assert!(!out.failed);
     }
 
     #[cfg(unix)]
@@ -1954,6 +2407,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use super::{ps_script, with_exit_epilogue, PS_PRELUDE};
     use base64::Engine;
     use windows_sys::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -1976,8 +2430,6 @@ mod win {
 
     /// After the job is ended, how long its pipes get to close.
     const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
-    /// A process whose DLLs failed to initialize exits with this NTSTATUS.
-    const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
     pub(super) fn run_hook(
         cwd: &Path,
@@ -2050,7 +2502,100 @@ mod win {
         wide
     }
 
+    #[cfg(test)]
+    std::thread_local! {
+        static TEST_CONTAINER_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) struct FakeFailedContainerGuard;
+
+    #[cfg(test)]
+    impl FakeFailedContainerGuard {
+        pub(super) fn arm() -> Self {
+            TEST_CONTAINER_FAIL.with(|f| f.set(true));
+            Self
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for FakeFailedContainerGuard {
+        fn drop(&mut self) {
+            TEST_CONTAINER_FAIL.with(|f| f.set(false));
+        }
+    }
+
+    struct WinContainer;
+
+    impl super::ContainerSpawn for WinContainer {
+        fn spawn_container(
+            &self,
+            cwd: &Path,
+            command: &str,
+            plan: &crate::sandbox::Plan,
+        ) -> Result<super::BgProc, String> {
+            #[cfg(test)]
+            if TEST_CONTAINER_FAIL.with(|f| f.get()) {
+                use std::sync::atomic::AtomicBool;
+                let code = i32::from_ne_bytes(super::STATUS_DLL_INIT_FAILED.to_ne_bytes());
+                return Ok(super::BgProc {
+                    stdout: Some(Box::new(std::io::empty())),
+                    stderr: Some(Box::new(std::io::empty())),
+                    armed: Arc::new(AtomicBool::new(true)),
+                    kill: Arc::new(|| {}),
+                    wait: Mutex::new(Box::new(move || super::WaitPoll::Exited(code))),
+                });
+            }
+            container(cwd, command, plan)
+        }
+    }
+
     pub fn run(
+        cwd: &Path,
+        command: &str,
+        timeout_ms: u64,
+        stop: &dyn Fn() -> bool,
+        plan: Option<&crate::sandbox::Plan>,
+        handover: Option<super::Handover<'_>>,
+    ) -> Result<super::ToolOutput, String> {
+        #[cfg(test)]
+        let forced_plan = if TEST_CONTAINER_FAIL.with(|f| f.get())
+            && !plan.is_some_and(|p| p.isolation.is_some())
+        {
+            Some(crate::sandbox::Plan {
+                writable: plan
+                    .map(|p| p.writable.clone())
+                    .unwrap_or_else(|| vec![cwd.to_path_buf()]),
+                proxy: plan.and_then(|p| p.proxy.clone()),
+                isolation: Some(crate::sandbox::Isolation {
+                    hide: Vec::new(),
+                    bridge: None,
+                    net_confined: false,
+                }),
+                container: plan.and_then(|p| p.container.clone()),
+            })
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let effective_plan = forced_plan.as_ref().or(plan);
+        #[cfg(not(test))]
+        let effective_plan = plan;
+        super::run_with_fallback(
+            cwd,
+            command,
+            timeout_ms,
+            stop,
+            effective_plan,
+            &WinContainer,
+            &crate::sandbox::mxc::mark_broken,
+            |restricted_plan| {
+                run_restricted(cwd, command, timeout_ms, stop, restricted_plan, handover)
+            },
+        )
+    }
+
+    fn run_restricted(
         cwd: &Path,
         command: &str,
         timeout_ms: u64,
@@ -2058,10 +2603,6 @@ mod win {
         plan: Option<&crate::sandbox::Plan>,
         mut handover: Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
-        if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
-            let bg = container(cwd, command, plan)?;
-            return wait_container(bg, timeout_ms, stop);
-        }
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
         let token = sandbox
@@ -2120,8 +2661,8 @@ mod win {
     }
 
     /// PowerShell running `command` in the plan's process container. A
-    /// container that won't start turns containers off for the session, so
-    /// the next command runs with the restricted token (and the gate asks).
+    /// container that won't start triggers immediate restricted-token fallback
+    /// in `run` / `spawn_background`.
     fn container(
         cwd: &Path,
         command: &str,
@@ -2132,11 +2673,11 @@ mod win {
         let exe = powershell_exe();
         let line = format!(
             "\"{exe}\" -NoProfile -NonInteractive -EncodedCommand {}",
-            encode_ps(command)
+            encode_ps(&with_exit_epilogue(command))
         );
         let dir = super::plain_dir(&cwd.display().to_string());
         let env = crate::sandbox::windows::proxy_env(plan);
-        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env).map_err(container_off)?;
+        let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
         let proc = Arc::new(Mutex::new(proc));
@@ -2163,68 +2704,6 @@ mod win {
             armed: Arc::new(AtomicBool::new(true)),
             kill,
             wait,
-        })
-    }
-
-    /// Turn containers off for the session after `err`, so the next command
-    /// runs with the restricted token and the gate asks for it again.
-    fn container_off(err: impl std::fmt::Display) -> String {
-        crate::sandbox::mxc::mark_broken();
-        format!("{err}. Commands from now on run with the restricted token; run it again.")
-    }
-
-    /// Run a container's command to its end, a stop or the timeout. A
-    /// PowerShell that dies starting up (some Windows builds refuse its DLLs
-    /// inside the container) never ran the command, so that is a container
-    /// that did not start.
-    fn wait_container(
-        mut bg: super::BgProc,
-        timeout_ms: u64,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<super::ToolOutput, String> {
-        let out_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let err_buf = Arc::new(Mutex::new(CapBuf::new()));
-        let readers = [
-            super::spawn_reader(bg.stdout.take(), Arc::clone(&out_buf)),
-            super::spawn_reader(bg.stderr.take(), Arc::clone(&err_buf)),
-        ];
-        let started = Instant::now();
-        let limit = Duration::from_millis(timeout_ms);
-        let kind = loop {
-            if stop() {
-                bg.kill_tree();
-                break Kind::Killed;
-            }
-            if started.elapsed() >= limit {
-                bg.kill_tree();
-                break Kind::TimedOut;
-            }
-            match bg.poll() {
-                super::WaitPoll::Running => thread::sleep(POLL),
-                super::WaitPoll::Exited(code) => {
-                    bg.disarm();
-                    break Kind::Exited(u32::from_ne_bytes(code.to_ne_bytes()));
-                }
-                super::WaitPoll::Failed(err) => {
-                    bg.kill_tree();
-                    return Ok(finish(&format!("wait failed: {err}"), &[], true));
-                }
-            }
-        };
-        if matches!(kind, Kind::Exited(STATUS_DLL_INIT_FAILED)) {
-            return Err(container_off(
-                "the Windows process container could not start PowerShell (0xC0000142)",
-            ));
-        }
-        let drained = super::drain_readers(&readers, stop, super::DRAIN_GRACE);
-        let mut raw = super::merge_output(super::take_buf(&out_buf), super::take_buf(&err_buf));
-        if !drained {
-            raw.extend_from_slice(super::HELD_OPEN.as_bytes());
-        }
-        Ok(match kind {
-            Kind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
-            Kind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
-            Kind::Killed => finish("killed", &raw, true),
         })
     }
 
@@ -2584,14 +3063,6 @@ mod win {
         format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
     }
 
-    /// Opens every agent and hook script: UTF-8 in and out, so text that
-    /// isn't ASCII survives the pipes (Windows PowerShell 5.1 otherwise uses
-    /// the console's OEM code page and the output decodes as `?`), and no
-    /// progress records, which reach a piped stderr as CLIXML noise. Plain
-    /// .NET calls, so no module loads for it. On a line of its own, so an
-    /// error shows the command's whole line and the right column. Each
-    /// switch is tried on its own, so one that fails leaves the others.
-    pub(super) const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
     /// CreateProcess takes 32,767 UTF-16 units for the whole command line.
     pub(super) const CMDLINE_MAX: usize = 32_000;
 
@@ -2607,10 +3078,10 @@ mod win {
         let line = |script: &str| {
             format!(
                 "\"{exe}\" -NoProfile -NonInteractive -EncodedCommand {}",
-                encode_ps(&format!("{PS_PRELUDE}{script}"))
+                encode_ps(script)
             )
         };
-        let direct = line(command);
+        let direct = line(&ps_script(command));
         if direct.len() <= CMDLINE_MAX {
             return Ok(direct);
         }
@@ -2625,11 +3096,11 @@ mod win {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&path, command.as_bytes())
+        std::fs::write(&path, with_exit_epilogue(command).as_bytes())
             .map_err(|err| format!("could not stage a long command: {err}"))?;
         let quoted = path.display().to_string().replace('\'', "''");
         Ok(line(&format!(
-            "$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
+            "{PS_PRELUDE}$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
         )))
     }
 
@@ -2724,8 +3195,24 @@ mod win {
         plan: Option<&crate::sandbox::Plan>,
     ) -> Result<super::BgProc, String> {
         if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
-            return container(cwd, command, plan);
+            match container(cwd, command, plan) {
+                Ok(bg) => return Ok(bg),
+                Err(_) => {
+                    crate::sandbox::mxc::mark_broken();
+                    let mut fallback_plan = plan.clone();
+                    fallback_plan.isolation = None;
+                    return spawn_background_restricted(cwd, command, Some(&fallback_plan));
+                }
+            }
         }
+        spawn_background_restricted(cwd, command, plan)
+    }
+
+    fn spawn_background_restricted(
+        cwd: &Path,
+        command: &str,
+        plan: Option<&crate::sandbox::Plan>,
+    ) -> Result<super::BgProc, String> {
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);
         let token = sandbox

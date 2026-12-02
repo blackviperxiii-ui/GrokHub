@@ -137,7 +137,11 @@ fn legacy_drafters_dir(config_dir: &Path) -> PathBuf {
 
 /// The shared root first, then the older config folder.
 fn drafter_dirs(config_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![drafters_dir(config_dir)];
+    drafter_dirs_with(config_dir, ld::drafters_root())
+}
+
+fn drafter_dirs_with(config_dir: &Path, shared: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = vec![shared.unwrap_or_else(|| legacy_drafters_dir(config_dir))];
     let old = legacy_drafters_dir(config_dir);
     if old != dirs[0] {
         dirs.push(old);
@@ -146,18 +150,24 @@ fn drafter_dirs(config_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn offer_for(config_dir: &Path, m: &LocalModel) -> Option<DraftOffer> {
+    offer_for_dirs(config_dir, &drafter_dirs(config_dir), m)
+}
+
+fn offer_for_dirs(config_dir: &Path, dirs: &[PathBuf], m: &LocalModel) -> Option<DraftOffer> {
     if m.is_drafter {
         return None;
     }
     // Offer only when every known drafters/ folder is missing the file.
-    let dirs = drafter_dirs(config_dir);
     let d = dirs.iter().find_map(|dir| ld::offer(m.file, dir))?;
     // If any folder already has it, ld::offer on that folder is None and we
     // would still see Some from an empty sibling — require all dirs to agree.
     if dirs.iter().any(|dir| dir.join(d.file).is_file()) {
         return None;
     }
-    let primary = drafters_dir(config_dir);
+    let primary = dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| drafters_dir(config_dir));
     let partial = md::partial_bytes(&primary, d);
     let button = match partial {
         Some(b) => format!(
@@ -377,7 +387,7 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .ok_or_else(|| "model download must use HTTPS".to_string())?;
     let host = rest
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "model download URL is missing a host".to_string())?;
@@ -637,9 +647,10 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             s.engine_error = error.clone();
         }
         drop(busy);
-        let _ = app2.emit(
+        crate::startup_timing::emit_or_queue(
+            &app2,
             ENGINE_EVENT,
-            EngineEvent {
+            &EngineEvent {
                 state: state_name.into(),
                 progress: None,
                 error,
@@ -674,7 +685,8 @@ pub fn start_drafter(
     };
     let dir = drafters_dir(&config_dir);
     if let Some(free) = crate::local_ai::free_disk_mb(&crate::local_ai::existing(&dir)) {
-        let need = ls::disk_needed_mb(d);
+        // A resumed drafter download only needs room for what is left.
+        let need = md::space_needed_mb(&dir, d);
         if free < need {
             return Err(disk_short_line(d, free, need));
         }
@@ -800,20 +812,35 @@ mod tests {
     fn a_gemma_selected_offers_its_own_draft_model_when_missing() {
         let dir = std::env::temp_dir().join(format!("gh-shell-offer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let shared = dir.join("shared-drafters");
+        std::fs::create_dir_all(&shared).unwrap();
         std::fs::create_dir_all(legacy_drafters_dir(&dir)).unwrap();
-        let offer = draft_offer(&dir, "gemma-4-12b-it-abliterated-q4_k").expect("offer");
+        let dirs = drafter_dirs_with(&dir, Some(shared));
+        let offer = offer_for_dirs(
+            &dir,
+            &dirs,
+            ls::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap(),
+        )
+        .expect("offer");
         assert_eq!(offer.id, "gemma-4-12b-it-abliterated-mtp");
         assert!(offer.button.starts_with("Install and run draft model"));
         assert!(offer
             .line
             .contains("Gemma 4 12B draft model makes Gemma 4 12B's replies come faster"));
         // A stock Gemma 4 id from the older catalog is offered nothing.
-        assert!(draft_offer(&dir, "gemma-4-12b-it-q4_k_m").is_none());
+        assert!(ls::model_by_id("gemma-4-12b-it-q4_k_m")
+            .and_then(|m| offer_for_dirs(&dir, &dirs, m))
+            .is_none());
         let mtp = ls::model_by_id("gemma-4-12b-it-abliterated-mtp").unwrap();
         // A drafter left in the older config folder still counts as installed.
         let dest = legacy_drafters_dir(&dir);
         std::fs::write(dest.join(mtp.file), b"x").unwrap();
-        assert!(draft_offer(&dir, "gemma-4-12b-it-abliterated-q4_k").is_none());
+        assert!(offer_for_dirs(
+            &dir,
+            &dirs,
+            ls::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap(),
+        )
+        .is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -854,6 +881,10 @@ mod tests {
         );
         assert_eq!(
             model_download_url_ok("https://huggingface.co@evil.example/x.gguf"),
+            Err("model download host evil.example is not on the allowlist".into())
+        );
+        assert_eq!(
+            model_download_url_ok("https://evil.example\\@huggingface.co/x.gguf"),
             Err("model download host evil.example is not on the allowlist".into())
         );
         assert_eq!(
@@ -915,6 +946,27 @@ mod tests {
         let info = engine_info(&dir);
         assert_eq!(info.state, "ready");
         assert!(info.button.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resuming_a_partial_drafter_counts_bytes_already_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-shell-drafter-resume-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = ls::model_by_id("gemma-4-12b-it-abliterated-mtp").unwrap();
+        let full = ls::disk_needed_mb(d);
+        assert_eq!(md::space_needed_mb(&dir, d), full);
+        let part = dir.join(format!("{}.part", d.file));
+        std::fs::File::create(&part)
+            .unwrap()
+            .set_len(100 * MIB)
+            .unwrap();
+        assert_eq!(md::space_needed_mb(&dir, d), full.saturating_sub(100));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

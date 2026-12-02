@@ -77,7 +77,6 @@ vi.mock("./api", async () => {
     downloadModels: vi.fn(),
     answerElicit: vi.fn(),
     saveSettings: vi.fn(),
-    answerPermission: vi.fn(),
     cancelChat: vi.fn(),
     getStartChat: () => Promise.resolve(null),
     loadChat: vi.fn(),
@@ -133,7 +132,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/me/GrokHub-Work",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -301,6 +300,10 @@ describe("Chat media generation and Library Creations", () => {
         },
       });
     });
+
+    // Tools fold into one collapsed "Used N tools" row; expand to see media.
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
 
     const img = await screen.findByRole("img", { name: "The picture this made" });
     expect(img).toHaveAttribute("src", "data:image/png;base64,IMGDATA");

@@ -87,9 +87,15 @@ impl HttpLocalRuntime {
         self.busy.is_none().then(super::local_sidecar::busy)
     }
 
-    /// One busy slot's part of `n_ctx`: the whole of it, or with a unified
-    /// pool an equal share among the requests running now (at most one per slot).
+    /// One busy slot's part of `n_ctx` for interactive chat (slot 0 keeps the
+    /// full launched context even when background calls are in-flight).
     fn share_of(&self, n_ctx: u64) -> u64 {
+        n_ctx
+    }
+
+    /// Equal share among active requests on a unified pool for background calls.
+    #[cfg(test)]
+    fn background_share_of(&self, n_ctx: u64) -> u64 {
         if !self.unified || self.slots <= 1 {
             return n_ctx;
         }
@@ -579,8 +585,9 @@ impl LocalRuntime for HttpLocalRuntime {
         // tokens: dropping the stream closes the socket and the server stops
         // generating. The deltas are put back together into one reply.
         let mut body = openai_body(&self.model, None, req);
-        // A picture step must call the picture tool, its only one.
-        if super::local_image::forced() {
+        // A picture step must call the picture tool, its only one. A repair
+        // retry after an unbacked announcement must call a tool too.
+        if super::local_image::forced() || require_tool() {
             body["tool_choice"] = json!("required");
         }
         body["stream"] = json!(true);
@@ -635,6 +642,34 @@ impl LocalRuntime for HttpLocalRuntime {
         };
         read_tool_reply(resp, cancel, &stop)
     }
+}
+
+thread_local! {
+    static REQUIRE_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, this thread's on-device tool call sends `tool_choice: "required"`.
+/// The loop sets it for the one announced-repair retry.
+pub struct RequireToolGuard {
+    prev: bool,
+}
+
+impl RequireToolGuard {
+    pub fn set() -> Self {
+        Self {
+            prev: REQUIRE_TOOL.with(|flag| flag.replace(true)),
+        }
+    }
+}
+
+impl Drop for RequireToolGuard {
+    fn drop(&mut self) {
+        REQUIRE_TOOL.with(|flag| flag.set(self.prev));
+    }
+}
+
+fn require_tool() -> bool {
+    REQUIRE_TOOL.with(std::cell::Cell::get)
 }
 
 fn read_tool_reply(
@@ -753,7 +788,13 @@ fn compact_old_tool_results(body: &mut Value, budget: u64) -> bool {
     // A result already at the floor cannot get shorter. Skip it and cut the
     // next oldest, instead of stopping the whole pass on that one.
     let mut stuck = Vec::new();
-    for _ in 0..64 {
+    let max_iters = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+        .saturating_mul(2)
+        .max(64);
+    for _ in 0..max_iters {
         if body_tokens(body) <= budget {
             return changed;
         }
@@ -870,10 +911,14 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
             reasoning.push_str(super::local_repeat::keep_prefix(&mut reason_guard, t));
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
+            const MAX_TOOL_CALL_INDEX: usize = 256;
             let at = c["index"]
                 .as_u64()
                 .and_then(|i| usize::try_from(i).ok())
                 .unwrap_or(calls.len());
+            if at >= MAX_TOOL_CALL_INDEX {
+                continue;
+            }
             if calls.len() <= at {
                 calls.resize_with(at + 1, CallParts::default);
             }
@@ -912,6 +957,9 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
         })
         .collect();
     if content.is_empty() && reasoning.is_empty() && calls.is_empty() {
+        if let Some(why) = super::local_sidecar::cut_reason() {
+            return Err(why.to_string());
+        }
         return Err("local model stream ended with no content".into());
     }
     let mut message = json!({ "role": "assistant", "content": content });
@@ -949,12 +997,14 @@ fn chat_body(
 }
 
 fn loopback_base(base: &str) -> bool {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    super::local_sidecar::is_loopback_host(host)
+    let trimmed = base.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    grokhub_core::http::dialed_host(trimmed)
+        .as_deref()
+        .is_some_and(super::local_sidecar::is_loopback_host)
 }
 
 fn content_from_completion(v: &Value) -> Option<String> {
@@ -983,6 +1033,9 @@ fn parse_json_object(text: &str) -> Option<Value> {
     }
     let start = t.find('{')?;
     let end = t.rfind('}')?;
+    if start > end {
+        return None;
+    }
     serde_json::from_str(&t[start..=end]).ok()
 }
 
@@ -1007,6 +1060,9 @@ fn read_sse(
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             continue;
         };
+        if let Some(e) = v.get("error") {
+            return Err(format!("local model error: {e}"));
+        }
         if v.get("timings").is_some() {
             timings = Some(v.clone());
         }
@@ -1035,6 +1091,9 @@ fn read_sse(
         note_chat_timings(&v);
     }
     if full.is_empty() {
+        if let Some(why) = super::local_sidecar::cut_reason() {
+            return Err(why.to_string());
+        }
         return Err("local model stream ended with no content".into());
     }
     Ok(full)
@@ -1298,6 +1357,35 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_retry_requires_a_tool_call_and_the_next_step_chooses() {
+        let (base, server) = capture_server(2);
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: Vec::new(),
+            conversation_id: "c".into(),
+            tools: vec![json!({
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a file.",
+                "parameters": {"type": "object"}
+            })],
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        {
+            let _force = RequireToolGuard::set();
+            let _ = rt.chat_tools(&req, &CancelToken::new());
+        }
+        let _ = rt.chat_tools(&req, &CancelToken::new());
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies[0]["tool_choice"], json!("required"));
+        assert_eq!(bodies[1].get("tool_choice"), None);
+    }
+
+    #[test]
     fn a_local_tool_call_sends_the_argument_schema_and_not_a_json_reply() {
         let (base, server) = capture_server(1);
         let rt = HttpLocalRuntime::new(&base, "t");
@@ -1389,13 +1477,17 @@ mod tests {
     fn busy_slots_in_one_pool_split_its_context_and_separate_slots_keep_theirs() {
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rt = HttpLocalRuntime::new("http://127.0.0.1:9", "t").with_slots(4, true, n.clone());
-        assert_eq!(rt.share_of(32_768), 32_768, "nothing running yet");
-        n.store(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 32_768);
-        n.store(2, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 16_384);
+        assert_eq!(rt.share_of(16_384), 16_384, "nothing running yet");
+        n.store(3, std::sync::atomic::Ordering::SeqCst);
+        // Interactive chat (slot 0) keeps the full unified context even with 3 background calls.
+        assert_eq!(rt.share_of(16_384), 16_384);
+        assert_eq!(rt.background_share_of(32_768), 10_922);
         n.store(9, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(rt.share_of(32_768), 8_192, "at most one request per slot");
+        assert_eq!(
+            rt.background_share_of(32_768),
+            8_192,
+            "at most one request per slot"
+        );
         let own = HttpLocalRuntime::new("http://127.0.0.1:9", "t").with_slots(4, false, n.clone());
         assert_eq!(own.share_of(8_192), 8_192);
         let plain = HttpLocalRuntime::new("http://127.0.0.1:9", "t");
@@ -1925,5 +2017,94 @@ mod tests {
             .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
             .count();
         assert_eq!(posts, 2);
+    }
+
+    #[test]
+    fn parse_json_object_handles_reversed_braces() {
+        assert!(parse_json_object("} {").is_none());
+        assert!(parse_json_object("}} trailing {").is_none());
+        assert_eq!(
+            parse_json_object("prefix {\"ok\": true} suffix"),
+            Some(json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn loopback_base_accepts_ipv6_and_rejects_userinfo_bypass() {
+        assert!(loopback_base("http://127.0.0.1:8080"));
+        assert!(loopback_base("http://localhost:8080"));
+        assert!(loopback_base("http://[::1]:8080"));
+        assert!(loopback_base("HTTP://LOCALHOST:8080"));
+        assert!(!loopback_base("http://localhost:80@evil.com"));
+        assert!(!loopback_base("http://127.0.0.1@evil.com:8080"));
+        assert!(!loopback_base("ftp://127.0.0.1:8080"));
+        assert!(!loopback_base("http://192.168.1.10:8080"));
+    }
+
+    #[test]
+    fn assemble_sse_ignores_huge_tool_index_and_surfaces_game_cut_on_empty_eof() {
+        let huge = sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"x","function":{"name":"bad","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+        ]);
+        let reply = assemble_sse(huge, &|| false).unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "ok");
+        assert!(reply["choices"][0]["message"].get("tool_calls").is_none());
+
+        super::super::local_sidecar::set_cut_for_test(true);
+        let empty = sse(&["[DONE]"]);
+        let err = assemble_sse(empty, &|| false).unwrap_err();
+        super::super::local_sidecar::set_cut_for_test(false);
+        assert_eq!(err, "the on-device model stopped because a game started");
+    }
+
+    #[test]
+    fn read_sse_surfaces_error_chunk_from_local_server() {
+        let (base, server) = {
+            use std::io::{BufRead, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let sse_body = "data: {\"error\":{\"message\":\"context full\"}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            });
+            (base, handle)
+        };
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let err = rt
+            .chat_stream(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.contains("local model error:") && err.contains("context full"),
+            "{err}"
+        );
     }
 }

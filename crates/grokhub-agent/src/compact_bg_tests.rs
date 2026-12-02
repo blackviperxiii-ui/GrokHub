@@ -178,8 +178,24 @@ fn a_history_that_changed_other_than_by_growing_is_not_swapped() {
     start_for(key, &client, &rewound);
     let (rebuilt, _) = take(key, &rewound).expect("the replacement job");
     assert!(body(&rebuilt[0]).contains("BG_SUMMARY"));
-    // The first and the replacement ran; the dropped one may still be going.
-    assert!(client.summaries.load(Ordering::SeqCst) >= 2);
+    assert!(client.summaries.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn stale_take_cancels_in_flight_worker_without_blocking() {
+    let key = "bg-stale-cancel";
+    forget(key);
+    let (tx, rx) = mpsc::channel();
+    let client = Arc::new(Router::new(Vec::new()));
+    *client.gate.lock().unwrap() = Some(rx);
+    let history = vec![text("user", "a"), call("c1"), out("c1")];
+    start_for(key, &client, &history);
+    let rewound = vec![text("user", "a"), text("user", "rewound")];
+    let started = std::time::Instant::now();
+    assert!(take(key, &rewound).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(!has(key));
+    let _ = tx.send(());
 }
 
 #[test]

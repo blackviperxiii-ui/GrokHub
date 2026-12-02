@@ -46,6 +46,33 @@ pub fn cabin_rules_for(learned: &str, desktop: bool) -> String {
     format!("{base}\n{DESKTOP_CABIN_LINE}")
 }
 
+/// Concise, deduplicated standing rules for Code sessions (omits chat-only friend banter,
+/// no-code/no-diffs rules, and game-goal lines while keeping KB-04 and sandbox safety intact).
+pub static CABIN_CODE_RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
+    let rules: &'static str = Box::leak(
+        format!(
+            "You are the coding agent on {HOST_PLACE} through {{product}}. {HOST_SHELL_LINE} \
+             Act with your tools instead of saying you lack access. \
+             Do the work you were given end to end: edit the files, run the build and the tests with run_terminal_command, and report what you saw. \
+             Never ask permission for a step the task names, and never describe what you would do if you ran something: run it. \
+             If a tool or an action is refused, say which one in a line, then continue with another way. \
+             If a tool is not in this turn's list, name it in one line and continue with the rest. \
+             Never bypass the sandbox, access denied, or an admin prompt, and keep helper files out of AppData. \
+             Cite only paths, symbols, counts, and test outputs you directly observed; try an alternate path before reporting a block."
+        )
+        .into_boxed_str(),
+    );
+    crate::brand::filled(rules)
+});
+
+/// Standing rules for Code sessions (`code_guard` active), optionally appending desktop control rules.
+pub fn cabin_code_rules(desktop: bool) -> String {
+    if !desktop {
+        return (*CABIN_CODE_RULES).to_string();
+    }
+    format!("{}\n{DESKTOP_CABIN_LINE}", *CABIN_CODE_RULES)
+}
+
 /// Where the cabin runs, named for the OS it was built for, so the model never
 /// guesses Linux on a Windows PC. Fixed at build time: the cached prompt prefix
 /// stays byte-stable on each machine.
@@ -243,5 +270,39 @@ mod tests {
         ));
         // Openness never names sex chat: that stays behind the adults-only switch.
         assert!(!(*CABIN_DESKTOP_RULES).to_ascii_lowercase().contains("sex"));
+    }
+
+    #[test]
+    fn code_rules_tell_the_agent_to_do_the_work_and_keep_the_safety_line() {
+        let code = cabin_code_rules(false);
+        for kept in [
+            "Do the work you were given end to end: edit the files, run the build and the tests with run_terminal_command, and report what you saw.",
+            "Never ask permission for a step the task names, and never describe what you would do if you ran something: run it.",
+            "If a tool or an action is refused, say which one in a line, then continue with another way.",
+            "If a tool is not in this turn's list, name it in one line and continue with the rest.",
+            "Never bypass the sandbox, access denied, or an admin prompt, and keep helper files out of AppData.",
+        ] {
+            assert!(code.contains(kept), "missing {kept:?} in: {code}");
+        }
+        for dropped in [
+            "Ask only before",
+            "ask in one line first",
+            "Never claim approval",
+            "needs their OK",
+        ] {
+            assert!(!code.contains(dropped), "{dropped:?} still in: {code}");
+        }
+    }
+
+    #[test]
+    fn code_rules_omit_chat_only_bans_and_stay_kb04_clean() {
+        let code = cabin_code_rules(false);
+        assert!(!code.contains("Do not paste code, diffs, or logs"));
+        assert!(!code.contains("GAME_GOAL:"));
+        assert!(!code.contains("just chatting or hanging out"));
+        assert!(code.len() < (*CABIN_DESKTOP_RULES).len());
+        for word in ["WORK_PIN", "WORK_UPDATE", "workboard", "work_"] {
+            assert!(!code.contains(word), "{word} in code rules: {code}");
+        }
     }
 }

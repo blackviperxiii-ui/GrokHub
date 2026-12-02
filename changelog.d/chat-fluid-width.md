@@ -1,0 +1,1 @@
+- Chat, Hangout and Code: the conversation now fills its column on wide and ultrawide windows instead of sitting in a centered 96ch lane. A message widens from 60ch to 90ch with the window, and the layout sweep checks it up to 7680x4320.

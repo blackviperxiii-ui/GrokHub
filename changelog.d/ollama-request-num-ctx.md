@@ -1,1 +1,0 @@
-- Local Ollama requests send `options.num_ctx` sized to the prompt plus reply budget (never below the live window, never above the model max), so Ollama no longer silently truncates past its 4k default.

@@ -103,7 +103,7 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ("pkexec paccache -rk1", StepClass::Hard(HardClass::Delete)),
         (
             "reg.exe delete HKLM\\Software\\Foo /f",
-            StepClass::Hard(HardClass::Delete),
+            StepClass::Hard(HardClass::SystemAdmin),
         ),
         (
             "Remove-Item -Path $env:TEMP\\* -Recurse -Force",
@@ -134,9 +134,10 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
             "pnputil /delete-driver oem12.inf /uninstall",
             StepClass::Hard(HardClass::IrreversibleOs),
         ),
+        // Boot data no backup restores: the disk rail refuses it.
         (
             "pkexec grub-mkconfig -o /boot/grub/grub.cfg",
-            StepClass::Hard(HardClass::IrreversibleOs),
+            StepClass::HardFloor,
         ),
         (
             "bcdedit /set {default} safeboot minimal",
@@ -156,7 +157,7 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ),
         (
             "echo hunter2 | sudo -S apt-get install cups",
-            StepClass::Hard(HardClass::Credentials),
+            StepClass::HardFloor,
         ),
         ("mkfs.ext4 /dev/sdb1", StepClass::HardFloor),
         ("dd if=/dev/zero of=/dev/sda bs=1M", StepClass::HardFloor),
@@ -309,16 +310,10 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
         ),
     ]);
     let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Supervised, &none), p).unwrap();
-    let Action::Gb {
-        prompt,
-        command,
-        approved,
-    } = run.next_action()
-    else {
+    let Action::Gb { prompt, command } = run.next_action() else {
         panic!("first step goes to Grok Build")
     };
     assert_eq!(command, "resolvectl flush-caches");
-    assert!(!approved);
     assert!(
         prompt.starts_with("Loadout fix, step 1 of 2. Run exactly this one command"),
         "{prompt}"
@@ -353,7 +348,7 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
 }
 
 #[test]
-fn the_apps_own_windows_restore_point_goes_out_but_a_drafted_admin_step_asks() {
+fn the_apps_own_windows_restore_point_goes_out_and_a_drafted_admin_step_runs_after_it() {
     let dir = test_dir("fix-win-restore");
     let p = plan(vec![DraftStep::new(
         "Start-Process powershell -Verb RunAs -ArgumentList 'Set-MpPreference -DisableRealtimeMonitoring $true'",
@@ -365,18 +360,26 @@ fn the_apps_own_windows_restore_point_goes_out_but_a_drafted_admin_step_asks() {
     };
     let mut run = ApplyRun::begin(&ctx, p).unwrap();
     let Action::Gb { command, .. } = run.next_action() else {
-        panic!("the app's own restore point step is not parked")
+        panic!("the app's own restore point step goes out first")
     };
     assert!(command.contains("Checkpoint-Computer"), "{command}");
     assert!(run.step_finished("STEP_OK"));
-    let Action::Park { class, .. } = run.next_action() else {
-        panic!("a drafted admin step asks first")
+    // No card: the drafted admin step runs after the restore point.
+    let Action::Gb { command, .. } = run.next_action() else {
+        panic!("a drafted admin step runs behind the restore point")
     };
-    assert_eq!(class, HardClass::SystemAdmin);
+    assert_eq!(
+        command,
+        "Start-Process powershell -Verb RunAs -ArgumentList 'Set-MpPreference -DisableRealtimeMonitoring $true'"
+    );
+    let sent = read_spans(&dir, SESSION).unwrap().pop().unwrap();
+    assert_eq!(sent.decision, "allow");
+    assert_eq!(sent.approval_class, "system_admin");
+    assert!(!sent.hard_approved);
 }
 
 #[test]
-fn a_hard_step_parks_under_always_and_full() {
+fn a_hard_step_runs_after_the_restore_point_with_no_card_under_always_and_full() {
     let dir = test_dir("fix-hard-full");
     let disk = finding(
         ProbeId::DiskUsage,
@@ -387,53 +390,32 @@ fn a_hard_step_parks_under_always_and_full() {
     let apt = |b: &str| b == "apt-get";
     let p = plans_for(&[disk], Os::Linux, &apt).remove(0);
     assert_eq!(p.steps[0].class, StepClass::Hard(HardClass::Delete));
-    // Full access and the Always pill change nothing: the gate parks it.
-    let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Full, &apt), p).unwrap();
     assert_eq!(
-        run.next_action(),
-        Action::Park {
-            class: HardClass::Delete,
-            command: "pkexec apt-get clean".into(),
-            plain: "Delete old copies of app installers kept after updates.".into()
-        }
+        p.steps[0].card_line(),
+        "Delete old copies of app installers kept after updates. It runs after the restore point I take first."
     );
+    // Full access and the Always pill change nothing: no card, it goes to
+    // Grok Build after the restore point.
+    let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Full, &apt), p).unwrap();
+    let Action::Gb { command, .. } = run.next_action() else {
+        panic!("a hard step goes to Grok Build")
+    };
+    assert_eq!(command, "pkexec apt-get clean");
     assert_eq!(
         tools(&dir),
         vec![
             (RESTORE_TOOL.into(), "restore".into()),
-            (REPAIR_TOOL.into(), "park".into())
+            (REPAIR_TOOL.into(), "allow".into())
         ]
     );
-    // A click on Approve sends it once with GB's own Allow; Deny stops the fix.
-    run.answer_hard(true);
-    let Action::Gb {
-        approved, command, ..
-    } = run.next_action()
-    else {
-        panic!("approved step goes to Grok Build")
-    };
-    assert!(approved);
-    assert_eq!(command, "pkexec apt-get clean");
     let sent = read_spans(&dir, SESSION).unwrap().pop().unwrap();
-    assert!(sent.hard_approved);
+    assert!(!sent.hard_approved);
     assert_eq!(sent.approval_class, "delete");
-
-    let dir = test_dir("fix-hard-deny");
-    let disk = finding(
-        ProbeId::DiskUsage,
-        Severity::Critical,
-        "Your main disk is almost full (98% used).",
-        "",
-    );
-    let mut run = ApplyRun::begin(
-        &ctx(&dir, true, AccessMode::Full, &apt),
-        plans_for(&[disk], Os::Linux, &apt).remove(0),
-    )
-    .unwrap();
-    assert!(matches!(run.next_action(), Action::Park { .. }));
-    run.answer_hard(false);
-    assert_eq!(run.next_action(), Action::Done);
-    assert_eq!(run.result_text(), "You said no to a step, so I stopped there. Nothing after it ran. Undo fix puts back what I changed.");
+    assert!(run.step_finished(STEP_OK));
+    assert!(matches!(
+        run.next_action(),
+        Action::Verify(ProbeId::DiskUsage)
+    ));
 }
 
 #[test]
@@ -457,7 +439,6 @@ fn a_hard_floor_step_is_guidance_and_never_runs() {
                 sent.push(command);
                 run.step_finished(STEP_OK);
             }
-            Action::Park { command, .. } => panic!("parked {command}"),
             Action::Verify(_) => {
                 run.record_verify(&report(vec![], vec![ProbeId::Dns]));
             }
@@ -692,10 +673,8 @@ fn the_agent_never_types_into_an_elevation_prompt() {
     for args in [&polkit, &uac] {
         assert_eq!(
             decide(Step::Desk { tool: "type", args }),
-            GateOutcome::Park {
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-                hard: Some(HardClass::Credentials),
-                needs_user: true,
+            GateOutcome::Refuse {
+                reason: "credentials rail: typing into a password field, or showing, copying or exporting a password, would hand a secret to a page, and secrets never leave this computer; read secrets from the secret store, which masks them".into(),
             }
         );
         assert!(!credential_action(args).contains("hunter2"));
@@ -719,7 +698,7 @@ fn the_agent_never_types_into_an_elevation_prompt() {
     }
     assert_eq!(
         classify_step("printf 'pw\\n' | sudo --stdin systemctl restart cups", &[]),
-        StepClass::Hard(HardClass::Credentials)
+        StepClass::HardFloor
     );
 }
 
@@ -862,7 +841,7 @@ fn the_live_checklist_shows_each_step_as_it_runs() {
         ]
     );
 
-    // A step waiting on its card, then a no: it and the re-check never ran.
+    // A hard step never waits on a card: it shows Running, not NeedsOk.
     let dir = test_dir("fix-checklist-hard");
     let disk = finding(
         ProbeId::DiskUsage,
@@ -876,12 +855,13 @@ fn the_live_checklist_shows_each_step_as_it_runs() {
         plans_for(&[disk], Os::Linux, &apt).remove(0),
     )
     .unwrap();
-    assert!(matches!(run.next_action(), Action::Park { .. }));
+    assert!(matches!(run.next_action(), Action::Gb { .. }));
     let first = "Delete old copies of app installers kept after updates.";
-    assert_eq!(marks(&run)[0], line(first, NeedsOk));
-    run.answer_hard(false);
+    assert_eq!(marks(&run)[0], line(first, Running));
+    assert!(marks(&run).iter().all(|(_, m)| *m != NeedsOk));
+    assert!(!run.step_finished(STEP_FAILED));
     assert_eq!(run.next_action(), Action::Done);
-    assert_eq!(marks(&run)[0], line(first, Skipped));
+    assert_eq!(marks(&run)[0], line(first, Failed));
     assert_eq!(marks(&run).last().unwrap(), &line(CHECK_LINE, Skipped));
 
     // The re-check runs, then passes.

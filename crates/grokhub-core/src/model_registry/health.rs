@@ -193,10 +193,16 @@ pub fn observe(rec: &mut ModelRecord, listed: bool, obs: &Observation) -> bool {
                 rec.served_as = Some(served.to_string());
                 rec.state = ModelState::Redirected;
                 rec.reason = format!("It answered as {served}.");
-            } else if !listed && matches!(rec.state, ModelState::NotInPlan | ModelState::Ghost) {
-                // It answered as itself: routable. Redirected with no successor dropped a working model.
+            } else if rec.state == ModelState::Ghost
+                || (!listed && rec.state == ModelState::NotInPlan)
+            {
+                // It answered as itself: routable.
                 rec.state = ModelState::Live;
-                rec.reason = "It isn't listed, but it answers as itself.".into();
+                rec.reason = if listed {
+                    "It answered as itself.".into()
+                } else {
+                    "It isn't listed, but it answers as itself.".into()
+                };
                 rec.not_found.clear();
             }
             // 0 is "no sample" (a batched call's wall time is queueing).
@@ -990,5 +996,17 @@ mod tests {
                 crate::model_registry::record::Breaker::default()
             )
         );
+    }
+
+    #[test]
+    fn listed_ghost_model_recovers_on_successful_call() {
+        let mut r = rec();
+        observe(&mut r, true, &obs(CallStatus::NotFound, 1));
+        observe(&mut r, true, &obs(CallStatus::NotFound, 2));
+        assert_eq!(r.state, ModelState::Ghost);
+        assert_eq!(r.not_found.len(), 2);
+        observe(&mut r, true, &obs(CallStatus::Ok, 3));
+        assert_eq!(r.state, ModelState::Live);
+        assert!(r.not_found.is_empty());
     }
 }

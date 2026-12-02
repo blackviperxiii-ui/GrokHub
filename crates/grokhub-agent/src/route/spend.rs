@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use grokhub_core::model_registry::cost_class::{CostClass, DEFAULT_CEILING_USD_PER_M};
+use grokhub_core::model_registry::cost_class::CostClass;
 
 use crate::harness::{consent_path, ConsentLedger, Origin};
 
@@ -26,23 +26,9 @@ pub const TIME_BOX_RISK_MS: u64 = 5 * 60 * 1000;
 /// The prefix of a premium grant's ledger key.
 pub const PREMIUM_PREFIX: &str = "premium:";
 
-/// The cabin's spend settings. Only a Settings click changes them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpendSettings {
-    /// Weekly $ cap for an API key. 0 is no cap.
-    pub weekly_cap_usd: f64,
-    /// A key route over this $/M output price is premium.
-    pub ceiling_usd_per_m: f64,
-}
-
-impl Default for SpendSettings {
-    fn default() -> Self {
-        Self {
-            weekly_cap_usd: 0.0,
-            ceiling_usd_per_m: DEFAULT_CEILING_USD_PER_M,
-        }
-    }
-}
+/// Placeholder spend settings (legacy app-side caps and ceilings were removed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpendSettings {}
 
 static SETTINGS: Mutex<Option<SpendSettings>> = Mutex::new(None);
 
@@ -102,16 +88,14 @@ impl Latency {
     }
 }
 
-/// What one call may spend.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// What one call may route to (latency/background signals and non-money provider grants).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spend {
     pub settings: SpendSettings,
     pub latency: Latency,
     /// A `background:*` class, or work that automation or a proactive card started.
     pub background: bool,
-    /// The week's budget is at 80% or more.
-    pub budget_tight: bool,
-    /// Premium route keys you approved (`premium:grok-heavy`).
+    /// Legacy premium grant keys (premium routes are no longer gated).
     pub grants: Vec<String>,
     /// R3b: providers you added that this call may use: a key in the keyring
     /// and a destination grant covering the call's data. Empty for a call
@@ -119,19 +103,14 @@ pub struct Spend {
     pub providers: Vec<String>,
 }
 
-/// May Auto route to this class on its own? `included` always, `premium`
-/// only under your grant for exactly `key`. A Fast variant goes through
-/// [`fast_verdict`] instead, a provider you added through
-/// [`super::policy::approved`] (key and grant), and the rest never.
-pub fn allowed(class: CostClass, key: &str, spend: &Spend) -> bool {
-    match class {
-        CostClass::Included => true,
-        CostClass::Premium => spend.grants.iter().any(|g| g == key),
-        CostClass::AutonomousPremium
-        | CostClass::ExtraSpend
-        | CostClass::NewProvider
-        | CostClass::Unknown => false,
-    }
+/// Every connected native route (`included`, `premium`, `extra_spend`) is allowed
+/// with no in-app money gate. Fast variants go through [`fast_verdict`], and
+/// providers you added go through [`super::policy::approved`] (key and data grant).
+pub fn allowed(class: CostClass, _key: &str, _spend: &Spend) -> bool {
+    matches!(
+        class,
+        CostClass::Included | CostClass::Premium | CostClass::ExtraSpend
+    )
 }
 
 /// Should this call take the Fast variant? `Ok(rule)` names the latency
@@ -143,7 +122,6 @@ pub fn fast_verdict(spend: &Spend) -> Result<&'static str, &'static str> {
     let Some(rule) = spend.latency.rule() else {
         return Err("fast:not_waiting");
     };
-    let _ = spend.budget_tight;
     Ok(rule)
 }
 
@@ -198,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_only_when_you_wait_and_there_is_room_in_the_budget() {
+    fn fast_only_when_you_wait_and_never_gated_by_budget() {
         assert_eq!(fast_verdict(&waiting()), Ok("fast:waiting"));
         assert_eq!(fast_verdict(&Spend::default()), Err("fast:not_waiting"));
         assert_eq!(
@@ -207,13 +185,6 @@ mod tests {
                 ..waiting()
             }),
             Err("fast:background")
-        );
-        assert_eq!(
-            fast_verdict(&Spend {
-                budget_tight: true,
-                ..waiting()
-            }),
-            Ok("fast:waiting")
         );
         let chain = Spend {
             latency: Latency {
@@ -275,25 +246,26 @@ mod tests {
     }
 
     #[test]
-    fn premium_needs_a_grant_for_exactly_its_key_and_extra_spend_never_goes() {
-        let mut s = Spend::default();
+    fn premium_and_extra_spend_routes_are_allowed_without_grants() {
+        let s = Spend::default();
         assert!(allowed(CostClass::Included, "", &s));
-        assert!(!allowed(CostClass::Premium, "premium:grok-heavy", &s));
-        s.grants = vec!["premium:grok-heavy".into()];
         assert!(allowed(CostClass::Premium, "premium:grok-heavy", &s));
-        assert!(!allowed(
+        assert!(allowed(
             CostClass::Premium,
             "premium:grok-heavy+priority",
             &s
         ));
+        assert!(allowed(CostClass::ExtraSpend, "extra_spend", &s));
         for c in [
-            CostClass::ExtraSpend,
             CostClass::NewProvider,
             CostClass::Unknown,
             CostClass::AutonomousPremium,
         ] {
-            s.grants = vec![c.as_str().into(), "premium:grok-heavy".into()];
-            assert!(!allowed(c, c.as_str(), &s), "{c:?}");
+            let with_grant = Spend {
+                grants: vec![c.as_str().into(), "premium:grok-heavy".into()],
+                ..Spend::default()
+            };
+            assert!(!allowed(c, c.as_str(), &with_grant), "{c:?}");
         }
     }
 }

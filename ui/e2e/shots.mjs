@@ -7,6 +7,7 @@
 //
 //   npm run shots --prefix ui
 //   SHOTS_OUT=ui/e2e/shots npm run shots --prefix ui
+//   SHOTS_PART=2/3 npm run shots --prefix ui   # one of three parts (CI)
 //
 // It also sweeps every page in the views bar (and every Settings section) for
 // gray or white outlines (e2e/outlines.mjs), writes them to outlines.json and
@@ -90,6 +91,54 @@ const SETTINGS_SECTIONS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * The run's units of work with their rough cost in seconds on a 4-core CI
+ * runner (measured 2026-11-30). SHOTS_PART=k/n runs part k of n: longest
+ * unit first onto the lightest part, so every unit lands in exactly one
+ * part and the parts take about the same time. The costs only balance the
+ * parts; a new unit without a measured cost still runs.
+ */
+const UNITS = [
+  ...THEMES.flatMap((t) => VIEWPORTS.map((vp) => ({ key: `${t.label}/${vp.name}`, cost: 27 }))),
+  { key: "fit", cost: 12 },
+  ...FLUID_KEY_VIEWPORTS.map((vp) => ({ key: `fluid/${vp.name}`, cost: 5 * vp.dpr })),
+  { key: "layout", cost: 150 },
+  { key: "board", cost: 13 },
+];
+
+function assignParts(units, parts) {
+  if (new Set(units.map((u) => u.key)).size !== units.length) throw new Error("shots units need unique keys");
+  const load = new Array(parts).fill(0);
+  const owner = new Map();
+  const order = [...units].sort((a, b) => b.cost - a.cost || a.key.localeCompare(b.key));
+  for (const unit of order) {
+    const part = load.indexOf(Math.min(...load));
+    load[part] += unit.cost;
+    owner.set(unit.key, part + 1);
+  }
+  return owner;
+}
+
+function parsePart(spec) {
+  const m = /^(\d+)\/(\d+)$/.exec(spec);
+  const [part, parts] = m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  if (part < 1 || part > parts) throw new Error(`SHOTS_PART must look like 2/3, got "${spec}"`);
+  return [part, parts];
+}
+
+const [PART, PARTS] = parsePart(process.env.SHOTS_PART || "1/1");
+const OWNER = assignParts(UNITS, PARTS);
+const MINE = UNITS.map((u) => u.key).filter((key) => OWNER.get(key) === PART);
+/** The units this part ran; checked against MINE at the end. */
+const ran = new Set();
+/** True when this part runs `key`, and records that it did. */
+function take(key) {
+  if (!OWNER.has(key)) throw new Error(`shots unit "${key}" is missing from UNITS`);
+  if (OWNER.get(key) !== PART) return false;
+  ran.add(key);
+  return true;
+}
 
 /** True once Vite answers on ORIGIN (stdout alone is buffered / flaky in CI). */
 async function viteAnswers() {
@@ -179,6 +228,7 @@ async function shoot(page, path) {
 
 async function run() {
   mkdirSync(OUT, { recursive: true });
+  if (PARTS > 1) console.log(`part ${PART}/${PARTS}: ${MINE.join(", ")}`);
   const vite = startVite();
   const errors = [];
   try {
@@ -213,6 +263,7 @@ async function run() {
     try {
       for (const theme of THEMES) {
         for (const vp of VIEWPORTS) {
+          if (!take(`${theme.label}/${vp.name}`)) continue;
           const context = await browser.newContext({
             viewport: { width: vp.width, height: vp.height },
             deviceScaleFactor: 1,
@@ -292,7 +343,7 @@ async function run() {
       const long = initScript("ops-dark")
         .replace('"name":"Default"', '"name":"Patient senior engineer who reviews every change"')
         .replace('"sentCalls":0', '"sentCalls":128');
-      for (const width of [601, 700, 800, 900, 1100]) {
+      for (const width of take("fit") ? [601, 700, 800, 900, 1100] : []) {
         const context = await browser.newContext({ viewport: { width, height: 700 }, deviceScaleFactor: 1 });
         const page = await context.newPage();
         page.on("pageerror", (err) => errors.push(`fit/${width}: ${err.message}`));
@@ -307,6 +358,7 @@ async function run() {
 
       // Key fluid layout matrix (Order 0.064) for Core + Pulse under Ops Dark.
       for (const vp of FLUID_KEY_VIEWPORTS) {
+        if (!take(`fluid/${vp.name}`)) continue;
         const context = await browser.newContext({
           viewport: { width: vp.width, height: vp.height },
           deviceScaleFactor: vp.dpr,
@@ -330,11 +382,15 @@ async function run() {
         await context.close();
       }
 
-      await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
-      errors.push(...(await runWorkflowBoardShots({ origin: ORIGIN, outDir: OUT, browser })));
+      if (take("layout")) await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
+      if (take("board")) errors.push(...(await runWorkflowBoardShots({ origin: ORIGIN, outDir: OUT, browser })));
     } finally {
       await browser.close();
     }
+
+    // A unit this part owns but never reached would vanish from every part.
+    const missed = MINE.filter((key) => !ran.has(key));
+    if (missed.length) errors.push(`part ${PART}/${PARTS} never ran: ${missed.join(", ")}`);
 
     writeFileSync(join(OUT, "manifest.json"), JSON.stringify({ out: OUT, shots: manifest }, null, 2));
     console.log(`wrote ${manifest.length} shots to ${OUT}`);

@@ -1,7 +1,7 @@
 //! Linux Wayland. KDE uses the RemoteDesktop portal and KWin ScreenShot2.
 //! wlroots keeps ydotool, and captures with grim, then the Screenshot portal.
 
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -564,28 +564,14 @@ fn input_ready() -> Result<(), String> {
 }
 
 fn run_bin(bin: &str, args: &[String], ms: u64) -> Result<Output, String> {
-    let program = crate::resolve_bin(bin).unwrap_or_else(|| std::path::PathBuf::from(bin));
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|err| format!("{bin}: {err}"))?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(Duration::from_millis(ms)) {
-        Ok(Ok(out)) => {
-            if out.status.success() || bin == "swaymsg" || bin == "wlr-randr" {
-                Ok(out)
-            } else {
-                Err(stderr_line(bin, &out))
-            }
-        }
-        Ok(Err(err)) => Err(format!("{bin}: {err}")),
-        Err(_) => {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            Err(format!("{bin} timed out. {MISS}"))
-        }
+    let out = crate::run_bin_raw(bin, args, ms).map_err(|err| match err {
+        crate::RunBinErr::Spawn(msg) => msg,
+        crate::RunBinErr::Timeout => format!("{bin} timed out. {MISS}"),
+    })?;
+    if out.status.success() || bin == "swaymsg" || bin == "wlr-randr" {
+        Ok(out)
+    } else {
+        Err(stderr_line(bin, &out))
     }
 }
 

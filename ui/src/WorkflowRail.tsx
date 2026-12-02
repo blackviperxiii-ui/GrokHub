@@ -121,7 +121,7 @@ export function WorkflowRail({
       {blocked && (
         <div className="wf-blocked">
           <span>{blockedSentence(card)}</span>
-          <button type="button" disabled={busy} onClick={() => void retry()}>
+          <button type="button" className="wb-card-primary" disabled={busy} onClick={() => void retry()}>
             Retry
           </button>
         </div>

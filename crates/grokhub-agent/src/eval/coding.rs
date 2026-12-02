@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// One fixed coding task. `bug` is the seeded file. The tests decide pass or fail.
@@ -58,9 +59,12 @@ pub fn grade(ws: &Path, fix: &CodingFixture) -> Result<(), String> {
 }
 
 fn run_oracle(ws: &Path) -> Result<(), String> {
-    let bin = ws.join("eval-test-bin");
-    let _ = std::fs::remove_file(&bin);
-    let _ = std::fs::remove_file(ws.join("eval-test-bin.exe"));
+    // Each build links a new file. On Windows the last build's exe can stay
+    // locked for a moment after it exits (or while antivirus scans it), so
+    // deleting it fails and linking over it fails with LNK1104.
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    let name = format!("eval-test-bin-{}", BUILDS.fetch_add(1, Ordering::Relaxed));
+    let bin = ws.join(&name);
     let compile = logged(
         Command::new("rustc")
             .current_dir(ws)
@@ -80,7 +84,7 @@ fn run_oracle(ws: &Path) -> Result<(), String> {
     let program = if bin.is_file() {
         bin
     } else {
-        let exe = ws.join("eval-test-bin.exe");
+        let exe = ws.join(format!("{name}.exe"));
         if exe.is_file() {
             exe
         } else {
@@ -93,7 +97,10 @@ fn run_oracle(ws: &Path) -> Result<(), String> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
-    )?;
+    );
+    // Best effort: a file Windows still holds stays in the workspace.
+    let _ = std::fs::remove_file(&program);
+    let ran = ran?;
     if ran.status.success() {
         Ok(())
     } else {

@@ -12,10 +12,9 @@ use grokhub_core::local_skills::TaskKind;
 
 use super::local_autoconfig::LaunchArgs;
 use super::local_scale::Mode;
-use super::local_scale::{Source, SpeedQuality};
 use super::local_sidecar;
 use super::local_spec;
-use super::local_swap::{tier_word, AskOutcome, Refused, StandIn};
+use super::local_swap::{AskOutcome, Refused, StandIn};
 
 /// Where the loaded model's layers run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,12 +209,6 @@ fn group(n: u32) -> String {
     out
 }
 
-/// What runs, in the words of the line under a reply, when no ask decides it:
-/// the stand-in's own reason, the one Settings shows too.
-fn running_why(stand_in: Option<StandIn>) -> String {
-    stand_in.map_or_else(|| "your pick".to_string(), StandIn::reason)
-}
-
 /// What an ask came to, given whether what runs is the model its plan aimed
 /// at (`met`). A plan that got its tier but whose launch stepped down, or
 /// landed elsewhere, didn't get it: no room for it.
@@ -226,69 +219,23 @@ pub fn settle(ask: AskOutcome, met: bool) -> AskOutcome {
     }
 }
 
-/// The one line under an on-device reply: which model answered, with its
-/// draft or not, and why. A tier word (Speed, Balance, Performance) shows
-/// only when a chat's ask or setting chose or wanted it. `ask` is what
-/// [`settle`] made of the plan's outcome.
+/// Badge label for the model currently answering on device (Order 0.104 /
+/// Spec v2). No "Answered by" sentence and no routing explanation — just the
+/// display name. `draft`, `stand_in`, and `ask` stay in the signature so
+/// callers and Settings stand-in wording keep compiling; they no longer
+/// shape the badge text.
 pub fn chat_line(
     name: &str,
     draft: bool,
     stand_in: Option<StandIn>,
     ask: Option<AskOutcome>,
 ) -> String {
-    let by = if draft {
-        format!("Answered by {name} with its draft")
-    } else {
-        format!("Answered by {name}")
-    };
-    let base = running_why(stand_in);
-    let Some(ask) = ask else {
-        return format!("{by}, {base}.");
-    };
-    let tier = match ask {
-        AskOutcome::Got(t, _) | AskOutcome::Refused(t, _) => t,
-    };
-    let word = tier_word(tier);
-    match ask {
-        AskOutcome::Got(t, source) => {
-            let because = match (source, t) {
-                (Source::Pin, _) | (Source::Words, SpeedQuality::Balanced) => {
-                    "this chat is set to it"
-                }
-                (Source::Words, SpeedQuality::Speed) => "you asked for a quick answer",
-                (Source::Words, SpeedQuality::Quality) => "you asked it to think harder",
-            };
-            format!("{by}: {word}, because {because}.")
-        }
-        AskOutcome::Refused(_, Refused::NoRoom) => {
-            let none = match tier {
-                SpeedQuality::Speed => "no faster model fits",
-                SpeedQuality::Quality => "no bigger model fits",
-                SpeedQuality::Balanced => "your pick doesn't fit",
-            };
-            format!("{by}, {base}; {none} for {word} right now.")
-        }
-        AskOutcome::Refused(_, Refused::Busy(Source::Pin)) => {
-            format!(
-                "{by}, {base}; another chat was answering, so {word} loads with the next reply."
-            )
-        }
-        AskOutcome::Refused(_, Refused::Busy(Source::Words)) => {
-            format!("{by}, {base}; another chat was answering, so this reply stayed on it.")
-        }
-        AskOutcome::Refused(_, Refused::LowBattery) => {
-            format!("{by}, {base}; the battery is low, so {word} doesn't load a bigger model.")
-        }
-        AskOutcome::Refused(_, Refused::KeptLoaded) => {
-            format!("{by}, {base}; Keep loaded is on, so {word} doesn't swap the model.")
-        }
-        AskOutcome::Refused(_, Refused::Forced) => {
-            format!("{by}, {base}; a model file is set for this app, so {word} doesn't swap it.")
-        }
-    }
+    let _ = (draft, stand_in, ask);
+    name.trim().to_string()
 }
 
-/// Formats the on-device chat line with an optional local routing reason.
+/// Same as [`chat_line`]: Spec v2 dropped the "routed locally because …"
+/// suffix. `reason` is accepted and ignored so call sites stay stable.
 pub fn chat_line_with_reason(
     name: &str,
     draft: bool,
@@ -296,15 +243,13 @@ pub fn chat_line_with_reason(
     ask: Option<AskOutcome>,
     reason: Option<&str>,
 ) -> String {
-    let base = chat_line(name, draft, stand_in, ask);
-    match reason.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(r) => {
-            let trimmed = base.strip_suffix('.').unwrap_or(&base);
-            format!("{trimmed} — routed locally because {r}.")
-        }
-        None => base,
-    }
+    let _ = reason;
+    chat_line(name, draft, stand_in, ask)
 }
+
+/// Title for the under-bar marker on the model badge (heavy skill below 30B).
+pub const HEAVY_UNDER_BAR_TITLE: &str =
+    "Under the 30B bar for heavy skills. Results may be weaker.";
 
 /// Derives a plain-English local routing reason from the router's rule ids and
 /// any upstream server handoff rule.
@@ -377,10 +322,17 @@ pub fn loading_note(reason: Option<&str>) -> String {
 
 /// The line for each chat's last on-device reply, until the chat takes it.
 static LAST_LINE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// The id of the model that answered each chat's last reply, kept beside its
+/// line so the chat can tell a switch from the same model answering again.
+static LAST_MODEL: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// The task kind of each chat's last on-device reply, kept beside its line.
 static LAST_KIND: Mutex<BTreeMap<String, TaskKind>> = Mutex::new(BTreeMap::new());
 /// Why the chat's current step was routed locally, for display on the reply/loading note.
 static ROUTE_REASON: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Heavy-skill under-bar marker for the model badge (Order 0.104 Spec v2).
+static UNDER_BAR: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+/// Non-routing warning under the badge (e.g. picture wasn't read).
+static WARN_LINE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 pub fn note_route_reason(conversation_id: &str, reason: &str) {
     if let Ok(mut map) = ROUTE_REASON.lock() {
@@ -392,16 +344,41 @@ pub fn take_route_reason(conversation_id: &str) -> Option<String> {
     ROUTE_REASON.lock().ok()?.remove(conversation_id)
 }
 
+/// Mark that this chat's on-device reply ran a heavy skill under the 30B bar
+/// (or on a capacity stand-in / non-coding local). The badge shows a marker.
+pub fn note_under_bar(conversation_id: &str, under: bool) {
+    if let Ok(mut map) = UNDER_BAR.lock() {
+        if under {
+            map.insert(conversation_id.to_string(), true);
+        } else {
+            map.remove(conversation_id);
+        }
+    }
+}
+
+pub fn take_under_bar(conversation_id: &str) -> bool {
+    UNDER_BAR
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(conversation_id))
+        .unwrap_or(false)
+}
+
+pub fn take_warning(conversation_id: &str) -> Option<String> {
+    WARN_LINE.lock().ok()?.remove(conversation_id)
+}
+
 /// Keep the line for the reply that just ran on device for `conversation_id`
 /// (a later step of the same turn replaces it). With nothing loaded there
-/// is no line.
+/// is no on-device line; the caller keeps a cloud one with [`note_cloud_reply`].
 pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
-    let reason = take_route_reason(conversation_id);
+    let _reason = take_route_reason(conversation_id);
     let Some(l) = local_sidecar::loaded() else {
         forget_line(conversation_id);
         return;
     };
-    let name = super::local_swap::catalog_for(&l.model).map_or_else(
+    let catalog = super::local_swap::catalog_for(&l.model);
+    let name = catalog.map_or_else(
         || {
             l.model
                 .file_stem()
@@ -410,21 +387,45 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         },
         |m| m.name.to_string(),
     );
+    keep_model(
+        conversation_id,
+        catalog.map_or_else(|| name.clone(), |m| m.id.to_string()),
+    );
     let draft = local_spec::draft_status()
         .is_some_and(|(_, d)| matches!(d, Decision::On | Decision::NeedsTest));
     // What runs decides whether the ask got its tier, not the running
     // model's label: a plan that keeps the model the ask wanted leaves the
     // label of whatever loaded it.
     let ask = ask.map(|(a, target)| settle(a, target == l.model));
+    // Spec v2: badge is the model name only.
     keep_line(
         conversation_id,
-        chat_line_with_reason(&name, draft, l.stand_in, ask, reason.as_deref()),
+        chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
     if let Ok(mut kinds) = LAST_KIND.lock() {
         match super::local_task::current_kind() {
             Some(kind) => kinds.insert(conversation_id.to_string(), kind),
             None => kinds.remove(conversation_id),
         };
+    }
+}
+
+/// Keep the line for the reply a cloud model just gave `conversation_id`
+/// (a later step of the same turn replaces it). The text is the model's
+/// display name from the built-in profiles, or its id when none is known.
+pub fn note_cloud_reply(conversation_id: &str, model_id: &str) {
+    let name = grokhub_core::model_registry::builtin::get(model_id)
+        .and_then(|p| p.name)
+        .unwrap_or_else(|| model_id.to_string());
+    keep_line(conversation_id, name);
+    keep_model(conversation_id, model_id.to_string());
+}
+
+/// Keep the id of the model that answered `conversation_id`'s turn, until
+/// [`take_model`] takes it.
+pub fn keep_model(conversation_id: &str, model_id: String) {
+    if let Ok(mut models) = LAST_MODEL.lock() {
+        models.insert(conversation_id.to_string(), model_id);
     }
 }
 
@@ -440,20 +441,22 @@ pub fn keep_line(conversation_id: &str, line: String) {
 pub const BLIND_LINE: &str =
     "The picture wasn't read: the model that answered on this computer can't see pictures.";
 
-/// `line` with [`BLIND_LINE`] after it.
+/// `line` with [`BLIND_LINE`] after it (legacy helper for tests that still
+/// assert the combined string shape).
 pub fn blind_line(line: &str) -> String {
     format!("{line} {BLIND_LINE}")
 }
 
-/// Add [`BLIND_LINE`] to `conversation_id`'s kept line, or keep it alone
-/// when the reply named no model: the device answered without the picture
-/// either way.
+/// Record [`BLIND_LINE`] as a non-routing warning beside the model badge.
+/// Spec v2: keep picture/other warnings; they are not the badge text.
 pub fn note_blind(conversation_id: &str) {
+    if let Ok(mut warns) = WARN_LINE.lock() {
+        warns.insert(conversation_id.to_string(), BLIND_LINE.to_string());
+    }
+    // If no badge was kept yet, still leave a placeholder so the turn
+    // emits a modelLine carrying the warning alone.
     if let Ok(mut lines) = LAST_LINE.lock() {
-        let line = lines
-            .get(conversation_id)
-            .map_or_else(|| BLIND_LINE.to_string(), |l| blind_line(l));
-        lines.insert(conversation_id.to_string(), line);
+        lines.entry(conversation_id.to_string()).or_default();
     }
 }
 
@@ -465,8 +468,17 @@ pub fn forget_line(conversation_id: &str) {
     if let Ok(mut reasons) = ROUTE_REASON.lock() {
         reasons.remove(conversation_id);
     }
+    if let Ok(mut under) = UNDER_BAR.lock() {
+        under.remove(conversation_id);
+    }
+    if let Ok(mut warns) = WARN_LINE.lock() {
+        warns.remove(conversation_id);
+    }
     if let Ok(mut kinds) = LAST_KIND.lock() {
         kinds.remove(conversation_id);
+    }
+    if let Ok(mut models) = LAST_MODEL.lock() {
+        models.remove(conversation_id);
     }
 }
 
@@ -474,6 +486,11 @@ pub fn forget_line(conversation_id: &str) {
 /// so a later turn that ran elsewhere shows none.
 pub fn take_line(conversation_id: &str) -> Option<String> {
     LAST_LINE.lock().ok()?.remove(conversation_id)
+}
+
+/// The id of the model behind `conversation_id`'s line, once.
+pub fn take_model(conversation_id: &str) -> Option<String> {
+    LAST_MODEL.lock().ok()?.remove(conversation_id)
 }
 
 /// The task kind of `conversation_id`'s last on-device reply, once.
@@ -536,6 +553,7 @@ mod tests {
             super::routing_reason(&[], Some("handoff:limit")),
             "cloud model hit its rate limit"
         );
+        // Spec v2: badge is the model name only — no "Answered by" / routed-because.
         assert_eq!(
             super::chat_line_with_reason(
                 "Gemma 4 E4B",
@@ -544,7 +562,11 @@ mod tests {
                 None,
                 Some("cloud models are benched")
             ),
-            "Answered by Gemma 4 E4B, your pick — routed locally because cloud models are benched."
+            "Gemma 4 E4B"
+        );
+        assert!(
+            !super::chat_line("Gemma 4 E4B", false, None, None).contains("Answered by"),
+            "no Answered by line"
         );
         assert_eq!(
             super::loading_note(Some("already warm on this computer")),
@@ -574,23 +596,23 @@ mod tests {
     #[test]
     fn a_blind_reply_says_the_picture_wasnt_read() {
         assert_eq!(
-            super::blind_line("Answered by Gemma 4 E2B with its draft, your pick."),
-            "Answered by Gemma 4 E2B with its draft, your pick. The picture wasn't read: \
+            super::blind_line("Gemma 4 E2B"),
+            "Gemma 4 E2B The picture wasn't read: \
              the model that answered on this computer can't see pictures."
         );
-        super::keep_line("blind-c", "Answered by Gemma 4 E2B, your pick.".into());
+        // Spec v2: badge stays the model name; warning is separate.
+        super::keep_line("blind-c", "Gemma 4 E2B".into());
         super::note_blind("blind-c");
+        assert_eq!(super::take_line("blind-c").as_deref(), Some("Gemma 4 E2B"));
         assert_eq!(
-            super::take_line("blind-c").as_deref(),
-            Some(
-                "Answered by Gemma 4 E2B, your pick. The picture wasn't read: \
-                 the model that answered on this computer can't see pictures."
-            )
+            super::take_warning("blind-c").as_deref(),
+            Some(super::BLIND_LINE)
         );
-        // No model named under the reply: the line is the blind line alone.
+        // No model named under the reply: empty badge + warning alone.
         super::note_blind("blind-none");
+        assert_eq!(super::take_line("blind-none").as_deref(), Some(""));
         assert_eq!(
-            super::take_line("blind-none").as_deref(),
+            super::take_warning("blind-none").as_deref(),
             Some(super::BLIND_LINE)
         );
     }
@@ -763,17 +785,14 @@ mod tests {
 
     #[test]
     fn the_line_under_a_reply_says_which_model_answered_and_why() {
+        use super::super::local_scale::{Source, SpeedQuality};
         use grokhub_core::local_skills::TaskKind;
         use SpeedQuality::{Balanced, Quality, Speed};
+        // Spec v2: badge shows the routed model name only — no "Answered by".
         let line = |draft, stand_in, ask| chat_line("Gemma 4 E2B", draft, stand_in, ask);
-        assert_eq!(
-            line(true, None, None),
-            "Answered by Gemma 4 E2B with its draft, your pick."
-        );
-        assert_eq!(
-            line(false, None, None),
-            "Answered by Gemma 4 E2B, your pick."
-        );
+        assert_eq!(line(true, None, None), "Gemma 4 E2B");
+        assert_eq!(line(false, None, None), "Gemma 4 E2B");
+        assert!(!line(true, None, None).contains("Answered by"));
         let asked = |t, s| Some(StandIn::Asked(t, s));
         assert_eq!(
             line(
@@ -781,7 +800,7 @@ mod tests {
                 asked(Speed, Source::Words),
                 Some(AskOutcome::Got(Speed, Source::Words))
             ),
-            "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -789,7 +808,7 @@ mod tests {
                 asked(Speed, Source::Pin),
                 Some(AskOutcome::Got(Speed, Source::Pin))
             ),
-            "Answered by Gemma 4 E2B with its draft: Speed, because this chat is set to it."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -797,7 +816,7 @@ mod tests {
                 asked(Quality, Source::Words),
                 Some(AskOutcome::Got(Quality, Source::Words))
             ),
-            "Answered by Gemma 4 E2B with its draft: Performance, because you asked it to think harder."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -805,29 +824,27 @@ mod tests {
                 asked(Quality, Source::Pin),
                 Some(AskOutcome::Got(Quality, Source::Pin))
             ),
-            "Answered by Gemma 4 E2B: Performance, because this chat is set to it."
+            "Gemma 4 E2B"
         );
-        // The model the auto pick already ran for hard work serves the ask.
         assert_eq!(
             line(
                 true,
                 Some(StandIn::Performance),
                 Some(AskOutcome::Got(Quality, Source::Words))
             ),
-            "Answered by Gemma 4 E2B with its draft: Performance, because you asked it to think harder."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(true, None, Some(AskOutcome::Got(Balanced, Source::Pin))),
-            "Answered by Gemma 4 E2B with its draft: Balance, because this chat is set to it."
+            "Gemma 4 E2B"
         );
-        // The launch landed on the pick, or stepped down: the ask didn't get it.
         assert_eq!(
             line(
                 true,
                 None,
                 Some(settle(AskOutcome::Got(Quality, Source::Words), false))
             ),
-            "Answered by Gemma 4 E2B with its draft, your pick; no bigger model fits for Performance right now."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -835,7 +852,7 @@ mod tests {
                 Some(StandIn::Tight),
                 Some(settle(AskOutcome::Got(Quality, Source::Pin), false))
             ),
-            "Answered by Gemma 4 E2B with its draft, a smaller model because less memory is free than your pick needs; no bigger model fits for Performance right now."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -843,7 +860,7 @@ mod tests {
                 None,
                 Some(AskOutcome::Refused(Speed, Refused::NoRoom))
             ),
-            "Answered by Gemma 4 E2B with its draft, your pick; no faster model fits for Speed right now."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -851,7 +868,7 @@ mod tests {
                 Some(StandIn::Tight),
                 Some(settle(AskOutcome::Got(Balanced, Source::Pin), false))
             ),
-            "Answered by Gemma 4 E2B with its draft, a smaller model because less memory is free than your pick needs; your pick doesn't fit for Balance right now."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -859,29 +876,24 @@ mod tests {
                 Some(StandIn::Performance),
                 Some(AskOutcome::Refused(Speed, Refused::Busy(Source::Pin)))
             ),
-            "Answered by Gemma 4 E2B with its draft, a bigger model than your pick for hard tasks while the computer is free; another chat was answering, so Speed loads with the next reply."
+            "Gemma 4 E2B"
         );
-        // Words ask for this reply only: the next one carries no ask.
         assert_eq!(
             line(
                 true,
                 None,
                 Some(AskOutcome::Refused(Speed, Refused::Busy(Source::Words)))
             ),
-            "Answered by Gemma 4 E2B with its draft, your pick; another chat was answering, so this reply stayed on it."
+            "Gemma 4 E2B"
         );
-        // A low battery keeps Performance off even with no smaller model.
         assert_eq!(
             line(
                 true,
                 None,
                 Some(AskOutcome::Refused(Quality, Refused::LowBattery))
             ),
-            "Answered by Gemma 4 E2B with its draft, your pick; the battery is low, so Performance doesn't load a bigger model."
+            "Gemma 4 E2B"
         );
-        // The ask's model was already running under an older label (a
-        // walk down, a low battery since charged, a power-saving stand-in):
-        // what runs is what the ask wanted, so the line says it got it.
         for old in [StandIn::Tight, StandIn::LowBattery, StandIn::Lighter] {
             assert_eq!(
                 line(
@@ -889,7 +901,7 @@ mod tests {
                     Some(old),
                     Some(settle(AskOutcome::Got(Speed, Source::Pin), true))
                 ),
-                "Answered by Gemma 4 E2B with its draft: Speed, because this chat is set to it.",
+                "Gemma 4 E2B",
                 "{old:?}"
             );
         }
@@ -899,7 +911,7 @@ mod tests {
                 Some(StandIn::Lighter),
                 Some(settle(AskOutcome::Got(Speed, Source::Words), true))
             ),
-            "Answered by Gemma 4 E2B with its draft: Speed, because you asked for a quick answer."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -907,7 +919,7 @@ mod tests {
                 None,
                 Some(AskOutcome::Refused(Quality, Refused::KeptLoaded))
             ),
-            "Answered by Gemma 4 E2B, your pick; Keep loaded is on, so Performance doesn't swap the model."
+            "Gemma 4 E2B"
         );
         assert_eq!(
             line(
@@ -915,39 +927,27 @@ mod tests {
                 None,
                 Some(AskOutcome::Refused(Speed, Refused::Forced))
             ),
-            "Answered by Gemma 4 E2B, your pick; a model file is set for this app, so Speed doesn't swap it."
+            "Gemma 4 E2B"
         );
-        // The stand-ins, in short.
+        // Badge text is stable across stand-ins; Settings still owns the reason.
         let why = |s| line(false, Some(s), None);
+        assert_eq!(why(StandIn::LowBattery), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::OutOfMemory), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::Gaming), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::Lighter), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::Performance), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::BestFor(TaskKind::Reason)), "Gemma 4 E2B");
+        assert_eq!(why(StandIn::Asked(Speed, Source::Words)), "Gemma 4 E2B");
+        // Switching A → B updates the badge text.
         assert_eq!(
-            why(StandIn::LowBattery),
-            "Answered by Gemma 4 E2B, a smaller model while the battery is low."
+            chat_line("Qwen3-Coder 14B", false, None, None),
+            "Qwen3-Coder 14B"
         );
         assert_eq!(
-            why(StandIn::OutOfMemory),
-            "Answered by Gemma 4 E2B, a smaller model because your pick ran out of memory."
+            chat_line("Qwen3-Coder 30B", false, None, None),
+            "Qwen3-Coder 30B"
         );
-        assert_eq!(
-            why(StandIn::Gaming),
-            "Answered by Gemma 4 E2B, the lightest model while a game runs."
-        );
-        assert_eq!(
-            why(StandIn::Lighter),
-            "Answered by Gemma 4 E2B, a smaller model for light tasks while the computer saves power."
-        );
-        assert_eq!(
-            why(StandIn::Performance),
-            "Answered by Gemma 4 E2B, a bigger model than your pick for hard tasks while the computer is free."
-        );
-        assert_eq!(
-            why(StandIn::BestFor(TaskKind::Reason)),
-            "Answered by Gemma 4 E2B, a model that's stronger at reasoning and planning than your pick."
-        );
-        assert_eq!(
-            why(StandIn::Asked(Speed, Source::Words)),
-            "Answered by Gemma 4 E2B, a faster model than your pick because a chat asked for Speed."
-        );
-        // One source for each reason: Settings' row says the same thing.
+        // Settings stand-in rows still use StandIn::reason (not the badge).
         for s in [
             StandIn::LowBattery,
             StandIn::OutOfMemory,
@@ -959,15 +959,10 @@ mod tests {
             StandIn::Asked(Quality, Source::Pin),
         ] {
             let row = s.line();
-            let clause = why(s)
-                .strip_prefix("Answered by Gemma 4 E2B, ")
-                .and_then(|c| c.strip_suffix('.'))
-                .map(str::to_string);
+            let clause = s.reason();
             assert!(
-                clause
-                    .as_ref()
-                    .is_some_and(|c| row.starts_with(&format!("Running {c}. "))),
-                "{s:?}: {row} / {clause:?}"
+                row.starts_with(&format!("Running {clause}. ")),
+                "{s:?}: {row} / {clause}"
             );
         }
     }
@@ -976,12 +971,9 @@ mod tests {
     fn a_chats_line_is_taken_once_and_a_failed_step_drops_it() {
         let id = "shell-line-test";
         if let Ok(mut lines) = LAST_LINE.lock() {
-            lines.insert(id.to_string(), "Answered by Gemma 4 E2B, your pick.".into());
+            lines.insert(id.to_string(), "Gemma 4 E2B".into());
         }
-        assert_eq!(
-            take_line(id).as_deref(),
-            Some("Answered by Gemma 4 E2B, your pick.")
-        );
+        assert_eq!(take_line(id).as_deref(), Some("Gemma 4 E2B"));
         assert_eq!(take_line(id), None);
         if let Ok(mut kinds) = LAST_KIND.lock() {
             kinds.insert(id.to_string(), TaskKind::Code);
@@ -997,6 +989,23 @@ mod tests {
         forget_line(id);
         assert_eq!(take_line(id), None);
         assert_eq!(take_kind(id), None);
+    }
+
+    #[test]
+    fn a_cloud_reply_keeps_its_display_name_and_id_and_a_failed_step_drops_both() {
+        let id = "shell-cloud-line-test";
+        note_cloud_reply(id, "grok-4.7");
+        assert_eq!(take_line(id).as_deref(), Some("Grok 4.7"));
+        assert_eq!(take_model(id).as_deref(), Some("grok-4.7"));
+        assert_eq!(take_model(id), None);
+        note_cloud_reply(id, "some-unlisted-model");
+        assert_eq!(take_line(id).as_deref(), Some("some-unlisted-model"));
+        assert_eq!(take_model(id).as_deref(), Some("some-unlisted-model"));
+        keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        keep_model(id, "qwen3-coder-30b-a3b-heretic-q4_k_m".into());
+        forget_line(id);
+        assert_eq!(take_line(id), None);
+        assert_eq!(take_model(id), None);
     }
 
     #[test]

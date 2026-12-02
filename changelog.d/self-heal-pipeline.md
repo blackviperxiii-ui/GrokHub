@@ -1,1 +1,0 @@
-- Self-heal pipeline: every error gets a category and fingerprint, bounded local heal playbooks, and a redacted on-device report store (no chat, prompts, or file contents; nothing sent off-device).

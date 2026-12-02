@@ -177,21 +177,31 @@ fn mcp_desktop_answers_initialize_and_refuses_while_the_switch_is_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 fn tighten_doctor_fixture(dir: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let secrets = dir.join("secrets.json");
-    if secrets.is_file() {
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let secrets = dir.join("secrets.json");
+        if secrets.is_file() {
+            std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
+    #[cfg(windows)]
+    {
+        let secrets = dir.join("secrets.json");
+        if secrets.is_file() {
+            grokhub_core::win_acl::restrict_user_only(&secrets);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = dir;
 }
 
 #[test]
 fn doctor_with_a_saved_key_and_a_live_hub_exits_0() {
     let dir = temp_config("doctor");
     std::fs::write(dir.join("secrets.json"), r#"{"apiKey":"xai-test"}"#).unwrap();
-    #[cfg(unix)]
     tighten_doctor_fixture(&dir);
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

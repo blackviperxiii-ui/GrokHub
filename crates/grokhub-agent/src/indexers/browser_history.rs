@@ -1,22 +1,24 @@
-//! `browser_history:<browser>`: which sites the user visits, by host only.
+//! `browser_history:<browser>`: what one browser's history may teach about
+//! the user. A history grant is for doing tasks, never for profiling: hosts
+//! and counts stay in memory for one tick and only the rollup's topics
+//! ("Often reads PC hardware news") and the browser's name are written.
 //!
 //! The history file is copied to a temp file under the cabin's own folder and
 //! opened read-only; the original is never opened. An SQLite authorizer allows
 //! reads of one table (`moz_places` or `urls`) and denies every other, so
 //! cookies, logins and form data can't be read even by a wrong query. Paths
-//! and query strings never leave this module: a fact is a host and a count.
+//! and query strings never leave this module, and hosts never leave the tick.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use grokhub_core::amr::Sensitivity;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags};
 
 use super::fs::IndexFs;
+use super::index_excluded;
 use super::paths::BrowserKind;
-use super::{date_of, index_excluded, Fact};
 
 /// Most rows read from one profile.
 const ROWS_MAX: u32 = 5000;
@@ -187,36 +189,22 @@ pub fn read_history(
     Ok(out)
 }
 
-/// Facts for the busiest hosts across `reads`, most visited first.
-pub fn history_facts(browser: &str, reads: &[HistoryRead]) -> Vec<Fact> {
-    let mut hosts: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+/// Visits per host across `reads`, busiest first, at most [`HOSTS_MAX`].
+/// Held in memory for the rollup only; never written.
+pub fn fold_hosts(reads: &[HistoryRead]) -> Vec<(String, u64)> {
+    let mut hosts: BTreeMap<&str, u64> = BTreeMap::new();
     for r in reads {
-        for (host, (visits, last)) in &r.hosts {
-            let slot = hosts.entry(host).or_insert((0, 0));
-            slot.0 += visits;
-            slot.1 = slot.1.max(*last);
+        for (host, (visits, _)) in &r.hosts {
+            *hosts.entry(host).or_default() += visits;
         }
     }
-    let mut rows: Vec<(&str, (u64, u64))> = hosts.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+    let mut rows: Vec<(String, u64)> = hosts
+        .into_iter()
+        .map(|(host, visits)| (host.to_string(), visits))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     rows.truncate(HOSTS_MAX);
-    rows.into_iter()
-        .map(|(host, (visits, last))| {
-            let times = if visits == 1 {
-                "once".to_string()
-            } else {
-                format!("{visits} times")
-            };
-            Fact {
-                item: host.to_string(),
-                line: format!(
-                    "Visited {host} {times} in {browser}, last on {}",
-                    date_of(last)
-                ),
-                sensitivity: Sensitivity::Sensitive,
-            }
-        })
-        .collect()
+    rows
 }
 
 #[cfg(test)]
@@ -281,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn facts_fold_profiles_and_sort_by_visits() {
+    fn hosts_fold_profiles_and_sort_by_visits() {
         let a = HistoryRead {
             hosts: BTreeMap::from([("a.test".into(), (3, 10)), ("b.test".into(), (1, 5))]),
             ..HistoryRead::default()
@@ -290,16 +278,9 @@ mod tests {
             hosts: BTreeMap::from([("b.test".into(), (4, 1_791_342_000_000))]),
             ..HistoryRead::default()
         };
-        let facts = history_facts("Firefox", &[a, b]);
-        let lines: Vec<&str> = facts.iter().map(|f| f.line.as_str()).collect();
         assert_eq!(
-            lines,
-            vec![
-                "Visited b.test 5 times in Firefox, last on 2026-10-07",
-                "Visited a.test 3 times in Firefox, last on 1970-01-01"
-            ]
+            fold_hosts(&[a, b]),
+            vec![("b.test".to_string(), 5), ("a.test".to_string(), 3)]
         );
-        assert_eq!(facts[0].item, "b.test");
-        assert_eq!(facts[0].sensitivity, Sensitivity::Sensitive);
     }
 }

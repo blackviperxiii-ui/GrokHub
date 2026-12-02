@@ -557,6 +557,7 @@ const EMPTY_MODEL_LIBRARY = {
   lineup: null,
   everything: null,
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
+  retired: [],
 };
 
 const LIBRARY_GAMES = {
@@ -651,6 +652,7 @@ export function initScript(theme = "ops-dark") {
         assigneeKind: "select",
         providers: ["notion"],
         activities: [],
+        cards: [],
       };
       if (mode !== "after") return off;
       return {
@@ -1022,8 +1024,15 @@ export function initScript(theme = "ops-dark") {
         case "quick_chips":
           return args.surface === "code" ? fix.codeChips : fix.chips;
         case "get_home":
+        case "get_home_layout":
         case "home_view":
           return fix.home;
+        case "get_home_slot": {
+          const found = fix.home.slots.find((s) => s.module === args.module);
+          return found ? found.tile : null;
+        }
+        case "ui_ready":
+          return null;
         case "get_pc_snapshot": {
           const pc = fix.home.slots.find((s) => s.module === "pc_loadout");
           return pc && pc.tile.kind === "view" ? pc.tile.view : null;
@@ -1082,6 +1091,7 @@ export function initScript(theme = "ops-dark") {
           };
         case "board_watch_view":
         case "board_watch_save":
+        case "board_watch_mark":
           return boardWatchFixture();
         case "board_watch_boards":
           return [
@@ -1106,6 +1116,7 @@ export function initScript(theme = "ops-dark") {
         case "get_model_library":
         case "download_models":
         case "remove_library_model":
+        case "remove_retired_model":
           return fix.modelLibrary;
         case "pause_model_downloads":
           return null;
@@ -1202,6 +1213,10 @@ export function initScript(theme = "ops-dark") {
         case "chat_picture":
         case "chat_media":
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        case "mods_icon":
+          return args?.url?.trim()
+            ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            : null;
         case "save_chat_media_to_library":
           return {
             id: "saved-1",

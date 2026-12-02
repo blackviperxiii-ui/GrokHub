@@ -33,7 +33,8 @@ pub const XAI_API_KEY_URL: &str = "https://api.x.ai/v1/api-key";
 /// `grokhub_core::model_registry::quota`). Same guard as the catalog
 /// reads; carries no user data.
 pub fn fetch_xai_api_key(config_dir: &Path, bearer: &str) -> Result<Value, String> {
-    if bearer.trim().is_empty() {
+    let bearer = bearer.trim();
+    if bearer.is_empty() {
         return Err("not signed in".into());
     }
     guard(config_dir, XAI_API_KEY_URL)?;
@@ -76,7 +77,7 @@ fn read_capped(resp: grokhub_core::http::Response) -> Result<String, String> {
 /// The guard in front of every router request. Listings and probes carry no user data.
 fn guard(config_dir: &Path, url: &str) -> Result<(), String> {
     match guard_egress(config_dir, &EgressReq::new(url, &[])) {
-        GateOutcome::Allow => Ok(()),
+        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(()),
         GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } => Err(reason),
     }
 }
@@ -90,9 +91,10 @@ pub struct XaiApiSource {
 impl XaiApiSource {
     fn get(&self, url: &str) -> Result<String, String> {
         guard(&self.config_dir, url)?;
+        let bearer = self.bearer.trim();
         let resp = agent(Duration::from_secs(30))
             .get(url)
-            .header("Authorization", &format!("Bearer {}", self.bearer))
+            .header("Authorization", &format!("Bearer {bearer}"))
             .header("User-Agent", USER_AGENT)
             .any_status()
             .call()
@@ -161,22 +163,61 @@ fn reply_of(v: &Value) -> (String, Vec<(String, String)>) {
     (text, calls)
 }
 
+fn parse_probe_body_result(
+    status: u16,
+    latency_ms: u64,
+    body_res: Result<String, String>,
+) -> Result<ProbeReply, String> {
+    let body = match body_res {
+        Ok(b) => b,
+        Err(err) => {
+            if err.to_ascii_lowercase().contains("timed out") {
+                return Ok(ProbeReply {
+                    timed_out: true,
+                    latency_ms,
+                    ..ProbeReply::default()
+                });
+            }
+            return Err(err);
+        }
+    };
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let u = super::cabin::xai_usage(&v);
+    let (text, tool_calls) = reply_of(&v);
+    Ok(ProbeReply {
+        status,
+        timed_out: false,
+        latency_ms,
+        served_model: v["model"].as_str().map(str::to_string),
+        input_tokens: u.input_tokens,
+        cached_tokens: u.cached_tokens,
+        output_tokens: u.output_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+        cost_ticks: u.cost_in_usd_ticks,
+        text,
+        tool_calls,
+    })
+}
+
 impl ProbeTransport for XaiProbeTransport {
     fn send(&mut self, call: &ProbeCall) -> Result<ProbeReply, String> {
+        let bearer = self.bearer.trim();
+        if bearer.is_empty() {
+            return Err("xAI bearer is empty".into());
+        }
         grokhub_core::offline::check_url(RESPONSES_URL)?;
         let started = Instant::now();
         let resp = agent(Duration::from_secs(call.timeout_secs))
             .post(RESPONSES_URL)
-            .header("Authorization", &format!("Bearer {}", self.bearer))
+            .header("Authorization", &format!("Bearer {bearer}"))
             .header("User-Agent", USER_AGENT)
             .any_status()
             .send_json(call.body.clone());
-        let latency_ms = started.elapsed().as_millis() as u64;
         let resp = match resp {
             Ok(r) if r.status() >= 400 => {
                 return Ok(ProbeReply {
                     status: r.status(),
-                    latency_ms,
+                    latency_ms: started.elapsed().as_millis() as u64,
                     ..ProbeReply::default()
                 })
             }
@@ -185,27 +226,15 @@ impl ProbeTransport for XaiProbeTransport {
                 let timed_out = t.to_string().to_ascii_lowercase().contains("timed out");
                 return Ok(ProbeReply {
                     timed_out,
-                    latency_ms,
+                    latency_ms: started.elapsed().as_millis() as u64,
                     ..ProbeReply::default()
                 });
             }
         };
-        let v: Value = serde_json::from_str(&read_capped(resp)?).map_err(|e| e.to_string())?;
-        let u = super::cabin::xai_usage(&v);
-        let (text, tool_calls) = reply_of(&v);
-        Ok(ProbeReply {
-            status: 200,
-            timed_out: false,
-            latency_ms,
-            served_model: v["model"].as_str().map(str::to_string),
-            input_tokens: u.input_tokens,
-            cached_tokens: u.cached_tokens,
-            output_tokens: u.output_tokens,
-            reasoning_tokens: u.reasoning_tokens,
-            cost_ticks: u.cost_in_usd_ticks,
-            text,
-            tool_calls,
-        })
+        let status = resp.status();
+        let body_res = read_capped(resp);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        parse_probe_body_result(status, latency_ms, body_res)
     }
 }
 
@@ -300,7 +329,7 @@ pub fn rebuild_table(
 ) -> super::table::Rebuilt {
     let _lap = crate::timing::lap("route:table_rebuild");
     let _origin = OriginScope::enter(Origin::SelfManage);
-    let Some(bearer) = plan_bearer else {
+    let Some(bearer) = plan_bearer.map(str::trim).filter(|b| !b.is_empty()) else {
         return super::table::rebuild(config_dir, None, force, now_ms);
     };
     let mut transport = XaiProbeTransport {
@@ -392,5 +421,21 @@ mod tests {
                 "grok_build: offline".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn xai_probe_rejects_blank_bearer_and_maps_body_timeout_and_status() {
+        let mut t = XaiProbeTransport {
+            bearer: "   ".into(),
+        };
+        let call = tool_call("grok-4.7", Some("low"));
+        assert!(t.send(&call).is_err());
+
+        let timed = parse_probe_body_result(200, 123, Err("stream timed out".into())).unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.latency_ms, 123);
+
+        let reply = parse_probe_body_result(201, 45, Ok(r#"{"model":"grok-4.7"}"#.into())).unwrap();
+        assert_eq!((reply.status, reply.latency_ms), (201, 45));
     }
 }

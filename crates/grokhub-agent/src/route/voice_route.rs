@@ -46,6 +46,10 @@ pub enum SpeechSource {
 #[serde(default, rename_all = "camelCase")]
 pub struct VoiceRouteConfig {
     pub mode: VoiceRouteMode,
+    /// Settings → Local AI → Redact PII in dictation: push to talk and voice
+    /// mode ask xAI speech to text to mask personal data. A file saved before
+    /// this setting existed gets it from [`read_seeded`].
+    pub redact_pii: bool,
 }
 
 /// Reply-model routing constraint injected into [`super::RouteInput`] while
@@ -193,27 +197,67 @@ pub fn xai_in_cooldown(kind: StageKind, now_ms: u64) -> bool {
     until > 0 && now_ms < until
 }
 
-fn parse_lenient(bytes: &[u8]) -> Result<VoiceRouteConfig, String> {
+/// The saved config, and whether the file holds [`VoiceRouteConfig::redact_pii`].
+fn parse_lenient(bytes: &[u8]) -> Result<(VoiceRouteConfig, bool), String> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("Couldn't read {FILE}, so it was left as it is: {e}"))?;
     let mode = v
         .get("mode")
         .and_then(|m| serde_json::from_value::<VoiceRouteMode>(m.clone()).ok())
         .unwrap_or_default();
-    Ok(VoiceRouteConfig { mode })
+    let redact_pii = v.get("redactPii").and_then(Value::as_bool);
+    Ok((
+        VoiceRouteConfig {
+            mode,
+            redact_pii: redact_pii.unwrap_or_default(),
+        },
+        redact_pii.is_some(),
+    ))
 }
 
-fn load(dir: &Path) -> Result<VoiceRouteConfig, String> {
+fn load(dir: &Path) -> Result<(VoiceRouteConfig, bool), String> {
     match std::fs::read(dir.join(FILE)) {
         Ok(bytes) => parse_lenient(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VoiceRouteConfig::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((VoiceRouteConfig::default(), false))
+        }
         Err(e) => Err(format!("Couldn't read {FILE}: {e}")),
     }
 }
 
 /// Reads the saved voice route config, falling back to [`VoiceRouteConfig::default`].
 pub fn read(dir: &Path) -> VoiceRouteConfig {
-    load(dir).unwrap_or_default()
+    load(dir).map(|(cfg, _)| cfg).unwrap_or_default()
+}
+
+/// [`read`] with [`VoiceRouteConfig::redact_pii`] settled: a file saved
+/// before that setting existed takes `seed()` once and keeps it, and a file
+/// that cannot be read keeps redaction on.
+pub fn read_seeded(dir: &Path, seed: impl FnOnce() -> bool) -> VoiceRouteConfig {
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    match load(dir) {
+        Ok((cfg, true)) => cfg,
+        Ok((cfg, false)) => {
+            let cfg = VoiceRouteConfig {
+                redact_pii: seed(),
+                ..cfg
+            };
+            let _ = save(dir, &cfg);
+            cfg
+        }
+        Err(_) => VoiceRouteConfig {
+            redact_pii: true,
+            ..VoiceRouteConfig::default()
+        },
+    }
+}
+
+fn save(dir: &Path, cfg: &VoiceRouteConfig) -> Result<(), String> {
+    let body = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save {FILE}: {e}"))?;
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    std::fs::write(&tmp, body).map_err(|e| format!("Couldn't save {FILE}: {e}"))?;
+    std::fs::rename(&tmp, dir.join(FILE)).map_err(|e| format!("Couldn't save {FILE}: {e}"))
 }
 
 /// Saves `cfg` atomically to `{config}/voice-route.json`.
@@ -223,11 +267,7 @@ pub fn write(dir: &Path, cfg: VoiceRouteConfig) -> Result<VoiceRouteConfig, Stri
     // Preserve unreadable custom fields by validating readability first, or
     // allow overwriting once valid JSON.
     let _ = load(dir)?;
-    let body = serde_json::to_vec_pretty(&cleaned).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save {FILE}: {e}"))?;
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, body).map_err(|e| format!("Couldn't save {FILE}: {e}"))?;
-    std::fs::rename(&tmp, dir.join(FILE)).map_err(|e| format!("Couldn't save {FILE}: {e}"))?;
+    save(dir, &cleaned)?;
     clear_failures();
     Ok(cleaned)
 }
@@ -348,9 +388,9 @@ pub fn plan_stage(cfg: &VoiceRouteConfig, kind: StageKind, env: &VoiceEnv) -> St
     let offline = env.offline_only || env.net.prefer_local();
     match cfg.mode {
         VoiceRouteMode::LocalOnly => {
-            if env.local_ready {
+            if env.local_enabled && env.local_ready {
                 StagePlan::Try(vec![SpeechSource::Local])
-            } else if !offline && env.local_ai_capable {
+            } else if env.local_enabled && !offline && env.local_ai_capable {
                 StagePlan::DownloadLocal
             } else {
                 StagePlan::Blocked(local_offline_blocker(kind, env))
@@ -558,6 +598,7 @@ mod tests {
     fn local_only_keeps_every_stage_on_this_computer() {
         let local_only = VoiceRouteConfig {
             mode: VoiceRouteMode::LocalOnly,
+            ..VoiceRouteConfig::default()
         };
         let mut e = env();
         e.has_xai_auth = true;
@@ -581,13 +622,14 @@ mod tests {
         assert_eq!(read(&dir), VoiceRouteConfig::default());
         let saved = VoiceRouteConfig {
             mode: VoiceRouteMode::LocalOnly,
+            ..VoiceRouteConfig::default()
         };
         let written = write(&dir, saved.clone()).expect("write");
         assert_eq!(written, saved);
         assert_eq!(read(&dir), saved);
         assert_eq!(
             std::fs::read_to_string(dir.join(FILE)).unwrap(),
-            "{\n  \"mode\": \"local_only\"\n}"
+            "{\n  \"mode\": \"local_only\",\n  \"redactPii\": false\n}"
         );
 
         for old in [
@@ -597,6 +639,51 @@ mod tests {
             std::fs::write(dir.join(FILE), old).unwrap();
             assert_eq!(read(&dir).mode, VoiceRouteMode::Auto, "{old}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_pii_is_seeded_once_and_an_unreadable_file_keeps_it_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-voice-redact-{}-{}",
+            std::process::id(),
+            grokhub_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_seeded(&dir, || true).redact_pii);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(FILE)).unwrap(),
+            "{\n  \"mode\": \"auto\",\n  \"redactPii\": true\n}"
+        );
+        assert!(read_seeded(&dir, || -> bool { panic!("seeded twice") }).redact_pii);
+        write(&dir, VoiceRouteConfig::default()).unwrap();
+        assert!(!read_seeded(&dir, || true).redact_pii);
+
+        std::fs::write(dir.join(FILE), r#"{"mode":"local_only"}"#).unwrap();
+        assert_eq!(
+            read_seeded(&dir, || false),
+            VoiceRouteConfig {
+                mode: VoiceRouteMode::LocalOnly,
+                redact_pii: false,
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(FILE)).unwrap(),
+            "{\n  \"mode\": \"local_only\",\n  \"redactPii\": false\n}"
+        );
+
+        std::fs::write(dir.join(FILE), "{not json").unwrap();
+        assert_eq!(
+            read_seeded(&dir, || false),
+            VoiceRouteConfig {
+                mode: VoiceRouteMode::Auto,
+                redact_pii: true,
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(FILE)).unwrap(),
+            "{not json"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -853,6 +940,7 @@ mod tests {
                 &dir,
                 VoiceRouteConfig {
                     mode: VoiceRouteMode::LocalOnly,
+                    ..VoiceRouteConfig::default()
                 },
             )
             .unwrap();
@@ -860,5 +948,23 @@ mod tests {
             assert_eq!(voice_turn_goal(&dir), None);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_only_requires_local_enabled() {
+        let cfg = VoiceRouteConfig {
+            mode: VoiceRouteMode::LocalOnly,
+            ..VoiceRouteConfig::default()
+        };
+        let env = VoiceEnv {
+            local_enabled: false,
+            local_ready: true,
+            local_ai_capable: true,
+            ..VoiceEnv::default()
+        };
+        assert!(matches!(
+            plan_stage(&cfg, StageKind::Stt, &env),
+            StagePlan::Blocked(_)
+        ));
     }
 }

@@ -132,7 +132,8 @@ fn an_ask_run_fails_closed_on_a_write() {
     assert_eq!(
         write_reply(&client).as_deref(),
         Some(
-            "read-only in this phase: `write` is not available. Use read_file, list_dir, grep, or glob."
+            "read-only in this phase: `write` is not available. \
+             Use read_file, list_dir, grep, glob, web search or a read-only connector tool."
         )
     );
 }

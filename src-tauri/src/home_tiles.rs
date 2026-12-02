@@ -10,7 +10,8 @@
 //! and the shell say the same thing about the same facts. Reads here never
 //! touch a game: the guard looks at process names only.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,10 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
         "pc_loadout" => pc_tile(src.config_dir),
         "speeds" => speeds_view(&grokhub_core::net_log::load(src.config_dir), now),
         "frame_rate" => frame_rate(),
-        "storage" => pc_only(&|| storage_view(&drives())),
+        "storage" => pc_only(&|| match DRIVES_SNAP.get() {
+            Some((drives, at_ms)) => with_updated(storage_view(&drives), at_ms),
+            None => TileView::warming("Reading drives…"),
+        }),
         "updates" => updates_view(
             &crate::shell_update::version(),
             crate::home_updates::last().as_ref(),
@@ -96,11 +100,21 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
             Ok(page) => daily_drop_view(&page),
             Err(e) => TileView::error(&e),
         },
-        "systems_brief" => pc_only(&|| tiles::systems_brief_view(&drives(), guard())),
-        "coach_tip" => pc_only(&|| tiles::coach_tip_view(&drives(), guard())),
-        "clips" => pc_only(&|| {
-            let steam = grokhub_core::steam::detect_root().is_some();
-            tiles::clips_view(&recent_clips(), steam, now)
+        "systems_brief" => pc_only(&|| match DRIVES_SNAP.get() {
+            Some((drives, at_ms)) => {
+                with_updated(tiles::systems_brief_view(&drives, guard()), at_ms)
+            }
+            None => TileView::warming("Reading drives…"),
+        }),
+        "coach_tip" => pc_only(&|| match DRIVES_SNAP.get() {
+            Some((drives, at_ms)) => with_updated(tiles::coach_tip_view(&drives, guard()), at_ms),
+            None => TileView::warming("Reading drives…"),
+        }),
+        "clips" => pc_only(&|| match CLIPS_SNAP.get() {
+            Some((snap, at_ms)) => {
+                with_updated(tiles::clips_view(&snap.clips, snap.steam, now), at_ms)
+            }
+            None => TileView::warming("Checking recent clips…"),
         }),
         "achievements" | "patch_notes" | "deals" => feed(module, src.config_dir, now),
         "session_timer" => pc_only(&|| {
@@ -108,9 +122,18 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
             tiles::session_timer_view(None, clock.started_ms, now)
         }),
         "hype_line" => tiles::hype_line_view(Some(&crate::home::personality_name(src)), now),
-        "audio_check" => pc_only(&|| tiles::audio_view(&audio())),
-        "stream_check" => pc_only(&|| tiles::stream_view(&stream_facts(src.config_dir))),
-        "squad" => pc_only(&|| tiles::squad_view(steam_friends())),
+        "audio_check" => pc_only(&|| match AUDIO_SNAP.get() {
+            Some((a, at_ms)) => with_updated(tiles::audio_view(&a), at_ms),
+            None => TileView::warming("Checking audio…"),
+        }),
+        "stream_check" => pc_only(&|| match stream_facts_snapshot(src.config_dir) {
+            Some((facts, at_ms)) => with_updated(tiles::stream_view(&facts), at_ms),
+            None => TileView::warming("Checking stream gear…"),
+        }),
+        "squad" => pc_only(&|| match STEAM_FRIENDS_SNAP.get() {
+            Some((n, at_ms)) => with_updated(tiles::squad_view(n), at_ms),
+            None => TileView::warming("Checking Steam friends…"),
+        }),
         "tonight" => match crate::automations::load(src.config_dir) {
             Ok(list) => tiles::tonight_view(&tonight_due(&list), now),
             Err(message) => TileView::error(&message),
@@ -138,25 +161,265 @@ fn guard() -> grokhub_core::game_guard::GameGuard {
     grokhub_core::game_guard::GameGuard::default()
 }
 
-/// The mic and speakers, read at most once a minute.
-fn audio() -> grokhub_core::audio_check::AudioFacts {
-    grokhub_core::audio_check::read_facts_within(Duration::from_secs(60))
+#[derive(Clone)]
+struct Timed<T> {
+    at: Instant,
+    updated_ms: u64,
+    value: T,
 }
 
-/// The streaming app, the mic and the internet, for the stream check.
-#[cfg(desktop)]
-fn stream_facts(config_dir: &Path) -> tiles::StreamFacts {
-    let log = grokhub_core::net_log::load(config_dir);
-    tiles::StreamFacts {
-        app: tiles::stream_app(&grokhub_desktop::game_guard::running_names()),
-        audio: audio(),
-        online: log.on.then(|| !log.down()),
+struct InFlightGuard<'a>(&'a AtomicBool);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
+struct ProbeSlot<T: 'static> {
+    name: &'static str,
+    ttl: Duration,
+    data: Mutex<Option<Timed<T>>>,
+    in_flight: AtomicBool,
+}
+
+impl<T: Clone + Send + Sync + 'static> ProbeSlot<T> {
+    const fn new(name: &'static str, ttl: Duration) -> Self {
+        Self {
+            name,
+            ttl,
+            data: Mutex::new(None),
+            in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn get(&self) -> Option<(T, u64)> {
+        let guard = self.data.lock().ok()?;
+        guard.as_ref().map(|t| (t.value.clone(), t.updated_ms))
+    }
+
+    fn is_due(&self) -> bool {
+        let Ok(guard) = self.data.lock() else {
+            return false;
+        };
+        guard.as_ref().is_none_or(|t| t.at.elapsed() >= self.ttl)
+    }
+
+    fn swap(&self, value: T) {
+        let now_ms = grokhub_core::now_ms();
+        if let Ok(mut guard) = self.data.lock() {
+            *guard = Some(Timed {
+                at: Instant::now(),
+                updated_ms: now_ms,
+                value,
+            });
+        }
+    }
+
+    /// Run `probe` outside any snapshot lock, single-flighted by `in_flight`.
+    /// Returns `true` if this call ran `probe`, or `false` if already running.
+    fn try_run_sync(&self, probe: impl FnOnce() -> T) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _guard = InFlightGuard(&self.in_flight);
+        let t0 = Instant::now();
+        let value = probe();
+        crate::startup_timing::mark_warmer_probe(self.name, t0.elapsed().as_millis(), false);
+        self.swap(value);
+        true
+    }
+
+    fn refresh_if_due_async(&'static self, probe: impl FnOnce() -> T + Send + 'static) {
+        if !self.is_due() {
+            return;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name(format!("warm-{}", self.name))
+            .spawn(move || {
+                let _guard = InFlightGuard(&self.in_flight);
+                let t0 = Instant::now();
+                let value = probe();
+                crate::startup_timing::mark_warmer_probe(
+                    self.name,
+                    t0.elapsed().as_millis(),
+                    false,
+                );
+                self.swap(value);
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn clear_for_test(&self) {
+        if let Ok(mut guard) = self.data.lock() {
+            *guard = None;
+        }
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClipsSnapshot {
+    steam: bool,
+    clips: Vec<grokhub_core::clips::Clip>,
+}
+
+static MACHINE_SNAP: ProbeSlot<local_ai::Machine> = ProbeSlot::new("machine", MACHINE_EVERY);
+static TEMPS_SNAP: ProbeSlot<(Option<i32>, Option<i32>)> =
+    ProbeSlot::new("temps", Duration::from_secs(30));
+static STARTUP_SNAP: ProbeSlot<Option<Vec<String>>> = ProbeSlot::new("startup", MACHINE_EVERY);
+static DRIVES_SNAP: ProbeSlot<Vec<grokhub_core::disk::DiskUse>> =
+    ProbeSlot::new("drives", Duration::from_secs(60));
+static AUDIO_SNAP: ProbeSlot<grokhub_core::audio_check::AudioFacts> =
+    ProbeSlot::new("audio", Duration::from_secs(60));
+static RUNNING_NAMES_SNAP: ProbeSlot<Vec<String>> =
+    ProbeSlot::new("running_names", Duration::from_secs(30));
+static STEAM_LIBRARY_SNAP: ProbeSlot<library::Page> =
+    ProbeSlot::new("steam_library", Duration::from_secs(5 * 60));
+static STEAM_FRIENDS_SNAP: ProbeSlot<Option<usize>> =
+    ProbeSlot::new("steam_friends", Duration::from_secs(5 * 60));
+static CLIPS_SNAP: ProbeSlot<ClipsSnapshot> = ProbeSlot::new("clips", Duration::from_secs(2 * 60));
+
+fn with_updated(mut view: TileView, updated_ms: u64) -> TileView {
+    view.updated_ms = Some(updated_ms);
+    view
+}
+
+/// Start the single background warmer for Home and Chat PC snapshots.
+/// Refreshes probes off UI/invoke threads at their cadence, single-flight per probe.
+pub fn start_warmer(config_dir: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("home-warmer".into())
+        .spawn(move || loop {
+            warm_due_probes(&config_dir);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+}
+
+fn warm_due_probes(config_dir: &Path) {
+    let dir = config_dir.to_path_buf();
+    MACHINE_SNAP.refresh_if_due_async(move || local_ai::read_machine(&dir));
+    TEMPS_SNAP.refresh_if_due_async(|| {
+        (
+            grokhub_agent::device::cpu_temp_c(),
+            grokhub_agent::device::gpu_temp_c(),
+        )
+    });
+    STARTUP_SNAP.refresh_if_due_async(|| {
+        let home = grokhub_core::paths::user_home().unwrap_or_default();
+        grokhub_agent::device::startup_apps(&home)
+    });
+    DRIVES_SNAP.refresh_if_due_async(probe_drives);
+    AUDIO_SNAP.refresh_if_due_async(|| {
+        grokhub_core::audio_check::read_facts_within(Duration::from_secs(60))
+    });
+    RUNNING_NAMES_SNAP.refresh_if_due_async(probe_running_names);
+    STEAM_LIBRARY_SNAP
+        .refresh_if_due_async(|| library::page(grokhub_core::steam::detect_root().as_deref()));
+    STEAM_FRIENDS_SNAP.refresh_if_due_async(|| {
+        grokhub_core::steam::detect_root()
+            .as_deref()
+            .and_then(grokhub_core::steam::friend_count)
+    });
+    CLIPS_SNAP.refresh_if_due_async(|| {
+        let root = grokhub_core::steam::detect_root();
+        let steam = root.is_some();
+        let roots = grokhub_core::clips::roots(root.as_deref());
+        ClipsSnapshot {
+            steam,
+            clips: grokhub_core::clips::recent(&roots, ROWS),
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn probe_running_names() -> Vec<String> {
+    grokhub_desktop::game_guard::running_names()
+}
+
 #[cfg(mobile)]
-fn stream_facts(_config_dir: &Path) -> tiles::StreamFacts {
-    tiles::StreamFacts::default()
+fn probe_running_names() -> Vec<String> {
+    Vec::new()
+}
+
+/// Latest Steam library snapshot for `up_next`, without scanning on the read path.
+pub fn steam_library_snapshot() -> Option<library::Page> {
+    STEAM_LIBRARY_SNAP.get().map(|(page, _)| page)
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn empty_machine_for_test() -> local_ai::Machine {
+    local_ai::Machine {
+        gpus: Vec::new(),
+        reader: local_ai::GpuReader::None,
+        unified: false,
+        ram_mb: None,
+        free_disk_mb: None,
+        simd: grokhub_core::local_picker::CpuSimd::Avx2,
+        llama_build: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn warm_for_test(m: local_ai::Machine, extras: PcExtras) {
+    MACHINE_SNAP.swap(m);
+    TEMPS_SNAP.swap((extras.cpu_c, extras.gpu_c));
+    STARTUP_SNAP.swap(extras.startup);
+}
+
+#[cfg(test)]
+pub(crate) fn warm_machine_single_flight_with(probe: impl FnOnce() -> local_ai::Machine) -> bool {
+    MACHINE_SNAP.try_run_sync(probe)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshots_for_test() {
+    MACHINE_SNAP.clear_for_test();
+    TEMPS_SNAP.clear_for_test();
+    STARTUP_SNAP.clear_for_test();
+    DRIVES_SNAP.clear_for_test();
+    AUDIO_SNAP.clear_for_test();
+    RUNNING_NAMES_SNAP.clear_for_test();
+    STEAM_LIBRARY_SNAP.clear_for_test();
+    STEAM_FRIENDS_SNAP.clear_for_test();
+    CLIPS_SNAP.clear_for_test();
+}
+
+/// The streaming app, the mic and the internet, for the stream check (reads snapshots).
+#[cfg(desktop)]
+fn stream_facts_snapshot(config_dir: &Path) -> Option<(tiles::StreamFacts, u64)> {
+    let (audio, audio_ms) = AUDIO_SNAP.get()?;
+    let (names, names_ms) = RUNNING_NAMES_SNAP.get()?;
+    let log = grokhub_core::net_log::load(config_dir);
+    Some((
+        tiles::StreamFacts {
+            app: tiles::stream_app(&names),
+            audio,
+            online: log.on.then(|| !log.down()),
+        },
+        audio_ms.max(names_ms),
+    ))
+}
+
+#[cfg(mobile)]
+fn stream_facts_snapshot(_config_dir: &Path) -> Option<(tiles::StreamFacts, u64)> {
+    Some((tiles::StreamFacts::default(), grokhub_core::now_ms()))
 }
 
 static SESSION: Mutex<tiles::SessionClock> = Mutex::new(tiles::SessionClock {
@@ -177,6 +440,9 @@ fn session(game: Option<u32>, now: u64) -> tiles::SessionClock {
 /// The newest clips and captures on this PC, newest first. Names and times
 /// only; no file is opened.
 fn recent_clips() -> Vec<grokhub_core::clips::Clip> {
+    if let Some((snap, _)) = CLIPS_SNAP.get() {
+        return snap.clips;
+    }
     let roots = grokhub_core::clips::roots(grokhub_core::steam::detect_root().as_deref());
     grokhub_core::clips::recent(&roots, ROWS)
 }
@@ -187,23 +453,6 @@ fn tonight_due(list: &[grokhub_core::automation::Automation]) -> Vec<(String, u6
         .filter(|a| a.enabled)
         .filter_map(|a| a.next_run.map(|t| (a.name.clone(), t)))
         .collect()
-}
-
-/// How many Steam friends this PC has saved, read again at most every
-/// five minutes (Steam's settings file can be large).
-fn steam_friends() -> Option<usize> {
-    static LAST: Mutex<Option<(Instant, Option<usize>)>> = Mutex::new(None);
-    let mut last = LAST.lock().ok()?;
-    if let Some((at, n)) = *last {
-        if at.elapsed() < Duration::from_secs(5 * 60) {
-            return n;
-        }
-    }
-    let n = grokhub_core::steam::detect_root()
-        .as_deref()
-        .and_then(grokhub_core::steam::friend_count);
-    *last = Some((Instant::now(), n));
-    n
 }
 
 /// Opens the clip at `index` in the Clips tile's list with the PC's own
@@ -273,9 +522,8 @@ pub fn feed_turn(module: &str, mut view: TileView, note: Option<String>) -> Tile
 }
 
 /// Tiles that scan the disk or ask the OS (the Steam library, drives, audio
-/// devices) are kept for their refresh time, so a screen asking every few
-/// seconds doesn't rescan.
-/// Everything else is a small file read and is built fresh each ask.
+/// devices) are kept for their refresh time when ready (warming/error states
+/// are never cached in `KEPT`).
 fn scans_disk(module: &str) -> bool {
     matches!(
         module,
@@ -310,10 +558,15 @@ pub fn cached(module: &str, web: bool, now: u64) -> Option<TileView> {
         .cloned()
 }
 
-/// Keep a freshly built disk-scanning tile. Error tiles aren't kept, so the
-/// next ask tries again.
+/// Keep a freshly built disk-scanning tile. Error and warming tiles aren't
+/// kept, so the next ask picks up real data as soon as the warmer lands.
 pub fn keep(module: &str, web: bool, view: &TileView) {
-    if !scans_disk(module) || view.state == grokhub_core::home::TileState::Error {
+    if !scans_disk(module)
+        || matches!(
+            view.state,
+            grokhub_core::home::TileState::Error | grokhub_core::home::TileState::Warming
+        )
+    {
         return;
     }
     if let Ok(mut kept) = KEPT.lock() {
@@ -322,7 +575,7 @@ pub fn keep(module: &str, web: bool, view: &TileView) {
     }
 }
 
-/// The Steam library, or why there isn't one.
+/// The Steam library snapshot, warming until the background scan finishes.
 fn library_or(src: &Sources<'_>, build: impl Fn(&[library::Game]) -> TileView) -> TileView {
     if cfg!(mobile) {
         return TileView::unsupported(&on_pc());
@@ -330,42 +583,38 @@ fn library_or(src: &Sources<'_>, build: impl Fn(&[library::Game]) -> TileView) -
     if !src.caps.library {
         return TileView::unsupported("The game library isn't on this computer");
     }
-    let page = library::page(grokhub_core::steam::detect_root().as_deref());
+    let Some((page, at_ms)) = STEAM_LIBRARY_SNAP.get() else {
+        return TileView::warming("Scanning Steam library…");
+    };
     if !page.steam_found {
         return tiles::no_steam_view("Install Steam to see your games here");
     }
-    build(&page.games)
+    with_updated(build(&page.games), at_ms)
 }
 
-fn drives() -> Vec<grokhub_core::disk::DiskUse> {
+fn probe_drives() -> Vec<grokhub_core::disk::DiskUse> {
     use grokhub_agent::indexers::{paths::PlatformDirs, system_state};
     system_state::local_drives(&system_state::OsProbe, &PlatformDirs::from_env())
 }
 
 /// The PC Loadout tile on its own, for Chat's side column as well as Home.
-/// It shares Home's caches: the hardware read is redone at most every ten
-/// minutes (the first call after launch does it), temps every 30 seconds and
-/// startup apps every ten minutes. A phone has no PC to show.
-pub fn pc_tile(config_dir: &Path) -> TileView {
+/// Never runs OS probes inline: reads snapshots warmed in the background and
+/// returns `TileState::Warming` until the first machine snapshot lands.
+pub fn pc_tile(_config_dir: &Path) -> TileView {
     if cfg!(mobile) {
-        TileView::unsupported(&on_pc())
-    } else {
-        pc_view(&machine(config_dir), &pc_extras())
+        return TileView::unsupported(&on_pc());
     }
-}
-
-/// This computer's GPUs and RAM, read at most every ten minutes.
-fn machine(config_dir: &Path) -> local_ai::Machine {
-    static SLOT: Mutex<Option<(Instant, local_ai::Machine)>> = Mutex::new(None);
-    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, m)) = slot.as_ref() {
-        if at.elapsed() < MACHINE_EVERY {
-            return m.clone();
-        }
-    }
-    let m = local_ai::read_machine(config_dir);
-    *slot = Some((Instant::now(), m.clone()));
-    m
+    let Some((m, at_ms)) = MACHINE_SNAP.get() else {
+        return TileView::warming("Reading this PC…");
+    };
+    let (cpu_c, gpu_c) = TEMPS_SNAP.get().map(|(t, _)| t).unwrap_or((None, None));
+    let startup = STARTUP_SNAP.get().and_then(|(s, _)| s);
+    let extras = PcExtras {
+        cpu_c,
+        gpu_c,
+        startup,
+    };
+    with_updated(pc_view(&m, &extras), at_ms)
 }
 
 /// Temperatures and what starts with the PC, for PC Loadout.
@@ -375,46 +624,6 @@ pub struct PcExtras {
     pub gpu_c: Option<i32>,
     /// `None` where this OS has no reader.
     pub startup: Option<Vec<String>>,
-}
-
-/// Temps are read at most every half minute (`nvidia-smi` is a process),
-/// startup apps every ten minutes (`reg query` on Windows).
-fn pc_extras() -> PcExtras {
-    const TEMPS_EVERY: Duration = Duration::from_secs(30);
-    type Temps = (Option<i32>, Option<i32>);
-    static TEMPS: Mutex<Option<(Instant, Temps)>> = Mutex::new(None);
-    static STARTUP: Mutex<Option<(Instant, Option<Vec<String>>)>> = Mutex::new(None);
-    let (cpu_c, gpu_c) = {
-        let mut slot = TEMPS.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref() {
-            Some((at, temps)) if at.elapsed() < TEMPS_EVERY => *temps,
-            _ => {
-                let (cpu, gpu) = (
-                    grokhub_agent::device::cpu_temp_c(),
-                    grokhub_agent::device::gpu_temp_c(),
-                );
-                *slot = Some((Instant::now(), (cpu, gpu)));
-                (cpu, gpu)
-            }
-        }
-    };
-    let startup = {
-        let mut slot = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref() {
-            Some((at, apps)) if at.elapsed() < MACHINE_EVERY => apps.clone(),
-            _ => {
-                let home = grokhub_core::paths::user_home().unwrap_or_default();
-                let apps = grokhub_agent::device::startup_apps(&home);
-                *slot = Some((Instant::now(), apps.clone()));
-                apps
-            }
-        }
-    };
-    PcExtras {
-        cpu_c,
-        gpu_c,
-        startup,
-    }
 }
 
 fn temp_row(label: &str, c: i32, hot: f32) -> TileRow {
@@ -647,7 +856,14 @@ pub fn updates_view(
                 os,
                 steam: s.steam.clone().unwrap_or_default(),
             };
-            tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref())
+            let mut text =
+                tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref());
+            let big = grokhub_core::home::updates::waiting_line(s);
+            if text.big == "Up to date" && big != text.big {
+                text.caption = "App, Windows or driver updates are waiting".into();
+            }
+            text.big = big;
+            text
         }
     };
     TileView::ready(text)
@@ -657,7 +873,9 @@ pub fn updates_view(
 
 /// The main GPU's driver version, from the machine read Home already keeps.
 pub fn gpu_driver(config_dir: &Path) -> Option<String> {
-    let m = machine(config_dir);
+    let dir = config_dir.to_path_buf();
+    let _ = MACHINE_SNAP.try_run_sync(|| local_ai::read_machine(&dir));
+    let (m, _) = MACHINE_SNAP.get()?;
     m.gpus
         .iter()
         .filter(|g| !g.integrated)

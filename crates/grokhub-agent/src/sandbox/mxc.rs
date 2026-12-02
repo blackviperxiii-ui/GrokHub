@@ -17,8 +17,8 @@
 //! and later) qualify; [`available`] asks the OS. Elsewhere, or with
 //! `GROKHUB_SANDBOX_NO_MXC=1`, commands keep the write-restricted token
 //! ([`super::windows`]) and the proxy variables. A container that fails to
-//! start turns MXC off for the rest of the session, so later commands use the
-//! token and the gate asks again.
+//! start turns MXC off for this OS build and later commands run under the
+//! restricted token cleanly without asking to rerun.
 
 use std::path::{Path, PathBuf};
 
@@ -124,8 +124,45 @@ pub fn layout(
     out
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct ProbeRecord {
+    build: String,
+    works: bool,
+}
+
+fn probe_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("sandbox").join("mxc-probe.json")
+}
+
+/// Persist whether MXC works on `build` (`{config_dir}/sandbox/mxc-probe.json`).
+pub fn save_probe(config_dir: &Path, build: &str, works: bool) {
+    let path = probe_path(config_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&ProbeRecord {
+        build: build.to_string(),
+        works,
+    }) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// True when `{config_dir}/sandbox/mxc-probe.json` recorded `works: false` on
+/// this exact OS `build`. A newer build retries once.
+pub fn probe_says_broken(config_dir: &Path, build: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(probe_path(config_dir)) else {
+        return false;
+    };
+    serde_json::from_str::<ProbeRecord>(&text)
+        .is_ok_and(|record| record.build == build && !record.works)
+}
+
 #[cfg(windows)]
-pub use win::{available, mark_broken, spawn};
+pub use win::{available, current_os_build, mark_broken, spawn};
+
+#[cfg(all(windows, test))]
+pub(crate) use win::reset_broken_for_test;
 
 #[cfg(windows)]
 mod win {
@@ -151,6 +188,59 @@ mod win {
 
     static BROKEN: AtomicBool = AtomicBool::new(false);
 
+    /// `<build>.<ubr>` via `RtlGetVersion` + `UBR` registry value.
+    pub fn current_os_build() -> Option<String> {
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OSVERSIONINFOW) -> i32;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegGetValueW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut core::ffi::c_void,
+                pcb_data: *mut u32,
+            ) -> i32;
+        }
+        let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+        info.dwOSVersionInfoSize = u32::try_from(std::mem::size_of::<OSVERSIONINFOW>()).ok()?;
+        let status = unsafe { RtlGetVersion(&mut info) };
+        if status != 0 || info.dwBuildNumber == 0 {
+            return None;
+        }
+        // HKEY_LOCAL_MACHINE = 0x80000002 sign-extended; RRF_RT_REG_DWORD = 0x10.
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+        let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
+            .encode_utf16()
+            .collect();
+        let val: Vec<u16> = "UBR\0".encode_utf16().collect();
+        let mut ubr: u32 = 0;
+        let mut size: u32 = u32::try_from(std::mem::size_of::<u32>()).ok()?;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                sub.as_ptr(),
+                val.as_ptr(),
+                0x10,
+                core::ptr::null_mut(),
+                (&mut ubr as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        let ubr = if rc == 0 { ubr } else { 0 };
+        Some(format!("{}.{ubr}", info.dwBuildNumber))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_broken_for_test() {
+        BROKEN.store(false, Ordering::Relaxed);
+    }
+
     fn support() -> Option<&'static Support> {
         static SUPPORT: OnceLock<Option<Support>> = OnceLock::new();
         SUPPORT
@@ -173,14 +263,24 @@ mod win {
 
     /// Whether commands run in a process container on this machine.
     pub fn available() -> bool {
-        std::env::var_os("GROKHUB_SANDBOX_NO_MXC").is_none()
-            && !BROKEN.load(Ordering::Relaxed)
-            && support().is_some()
+        if std::env::var_os("GROKHUB_SANDBOX_NO_MXC").is_some() || BROKEN.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(build) = current_os_build() {
+            if super::probe_says_broken(&crate::perm::config_dir(), &build) {
+                return false;
+            }
+        }
+        support().is_some()
     }
 
-    /// A container failed to start: the token for the rest of the session.
+    /// A container failed to start: use the restricted token for the rest of
+    /// this session and persist the result for this OS build.
     pub fn mark_broken() {
         BROKEN.store(true, Ordering::Relaxed);
+        if let Some(build) = current_os_build() {
+            super::save_probe(&crate::perm::config_dir(), &build, false);
+        }
     }
 
     fn request(
@@ -457,5 +557,32 @@ mod tests {
         let (ok, text) = ps("[Net.Sockets.TcpClient]::new('example.com', 443).Connected".into());
         assert!(!ok, "a direct connection went out: {text}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_persistence_records_and_matches_exact_os_build() {
+        let dir = crate::harness::test_dir("mxc-probe-persist");
+        assert!(!probe_says_broken(&dir, "26300.1234"));
+        save_probe(&dir, "26300.1234", false);
+        assert!(probe_says_broken(&dir, "26300.1234"));
+        assert!(!probe_says_broken(&dir, "26301.1"));
+
+        #[cfg(windows)]
+        {
+            let _guard = crate::perm::ConfigGuard::set(&dir);
+            reset_broken_for_test();
+            let build = current_os_build().expect("Windows RtlGetVersion build");
+            assert!(!build.is_empty());
+            mark_broken();
+            assert!(probe_says_broken(&dir, &build));
+            assert!(!available(), "mark_broken disables MXC for this build");
+            reset_broken_for_test();
+            assert!(
+                !available(),
+                "persisted probe keeps MXC disabled after BROKEN resets"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

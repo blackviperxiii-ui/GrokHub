@@ -168,6 +168,12 @@ pub fn human_proof(outcome: &GateOutcome) -> Option<Proof> {
             "you said yes",
             "you",
         )),
+        GateOutcome::AutoBackup { reason, .. } => Some(Proof::new(
+            GateKind::Human,
+            Verdict::Pass,
+            reason,
+            "auto-backup",
+        )),
         GateOutcome::Refuse { reason } => {
             Some(Proof::new(GateKind::Human, Verdict::Fail, reason, "you"))
         }
@@ -260,6 +266,29 @@ pub enum ShellRun {
     Missing(String),
 }
 
+/// Kill the gate's whole process group: its shell and any grandchildren it spawned.
+#[cfg(unix)]
+fn kill_tree(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Kill the gate's shell and every process under it on Windows.
+#[cfg(not(unix))]
+fn kill_tree(pid: u32) {
+    let mut c = Command::new("taskkill");
+    c.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    grokhub_core::proc_util::hide_windows_console(&mut c);
+    let _ = c.status();
+}
+
 /// Run `command` in the platform shell in `cwd`, killed at `timeout`, each
 /// stream capped.
 pub fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRun {
@@ -270,6 +299,11 @@ pub fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRun {
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            c.process_group(0);
+        }
         c
     };
     cmd.current_dir(cwd)
@@ -315,6 +349,7 @@ pub fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRun {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status.code()),
             Ok(None) if start.elapsed() >= timeout => {
+                kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

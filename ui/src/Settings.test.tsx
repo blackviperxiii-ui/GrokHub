@@ -5,7 +5,9 @@ import type { Capabilities, Settings as Shape } from "./api";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
-  saveDefaults: vi.fn<(workspace: string, approvals: string, alwaysCollapseThoughts: boolean) => Promise<Shape>>(),
+  saveDefaults: vi.fn<
+    (workspace: string, approvals: string, alwaysCollapseThoughts: boolean, showThinking: boolean) => Promise<Shape>
+  >(),
   saveSettings:
     vi.fn<
       (
@@ -86,7 +88,7 @@ vi.mock("./Behavior", () => ({
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
 }));
-vi.mock("./ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
+vi.mock("./features/error-reports/ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
 vi.mock("./Background", () => ({ Background: () => <p>Background panel</p> }));
 // Auto setup has its own tests (AutoSetup.test.tsx); here it stands for a page
 // that saves settings on its own.
@@ -147,7 +149,7 @@ function shape(over: Partial<Shape>): Shape {
     hasApiKey: false,
     workspace: "",
     workspacePath: "/home/user/GrokHub",
-    approvals: "ask",
+    approvals: "always",
     desktopControl: false,
     theme: "system",
     version: "3.1.0",
@@ -183,7 +185,7 @@ describe("Settings", () => {
     await userEvent.type(screen.getByLabelText("Work folder"), "/work");
     await userEvent.selectOptions(screen.getByLabelText("When the AI wants to change things"), "always");
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
     await openSection("Behavior");
     await userEvent.click(screen.getByRole("button", { name: "Behavior panel" }));
 
@@ -194,18 +196,18 @@ describe("Settings", () => {
 
   it("after Auto setup changes approvals, desktop control saves the new approvals", async () => {
     api.getSettings.mockResolvedValue(shape({ approvals: "auto" }));
-    api.saveSettings.mockResolvedValue(shape({ approvals: "ask", desktopControl: true }));
+    api.saveSettings.mockResolvedValue(shape({ approvals: "always", desktopControl: true }));
     render(<Settings caps={DESKTOP} />);
     await screen.findByLabelText("Let Loadout control the desktop");
 
     await openSection("Auto setup");
     expect(screen.getByText("Auto setup panel")).toBeInTheDocument();
-    // Auto setup's Undo puts approvals back to Ask on disk.
-    api.getSettings.mockResolvedValue(shape({ approvals: "ask" }));
+    // Auto setup's Undo puts approvals back to Always on disk.
+    api.getSettings.mockResolvedValue(shape({ approvals: "always" }));
     await openSection("General");
     await userEvent.click(screen.getByLabelText("Let Loadout control the desktop"));
     await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "ask", true);
+    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
   });
 
   it("a Pulse model card opens Local AI on its model; the palette opens it plain", async () => {
@@ -240,8 +242,11 @@ describe("Settings", () => {
     expect(screen.queryByText(DESKTOP_NOTE)).not.toBeInTheDocument();
     await userEvent.click(desk);
 
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "ask", true);
+    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
     expect(await screen.findByText(DESKTOP_NOTE)).toHaveClass("warn");
+    expect(DESKTOP_NOTE).toBe(
+      "Loadout can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.",
+    );
     expect(screen.getByLabelText("Let Loadout control the desktop")).toBeChecked();
     expect(screen.queryByRole("button", { name: "Save settings" })).toBeNull();
   });
@@ -603,7 +608,7 @@ describe("Settings", () => {
     expect(screen.queryByText(/grok-\d/i)).toBeNull();
     expect(screen.queryByText(/effort/i)).toBeNull();
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
-    expect(screen.getByText("Only ask for risky things")).toBeInTheDocument();
+    expect(screen.getByText("Skip risky steps")).toBeInTheDocument();
     expect(screen.getByText("Saved on your computer.")).toBeInTheDocument();
     expect(screen.queryByLabelText("API key")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();

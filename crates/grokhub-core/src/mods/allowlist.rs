@@ -72,6 +72,26 @@ impl Source {
             Source::Modrinth => &["api.modrinth.com", "cdn.modrinth.com"],
         }
     }
+
+    /// Sanctioned thumbnail/icon CDNs for this source.
+    pub fn image_hosts(self) -> &'static [&'static str] {
+        match self {
+            Source::Nexus => &["staticdelivery.nexusmods.com", "images.nexusmods.com"],
+            Source::Workshop => &[
+                "images.steamusercontent.com",
+                "steamuserimages-a.akamaihd.net",
+                "shared.fastly.steamstatic.com",
+                "shared.akamai.steamstatic.com",
+            ],
+            Source::CurseForge => &[
+                "media.forgecdn.net",
+                "edge.forgecdn.net",
+                "mediafilez.forgecdn.net",
+            ],
+            Source::Thunderstore => &["gcdn.thunderstore.io", "thunderstore.io"],
+            Source::Modrinth => &["cdn.modrinth.com"],
+        }
+    }
 }
 
 /// How a game is being played when a mod would load.

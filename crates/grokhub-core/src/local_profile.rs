@@ -244,26 +244,32 @@ impl LocalProfile {
             GpuVendor::Other,
         ]
         .into_iter()
-        .max_by_key(|v| {
-            discrete
+        .enumerate()
+        .filter(|(_, v)| discrete.iter().any(|g| g.vendor == *v))
+        .max_by_key(|(idx, v)| {
+            let vram = discrete
                 .iter()
                 .filter(|g| g.vendor == *v)
                 .map(|g| g.vram_mb)
-                .sum::<u64>()
-        });
+                .sum::<u64>();
+            (vram, std::cmp::Reverse(*idx))
+        })
+        .map(|(_, v)| v);
         let gpus: Vec<Gpu> = match vendor {
-            Some(v) if discrete.iter().any(|g| g.vendor == v) => discrete
+            Some(v) => discrete
                 .into_iter()
                 .filter(|g| g.vendor == v)
                 .cloned()
                 .collect(),
-            _ => self.gpus.iter().filter(|g| g.unified).cloned().collect(),
+            None => self.gpus.iter().filter(|g| g.unified).cloned().collect(),
         };
-        let tensor_split = (gpus.len() > 1).then(|| {
-            gpus.iter()
-                .map(|g| g.free_vram_mb.unwrap_or(g.vram_mb))
-                .collect()
-        });
+        let tensor_split = (gpus.len() > 1)
+            .then(|| {
+                gpus.iter()
+                    .map(|g| g.free_vram_mb.filter(|&m| m > 0).unwrap_or(g.vram_mb))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|weights| weights.iter().sum::<u64>() > 0);
         DevicePlan { gpus, tensor_split }
     }
 
@@ -729,19 +735,21 @@ pub fn power_from_supplies(supplies: &[PowerSupply], platform_profile: Option<&s
 /// Windows `Win32_Battery` CSV (`BatteryStatus,EstimatedChargeRemaining`).
 /// No rows is a desktop. Status 1 is discharging; 2 and up are on AC.
 pub fn parse_windows_battery(csv: &str) -> PowerInfo {
-    let row = csv
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("\"batterystatus\""));
-    let Some(row) = row else {
+    let parsed = csv.lines().map(str::trim).find_map(|line| {
+        if line.is_empty() {
+            return None;
+        }
+        let mut cols = line.split(',').map(|c| c.trim().trim_matches('"'));
+        let status: u32 = cols.next()?.parse().ok()?;
+        let percent: Option<u8> = cols.next().and_then(|s| s.parse().ok());
+        Some((status, percent))
+    });
+    let Some((status, percent)) = parsed else {
         return PowerInfo::default();
     };
-    let mut cols = row.split(',').map(|c| c.trim().trim_matches('"'));
-    let status: Option<u32> = cols.next().and_then(|s| s.parse().ok());
-    let percent: Option<u8> = cols.next().and_then(|s| s.parse().ok());
     PowerInfo {
         battery: true,
-        on_ac: status != Some(1),
+        on_ac: status != 1,
         percent,
         power_saver: false,
     }

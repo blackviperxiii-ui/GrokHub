@@ -469,6 +469,41 @@ describe("Automations edit and schedule", () => {
     expect(await screen.findByText("weekdays at 09:00 · next Wed 9:00 AM · 1 run")).toBeInTheDocument();
     expect(api.listAutomations).toHaveBeenCalledTimes(2);
   });
+
+  it("swallows onAutomationRan listener registration rejection", async () => {
+    api.listAutomations.mockResolvedValue([]);
+    api.onAutomationRan.mockRejectedValueOnce(new Error("events unavailable"));
+    render(<Automations />);
+    expect(await screen.findByText(AUTOMATIONS_EMPTY)).toBeInTheDocument();
+  });
+
+  it("shows status pills and cancels edit and blueprint forms on Escape", async () => {
+    api.listAutomations.mockResolvedValue([
+      row({ id: "a1", name: "morning digest", enabled: true }),
+      row({ id: "a2", name: "paused check", enabled: false }),
+    ]);
+    api.listAutomationBlueprints.mockResolvedValue([DISK]);
+    render(<Automations />);
+
+    const activeCard = await screen.findByRole("listitem", { name: "morning digest" });
+    const pausedCard = screen.getByRole("listitem", { name: "paused check" });
+    expect(within(activeCard).getByText("Active")).toBeInTheDocument();
+    expect(within(pausedCard).getByText("Paused")).toBeInTheDocument();
+    expect(pausedCard).toHaveClass("auto-card--paused");
+
+    await userEvent.click(within(activeCard).getByRole("button", { name: "Edit" }));
+    const editBox = screen.getByLabelText("Edit morning digest");
+    editBox.focus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Edit morning digest")).toBeNull();
+
+    const bpCard = screen.getByRole("listitem", { name: "Disk watch" });
+    await userEvent.click(within(bpCard).getByRole("button", { name: "Use" }));
+    const pathInput = within(bpCard).getByLabelText("Disk watch Path");
+    pathInput.focus();
+    await userEvent.keyboard("{Escape}");
+    expect(within(bpCard).queryByLabelText("Disk watch Path")).toBeNull();
+  });
 });
 
 async function waitForHandler() {

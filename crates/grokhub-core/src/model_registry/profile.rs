@@ -148,9 +148,30 @@ pub fn clamp_effort(effort: &str, menu: &[String]) -> Option<String> {
 const HOSTED_NATIVE_TOOL_PREFIXES: &[&str] =
     &["grok-", "claude-", "gpt-", "o1", "o3", "o4", "gemini-"];
 
+/// Catalog / registry id stem used for allowlist lookups (`local:` and
+/// `provider/` prefixes stripped).
+fn model_stem(model: &str) -> String {
+    let trimmed = model.trim();
+    let after_slash = trimmed
+        .rsplit_once('/')
+        .map(|(_, right)| right)
+        .unwrap_or(trimmed);
+    after_slash
+        .strip_prefix("local:")
+        .unwrap_or(after_slash)
+        .to_ascii_lowercase()
+}
+
+/// True when the local catalog lists this id with the `tools` badge.
+fn catalog_has_tools_badge(model: &str) -> bool {
+    let stem = model_stem(model);
+    crate::local_setup::model_by_id(&stem).is_some_and(|m| m.tools())
+}
+
 /// Returns `true` when `model` is allowlisted for native tool calls (via explicit
-/// registry/probe capability or a known hosted native-tool model family), and
-/// `false` when it should fall back to the `text` edit adapter.
+/// registry/probe capability, a catalog `tools` badge, or a known hosted
+/// native-tool model family), and `false` when it should fall back to the
+/// `text` edit adapter.
 pub fn is_native_tool_allowlisted(model: &str, meta: &ProfileMeta, probe: &ProbeResult) -> bool {
     if probe.tool_call == Some(false) || meta.tool_calling == Some(false) {
         return false;
@@ -158,15 +179,14 @@ pub fn is_native_tool_allowlisted(model: &str, meta: &ProfileMeta, probe: &Probe
     if probe.tool_call == Some(true) || meta.tool_calling == Some(true) {
         return true;
     }
-    let trimmed = model.trim();
-    let stem = trimmed
-        .rsplit_once('/')
-        .map(|(_, right)| right)
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    HOSTED_NATIVE_TOOL_PREFIXES
+    let stem = model_stem(model);
+    if HOSTED_NATIVE_TOOL_PREFIXES
         .iter()
         .any(|prefix| stem.starts_with(prefix))
+    {
+        return true;
+    }
+    catalog_has_tools_badge(model)
 }
 
 impl RuntimeSettings {
@@ -267,7 +287,8 @@ pub fn read_profile(config_dir: &Path, id: &str) -> Option<ModelProfile> {
 /// Every current profile, by model id.
 pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(profiles_dir(config_dir)) else {
+    let dir = profiles_dir(config_dir);
+    let Ok(rd) = fs::read_dir(&dir) else {
         return out;
     };
     for entry in rd.flatten() {
@@ -275,7 +296,10 @@ pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
         };
-        if version_of(stem).is_some() {
+        if let Some((base, v)) = stem.rsplit_once(".v")
+            && v.parse::<u32>().is_ok()
+            && dir.join(format!("{base}.json")).is_file()
+        {
             continue;
         }
         if let Some(p) = read_json::<ModelProfile>(&entry.path()) {
@@ -283,11 +307,6 @@ pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
         }
     }
     out
-}
-
-fn version_of(stem: &str) -> Option<u32> {
-    let (_, v) = stem.rsplit_once(".v")?;
-    v.parse().ok()
 }
 
 /// Write `profile` as the model's current file. Same `source_hash` as the
@@ -516,5 +535,78 @@ mod tests {
         let hosted_prof = ModelProfile::build(&hosted_meta, ProbeResult::status("ok"), 3);
         let hosted_rs = RuntimeSettings::from_profile(&hosted_prof, "chat:coding");
         assert_eq!(hosted_rs.tool_adapter, "native");
+    }
+
+    /// Order 0.109: catalog `tools` badge (or a passing tool probe) → native.
+    /// Qwen3-Coder 30B-A3B must not route as text-only.
+    #[test]
+    fn catalog_tools_badge_allowlists_qwen3_coder_and_tool_calling_false_stays_text() {
+        let id = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        let meta = ModelMeta {
+            id: id.into(),
+            tool_calling: None,
+            api_shape: Some("chat".into()),
+            ..ModelMeta::default()
+        };
+        let prof = ModelProfile::build(&meta, ProbeResult::status("ok"), 1);
+        assert!(
+            is_native_tool_allowlisted(id, &prof.metadata, &prof.probe),
+            "catalog tools badge must allow native"
+        );
+        assert_eq!(
+            RuntimeSettings::from_profile(&prof, "chat:coding").tool_adapter,
+            "native"
+        );
+        // Prefixed forms the registry may store.
+        assert!(is_native_tool_allowlisted(
+            &format!("local:{id}"),
+            &prof.metadata,
+            &prof.probe
+        ));
+
+        let mut off = meta.clone();
+        off.tool_calling = Some(false);
+        let off_prof = ModelProfile::build(&off, ProbeResult::status("ok"), 2);
+        assert!(!is_native_tool_allowlisted(
+            id,
+            &off_prof.metadata,
+            &off_prof.probe
+        ));
+        assert_eq!(
+            RuntimeSettings::from_profile(&off_prof, "chat:coding").tool_adapter,
+            "text"
+        );
+
+        let mut probe_ok = ProbeResult::status("ok");
+        probe_ok.tool_call = Some(true);
+        let probe_meta = ModelMeta {
+            id: "local/no-catalog-tool-model".into(),
+            tool_calling: None,
+            ..ModelMeta::default()
+        };
+        let probe_prof = ModelProfile::build(&probe_meta, probe_ok, 3);
+        assert!(is_native_tool_allowlisted(
+            &probe_meta.id,
+            &probe_prof.metadata,
+            &probe_prof.probe
+        ));
+    }
+
+    #[test]
+    fn read_profiles_loads_models_ending_with_dot_v_digits() {
+        let dir = std::env::temp_dir().join(format!("gh-prof-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut prof = ModelProfile::build(
+            &ModelMeta {
+                id: "openrouter/vendor/model.v2".into(),
+                ..ModelMeta::default()
+            },
+            ProbeResult::status("ok"),
+            10,
+        );
+        assert!(write_profile(&dir, &mut prof).unwrap());
+        let loaded = read_profiles(&dir);
+        assert!(loaded.contains_key("openrouter/vendor/model.v2"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

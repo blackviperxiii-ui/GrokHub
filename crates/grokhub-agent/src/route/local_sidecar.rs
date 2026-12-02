@@ -8,7 +8,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -137,6 +137,39 @@ static STOP_PENDING: AtomicBool = AtomicBool::new(false);
 /// stop sees the change under the slot lock and loads nothing.
 static WARM_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Which surface currently holds the global sidecar (`0 = none`, `1 = Chat`, `2 = Code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarHolder {
+    Chat,
+    Code,
+}
+
+static HOLDER: AtomicU8 = AtomicU8::new(0);
+
+pub fn holder() -> Option<SidecarHolder> {
+    match HOLDER.load(Ordering::SeqCst) {
+        1 => Some(SidecarHolder::Chat),
+        2 => Some(SidecarHolder::Code),
+        _ => None,
+    }
+}
+
+pub fn code_holds_sidecar() -> bool {
+    holder() == Some(SidecarHolder::Code)
+}
+
+pub fn set_holder(h: SidecarHolder) {
+    let val = match h {
+        SidecarHolder::Chat => 1,
+        SidecarHolder::Code => 2,
+    };
+    HOLDER.store(val, Ordering::SeqCst);
+}
+
+pub fn clear_holder() {
+    HOLDER.store(0, Ordering::SeqCst);
+}
+
 /// Held for the length of one request (see [`busy`]). Counts toward the
 /// server it was taken on, so a warm relaunch retires the old server only
 /// once its own requests are done.
@@ -175,7 +208,9 @@ impl Drop for Busy {
 /// Marks a request in flight until the guard drops, on the running server
 /// when there is one.
 pub fn busy() -> Busy {
-    super::local_habit::note_request(unix_secs());
+    if super::local_scale::current_need() != super::local_scale::Need::Background {
+        super::local_habit::note_request(unix_secs());
+    }
     let slot = global_slot().lock().unwrap_or_else(|e| e.into_inner());
     match slot.as_ref() {
         Some(side) => side.busy(),
@@ -228,10 +263,18 @@ fn wait_for_idle(deadline: Duration) -> bool {
     true
 }
 
+fn url_host(host: &str) -> String {
+    if host == "::1" {
+        "[::1]".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 impl Sidecar {
     /// Base URL for OpenAI-compatible calls (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format!("http://{}:{}", url_host(&self.host), self.port)
     }
 
     /// A request on this server (see [`Busy`]).
@@ -441,9 +484,45 @@ fn spawn_args(
     }
 }
 
+/// Choose router-mode or single-model launch arguments and return `(args, routed, embedding_model)`.
+#[allow(clippy::too_many_arguments)]
+fn select_launch_args(
+    binary: &Path,
+    model: &Path,
+    host: &str,
+    port: u16,
+    launch: Option<&LaunchArgs>,
+    bare_cpu: bool,
+    router_ok: bool,
+    help: &str,
+) -> (Vec<String>, bool, Option<String>) {
+    // A vision projector rides in the launch (`launch.projector`), planned
+    // and counted for a picture turn: it is never picked up from the folder,
+    // where another model's projector may sit.
+    let models_dir = model
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| model.parent());
+    let preset = super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
+    let use_router =
+        router_ok && super::local_preset::supports_router_mode(help) && preset.models.len() > 1;
+    if use_router {
+        let preset_path = binary.with_file_name("llama-models-preset.ini");
+        if let Ok(written) = preset.write_to(&preset_path) {
+            return (
+                super::local_preset::llama_router_args(&written, host, port, preset.models_max),
+                true,
+                preset.embedding_model_id().map(str::to_string),
+            );
+        }
+    }
+    (spawn_args(model, host, port, launch, bare_cpu), false, None)
+}
+
 /// Spawns llama-server. Router mode (one server for the chat and embedding
 /// models) is used when `router_ok`, the engine has it and there is more than
-/// one model; the `bool` says whether it was.
+/// one model; the `bool` says whether it was, and the `Option<String>` is the
+/// active embedding preset slot id when router mode succeeded.
 #[allow(clippy::too_many_arguments)]
 fn spawn_llama(
     binary: &Path,
@@ -454,7 +533,7 @@ fn spawn_llama(
     launch: Option<&LaunchArgs>,
     bare_cpu: bool,
     router_ok: bool,
-) -> Result<(Child, bool), String> {
+) -> Result<(Child, bool, Option<String>), String> {
     if !is_loopback_host(host) {
         return Err(format!("local model server must bind loopback, not {host}"));
     }
@@ -480,28 +559,10 @@ fn spawn_llama(
             ));
         }
     }
-    // A vision projector rides in the launch (`launch.projector`), planned
-    // and counted for a picture turn: it is never picked up from the folder,
-    // where another model's projector may sit.
-    let models_dir = model
-        .parent()
-        .and_then(Path::parent)
-        .or_else(|| model.parent());
     let help = super::local_flags::help_text(binary);
-    let preset = super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
-    let use_router =
-        router_ok && super::local_preset::supports_router_mode(&help) && preset.models.len() > 1;
-    let mut args = if use_router {
-        let preset_path = binary.with_file_name("llama-models-preset.ini");
-        match preset.write_to(&preset_path) {
-            Ok(written) => {
-                super::local_preset::llama_router_args(&written, host, port, preset.models_max)
-            }
-            Err(_) => spawn_args(model, host, port, launch, bare_cpu),
-        }
-    } else {
-        spawn_args(model, host, port, launch, bare_cpu)
-    };
+    let (mut args, use_router, embedding_model) = select_launch_args(
+        binary, model, host, port, launch, bare_cpu, router_ok, &help,
+    );
     // A planned launch can save and restore its KV cache (see `local_kv`),
     // and a cold one wholly on the GPU with RAM short skips the page cache.
     if let Some(l) = launch {
@@ -558,7 +619,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
-    Ok((child, use_router))
+    Ok((child, use_router, embedding_model))
 }
 
 /// What [`Sidecar::wait_healthy`] says when the engine exits while loading.
@@ -799,7 +860,7 @@ fn start_planned(
     loop {
         let port = free_loopback_port()?;
         let token = random_token();
-        let (child, routed) = spawn_llama(
+        let (child, routed, embedding_model) = spawn_llama(
             &paths.binary,
             &paths.model,
             &host,
@@ -809,14 +870,6 @@ fn start_planned(
             bare_cpu,
             router_ok,
         )?;
-        let models_dir = paths
-            .model
-            .parent()
-            .and_then(Path::parent)
-            .or_else(|| paths.model.parent());
-        let embedding_model = models_dir
-            .and_then(super::local_preset::discover_embedding_model)
-            .map(|_| super::local_preset::SLOT_EMBED.to_string());
         let mut side = Sidecar {
             child: Mutex::new(child),
             host: host.clone(),
@@ -1007,7 +1060,7 @@ pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool 
     if !is_loopback_host(host) {
         return false;
     }
-    let url = format!("http://{host}:{port}/health");
+    let url = format!("http://{}:{port}/health", url_host(host));
     let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
         connect: timeout,
         read: Some(timeout),
@@ -1547,6 +1600,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                 }) {
                     let side = slot.as_ref().expect("same model file");
                     side.last_used_secs.store(unix_secs(), Ordering::SeqCst);
+                    note_chat_request(want);
                     return Ok(side.busy());
                 }
                 PENDING_STEP_UP.lock().expect("pending step up").take();
@@ -1582,6 +1636,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
         };
         if let Some(side) = slot.as_ref() {
             side.last_used_secs.store(unix_secs(), Ordering::SeqCst);
+            note_chat_request(want);
             return Ok(side.busy());
         }
         // Background work never wakes the model: with none loaded it gets
@@ -1590,6 +1645,14 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
         {
             drop(slot);
             return Ok(busy());
+        }
+        if local_gov::paused() {
+            drop(slot);
+            tick_governor();
+            return Err(format!(
+                "the on-device model is paused because {}",
+                local_gov::reason()
+            ));
         }
         local_gov::may_start(unix_ms())?;
         STARTING.store(true, Ordering::SeqCst);
@@ -1611,10 +1674,15 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
         STARTING.store(false, Ordering::SeqCst);
         LOAD_DONE.notify_all();
         match started {
-            // A stop or a switch came while it loaded: this server is out of
-            // date. Drop it and plan again (a request for a switched model
-            // loads the new one; a cancelled warm-up or Local AI off refuses).
-            Ok(side) if WARM_GEN.load(Ordering::SeqCst) != generation => drop(side),
+            // A stop, governor pause, or a switch came while it loaded: this
+            // server is out of date. Drop it and plan again.
+            Ok(side)
+                if WARM_GEN.load(Ordering::SeqCst) != generation
+                    || local_gov::paused()
+                    || refused(want).is_some() =>
+            {
+                drop(side)
+            }
             Ok(mut side) => {
                 side.stand_in = stand_in;
                 side.idle_unload_secs =
@@ -1636,6 +1704,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                     );
                 }
                 set_last_error(None);
+                note_chat_request(want);
                 let busy = side.busy();
                 *slot = Some(side);
                 return Ok(busy);
@@ -2022,6 +2091,7 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
         }
         Relaunch::Warm => {
             local_gov::clear_restart();
+            let sees_pictures = side.sees_pictures();
             let paths = SidecarPaths {
                 binary: side.binary.clone(),
                 model: side.model.clone(),
@@ -2031,6 +2101,7 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
                 side.port,
                 (side.stand_in, side.refused.clone()),
                 side.idle_unload_secs,
+                sees_pictures,
             );
         }
         Relaunch::Cold if in_flight() == 0 => {
@@ -2057,15 +2128,20 @@ fn relaunch_warm(
         super::local_swap::Refusals,
     ),
     idle: u64,
+    sees_pictures: bool,
 ) {
     if RELAUNCHING.swap(true, Ordering::SeqCst) {
         return;
     }
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
-        let started =
-            autoconfig::launch_with(&paths.binary, &paths.model, Some(autoconfig::replan_free()))
-                .and_then(|planned| start_planned(&paths, planned));
+        let free = Some(autoconfig::replan_free());
+        let planned = if sees_pictures {
+            autoconfig::vision_launch_with(&paths.binary, &paths.model, free)
+        } else {
+            autoconfig::launch_with(&paths.binary, &paths.model, free)
+        };
+        let started = planned.and_then(|planned| start_planned(&paths, planned));
         let mut slot = global_slot().lock().expect("sidecar global");
         match started {
             Ok(mut new) => {
@@ -2157,6 +2233,12 @@ fn want_need(want: Want) -> super::local_scale::Need {
     match want {
         Want::Warm(_) => *WARM_NEED.lock().expect("warm need"),
         Want::Any | Want::Request => super::local_scale::current_need(),
+    }
+}
+
+fn note_chat_request(want: Want) {
+    if !matches!(want, Want::Warm(_)) && want_need(want) != super::local_scale::Need::Background {
+        super::local_habit::note_request(unix_secs());
     }
 }
 
@@ -2549,6 +2631,10 @@ const PREWARM_LOOK_SECS: u64 = 60;
 /// usual chat time (see `local_habit`) it looks at them all again, unless a
 /// game is running.
 pub fn tick_prewarm(config_dir: &Path) {
+    if super::gaming::is_active() {
+        super::local_prewarm::cancel();
+        return;
+    }
     let now = unix_secs();
     if !super::local::switched_on()
         || super::local_prewarm::busy()
@@ -3032,6 +3118,7 @@ fn save_kv(side: &Sidecar) {
 }
 
 fn retire(side: Sidecar) {
+    clear_holder();
     WARM_GEN.fetch_add(1, Ordering::SeqCst);
     side.stop();
 }
@@ -5427,5 +5514,64 @@ mod tests {
         assert!(starts[2].contains("--device none"), "{}", starts[2]);
         local_gov::reset_for_test();
         set_last_error(None);
+    }
+
+    #[test]
+    fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
+        let dir = crate::harness::test_dir("sidecar-select-launch");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let bin = dir.join("bin").join(llama_server_name());
+        std::fs::write(&bin, b"x").unwrap();
+        let chat = dir.join("models").join("chat.gguf");
+        let embed = dir.join("models").join("nomic-embed-text.gguf");
+        std::fs::write(&chat, b"c").unwrap();
+        std::fs::write(&embed, b"e").unwrap();
+
+        let (args_off, routed_off, emb_off) = select_launch_args(
+            &bin,
+            &chat,
+            "127.0.0.1",
+            8080,
+            None,
+            false,
+            false,
+            "--models-preset PATH",
+        );
+        assert!(!routed_off);
+        assert_eq!(emb_off, None);
+        assert!(!args_off.iter().any(|a| a == "--models-preset"));
+
+        let (args_on, routed_on, emb_on) = select_launch_args(
+            &bin,
+            &chat,
+            "127.0.0.1",
+            8080,
+            None,
+            false,
+            true,
+            "--models-preset PATH",
+        );
+        assert!(routed_on);
+        assert_eq!(
+            emb_on.as_deref(),
+            Some(super::super::local_preset::SLOT_EMBED)
+        );
+        assert!(args_on.iter().any(|a| a == "--models-preset"));
+
+        let (_, routed_no_flag, emb_no_flag) =
+            select_launch_args(&bin, &chat, "127.0.0.1", 8080, None, false, true, "-m FILE");
+        assert!(!routed_no_flag);
+        assert_eq!(emb_no_flag, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_base_url_brackets_ipv6_loopback() {
+        let mut side = idle_child_sidecar(600, unix_secs());
+        side.host = "::1".into();
+        side.port = 8123;
+        assert_eq!(side.base_url(), "http://[::1]:8123");
     }
 }

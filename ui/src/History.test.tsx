@@ -52,7 +52,6 @@ import {
   DELETE_ALL_ARM_MS,
   DELETE_ALL_NONE,
   grouped,
-  groupOf,
   History,
   HISTORY_CODE_IN_EDITOR,
   HISTORY_EMPTY,
@@ -60,6 +59,7 @@ import {
   projectTree,
   SEARCH_DELAY_MS,
 } from "./History";
+import { groupOf } from "./when";
 
 // Wednesday Oct 28 2026, 3 PM local.
 const NOW = new Date(2026, 9, 28, 15, 0);
@@ -692,7 +692,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/user",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",

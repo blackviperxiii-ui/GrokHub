@@ -534,6 +534,52 @@ fn chip_rows_become_signals_for_the_chip_and_its_surface() {
 }
 
 #[test]
+fn reactions_become_tone_signals_for_the_answers_shape() {
+    use super::sources;
+    use crate::chat_meta::{sentiment_of, tone_features, Sentiment};
+    let subjects = |v: &[Signal]| -> Vec<(Kind, String)> {
+        v.iter()
+            .map(|s| (s.kind, s.subject.as_str().to_string()))
+            .collect()
+    };
+    let tone = |kind: Kind, id: &str| (kind, format!("tone:{id}"));
+    let short_code = tone_features("Run this:\n```sh\nls\n```");
+    let react = |emoji: &str| {
+        let (sentiment, rating) = sentiment_of(emoji);
+        sources::reaction(&short_code, sentiment, f64::from(rating.abs()), T0)
+    };
+    // 🔥 is strong: each tag twice.
+    assert_eq!(
+        subjects(&react("🔥")),
+        vec![
+            tone(Kind::Liked, "short"),
+            tone(Kind::Liked, "short"),
+            tone(Kind::Liked, "code"),
+            tone(Kind::Liked, "code"),
+        ]
+    );
+    assert_eq!(
+        subjects(&react("👍")),
+        vec![tone(Kind::Liked, "short"), tone(Kind::Liked, "code")]
+    );
+    assert_eq!(subjects(&react("👎")).len(), 4);
+    assert!(react("👎").iter().all(|s| s.kind == Kind::Disliked));
+    assert_eq!(
+        subjects(&react("🤔")),
+        vec![tone(Kind::Corrected, "clarity")]
+    );
+    assert_eq!(subjects(&react("😂")), vec![tone(Kind::Liked, "fun")]);
+    assert!(react("🦄").is_empty());
+    // A quoted correction (-2 at half weight) is a single dislike per tag.
+    assert_eq!(
+        subjects(&sources::reaction(&["long"], Sentiment::Negative, 1.0, T0)),
+        vec![tone(Kind::Disliked, "long")]
+    );
+    // A tag that isn't an id never becomes a subject.
+    assert!(sources::reaction(&["two words"], Sentiment::Positive, 1.0, T0).is_empty());
+}
+
+#[test]
 fn card_events_become_signals_and_a_read_card_closed_is_not_a_no() {
     use super::sources;
     use crate::card_signals::{signal_for, CardEvent};
@@ -782,11 +828,9 @@ fn a_plan_reply_pick_counts_for_it_and_against_the_replies_passed_over() {
     // A question's option is the agent's words: it never becomes a subject.
     assert_eq!(reply_subject("ask:deploy to prod now"), None);
     assert_eq!(reply_picked("ask:deploy to prod now", T0), Vec::new());
-    // Every reply counted as passed over is one a plan card always shows.
-    let shown = crate::reply_chips::plan_reply_chips("Just do it.", &crate::ChipMemory::default());
-    for id in PLAN_REPLIES {
-        assert!(shown.iter().any(|c| c.key == format!("plan:{id}")), "{id}");
-    }
+    // Every reply counted as passed over is one an old plan card always
+    // showed; no card offers them now, but a saved pick still reads.
+    assert_eq!(PLAN_REPLIES, ["go", "more", "change", "go-but", "not-now"]);
 }
 
 #[test]

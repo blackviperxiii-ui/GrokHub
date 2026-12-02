@@ -34,7 +34,6 @@ import {
   OPENROUTER_REOPEN,
   OPENROUTER_STOPPED,
   OPENROUTER_WAIT,
-  PREMIUM_NONE,
   SEARXNG_NOTE,
   WEB_SEARCH_NOTE,
 } from "./AiModels";
@@ -54,7 +53,7 @@ function later<T>() {
 
 const EMPTY: AiModelsView = {
   providers: [],
-  spend: { weeklyCapUsd: 0, priceCeilingUsdPerM: 15, caps: [0], ceilings: [5, 15, 30, 60] },
+  spend: {},
   premium: [],
   benched: [],
   table: [],
@@ -117,15 +116,15 @@ describe("AiModels", () => {
     expect(screen.queryByText("Dynamic")).toBeNull();
   });
 
-  it("renders the sections with nothing set up", async () => {
+  it("renders the sections with nothing set up and exposes no cap or price-limit controls", async () => {
     render(<AiModels />);
     expect(await screen.findByText("No other providers yet.")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Other AI providers" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "Spend limits" })).toBeVisible();
-    expect(screen.getByText(PREMIUM_NONE)).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Spend limits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Paid upgrades" })).toBeNull();
     expect(screen.getByText("No routing table yet. It builds after the first few chats.")).toBeVisible();
     expect(screen.queryByLabelText("Weekly spend cap")).toBeNull();
-    expect(screen.getByLabelText("Price limit")).toHaveValue("15");
+    expect(screen.queryByLabelText("Price limit")).toBeNull();
     expect(screen.getByRole("heading", { name: "Benched models" })).toBeVisible();
   });
 
@@ -184,14 +183,17 @@ describe("AiModels", () => {
     expect(screen.queryByRole("button", { name: "Allow openrouter.ai" })).toBeNull();
   });
 
-  it("saves a new price limit without a weekly spend cap", async () => {
-    api.saveAiSpend.mockResolvedValue({ ...EMPTY, spend: { ...EMPTY.spend, priceCeilingUsdPerM: 30 }, status: "Saved." });
+  it("never renders Spend limits or Paid upgrades gates even when legacy grants are returned", async () => {
+    api.getAiModels.mockResolvedValue({
+      ...EMPTY,
+      premium: [{ id: "g-1", label: "Use a premium model at priority speed" }],
+    });
     render(<AiModels />);
-    await screen.findByText("No other providers yet.");
-    await userEvent.selectOptions(screen.getByLabelText("Price limit"), "30");
-    expect(api.saveAiSpend).toHaveBeenCalledWith(0, 30);
-    expect(await screen.findByText("Saved.")).toBeVisible();
-    expect(screen.getByLabelText("Price limit")).toHaveValue("30");
+    expect(await screen.findByText("No other providers yet.")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Spend limits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Paid upgrades" })).toBeNull();
+    expect(screen.queryByLabelText("Price limit")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Revoke" })).toBeNull();
   });
 
   it("shows benched models and lets you unbench one", async () => {
@@ -209,19 +211,6 @@ describe("AiModels", () => {
     await userEvent.click(within(row).getByRole("button", { name: "Unbench" }));
     expect(api.unbenchAiModel).toHaveBeenCalledWith("grok");
     expect(await screen.findByText("Unbenched Grok (xAI). It is available to routing again.")).toBeVisible();
-  });
-
-  it("revokes a paid upgrade and shows the empty line", async () => {
-    api.getAiModels.mockResolvedValue({
-      ...EMPTY,
-      premium: [{ id: "g-1", label: "Use a premium model at priority speed" }],
-    });
-    api.revokeAiPremium.mockResolvedValue({ ...EMPTY, status: "Revoked. Auto stops using it on the next turn." });
-    render(<AiModels />);
-    const row = await screen.findByRole("listitem", { name: "Use a premium model at priority speed" });
-    await userEvent.click(within(row).getByRole("button", { name: "Revoke" }));
-    expect(api.revokeAiPremium).toHaveBeenCalledWith("g-1");
-    expect(await screen.findByText(PREMIUM_NONE)).toBeVisible();
   });
 
   it("lists the routing table with quality as a percent", async () => {
@@ -628,5 +617,11 @@ describe("AiModels", () => {
       expect(await screen.findByText(BRAVE_UNSET)).toBeVisible();
       expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
     });
+  });
+
+  it("shows a loading status before view resolves", () => {
+    api.getAiModels.mockReturnValue(new Promise(() => {}));
+    render(<AiModels />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading AI models…");
   });
 });

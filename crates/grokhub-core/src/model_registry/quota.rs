@@ -94,6 +94,7 @@ fn openrouter_state_of(
 ) -> OpenRouterState {
     match (is_free_tier, limit_remaining) {
         (Some(true), _) => OpenRouterState::FreeOnly,
+        (_, Some(rem)) if rem < 0.0 => OpenRouterState::Negative,
         (_, Some(rem)) if rem <= PAID_LOW_FLOOR_USD => OpenRouterState::PaidLow,
         (Some(false), _) => OpenRouterState::Paid,
         (_, Some(_)) => OpenRouterState::Paid,
@@ -135,9 +136,12 @@ impl OpenRouterQuota {
     /// its remaining credit). `Unknown` permits both: detection simply
     /// hasn't run yet, and an unchecked account is not a closed one.
     pub fn permits(&self, free: bool) -> bool {
+        if free && self.free_daily_remaining.is_some_and(|r| r == 0) {
+            return false;
+        }
         match self.state {
             OpenRouterState::Negative => false,
-            OpenRouterState::FreeOnly => free && self.free_daily_remaining.is_none_or(|r| r > 0),
+            OpenRouterState::FreeOnly => free,
             OpenRouterState::PaidLow => free || self.limit_remaining_usd.is_none_or(|r| r > 0.0),
             OpenRouterState::Paid | OpenRouterState::Unknown => true,
         }
@@ -157,6 +161,10 @@ pub struct XaiQuota {
     pub api_key_blocked: Option<bool>,
     #[serde(default)]
     pub api_key_disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
     #[serde(default)]
     pub checked_at_ms: u64,
     #[serde(default)]
@@ -175,10 +183,19 @@ impl XaiQuota {
 /// Parse one `GET /v1/api-key` answer.
 pub fn parse_xai_api_key(v: &Value, now_ms: u64) -> XaiQuota {
     let d = v.get("data").unwrap_or(v);
+    let str_field = |k: &str| {
+        d.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     XaiQuota {
         team_blocked: d.get("team_blocked").and_then(Value::as_bool),
         api_key_blocked: d.get("api_key_blocked").and_then(Value::as_bool),
         api_key_disabled: d.get("api_key_disabled").and_then(Value::as_bool),
+        team_id: str_field("team_id"),
+        team_name: str_field("team_name"),
         checked_at_ms: now_ms,
         recheck_at_ms: 0,
     }
@@ -647,8 +664,13 @@ mod tests {
             NOON,
         );
         assert!(q.blocked());
-        let ok = parse_xai_api_key(&json!({"team_blocked": false}), NOON);
+        let ok = parse_xai_api_key(
+            &json!({"team_blocked": false, "team_id": "team-1", "team_name": "Personal"}),
+            NOON,
+        );
         assert!(!ok.blocked());
+        assert_eq!(ok.team_id.as_deref(), Some("team-1"));
+        assert_eq!(ok.team_name.as_deref(), Some("Personal"));
         let mut l = QuotaLedger {
             xai: q,
             ..Default::default()
@@ -782,5 +804,12 @@ mod tests {
         // Negative: even free models error until a re-read shows recovery.
         assert!(!q(OpenRouterState::Negative, Some(9.0), Some(9)).permits(true));
         assert!(!q(OpenRouterState::Negative, Some(9.0), Some(9)).permits(false));
+        // Paid and PaidLow still obey free_daily_remaining == Some(0) for :free models.
+        assert!(!q(OpenRouterState::Paid, Some(5.0), Some(0)).permits(true));
+        assert!(!q(OpenRouterState::PaidLow, Some(0.2), Some(0)).permits(true));
+        assert_eq!(
+            openrouter_state_of(Some(false), Some(-0.25)),
+            OpenRouterState::Negative
+        );
     }
 }

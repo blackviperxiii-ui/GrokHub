@@ -1,81 +1,50 @@
-//! `files:<dir>`: walk one granted folder. Metadata for every file, plus the
-//! title and headings of small text files. Symlinks are never followed and
-//! every path is checked against the hard excludes before anything is read.
+//! `files:<dir>`: what one granted folder may teach about the user. A folder
+//! grant is for doing tasks, never for profiling: the walk lists names only,
+//! opens no file, and keeps nothing but the game titles it recognizes from
+//! install markers ([`game_title`]). No path, file name or document title
+//! leaves this module. Symlinks are never followed and every path is checked
+//! against the hard excludes before it is listed.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
-use grokhub_core::amr::Sensitivity;
+use grokhub_core::amr::{drive_label, files_rollup_line, game_title, Category, RollupFact};
 
 use super::fs::{EntryKind, IndexFs};
-use super::{date_of, index_excluded, Fact};
+use super::index_excluded;
 
 /// Most entries one tick looks at in one folder.
 pub const FILES_PER_TICK: usize = 20_000;
-/// Text files bigger than this give metadata only.
-pub const TEXT_CAP: u64 = 256 * 1024;
-const TEXT_EXTS: &[&str] = &["md", "markdown", "txt", "org", "rst", "adoc", "tex"];
-const HEADINGS_MAX: usize = 5;
-const LINE_CHARS: usize = 80;
 
-/// What one walk saw.
-#[derive(Debug, Default)]
+/// What one walk saw: counts and recognized game titles, nothing else.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct FolderScan {
-    pub facts: Vec<Fact>,
+    /// Game titles found from install markers, sorted.
+    pub titles: BTreeSet<String>,
+    /// Files seen.
+    pub files: usize,
     /// Entries looked at (files and folders), at most [`FILES_PER_TICK`].
     pub seen: usize,
     /// Entries skipped as hard excludes. Their names go nowhere.
     pub excluded: usize,
 }
 
-fn clip(text: &str) -> String {
-    let t = text.trim();
-    if t.chars().count() <= LINE_CHARS {
-        return t.to_string();
-    }
-    let mut out: String = t.chars().take(LINE_CHARS - 1).collect();
-    out.push('…');
-    out
-}
-
-fn size_label(len: u64) -> String {
-    if len < 1024 {
-        format!("{len} B")
-    } else if len < 1024 * 1024 {
-        format!("{} KB", len.div_ceil(1024))
-    } else {
-        format!("{:.1} MB", len as f64 / (1024.0 * 1024.0))
+impl FolderScan {
+    /// The grant's rollup: one "Has … installed on …" line, or none.
+    pub fn rollup(&self, dir: &str) -> Vec<RollupFact> {
+        files_rollup_line(&self.titles, &drive_label(dir))
+            .map(|line| RollupFact {
+                line,
+                category: Category::Games,
+                aliases: self.titles.iter().cloned().collect(),
+            })
+            .into_iter()
+            .collect()
     }
 }
 
-/// Title and headings of a text file. Markdown `#` lines are headings; the
-/// title is the first heading, else the first non-empty line.
-fn outline(text: &str, markdown: bool) -> (Option<String>, Vec<String>) {
-    let mut headings = Vec::new();
-    let mut first_line = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        first_line.get_or_insert_with(|| clip(t));
-        if markdown && t.starts_with('#') {
-            let h = t.trim_start_matches('#').trim();
-            if !h.is_empty() && headings.len() < HEADINGS_MAX + 1 {
-                headings.push(clip(h));
-            }
-        }
-    }
-    let title = if headings.is_empty() {
-        first_line
-    } else {
-        Some(headings.remove(0))
-    };
-    headings.truncate(HEADINGS_MAX);
-    (title, headings)
-}
-
-/// Walk `root` breadth first, sorted by name, up to [`FILES_PER_TICK`] entries.
+/// Walk `root` breadth first, sorted by name, up to [`FILES_PER_TICK`]
+/// entries. Lists directories only; never reads a file.
 pub fn index_folder(fs: &dyn IndexFs, root: &Path) -> FolderScan {
     let mut scan = FolderScan::default();
     if index_excluded(&root.display().to_string()) {
@@ -98,40 +67,16 @@ pub fn index_folder(fs: &dyn IndexFs, root: &Path) -> FolderScan {
             match e.kind {
                 EntryKind::Dir => queue.push_back(e.path),
                 EntryKind::File => {
+                    scan.files += 1;
                     let rel = e.path.strip_prefix(root).unwrap_or(&e.path);
-                    let rel: Vec<String> = rel
+                    let parts: Vec<String> = rel
                         .components()
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect();
-                    let rel = rel.join("/");
-                    let mut line = format!(
-                        "File {rel} · {} · modified {}",
-                        size_label(e.len),
-                        date_of(e.modified_ms)
-                    );
-                    let ext = Path::new(&e.name)
-                        .extension()
-                        .and_then(|x| x.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_default();
-                    if TEXT_EXTS.contains(&ext.as_str()) && e.len <= TEXT_CAP {
-                        if let Ok(bytes) = fs.read_head(&e.path, TEXT_CAP) {
-                            let text = String::from_utf8_lossy(&bytes);
-                            let (title, headings) =
-                                outline(&text, matches!(ext.as_str(), "md" | "markdown"));
-                            if let Some(title) = title {
-                                line.push_str(&format!(" · title: {title}"));
-                            }
-                            if !headings.is_empty() {
-                                line.push_str(&format!(" · headings: {}", headings.join("; ")));
-                            }
-                        }
+                    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    if let Some(title) = game_title(&parts) {
+                        scan.titles.insert(title);
                     }
-                    scan.facts.push(Fact {
-                        item: rel,
-                        line,
-                        sensitivity: Sensitivity::Personal,
-                    });
                 }
                 // Symlinks are never followed; sockets and devices are skipped.
                 EntryKind::Symlink | EntryKind::Other => {}
@@ -145,29 +90,53 @@ pub fn index_folder(fs: &dyn IndexFs, root: &Path) -> FolderScan {
 mod tests {
     use super::*;
 
+    fn titles(scan: &[&str]) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for path in scan {
+            let parts: Vec<&str> = path.split('/').collect();
+            if let Some(t) = game_title(&parts) {
+                set.insert(t);
+            }
+        }
+        set.into_iter().collect()
+    }
+
     #[test]
-    fn outline_reads_markdown_headings_and_plain_first_lines() {
-        let md = "\n# Q3 plan\n\nIntro\n## Budget\n### Hiring\n";
+    fn rollup_names_games_from_install_markers_and_nothing_else() {
         assert_eq!(
-            outline(md, true),
-            (
-                Some("Q3 plan".into()),
-                vec!["Budget".into(), "Hiring".into()]
-            )
+            titles(&[
+                "SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff",
+                "World of Warcraft/Data/data/0001.idx",
+                "Epic Games/Launcher/x.dll",
+                "Documents/taxes-2025.pdf",
+                "Notes/Private Heading.md",
+                "steamapps/common/readme.txt",
+            ]),
+            vec![
+                "Call of Duty HQ".to_string(),
+                "World of Warcraft".to_string()
+            ]
+        );
+        let scan = FolderScan {
+            titles: BTreeSet::from(["Diablo IV".to_string(), "Hearthstone".to_string()]),
+            ..FolderScan::default()
+        };
+        assert_eq!(
+            scan.rollup("D:\\Games"),
+            vec![RollupFact {
+                line: "Has Diablo IV and Hearthstone installed on D:".into(),
+                category: Category::Games,
+                aliases: vec!["Diablo IV".into(), "Hearthstone".into()],
+            }]
         );
         assert_eq!(
-            outline("  \nGroceries\nmilk\n", false),
-            (Some("Groceries".into()), vec![])
+            scan.rollup("/srv/fixture"),
+            vec![RollupFact {
+                line: "Has Diablo IV and Hearthstone installed on this computer".into(),
+                category: Category::Games,
+                aliases: vec!["Diablo IV".into(), "Hearthstone".into()],
+            }]
         );
-        assert_eq!(
-            outline("# not a heading in txt\n", false),
-            (Some("# not a heading in txt".into()), vec![])
-        );
-        assert_eq!(outline("", true), (None, vec![]));
-        assert_eq!(size_label(512), "512 B");
-        assert_eq!(size_label(4097), "5 KB");
-        assert_eq!(size_label(3 * 1024 * 1024), "3.0 MB");
-        let long = "x".repeat(200);
-        assert_eq!(clip(&long).chars().count(), LINE_CHARS);
+        assert_eq!(FolderScan::default().rollup("D:\\Games"), Vec::new());
     }
 }

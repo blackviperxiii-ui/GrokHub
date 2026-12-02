@@ -41,6 +41,8 @@ pub struct Approvals {
 
 /// How much of the end of Claude Code's stderr is kept for an error line.
 const STDERR_TAIL: usize = 4_096;
+/// Maximum bytes kept for a single streamed JSON line from Claude Code stdout.
+const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// How often a running turn looks at Stop.
 const STOP_POLL: Duration = Duration::from_millis(100);
 /// Why a Claude plan turn doesn't start while Offline only is on: Claude
@@ -249,6 +251,11 @@ impl ClaudePlanEngine {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         grokhub_core::proc_util::hide_windows_console(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -293,8 +300,8 @@ impl ClaudePlanEngine {
         let mut reply = String::new();
         let mut usage = None;
         let mut after_tool = false;
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
+        let mut stdout = BufReader::new(stdout);
+        while let Ok(Some(line)) = read_capped_line(&mut stdout, MAX_STREAM_LINE_BYTES) {
             if let Some(control) = ask::control(&line) {
                 self.answer(control, &mut stdin, emit);
                 continue;
@@ -402,11 +409,20 @@ impl ClaudePlanEngine {
         }
     }
 
-    /// Shows the ask on a card and waits for the user, Stop or Halt.
+    /// Shows the ask on a card and waits for the user, Stop or Halt. A host
+    /// that shows no card answers at once by the rails, as the native gate
+    /// does: a hard step is refused and any other step runs.
     fn ask_user(&self, ask: &ToolAsk, emit: &mut dyn FnMut(AcpEvent)) -> PermAnswer {
         let Some(approvals) = &self.approvals else {
             return PermAnswer::Deny;
         };
+        if !approvals.permits.asks() {
+            return if ask.is_hard() {
+                PermAnswer::Deny
+            } else {
+                PermAnswer::Allow
+            };
+        }
         emit(AcpEvent::Permission(PermissionAsk {
             rpc_id: Value::Null,
             session_id: self.session.clone(),
@@ -424,7 +440,7 @@ impl ClaudePlanEngine {
                 halted.load(Ordering::SeqCst)
             }) {
             Waited::Answer(answer) => answer,
-            Waited::Cancelled | Waited::Halted => PermAnswer::Cancel,
+            Waited::Cancelled | Waited::Halted | Waited::TimedOut => PermAnswer::Cancel,
         }
     }
 
@@ -513,6 +529,44 @@ fn fail(emit: &mut dyn FnMut(AcpEvent), why: String) {
     });
 }
 
+/// Read one newline-delimited stdout line from Claude Code, capping stored
+/// bytes per line so an oversized line cannot OOM the process and tolerating
+/// invalid UTF-8 sequences via lossy decoding instead of aborting the stream.
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() < max_bytes {
+                let room = (max_bytes - buf.len()).min(take);
+                buf.extend_from_slice(&available[..room]);
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() < max_bytes {
+            let room = (max_bytes - buf.len()).min(len);
+            buf.extend_from_slice(&available[..room]);
+        }
+        reader.consume(len);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Reads `from` to its end, so Claude Code never writes into a closed pipe,
 /// and keeps the last `cap` bytes.
 fn tail_of(mut from: impl Read, cap: usize) -> String {
@@ -537,9 +591,21 @@ fn tail_of(mut from: impl Read, cap: usize) -> String {
 fn interrupt(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: kill(2) on our own child's pid, which we haven't waited on.
+        // SAFETY: negative pid targets our own child's process group created with process_group(0).
         unsafe {
-            libc::kill(pid, libc::SIGINT);
+            libc::kill(-pid, libc::SIGINT);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        // SAFETY: force-kill the process group if it did not exit cleanly after SIGINT.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
         }
     }
     #[cfg(windows)]
@@ -684,6 +750,55 @@ mod tests {
             halted: Arc::new(AtomicBool::new(false)),
         });
         (e, answers)
+    }
+
+    #[test]
+    fn a_host_with_no_cards_answers_each_ask_by_the_rails_without_a_card() {
+        let mut e = engine(Path::new("claude"), Path::new(".")).with_approvals(Approvals {
+            permits: Arc::new(crate::gate::NoCards),
+            halted: Arc::new(AtomicBool::new(false)),
+        });
+        e.session = "3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c".into();
+        // Every edit and command still comes to this app, so the rails see it.
+        assert_eq!(
+            e.args().join(" "),
+            "-p --input-format stream-json --output-format stream-json --verbose \
+             --include-partial-messages --restricted --strict-mcp-config \
+             --permission-mode default --permission-prompt-tool stdio \
+             --session-id 3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c \
+             --tools Read Grep Glob Bash Edit Write"
+        );
+
+        let ask = |tool: &str, input: serde_json::Value| ToolAsk {
+            request_id: "req-1".into(),
+            tool: tool.into(),
+            input,
+            action: String::new(),
+            reason: String::new(),
+            always: Vec::new(),
+        };
+        let mut events = 0;
+        let mut answer = |a: &ToolAsk| e.ask_user(a, &mut |_| events += 1);
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "cargo test"}))),
+            PermAnswer::Allow
+        );
+        assert_eq!(
+            answer(&ask(
+                "Edit",
+                serde_json::json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"})
+            )),
+            PermAnswer::Allow
+        );
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "rm notes.txt"}))),
+            PermAnswer::Deny
+        );
+        assert_eq!(
+            answer(&ask("Bash", serde_json::json!({"command": "sudo reboot"}))),
+            PermAnswer::Deny
+        );
+        assert_eq!(events, 0);
     }
 
     #[test]
@@ -1353,5 +1468,29 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn read_capped_line_handles_invalid_utf8_and_truncates_oversized_lines() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"ok ");
+        raw.push(0xff);
+        raw.extend_from_slice(b" line\r\n");
+        raw.extend_from_slice(b"0123456789abcdef_overflow\n");
+        raw.extend_from_slice(b"tail");
+        let mut reader = std::io::Cursor::new(raw);
+        assert_eq!(
+            read_capped_line(&mut reader, 16).unwrap().as_deref(),
+            Some("ok \u{fffd} line")
+        );
+        assert_eq!(
+            read_capped_line(&mut reader, 16).unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            read_capped_line(&mut reader, 16).unwrap().as_deref(),
+            Some("tail")
+        );
+        assert_eq!(read_capped_line(&mut reader, 16).unwrap(), None);
     }
 }

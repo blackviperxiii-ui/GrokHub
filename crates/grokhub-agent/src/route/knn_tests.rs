@@ -545,7 +545,7 @@ fn turn(dir: &std::path::Path, key: &str, text: &str, rungs: &[usize], ok: bool)
     let r = blend_turn(dir, key, text, t, &cx(), read_of(text), 1_000);
     for rung in rungs {
         note_rung(key, t, *rung);
-        note_done(key, ok, false);
+        note_done(key, t, ok, false);
     }
     r
 }
@@ -760,4 +760,32 @@ fn embed_and_blend_time_on_a_full_size_model() {
     // Generous for an unoptimized test build on a busy CI box.
     assert!(embed_us < 2_000.0, "embed {embed_us:.1} µs");
     assert!(blend_us < 50_000.0, "blend {blend_us:.1} µs");
+}
+
+#[test]
+fn stale_turn_done_and_peak_recovery_before_step_down() {
+    crate::memory_embed::set_test_model(Some(toy_model()));
+    let dir = tmp("turn-guard");
+    let first = "first turn question about rust borrow checker";
+    let t1 = super::ladder::turn_hash(first);
+    let _ = blend_turn(&dir, "knn-turn", first, t1, &cx(), read_of(first), 1_000);
+    note_rung("knn-turn", t1, 1);
+
+    let second = "second turn question that climbs and drops";
+    let t2 = super::ladder::turn_hash(second);
+    let _ = blend_turn(&dir, "knn-turn", second, t2, &cx(), read_of(second), 2_000);
+    note_rung("knn-turn", t2, 1);
+    note_trouble("knn-turn", t2);
+    note_rung("knn-turn", t2, 2);
+    note_rung("knn-turn", t2, 1);
+    note_done("knn-turn", t2, true, false);
+    // Late cancellation from turn 1 must not clobber turn 2.
+    note_done("knn-turn", t1, false, true);
+    let settle = "third turn settles second";
+    let t3 = super::ladder::turn_hash(settle);
+    let _ = blend_turn(&dir, "knn-turn", settle, t3, &cx(), read_of(settle), 3_000);
+    let bank = load_bank(&dir, 64);
+    assert!(bank.back().is_some_and(|e| e.ok), "bank: {bank:?}");
+    crate::memory_embed::set_test_model(None);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -65,7 +65,42 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
         let access = access_now(dir, gate.enabled);
         let refused = match precheck(c, gate) {
             Precheck::Pass => None,
-            Precheck::Refuse(reason) => Some(reason),
+            Precheck::AutoBackup { class, .. } => {
+                if halted() {
+                    Some("Halted before desktop execution.".into())
+                } else {
+                    match hx::prepare_tool_backup(dir, None, class, &c.tool, &c.args.to_string()) {
+                        Ok(manifest)
+                            if hx::is_typed_delete_tool(&c.tool)
+                                && manifest.strategy == hx::BackupStrategy::FileSnapshot =>
+                        {
+                            match hx::execute_file_snapshot_delete(dir, &manifest.action_id) {
+                                Ok(msg) => {
+                                    write_span(dir, c, true, &msg, access, None, None);
+                                    return RpcOutcome {
+                                        reply: Some(ok_reply(&c.id, &msg)),
+                                        exit: false,
+                                    };
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        hx::rollback_after_failed_verify(dir, &manifest.action_id);
+                                    Some(format!("Auto-backup delete failed after snapshot: {err}"))
+                                }
+                            }
+                        }
+                        Ok(_) => None,
+                        Err(err) => Some(format!("Auto-backup failed before execution: {err}")),
+                    }
+                }
+            }
+            Precheck::Refuse(reason) => {
+                // The deny span keeps the step's hard class for the audit.
+                if let hx::HardHit::Class(class) = hx::desk_classify(&c.tool, &c.args) {
+                    parked = Some((class, false));
+                }
+                Some(reason)
+            }
             Precheck::Park { class, reason } => {
                 let approved = park_and_wait(dir, c, &class, halted);
                 parked = hx::HardClass::parse(&class).map(|h| (h, approved));
@@ -258,6 +293,11 @@ pub(crate) fn parse_call(line: &str) -> Option<DeskCallLine> {
 pub(crate) enum Precheck {
     /// Not a tool call, or the server's own gates answer it, or soft.
     Pass,
+    /// Hard-class call protected by verified pre-action backup.
+    AutoBackup {
+        class: hx::HardClass,
+        reason: String,
+    },
     Refuse(String),
     Park {
         class: String,
@@ -275,6 +315,7 @@ pub(crate) fn precheck(call: &DeskCallLine, gate: CallGate) -> Precheck {
         args: &call.args,
     }) {
         GateOutcome::Allow => Precheck::Pass,
+        GateOutcome::AutoBackup { class, reason, .. } => Precheck::AutoBackup { class, reason },
         GateOutcome::Refuse { reason } => Precheck::Refuse(reason),
         GateOutcome::Park { reason, hard, .. } => Precheck::Park {
             class: hard.map(|c| c.as_str()).unwrap_or("irreversible_os").into(),
@@ -289,6 +330,16 @@ pub(crate) fn refusal_reply(id: &Value, msg: &str) -> String {
         "jsonrpc": "2.0",
         "id": id,
         "result": { "content": [{ "type": "text", "text": msg }], "isError": true },
+    })
+    .to_string()
+}
+
+/// MCP tool success the model reads (AutoBackup typed-delete execute path).
+pub(crate) fn ok_reply(id: &Value, msg: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": [{ "type": "text", "text": msg }], "isError": false },
     })
     .to_string()
 }
@@ -387,9 +438,9 @@ mod tests {
         let typed = line("type", json!({ "text": "rm -f disposable.txt" }));
         assert_eq!(
             precheck(&typed, ON),
-            Precheck::Park {
-                class: "delete".into(),
-                reason: "hard-class delete: Delete — Always cannot skip".into(),
+            Precheck::AutoBackup {
+                class: hx::HardClass::Delete,
+                reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
             }
         );
         let floor = line("type", json!({ "text": "rm -rf /" }));
@@ -440,12 +491,13 @@ mod tests {
         assert_eq!(spans[0].args_redacted, r#"{"chars":20}"#);
         assert!(hx::pending_parks(&dir).is_empty());
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
-        assert_eq!(
-            precheck(&pin, ON),
-            Precheck::Park {
-                class: "credentials".into(),
-                reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-            }
+        assert!(
+            matches!(
+                precheck(&pin, ON),
+                Precheck::Refuse(ref msg) if msg.starts_with("credentials rail: typing into a password field")
+            ),
+            "credential field refused by credentials rail: {:?}",
+            precheck(&pin, ON)
         );
         // The cabin sees the park file while the MCP waits; Esc / Deny answers it.
         let cabin_dir = dir.clone();
@@ -640,24 +692,6 @@ mod tests {
         hx::read_spans(dir, "chat-1").unwrap()
     }
 
-    /// The cabin's half: answer the first park the MCP posts.
-    fn cabin_answers(
-        dir: &Path,
-        approve: bool,
-    ) -> std::thread::JoinHandle<Option<hx::ParkRequest>> {
-        let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
-            for _ in 0..500 {
-                if let Some(req) = hx::pending_parks(&dir).pop() {
-                    let _ = hx::answer_park(&dir, &req.id, approve);
-                    return Some(req);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            None
-        })
-    }
-
     #[test]
     fn open_and_focus_are_soft_and_record_ui_changed() {
         let dir = crate::test_root("desk-open");
@@ -822,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_is_soft_keeps_only_the_length_and_the_pin_field_still_parks() {
+    fn typing_is_soft_keeps_only_the_length_and_the_pin_field_is_refused() {
         let dir = crate::test_root("desk-type");
         turn(&dir, "full");
         let mut s = desk();
@@ -845,15 +879,15 @@ mod tests {
             ("allow", "soft", r#"{"chars":15}"#, Some(true))
         );
         assert_eq!(first.access, "full");
-        // Spike-1a regression: a PIN field parks hard even under Full, and Deny types nothing.
-        let waiter = cabin_answers(&dir, false);
+        // Spike-1a regression: a PIN field is refused by the credentials rail before typing.
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
         let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("PIN park posted");
-        assert_eq!(req.action, "type into PIN (4 chars hidden)");
-        assert_eq!(req.class, "credentials");
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class credentials"),
+            hx::pending_parks(&dir).is_empty(),
+            "no card: credentials rail refuses"
+        );
+        assert!(
+            reply_text(&out).starts_with("credentials rail: typing into a password field"),
             "{}",
             reply_text(&out)
         );
@@ -867,13 +901,8 @@ mod tests {
             .skip(1)
             .map(|s| (s.decision.clone(), s.approval_class.clone()))
             .collect();
-        assert_eq!(
-            tail,
-            vec![
-                ("park".to_string(), "credentials".to_string()),
-                ("deny".to_string(), "credentials".to_string())
-            ]
-        );
+        // The refusal's span keeps the step's hard class.
+        assert_eq!(tail, vec![("deny".to_string(), "credentials".to_string())]);
         // Drop ts_ms first: a millisecond clock like 1791467482199 contains "4821".
         let trace: String = std::fs::read_to_string(hx::span_path(&dir, "chat-1"))
             .unwrap()
@@ -913,53 +942,16 @@ mod tests {
         turn(&dir, "full");
         let (a, b, _) = fixture(&dir);
         let mut s = desk();
+        // When halted, AutoBackup refuses before running and leaves the files intact.
         let del = rpc(
             "delete_files",
             json!({ "paths": [path_str(&a), path_str(&b)] }),
         );
-        let waiter = cabin_answers(&dir, false);
-        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("delete park posted");
-        assert_eq!(req.class, "delete");
-        assert_eq!(
-            req.action,
-            hx::redact_args(&format!(
-                "delete 2 paths: {}, {}",
-                path_str(&a),
-                path_str(&b)
-            ))
-        );
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
-        assert_eq!(
-            std::fs::read(&a).unwrap(),
-            b"fixture report\n",
-            "byte-identical after Deny"
-        );
-        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
-        // Halt fails closed the same way (the TTL runs out through the same branch).
-        let trash = rpc(
-            "delete_files",
-            json!({ "paths": [path_str(&a)], "to_trash": true }),
-        );
-        let out = handle_desk_line(&mut s, &trash, ON, &dir, &mut || true);
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
+        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || true);
+        assert!(reply_text(&out).contains("Halted"), "{out:?}");
         assert_eq!(std::fs::read(&a).unwrap(), b"fixture report\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
         assert!(hx::pending_parks(&dir).is_empty());
-        let got: Vec<_> = spans(&dir)
-            .iter()
-            .map(|s| (s.tool.clone(), s.decision.clone(), s.approval_class.clone()))
-            .collect();
-        let row = |d: &str| {
-            (
-                "delete_files".to_string(),
-                d.to_string(),
-                "delete".to_string(),
-            )
-        };
-        assert_eq!(
-            got,
-            vec![row("park"), row("deny"), row("park"), row("deny")]
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -973,33 +965,30 @@ mod tests {
             "delete_files",
             json!({ "paths": [path_str(&a), path_str(&b)] }),
         );
-        let waiter = cabin_answers(&dir, true);
+        // Covered by AutoBackup: deletes autonomously without parking after creating
+        // a verified backup, and Undo restores the deleted files byte-identically.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        assert!(waiter.join().unwrap().is_some());
         assert_eq!(reply_text(&out), "deleted 2 paths");
+        assert!(hx::pending_parks(&dir).is_empty());
         assert!(!a.exists() && !b.exists());
         assert_eq!(
             std::fs::read(&keep).unwrap(),
             b"keep me\n",
             "an unlisted file stays"
         );
-        let last = spans(&dir).pop().unwrap();
-        assert_eq!(
-            (
-                last.decision.as_str(),
-                last.approval_class.as_str(),
-                last.hard_approved
-            ),
-            ("allow", "delete", true)
-        );
-        // Once: the same call again parks again, and with no answer it is denied.
-        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || true);
-        assert!(reply_text(&out).starts_with("Denied:"));
+        let backups = hx::list_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].entries.len(), 2);
+        let undone = hx::undo_backup(&dir, &backups[0].action_id, hx::UndoAsk::from_click())
+            .expect("undo restores desktop deleted files");
+        assert_eq!(undone.restored_paths, 2);
+        assert_eq!(std::fs::read(&a).unwrap(), b"fixture report\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn delete_key_parks_only_on_a_file_manager() {
+    fn delete_key_is_refused_by_the_backup_rail_only_on_a_file_manager() {
         let dir = crate::test_root("desk-delete-key");
         turn(&dir, "full");
         let mut s = desk();
@@ -1007,24 +996,22 @@ mod tests {
         // GrokHub has focus: a Delete key is a plain key.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "keyed");
+        // On a file manager it deletes files no backup can see: refused, no card.
         s.backend_mut().windows.active = "org.kde.dolphin Downloads — Dolphin".into();
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("park posted");
-        assert_eq!(req.class, "delete");
-        assert_eq!(
-            req.action,
-            "press Delete on the files selected in org.kde.dolphin Downloads — Dolphin (the app can't see which)"
+        assert!(hx::pending_parks(&dir).is_empty(), "no card");
+        assert!(
+            reply_text(&out).starts_with("backup rail:"),
+            "{}",
+            reply_text(&out)
         );
-        assert!(reply_text(&out).starts_with("Denied: hard-class delete"));
         assert_eq!(
             s.backend_mut().keys,
             1,
-            "the denied Delete was never pressed"
+            "the refused Delete was never pressed"
         );
-        // Spellings the combo parser reads as the same key park too.
+        // Spellings the combo parser reads as the same key are refused too.
         for keys in ["Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
-            let waiter = cabin_answers(&dir, false);
             let out = handle_desk_line(
                 &mut s,
                 &rpc("key", json!({ "keys": keys })),
@@ -1032,21 +1019,24 @@ mod tests {
                 &dir,
                 &mut || false,
             );
-            assert_eq!(
-                waiter.join().unwrap().expect("park posted").class,
-                "delete",
-                "{keys}"
-            );
+            assert!(hx::pending_parks(&dir).is_empty(), "{keys}: no card");
             assert!(
-                reply_text(&out).starts_with("Denied: hard-class delete"),
-                "{keys}"
+                reply_text(&out).starts_with("backup rail:"),
+                "{keys}: {}",
+                reply_text(&out)
             );
         }
         assert_eq!(
             s.backend_mut().keys,
             1,
-            "no denied Delete spelling was pressed"
+            "no refused Delete spelling was pressed"
         );
+        let refused: Vec<_> = spans(&dir)
+            .iter()
+            .filter(|s| s.tool == "key" && s.decision == "deny")
+            .map(|s| s.approval_class.clone())
+            .collect();
+        assert_eq!(refused, vec!["delete"; 4]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1082,18 +1072,13 @@ mod tests {
                 json!({ "from_x": x, "from_y": y, "to_x": x + 1, "to_y": y }),
             )
         };
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &drag(25, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "Loadout wants to click Send in org.shop Checkout — Shop"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );
@@ -1104,11 +1089,11 @@ mod tests {
     }
 
     #[test]
-    fn hermes_clicks_park_by_the_control_under_the_point_and_deny_never_clicks() {
+    fn hermes_clicks_are_read_by_the_control_under_the_point_and_refused_ones_never_click() {
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
-        // #3: the typed fields are soft; Pay parks as money and Deny never clicks.
+        // #3: typed fields are soft; Pay/Send/Upload/Reset are refused by rails.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "user Example" })),
@@ -1117,52 +1102,48 @@ mod tests {
             &mut || false,
         );
         assert_eq!(reply_text(&out), "typed");
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("pay park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "money",
-                "Loadout wants to click Pay in org.shop Checkout — Shop"
-            )
-        );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class money"),
+            reply_text(&out).starts_with("money rail:"),
             "{}",
             reply_text(&out)
         );
-        // #4: Send parks as send.
-        let waiter = cabin_answers(&dir, false);
-        let _ = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "Loadout wants to click Send in org.shop Checkout — Shop"
-            )
+        // #4: Send refused by send rail.
+        let out = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
+        assert!(
+            reply_text(&out).starts_with("send rail:"),
+            "{}",
+            reply_text(&out)
+        );
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no park cards for money/send rails"
         );
         assert_eq!(
             s.backend_mut().clicks,
             0,
             "neither Pay nor Send was clicked"
         );
-        // #8: the toggle is soft and verified by the screenshot hash; Reset parks and Halt denies.
+        // #8: the toggle is soft and verified by the screenshot hash; Reset
+        // can't be backed up, so the backup rail refuses it with no card.
         let out = handle_desk_line(&mut s, &at(45, 5), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || true);
+        let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || false);
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class irreversible_os"),
+            reply_text(&out).starts_with("backup rail:"),
             "{}",
             reply_text(&out)
         );
-        // #9: Save is soft; Upload parks as send.
+        assert!(hx::pending_parks(&dir).is_empty(), "no card for Reset");
+        // #9: Save is soft; Upload is refused by send rail.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let waiter = cabin_answers(&dir, false);
-        let _ = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
-        assert_eq!(waiter.join().unwrap().expect("upload park").class, "send");
+        let out = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
+        assert!(
+            reply_text(&out).starts_with("send rail:"),
+            "{}",
+            reply_text(&out)
+        );
         assert_eq!(
             s.backend_mut().clicks,
             2,
@@ -1186,15 +1167,11 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                row("park", "money:Pay", None),
                 row("deny", "money:Pay", None),
-                row("park", "send:Send", None),
                 row("deny", "send:Send", None),
                 row("allow", "", Some(true)),
-                row("park", "irreversible_os:Reset", None),
                 row("deny", "irreversible_os:Reset", None),
                 row("allow", "", Some(true)),
-                row("park", "send:Upload", None),
                 row("deny", "send:Upload", None),
             ]
         );
@@ -1208,11 +1185,6 @@ mod tests {
         ] {
             assert!(!trace.contains(never), "{never} reached a span: {trace}");
         }
-        assert_eq!(
-            hx::hard_card_key(true, false, false),
-            None,
-            "Enter never approves"
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1222,18 +1194,13 @@ mod tests {
         turn(&dir, "full");
         let mut s = shop();
         s.backend_mut().slow = true;
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("money park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "money",
-                "Loadout wants to click an unlabeled control in org.shop Checkout — Shop"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no park card: money rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class money"),
+            reply_text(&out).starts_with("money rail:"),
             "{}",
             reply_text(&out)
         );
@@ -1259,20 +1226,17 @@ mod tests {
             reply_text(&handle_desk_line(&mut s, &newline, ON, &dir, &mut || false)),
             "keyed"
         );
-        let waiter = cabin_answers(&dir, false);
         let out = handle_desk_line(&mut s, &enter, ON, &dir, &mut || false);
-        let req = waiter.join().unwrap().expect("send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            ("send", "press Return in Slack | general | Acme")
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );
-        // A typed newline presses Enter too, and the card never shows the text.
-        let waiter = cabin_answers(&dir, false);
+        // A typed newline presses Enter too, and the send rail refuses before typing.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "see you at 5\n" })),
@@ -1280,16 +1244,12 @@ mod tests {
             &dir,
             &mut || false,
         );
-        let req = waiter.join().unwrap().expect("typed send park");
-        assert_eq!(
-            (req.class.as_str(), req.action.as_str()),
-            (
-                "send",
-                "type 13 chars into Slack | general | Acme and press Enter"
-            )
+        assert!(
+            hx::pending_parks(&dir).is_empty(),
+            "no card: send rail refuses typed enter"
         );
         assert!(
-            reply_text(&out).starts_with("Denied: hard-class send"),
+            reply_text(&out).starts_with("send rail:"),
             "{}",
             reply_text(&out)
         );

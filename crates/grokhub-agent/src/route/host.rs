@@ -15,7 +15,6 @@ use serde_json::Value;
 
 use super::providers::{self, Routing};
 use super::spend::{self, SpendSettings};
-use grokhub_core::model_registry::cost_class::DEFAULT_CEILING_USD_PER_M;
 
 /// The cabin's settings file in the config folder.
 pub const APP_JSON: &str = "app.json";
@@ -24,7 +23,7 @@ pub const APP_JSON: &str = "app.json";
 const APP_JSON_CAP: u64 = 4 * 1024 * 1024;
 
 /// What the router takes from `app.json`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRouting {
     /// Local AI may take turns (`localModel`). Only an explicit `false` turns
     /// it off: with no cabin settings, setting up Local AI is the switch. It
@@ -34,8 +33,7 @@ pub struct HostRouting {
     pub prompt_cleanup: bool,
     /// OpenRouter's data policy (`providerRouting`).
     pub routing: Routing,
-    /// The weekly cap and the $/M price ceiling (`weeklySpendCapUsd`,
-    /// `priceCeilingUsdPerM`).
+    /// Spend settings (legacy app-side cap/ceiling keys are ignored).
     pub spend: SpendSettings,
 }
 
@@ -50,15 +48,9 @@ impl Default for HostRouting {
     }
 }
 
-/// A non-negative dollar amount, or `None`.
-fn dollars(raw: &Value, key: &str) -> Option<f64> {
-    raw.get(key)
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-}
-
 /// The router's settings in `config_dir`'s `app.json`. A missing, oversized or
 /// unreadable file, or a value this build can't read, gives that default.
+/// Legacy cap/ceiling keys (`weeklySpendCapUsd`, `priceCeilingUsdPerM`) are ignored.
 pub fn read(config_dir: &Path) -> HostRouting {
     let path = config_dir.join(APP_JSON);
     let raw = std::fs::metadata(&path)
@@ -79,11 +71,7 @@ pub fn read(config_dir: &Path) -> HostRouting {
             .get("providerRouting")
             .and_then(|v| serde_json::from_value::<Routing>(v.clone()).ok())
             .unwrap_or_default(),
-        spend: SpendSettings {
-            weekly_cap_usd: dollars(&raw, "weeklySpendCapUsd").unwrap_or(0.0),
-            ceiling_usd_per_m: dollars(&raw, "priceCeilingUsdPerM")
-                .unwrap_or(DEFAULT_CEILING_USD_PER_M),
-        },
+        spend: SpendSettings::default(),
     }
 }
 
@@ -149,10 +137,7 @@ mod tests {
                 routing: Routing {
                     data: String::new()
                 },
-                spend: SpendSettings {
-                    weekly_cap_usd: 0.0,
-                    ceiling_usd_per_m: DEFAULT_CEILING_USD_PER_M,
-                },
+                spend: SpendSettings::default(),
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -161,12 +146,12 @@ mod tests {
     }
 
     #[test]
-    fn the_cabin_settings_reach_the_router() {
+    fn the_cabin_settings_reach_the_router_and_legacy_caps_are_ignored() {
         let read = with_app_json(
             "set",
             "\u{feff}{\"localModel\":true,\"promptCleanup\":true,\
              \"providerRouting\":{\"data\":\"zdr\",\"sort\":\"price\"},\
-             \"weeklySpendCapUsd\":25,\"priceCeilingUsdPerM\":12}",
+             \"weeklySpendCapUsd\":25,\"priceCeilingUsdPerM\":12,\"pauseOverBudget\":true}",
         );
         assert_eq!(
             read,
@@ -174,10 +159,7 @@ mod tests {
                 local_model: true,
                 prompt_cleanup: true,
                 routing: Routing { data: "zdr".into() },
-                spend: SpendSettings {
-                    weekly_cap_usd: 25.0,
-                    ceiling_usd_per_m: 12.0,
-                },
+                spend: SpendSettings::default(),
             }
         );
     }
@@ -202,10 +184,7 @@ mod tests {
                 routing: Routing {
                     data: String::new()
                 },
-                spend: SpendSettings {
-                    weekly_cap_usd: 0.0,
-                    ceiling_usd_per_m: DEFAULT_CEILING_USD_PER_M,
-                },
+                spend: SpendSettings::default(),
             }
         );
     }

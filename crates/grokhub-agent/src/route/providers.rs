@@ -35,7 +35,6 @@ use zeroize::Zeroizing;
 
 use sha2::{Digest, Sha256};
 
-use grokhub_core::model_registry::cost_class::usd_per_m;
 use grokhub_core::model_registry::discover::{
     parse_anthropic_catalog, parse_openai_compatible_catalog, split_provider_model,
 };
@@ -1123,15 +1122,13 @@ impl CatalogSource for ProviderSource {
 // ---- Which provider models Auto picks ----------------------------------------
 
 /// What a step needs from a provider model Auto picks itself.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickNeed {
     /// An agent lane: the model must take `tools`.
     pub tools: bool,
     /// A reasoning lane: the model must take `reasoning` and an effort.
     pub reasoning: bool,
     pub ctx_tokens: u64,
-    /// Your $/M ceiling on the listed output price at this prompt's size.
-    pub ceiling_usd_per_m: f64,
 }
 
 /// Whether a provider model takes a reasoning effort: what its listing's
@@ -1161,10 +1158,7 @@ pub fn auto_pickable(id: &str, meta: &ModelMeta, need: &PickNeed) -> bool {
             .output_modalities
             .as_ref()
             .is_none_or(|o| o.iter().any(|x| x == "text"))
-        && meta
-            .prices
-            .completion_at(need.ctx_tokens)
-            .is_some_and(|p| usd_per_m(p) <= need.ceiling_usd_per_m)
+        && meta.prices.completion_at(need.ctx_tokens).is_some()
         && (!need.tools || meta.tool_calling != Some(false))
         && (!need.reasoning || takes_reasoning(id, meta))
         && meta.context_length.is_none_or(|c| need.ctx_tokens <= c)
@@ -1177,6 +1171,8 @@ pub fn openrouter_backup(
     reg: &Registry,
     profiles: &BTreeMap<String, ModelProfile>,
     table: &super::table::RoutingTable,
+    bench: &super::user_bench::UserBench,
+    or_quota: &grokhub_core::model_registry::quota::OpenRouterQuota,
     class: &str,
     primary: &str,
     need: &PickNeed,
@@ -1191,6 +1187,9 @@ pub fn openrouter_backup(
             id.as_str() != primary
                 && split_provider_model(id).is_some_and(|(p, _)| p == pid)
                 && super::policy::is_new_provider(reg, id)
+                && !r.probation_failed()
+                && !bench.matches_model(id)
+                && or_quota.permits(grokhub_core::model_registry::discover::is_free_model(id))
                 && super::policy::fits_any_cost(reg, profiles, id, fit, now_ms)
                 && auto_pickable(id, &r.meta, need)
         })
@@ -1279,9 +1278,11 @@ pub fn openai_body(model: &str, effort: Option<&str>, req: &ResponsesRequest) ->
             } => {
                 let call = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}});
                 match messages.last_mut() {
-                    Some(m) if m["role"] == "assistant" && m.get("tool_calls").is_some() => {
-                        if let Some(calls) = m["tool_calls"].as_array_mut() {
+                    Some(m) if m["role"] == "assistant" => {
+                        if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
                             calls.push(call);
+                        } else {
+                            m["tool_calls"] = json!([call]);
                         }
                     }
                     _ => messages.push(
@@ -1866,7 +1867,7 @@ impl OpenAiStream {
             .unwrap_or(502);
         let body = json!({ "error": e }).to_string();
         self.error_status = Some((status, body.clone()));
-        error_of(status, &body, true)
+        error_of(status, &body, &[], true)
     }
 
     fn event(&mut self, v: &Value, sink: &mut dyn FnMut(StreamEvent)) -> Result<(), ClientError> {
@@ -2021,18 +2022,28 @@ fn stream_pump(
     rx
 }
 
+/// Maximum buffered SSE bytes for a single unframed event before aborting.
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Byte index right after the earliest SSE event boundary (`\n\n` or `\r\n\r\n`).
+fn next_frame_end(buf: &[u8]) -> Option<usize> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n");
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a < b { a + 2 } else { b + 4 }),
+        (Some(a), None) => Some(a + 2),
+        (None, Some(b)) => Some(b + 4),
+        (None, None) => None,
+    }
+}
+
 /// The frames complete in `buf` so far, drained: events split on blank
 /// lines, and only the `data:` lines carry anything (the JSON names its
 /// own type). A frame is whole bytes, so a character a read cut in half
 /// is never decoded in pieces.
 fn stream_frames(buf: &mut Vec<u8>) -> Vec<Value> {
     let mut out = Vec::new();
-    while let Some(at) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| p + 2)
-        .or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4))
-    {
+    while let Some(at) = next_frame_end(buf) {
         let frame: Vec<u8> = buf.drain(..at).collect();
         let text = String::from_utf8_lossy(&frame);
         let mut data = String::new();
@@ -2135,6 +2146,12 @@ fn read_stream(
         // while a slow model thinks before its first token.
         last = std::time::Instant::now();
         st.bytes(&chunk);
+        if buf.len().saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
+            return Err(cut_off_if_shown(
+                st.shown(),
+                ClientError::Protocol("SSE frame exceeded 4 MiB buffer cap".into()),
+            ));
+        }
         buf.extend_from_slice(&chunk);
         for v in stream_frames(&mut buf) {
             if let Err(e) = st.event(&v, sink) {
@@ -2316,9 +2333,22 @@ pub fn is_openrouter_host(host: &str) -> bool {
     host_is(host, "openrouter.ai")
 }
 
+fn retry_after_header(headers: &[(String, String)]) -> Option<u64> {
+    headers.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().parse::<u64>().ok())
+            .flatten()
+    })
+}
+
 /// `openrouter`: the reply came from openrouter.ai, whose 404s name the
 /// account's privacy settings; any other host keeps its own error.
-fn error_of(status: u16, body: &str, openrouter: bool) -> ClientError {
+fn error_of(
+    status: u16,
+    body: &str,
+    headers: &[(String, String)],
+    openrouter: bool,
+) -> ClientError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let msg = v["error"]["message"]
         .as_str()
@@ -2328,10 +2358,21 @@ fn error_of(status: u16, body: &str, openrouter: bool) -> ClientError {
     if openrouter && policy_refusal(status, msg) {
         return ClientError::Protocol(POLICY_REFUSED.to_string());
     }
+    let redacted = grokhub_core::redact_secrets(msg);
+    if status == 400
+        && msg
+            .to_ascii_lowercase()
+            .contains("credit balance is too low")
+    {
+        return ClientError::PaymentRequired {
+            status,
+            message: redacted,
+        };
+    }
     map_http_status(
         status,
-        &grokhub_core::redact_secrets(msg),
-        None,
+        &redacted,
+        retry_after_header(headers),
         AuthKind::ApiKey,
     )
 }
@@ -2377,6 +2418,7 @@ fn prepare_call(
     span_id: &str,
     cancel: &CancelToken,
     stream: bool,
+    park: bool,
 ) -> Result<Prep, ClientError> {
     let (pid, wire_model) = split_provider_model(model)
         .ok_or_else(|| ClientError::Protocol(format!("`{model}` is not a provider model")))?;
@@ -2410,14 +2452,20 @@ fn prepare_call(
         span_id,
         ..EgressReq::new(&url, data)
     };
-    provider_or_park(
-        config_dir,
-        &egress,
-        PROVIDER_TOOL,
-        crate::harness::APPROVAL_TTL,
-        &mut || cancel.is_cancelled(),
-    )
-    .map_err(ClientError::Protocol)?;
+    if park {
+        provider_or_park(
+            config_dir,
+            &egress,
+            PROVIDER_TOOL,
+            crate::harness::APPROVAL_TTL,
+            &mut || cancel.is_cancelled(),
+        )
+        .map_err(ClientError::Protocol)?;
+    } else if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
+        guard_provider(config_dir, &egress)
+    {
+        return Err(ClientError::Protocol(reason));
+    }
     if cancel.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
@@ -2475,7 +2523,7 @@ pub fn call_model(
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, false,
+        config_dir, class, model, effort, req, data, span_id, cancel, false, true,
     )? {
         Prep::Held(turn) => return Ok(*turn),
         Prep::Ready(r) => r,
@@ -2506,7 +2554,7 @@ pub fn call_model(
             &r.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(r.status, &r.body, ready.openrouter));
+        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let mut turn = match ready.p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
@@ -2562,7 +2610,7 @@ pub fn stream_model(
         return Ok(turn);
     }
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, true,
+        config_dir, class, model, effort, req, data, span_id, cancel, true, true,
     )? {
         Prep::Held(turn) => {
             if !turn.text.is_empty() {
@@ -2610,7 +2658,7 @@ pub fn stream_model(
             &s.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(s.status, &text, ready.openrouter));
+        return Err(error_of(s.status, &text, &s.headers, ready.openrouter));
     }
     let headers = std::mem::take(&mut s.headers);
     if ready.p.kind == ProviderKind::OpenAiCompatible {
@@ -2773,6 +2821,7 @@ pub fn probe_model(
         span_id,
         &cancel,
         false,
+        false,
     )? {
         // Held back before the wire (a cancel, a spend hold): that says
         // nothing about the model.
@@ -2802,7 +2851,7 @@ pub fn probe_model(
             &r.headers,
             grokhub_core::now_ms(),
         );
-        return Err(error_of(r.status, &r.body, ready.openrouter));
+        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let turn = match ready.p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
@@ -2847,7 +2896,7 @@ pub fn live_listing(config_dir: &Path, id: &str) -> Result<usize, ClientError> {
         .get(&url, &p.headers(&key))
         .map_err(|e| ClientError::Transport(grokhub_core::redact_secrets(&e)))?;
     if !(200..300).contains(&r.status) {
-        return Err(error_of(r.status, &r.body, p.is_openrouter()));
+        return Err(error_of(r.status, &r.body, &r.headers, p.is_openrouter()));
     }
     let rows = match p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_compatible_catalog(&p.id, &r.body),
@@ -2881,7 +2930,6 @@ fn call_backup(
         tools: !req.tools.is_empty(),
         reasoning: effort_sent || super::lane_needs_reasoning(class),
         ctx_tokens,
-        ceiling_usd_per_m: super::spend::spend_settings().ceiling_usd_per_m,
     };
     let fit = super::policy::Fit {
         needs_image,
@@ -2889,14 +2937,207 @@ fn call_backup(
         ctx_tokens,
         grok_build: false,
     };
+    let bench = super::user_bench::load(config_dir);
+    let quota = grokhub_core::model_registry::store::load_quota(config_dir);
     openrouter_backup(
         reg,
         profiles,
         &super::table::load_table(config_dir),
+        &bench,
+        &quota.openrouter,
         class,
         model,
         &need,
         fit,
         grokhub_core::now_ms(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct DummyFold {
+        events: Vec<Value>,
+    }
+
+    impl StreamFold for DummyFold {
+        fn event(
+            &mut self,
+            v: &Value,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), ClientError> {
+            self.events.push(v.clone());
+            Ok(())
+        }
+
+        fn shown(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn stream_frames_splits_earliest_crlf_or_lf_boundary() {
+        let mut buf = b"data: {\"n\":1}\r\n\r\ndata: {\"n\":2}\n\n".to_vec();
+        let frames = stream_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["n"], 1);
+        assert_eq!(frames[1]["n"], 2);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn read_stream_rejects_unframed_payload_over_cap() {
+        let mut raw = vec![b'a'; MAX_SSE_FRAME_BYTES + 1024];
+        raw.extend_from_slice(b"\n\n");
+        let cancel = CancelToken::new();
+        let mut fold = DummyFold { events: Vec::new() };
+        let err = read_stream(Cursor::new(raw), &cancel, &mut |_| {}, &mut fold).unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn openai_body_merges_assistant_text_and_tool_calls_and_errors_keep_retry_after() {
+        let req = ResponsesRequest {
+            text_format: None,
+            model: "openrouter/vendor/m".into(),
+            effort: None,
+            input: vec![
+                InputItem::Message {
+                    role: "assistant".into(),
+                    content: vec![ContentPart::InputText("checking".into())],
+                },
+                InputItem::FunctionCall {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+            conversation_id: String::new(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+        };
+        let body = openai_body("vendor/m", None, &req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["content"], "checking");
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 1);
+
+        let err_429 = error_of(
+            429,
+            r#"{"error":{"message":"slow down"}}"#,
+            &[("Retry-After".into(), "7".into())],
+            false,
+        );
+        assert_eq!(
+            err_429,
+            ClientError::RateLimited {
+                retry_after_secs: Some(7),
+                message: "slow down".into()
+            }
+        );
+
+        let err_credit = error_of(
+            400,
+            r#"{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            err_credit,
+            ClientError::PaymentRequired { status: 400, .. }
+        ));
+    }
+
+    #[test]
+    fn openrouter_backup_respects_bench_quota_and_probation() {
+        use grokhub_core::model_registry::probation::{Probation, Stage};
+        use grokhub_core::model_registry::quota::{OpenRouterQuota, OpenRouterState};
+        use grokhub_core::model_registry::{ModelMeta, ModelRecord, Prices};
+        let mut reg = Registry::default();
+        let mk = |id: &str| ModelRecord {
+            meta: ModelMeta {
+                id: id.into(),
+                prices: Prices {
+                    prompt: Some(1_000),
+                    completion: Some(2_000),
+                    ..Prices::default()
+                },
+                tool_calling: Some(true),
+                reasoning: Some(true),
+                context_length: Some(128_000),
+                ..ModelMeta::default()
+            },
+            sources: vec![grokhub_core::model_registry::SourceKind::OpenAiCompatible],
+            ..ModelRecord::default()
+        };
+        reg.models.insert(
+            "openrouter/v/primary:free".into(),
+            mk("openrouter/v/primary:free"),
+        );
+        let mut prob_fail = mk("openrouter/v/probfail:free");
+        prob_fail.probation = Some(Probation {
+            stage: Stage::Failed,
+            ..Default::default()
+        });
+        reg.models
+            .insert("openrouter/v/probfail:free".into(), prob_fail);
+        reg.models.insert(
+            "openrouter/v/benched:free".into(),
+            mk("openrouter/v/benched:free"),
+        );
+        reg.models
+            .insert("openrouter/v/paid".into(), mk("openrouter/v/paid"));
+        reg.models
+            .insert("openrouter/v/ok:free".into(), mk("openrouter/v/ok:free"));
+
+        let mut bench = super::super::user_bench::UserBench::default();
+        bench.entries.push(super::super::user_bench::BenchEntry {
+            id: "openrouter/v/benched:free".into(),
+            label: "openrouter/v/benched:free".into(),
+            benched_at_ms: 0,
+        });
+        let free_only = OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            free_daily_remaining: Some(10),
+            ..Default::default()
+        };
+        let need = PickNeed {
+            tools: true,
+            reasoning: true,
+            ctx_tokens: 1_000,
+        };
+        let picked = openrouter_backup(
+            &reg,
+            &BTreeMap::new(),
+            &super::super::table::RoutingTable::default(),
+            &bench,
+            &free_only,
+            "debug",
+            "openrouter/v/primary:free",
+            &need,
+            super::super::policy::Fit {
+                needs_tools: true,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert_eq!(picked.as_deref(), Some("openrouter/v/ok:free"));
+    }
+
+    #[test]
+    fn probe_model_fails_fast_without_parking_a_card() {
+        let dir = crate::harness::test_dir("or-probe-no-park");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        use_vault_for(&dir, std::sync::Arc::new(MemoryVault::default()));
+        let p = add_provider(&dir, "https://api.openai.com/v1", "sk-test-key-1234", 1_000).unwrap();
+        let model = format!("{}/gpt-5", p.id);
+        let err = probe_model(&dir, &model, TrialProbe::Text, "span-1").unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+        assert!(crate::harness::pending_parks(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

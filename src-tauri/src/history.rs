@@ -46,9 +46,10 @@ pub struct ChatRow {
     pub main: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    #[default]
     User,
     Assistant,
     /// Tool steps are not replayed as cards; one muted line names them.
@@ -57,13 +58,19 @@ pub enum Role {
     Thought,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Line {
     pub role: Role,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<grokhub_core::chat_meta::ReplyRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<grokhub_core::chat_meta::ReactionEntry>,
 }
 
 /// A saved chat as the Chat page shows it.
@@ -121,6 +128,9 @@ pub fn pinned_ids(config_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+static PINS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PINS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `/pin`: pins the chat, or unpins it when it is pinned. True when it is
 /// pinned now. A chat with no file yet can't be pinned.
 pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
@@ -130,6 +140,7 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
         let _config = ConfigGuard::set(config_dir);
         grokhub_agent::load_session(id)?;
     }
+    let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ids = pinned_ids(config_dir);
     let pinned = if let Some(at) = ids.iter().position(|p| p == id) {
         ids.remove(at);
@@ -140,7 +151,8 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
     };
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{PINS_FILE}.tmp"));
+    let seq = PINS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{PINS_FILE}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, config_dir.join(PINS_FILE)).map_err(|e| e.to_string())?;
     Ok(pinned)
@@ -159,6 +171,11 @@ fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
 
 /// Marks each row Main, pinned and with its project (from the folder `cwd`
 /// names), then sorts pins first and newest activity first.
+///
+/// Project is set only for conversations the Code agent window bound
+/// (`code_sessions::is_code_marked`). A Hangout New Chat that happens to
+/// share a project cwd stays a Hangout thread — it must not appear as a
+/// Code session.
 fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(ChatRow, T)> {
     let config_dir = grokhub_agent::perm::config_dir();
     let pins = pinned_ids(&config_dir);
@@ -168,7 +185,11 @@ fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(Cha
     for (row, item) in &mut found {
         row.main = main.as_deref() == Some(row.id.as_str());
         row.pinned = row.main || pins.contains(&row.id);
-        row.project = project_of(&nodes, cwd(item), home.as_deref());
+        row.project = if crate::code_sessions::is_code_marked(&config_dir, &row.id) {
+            project_of(&nodes, cwd(item), home.as_deref())
+        } else {
+            None
+        };
     }
     found.sort_by(|(a, _), (b, _)| {
         b.pinned
@@ -236,12 +257,23 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
         })
         .collect();
     let mut out: Vec<Line> = Vec::new();
+    let assign_ids = info.id.starts_with(PREFIX);
+    let mut msg_idx: usize = 0;
+    let mut next_id = || {
+        if assign_ids {
+            let id = format!("m-{msg_idx}");
+            msg_idx += 1;
+            Some(id)
+        } else {
+            None
+        }
+    };
     for (role, text) in grokhub_agent::shown_pairs(info) {
         if role == "thought" {
             out.push(Line {
                 role: Role::Thought,
                 text,
-                unverified: Vec::new(),
+                ..Line::default()
             });
             continue;
         }
@@ -263,23 +295,29 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 _ => out.push(Line {
                     role: Role::Tools,
                     text: name.clone(),
-                    unverified: Vec::new(),
+                    ..Line::default()
                 }),
             },
             (None, true) => {}
             (None, false) if assistant => out.push(Line {
+                id: next_id(),
                 role: Role::Assistant,
                 // The reply's chips block was never shown.
                 text: grokhub_core::objectives::without_markers(
                     &grokhub_core::split_chip_trailer(&text).0,
                 ),
-                unverified: Vec::new(),
+                ..Line::default()
             }),
-            (None, false) => out.push(Line {
-                role: Role::User,
-                text,
-                unverified: Vec::new(),
-            }),
+            (None, false) => {
+                let (reply_to, clean) = grokhub_core::chat_meta::parse_reply_context(&text);
+                out.push(Line {
+                    id: next_id(),
+                    role: Role::User,
+                    text: clean.to_string(),
+                    reply_to,
+                    ..Line::default()
+                });
+            }
         }
     }
     out
@@ -295,11 +333,22 @@ pub fn saved(config_dir: &Path, id: &str) -> Result<SessionInfo, String> {
 /// The chat's newest `limit` lines (at least one), oldest first.
 pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, String> {
     let info = saved(config_dir, id)?;
+    let mut reactions = grokhub_agent::active_reactions(&info);
+    let mut links = grokhub_agent::reply_links(&info);
     let mut all = lines(&info);
     for line in &mut all {
         if line.role == Role::Assistant {
             line.unverified =
                 grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
+        }
+        if let Some(ref msg_id) = line.id {
+            if let Some(mut list) = reactions.remove(msg_id) {
+                list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+                line.reactions = list;
+            }
+            if line.reply_to.is_none() {
+                line.reply_to = links.remove(msg_id);
+            }
         }
     }
     let earlier = all.len().saturating_sub(limit.max(1));
@@ -310,6 +359,118 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
         lines,
         earlier,
     })
+}
+
+/// Toggle an emoji reaction on `message_id` inside a saved shell chat.
+/// Adds or updates the reaction entry, or removes it when toggled again;
+/// assistant messages carry producing `model` and `route` when known, and the
+/// learner's task type and arm when it saw the turn. Every entry carries the
+/// emoji's rating, and the message's vote nudges the router's score for that
+/// arm. A reaction on an answer also teaches tone from the answer's shape
+/// tags. Nothing here leaves the machine.
+pub fn toggle_reaction(
+    config_dir: &Path,
+    id: &str,
+    message_id: &str,
+    emoji: &str,
+) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
+    let id = shell_id(id)?;
+    if emoji == grokhub_core::chat_meta::REPLY_SIGNAL {
+        return Err(NOT_A_REACTION.into());
+    }
+    let _config = ConfigGuard::set(config_dir);
+    let info = grokhub_agent::load_session(id)?;
+    let already = grokhub_agent::active_reactions(&info)
+        .get(message_id)
+        .is_some_and(|list| list.iter().any(|entry| entry.emoji == emoji));
+    let rating = grokhub_core::chat_meta::sentiment_of(emoji).1;
+    let answer = answer_text(&info, message_id);
+    let entry = signal_entry(&info, message_id, emoji, rating, answer.is_some());
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone =
+        grokhub_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
+    let updated = grokhub_agent::route::reactions::record(config_dir, &info, entry, already)?;
+    grokhub_core::learn::hub::note_all(tone);
+    let mut list = grokhub_agent::active_reactions(&updated)
+        .remove(message_id)
+        .unwrap_or_default();
+    list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+    Ok(list)
+}
+
+const NOT_A_REACTION: &str = "That isn't a reaction.";
+
+/// A quoted reply to an answer: its words' praise or correction is that
+/// answer's vote at half an emoji's weight, and teaches tone the same way.
+/// Other replies, and a chat with no file yet, record nothing. Nothing here
+/// leaves the machine.
+pub fn note_quoted_reply(
+    config_dir: &Path,
+    id: &str,
+    reply: &grokhub_core::chat_meta::ReplyRef,
+    words: &str,
+) {
+    if reply.role != "assistant" {
+        return;
+    }
+    let Some((_, rating)) = grokhub_core::chat_meta::reply_sentiment(words) else {
+        return;
+    };
+    let Ok(id) = shell_id(id) else {
+        return;
+    };
+    let _config = ConfigGuard::set(config_dir);
+    let Ok(info) = grokhub_agent::load_session(id) else {
+        return;
+    };
+    let answer = answer_text(&info, &reply.id);
+    let entry = signal_entry(
+        &info,
+        &reply.id,
+        grokhub_core::chat_meta::REPLY_SIGNAL,
+        rating,
+        answer.is_some(),
+    );
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone = grokhub_agent::route::reactions::tone_signals(&info, &entry, false, tags.as_deref());
+    if grokhub_agent::route::reactions::record(config_dir, &info, entry, false).is_ok() {
+        grokhub_core::learn::hub::note_all(tone);
+    }
+}
+
+/// `message_id`'s text when it is an answer in chat `info`.
+fn answer_text(info: &grokhub_agent::SessionInfo, message_id: &str) -> Option<String> {
+    lines(info)
+        .into_iter()
+        .find(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant)
+        .map(|l| l.text)
+}
+
+/// A signal on `message_id` now: the producing model, route, task type and
+/// arm when its turn saved them, else the chat's model for an answer.
+fn signal_entry(
+    info: &grokhub_agent::SessionInfo,
+    message_id: &str,
+    emoji: &str,
+    rating: i8,
+    is_answer: bool,
+) -> grokhub_core::chat_meta::ReactionEntry {
+    let origin = grokhub_agent::turn_routes(info).remove(message_id);
+    let model = match &origin {
+        Some(o) => Some(o.model.clone()),
+        None => (is_answer && !info.model.is_empty()).then(|| info.model.clone()),
+    };
+    grokhub_core::chat_meta::ReactionEntry {
+        message_id: message_id.to_string(),
+        emoji: emoji.to_string(),
+        ts_ms: grokhub_core::now_ms(),
+        model,
+        route: origin.as_ref().map(|o| o.route.clone()),
+        rating: Some(rating),
+        kind: origin.as_ref().and_then(|o| o.kind.clone()),
+        arm: origin.and_then(|o| o.arm),
+        burst: None,
+    }
 }
 
 /// Renames a saved chat. A chat with no file yet can't be renamed.
@@ -722,7 +883,7 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
                     Role::Assistant
                 },
                 text,
-                unverified: Vec::new(),
+                ..Line::default()
             })
             .collect());
     }
@@ -745,7 +906,7 @@ fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
             out.push(Line {
                 role,
                 text,
-                unverified: Vec::new(),
+                ..Line::default()
             });
         }
     }
@@ -975,7 +1136,16 @@ mod tests {
         Line {
             role,
             text: text.into(),
-            unverified: Vec::new(),
+            ..Line::default()
+        }
+    }
+
+    fn msg(id: &str, role: Role, text: &str) -> Line {
+        Line {
+            id: Some(id.into()),
+            role,
+            text: text.into(),
+            ..Line::default()
         }
     }
 
@@ -996,10 +1166,10 @@ mod tests {
         assert_eq!(
             shown.lines,
             vec![
-                line(Role::User, "what does a.txt say?"),
+                msg("m-0", Role::User, "what does a.txt say?"),
                 line(Role::Tools, "read_file"),
                 line(Role::Thought, "The text is on line 1."),
-                line(Role::Assistant, "It says: a typo here."),
+                msg("m-1", Role::Assistant, "It says: a typo here."),
             ]
         );
         let tail = load(&config, id, 2).expect("Show earlier counts the thought");
@@ -1047,8 +1217,8 @@ mod tests {
                 id: id.into(),
                 title: "hello there".into(),
                 lines: vec![
-                    line(Role::User, "hello there"),
-                    line(Role::Assistant, "Hello back.")
+                    msg("m-0", Role::User, "hello there"),
+                    msg("m-1", Role::Assistant, "Hello back.")
                 ],
                 earlier: 0,
             }
@@ -1079,10 +1249,10 @@ mod tests {
         assert_eq!(
             shown.lines,
             vec![
-                line(Role::User, "hello there"),
-                line(Role::Assistant, "Hello back."),
-                line(Role::User, "are you there?"),
-                line(Role::Assistant, "Still here."),
+                msg("m-0", Role::User, "hello there"),
+                msg("m-1", Role::Assistant, "Hello back."),
+                msg("m-2", Role::User, "are you there?"),
+                msg("m-3", Role::Assistant, "Still here."),
             ]
         );
         // Only the newest lines come back past the limit.
@@ -1092,8 +1262,8 @@ mod tests {
             (
                 2,
                 vec![
-                    line(Role::User, "are you there?"),
-                    line(Role::Assistant, "Still here.")
+                    msg("m-2", Role::User, "are you there?"),
+                    msg("m-3", Role::Assistant, "Still here.")
                 ]
             )
         );
@@ -1115,7 +1285,7 @@ mod tests {
             workspace: workspace.clone(),
             mode: PermMode::Ask,
             desktop: false,
-            session: SessionMode::Plan,
+            session: SessionMode::Chat,
             voice: String::new(),
             voice_session: None,
             suggestions: true,
@@ -1166,7 +1336,7 @@ mod tests {
                 .map(|c| (c.label.as_str(), c.view, c.mode.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("Explain step two", None, "plan"),
+                ("Explain step two", None, "chat"),
                 ("See automations", Some("automations"), ""),
             ]
         );
@@ -1175,13 +1345,14 @@ mod tests {
         let lines = load(&config, id, LOAD_CAP).expect("load").lines;
         assert_eq!(
             lines.last(),
-            Some(&line(
+            Some(&msg(
+                "m-1",
                 Role::Assistant,
                 "Plug it in, then pick it in Settings.\n"
             ))
         );
         let saved = crate::chips::follow_ups(&config, id, 1).expect("saved");
-        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "plan"));
+        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "chat"));
         assert_eq!(crate::chips::follow_ups(&config, id, 2), None);
     }
 
@@ -1235,9 +1406,9 @@ mod tests {
         assert_eq!(
             load(&config, id, LOAD_CAP).expect("load").lines,
             vec![
-                line(Role::User, "read a.txt"),
+                msg("m-0", Role::User, "read a.txt"),
                 line(Role::Tools, "read_file"),
-                line(Role::Assistant, "It says alpha."),
+                msg("m-1", Role::Assistant, "It says alpha."),
             ]
         );
     }
@@ -1297,7 +1468,7 @@ mod tests {
         assert_eq!(forget(&config, id, true, Some("keep this"), 0), Ok(true));
         assert_eq!(forget(&config, id, false, Some("never said"), 0), Ok(false));
         let shown = load(&config, id, LOAD_CAP).expect("load");
-        assert_eq!(shown.lines, vec![line(Role::User, "keep this")]);
+        assert_eq!(shown.lines, vec![msg("m-0", Role::User, "keep this")]);
 
         let next = Model::new("Ok.", false);
         turn(id, &config, &workspace, Arc::clone(&next), "what now");
@@ -1610,6 +1781,44 @@ mod tests {
     }
 
     #[test]
+    fn a_hangout_chat_with_a_project_cwd_is_not_a_code_session() {
+        let config = temp_dir("hangout-cwd-cfg");
+        let pier = temp_dir("hangout-cwd-pier");
+        turn(
+            "shell-hangout-cwd",
+            &config,
+            &pier,
+            Model::new("Ok.", false),
+            "chat while a project is open",
+        );
+        crate::projects::save(
+            &config,
+            &[node(
+                "p1",
+                "Pier",
+                ProjectKind::Project,
+                &pier.to_string_lossy(),
+                None,
+            )],
+        )
+        .expect("save projects");
+        let row = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("row");
+        assert_eq!(
+            row.project, None,
+            "Hangout New Chat must not become a Code session from cwd alone"
+        );
+        crate::code_sessions::mark_for_test(&config, "shell-hangout-cwd");
+        let marked = list(&config)
+            .into_iter()
+            .find(|r| r.id == "shell-hangout-cwd")
+            .expect("marked");
+        assert_eq!(marked.project.as_deref(), Some("p1"));
+    }
+
+    #[test]
     fn a_project_lists_its_chats_and_pin_moves_a_chat_to_the_top() {
         let config = temp_dir("tree-cfg");
         let (ws_pier, ws_other) = (temp_dir("tree-pier"), temp_dir("tree-other"));
@@ -1620,6 +1829,9 @@ mod tests {
         ] {
             turn(id, &config, ws, Model::new("Ok.", false), text);
         }
+        // Code sessions need the durable mark; cwd alone is Hangout.
+        crate::code_sessions::mark_for_test(&config, "shell-tree-a");
+        crate::code_sessions::mark_for_test(&config, "shell-tree-b");
         crate::projects::save(
             &config,
             &[
@@ -2098,5 +2310,159 @@ mod tests {
             Vec::<StepRow>::new()
         );
         assert_eq!(step_search(&config, "  "), Vec::<StepRow>::new());
+    }
+
+    #[test]
+    fn reply_quote_and_reactions_persist_through_load_with_model_and_route() {
+        let (config, workspace) = (temp_dir("reply-react-cfg"), temp_dir("reply-react-ws"));
+        let id = "shell-history-reply-react";
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("First answer from agent.", false),
+            "hello",
+        );
+        {
+            let _guard = ConfigGuard::set(&config);
+            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
+                .expect("turn route");
+        }
+        let quoted = grokhub_core::chat_meta::format_reply_context(
+            &grokhub_core::chat_meta::ReplyRef {
+                id: "m-1".into(),
+                role: "assistant".into(),
+                text: "First answer from agent.".into(),
+            },
+        );
+        let follow_up_model = Model::new("Got the quote.", false);
+        turn(
+            id,
+            &config,
+            &workspace,
+            Arc::clone(&follow_up_model),
+            &format!("{quoted}follow up question"),
+        );
+        let sent = follow_up_model.messages(0);
+        assert!(
+            sent.iter().any(|(role, body)| {
+                role == "user"
+                    && body.contains("[Replying to message m-1: \"First answer from agent.\"]")
+                    && body.contains("<!--reply:")
+                    && body.contains("follow up question")
+            }),
+            "agent must receive quoted id and text: {sent:?}"
+        );
+
+        let user_pills =
+            toggle_reaction(&config, id, "m-0", "🔥").expect("react to user message");
+        assert_eq!(user_pills.len(), 1);
+        assert_eq!(user_pills[0].message_id, "m-0");
+        assert_eq!(user_pills[0].emoji, "🔥");
+        assert_eq!(user_pills[0].model, None);
+        assert_eq!(user_pills[0].route, None);
+
+        let agent_pills =
+            toggle_reaction(&config, id, "m-1", "👍").expect("react to assistant message");
+        assert_eq!(agent_pills.len(), 1);
+        assert_eq!(agent_pills[0].message_id, "m-1");
+        assert_eq!(agent_pills[0].emoji, "👍");
+        assert_eq!(agent_pills[0].rating, Some(1));
+        assert_eq!(agent_pills[0].model.as_deref(), Some("grok-4.20"));
+        assert_eq!(agent_pills[0].route.as_deref(), Some("xai/medium"));
+
+        let switched = toggle_reaction(&config, id, "m-1", "❤️").expect("add second emoji");
+        assert_eq!(switched.len(), 2);
+        let after_remove = toggle_reaction(&config, id, "m-1", "👍").expect("toggle 👍 off");
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].emoji, "❤️");
+
+        let shown = load(&config, id, LOAD_CAP).expect("load");
+        assert_eq!(shown.lines[0].id.as_deref(), Some("m-0"));
+        assert_eq!(shown.lines[0].reactions.len(), 1);
+        assert_eq!(shown.lines[0].reactions[0].emoji, "🔥");
+
+        assert_eq!(shown.lines[1].id.as_deref(), Some("m-1"));
+        assert_eq!(shown.lines[1].reactions.len(), 1);
+        assert_eq!(shown.lines[1].reactions[0].emoji, "❤️");
+        assert_eq!(shown.lines[1].reactions[0].model.as_deref(), Some("grok-4.20"));
+        assert_eq!(shown.lines[1].reactions[0].route.as_deref(), Some("xai/medium"));
+
+        assert_eq!(shown.lines[2].id.as_deref(), Some("m-2"));
+        assert_eq!(shown.lines[2].text, "follow up question");
+        assert_eq!(
+            shown.lines[2].reply_to,
+            Some(grokhub_core::chat_meta::ReplyRef {
+                id: "m-1".into(),
+                role: "assistant".into(),
+                text: "First answer from agent.".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn reactions_remap_on_forget_clear_on_compaction_and_toggle_pin_is_concurrent_safe() {
+        let (config, workspace) = (temp_dir("remap-pin-cfg"), temp_dir("remap-pin-ws"));
+        let id = "shell-remap-drift";
+        turn(id, &config, &workspace, Model::new("first answer", false), "first ask");
+        turn(id, &config, &workspace, Model::new("second answer", false), "second ask");
+        {
+            let _guard = ConfigGuard::set(&config);
+            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None).expect("route");
+        }
+        toggle_reaction(&config, id, "m-1", "👍").expect("react first answer");
+        toggle_reaction(&config, id, "m-3", "❤️").expect("react second answer");
+
+        // Forget first ask (m-0): surviving messages shift (m-1 -> m-0, m-2 -> m-1, m-3 -> m-2).
+        assert_eq!(forget(&config, id, false, Some("first ask"), 0), Ok(true));
+        let after_forget = load(&config, id, LOAD_CAP).expect("load after forget");
+        assert_eq!(after_forget.lines[0].text, "first answer");
+        assert_eq!(after_forget.lines[0].id.as_deref(), Some("m-0"));
+        assert_eq!(after_forget.lines[0].reactions.len(), 1);
+        assert_eq!(after_forget.lines[0].reactions[0].emoji, "👍");
+        assert_eq!(after_forget.lines[1].text, "second ask");
+        assert!(after_forget.lines[1].reactions.is_empty());
+        assert_eq!(after_forget.lines[2].text, "second answer");
+        assert_eq!(after_forget.lines[2].reactions.len(), 1);
+        assert_eq!(after_forget.lines[2].reactions[0].emoji, "❤️");
+
+        // Compaction clears pre-compaction reaction ids so they never attach onto kept turns.
+        {
+            let _guard = ConfigGuard::set(&config);
+            grokhub_agent::record_compaction(
+                id,
+                "",
+                "grok-4.20",
+                &[grokhub_agent::InputItem::Message {
+                    role: "user".into(),
+                    content: vec![grokhub_agent::ContentPart::InputText("fresh".into())],
+                }],
+                &grokhub_agent::Usage::default(),
+                "",
+            )
+            .expect("compaction");
+        }
+        let after_compact = load(&config, id, LOAD_CAP).expect("load after compact");
+        assert!(after_compact.lines[0].reactions.is_empty());
+
+        // Concurrent toggle_pin across 8 chats loses zero pins.
+        let mut chat_ids = Vec::new();
+        for idx in 0..8 {
+            let cid = format!("shell-pin-conc-{idx}");
+            turn(&cid, &config, &workspace, Model::new("ok", false), "hi");
+            chat_ids.push(cid);
+        }
+        std::thread::scope(|s| {
+            for cid in &chat_ids {
+                let cfg = &config;
+                s.spawn(move || {
+                    assert_eq!(toggle_pin(cfg, cid), Ok(true));
+                });
+            }
+        });
+        let saved = pinned_ids(&config);
+        for cid in &chat_ids {
+            assert!(saved.contains(cid), "missing pin {cid} in {saved:?}");
+        }
     }
 }

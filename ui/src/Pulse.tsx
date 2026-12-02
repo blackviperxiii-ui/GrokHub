@@ -27,6 +27,7 @@ import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
+import "./Workboard.css";
 
 export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
 export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot something worth doing.";
@@ -99,7 +100,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         <button type="button" className="quiet" onClick={onClose}>
           Cancel
         </button>
-        <button type="button" disabled={saving || text === null} onClick={() => void save()}>
+        <button type="button" className="wb-primary-btn" disabled={saving || text === null} onClick={() => void save()}>
           Save
         </button>
       </div>
@@ -291,13 +292,12 @@ export function Pulse({
   }
 
   function copyIssue(id: string) {
-    pulseReviewIssue(id).then(
-      async ({ text, copied }) => {
+    pulseReviewIssue(id)
+      .then(async ({ text, copied }) => {
         await navigator.clipboard.writeText(text);
         ok(copied);
-      },
-      fail,
-    );
+      })
+      .catch(fail);
   }
 
   async function run(idea: PulseIdea) {
@@ -405,7 +405,7 @@ export function Pulse({
         {tab === "feed" && (
           <button
             type="button"
-            className="quiet icon-button"
+            className="quiet icon-button pulse-instructions-btn"
             aria-label="Edit feed instructions"
             title="Edit feed instructions"
             aria-expanded={editing}
@@ -448,6 +448,7 @@ export function Pulse({
                 busy={busy}
                 onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
                 onDiscuss={() => void discuss(post.id)}
+                onDismiss={() => void act(post.id, "dismiss")}
                 // Opening the source counts as engagement for card taste; quietly.
                 onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
                 onOpenFailed={fail}
@@ -487,7 +488,7 @@ export function Pulse({
         <div className="feed-empty">
           <p className="empty">{page.note || FEED_EMPTY}</p>
           {onOpenInterests && (
-            <button type="button" className="quiet" onClick={onOpenInterests}>
+            <button type="button" className="wb-primary-btn" onClick={onOpenInterests}>
               {ADD_INTERESTS}
             </button>
           )}
@@ -495,7 +496,11 @@ export function Pulse({
       )}
       {page && tab === "ideas" && (
         <>
-          {ideaCount === 0 && <p className="empty">{IDEAS_EMPTY}</p>}
+          {ideaCount === 0 && (
+            <div className="wb-empty-state">
+              <p className="empty">{IDEAS_EMPTY}</p>
+            </div>
+          )}
           {page.ideas.map((group) => (
             <div key={group.label || "top"} className="idea-group">
               {group.label && <h3>{group.label}</h3>}
@@ -518,6 +523,7 @@ export function Pulse({
                       )
                     }
                     onNotInterested={() => void act(idea.id, "notInterested", NOT_INTERESTED_NOTE)}
+                    onDismiss={() => void act(idea.id, "dismiss")}
                     onChip={(c) => void chip(idea.id, c)}
                     onDiscuss={() => void discuss(idea.id)}
                   />

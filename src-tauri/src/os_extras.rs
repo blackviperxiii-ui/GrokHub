@@ -7,7 +7,7 @@
 //! session bus on Linux) the plugin drops it and the turn carries on.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use grokhub_agent::PermAnswer;
@@ -69,6 +69,7 @@ pub fn parse_action(id: &str) -> Option<Clicked> {
 
 /// A notification goes out only while it is switched on and the window is
 /// not the one in front.
+#[cfg(test)]
 pub fn should_notify(focused: bool, enabled: bool) -> bool {
     enabled && !focused
 }
@@ -77,12 +78,136 @@ pub fn should_notify(focused: bool, enabled: bool) -> bool {
 /// notifications are on and allowed, the window is not the one in front, and
 /// it isn't quiet hours. "Only important" doesn't hold it back: the ping is
 /// its own opt-in.
+#[cfg(test)]
 pub fn companion_ping_ok(enabled: bool, focused: bool, quiet: bool) -> bool {
     should_notify(focused, enabled) && !quiet
 }
 
 /// The page's event for the bell: a game companion ping went out.
 pub const GAME_NOTICE_EVENT: &str = "game-companion-notice";
+
+/// Delivery urgency tier for desktop notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationTier {
+    /// Bypass "Only important": approvals, completed replies, blocked cards.
+    Urgent,
+    /// Standard completion notices suppressed under "Only important".
+    Standard,
+    /// Low-noise background notices obeying quiet hours and game suppression.
+    Quiet,
+}
+
+/// Logical desktop notification events routed through `deliver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    PermissionAsk,
+    ReplyFinished,
+    AutomationFinished,
+    WorkboardBlocked,
+    GameLaunch,
+    ProactiveReminder,
+}
+
+/// Pure tier lookup table mapping each notification kind to its urgency tier.
+pub const fn tier(kind: NotificationKind) -> NotificationTier {
+    match kind {
+        NotificationKind::PermissionAsk
+        | NotificationKind::ReplyFinished
+        | NotificationKind::WorkboardBlocked => NotificationTier::Urgent,
+        NotificationKind::AutomationFinished => NotificationTier::Standard,
+        NotificationKind::GameLaunch | NotificationKind::ProactiveReminder => {
+            NotificationTier::Quiet
+        }
+    }
+}
+
+/// Inputs evaluated by the pure `decide_delivery` notification gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryInput {
+    pub kind: NotificationKind,
+    pub enabled: bool,
+    pub notify_important: bool,
+    pub focused: bool,
+    pub quiet: bool,
+    pub gaming: bool,
+    pub remote_owned: bool,
+}
+
+/// Pure delivery decision returned by `decide_delivery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryDecision {
+    pub os_toast: bool,
+    pub tray_dot: bool,
+}
+
+/// Pure notification gate deciding whether an OS toast and tray unread badge apply.
+pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
+    if !input.enabled || input.remote_owned || input.focused {
+        return DeliveryDecision {
+            os_toast: false,
+            tray_dot: false,
+        };
+    }
+    let allowed = match tier(input.kind) {
+        NotificationTier::Urgent => true,
+        NotificationTier::Standard => !input.notify_important,
+        NotificationTier::Quiet => match input.kind {
+            NotificationKind::GameLaunch => !input.quiet,
+            NotificationKind::ProactiveReminder => !input.quiet && !input.gaming,
+            _ => !input.quiet,
+        },
+    };
+    DeliveryDecision {
+        os_toast: allowed,
+        tray_dot: allowed,
+    }
+}
+
+static UNREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Current count of unread background notifications shown on the tray tooltip.
+#[cfg(test)]
+pub fn unread_count() -> usize {
+    UNREAD_COUNT.load(Ordering::Relaxed)
+}
+
+/// Tray tooltip string reflecting unread background notification count.
+pub fn tray_tooltip(unread: usize) -> String {
+    let product = grokhub_core::brand::product_name();
+    if unread == 0 {
+        product.to_string()
+    } else {
+        format!("{product} • {unread} unread")
+    }
+}
+
+fn sync_tray_unread(app: &AppHandle, count: usize) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tray_tooltip(count)));
+    }
+}
+
+/// Increments the tray unread badge when a background notification fires.
+pub fn mark_unread(app: &AppHandle) {
+    let next = UNREAD_COUNT
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    sync_tray_unread(app, next);
+}
+
+/// Clears any unread tray indicator once the person returns to any app window.
+pub fn clear_unread(app: &AppHandle) {
+    if UNREAD_COUNT.swap(0, Ordering::Relaxed) > 0 {
+        sync_tray_unread(app, 0);
+    }
+}
+
+/// True when any webview window in this app currently holds focus.
+pub fn app_focused(app: &AppHandle) -> bool {
+    app.webview_windows()
+        .values()
+        .any(|window| window.is_focused().unwrap_or(false))
+}
 
 /// The classic app's tray flags. Old systemd units and scripts pass them,
 /// so they start the shell the way a login start does.
@@ -277,17 +402,9 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
         return;
     };
     let state = app.state::<ShellState>();
+    // No step waits on a person's yes now: the click only clears the ask.
     let answered = state.notified.answer_notification(id, |ask| {
-        let session = state
-            .chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&ask.conversation_id)
-            .cloned();
         crate::helper_asks::answered(&ask.conversation_id, &ask.call_id);
-        if let Some(session) = session {
-            session.answer(&ask.call_id, answer);
-        }
     });
     if let Some(ask) = answered {
         let _ = app.emit(
@@ -303,24 +420,6 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
     }
 }
 
-/// Notifications are on, the window is in the background, and the chat is
-/// the window's own: a paired browser's chat notifies nobody here.
-fn wanted(app: &AppHandle, conversation_id: &str) -> bool {
-    if app
-        .state::<Arc<crate::remote::WebAccess>>()
-        .owns(conversation_id)
-    {
-        return false;
-    }
-    let enabled = crate::current(&app.state::<ShellState>()).notifications
-        && capabilities::current().notifications;
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|window| window.is_focused().ok())
-        .unwrap_or(false);
-    should_notify(focused, enabled)
-}
-
 fn notify(app: &AppHandle, id: i32, title: &str, body: &str, ask: bool) {
     let mut note = app.notification().builder().id(id).title(title).body(body);
     if ask {
@@ -329,6 +428,44 @@ fn notify(app: &AppHandle, id: i32, title: &str, body: &str, ask: bool) {
     if let Err(err) = note.show() {
         eprintln!("notifications: {err}");
     }
+}
+
+/// Single desktop notification delivery gate checking focus, settings, quiet hours,
+/// gaming guard, and remote session ownership, and updating the tray unread dot.
+fn deliver(
+    app: &AppHandle,
+    kind: NotificationKind,
+    conversation_id: Option<&str>,
+    id_fn: impl FnOnce() -> i32,
+    title: &str,
+    body: &str,
+    ask: bool,
+) -> bool {
+    let state = app.state::<ShellState>();
+    let settings = crate::current(&state);
+    let enabled = settings.notifications && capabilities::current().notifications;
+    let remote_owned =
+        conversation_id.is_some_and(|cid| app.state::<Arc<crate::remote::WebAccess>>().owns(cid));
+    let quiet = quiet_now(&state.config_dir, grokhub_core::now_ms());
+    let gaming = grokhub_desktop::game_guard::peek().gaming;
+    let decision = decide_delivery(DeliveryInput {
+        kind,
+        enabled,
+        notify_important: settings.notify_important,
+        focused: app_focused(app),
+        quiet,
+        gaming,
+        remote_owned,
+    });
+    if !decision.os_toast {
+        return false;
+    }
+    let id = id_fn();
+    notify(app, id, title, body, ask);
+    if decision.tray_dot {
+        mark_unread(app);
+    }
+    true
 }
 
 /// Chat's notifications: an OK to give, with Deny and Open, and a finished
@@ -344,17 +481,17 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
         UiEvent::Permission {
             id, title, action, ..
         } => {
-            if !wanted(app, conversation_id) {
-                return;
-            }
-            let ask = state.notified.add(Ask {
-                conversation_id: conversation_id.to_string(),
-                call_id: id.clone(),
-            });
             let product = grokhub_core::brand::product_name();
-            notify(
+            deliver(
                 app,
-                ask,
+                NotificationKind::PermissionAsk,
+                Some(conversation_id),
+                || {
+                    state.notified.add(Ask {
+                        conversation_id: conversation_id.to_string(),
+                        call_id: id.clone(),
+                    })
+                },
                 &format!("{product} wants to run {}", short(title, DETAIL_CHARS)),
                 &short(action, DETAIL_CHARS),
                 true,
@@ -365,10 +502,12 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
             if !retired.is_empty() {
                 let _ = app.notification().remove_active(retired);
             }
-            if says_finished(stop) && wanted(app, conversation_id) {
-                notify(
+            if says_finished(stop) {
+                deliver(
                     app,
-                    state.notified.fresh_id(),
+                    NotificationKind::ReplyFinished,
+                    Some(conversation_id),
+                    || state.notified.fresh_id(),
                     "Reply finished",
                     "Grok's reply is ready.",
                     false,
@@ -394,39 +533,28 @@ pub fn answered_in_window(
 
 /// A Run now finished while the window was in the background.
 pub fn automation_finished(app: &AppHandle, name: &str) {
-    // "Only important" keeps the OKs and replies, not finished automations.
-    let settings = crate::current(&app.state::<ShellState>());
-    let enabled = settings.notifications
-        && !settings.notify_important
-        && capabilities::current().notifications;
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|window| window.is_focused().ok())
-        .unwrap_or(false);
-    if should_notify(focused, enabled) {
-        let id = app.state::<ShellState>().notified.fresh_id();
-        notify(
-            app,
-            id,
-            "Automation finished",
-            &short(name, DETAIL_CHARS),
-            false,
-        );
-    }
+    deliver(
+        app,
+        NotificationKind::AutomationFinished,
+        None,
+        || app.state::<ShellState>().notified.fresh_id(),
+        "Automation finished",
+        &short(name, DETAIL_CHARS),
+        false,
+    );
 }
 
 /// An auto-resume stopped for the day: the card waits for you in Blocked.
 pub fn auto_resume_stopped(app: &AppHandle, text: &str) {
-    let enabled = crate::current(&app.state::<ShellState>()).notifications
-        && capabilities::current().notifications;
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|window| window.is_focused().ok())
-        .unwrap_or(false);
-    if should_notify(focused, enabled) {
-        let id = app.state::<ShellState>().notified.fresh_id();
-        notify(app, id, "Workboard", &short(text, DETAIL_CHARS), false);
-    }
+    deliver(
+        app,
+        NotificationKind::WorkboardBlocked,
+        None,
+        || app.state::<ShellState>().notified.fresh_id(),
+        "Workboard",
+        &short(text, DETAIL_CHARS),
+        false,
+    );
 }
 
 /// Whether it is quiet hours now (Settings → Behavior), in local time.
@@ -441,19 +569,18 @@ fn quiet_now(config_dir: &std::path::Path, now: u64) -> bool {
 /// A game launch card went up with the ping on: one quiet notification with
 /// the card's title and body, and the same line in the bell.
 pub fn game_launch(app: &AppHandle, card: &grokhub_core::UpdateCard) {
-    let state = app.state::<ShellState>();
-    let enabled = crate::current(&state).notifications && capabilities::current().notifications;
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|window| window.is_focused().ok())
-        .unwrap_or(false);
-    let quiet = quiet_now(&state.config_dir, grokhub_core::now_ms());
-    if !companion_ping_ok(enabled, focused, quiet) {
+    let body = card.body.clone().unwrap_or_default();
+    if !deliver(
+        app,
+        NotificationKind::GameLaunch,
+        None,
+        || app.state::<ShellState>().notified.fresh_id(),
+        &card.title,
+        &short(&body, DETAIL_CHARS),
+        false,
+    ) {
         return;
     }
-    let body = card.body.clone().unwrap_or_default();
-    let id = state.notified.fresh_id();
-    notify(app, id, &card.title, &short(&body, DETAIL_CHARS), false);
     let line = if body.is_empty() {
         card.title.clone()
     } else {
@@ -470,31 +597,47 @@ static REMINDERS: Mutex<()> = Mutex::new(());
 /// quiet hours. The day's count lives in `ping_gate.json` beside
 /// `proactive.json`, so a relaunch keeps it.
 pub fn proactive_reminder(app: &AppHandle, title: &str) {
-    let enabled = crate::current(&app.state::<ShellState>()).notifications
-        && capabilities::current().notifications;
-    if !enabled {
+    let state = app.state::<ShellState>();
+    let settings = crate::current(&state);
+    let now = grokhub_core::now_ms();
+    let quiet = quiet_now(&state.config_dir, now);
+    let gaming = grokhub_desktop::game_guard::peek().gaming;
+    let preview = decide_delivery(DeliveryInput {
+        kind: NotificationKind::ProactiveReminder,
+        enabled: settings.notifications && capabilities::current().notifications,
+        notify_important: settings.notify_important,
+        focused: app_focused(app),
+        quiet,
+        gaming,
+        remote_owned: false,
+    });
+    if !preview.os_toast {
         return;
     }
-    let now = grokhub_core::now_ms();
-    let config_dir = app.state::<ShellState>().config_dir.clone();
-    let quiet = quiet_now(&config_dir, now);
     let day = crate::nudges::local_day(now, crate::scheduler::utc_offset().unwrap_or(0));
     let ask = grokhub_core::pulse::PingAsk {
         time_sensitive: true,
-        game_running: grokhub_desktop::game_guard::peek().gaming,
+        game_running: gaming,
         quiet_hours: quiet,
         day: &day,
     };
     {
         let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gate = grokhub_core::pulse::PingGate::load(&config_dir);
+        let mut gate = grokhub_core::pulse::PingGate::load(&state.config_dir);
         if !gate.take(&ask) {
             return;
         }
-        let _ = gate.save(&config_dir);
+        let _ = gate.save(&state.config_dir);
     }
-    let id = app.state::<ShellState>().notified.fresh_id();
-    notify(app, id, "Coming up", &short(title, DETAIL_CHARS), false);
+    deliver(
+        app,
+        NotificationKind::ProactiveReminder,
+        None,
+        || state.notified.fresh_id(),
+        "Coming up",
+        &short(title, DETAIL_CHARS),
+        false,
+    );
 }
 
 fn hotkey(app: &AppHandle, on: bool) -> Result<(), String> {
@@ -798,5 +941,119 @@ mod tests {
             assert_eq!(parse_answer(answer_word(answer)), Ok(answer));
         }
         assert_eq!(answer_word(PermAnswer::Cancel), "deny");
+    }
+
+    #[test]
+    fn tier_table_maps_every_notification_kind() {
+        assert_eq!(
+            tier(NotificationKind::PermissionAsk),
+            NotificationTier::Urgent
+        );
+        assert_eq!(
+            tier(NotificationKind::ReplyFinished),
+            NotificationTier::Urgent
+        );
+        assert_eq!(
+            tier(NotificationKind::WorkboardBlocked),
+            NotificationTier::Urgent
+        );
+        assert_eq!(
+            tier(NotificationKind::AutomationFinished),
+            NotificationTier::Standard
+        );
+        assert_eq!(tier(NotificationKind::GameLaunch), NotificationTier::Quiet);
+        assert_eq!(
+            tier(NotificationKind::ProactiveReminder),
+            NotificationTier::Quiet
+        );
+    }
+
+    #[test]
+    fn deliver_gate_suppresses_when_focused_and_enforces_tier_rules() {
+        let base = DeliveryInput {
+            kind: NotificationKind::AutomationFinished,
+            enabled: true,
+            notify_important: false,
+            focused: false,
+            quiet: false,
+            gaming: false,
+            remote_owned: false,
+        };
+        assert_eq!(
+            decide_delivery(base),
+            DeliveryDecision {
+                os_toast: true,
+                tray_dot: true
+            }
+        );
+        // Any focused app window suppresses both toast and unread tray badge.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                focused: true,
+                kind: NotificationKind::PermissionAsk,
+                ..base
+            }),
+            DeliveryDecision {
+                os_toast: false,
+                tray_dot: false
+            }
+        );
+        // "Only important" drops Standard automation finishes but keeps Urgent asks.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                notify_important: true,
+                kind: NotificationKind::AutomationFinished,
+                ..base
+            }),
+            DeliveryDecision {
+                os_toast: false,
+                tray_dot: false
+            }
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                notify_important: true,
+                kind: NotificationKind::PermissionAsk,
+                ..base
+            }),
+            DeliveryDecision {
+                os_toast: true,
+                tray_dot: true
+            }
+        );
+        // Quiet reminders respect both quiet hours and active gaming.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::ProactiveReminder,
+                gaming: true,
+                ..base
+            }),
+            DeliveryDecision {
+                os_toast: false,
+                tray_dot: false
+            }
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::GameLaunch,
+                quiet: true,
+                ..base
+            }),
+            DeliveryDecision {
+                os_toast: false,
+                tray_dot: false
+            }
+        );
+    }
+
+    #[test]
+    fn tray_tooltip_shows_unread_count_only_when_nonzero() {
+        let product = grokhub_core::brand::product_name();
+        assert_eq!(tray_tooltip(0), product);
+        assert_eq!(tray_tooltip(3), format!("{product} • 3 unread"));
+        UNREAD_COUNT.store(2, Ordering::Relaxed);
+        assert_eq!(unread_count(), 2);
+        UNREAD_COUNT.store(0, Ordering::Relaxed);
+        assert_eq!(unread_count(), 0);
     }
 }

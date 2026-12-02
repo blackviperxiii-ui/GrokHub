@@ -35,6 +35,10 @@ pub struct FeedbackStore {
     pub schema: u32,
     #[serde(default)]
     pub classes: BTreeMap<String, ClassFeedback>,
+    #[serde(default)]
+    pub last_finished_at: u64,
+    #[serde(default)]
+    pub last_episode_ids: Vec<String>,
 }
 
 impl FeedbackStore {
@@ -92,17 +96,47 @@ pub fn absorb_outcomes(
     now_ms: u64,
 ) {
     let _ = now_ms;
+    let mut max_ts = 0_u64;
+    let mut max_ids: Vec<String> = Vec::new();
     for o in outcomes {
+        if matches!(o.result, OutcomeResult::Pending) {
+            continue;
+        }
         let ep = if o.episode.is_empty() {
             o.task.as_str()
         } else {
             o.episode.as_str()
         };
-        let Some(attn) = attn_by_episode.get(ep) else {
+        let event_ts = o.at.max(o.finished_at);
+        if event_ts < store.last_finished_at
+            || (event_ts == store.last_finished_at
+                && store.last_episode_ids.iter().any(|id| id == ep))
+        {
+            continue;
+        }
+        if event_ts > max_ts {
+            max_ts = event_ts;
+            max_ids.clear();
+            max_ids.push(ep.to_string());
+        } else if event_ts == max_ts && !max_ids.iter().any(|id| id == ep) {
+            max_ids.push(ep.to_string());
+        }
+        let key = if attn_by_episode.contains_key(ep) {
+            Some(ep)
+        } else if o.episode.is_empty() {
+            o.task
+                .match_indices(':')
+                .map(|(at, _)| &o.task[..at])
+                .find(|prefix| attn_by_episode.contains_key(*prefix))
+        } else {
+            None
+        };
+        let Some(key) = key else {
             continue;
         };
+        let attn = &attn_by_episode[key];
         let class = class_by_episode
-            .get(ep)
+            .get(key)
             .map(String::as_str)
             .unwrap_or(o.task.as_str());
         let stayed = attn.starts_with("attn:stay") || attn.starts_with("attn:deescalate");
@@ -119,6 +153,18 @@ pub fn absorb_outcomes(
             && o.reasons.iter().any(|r| r == "verify_ok" || r == "done")
         {
             store.note_over_care(class);
+        }
+    }
+    if !max_ids.is_empty() {
+        if max_ts > store.last_finished_at {
+            store.last_finished_at = max_ts;
+            store.last_episode_ids = max_ids;
+        } else if max_ts == store.last_finished_at {
+            for id in max_ids {
+                if !store.last_episode_ids.contains(&id) {
+                    store.last_episode_ids.push(id);
+                }
+            }
         }
     }
 }
@@ -177,5 +223,76 @@ mod tests {
         absorb_outcomes(&mut s, &[o], &attn, &classes, 2);
         assert!(s.bias("chat:default") > 0);
         assert_eq!(s.classes["chat:default"].under_care, 1);
+    }
+
+    #[test]
+    fn absorb_outcomes_skips_pending_and_replayed_outcomes() {
+        let mut s = FeedbackStore::default();
+        let mut attn = BTreeMap::new();
+        attn.insert("ep-done".into(), "attn:stay".into());
+        attn.insert("ep-pend".into(), "attn:stay".into());
+        let mut classes = BTreeMap::new();
+        classes.insert("ep-done".into(), "chat:default".into());
+        classes.insert("ep-pend".into(), "chat:default".into());
+        let done = TaskOutcome {
+            episode: "ep-done".into(),
+            task: "chat:default".into(),
+            result: OutcomeResult::Failure,
+            reasons: vec![REASON_CORRECTION.into()],
+            finished_at: 100,
+            ..TaskOutcome::default()
+        };
+        let pend = TaskOutcome {
+            episode: "ep-pend".into(),
+            task: "chat:default".into(),
+            result: OutcomeResult::Pending,
+            reasons: vec![REASON_CORRECTION.into()],
+            finished_at: 200,
+            ..TaskOutcome::default()
+        };
+        absorb_outcomes(&mut s, &[done.clone(), pend.clone()], &attn, &classes, 300);
+        assert_eq!(s.classes["chat:default"].under_care, 1);
+        assert_eq!(s.last_finished_at, 100);
+        assert_eq!(s.last_episode_ids, vec!["ep-done".to_string()]);
+        absorb_outcomes(&mut s, &[done, pend], &attn, &classes, 400);
+        assert_eq!(s.classes["chat:default"].under_care, 1);
+    }
+
+    #[test]
+    fn absorb_outcomes_learns_from_late_superseded_correction_and_task_prefix() {
+        let mut s = FeedbackStore::default();
+        let mut attn = BTreeMap::new();
+        attn.insert("ep-1".into(), "attn:stay".into());
+        attn.insert("ep-2".into(), "attn:stay".into());
+        let mut classes = BTreeMap::new();
+        classes.insert("ep-1".into(), "chat:default".into());
+        classes.insert("ep-2".into(), "code:edit-small".into());
+
+        // ep-1 starts Pending at t=100; ep-2 finishes at t=200 advancing the watermark.
+        let ep1 = TaskOutcome::finished(
+            "ep-1:1",
+            "topic:wifi",
+            &grokhub_core::outcome::OutcomeSignals::default(),
+            100,
+        );
+        let ep2 = TaskOutcome {
+            episode: "ep-2".into(),
+            task: "ep-2:1".into(),
+            result: OutcomeResult::Success,
+            reasons: vec!["verify_ok".into()],
+            finished_at: 200,
+            at: 200,
+            ..TaskOutcome::default()
+        };
+        absorb_outcomes(&mut s, &[ep1.clone(), ep2.clone()], &attn, &classes, 250);
+        assert_eq!(s.last_finished_at, 200);
+        assert_eq!(s.bias("chat:default"), 0);
+
+        // Late correction on ep-1 keeps finished_at=100 but sets at=300; empty episode resolves via task prefix.
+        let ep1_corrected = ep1.superseded(REASON_CORRECTION, 300);
+        absorb_outcomes(&mut s, &[ep1_corrected, ep2], &attn, &classes, 350);
+        assert_eq!(s.classes["chat:default"].under_care, 1);
+        assert_eq!(s.bias("chat:default"), 1);
+        assert_eq!(s.last_finished_at, 300);
     }
 }

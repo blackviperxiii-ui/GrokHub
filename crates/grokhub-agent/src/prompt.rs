@@ -33,6 +33,8 @@ pub(crate) const AGENTS_CAP: usize = 64 * 1024;
 pub(crate) struct NestedAgents {
     seen: HashSet<PathBuf>,
     used: usize,
+    deferred: Vec<crate::slim_profile::DeferredAgentSection>,
+    deferred_seen: HashSet<String>,
 }
 
 impl NestedAgents {
@@ -45,7 +47,31 @@ impl NestedAgents {
                 seen.insert(canonical_or_owned(&path));
             }
         }
-        Self { seen, used: 0 }
+        Self {
+            seen,
+            used: 0,
+            deferred: Vec::new(),
+            deferred_seen: HashSet::new(),
+        }
+    }
+
+    /// Register root `AGENTS.md`/`CLAUDE.md` sections deferred by the slim local
+    /// profile so they load just-in-time when a matching file path is touched.
+    pub(crate) fn defer_sections(
+        &mut self,
+        sections: Vec<crate::slim_profile::DeferredAgentSection>,
+    ) {
+        for sec in sections {
+            let key = format!("{}::{}", sec.source, sec.heading);
+            if !self.deferred_seen.contains(&key)
+                && !self
+                    .deferred
+                    .iter()
+                    .any(|s| s.source == sec.source && s.heading == sec.heading)
+            {
+                self.deferred.push(sec);
+            }
+        }
     }
 
     /// Walk from `touched`'s folder up to `workspace`. Unseen context files
@@ -66,6 +92,35 @@ impl NestedAgents {
         let home = grokhub_core::user_home().unwrap_or_default();
         let home_s = home.to_string_lossy();
         let mut notes = Vec::new();
+        let touched_canon = canonical_or_owned(touched);
+        let rel_touched = touched_canon
+            .strip_prefix(&ws)
+            .unwrap_or(touched)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !sensitive_path(touched, &home_s) {
+            for sec in &self.deferred {
+                if self.used >= AGENTS_CAP {
+                    break;
+                }
+                let key = format!("{}::{}", sec.source, sec.heading);
+                if self.deferred_seen.contains(&key) || !sec.matches_path(&rel_touched) {
+                    continue;
+                }
+                let header = format!("Deferred rules from {} ({}):\n", sec.source, sec.heading);
+                let room = AGENTS_CAP.saturating_sub(self.used);
+                if room <= header.len() + 8 {
+                    self.used = AGENTS_CAP;
+                    break;
+                }
+                let body_room = room.saturating_sub(header.len()).saturating_sub(8);
+                let body = clip_bytes(&sec.body, body_room);
+                let note = format!("```\n{header}{body}\n```");
+                self.used = self.used.saturating_add(note.len());
+                self.deferred_seen.insert(key);
+                notes.push(note);
+            }
+        }
         let mut cur = start;
         loop {
             if !cur.starts_with(&ws) {
@@ -680,7 +735,7 @@ fn compose(
 pub(crate) const TEMPLATE_BYTES_BEFORE: usize = 5609;
 
 /// Cap on this change's stable-prefix plus default-voice growth.
-pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1536;
+pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1792;
 
 /// Bytes this charter and the default voice add over [`TEMPLATE_BYTES_BEFORE`].
 pub(crate) fn prompt_prefix_growth() -> usize {
@@ -696,7 +751,8 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
-- For a task with several parts, track it with todo_write and mark an item done only when a tool result shows it.
+- Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
+- For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
@@ -818,7 +874,8 @@ pub(crate) fn template_body() -> String {
         .and_then(|rest| rest.split_once("-->"))
         .map(|(_, body)| body.trim_start())
         .unwrap_or(text);
-    text.replace("{product}", grokhub_core::brand::product_name())
+    text.replace("\r\n", "\n")
+        .replace("{product}", grokhub_core::brand::product_name())
 }
 
 fn agents_paths(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -991,9 +1048,13 @@ mod tests {
         assert!(text.contains("read_file"));
         assert!(text.contains("Cabin rule line."));
         assert!(text.contains("Prefer small patches."));
-        // Chat is not permanently read-only; Plan/Ask are. Never invent a
-        // blanket "read-only phase" that blocks host work when tools are listed.
+        // Chat is not permanently read-only; Ask and side-asks are. Never invent
+        // a blanket "read-only phase" that blocks host work when tools are listed.
         assert!(text.contains("Never invent a permanent \"read-only phase\""));
+        assert!(text.contains(
+            "- Ask sessions and side-asks are read-only: only inspect tools are offered then."
+        ));
+        assert!(!text.contains("exit_plan_mode"));
         assert!(text.contains("sealed Installed-app learnings"));
         assert!(!text.contains("You are Grok, a read-only coding assistant"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1607,5 +1668,20 @@ mod tests {
             _ => panic!("system"),
         };
         assert_eq!(again, text);
+    }
+
+    #[test]
+    fn prompt_and_lean_rules_direct_connector_asks_to_mcp_tools() {
+        let full = template_body();
+        let lean = lean_template_body();
+        let no_tool = no_tool_template_body();
+        let lean_no_tool = lean_template_body_for(false);
+        assert!(full.contains("Connector rule:"));
+        assert!(full.contains("Notion"));
+        assert!(lean.contains("Connector rule:"));
+        assert!(lean.contains("Notion"));
+        assert!(!no_tool.contains("Connector rule:"));
+        assert!(!lean_no_tool.contains("Connector rule:"));
+        assert!(prompt_prefix_growth() <= PROMPT_GROWTH_BUDGET);
     }
 }
