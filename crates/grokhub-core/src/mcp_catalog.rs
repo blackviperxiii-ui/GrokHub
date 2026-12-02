@@ -63,6 +63,10 @@ pub struct CatalogEntry {
     /// once tools are known.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// A public OAuth client id registered for this server, for a server whose
+    /// sign-in has no dynamic client registration. Never a secret.
+    #[serde(default)]
+    pub oauth_client_id: String,
     /// Non-secret env the install recipe needs (for example a local URL).
     /// Never holds credentials; keys stay in `key_env` / the keyring.
     #[serde(default)]
@@ -677,6 +681,7 @@ mod tests {
                 capabilities: vec!["a".into()],
                 permissions: "p".into(),
                 tools: Vec::new(),
+                oauth_client_id: String::new(),
                 env: HashMap::new(),
             }],
         })
