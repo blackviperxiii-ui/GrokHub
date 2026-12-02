@@ -1142,6 +1142,7 @@ impl NativeEngine {
 fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -> Option<AcpEvent> {
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
+        LoopEvent::DraftDropped => AcpEvent::DraftDropped,
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
             id,

@@ -247,6 +247,11 @@ pub const UNBACKED_DONE_NOTE: &str = "You said this is done, but no tool ran thi
 pub const UNBACKED_ANNOUNCED_LINE: &str =
     "Nothing ran this turn: no tool was called to do what was announced.";
 
+/// One automatic repair, once, when that status line would fire again and the
+/// goal is still unfinished. The model is told to call a tool and nothing else.
+pub const ANNOUNCED_REPAIR_NOTE: &str =
+    "Make the tool call now. Reply with the tool call only, no text.";
+
 /// Cabin note when a tool fails and the model immediately asks the user a
 /// question instead of retrying or using another tool.
 pub const HANDBACK_NOTE: &str =

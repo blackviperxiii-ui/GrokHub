@@ -585,8 +585,9 @@ impl LocalRuntime for HttpLocalRuntime {
         // tokens: dropping the stream closes the socket and the server stops
         // generating. The deltas are put back together into one reply.
         let mut body = openai_body(&self.model, None, req);
-        // A picture step must call the picture tool, its only one.
-        if super::local_image::forced() {
+        // A picture step must call the picture tool, its only one. A repair
+        // retry after an unbacked announcement must call a tool too.
+        if super::local_image::forced() || require_tool() {
             body["tool_choice"] = json!("required");
         }
         body["stream"] = json!(true);
@@ -641,6 +642,34 @@ impl LocalRuntime for HttpLocalRuntime {
         };
         read_tool_reply(resp, cancel, &stop)
     }
+}
+
+thread_local! {
+    static REQUIRE_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, this thread's on-device tool call sends `tool_choice: "required"`.
+/// The loop sets it for the one announced-repair retry.
+pub struct RequireToolGuard {
+    prev: bool,
+}
+
+impl RequireToolGuard {
+    pub fn set() -> Self {
+        Self {
+            prev: REQUIRE_TOOL.with(|flag| flag.replace(true)),
+        }
+    }
+}
+
+impl Drop for RequireToolGuard {
+    fn drop(&mut self) {
+        REQUIRE_TOOL.with(|flag| flag.set(self.prev));
+    }
+}
+
+fn require_tool() -> bool {
+    REQUIRE_TOOL.with(std::cell::Cell::get)
 }
 
 fn read_tool_reply(
@@ -1295,6 +1324,35 @@ mod tests {
         };
         {
             let _force = super::super::local_image::ForceGuard::set();
+            let _ = rt.chat_tools(&req, &CancelToken::new());
+        }
+        let _ = rt.chat_tools(&req, &CancelToken::new());
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies[0]["tool_choice"], json!("required"));
+        assert_eq!(bodies[1].get("tool_choice"), None);
+    }
+
+    #[test]
+    fn a_repair_retry_requires_a_tool_call_and_the_next_step_chooses() {
+        let (base, server) = capture_server(2);
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: Vec::new(),
+            conversation_id: "c".into(),
+            tools: vec![json!({
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a file.",
+                "parameters": {"type": "object"}
+            })],
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        {
+            let _force = RequireToolGuard::set();
             let _ = rt.chat_tools(&req, &CancelToken::new());
         }
         let _ = rt.chat_tools(&req, &CancelToken::new());
