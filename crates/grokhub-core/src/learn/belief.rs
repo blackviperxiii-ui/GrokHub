@@ -346,6 +346,49 @@ impl Beliefs {
         self.map.get_mut(key)
     }
 
+    /// Learns from one synthesized contextual AMR node (`learned` and
+    /// `continue_learning`), ignoring raw chat noise, stale cards, and
+    /// profile-excluded sources.
+    pub fn apply_context_node(&mut self, node: &crate::amr::Node, at_ms: u64) -> bool {
+        let signals = super::habit::context_habit_signals(std::slice::from_ref(node), at_ms);
+        let mut changed = false;
+        for s in signals {
+            if let Some(yes) = s.kind.vote() {
+                if self.vote(&s.subject, yes, s.at_ms, "context") {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Learns from a slice of AMR nodes, returning how many nodes changed beliefs.
+    pub fn apply_context_nodes(&mut self, nodes: &[crate::amr::Node], at_ms: u64) -> usize {
+        nodes
+            .iter()
+            .filter(|node| self.apply_context_node(node, at_ms))
+            .count()
+    }
+
+    /// True when the user has not marked this contextual habit or its active
+    /// loop as `Standing::Wrong`.
+    pub fn allows_context_habit(&self, habit: &super::habit::ContextHabit) -> bool {
+        let is_wrong = |sub: Option<Subject>| {
+            sub.and_then(|s| self.get(&s))
+                .is_some_and(|b| b.standing == Standing::Wrong)
+        };
+        !is_wrong(habit.subject()) && !is_wrong(habit.loop_subject())
+    }
+
+    /// Active contextual learning loop beliefs (`loop:*`) with non-zero faded
+    /// evidence at `now_ms`.
+    pub fn active_context_loop_count(&self, now_ms: u64) -> usize {
+        self.map
+            .iter()
+            .filter(|(s, b)| s.area() == "loop" && b.live() && b.evidence(now_ms) > 0.0)
+            .count()
+    }
+
     /// Drops the belief with the least evidence, the oldest on a tie. A line
     /// the user marked wrong is never dropped.
     fn drop_weakest(&mut self, now_ms: u64) -> bool {

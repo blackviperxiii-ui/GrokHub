@@ -704,10 +704,15 @@ fn build(
     learned: &reactions::Reactions,
 ) -> Page {
     let ledger = ledger();
+    let memory = pc::PulseMemoryContext::from_store(
+        &grokhub_core::amr::AmrStore::at(config_dir.join("amr")),
+        now_ms,
+    );
     let inputs = pc::PulseInputs {
         ledger: &ledger,
         now_ms,
         reactions: Some(learned),
+        continue_learning: &memory.continue_learning,
         ..Default::default()
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
@@ -2745,5 +2750,65 @@ mod tests {
             ps::load_cache(&d.config.join(ps::CACHE_FILE)).source_bias,
             before_cache.source_bias
         );
+    }
+
+    #[test]
+    fn pulse_page_boosts_continue_learning_goals_and_ignores_noise_nodes() {
+        use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeDraft, NodeType};
+
+        let mut matching = grokhub_core::update_feed::idea_card(
+            "pulse:idea-rust",
+            "Check Rust 1.99 async closures migration",
+            "I can audit async closures in your crates.",
+            NOW - 10_000,
+        );
+        matching.id = "idea-match".into();
+        let mut other = grokhub_core::update_feed::idea_card(
+            "pulse:idea-other",
+            "Organize desktop screenshots",
+            "I can tidy your screenshots folder.",
+            NOW - 1_000,
+        );
+        other.id = "idea-other".into();
+
+        let d = dirs("continue-learning-rank", &[other, matching]);
+        let store = AmrStore::at(d.config.join("amr"));
+        remember_context(
+            &store,
+            &ContextCard {
+                summary: "Migrating async runtime helpers to Rust 1.99".into(),
+                why_saved: "Active workspace upgrade".into(),
+                learned: "Prefers incremental Rust 1.99 upgrades".into(),
+                continue_learning: "Audit Rust 1.99 async closures migration across crates".into(),
+                category: "work".into(),
+                source: "reflect:context".into(),
+                confidence: 0.9,
+                node_type: Some(NodeType::Need),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .expect("remember context");
+
+        // Write a noisy card into AMR nodes directly; Pulse must ignore it.
+        let _ = store.remember(&NodeDraft {
+            id: "qa-noise-card".into(),
+            node_type: NodeType::Fact,
+            created: "2026-12-01T00:00:00Z".into(),
+            updated: "2026-12-01T00:00:00Z".into(),
+            source: "chat:qa#1".into(),
+            confidence: 0.9,
+            tags: vec!["chat".into()],
+            body: "QA check: reply with just the word ok.".into(),
+            ..Default::default()
+        });
+
+        let page = peek(&d.config, NOW).expect("peek");
+        let top_ids: Vec<&str> = page
+            .ideas
+            .iter()
+            .flat_map(|g| g.ideas.iter().map(|i| i.id.as_str()))
+            .collect();
+        assert_eq!(top_ids.first().copied(), Some("idea-match"), "{top_ids:?}");
     }
 }

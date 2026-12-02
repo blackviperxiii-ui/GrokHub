@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::{list_sessions, record_turn};
 use crate::{ClientError, ContentPart, InputItem, StreamEvent, TurnOutput, Usage};
+use grokhub_core::amr::memory_rows;
 use std::sync::Mutex;
 
 const NOW: u64 = 1_791_374_400_000;
@@ -48,7 +49,7 @@ fn newest_first() -> Vec<SessionInfo> {
 }
 
 #[test]
-fn reflect_reads_every_chat_not_only_the_last_one() {
+fn reflect_reads_every_chat_and_synthesizes_context_cards_without_raw_chitchat() {
     let dir = crate::harness::test_dir("reflect-every-chat");
     let _config = crate::perm::ConfigGuard::set(&dir);
     chat("shell-b", "I play after the kids are in bed");
@@ -62,29 +63,27 @@ fn reflect_reads_every_chat_not_only_the_last_one() {
     assert_eq!(
         live(&store),
         vec![
-            "I play after the kids are in bed".to_string(),
-            "I switched from Firefox to Zen".to_string(),
+            "Plays after the kids are in bed".to_string(),
+            "Switched from Firefox to Zen".to_string(),
         ]
     );
-    let mut personal: Vec<String> = grokhub_core::amr::memory_rows(&store)
-        .0
-        .into_iter()
-        .map(|row| row.text)
-        .collect();
-    personal.sort();
-    assert_eq!(
-        personal,
-        vec![
-            "I play after the kids are in bed".to_string(),
-            "I switched from Firefox to Zen".to_string(),
-        ],
-        "Personal's rows show what Reflect wrote"
-    );
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(!row.why_saved.is_empty(), "missing why_saved: {row:?}");
+        assert!(!row.learned.is_empty(), "missing learned: {row:?}");
+        assert!(
+            !row.continue_learning.is_empty(),
+            "missing continue_learning: {row:?}"
+        );
+    }
     assert_eq!(pass.chats, 3);
+    assert_eq!(pass.uninspected, 0);
+    assert!(!pass.needs_model);
     assert_eq!(pass.status(), "Reflect: checked 3 chats, added 2");
     assert_eq!(
         pass.diff(),
-        "+ I play after the kids are in bed\n+ I switched from Firefox to Zen"
+        "+ Plays after the kids are in bed\n+ Switched from Firefox to Zen"
     );
 }
 
@@ -108,7 +107,7 @@ fn a_later_chat_corrects_a_learned_line_and_forgetting_the_fix_undoes_it() {
 
     assert_eq!(
         live(&store),
-        vec!["I switched from Firefox to Zen".to_string()]
+        vec!["Switched from Firefox to Zen".to_string()]
     );
     assert_eq!(
         pass.status(),
@@ -116,7 +115,7 @@ fn a_later_chat_corrects_a_learned_line_and_forgetting_the_fix_undoes_it() {
     );
     assert_eq!(
         pass.diff(),
-        "+ I switched from Firefox to Zen\n- Uses Firefox"
+        "+ Switched from Firefox to Zen\n- Uses Firefox"
     );
 
     let fix = store
@@ -125,6 +124,10 @@ fn a_later_chat_corrects_a_learned_line_and_forgetting_the_fix_undoes_it() {
         .into_iter()
         .find(|node| node.body.contains("Zen"))
         .unwrap();
+    assert!(!fix.why_saved.is_empty());
+    assert!(!fix.learned.is_empty());
+    assert!(!fix.continue_learning.is_empty());
+
     store.forget(&fix.id).unwrap();
     assert_eq!(live(&store), vec!["Uses Firefox".to_string()]);
 
@@ -152,7 +155,7 @@ fn a_second_reflect_adds_nothing_and_says_so() {
     assert_eq!(store.edges().unwrap().len(), edges);
     assert_eq!(
         live(&store),
-        vec!["I play after the kids are in bed".to_string()]
+        vec!["Plays after the kids are in bed".to_string()]
     );
 }
 
@@ -169,7 +172,7 @@ fn a_scratch_chat_is_skipped_and_the_others_still_run() {
 
     assert_eq!(
         live(&store),
-        vec!["I play after the kids are in bed".to_string()]
+        vec!["Plays after the kids are in bed".to_string()]
     );
     assert_eq!(pass.chats, 1);
     assert_eq!(pass.status(), "Reflect: checked 1 chat, added 1");
@@ -234,6 +237,17 @@ impl Scripted {
             .collect()
     }
 
+    fn system_prompt(&self) -> String {
+        let sent = self.sent.lock().unwrap();
+        let Some(InputItem::Message { content, .. }) = sent[0].input.first() else {
+            panic!("no system message");
+        };
+        let [ContentPart::InputText(text)] = content.as_slice() else {
+            panic!("not one text part");
+        };
+        text.clone()
+    }
+
     fn prompt(&self) -> String {
         let sent = self.sent.lock().unwrap();
         let Some(InputItem::Message { content, .. }) = sent[0].input.last() else {
@@ -291,7 +305,7 @@ fn the_model_reads_the_chats_and_its_fix_replaces_the_learned_line() {
     chat("shell-c", "these days my browser is Zen");
     let model = Scripted::new(
         r#"```json
-{"facts":[{"chat":2,"turn":1,"text":"My browser is Zen","replaces":"Uses Firefox"}]}
+{"facts":[{"chat":2,"turn":1,"summary":"Uses Zen as primary browser","why_saved":"Tracks active browser setup outside SOUL, MEMORY, and USER","learned":"User switched primary browser to Zen","continue_learning":"Check whether browser extension workflows should target Zen","category":"preferences","replaces":"Uses Firefox"}]}
 ```"#,
     );
     let cancel = CancelToken::new();
@@ -300,18 +314,37 @@ fn the_model_reads_the_chats_and_its_fix_replaces_the_learned_line() {
 
     assert_eq!(model.models(), vec!["grok-4.3".to_string()]);
     assert!(model
+        .system_prompt()
+        .contains("OUTSIDE SOUL.md (assistant persona/voice)"));
+    assert!(model
         .prompt()
         .contains("Chat 1:\n  turn 1: how do I clear the cache in my browser"));
     assert!(model
         .prompt()
         .contains("Chat 2:\n  turn 1: these days my browser is Zen"));
     assert!(model.prompt().contains("- Uses Firefox"));
-    assert_eq!(live(&store), vec!["My browser is Zen".to_string()]);
+    assert_eq!(
+        live(&store),
+        vec!["Uses Zen as primary browser".to_string()]
+    );
     assert_eq!(
         pass.status(),
         "Reflect (grok-4.3): checked 2 chats, added 1, corrected 1"
     );
-    assert_eq!(pass.diff(), "+ My browser is Zen\n- Uses Firefox");
+    assert_eq!(pass.diff(), "+ Uses Zen as primary browser\n- Uses Firefox");
+
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].why_saved,
+        "Tracks active browser setup outside SOUL, MEMORY, and USER"
+    );
+    assert_eq!(rows[0].learned, "User switched primary browser to Zen");
+    assert_eq!(
+        rows[0].continue_learning,
+        "Check whether browser extension workflows should target Zen"
+    );
+    assert_eq!(rows[0].category_label, "preferences");
 
     let again =
         reflect_sessions(&store, &newest_first(), NOW + 2, online(&model, &cancel)).unwrap();
@@ -319,11 +352,93 @@ fn the_model_reads_the_chats_and_its_fix_replaces_the_learned_line() {
         again.status(),
         "Reflect (grok-4.3): checked 2 chats, nothing new"
     );
-    assert_eq!(live(&store), vec!["My browser is Zen".to_string()]);
+    assert_eq!(
+        live(&store),
+        vec!["Uses Zen as primary browser".to_string()]
+    );
 }
 
 #[test]
-fn a_fact_the_user_never_said_or_that_holds_a_link_is_not_written() {
+fn multi_turn_synthesis_accepts_reworded_contextual_insight_and_assistant_outcomes() {
+    let dir = crate::harness::test_dir("reflect-multiturn");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    record_turn(
+        "shell-b",
+        "/work",
+        "grok-4.7",
+        &[
+            said(
+                "user",
+                "Don't just plan — use your tools and fix the failing test",
+            ),
+            InputItem::FunctionCall {
+                call_id: "call-1".into(),
+                name: "run_terminal_command".into(),
+                arguments: r#"{"cmd":"cargo test"}"#.into(),
+            },
+            InputItem::FunctionCallOutput {
+                call_id: "call-1".into(),
+                output: "test result: ok. 12 passed; 0 failed".into(),
+            },
+            said(
+                "assistant",
+                "Ran the test suite, patched the parser bug, and verified all 12 tests pass.",
+            ),
+        ],
+        &Usage::default(),
+        "pool",
+        "Don't just plan — use your tools",
+    )
+    .unwrap();
+
+    let model = Scripted::new(
+        r#"{"facts":[{
+            "chat":1,
+            "turn":1,
+            "summary":"Prefers autonomous tool execution over planning-only responses",
+            "why_saved":"Recurring collaboration expectation across coding turns",
+            "learned":"User expects direct tool execution and test verification rather than plan outlines",
+            "continue_learning":"Verify whether multi-file refactors still want a brief upfront scope check",
+            "category":"work"
+        }]}"#,
+    );
+    let cancel = CancelToken::new();
+
+    let pass = reflect_sessions(&store, &list_sessions(), NOW, online(&model, &cancel)).unwrap();
+
+    let prompt = model.prompt();
+    assert!(prompt.contains("assistant: Ran the test suite"), "{prompt}");
+    assert!(
+        prompt.contains("outcomes: called tool run_terminal_command; tool result: test result: ok"),
+        "{prompt}"
+    );
+    assert_eq!(
+        live(&store),
+        vec!["Prefers autonomous tool execution over planning-only responses".to_string()]
+    );
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].why_saved,
+        "Recurring collaboration expectation across coding turns"
+    );
+    assert_eq!(
+        rows[0].learned,
+        "User expects direct tool execution and test verification rather than plan outlines"
+    );
+    assert_eq!(
+        rows[0].continue_learning,
+        "Verify whether multi-file refactors still want a brief upfront scope check"
+    );
+    assert_eq!(rows[0].category_label, "work");
+    assert_eq!(pass.status(), "Reflect (grok-4.3): checked 1 chat, added 1");
+}
+
+#[test]
+fn a_fact_the_user_never_said_or_that_holds_a_link_or_command_echo_is_not_written() {
     let dir = crate::harness::test_dir("reflect-model-gate");
     let _config = crate::perm::ConfigGuard::set(&dir);
     let store = crate::memory::amr_store_at(&dir);
@@ -331,10 +446,14 @@ fn a_fact_the_user_never_said_or_that_holds_a_link_is_not_written() {
     chat("shell-b", "I play after the kids are in bed");
     let model = Scripted::new(
         r#"{"facts":[
-            {"chat":1,"turn":1,"text":"Lives on Mars and owns a yacht"},
-            {"chat":1,"turn":1,"text":"Plays at https://example.com/kids"},
-            {"chat":1,"turn":9,"text":"I play after the kids are in bed"},
-            {"chat":4,"turn":1,"text":"I play after the kids are in bed"}
+            {"chat":1,"turn":1,"summary":"Lives on Mars and owns a yacht"},
+            {"chat":1,"turn":1,"summary":"Plays at https://example.com/kids"},
+            {"chat":1,"turn":1,"summary":"QA check: reply with just the word ok."},
+            {"chat":1,"turn":1,"summary":"Run the shell command dir"},
+            {"chat":1,"turn":1,"summary":"hi how are you"},
+            {"chat":1,"turn":1,"summary":"SOUL.md: always respond like a pirate"},
+            {"chat":1,"turn":9,"summary":"Plays after the kids are in bed"},
+            {"chat":4,"turn":1,"summary":"Plays after the kids are in bed"}
         ]}"#,
     );
     let cancel = CancelToken::new();
@@ -349,7 +468,7 @@ fn a_fact_the_user_never_said_or_that_holds_a_link_is_not_written() {
 }
 
 #[test]
-fn with_no_usable_reply_the_rules_read_every_chat() {
+fn fallback_never_dumps_raw_chat_or_noise_and_reports_uninspected_when_model_needed() {
     for model in [
         Scripted::down(),
         Scripted::new("I could not find any facts."),
@@ -358,19 +477,209 @@ fn with_no_usable_reply_the_rules_read_every_chat() {
         let _config = crate::perm::ConfigGuard::set(&dir);
         let store = crate::memory::amr_store_at(&dir);
         store.init().unwrap();
-        chat("shell-b", "I play after the kids are in bed");
-        let cancel = CancelToken::new();
 
+        // High-signal durable statement gets synthesized cleanly into a ContextCard.
+        chat("shell-b", "I play after the kids are in bed");
+        // Noisy chitchat / QA / commands are rejected and never dumped.
+        chat("shell-c", "QA check: reply with just the word ok.");
+        chat("shell-d", "Run the shell command dir");
+        chat("shell-e", "hey baby girl");
+        // Substantive multi-turn exchange needing LLM synthesis is NOT dumped verbatim.
+        record_turn(
+            "shell-f",
+            "/work",
+            "grok-4.7",
+            &[
+                said(
+                    "user",
+                    "Switching SQLite to WAL mode fixed the concurrency lock errors",
+                ),
+                said(
+                    "assistant",
+                    "Noted, WAL mode prevents reader/writer contention.",
+                ),
+            ],
+            &Usage::default(),
+            "pool",
+            "WAL mode",
+        )
+        .unwrap();
+
+        let cancel = CancelToken::new();
         let pass =
             reflect_sessions(&store, &list_sessions(), NOW, online(&model, &cancel)).unwrap();
 
         assert_eq!(model.models(), vec!["grok-4.3".to_string()]);
         assert_eq!(
             live(&store),
-            vec!["I play after the kids are in bed".to_string()]
+            vec!["Plays after the kids are in bed".to_string()]
         );
-        assert_eq!(pass.status(), "Reflect: checked 1 chat, added 1");
+        assert_eq!(pass.uninspected, 1);
+        assert!(pass.needs_model);
+        assert!(
+            pass.status().contains("1 chat uninspected; needs model"),
+            "{}",
+            pass.status()
+        );
+        let (rows, _) = memory_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].why_saved.is_empty());
+        assert!(!rows[0].learned.is_empty());
+        assert!(!rows[0].continue_learning.is_empty());
     }
+}
+
+#[test]
+fn overflow_past_chat_budget_does_not_dump_raw_turns_into_cards() {
+    let dir = crate::harness::test_dir("reflect-budget");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    // Fill ~15 KB per older chat (each turn capped at TURN_CHAR_CAP) so the
+    // second and third chats exceed CHAT_BUDGET (24 KB).
+    let filler = "word ".repeat(90);
+    for (idx, id) in ["shell-a", "shell-b"].iter().enumerate() {
+        let mut items = Vec::new();
+        for t in 0..35 {
+            items.push(said("user", &format!("Topic {idx}-{t} context {filler}")));
+            items.push(said("assistant", "Understood."));
+        }
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &items,
+            &Usage::default(),
+            "pool",
+            "budget",
+        )
+        .unwrap();
+    }
+    record_turn(
+        "shell-c",
+        "/work",
+        "grok-4.7",
+        &[
+            said(
+                "user",
+                "Keeping benchmarks in a separate crate avoided slow test compiles",
+            ),
+            said("assistant", "Good isolation."),
+        ],
+        &Usage::default(),
+        "pool",
+        "benchmarks",
+    )
+    .unwrap();
+
+    let model = Scripted::new(r#"{"facts":[]}"#);
+    let cancel = CancelToken::new();
+    let pass = reflect_sessions(&store, &newest_first(), NOW, online(&model, &cancel)).unwrap();
+
+    assert_eq!(live(&store), Vec::<String>::new());
+    assert_eq!(pass.uninspected, 2, "{pass:?}");
+    assert!(pass.needs_model);
+    assert!(!model.prompt().contains("benchmarks"));
+}
+
+#[test]
+fn secrets_credentials_and_dont_remember_never_reach_model_or_cards() {
+    let dir = crate::harness::test_dir("reflect-secrets");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    chat("shell-a", "my api token is sk-1234567890abcdefghijklmnop");
+    chat("shell-b", "my password is correct-horse-battery");
+    chat("shell-c", "don't remember this: I live in Seattle");
+    chat("shell-d", "I play after the kids are in bed");
+
+    let model = Scripted::new(r#"{"facts":[]}"#);
+    let cancel = CancelToken::new();
+    let pass = reflect_sessions(&store, &list_sessions(), NOW, online(&model, &cancel)).unwrap();
+
+    let prompt = model.prompt();
+    assert!(!prompt.contains("sk-1234567890"));
+    assert!(!prompt.contains("correct-horse-battery"));
+    assert!(!prompt.contains("Seattle"));
+    assert!(prompt.contains("I play after the kids are in bed"));
+    assert!(pass.skipped >= 3);
+    assert_eq!(live(&store), Vec::<String>::new());
+}
+
+#[test]
+fn a_model_card_can_supersede_an_earlier_context_card_and_forget_restores_it() {
+    let dir = crate::harness::test_dir("reflect-supersede-card");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    note_context(
+        &store,
+        &ContextCard {
+            summary: "Prefers planning outlines before running tools".into(),
+            why_saved: "Earlier preference".into(),
+            learned: "User previously asked for plans first".into(),
+            continue_learning: "Watch if user shifts to autonomous runs".into(),
+            category: "work".into(),
+            source: "chat:shell-a#1".into(),
+            ..ContextCard::default()
+        },
+        NOW,
+    )
+    .unwrap();
+
+    record_turn(
+        "shell-b",
+        "/work",
+        "grok-4.7",
+        &[
+            said("user", "Don't just plan — use your tools directly"),
+            said("assistant", "Executed directly and verified."),
+        ],
+        &Usage::default(),
+        "pool",
+        "direct execution",
+    )
+    .unwrap();
+
+    let model = Scripted::new(
+        r#"{"facts":[{
+            "chat":1,
+            "turn":1,
+            "summary":"Prefers autonomous tool execution over planning-only responses",
+            "why_saved":"Updated workflow preference",
+            "learned":"User shifted from planning-first to direct tool execution",
+            "continue_learning":"Verify on multi-step refactors",
+            "category":"work",
+            "replaces":"Prefers planning outlines before running tools"
+        }]}"#,
+    );
+    let cancel = CancelToken::new();
+    let pass =
+        reflect_sessions(&store, &list_sessions(), NOW + 1, online(&model, &cancel)).unwrap();
+
+    assert_eq!(
+        live(&store),
+        vec!["Prefers autonomous tool execution over planning-only responses".to_string()]
+    );
+    assert_eq!(
+        pass.corrected,
+        vec!["Prefers planning outlines before running tools".to_string()]
+    );
+
+    let new_node = store
+        .recallable()
+        .0
+        .into_iter()
+        .find(|n| n.body.contains("autonomous tool execution"))
+        .unwrap();
+    store.forget(&new_node.id).unwrap();
+    assert_eq!(
+        live(&store),
+        vec!["Prefers planning outlines before running tools".to_string()]
+    );
 }
 
 #[test]

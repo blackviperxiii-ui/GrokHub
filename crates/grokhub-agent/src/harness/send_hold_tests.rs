@@ -211,3 +211,26 @@ fn only_sends_loadout_puts_on_the_wire_are_held() {
     ));
     assert!(!holds_send("browser__send_keys", r#"{"keys":"Enter"}"#));
 }
+
+#[test]
+fn cancelled_holds_release_their_rate_limit_reservation() {
+    let dir = scratch("cancel-rate-release");
+    let before = sent_log().lock().unwrap().len();
+    for i in 0..PER_MINUTE {
+        let id = format!("call-cancel-{i}");
+        let id_clone = id.clone();
+        let undoer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = undo(&id_clone, UndoAsk::from_click());
+        });
+        assert_eq!(hold(&dir, &held(&id), WINDOW, &|| false), HoldState::Undone);
+        undoer.join().unwrap();
+        assert_eq!(
+            hold(&dir, &held(&format!("call-stop-{i}")), WINDOW, &|| true),
+            HoldState::Stopped
+        );
+    }
+    assert!(sent_log().lock().unwrap().len() <= before);
+    assert_eq!(rate_check(Instant::now()), Ok(()));
+    let _ = fs::remove_dir_all(&dir);
+}

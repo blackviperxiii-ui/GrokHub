@@ -136,6 +136,49 @@ pub fn digest(faults: &[Fault]) -> String {
     out
 }
 
+/// Contextual execution habits and active `continue_learning` loops formatted for
+/// self-review so recurring friction or coaching threads are refined across weeks.
+pub fn context_digest(habits: &[super::habit::ContextHabit]) -> String {
+    let loops: Vec<String> = habits
+        .iter()
+        .filter_map(super::habit::ContextHabit::loop_line)
+        .filter(|line| crate::is_plain_text(line))
+        .take(4)
+        .collect();
+    let learned: Vec<String> = habits
+        .iter()
+        .filter(|h| !h.habit_text().is_empty())
+        .map(super::habit::ContextHabit::habit_line)
+        .filter(|line| crate::is_plain_text(line))
+        .take(4)
+        .collect();
+    if loops.is_empty() && learned.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !loops.is_empty() {
+        out.push_str("Active continue-learning loops from contextual memory:\n");
+        for line in loops {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !learned.is_empty() {
+        out.push_str("Verified execution habits from contextual memory:\n");
+        for line in learned {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    out
+}
+
+/// Combined self-review digest pairing measured [`Fault`]s with contextual
+/// `continue_learning` loops and verified execution habits.
+pub fn digest_with_context(faults: &[Fault], habits: &[super::habit::ContextHabit]) -> String {
+    let mut out = digest(faults);
+    out.push_str(&context_digest(habits));
+    out
+}
+
 pub const REPORT_TITLE: &str = "What the app measured going wrong";
 pub const NOTHING_TO_REPORT: &str =
     "Nothing to report. By its own numbers the app has no fault that needs its developers.";

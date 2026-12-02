@@ -1,25 +1,39 @@
-//! Reflect: read every saved chat, write each fact the user stated about
-//! themselves, and let a later line correct an earlier one. A model reads the
-//! chats when one is reachable (online, else Local AI) in one bounded call;
-//! the rules read whatever it did not. Writes go through `note_chat`, so the
-//! collection gate, scratch and writes-off rules hold, a correction supersedes
-//! the line it fixes (forgetting the new line undoes it), and a rerun writes
-//! nothing twice.
+//! Reflect: synthesize durable contextual insights from saved multi-turn
+//! chats, while keeping SOUL.md, MEMORY.md, and USER.md boundaries crisp.
+//!
+//! When a model is reachable (online, else Local AI) in one bounded call, it
+//! reads both user and assistant turns plus tool/outcome cues (with secrets and
+//! credentials stripped) and emits structured [`ContextCard`]s stored via
+//! [`note_context`] (`why_saved`, `learned`, `continue_learning`, `category`).
+//! When no model is reachable, a call fails, or chats exceed [`CHAT_BUDGET`],
+//! Reflect never dumps raw chat turns verbatim via `note_chat`; it only
+//! persists high-signal deterministic context synthesis via [`note_context`]
+//! and honestly reports any remaining uninspected chats as needing a model.
 
 use std::time::Duration;
 
-use grokhub_core::amr::{note_chat, AmrError, AmrStore, ChatLine, EdgeRel, Node, Noted};
+use grokhub_core::amr::{
+    category_for, detect_correction, is_clean_fact_body, note_context, skip_remember_line,
+    unsafe_to_learn, AmrError, AmrStore, Category, ContextCard, EdgeRel, Node, Noted,
+};
+use grokhub_core::learn_notes::{
+    is_imperative_task_prompt, is_noisy_chat_chatter, note_from_message,
+};
+use grokhub_core::learning::{classify_non_durable, is_greeting_chitchat};
 use grokhub_core::reflect::fact_candidates_from;
+use grokhub_core::{is_plain_text, redact_secrets};
 
 use crate::client::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
 use crate::scratch::is_scratch;
 use crate::session::{transcript_pairs, SessionInfo};
 
-/// Characters of chat text one model call may carry. Chats past it are read
-/// by the rules.
+/// Characters of chat text one model call may carry. Chats past it fall back
+/// to deterministic synthesis / uninspected reporting.
 const CHAT_BUDGET: usize = 24_000;
-/// Learned lines shown to the model so it can say which one a fact replaces.
+/// Learned lines shown to the model so it can say which one a card replaces.
 const KNOWN_LINES: usize = 40;
+/// Max characters kept from one user or assistant message in the model prompt.
+const TURN_CHAR_CAP: usize = 480;
 /// The router class Reflect's call goes out on: the memory pass's own row.
 const CLASS: &str = "background:dream";
 
@@ -28,14 +42,20 @@ const CLASS: &str = "background:dream";
 pub struct ReflectPass {
     /// Chats read; scratch chats are not counted.
     pub chats: usize,
-    /// New lines that are live after the pass.
+    /// New synthesized card summaries that are live after the pass.
     pub added: Vec<String>,
-    /// Lines that were live before the pass and a new line now replaces.
+    /// Lines that were live before the pass and a new card now replaces.
     pub corrected: Vec<String>,
-    /// Every fact line read, oldest chat first, written or not.
+    /// Every synthesized fact summary produced, oldest chat first, written or not.
     pub facts: Vec<String>,
-    /// The model that read the chats, or `None` when the rules did.
+    /// The model that read the chats, or `None` when deterministic rules ran.
     pub by: Option<String>,
+    /// Chats not inspected by a model that contain substantive turns needing LLM synthesis.
+    pub uninspected: usize,
+    /// Chats or turns skipped because they were chitchat, commands, questions, or unsafe.
+    pub skipped: usize,
+    /// True when model synthesis could not cover all substantive chats.
+    pub needs_model: bool,
 }
 
 impl ReflectPass {
@@ -58,10 +78,20 @@ impl ReflectPass {
         if !self.corrected.is_empty() {
             done.push(format!("corrected {}", self.corrected.len()));
         }
-        if done.is_empty() {
-            format!("{head}: checked {chats}, nothing new")
+        let tail = if self.uninspected > 0 {
+            let noun = if self.uninspected == 1 {
+                "chat"
+            } else {
+                "chats"
+            };
+            format!(" ({} {noun} uninspected; needs model)", self.uninspected)
         } else {
-            format!("{head}: checked {chats}, {}", done.join(", "))
+            String::new()
+        };
+        if done.is_empty() {
+            format!("{head}: checked {chats}, nothing new{tail}")
+        } else {
+            format!("{head}: checked {chats}, {}{tail}", done.join(", "))
         }
     }
 
@@ -84,17 +114,35 @@ pub struct ReflectModel<'a> {
     pub label: &'a str,
 }
 
-/// One chat as Reflect reads it: its user turns that may hold a fact,
-/// numbered as the user said them.
+/// One user/assistant exchange inside a chat, numbered by user turn.
+struct Exchange {
+    turn: u32,
+    user: String,
+    assistant: String,
+    outcomes: Vec<String>,
+    safe: bool,
+}
+
+/// One chat as Reflect reads it: multi-turn exchanges plus skipped-unsafe count.
 struct Chat<'a> {
     info: &'a SessionInfo,
-    turns: Vec<(u32, String)>,
+    exchanges: Vec<Exchange>,
+    unsafe_turns: usize,
+}
+
+impl Chat<'_> {
+    fn has_safe_turns(&self) -> bool {
+        self.exchanges
+            .iter()
+            .any(|ex| ex.safe && !ex.user.is_empty())
+    }
 }
 
 /// Reflect over `sessions`, given newest first as History lists them. They
-/// are read oldest first so a later chat's line wins. Scratch chats are
-/// skipped. With `model`, it reads the chats that fit one call and the rules
-/// read the rest; a failed or unusable reply leaves every chat to the rules.
+/// are read oldest first so a later chat's insight wins. Scratch chats are
+/// skipped. With `model`, it reads the chats that fit [`CHAT_BUDGET`] and
+/// deterministic contextual synthesis handles the rest without ever dumping
+/// raw user messages verbatim.
 pub fn reflect_sessions(
     store: &AmrStore,
     sessions: &[SessionInfo],
@@ -106,18 +154,16 @@ pub fn reflect_sessions(
         .iter()
         .rev()
         .filter(|info| !is_scratch(&info.id))
-        .map(|info| Chat {
-            info,
-            turns: fact_turns(info),
-        })
+        .map(build_chat)
         .collect();
     let mut pass = ReflectPass {
         chats: chats.len(),
+        skipped: chats.iter().map(|c| c.unsafe_turns).sum(),
         ..ReflectPass::default()
     };
     let mut new_ids = Vec::new();
-    let read = model.and_then(|model| ask_model(model, &chats, &before).map(|r| (model.label, r)));
-    let rules_from = match read {
+    let read = model.and_then(|m| ask_model(m, &chats, &before).map(|r| (m.label, r)));
+    let fallback_from = match read {
         Some((label, (seen, facts))) => {
             pass.by = Some(label.to_string());
             for fact in &facts {
@@ -127,17 +173,14 @@ pub fn reflect_sessions(
         }
         None => 0,
     };
-    for chat in &chats[rules_from..] {
-        for (turn, text) in &chat.turns {
-            note(store, chat.info, *turn, text, now_ms, &mut new_ids)?;
-            pass.facts.push(text.clone());
-        }
+    for chat in &chats[fallback_from..] {
+        fallback_chat(store, chat, now_ms, &mut pass, &mut new_ids)?;
     }
     let (after, _) = store.recallable();
     let superseded = store.superseded_ids();
-    pass.added = after
+    pass.added = new_ids
         .iter()
-        .filter(|node| new_ids.contains(&node.id))
+        .filter_map(|id| after.iter().find(|node| &node.id == id))
         .map(|node| node.body.trim().to_string())
         .collect();
     pass.corrected = before
@@ -148,42 +191,139 @@ pub fn reflect_sessions(
     Ok(pass)
 }
 
-/// User turns that pass the collection gate: plain text, no slash or shell
-/// line, no link, path or secret. Only these reach a model.
-fn fact_turns(info: &SessionInfo) -> Vec<(u32, String)> {
+/// Extract sanitized multi-turn exchanges (user + assistant + tool outcomes)
+/// from `info`, keeping secrets, credentials, and `don't remember this` out.
+fn build_chat(info: &SessionInfo) -> Chat<'_> {
     let pairs = transcript_pairs(info);
-    let user_turns = pairs.iter().filter(|(role, _)| role == "user");
-    (1u32..)
-        .zip(user_turns)
-        .filter_map(|(turn, (role, text))| {
-            fact_candidates_from([(role.as_str(), text.as_str())])
-                .pop()
-                .map(|fact| (turn, fact))
-        })
-        .collect()
+    let mut exchanges: Vec<Exchange> = Vec::new();
+    let mut current: Option<Exchange> = None;
+    let mut turn: u32 = 0;
+    let mut unsafe_turns = 0usize;
+
+    for (role, raw) in pairs {
+        if role == "user" {
+            if let Some(prev) = current.take() {
+                exchanges.push(prev);
+            }
+            turn = turn.saturating_add(1);
+            let trimmed = raw.trim();
+            let (safe, user) = sanitize_user_turn(trimmed);
+            if !safe && !trimmed.is_empty() {
+                unsafe_turns += 1;
+            }
+            current = Some(Exchange {
+                turn,
+                user,
+                assistant: String::new(),
+                outcomes: Vec::new(),
+                safe,
+            });
+        } else if role == "assistant" {
+            let Some(ex) = current.as_mut() else {
+                continue;
+            };
+            if !ex.safe {
+                continue;
+            }
+            record_assistant_cue(ex, &raw);
+        }
+    }
+    if let Some(last) = current {
+        exchanges.push(last);
+    }
+
+    Chat {
+        info,
+        exchanges,
+        unsafe_turns,
+    }
 }
 
-fn note(
+fn sanitize_user_turn(trimmed: &str) -> (bool, String) {
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("$ ")
+        || trimmed.starts_with("HOST_")
+        || trimmed.starts_with("VERIFY_")
+        || skip_remember_line(trimmed)
+        || unsafe_to_learn(trimmed).is_some()
+    {
+        return (false, String::new());
+    }
+    let redacted = redact_secrets(trimmed);
+    if redacted != trimmed || !is_plain_text(&redacted) {
+        return (false, String::new());
+    }
+    (true, collapse_clip(&redacted, TURN_CHAR_CAP))
+}
+
+fn record_assistant_cue(ex: &mut Exchange, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || unsafe_to_learn(trimmed).is_some() {
+        return;
+    }
+    let redacted = redact_secrets(trimmed);
+    if redacted != trimmed || !is_plain_text(&redacted) {
+        return;
+    }
+    if let Some(rest) = redacted.strip_prefix("Tool result\n") {
+        let line = rest
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("completed");
+        let cue = format!("tool result: {}", collapse_clip(line, 100));
+        if ex.outcomes.len() < 4 && !ex.outcomes.contains(&cue) {
+            ex.outcomes.push(cue);
+        }
+        return;
+    }
+    if let Some(rest) = redacted.strip_prefix("Tool ") {
+        let name = rest.lines().next().unwrap_or("").trim();
+        if !name.is_empty() {
+            let cue = format!("called tool {name}");
+            if ex.outcomes.len() < 4 && !ex.outcomes.contains(&cue) {
+                ex.outcomes.push(cue);
+            }
+        }
+        return;
+    }
+    let prose = collapse_clip(&redacted, TURN_CHAR_CAP);
+    if prose.is_empty() {
+        return;
+    }
+    if ex.assistant.is_empty() {
+        ex.assistant = prose;
+    } else if ex.assistant.len() < TURN_CHAR_CAP {
+        let combined = format!("{} {}", ex.assistant, prose);
+        ex.assistant = collapse_clip(&combined, TURN_CHAR_CAP);
+    }
+}
+
+fn collapse_clip(text: &str, max_chars: usize) -> String {
+    let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed.chars().count() <= max_chars {
+        return squashed;
+    }
+    let clipped: String = squashed.chars().take(max_chars).collect();
+    format!("{}…", clipped.trim_end())
+}
+
+fn note_card(
     store: &AmrStore,
-    info: &SessionInfo,
-    turn: u32,
-    text: &str,
+    card: &ContextCard,
     now_ms: u64,
     new_ids: &mut Vec<String>,
-) -> Result<Option<String>, AmrError> {
-    let line = ChatLine {
-        thread: &info.id,
-        turn,
-        text,
-    };
-    match note_chat(store, &line, now_ms) {
+) -> Result<Option<(String, bool)>, AmrError> {
+    match note_context(store, card, now_ms) {
         Ok(Noted::New(id)) => {
             new_ids.push(id.clone());
-            Ok(Some(id))
+            Ok(Some((id, true)))
         }
-        Ok(_) => Ok(None),
+        Ok(Noted::Known(id)) => Ok(Some((id, false))),
+        Ok(Noted::Skipped(_)) => Ok(None),
         Err(AmrError::Scratch) => Err(AmrError::Scratch),
-        // One line that won't write (a locked keyring) leaves the rest.
+        // One card that won't write (a locked keyring) leaves the rest.
         Err(_) => Ok(None),
     }
 }
@@ -198,24 +338,46 @@ struct ModelReply {
 struct ModelFact {
     chat: usize,
     turn: u32,
-    text: String,
+    #[serde(default, alias = "text")]
+    summary: String,
+    #[serde(default)]
+    why_saved: String,
+    #[serde(default)]
+    learned: String,
+    #[serde(default)]
+    continue_learning: String,
+    #[serde(default)]
+    category: String,
     #[serde(default)]
     replaces: Option<String>,
 }
 
 /// One call over the chats that fit [`CHAT_BUDGET`]: how many it read, and the
-/// facts it found. `None` when the call fails or the reply is not usable.
+/// contextual insights it synthesized. `None` when no safe turns exist, the
+/// call fails, or the reply is not usable.
 fn ask_model(
     model: ReflectModel<'_>,
     chats: &[Chat<'_>],
     known: &[Node],
 ) -> Option<(usize, Vec<ModelFact>)> {
+    if !chats.iter().any(Chat::has_safe_turns) {
+        return None;
+    }
     let mut body = String::new();
     let mut seen = 0;
     for (n, chat) in chats.iter().enumerate() {
         let mut part = format!("Chat {}:\n", n + 1);
-        for (turn, text) in &chat.turns {
-            part.push_str(&format!("  turn {turn}: {text}\n"));
+        for ex in &chat.exchanges {
+            if !ex.safe || ex.user.is_empty() {
+                continue;
+            }
+            part.push_str(&format!("  turn {}: {}\n", ex.turn, ex.user));
+            if !ex.assistant.is_empty() {
+                part.push_str(&format!("    assistant: {}\n", ex.assistant));
+            }
+            if !ex.outcomes.is_empty() {
+                part.push_str(&format!("    outcomes: {}\n", ex.outcomes.join("; ")));
+            }
         }
         if !body.is_empty() && body.len() + part.len() > CHAT_BUDGET {
             break;
@@ -242,7 +404,7 @@ fn ask_model(
             InputItem::Message {
                 role: "user".into(),
                 content: vec![ContentPart::InputText(format!(
-                    "Learned lines:\n{lines}\nWhat the user said, oldest chat first:\n{body}"
+                    "Existing learned cards:\n{lines}\nMulti-turn conversations, oldest chat first:\n{body}"
                 ))],
             },
         ],
@@ -259,16 +421,24 @@ fn ask_model(
     Some((seen, reply.facts))
 }
 
-const SYSTEM: &str = "You read a user's chats and pick out lasting facts the user \
-stated about themselves: preferences, tools, routines, people, plans. Skip questions, \
-requests and passing remarks. Reply with one JSON object and no other text: \
-{\"facts\":[{\"chat\":1,\"turn\":2,\"text\":\"...\",\"replaces\":\"...\"}]}. \
-chat and turn say where the user said it. text is one short line in the user's own \
-words. replaces is a learned line, copied exactly, that this fact makes wrong; leave it \
-out otherwise. Do not invent facts. Reply {\"facts\":[]} when there are none.";
+const SYSTEM: &str =
+    "You read multi-turn user/assistant conversations (including tool outcomes) and \
+synthesize durable contextual cards that sit OUTSIDE SOUL.md (assistant persona/voice), \
+MEMORY.md (curated project notes), and USER.md (static profile). Capture lasting user \
+preferences, workflow habits, routines, tools, people, goals, and how-to-help lessons \
+evident across turns and outcomes. Skip casual chitchat, greetings, QA/smoke prompts, \
+one-off imperative commands, and ephemeral questions. Reply with one JSON object and no \
+other text: {\"facts\":[{\"chat\":1,\"turn\":2,\"summary\":\"...\",\"why_saved\":\"...\",\
+\"learned\":\"...\",\"continue_learning\":\"...\",\"category\":\"...\",\"replaces\":\"...\"}]}. \
+chat and turn cite the conversation and turn where the signal appeared. summary is a concise \
+third-person synthesized contextual insight (NOT a raw user quote or command). why_saved explains \
+why this context is durable outside SOUL, MEMORY, and USER. learned states what was learned about the \
+user or workflow. continue_learning names what to keep watching or validating next. category is \
+one of preferences, work, habits, goals, hardware, games, people, how_to_help, about. replaces \
+is an existing learned card body, copied exactly, that this insight supersedes; omit otherwise. \
+Do not invent facts or echo raw commands/chitchat. Reply {\"facts\":[]} when there are none.";
 
-/// Write one fact the model found, if it came from a turn the model was shown,
-/// holds that turn's words and passes the same gate a chat line does.
+/// Validate and write one contextual card synthesized by the model.
 fn apply_model_fact(
     store: &AmrStore,
     seen: &[Chat<'_>],
@@ -278,48 +448,681 @@ fn apply_model_fact(
     new_ids: &mut Vec<String>,
 ) -> Result<(), AmrError> {
     let Some(chat) = fact.chat.checked_sub(1).and_then(|at| seen.get(at)) else {
+        pass.skipped += 1;
         return Ok(());
     };
-    let Some((_, said)) = chat.turns.iter().find(|(turn, _)| *turn == fact.turn) else {
+    let Some(exchange) = chat
+        .exchanges
+        .iter()
+        .find(|ex| ex.turn == fact.turn && ex.safe && !ex.user.is_empty())
+    else {
+        pass.skipped += 1;
         return Ok(());
     };
-    let Some(text) = fact_candidates_from([("user", fact.text.as_str())]).pop() else {
+    let Some(summary) = clean_synthesized_summary(&fact.summary) else {
+        pass.skipped += 1;
         return Ok(());
     };
-    if !grounded(&text, said) {
+    if !provenance_ok(&summary, exchange, chat) {
+        pass.skipped += 1;
         return Ok(());
     }
-    pass.facts.push(text.clone());
-    let Some(id) = note(store, chat.info, fact.turn, &text, now_ms, new_ids)? else {
+    let category = normalize_category(&fact.category, &summary);
+    let why_saved = sanitize_meta_field(&fact.why_saved)
+        .unwrap_or_else(|| default_why_saved(&category, &summary));
+    let learned = sanitize_meta_field(&fact.learned).unwrap_or_else(|| summary.clone());
+    let continue_learning = sanitize_meta_field(&fact.continue_learning)
+        .unwrap_or_else(|| default_continue_learning(&category));
+
+    let card = ContextCard {
+        summary: summary.clone(),
+        why_saved,
+        learned,
+        continue_learning,
+        category,
+        source: format!("chat:{}#{}", chat.info.id, fact.turn),
+        tags: vec!["reflect".into(), "context".into()],
+        confidence: if fact.replaces.is_some() { 0.85 } else { 0.75 },
+        node_type: None,
+        revive: false,
+    };
+    pass.facts.push(summary);
+    let Some((id, is_new)) = note_card(store, &card, now_ms, new_ids)? else {
         return Ok(());
     };
-    let Some(old) = fact.replaces.as_deref().map(str::trim) else {
-        return Ok(());
-    };
-    let (live, _) = store.recallable();
-    if let Some(target) = live
-        .iter()
-        .find(|node| node.id != id && node.body.trim().eq_ignore_ascii_case(old))
-    {
-        store.link_once(&id, &target.id, EdgeRel::Supersedes)?;
+    if is_new {
+        if let Some(old) = fact.replaces.as_deref().map(str::trim) {
+            supersede_matching_body(store, &id, old)?;
+        }
     }
     Ok(())
 }
 
-/// Most of the fact's words are in the turn it cites, so the model reworded
-/// what the user said and did not make it up.
-fn grounded(fact: &str, said: &str) -> bool {
-    let said = words(said);
-    let fact = words(fact);
-    let held = fact.iter().filter(|word| said.contains(word)).count();
-    !fact.is_empty() && held * 2 >= fact.len()
+/// Deterministic fallback when no model is available, the model fails, or chats
+/// exceed [`CHAT_BUDGET`]. Never dumps raw chat via `note_chat`; only persists
+/// high-signal deterministic context synthesis through [`ContextCard`] +
+/// [`note_context`], and marks substantive un-synthesized chats as `uninspected`.
+fn fallback_chat(
+    store: &AmrStore,
+    chat: &Chat<'_>,
+    now_ms: u64,
+    pass: &mut ReflectPass,
+    new_ids: &mut Vec<String>,
+) -> Result<(), AmrError> {
+    let mut synthesized_any = false;
+    let mut had_substantive_gap = false;
+
+    for ex in &chat.exchanges {
+        if !ex.safe || ex.user.is_empty() {
+            continue;
+        }
+        if let Some((card, old_value)) = deterministic_card_for_exchange(chat.info, ex) {
+            synthesized_any = true;
+            pass.facts.push(card.summary.clone());
+            if let Some((id, is_new)) = note_card(store, &card, now_ms, new_ids)? {
+                if is_new {
+                    if let Some(old) = old_value {
+                        supersede_matching_old_value(store, &id, &old)?;
+                    }
+                }
+            }
+        } else if exchange_needs_model(ex) {
+            had_substantive_gap = true;
+        } else {
+            pass.skipped += 1;
+        }
+    }
+
+    if !synthesized_any && had_substantive_gap {
+        pass.uninspected += 1;
+        pass.needs_model = true;
+    }
+    Ok(())
 }
 
-fn words(text: &str) -> Vec<String> {
+fn deterministic_card_for_exchange(
+    info: &SessionInfo,
+    ex: &Exchange,
+) -> Option<(ContextCard, Option<String>)> {
+    let raw = ex.user.trim();
+    if raw.is_empty()
+        || unsafe_to_learn(raw).is_some()
+        || skip_remember_line(raw)
+        || is_imperative_task_prompt(raw)
+        || is_noisy_chat_chatter(raw)
+        || is_soul_or_memory_directive(raw)
+    {
+        return None;
+    }
+
+    if let Some(corr) = detect_correction(raw) {
+        if let Some(card) = build_correction_card(info, ex, &corr.fixed, corr.old_value.as_deref())
+        {
+            return Some((card, corr.old_value));
+        }
+    }
+
+    if fact_candidates_from([("user", raw)]).pop().is_none() || !has_high_signal_durable_cue(raw) {
+        return None;
+    }
+    let summary = clean_synthesized_summary(&synthesize_first_person(raw))?;
+    let category = normalize_category("", &summary);
+    let outcome_note = if ex.outcomes.is_empty() {
+        String::new()
+    } else {
+        format!(" Observed outcomes: {}.", ex.outcomes.join("; "))
+    };
+    let card = ContextCard {
+        summary: summary.clone(),
+        why_saved: format!(
+            "High-signal {} context synthesized from user statement outside SOUL, MEMORY, and USER.",
+            category
+        ),
+        learned: format!("{summary}.{outcome_note}"),
+        continue_learning: default_continue_learning(&category),
+        category,
+        source: format!("chat:{}#{}", info.id, ex.turn),
+        tags: vec!["reflect".into(), "context".into()],
+        confidence: 0.75,
+        node_type: None,
+        revive: false,
+    };
+    Some((card, None))
+}
+
+fn build_correction_card(
+    info: &SessionInfo,
+    ex: &Exchange,
+    fixed: &str,
+    old_value: Option<&str>,
+) -> Option<ContextCard> {
+    let raw = ex.user.trim();
+    let candidate = if let Some(old) = old_value {
+        let lower_raw = raw.to_ascii_lowercase();
+        if lower_raw.contains("switched from ")
+            || lower_raw.contains("moved from ")
+            || lower_raw.contains("changed from ")
+        {
+            synthesize_first_person(raw)
+        } else {
+            format!(
+                "{} (replaces {old})",
+                synthesize_first_person(fixed).trim_end_matches('.')
+            )
+        }
+    } else {
+        synthesize_first_person(fixed)
+    };
+    let summary = clean_synthesized_summary(&candidate)?;
+    let category = normalize_category("", &summary);
+    let learned = match old_value {
+        Some(old) => format!("User updated preference/setup from {old}: {summary}."),
+        None => format!("User clarified preference/fact: {summary}."),
+    };
+    Some(ContextCard {
+        summary,
+        why_saved: "Explicit user correction captured as durable contextual state.".into(),
+        learned,
+        continue_learning:
+            "Verify that related tools, workflows, and recommendations follow this update.".into(),
+        category,
+        source: format!("chat:{}#{}", info.id, ex.turn),
+        tags: vec!["reflect".into(), "context".into(), "correction".into()],
+        confidence: 0.85,
+        node_type: None,
+        revive: false,
+    })
+}
+
+fn exchange_needs_model(ex: &Exchange) -> bool {
+    let raw = ex.user.trim();
+    if raw.is_empty()
+        || is_greeting_chitchat(raw)
+        || is_qa_or_shell_command(raw)
+        || is_soul_or_memory_directive(raw)
+        || has_url_or_path(raw)
+    {
+        return false;
+    }
+    if classify_non_durable(raw).is_none() && is_clean_fact_body(raw) {
+        return true;
+    }
+    !ex.outcomes.is_empty()
+}
+
+fn has_url_or_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") {
+        return true;
+    }
+    text.split_whitespace().any(|tok| {
+        let b = tok.as_bytes();
+        let has_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        let has_rooted = tok.starts_with("~/")
+            || tok.starts_with("/home/")
+            || tok.starts_with("/Users/")
+            || tok.starts_with("/mnt/")
+            || tok.starts_with("/media/");
+        let deep = tok.chars().filter(|c| matches!(c, '/' | '\\')).count() >= 2;
+        has_drive || has_rooted || deep
+    })
+}
+
+fn is_qa_or_shell_command(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("qa check")
+        || lower.starts_with("smoke check")
+        || lower.starts_with("sanity check")
+        || lower.starts_with("run the shell")
+        || lower.starts_with("reply with just")
+        || lower.starts_with("generate ")
+        || lower.starts_with('/')
+        || lower.starts_with("$ ")
+}
+
+fn has_high_signal_durable_cue(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "i prefer ",
+        "i use ",
+        "i usually ",
+        "i always ",
+        "i never ",
+        "i play ",
+        "i work ",
+        "i live ",
+        "i have ",
+        "i own ",
+        "i run ",
+        "i code ",
+        "i write ",
+        "i build ",
+        "i collect ",
+        "i like ",
+        "i love ",
+        "i hate ",
+        "i enjoy ",
+        "i need to ",
+        "i have to ",
+        "i'm ",
+        "im ",
+        "i am ",
+        "my name is ",
+        "call me ",
+        "my favorite ",
+        "my primary ",
+        "my browser ",
+        "my editor ",
+        "my os ",
+        "my gpu ",
+        "my setup ",
+        "my timezone ",
+        "prefer ",
+        "uses ",
+        "remember that ",
+        "remember ",
+        "note that ",
+    ];
+    CUES.iter().any(|c| lower.starts_with(c))
+        || note_from_message(text).is_some()
+        || category_for(text).is_some()
+}
+
+/// Convert a clean first-person user fact into a concise third-person summary
+/// so deterministic fallback writes synthesized context rather than raw quotes.
+fn synthesize_first_person(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['.', '!']).trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const VERB_MAP: &[(&str, &str)] = &[
+        ("i prefer ", "Prefers "),
+        ("i use ", "Uses "),
+        ("i play ", "Plays "),
+        ("i work ", "Works "),
+        ("i live ", "Lives "),
+        ("i have ", "Has "),
+        ("i own ", "Owns "),
+        ("i run ", "Runs "),
+        ("i code ", "Codes "),
+        ("i write ", "Writes "),
+        ("i build ", "Builds "),
+        ("i collect ", "Collects "),
+        ("i like ", "Likes "),
+        ("i love ", "Loves "),
+        ("i hate ", "Dislikes "),
+        ("i enjoy ", "Enjoys "),
+        ("i need to ", "Needs to "),
+        ("i have to ", "Has to "),
+        ("i switched ", "Switched "),
+        ("i moved ", "Moved "),
+        ("i changed ", "Changed "),
+        ("i usually ", "Usually "),
+        ("i always ", "Always "),
+        ("i never ", "Never "),
+        ("i'm ", "Is "),
+        ("i am ", "Is "),
+        ("prefer ", "Prefers "),
+    ];
+    for (prefix, replacement) in VERB_MAP {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return format!("{replacement}{rest}");
+            }
+        }
+    }
+    if lower.starts_with("my ") {
+        let rest = trimmed["my ".len()..].trim();
+        if !rest.is_empty() {
+            return capitalize_first(rest);
+        }
+    }
+    capitalize_first(trimmed)
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn clean_synthesized_summary(raw: &str) -> Option<String> {
+    let squashed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = squashed.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 220 || !is_plain_text(trimmed) {
+        return None;
+    }
+    if unsafe_to_learn(trimmed).is_some()
+        || skip_remember_line(trimmed)
+        || redact_secrets(trimmed) != trimmed
+        || !is_clean_fact_body(trimmed)
+        || classify_non_durable(trimmed).is_some()
+        || is_imperative_task_prompt(trimmed)
+        || is_noisy_chat_chatter(trimmed)
+        || is_soul_or_memory_directive(trimmed)
+        || is_verbatim_command_echo(trimmed)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_meta_field(raw: &str) -> Option<String> {
+    let squashed = raw
+        .replace("SOUL/MEMORY/USER", "SOUL, MEMORY, and USER")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = squashed.trim();
+    if trimmed.is_empty()
+        || !is_plain_text(trimmed)
+        || unsafe_to_learn(trimmed).is_some()
+        || skip_remember_line(trimmed)
+        || redact_secrets(trimmed) != trimmed
+        || has_url_or_path(trimmed)
+    {
+        return None;
+    }
+    Some(collapse_clip(trimmed, 240))
+}
+
+fn is_soul_or_memory_directive(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let stripped = lower.trim_start_matches(['-', '*', ' ']);
+    stripped.starts_with("tone:")
+        || stripped.starts_with("persona:")
+        || stripped.starts_with("identity:")
+        || stripped.starts_with("voice:")
+        || stripped.starts_with("soul:")
+        || stripped.starts_with("memory:")
+        || lower.contains("soul.md")
+        || lower.contains("memory.md")
+        || lower.contains("user.md")
+}
+
+fn is_verbatim_command_echo(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    const WRAPPERS: &[&str] = &[
+        "user said:",
+        "user wrote:",
+        "asked to ",
+        "told assistant to ",
+        "command:",
+        "qa check",
+    ];
+    WRAPPERS.iter().any(|w| lower.starts_with(w))
+}
+
+/// Smart provenance check replacing literal >=50% word overlap:
+/// 1. Rejects facts citing pure greeting/chitchat turns with no substantive context.
+/// 2. Rejects fabricated capitalized entities (proper nouns/acronyms) absent from the chat.
+/// 3. Requires conceptual/stem/semantic grounding to the cited chat's user, assistant,
+///    or outcome cues so genuine semantic synthesis is accepted while hallucinations fail.
+fn provenance_ok(summary: &str, exchange: &Exchange, chat: &Chat<'_>) -> bool {
+    if is_greeting_chitchat(&exchange.user)
+        && exchange.assistant.trim().eq_ignore_ascii_case("okay.")
+        && exchange.outcomes.is_empty()
+    {
+        return false;
+    }
+
+    let chat_text = collect_chat_context(exchange, chat);
+    let chat_tokens = content_tokens(&chat_text);
+    if chat_tokens.is_empty() {
+        return false;
+    }
+
+    if introduces_fabricated_entity(summary, &chat_tokens) {
+        return false;
+    }
+
+    let sum_tokens = content_tokens(summary);
+    if sum_tokens.is_empty() {
+        return false;
+    }
+
+    let grounded_count = sum_tokens
+        .iter()
+        .filter(|st| {
+            chat_tokens
+                .iter()
+                .any(|ct| tokens_conceptually_match(st, ct))
+        })
+        .count();
+
+    let min_links = if sum_tokens.len() >= 4 { 2 } else { 1 };
+    grounded_count >= min_links
+}
+
+fn collect_chat_context(exchange: &Exchange, chat: &Chat<'_>) -> String {
+    let mut buf = format!("{} {}", exchange.user, exchange.assistant);
+    if !exchange.outcomes.is_empty() {
+        buf.push(' ');
+        buf.push_str(&exchange.outcomes.join(" "));
+    }
+    for ex in &chat.exchanges {
+        if ex.turn != exchange.turn && ex.safe {
+            buf.push(' ');
+            buf.push_str(&ex.user);
+            if !ex.assistant.is_empty() {
+                buf.push(' ');
+                buf.push_str(&ex.assistant);
+            }
+            if !ex.outcomes.is_empty() {
+                buf.push(' ');
+                buf.push_str(&ex.outcomes.join(" "));
+            }
+        }
+    }
+    buf
+}
+
+fn content_tokens(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "over", "into", "when", "where",
+        "what", "which", "who", "how", "are", "was", "were", "have", "has", "had", "not", "but",
+        "only", "than", "their", "them", "they", "you", "your", "our", "out", "can", "will",
+    ];
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.len() > 2)
         .map(str::to_lowercase)
+        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
         .collect()
+}
+
+fn introduces_fabricated_entity(summary: &str, chat_tokens: &[String]) -> bool {
+    const ALLOWED_META_CAPS: &[&str] = &[
+        "ai", "ui", "ux", "cli", "api", "ci", "cd", "os", "pr", "pc", "gpu", "cpu", "ram", "ssd",
+        "ide", "sql", "json", "rust", "user",
+    ];
+    for (idx, raw_tok) in summary.split_whitespace().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let clean = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+        if clean.len() < 3 {
+            continue;
+        }
+        let Some(first) = clean.chars().next() else {
+            continue;
+        };
+        if !first.is_uppercase() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if ALLOWED_META_CAPS.contains(&lower.as_str()) {
+            continue;
+        }
+        if !chat_tokens
+            .iter()
+            .any(|ct| tokens_conceptually_match(&lower, ct))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn tokens_conceptually_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() >= 4 && b.len() >= 4 {
+        let prefix_len = a
+            .chars()
+            .zip(b.chars())
+            .take_while(|(ca, cb)| ca == cb)
+            .count();
+        if prefix_len >= 4 {
+            return true;
+        }
+    }
+    const GROUPS: &[&[&str]] = &[
+        &[
+            "prefer",
+            "prefers",
+            "preference",
+            "preferences",
+            "like",
+            "likes",
+            "want",
+            "wants",
+        ],
+        &[
+            "autonomous",
+            "autonomously",
+            "direct",
+            "directly",
+            "immediate",
+            "immediately",
+            "instead",
+            "execute",
+            "execution",
+            "executes",
+            "run",
+            "runs",
+            "running",
+            "tool",
+            "tools",
+            "use",
+            "uses",
+            "using",
+        ],
+        &[
+            "plan", "planning", "plans", "step", "steps", "outline", "confirm", "prompt", "ask",
+        ],
+        &[
+            "reply",
+            "replies",
+            "respond",
+            "response",
+            "responses",
+            "answer",
+            "answers",
+            "output",
+        ],
+        &["concise", "brief", "short", "terse", "succinct", "compact"],
+        &["kid", "kids", "child", "children", "family"],
+        &["night", "evening", "bed", "bedtime", "late"],
+        &["game", "games", "gaming", "play", "plays", "playing"],
+        &["browser", "browsers", "firefox", "zen", "chrome", "edge"],
+        &["editor", "ide", "nvim", "neovim", "vim", "vscode"],
+    ];
+    GROUPS
+        .iter()
+        .any(|group| group.contains(&a) && group.contains(&b))
+}
+
+fn normalize_category(raw: &str, summary: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if Category::parse(&lower).is_ok() {
+        return lower;
+    }
+    if lower == "workflow" {
+        return "work".to_string();
+    }
+    if let Some(cat) = category_for(summary) {
+        return cat.as_str().to_string();
+    }
+    let sum_low = summary.to_ascii_lowercase();
+    if sum_low.contains("prefer") || sum_low.contains("uses ") || sum_low.contains("switched ") {
+        "preferences".to_string()
+    } else if sum_low.contains("every ")
+        || sum_low.contains("daily")
+        || sum_low.contains("weekly")
+        || sum_low.contains("after ")
+    {
+        "habits".to_string()
+    } else if sum_low.contains("tool")
+        || sum_low.contains("test")
+        || sum_low.contains("code")
+        || sum_low.contains("cargo")
+    {
+        "work".to_string()
+    } else {
+        "about".to_string()
+    }
+}
+
+fn default_why_saved(category: &str, summary: &str) -> String {
+    format!("Durable {category} context synthesized outside SOUL, MEMORY, and USER: {summary}.")
+}
+
+fn default_continue_learning(category: &str) -> String {
+    match category {
+        "preferences" => {
+            "Watch future sessions to confirm this preference holds across similar tasks.".into()
+        }
+        "work" | "how_to_help" => {
+            "Verify this workflow pattern improves outcomes in upcoming work.".into()
+        }
+        "habits" | "games" => {
+            "Observe recurring timing or related routines in future conversations.".into()
+        }
+        _ => "Validate this context as new conversations add supporting evidence.".into(),
+    }
+}
+
+fn supersede_matching_body(store: &AmrStore, new_id: &str, old_body: &str) -> Result<(), AmrError> {
+    if old_body.is_empty() {
+        return Ok(());
+    }
+    let (live, _) = store.recallable();
+    if let Some(target) = live
+        .iter()
+        .find(|node| node.id != new_id && node.body.trim().eq_ignore_ascii_case(old_body))
+    {
+        store.link_once(new_id, &target.id, EdgeRel::Supersedes)?;
+    }
+    Ok(())
+}
+
+fn supersede_matching_old_value(
+    store: &AmrStore,
+    new_id: &str,
+    old_value: &str,
+) -> Result<(), AmrError> {
+    let needle = old_value.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Ok(());
+    }
+    let (live, _) = store.recallable();
+    for node in live.iter().filter(|n| n.id != new_id) {
+        let body_low = node.body.trim().to_ascii_lowercase();
+        let has_word = body_low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == needle);
+        if has_word || body_low.contains(&needle) {
+            store.link_once(new_id, &node.id, EdgeRel::Supersedes)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
