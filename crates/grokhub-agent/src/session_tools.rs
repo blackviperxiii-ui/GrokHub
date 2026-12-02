@@ -233,6 +233,14 @@ pub(crate) fn invalidate_todos(session: &str) {
         .remove(session);
 }
 
+#[cfg(test)]
+pub(crate) fn set_todos_in_cache(session: &str, rows: Vec<TodoItem>) {
+    todo_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(session.to_string(), rows);
+}
+
 fn todos_sidecar_path(session: &str) -> Option<std::path::PathBuf> {
     let file = crate::session::session_file(session).ok()?;
     Some(file.with_extension("todos.json"))

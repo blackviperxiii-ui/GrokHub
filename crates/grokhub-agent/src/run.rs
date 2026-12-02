@@ -5330,6 +5330,7 @@ mod tests {
                 mood: "calm",
                 background: false,
                 hour: Some(20),
+                carried: None,
             },
         );
         let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
