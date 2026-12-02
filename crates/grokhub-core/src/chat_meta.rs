@@ -73,6 +73,40 @@ pub fn reply_sentiment(text: &str) -> Option<(Sentiment, i8)> {
         .then_some((Sentiment::Positive, 1))
 }
 
+/// An answer's shape as tags, read from its text in memory: `short` (under
+/// 400 characters), `long` (over 1500), `code` (a fenced block), `list` (three
+/// or more bullet or numbered lines) and `emoji` (three or more emoji). Only
+/// the tags leave this function, never a word of the answer.
+pub fn tone_features(text: &str) -> Vec<&'static str> {
+    let text = text.trim();
+    let chars = text.chars().count();
+    let list_lines = text.lines().filter(|l| is_list_line(l)).count();
+    let emoji = text.chars().filter(|&c| is_emoji(c)).count();
+    [
+        ("short", chars < 400),
+        ("long", chars > 1500),
+        ("code", text.contains("```")),
+        ("list", list_lines >= 3),
+        ("emoji", emoji >= 3),
+    ]
+    .into_iter()
+    .filter_map(|(tag, on)| on.then_some(tag))
+    .collect()
+}
+
+fn is_list_line(line: &str) -> bool {
+    let l = line.trim_start();
+    if ["- ", "* ", "+ "].iter().any(|b| l.starts_with(b)) {
+        return true;
+    }
+    let digits = l.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && (l[digits..].starts_with(". ") || l[digits..].starts_with(") "))
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(u32::from(c), 0x1F300..=0x1FAFF | 0x2600..=0x27BF)
+}
+
 /// Where a reaction signal came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalSource {
@@ -378,5 +412,21 @@ mod tests {
             (fire.source, fire.rating, fire.weighted()),
             (SignalSource::Emoji, 3, 3.0)
         );
+    }
+
+    #[test]
+    fn tone_features_tag_an_answers_shape() {
+        assert_eq!(tone_features("Sure, here you go."), ["short"]);
+        assert_eq!(
+            tone_features("Use this:\n```rust\nfn main() {}\n```"),
+            ["short", "code"]
+        );
+        let long_list = format!("- one\n* two\n3. three\n{}", "x".repeat(1600));
+        assert_eq!(tone_features(&long_list), ["long", "list"]);
+        let medium = format!("{} 🔥🎉❤️", "a".repeat(500));
+        assert_eq!(tone_features(&medium), ["emoji"]);
+        // Two list lines and two emoji are below the bar.
+        let plain = format!("- a\n- b\n{} 🔥🎉", "a".repeat(500));
+        assert!(tone_features(&plain).is_empty());
     }
 }

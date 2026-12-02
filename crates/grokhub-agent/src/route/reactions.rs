@@ -10,14 +10,20 @@
 //! reaction back subtracts exactly what it added, so a storm of angry
 //! reactions or toggling can't swing routing. Everything stays in the chat's
 //! session file and `models/route_bandit.json`.
+//!
+//! A reaction on an answer also teaches tone: [`tone_signals`] turns it into
+//! learn-engine signals on the answer's shape tags (short, code, ...), once
+//! per emoji and message. [`lora_candidates`] lists strongly liked and
+//! disliked answers by id for a future local LoRA; nothing calls it yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use grokhub_core::chat_meta::{ReactionEntry, ReactionRow};
+use grokhub_core::chat_meta::{ReactionEntry, ReactionRow, SignalSource};
+use grokhub_core::learn::{sources, Signal};
 use serde::{Deserialize, Serialize};
 
-use crate::session::{append_reaction, load_session, reaction_rows, SessionInfo};
+use crate::session::{append_reaction, load_session, reacted_before, reaction_rows, SessionInfo};
 
 /// Score per rating point of one full-weight vote.
 pub const ETA: f64 = 0.01;
@@ -174,6 +180,88 @@ fn record_as(
         );
     }
     Ok(after)
+}
+
+/// The tone signals for saving `entry` in chat `info` (`removed`: taking
+/// it back), on an answer whose shape tags are `tags` (`None`: not an
+/// answer). Only the first time this emoji lands on this message teaches, so
+/// toggling it again can't repeat the lesson; taking it back teaches nothing.
+/// The caller passes them to the learn engine, which drops them while
+/// learning is paused.
+pub fn tone_signals(
+    info: &SessionInfo,
+    entry: &ReactionEntry,
+    removed: bool,
+    tags: Option<&[&str]>,
+) -> Vec<Signal> {
+    let Some(tags) = tags else {
+        return Vec::new();
+    };
+    if removed || reacted_before(info, &entry.message_id, &entry.emoji) {
+        return Vec::new();
+    }
+    let row = ReactionRow::from_entry(&info.id, entry);
+    let strength = f64::from(row.rating.unsigned_abs()) * row.source.weight();
+    sources::reaction(tags, row.sentiment, strength, entry.ts_ms)
+}
+
+/// What a LoRA candidate is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoraLabel {
+    /// An answer the user loved (🔥 ❤️): an example to learn from.
+    Keep,
+    /// An answer the user disliked (👎 😡): an example to steer away from.
+    Avoid,
+}
+
+/// One labeled answer, by id only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoraCandidate {
+    pub session_id: String,
+    pub message_id: String,
+    pub label: LoraLabel,
+    pub rating: i8,
+}
+
+/// The answers a local LoRA could learn from, labeled by the user's own
+/// emoji: each message's strongest reaction, `Keep` at +2 or more and
+/// `Avoid` at -2 or less. Quoted replies are guesses from words, so they
+/// never label. Ids and ratings only; it reads no message text and writes
+/// nothing.
+///
+/// Nothing calls this. Exporting the list or training on it waits for the
+/// user's privacy OK.
+pub fn lora_candidates<'a>(
+    sessions: impl IntoIterator<Item = &'a SessionInfo>,
+) -> Vec<LoraCandidate> {
+    let mut out = Vec::new();
+    for info in sessions {
+        let rows: Vec<ReactionRow> = reaction_rows(info)
+            .into_iter()
+            .filter(|r| r.source == SignalSource::Emoji)
+            .collect();
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            if !seen.insert(row.message_id.as_str()) {
+                continue;
+            }
+            let Some(v) = vote(&rows, &row.message_id) else {
+                continue;
+            };
+            let label = match v.rating {
+                r if r >= 2 => LoraLabel::Keep,
+                r if r <= -2 => LoraLabel::Avoid,
+                _ => continue,
+            };
+            out.push(LoraCandidate {
+                session_id: info.id.clone(),
+                message_id: v.message_id.clone(),
+                label,
+                rating: v.rating,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -392,6 +480,151 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("reactions"));
     }
 
+    fn entry(message: &str, emoji: &str, rating: i8, at: u64) -> ReactionEntry {
+        ReactionEntry {
+            message_id: message.into(),
+            emoji: emoji.into(),
+            ts_ms: at,
+            model: None,
+            route: None,
+            rating: Some(rating),
+            kind: None,
+            arm: None,
+            burst: None,
+        }
+    }
+
+    fn tone(signals: &[Signal]) -> Vec<(grokhub_core::learn::Kind, &str)> {
+        signals
+            .iter()
+            .map(|s| (s.kind, s.subject.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_reaction_teaches_tone_once_per_emoji_and_message() {
+        use grokhub_core::learn::Kind::{Corrected, Disliked, Liked};
+        let (dir, _cfg) = setup("react-tone");
+        served("shell-tone", &["m-1", "m-2"]);
+        let tags: &[&str] = &["short", "code"];
+        let fire = entry("m-1", "🔥", 3, T0);
+        let info = load_session("shell-tone").unwrap();
+        assert_eq!(
+            tone(&tone_signals(&info, &fire, false, Some(tags))),
+            [
+                (Liked, "tone:short"),
+                (Liked, "tone:short"),
+                (Liked, "tone:code"),
+                (Liked, "tone:code"),
+            ]
+        );
+        // Not an answer: nothing.
+        assert!(tone_signals(&info, &fire, false, None).is_empty());
+        record(&dir, &info, fire.clone(), false).unwrap();
+        // Taking it back, and adding it again, teach nothing more.
+        let info = load_session("shell-tone").unwrap();
+        assert!(tone_signals(&info, &fire, true, Some(tags)).is_empty());
+        record(&dir, &info, fire.clone(), true).unwrap();
+        let info = load_session("shell-tone").unwrap();
+        assert!(tone_signals(&info, &fire, false, Some(tags)).is_empty());
+        // Another emoji on the same answer still teaches.
+        assert_eq!(
+            tone(&tone_signals(
+                &info,
+                &entry("m-1", "🤔", 0, T0),
+                false,
+                Some(tags)
+            )),
+            [(Corrected, "tone:clarity")]
+        );
+        assert_eq!(
+            tone(&tone_signals(
+                &info,
+                &entry("m-2", "😂", 1, T0),
+                false,
+                Some(&["long"])
+            )),
+            [(Liked, "tone:fun")]
+        );
+        // A quoted correction (-2) counts half: one dislike per tag.
+        assert_eq!(
+            tone(&tone_signals(
+                &info,
+                &entry("m-2", REPLY_SIGNAL, -2, T0),
+                false,
+                Some(&["long"])
+            )),
+            [(Disliked, "tone:long")]
+        );
+    }
+
+    #[test]
+    fn lora_candidates_keep_loved_and_avoid_disliked_answers_by_id() {
+        let (_dir, _cfg) = setup("react-lora");
+        let chat = "shell-lora";
+        for (i, (m, emoji)) in [("m-1", "🔥"), ("m-2", "👍"), ("m-3", "😡"), ("m-4", "🤔")]
+            .into_iter()
+            .enumerate()
+        {
+            let e = entry(m, emoji, sentiment_of(emoji).1, T0 + i as u64);
+            append_reaction(chat, &e, false).unwrap();
+        }
+        // A quoted correction is a guess from words: never a label.
+        append_reaction(chat, &entry("m-5", REPLY_SIGNAL, -2, T0 + 9), false).unwrap();
+        // A loved answer the user also thumbed down keeps its strongest vote.
+        append_reaction(chat, &entry("m-1", "👎", -2, T0 + 10), false).unwrap();
+        let info = load_session(chat).unwrap();
+        let candidate = |m: &str, label, rating| LoraCandidate {
+            session_id: chat.into(),
+            message_id: m.into(),
+            label,
+            rating,
+        };
+        assert_eq!(
+            lora_candidates([&info]),
+            [
+                candidate("m-1", LoraLabel::Keep, 3),
+                candidate("m-3", LoraLabel::Avoid, -3),
+            ]
+        );
+    }
+
+    #[test]
+    fn lora_candidates_has_no_production_caller() {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        walk(&root.join("crates"), &mut files);
+        walk(&root.join("src-tauri/src"), &mut files);
+        assert!(files.len() > 100, "scanned {} files", files.len());
+        let callers: Vec<String> = files
+            .iter()
+            .filter(|p| !p.ends_with("route/reactions.rs"))
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|src| src.contains("lora_candidates")))
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(callers, Vec::<String>::new());
+        // In this module, only its definition names it outside comments and tests.
+        let own = production(include_str!("reactions.rs"))
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("lora_candidates"))
+            .count();
+        assert_eq!(own, 1);
+    }
+
     /// The part of `src` before its tests.
     fn production(src: &str) -> &str {
         src.split("#[cfg(test)]").next().unwrap_or(src)
@@ -440,6 +673,14 @@ mod tests {
                 body(history, "pub fn note_quoted_reply("),
             ),
             ("history::signal_entry", body(history, "fn signal_entry(")),
+            ("history::answer_text", body(history, "fn answer_text(")),
+            (
+                "learn::sources::reaction",
+                body(
+                    include_str!("../../../grokhub-core/src/learn/sources.rs"),
+                    "pub fn reaction(",
+                ),
+            ),
         ];
         for (path, src) in paths {
             for net in NET {
@@ -450,5 +691,19 @@ mod tests {
         let toggle = body(history, "pub fn toggle_reaction(");
         assert!(toggle.contains("grokhub_agent::route::reactions::record("));
         assert!(!toggle.contains("append_reaction("));
+        // Tone goes only to the local learn engine, from both signal paths.
+        for name in ["pub fn toggle_reaction(", "pub fn note_quoted_reply("] {
+            let f = body(history, name);
+            assert!(f.contains("grokhub_core::learn::hub::note_all("), "{name}");
+            assert!(
+                f.contains("grokhub_agent::route::reactions::tone_signals("),
+                "{name}"
+            );
+        }
+        // The LoRA list reads rows and writes nothing.
+        let lora = body(include_str!("reactions.rs"), "pub fn lora_candidates");
+        for io in ["fs::", "append_", "write", "File"] {
+            assert!(!lora.contains(io), "lora_candidates names {io}");
+        }
     }
 }
