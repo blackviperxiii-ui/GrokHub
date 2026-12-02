@@ -36,8 +36,7 @@ export function PriorityServiceTier() {
 
   if (on === null) return null;
   return (
-    <div role="group" aria-label={PRIORITY_TIER_TITLE}>
-      <h2>{PRIORITY_TIER_TITLE}</h2>
+    <div className="settings-group" role="group" aria-label={PRIORITY_TIER_TITLE}>
       <Toggle checked={on} disabled={busy} onChange={(next) => void change(next)}>
         {PRIORITY_TIER_TITLE}
       </Toggle>
