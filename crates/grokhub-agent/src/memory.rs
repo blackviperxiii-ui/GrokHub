@@ -1025,6 +1025,36 @@ fn amr_injection_lines(user_text: &str) -> Vec<String> {
     out
 }
 
+/// After a finished turn: each recalled AMR fact the reply used has its
+/// `last_seen` moved to now ([`grokhub_core::amr::mark_recall_used`]; used
+/// means the reply says one of the fact's aliases or distinctive words).
+/// The reply is the last assistant message; the recalled lines are every
+/// memory block in the history. Returns the ids it marked.
+pub fn note_recall_used(history: &[crate::InputItem]) -> Vec<String> {
+    if !amr_enabled() {
+        return Vec::new();
+    }
+    let reply = history.iter().rev().find_map(|item| match item {
+        crate::InputItem::Message { role, content } if role == "assistant" => Some(
+            content
+                .iter()
+                .filter_map(|part| match part {
+                    crate::ContentPart::InputText(text) => Some(text.as_str()),
+                    crate::ContentPart::InputImage(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    });
+    let Some(reply) = reply else {
+        return Vec::new();
+    };
+    let injected = injected_lines(history);
+    let now_ms = u64::try_from(now_secs()).unwrap_or(0) * 1000;
+    grokhub_core::amr::mark_recall_used(&amr_store(), &injected, &reply, now_ms)
+}
+
 /// The recalled lines in a history's memory block (Spike-4c), so egress can
 /// tell when a call carries one. Text outside the fences is the preamble.
 /// Only what the cabin injected counts: system rows, and with the prefix cache
@@ -3694,6 +3724,135 @@ mod tests {
                 "ranked mode off".to_string(),
             ]
         );
+    }
+
+    /// AC-6's three facts, written the way chat writes them. Returns the
+    /// WoW fact's id.
+    fn seed_ac6() -> String {
+        use grokhub_core::amr::{remember_line, LineWrite};
+        let store = amr_store();
+        store.init().unwrap();
+        let line = |text| LineWrite {
+            text,
+            source: "user",
+            tags: Vec::new(),
+            confidence: 0.9,
+            revive: false,
+        };
+        let now = grokhub_core::now_ms();
+        let wow = remember_line(&store, &line("Plays World of Warcraft"), now).unwrap();
+        remember_line(&store, &line("Has an RTX 4080"), now).unwrap();
+        remember_line(&store, &line("Likes roguelikes"), now).unwrap();
+        wow.id().to_string()
+    }
+
+    /// A toy embedding model for AC-6 (the 30 MB potion-base-8M is not on
+    /// disk in tests): one axis per concept, so "WoW" sits near games and
+    /// "GPU" near graphics cards, and nothing else.
+    fn ac6_model() -> std::sync::Arc<grokhub_core::static_embed::StaticModel> {
+        const CONCEPTS: &[&[&str]] = &[
+            &["gpu", "graphics", "card", "rtx"],
+            &["wow", "warcraft", "game", "games", "plays", "roguelikes"],
+            &["tonight", "night", "evening"],
+        ];
+        let dim = CONCEPTS.len();
+        let mut vocab = String::from("[PAD]\n[UNK]\n");
+        let mut rows = vec![vec![0f32; dim]; 2];
+        for (axis, words) in CONCEPTS.iter().enumerate() {
+            for word in *words {
+                vocab.push_str(word);
+                vocab.push('\n');
+                let mut v = vec![0f32; dim];
+                v[axis] = 1.0;
+                rows.push(v);
+            }
+        }
+        let data: Vec<u8> = rows
+            .iter()
+            .flatten()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let header = format!(
+            "{{\"embeddings\":{{\"dtype\":\"F32\",\"shape\":[{},{dim}],\"data_offsets\":[0,{}]}}}}",
+            rows.len(),
+            data.len()
+        );
+        let mut st = (header.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(header.as_bytes());
+        st.extend_from_slice(&data);
+        std::sync::Arc::new(
+            grokhub_core::static_embed::StaticModel::from_parts(&vocab, &st).unwrap(),
+        )
+    }
+
+    /// AC-6: "anything new for WoW tonight?" recalls "Plays World of
+    /// Warcraft" (aliases: WoW) and not "Has an RTX 4080", by word search
+    /// alone and with the embedding model loaded.
+    #[test]
+    fn ac6_a_wow_turn_recalls_the_warcraft_fact_and_not_the_gpu() {
+        let (cfg, _ws, _guard) = temp_pair("ac6-wow");
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"amr"}"#).unwrap();
+        let wow = seed_ac6();
+        let node = amr_store().live_node(&wow).unwrap();
+        assert_eq!(node.profile.aliases, vec!["wow".to_string()]);
+        let ask = "anything new for WoW tonight?";
+        let words = amr_injection_lines(ask);
+        assert_eq!(
+            words,
+            vec!["Plays World of Warcraft".to_string()],
+            "word search"
+        );
+        crate::memory_embed::set_test_model(Some(ac6_model()));
+        let meaning = amr_injection_lines(ask);
+        crate::memory_embed::set_test_model(None);
+        assert_eq!(meaning[0], "Plays World of Warcraft", "{meaning:?}");
+        assert!(
+            !meaning.contains(&"Has an RTX 4080".to_string()),
+            "{meaning:?}"
+        );
+    }
+
+    /// AC-6: "which GPU do I have" recalls "Has an RTX 4080" with the
+    /// embedding model loaded, and by word search alone through the hardware
+    /// alias "gpu".
+    #[test]
+    fn ac6_a_gpu_turn_recalls_the_rtx_fact_by_meaning_and_by_alias() {
+        let (cfg, _ws, _guard) = temp_pair("ac6-gpu");
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"amr"}"#).unwrap();
+        seed_ac6();
+        let ask = "which GPU do I have";
+        assert_eq!(
+            amr_injection_lines(ask),
+            vec!["Has an RTX 4080".to_string()],
+            "word search alone"
+        );
+        crate::memory_embed::set_test_model(Some(ac6_model()));
+        let meaning = amr_injection_lines(ask);
+        crate::memory_embed::set_test_model(None);
+        assert_eq!(
+            meaning,
+            vec!["Has an RTX 4080".to_string()],
+            "with the model"
+        );
+    }
+
+    /// The end-of-turn hook: a recalled fact the reply names gets a fresh
+    /// `last_seen`; one it doesn't name keeps its own.
+    #[test]
+    fn a_reply_that_uses_a_recalled_fact_moves_its_last_seen() {
+        let (cfg, ws, _guard) = temp_pair("ac6-used");
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"amr"}"#).unwrap();
+        let wow = seed_ac6();
+        let block = first_turn_injection(&ws, "anything new for WoW tonight?").unwrap();
+        let mut history = history_with(&block);
+        let reply = |text: &str| crate::InputItem::Message {
+            role: "assistant".into(),
+            content: vec![crate::ContentPart::InputText(text.into())],
+        };
+        history.push(reply("Nothing I can see yet."));
+        assert_eq!(note_recall_used(&history), Vec::<String>::new());
+        history.push(reply("WoW has a new raid tier tonight."));
+        assert_eq!(note_recall_used(&history), vec![wow]);
     }
 
     #[test]

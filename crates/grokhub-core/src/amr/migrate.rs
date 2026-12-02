@@ -367,6 +367,7 @@ fn rollups_from(doomed: &[Node]) -> Rollups {
             let fact = RollupFact {
                 line,
                 category: super::Category::Games,
+                aliases: set.into_iter().collect(),
             };
             out.insert(key, (FILES_ROLLUP_SOURCE, vec![fact], consent_ref));
         }

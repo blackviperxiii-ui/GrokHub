@@ -154,6 +154,10 @@ pub struct Profile {
     pub evidence: u32,
     /// An optional date after which the fact is stale.
     pub expires: String,
+    /// Other names for what the fact is about ("wow" for "World of
+    /// Warcraft"), filled at write time ([`super::lexicon::fill`]). Word
+    /// search finds the fact by them; the body never holds them.
+    pub aliases: Vec<String>,
 }
 
 impl Profile {
@@ -186,6 +190,15 @@ impl Node {
         self.confidence = self.confidence.max(lifted);
     }
 
+    /// What the fact is about: its own `category`, else what the alias
+    /// table reads in its body ("Plays WoW" is games), else `about`.
+    pub fn category(&self) -> Category {
+        self.profile
+            .category
+            .or_else(|| super::lexicon::category_for(&self.body))
+            .unwrap_or(Category::About)
+    }
+
     /// When this fact was last seen: `last_seen`, else `updated`.
     pub fn last_seen(&self) -> &str {
         if self.profile.last_seen.is_empty() {
@@ -210,7 +223,7 @@ impl Node {
         if !self.profile.expires.is_empty() {
             return parse(&self.profile.expires).is_some_and(|at| now_ms >= at);
         }
-        let Some(days) = self.profile.category().stale_after_days() else {
+        let Some(days) = self.category().stale_after_days() else {
             return false;
         };
         parse(self.last_seen())
@@ -357,6 +370,9 @@ impl Node {
         if !p.expires.is_empty() {
             extra.push_str(&format!("expires: {}\n", p.expires));
         }
+        if !p.aliases.is_empty() {
+            extra.push_str(&format!("aliases: {}\n", format_tags(&p.aliases)));
+        }
         format!(
             "---\nid: {id}\ntype: {ty}\ncreated: {created}\nupdated: {updated}\nsource: {source}\nconfidence: {confidence}\ntags: {tags}\n{extra}---\n{body}",
             id = self.id,
@@ -455,6 +471,7 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
     let mut last_seen = None;
     let mut evidence = None;
     let mut expires = None;
+    let mut aliases = None;
     for line in front.lines() {
         if line.trim().is_empty() {
             continue;
@@ -485,6 +502,7 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
                     .map_err(|_| AmrError::BadFrontmatter("evidence".into()))?,
             )?,
             "expires" => set_once(&mut expires, value.to_string())?,
+            "aliases" => set_once(&mut aliases, parse_tags(value)?)?,
             other => return Err(AmrError::BadFrontmatter(other.to_string())),
         }
     }
@@ -508,6 +526,7 @@ fn parse_frontmatter(front: &str, body: &str) -> Result<Node, AmrError> {
             last_seen: last_seen.unwrap_or_default(),
             evidence: evidence.unwrap_or(0),
             expires: expires.unwrap_or_default(),
+            aliases: aliases.unwrap_or_default(),
         },
     })
 }

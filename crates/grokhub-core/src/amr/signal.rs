@@ -320,8 +320,9 @@ fn note_correction(
     Ok(noted)
 }
 
-/// The best-scoring nodes the correction is about: shared subject words,
-/// plus a point for holding the old value as a whole word.
+/// The best-scoring nodes the correction is about: shared subject words
+/// (in the body or the node's aliases, so "my graphics card is…" finds "Has
+/// an RTX 4080"), plus a point for holding the old value as a whole word.
 fn correction_targets(nodes: &[Node], correction: &Correction) -> Vec<String> {
     let fixed = words(&correction.fixed);
     let old: Vec<String> = correction
@@ -336,7 +337,10 @@ fn correction_targets(nodes: &[Node], correction: &Correction) -> Vec<String> {
     let mut best = 0usize;
     let mut out = Vec::new();
     for node in nodes.iter().filter(|n| n.node_type != NodeType::MindPrior) {
-        let body = words(&node.body);
+        let mut said = node.profile.aliases.clone();
+        said.extend(super::lexicon::aliases_for(&node.body));
+        let mut body = words(&node.body);
+        body.extend(said.iter().flat_map(|alias| words(alias)));
         let shared = subject.iter().filter(|w| body.contains(w)).count();
         if shared == 0 {
             continue;
