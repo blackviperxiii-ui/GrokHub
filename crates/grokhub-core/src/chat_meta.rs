@@ -113,8 +113,10 @@ pub struct ReactionRow {
     /// The ask's task type (`code_small`, `chat`, ...), with `arm`.
     pub kind: Option<String>,
     pub source: SignalSource,
-    /// The source's weight; burst damping multiplies into it.
+    /// The source's weight, divided by `burst` when the router counted it.
     pub w: f64,
+    /// [`ReactionEntry::burst`].
+    pub burst: Option<u32>,
     pub ts_ms: u64,
 }
 
@@ -151,7 +153,8 @@ impl ReactionRow {
             arm: entry.arm.clone(),
             kind: entry.kind.clone(),
             source,
-            w: source.weight(),
+            w: source.weight() / f64::from(entry.burst.unwrap_or(1).max(1)),
+            burst: entry.burst,
             ts_ms: entry.ts_ms,
         }
     }
@@ -194,6 +197,11 @@ pub struct ReactionEntry {
     /// The learner's `model@effort` arm for the reacted message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm: Option<String>,
+    /// The router counted this signal as its chat's `burst`-th within ten
+    /// minutes, at `1/burst` weight. `None`: it never counted (saved before
+    /// 0.123, or while learning was paused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<u32>,
 }
 
 /// Format a quoted reply context prefix so the agent prompt explicitly sees
@@ -294,6 +302,7 @@ mod tests {
             rating,
             kind: None,
             arm: None,
+            burst: None,
         }
     }
 
