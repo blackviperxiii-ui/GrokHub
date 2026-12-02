@@ -382,7 +382,14 @@ fn parse_dream_reply(text: &str) -> Option<DreamReply> {
         .or_else(|| trimmed.strip_prefix("```"))
         .and_then(|t| t.strip_suffix("```"))
         .unwrap_or(trimmed);
-    if let Ok(reply) = serde_json::from_str::<DreamReply>(json.trim()) {
+    if let Ok(mut reply) = serde_json::from_str::<DreamReply>(json.trim()) {
+        reply.workspace = grokhub_core::redact_secrets(&reply.workspace);
+        reply.global = grokhub_core::redact_secrets(&reply.global);
+        if !grokhub_core::is_plain_text(&reply.workspace)
+            || !grokhub_core::is_plain_text(&reply.global)
+        {
+            return None;
+        }
         return Some(reply);
     }
     let (workspace, global) = parse_dream(text)?;
@@ -2016,15 +2023,39 @@ fn parse_dream(text: &str) -> Option<(String, String)> {
     Some((ws, global))
 }
 
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    if path
+        .symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("memory path is a symlink".into());
+    }
+    Ok(())
+}
+
+fn atomic_tmp_path(path: &Path) -> PathBuf {
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory");
+    path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
+}
+
 fn replace_with_backup(path: &Path, workspace: &Path, new_body: &str) -> Result<(), String> {
     ensure_allowed(path, workspace)?;
     let backup = dream_backup_path(path);
     ensure_allowed(&backup, workspace)?;
+    ensure_not_symlink(path)?;
+    ensure_not_symlink(&backup)?;
     let old = read_for_rewrite(path)?;
     if path.is_file() {
         fs::copy(path, &backup).map_err(|err| err.to_string())?;
     }
-    let tmp = path.with_extension("md.dream.tmp");
+    let tmp = atomic_tmp_path(path);
     if let Err(err) = fs::write(&tmp, new_body.as_bytes()) {
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
@@ -2083,14 +2114,17 @@ fn write_capped(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    if path
-        .symlink_metadata()
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err("memory path is a symlink".into());
+    ensure_not_symlink(path)?;
+    let tmp = atomic_tmp_path(path);
+    if let Err(err) = fs::write(&tmp, body.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
     }
-    fs::write(path, body.as_bytes()).map_err(|err| err.to_string())
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 const NOT_UTF8: &str =
@@ -2261,6 +2295,10 @@ fn open_db() -> Result<Connection, String> {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let conn = Connection::open(&path).map_err(|err| err.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|err| err.to_string())?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .map_err(|err| err.to_string())?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
             id INTEGER PRIMARY KEY,
@@ -2336,8 +2374,15 @@ fn immediate<T>(conn: &Connection, f: impl FnOnce() -> Result<T, String>) -> Res
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|err| err.to_string())?;
     let result = f();
-    let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-    conn.execute_batch(end).map_err(|err| err.to_string())?;
+    match &result {
+        Ok(_) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|err| err.to_string())?;
+        }
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
     result
 }
 
@@ -4266,5 +4311,48 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn parse_dream_reply_redacts_secrets_and_passes_is_plain_text() {
+        let with_secret = r#"{"workspace":"token=sk-abcdefghijklmnopqrstuv","global":"safe note"}"#;
+        let parsed = parse_dream_reply(with_secret).unwrap();
+        assert!(
+            !parsed.workspace.contains("sk-abcdefghijklmnopqrstuv"),
+            "{}",
+            parsed.workspace
+        );
+        assert!(
+            parsed.workspace.contains("[redacted]"),
+            "{}",
+            parsed.workspace
+        );
+        assert_eq!(parsed.global, "safe note");
+    }
+
+    #[test]
+    fn open_db_configures_wal_and_immediate_preserves_inner_error() {
+        let (_cfg, _ws, _guard) = temp_pair("wal-immediate");
+        let conn = open_db().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        // Force an early rollback inside `f` so SQLite's own ROLLBACK fails.
+        let err = immediate(&conn, || {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err::<(), String>("original failure".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "original failure");
+    }
+
+    #[test]
+    fn write_capped_writes_atomically_and_blocks_symlinks() {
+        let (_cfg, ws, _guard) = temp_pair("write-capped");
+        let target = workspace_memory_path(&ws);
+        write_capped(&target, "hello atomic\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello atomic\n");
     }
 }

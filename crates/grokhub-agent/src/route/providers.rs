@@ -2015,18 +2015,28 @@ fn stream_pump(
     rx
 }
 
+/// Maximum buffered SSE bytes for a single unframed event before aborting.
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Byte index right after the earliest SSE event boundary (`\n\n` or `\r\n\r\n`).
+fn next_frame_end(buf: &[u8]) -> Option<usize> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n");
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a < b { a + 2 } else { b + 4 }),
+        (Some(a), None) => Some(a + 2),
+        (None, Some(b)) => Some(b + 4),
+        (None, None) => None,
+    }
+}
+
 /// The frames complete in `buf` so far, drained: events split on blank
 /// lines, and only the `data:` lines carry anything (the JSON names its
 /// own type). A frame is whole bytes, so a character a read cut in half
 /// is never decoded in pieces.
 fn stream_frames(buf: &mut Vec<u8>) -> Vec<Value> {
     let mut out = Vec::new();
-    while let Some(at) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| p + 2)
-        .or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4))
-    {
+    while let Some(at) = next_frame_end(buf) {
         let frame: Vec<u8> = buf.drain(..at).collect();
         let text = String::from_utf8_lossy(&frame);
         let mut data = String::new();
@@ -2129,6 +2139,12 @@ fn read_stream(
         // while a slow model thinks before its first token.
         last = std::time::Instant::now();
         st.bytes(&chunk);
+        if buf.len().saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
+            return Err(cut_off_if_shown(
+                st.shown(),
+                ClientError::Protocol("SSE frame exceeded 4 MiB buffer cap".into()),
+            ));
+        }
         buf.extend_from_slice(&chunk);
         for v in stream_frames(&mut buf) {
             if let Err(e) = st.event(&v, sink) {
@@ -2892,4 +2908,49 @@ fn call_backup(
         fit,
         grokhub_core::now_ms(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct DummyFold {
+        events: Vec<Value>,
+    }
+
+    impl StreamFold for DummyFold {
+        fn event(
+            &mut self,
+            v: &Value,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), ClientError> {
+            self.events.push(v.clone());
+            Ok(())
+        }
+
+        fn shown(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn stream_frames_splits_earliest_crlf_or_lf_boundary() {
+        let mut buf = b"data: {\"n\":1}\r\n\r\ndata: {\"n\":2}\n\n".to_vec();
+        let frames = stream_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["n"], 1);
+        assert_eq!(frames[1]["n"], 2);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn read_stream_rejects_unframed_payload_over_cap() {
+        let mut raw = vec![b'a'; MAX_SSE_FRAME_BYTES + 1024];
+        raw.extend_from_slice(b"\n\n");
+        let cancel = CancelToken::new();
+        let mut fold = DummyFold { events: Vec::new() };
+        let err = read_stream(Cursor::new(raw), &cancel, &mut |_| {}, &mut fold).unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+    }
 }
