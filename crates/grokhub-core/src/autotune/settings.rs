@@ -47,8 +47,6 @@ pub enum Key {
     Suggestions,
     /// How the assistant talks: `friendly`, `direct` or `playful`.
     Personality,
-    /// `ask` (ask before acting) or `risky` (ask only for risky steps).
-    Approvals,
 }
 
 /// A setting's value.
@@ -287,14 +285,6 @@ const SPECS: &[Spec] = &[
         safer: None,
         words: &[],
     },
-    Spec {
-        key: Key::Approvals,
-        label: "When I ask first",
-        visible: false,
-        auto: false,
-        safer: None,
-        words: &[],
-    },
 ];
 
 pub fn all() -> &'static [Spec] {
@@ -324,8 +314,6 @@ pub fn describe(key: Key, v: &Value, clock_12h: bool) -> String {
             hour_text(*b, clock_12h)
         ),
         Value::Pick(p) => match (key, p.as_str()) {
-            (Key::Approvals, "ask") => "Ask first".into(),
-            (Key::Approvals, "risky") => "Only for risky steps".into(),
             (Key::Notifications, "important") => "Only important".into(),
             (Key::Personality, "direct") => "Straight to the point".into(),
             (_, other) => {
@@ -405,7 +393,7 @@ mod tests {
             );
             assert_eq!(s.key.spec().key, s.key);
         }
-        assert_eq!(all().len(), 19);
+        assert_eq!(all().len(), 18);
     }
 
     #[test]
@@ -430,8 +418,8 @@ mod tests {
         );
         assert_eq!(describe(Key::Theme, &Value::pick("dark"), true), "Dark");
         assert_eq!(
-            describe(Key::Approvals, &Value::pick("risky"), true),
-            "Only for risky steps"
+            describe(Key::Personality, &Value::pick("direct"), true),
+            "Straight to the point"
         );
         assert_eq!(hour_text(0, true), "12 AM");
         assert_eq!(hour_text(12, true), "12 PM");

@@ -105,7 +105,6 @@ const RULES: &[(&str, &[Key])] = &[
     ("thoughts_closed", &[Key::CollapseThoughts]),
     ("chips_ignored", &[Key::Suggestions]),
     ("answer_talk", &[Key::Personality]),
-    ("answer_approvals", &[Key::Approvals]),
     ("answer_notifications", &[Key::Notifications]),
     ("answer_games", &[Key::GameCompanion, Key::GameNudges]),
     ("answer_coding", &[Key::ResumeCode]),
@@ -321,12 +320,6 @@ fn from_answers(a: &Answers) -> Vec<Proposal> {
                 Value::pick(v),
                 "answer_talk",
                 "You picked how I talk.",
-            )),
-            (Qid::Approvals, "ask" | "risky") => out.push(answer(
-                Key::Approvals,
-                Value::pick(v),
-                "answer_approvals",
-                "You picked when I ask first.",
             )),
             (Qid::Notifications, "all" | "important" | "quiet") => out.push(answer(
                 Key::Notifications,
@@ -569,7 +562,6 @@ mod tests {
         let mut answers = Answers::new();
         for (q, v) in [
             (Qid::Talk, "playful"),
-            (Qid::Approvals, "risky"),
             (Qid::Notifications, "quiet"),
             (Qid::Games, "yes"),
             (Qid::Coding, "yes"),

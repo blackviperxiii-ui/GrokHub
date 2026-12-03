@@ -49,7 +49,6 @@ pub enum AccessTier {
 /// The Grok Build permission pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillMode {
-    Ask,
     Auto,
     Always,
 }
@@ -111,7 +110,6 @@ pub enum CeilingMiss {
     HardClass,
     NotInScope,
     Access,
-    Pill,
     Halted,
     QuietHours,
     Busy,
@@ -132,7 +130,6 @@ impl CeilingMiss {
             Self::HardClass => "hard_class",
             Self::NotInScope => "not_in_scope",
             Self::Access => "access",
-            Self::Pill => "pill",
             Self::Halted => "halted",
             Self::QuietHours => "quiet_hours",
             Self::Busy => "busy",
@@ -154,7 +151,6 @@ impl CeilingMiss {
             Self::HardClass => "It sends, pays, deletes, or touches a secret, so it always asks.",
             Self::NotInScope => "It reaches outside what you've allowed in Permissions.",
             Self::Access => "Access is Watch. Doing things on its own needs Supervised or Full.",
-            Self::Pill => "The permission pill is on Ask.",
             Self::Halted => "Halt is on.",
             Self::QuietHours => "It's quiet hours.",
             Self::Busy => "You're busy right now.",
@@ -188,9 +184,6 @@ pub fn ceiling_allows(candidate: &AutoCandidate, ctx: &CeilingCtx) -> Result<(),
     // does any other write.
     if ctx.access == AccessTier::Readonly {
         return Err(CeilingMiss::Access);
-    }
-    if ctx.pill == PillMode::Ask {
-        return Err(CeilingMiss::Pill);
     }
     if ctx.halted {
         return Err(CeilingMiss::Halted);
@@ -387,14 +380,6 @@ mod tests {
                     ..open()
                 },
                 CeilingMiss::Access,
-            ),
-            (
-                soft(),
-                CeilingCtx {
-                    pill: PillMode::Ask,
-                    ..open()
-                },
-                CeilingMiss::Pill,
             ),
             (
                 soft(),
@@ -627,6 +612,11 @@ mod tests {
                 miss.as_str()
             );
         }
+        // The permission pill holds nothing back: Auto and Always both pass.
+        for pill in [PillMode::Auto, PillMode::Always] {
+            let ctx = CeilingCtx { pill, ..open() };
+            assert_eq!(ceiling_allows(&soft(), &ctx), Ok(()), "{pill:?}");
+        }
         // A one-click step does not need the bigger change's slot.
         let spent = CeilingCtx {
             restore_left: 0,
@@ -656,13 +646,6 @@ mod tests {
                     ..open()
                 },
                 CeilingMiss::Access,
-            ),
-            (
-                CeilingCtx {
-                    pill: PillMode::Ask,
-                    ..open()
-                },
-                CeilingMiss::Pill,
             ),
             (
                 CeilingCtx {
@@ -717,6 +700,11 @@ mod tests {
         for (ctx, miss) in closed {
             assert_eq!(ceiling_allows(&sure, &ctx), Err(miss), "{}", miss.as_str());
         }
+        let always = CeilingCtx {
+            pill: PillMode::Always,
+            ..open()
+        };
+        assert_eq!(ceiling_allows(&sure, &always), Ok(()));
         for class in ["send", "pay", "delete", "secret", "floor"] {
             let hard = AutoCandidate {
                 hard: Some(class.into()),

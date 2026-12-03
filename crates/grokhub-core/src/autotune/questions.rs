@@ -15,7 +15,6 @@ use super::device::{DeviceProfile, Tier};
 #[serde(rename_all = "camelCase")]
 pub enum Qid {
     Talk,
-    Approvals,
     Games,
     Coding,
     Notifications,
@@ -54,14 +53,6 @@ const BANK: &[Question] = &[
             c("Friendly", "friendly"),
             c("Straight to the point", "direct"),
             c("Playful", "playful"),
-        ],
-    },
-    Question {
-        id: Qid::Approvals,
-        prompt: "Before I do something on your PC, should I ask?",
-        choices: &[
-            c("Ask me first", "ask"),
-            c("Only for risky things", "risky"),
         ],
     },
     Question {
@@ -170,7 +161,7 @@ mod tests {
             assert_eq!(bank().iter().filter(|o| o.id == q.id).count(), 1);
             assert!(q.prompt.ends_with('?'));
         }
-        assert_eq!(bank().len(), 8);
+        assert_eq!(bank().len(), 7);
     }
 
     #[test]
