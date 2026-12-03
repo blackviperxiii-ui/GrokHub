@@ -1,1 +1,0 @@
-- Local Qwen3-Coder XML tool calls (`<function=name><parameter=key>`) run as real tool calls, including `todo_write` on the local Code tool list.

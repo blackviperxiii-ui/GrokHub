@@ -1,1 +1,0 @@
-- Code tab: the agent now runs the task's build and tests itself instead of asking first or describing what it would do; the ask-first rules are gone from its prompt, and the sandbox and admin-prompt safety line stays.

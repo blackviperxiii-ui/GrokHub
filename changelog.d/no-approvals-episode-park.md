@@ -1,1 +1,0 @@
-- Agent: Nothing in a desktop session, a workflow check, a live fix or another server's tool waits for your OK any more. A risky workflow command runs after a backup is taken first or is refused with the reason, a tool its server marks destructive runs only under your own allow rule for it, and a live fix's checklist runs every step when you press Start.

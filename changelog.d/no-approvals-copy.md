@@ -1,1 +1,0 @@
-- Agent: Nyx Agent's own words now match how it works: the prompt, playbooks, workflows and tool notes no longer say a risky step "asks first" or "goes through approval". A hard step runs on its rail or is refused with the reason, and a risky playbook phase now reads "Risky, may be refused".

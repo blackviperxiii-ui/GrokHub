@@ -1,1 +1,0 @@
-- Chat, Hangout and Code: the model bubble now shows under the first reply of a chat and then only when the model changes, for cloud models as well as on-device ones. The bubble's look is unchanged.

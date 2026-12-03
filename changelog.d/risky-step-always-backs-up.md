@@ -1,1 +1,0 @@
-- Code tab: risky steps (git reset/clean/checkout over changes, deletes, mass edits, package installs) now always save a backup first. The "Backup before risky actions" setting and its Allow-always condition are gone; the saved backups list stays.

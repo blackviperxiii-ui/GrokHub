@@ -1,1 +1,0 @@
-- Agent: a reply that says it saw a card, issue or file no tool read this turn is sent back once with a note, and a repeat ends with a line saying nothing was read.
