@@ -22,7 +22,7 @@ const EMPTY: PermissionPage = { rules: [], imported: [], grants: [], folderTrust
 const HUB_ASK: HubSendGrant = { everyTime: false, status: "" };
 const HUB_ALLOW: HubSendGrant = {
   everyTime: true,
-  status: "Allowed every time. /sync and /inhabit go without asking until you choose Ask each time.",
+  status: "Allowed every time. /sync and /inhabit send until you choose Off.",
 };
 
 describe("Permissions", () => {
@@ -113,17 +113,21 @@ describe("Permissions", () => {
     expect(screen.queryByRole("heading", { name: "Remembered commands" })).toBeNull();
   });
 
-  it("allows every time then asks each time for paired computers", async () => {
+  it("allows every time then turns paired computers off", async () => {
     api.getPermissions.mockResolvedValue(EMPTY);
     api.allowHubSendEveryTime.mockResolvedValue(HUB_ALLOW);
     api.askHubSendEachTime.mockResolvedValue({
       everyTime: false,
-      status: "Asks each time. The current share and hand-off were dropped.",
+      status: "Off. The current share and hand-off were dropped.",
     });
     render(<Permissions />);
     const row = await screen.findByRole("group", { name: "Paired computers send" });
-    expect(screen.getByText(HUB_GRANT_NOTE)).toBeVisible();
-    expect(within(row).getByRole("button", { name: ASK_EACH_TIME })).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getByText(
+        "/sync and /inhabit share chats and memory with paired computers. They send only while this is on Allow every time; Off also drops anything already published.",
+      ),
+    ).toBeVisible();
+    expect(within(row).getByRole("button", { name: "Off" })).toHaveAttribute("aria-pressed", "true");
     expect(within(row).getByRole("button", { name: ALLOW_EVERY_TIME })).toHaveAttribute("aria-pressed", "false");
 
     await userEvent.click(within(row).getByRole("button", { name: ALLOW_EVERY_TIME }));
@@ -134,7 +138,7 @@ describe("Permissions", () => {
     await userEvent.click(within(row).getByRole("button", { name: ASK_EACH_TIME }));
     expect(api.askHubSendEachTime).toHaveBeenCalled();
     expect(
-      await screen.findByText("Asks each time. The current share and hand-off were dropped."),
+      await screen.findByText("Off. The current share and hand-off were dropped."),
     ).toBeVisible();
     expect(within(row).getByRole("button", { name: ASK_EACH_TIME })).toHaveAttribute("aria-pressed", "true");
   });

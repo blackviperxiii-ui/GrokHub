@@ -1,21 +1,16 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
-  commandBoxApprove,
   commandBoxCheck,
   commandBoxForget,
   commandBoxView,
   type CommandBoxView,
 } from "./api";
-import { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
 
 export const COMMAND_TITLE = "Command line";
 export const COMMAND_ABOUT =
-  "One shell line in the project folder. It goes to Chat, where the agent runs it through the same approvals as anything else it does.";
-export { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
-export const COMMAND_FIRST_NOTE =
-  "After a yes it's remembered for this project. Changed text asks again. A line with a key or token in it is never remembered; it asks every time.";
+  "One shell line in the project folder. It goes to Chat at once, where the agent runs it on the same rails as anything else it does. Lines that ran are remembered for this project; a line with a key or token in it never is.";
 export const COMMAND_SENT = "Sent to Chat.";
 export const COMMAND_NO_FOLDER = "Project folder not available";
 export const COMMAND_NONE_YET = "Nothing run yet. Type a command above; it runs in the project folder.";
@@ -36,7 +31,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
   const [back, setBack] = useState<number | null>(null);
   /** What was typed before the up arrow started walking back, so down returns to it. */
   const draft = useRef("");
-  const [asking, setAsking] = useState<{ command: string; destructive: boolean } | null>(null);
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [viewFailed, setViewFailed] = useState(false);
@@ -53,7 +47,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
     setLine("");
     setBack(null);
     draft.current = "";
-    setAsking(null);
     setNote({ text: COMMAND_SENT, error: false });
     onRun(prompt);
   }
@@ -63,30 +56,13 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
     if (!typed || busy) return;
     setBusy(true);
     setNote(null);
-    setAsking(null);
     try {
       const verdict = await commandBoxCheck(typed);
-      if (verdict.verdict === "queue") sent(verdict.command, verdict.prompt);
-      else if (verdict.verdict === "confirm")
-        setAsking({ command: verdict.command, destructive: verdict.destructive });
-      else setNote({ text: verdict.message, error: true });
+      if (verdict.verdict === "queue") {
+        sent(verdict.command, verdict.prompt);
+        commandBoxView().then(setView, () => {});
+      } else setNote({ text: verdict.message, error: true });
     } catch (err) {
-      setNote({ text: String(err), error: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function approve() {
-    if (!asking || busy) return;
-    const { command } = asking;
-    setBusy(true);
-    try {
-      const prompt = await commandBoxApprove(command);
-      sent(command, prompt);
-      commandBoxView().then(setView, () => {});
-    } catch (err) {
-      setAsking(null);
       setNote({ text: String(err), error: true });
     } finally {
       setBusy(false);
@@ -97,7 +73,7 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
     setBusy(true);
     try {
       setView(await commandBoxForget());
-      setNote({ text: "Forgot them. Each command asks again on its next run.", error: false });
+      setNote({ text: "Forgot them.", error: false });
     } catch (err) {
       setNote({ text: String(err), error: true });
     } finally {
@@ -114,11 +90,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
       if (!event.nativeEvent.isComposing) void run();
       return;
     }
-    if (event.key === "Escape" && asking) {
-      event.preventDefault();
-      setAsking(null);
-      return;
-    }
     if (recall.length === 0 || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     event.preventDefault();
     const last = recall.length - 1;
@@ -127,7 +98,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
       event.key === "ArrowUp" ? (back === null ? last : Math.max(0, back - 1)) : back === null || back >= last ? null : back + 1;
     setBack(next);
     setLine(next === null ? draft.current : recall[next]);
-    setAsking(null);
   }
 
   const shown = [...history].reverse().slice(0, HISTORY_SHOWN);
@@ -151,7 +121,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
             onChange={(e) => {
               setLine(e.target.value);
               setBack(null);
-              setAsking(null);
               setNote(null);
             }}
             onKeyDown={onKeyDown}
@@ -165,23 +134,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
         <p className={note.error ? "note warn" : "note"} role={note.error ? "alert" : "status"}>
           {note.text}
         </p>
-      )}
-      {asking && (
-        <div className="card confirm-window" role="group" aria-label={COMMAND_FIRST}>
-          <p>{asking.destructive ? COMMAND_DESTRUCTIVE : COMMAND_FIRST}</p>
-          <pre className="code-command" aria-label="Command to run">
-            {asking.command}
-          </pre>
-          {!asking.destructive && <p className="confirm-keeps">{COMMAND_FIRST_NOTE}</p>}
-          <div className="card-buttons">
-            <button type="button" onClick={() => void approve()} disabled={busy}>
-              Run it
-            </button>
-            <button type="button" className="quiet" onClick={() => setAsking(null)} disabled={busy}>
-              Cancel
-            </button>
-          </div>
-        </div>
       )}
       <div className="code-tests">
         <h3>History</h3>
@@ -198,7 +150,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
                   onClick={() => {
                     setLine(cmd);
                     setBack(null);
-                    setAsking(null);
                   }}
                 >
                   {cmd}
@@ -221,7 +172,6 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
                   onClick={() => {
                     setLine(cmd);
                     setBack(null);
-                    setAsking(null);
                   }}
                 >
                   {cmd}

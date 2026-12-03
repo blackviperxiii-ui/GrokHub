@@ -7,7 +7,6 @@ import type {
   ChatEnvelope,
   ChatEvent,
   ElicitAction,
-  HubSend,
   QuickChip,
   SessionMode,
   Settings,
@@ -63,8 +62,6 @@ const api = vi.hoisted(() => ({
   loadChat: vi.fn<(id: string, limit?: number) => Promise<Transcript>>(),
   slashHits: vi.fn(() => Promise.resolve([])),
   runSlash: vi.fn(),
-  commandBoxApprove: vi.fn<(line: string, conversationId?: string) => Promise<string>>(),
-  hubSendApprove: vi.fn<(send: HubSend) => Promise<string>>(),
   exportChat: vi.fn(),
   openSaved: vi.fn(),
   revealSaved: vi.fn(),
@@ -118,8 +115,6 @@ vi.mock("./api", () => ({
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),
   stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
-  commandBoxApprove: api.commandBoxApprove,
-  hubSendApprove: api.hubSendApprove,
   getDeviceGlance: api.getDeviceGlance,
   sendChat: api.sendChat,
   companionNote: api.companionNote,
@@ -197,9 +192,7 @@ import {
   isScratchChat,
   itemsFrom,
   MISSION_BUSY,
-  SHELL_NOTE,
   SLASH_WAITS,
-  SHELL_SECRET,
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
@@ -246,7 +239,6 @@ function chip(id: string, label: string, value: string, over: Partial<QuickChip>
 }
 
 /** Holds sendChat open until `finish` is called, like a turn in flight. */
-const COMMAND_DESTRUCTIVE_TEXT = "This can delete or overwrite files, so it asks every time.";
 /** `grokhub_core::shell_line::prompt("git status")`. */
 const GIT_STATUS_PROMPT =
   "Run this shell command in the project folder, exactly as written and once, " +
@@ -1375,24 +1367,17 @@ describe("Chat", () => {
     expect(isScratchChat("shell-m3x9-scratch-")).toBe(false);
   });
 
-  it("a first-run $ line asks on a card whose Run checks it again, and the chat shows the line", async () => {
+  it("a first-run $ line goes to the agent at once with no card, and the chat shows the line", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     api.runSlash.mockReset().mockResolvedValue({
       kind: "shell",
-      check: { verdict: "confirm", command: "git status", destructive: false, secret: false },
+      check: { verdict: "queue", command: "git status", prompt: GIT_STATUS_PROMPT },
     });
-    api.commandBoxApprove.mockReset().mockResolvedValue(GIT_STATUS_PROMPT);
     api.sendChat.mockResolvedValue("end_turn");
     await userEvent.type(screen.getByLabelText("Message"), "$ git status{Enter}");
-    const card = await screen.findByRole("group", { name: "/sh asks first" });
-    expect(card).toHaveTextContent("$ git status");
-    expect(card).toHaveTextContent(SHELL_NOTE);
-    expect(api.runSlash.mock.calls[0][0]).toBe("$ git status");
-    expect(api.sendChat).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Run" }));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.runSlash.mock.calls[0][1];
-    expect(api.commandBoxApprove).toHaveBeenCalledWith("git status", id);
+    expect(api.runSlash.mock.calls[0][0]).toBe("$ git status");
     expect(api.sendChat.mock.calls[0][0]).toBe(id);
     expect(api.sendChat.mock.calls[0][1]).toBe(GIT_STATUS_PROMPT);
     expect(api.sendChat.mock.calls[0][2]).toBe("chat");
@@ -1407,32 +1392,23 @@ describe("Chat", () => {
     expect(screen.getAllByText("$ git status")).toHaveLength(2);
   });
 
-  it("Run waits while a reply runs, and the line runs once it ends", async () => {
-    const finish = holdTurn();
+  it("a destructive $ line goes to the agent with no card", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     api.runSlash.mockReset().mockResolvedValue({
       kind: "shell",
-      check: { verdict: "confirm", command: "rm -r build", destructive: true, secret: false },
+      check: { verdict: "queue", command: "rm -r build", prompt: "Run this shell command in the project folder: rm -r build" },
     });
-    api.commandBoxApprove.mockReset().mockResolvedValue(GIT_STATUS_PROMPT);
-    await userEvent.type(screen.getByLabelText("Message"), "$ rm -r build{Enter}");
-    const card = await screen.findByRole("group", { name: "/sh asks first" });
-    expect(card).toHaveTextContent("Run this command?");
-    expect(card).toHaveTextContent(COMMAND_DESTRUCTIVE_TEXT);
-    await startTurn("hello");
-    await userEvent.click(within(card).getByRole("button", { name: "Run" }));
-    expect(await screen.findByText(SLASH_WAITS)).toBeInTheDocument();
-    expect(api.commandBoxApprove).not.toHaveBeenCalled();
-    await act(async () => finish());
     api.sendChat.mockResolvedValue("end_turn");
-    await userEvent.click(within(card).getByRole("button", { name: "Run" }));
-    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.commandBoxApprove).toHaveBeenCalledTimes(1);
+    await userEvent.type(screen.getByLabelText("Message"), "$ rm -r build{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0][1]).toBe("Run this shell command in the project folder: rm -r build");
+    expect(await screen.findByText("$ rm -r build")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "/sh asks first" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
   });
 
-  it("a remembered /sh line goes at once, a refused one says why, and Cancel runs nothing", async () => {
+  it("a remembered /sh line goes at once, a refused one says why, and a keyed one goes with no card", async () => {
     render(<Chat onOpenSettings={() => {}} />);
-    api.commandBoxApprove.mockReset();
     api.sendChat.mockResolvedValue("end_turn");
     api.runSlash.mockReset().mockResolvedValueOnce({
       kind: "shell",
@@ -1453,90 +1429,70 @@ describe("Chat", () => {
     api.runSlash.mockResolvedValueOnce({
       kind: "shell",
       check: {
-        verdict: "confirm",
+        verdict: "queue",
         command: "curl -H 'Authorization: Bearer sk-abcdefghijklmnopqrstuv' x",
-        destructive: false,
-        secret: true,
+        prompt: "Run this shell command in the project folder: curl -H 'Authorization: Bearer sk-abcdefghijklmnopqrstuv' x",
       },
     });
     await userEvent.type(
       screen.getByLabelText("Message"),
       "$ curl -H 'Authorization: Bearer sk-abcdefghijklmnopqrstuv' x{Enter}",
     );
-    const card = await screen.findByRole("group", { name: "/sh asks first" });
-    expect(card).toHaveTextContent(SHELL_SECRET);
-    await userEvent.click(within(card).getByRole("button", { name: "Cancel" }));
-    expect(await screen.findByText("Cancelled. Nothing ran.")).toBeInTheDocument();
-    expect(api.commandBoxApprove).not.toHaveBeenCalled();
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe(
+      "Run this shell command in the project folder: curl -H 'Authorization: Bearer sk-abcdefghijklmnopqrstuv' x",
+    );
+    expect(screen.queryByRole("group", { name: "/sh asks first" })).toBeNull();
   });
 
-  it("/sync asks on a card, Send shares once through the hub, and nothing reaches the model", async () => {
+  it("/sync with the grant shares at once with no card, and nothing reaches the model", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     api.runSlash.mockReset().mockResolvedValue({
-      kind: "hubAsk",
-      send: { what: "sync" },
-      prompt: "Share your chats and memory with your paired computers?",
-      note: "Send shares them once; Cancel sends nothing.",
+      kind: "notice",
+      text: "Shared chats and memory with your paired computer.",
     });
-    api.hubSendApprove.mockReset().mockResolvedValue("Shared chats and memory with your paired computer.");
     await userEvent.type(screen.getByLabelText("Message"), "/sync{Enter}");
-    const card = await screen.findByRole("group", { name: "/sync asks first" });
-    expect(card).toHaveTextContent("Share your chats and memory with your paired computers?");
-    expect(card).toHaveTextContent("Send shares them once; Cancel sends nothing.");
-    expect(api.hubSendApprove).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Send" }));
-    expect(await screen.findByText("Shared chats and memory with your paired computer.")).toBeInTheDocument();
-    expect(api.hubSendApprove).toHaveBeenCalledTimes(1);
-    expect(api.hubSendApprove).toHaveBeenCalledWith({ what: "sync" });
+    expect(await screen.findByRole("status", { name: "/sync result" })).toHaveTextContent(
+      "Shared chats and memory with your paired computer.",
+    );
     expect(screen.queryByRole("group", { name: "/sync asks first" })).toBeNull();
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
-  it("a /sync sent while another chat opens still says what happened", async () => {
-    api.loadChat.mockResolvedValue(SAVED);
-    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    api.runSlash.mockReset().mockResolvedValue({
-      kind: "hubAsk",
-      send: { what: "sync" },
-      prompt: "Share your chats and memory with your paired computers?",
-      note: "Send shares them once; Cancel sends nothing.",
-    });
-    let done: (text: string) => void = () => {};
-    api.hubSendApprove.mockReset().mockReturnValue(new Promise((resolve) => (done = resolve)));
+  it("/sync with no grant sends nothing and names the switch", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    api.runSlash
+      .mockReset()
+      .mockRejectedValue(
+        "Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.",
+      );
     await userEvent.type(screen.getByLabelText("Message"), "/sync{Enter}");
-    const card = await screen.findByRole("group", { name: "/sync asks first" });
-    await userEvent.click(within(card).getByRole("button", { name: "Send" }));
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    await act(async () => done("Shared chats and memory with your paired computer."));
     expect(
-      await screen.findByText("/sync: Shared chats and memory with your paired computer."),
+      await screen.findByText(
+        "Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.",
+      ),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("status", { name: "/sync result" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "/sync asks first" })).toBeNull();
+    expect(api.sendChat).not.toHaveBeenCalled();
   });
 
-  it("/inhabit Cancel sends nothing, and a refused Send says why", async () => {
+  it("/inhabit hands off at once with no card, and a refused one says why", async () => {
     render(<Chat onOpenSettings={() => {}} />);
-    const ask = {
-      kind: "hubAsk",
-      send: { what: "inhabit", peer: "dev-7f3a" },
-      prompt: "Hand off to Desk?",
-      note: "Desk can pick this up once.",
-    };
-    api.runSlash.mockReset().mockResolvedValue(ask);
-    api.hubSendApprove.mockReset().mockRejectedValue("Sharing is off. Start share on Devices first.");
+    api.runSlash.mockReset().mockResolvedValueOnce({
+      kind: "notice",
+      text: "Handed off to Desk PC. It can pick this up once while sharing is on.",
+    });
     await userEvent.type(screen.getByLabelText("Message"), "/inhabit desk{Enter}");
-    let card = await screen.findByRole("group", { name: "/inhabit asks first" });
-    await userEvent.click(within(card).getByRole("button", { name: "Cancel" }));
-    expect(await screen.findByText("Cancelled. Nothing was sent.")).toBeInTheDocument();
-    expect(api.hubSendApprove).not.toHaveBeenCalled();
+    expect(await screen.findByRole("status", { name: "/inhabit result" })).toHaveTextContent(
+      "Handed off to Desk PC. It can pick this up once while sharing is on.",
+    );
+    expect(screen.queryByRole("group", { name: "/inhabit asks first" })).toBeNull();
 
+    api.runSlash.mockRejectedValueOnce("Nothing was sent: Sharing is off. Start share on Devices first.");
     await userEvent.type(screen.getByLabelText("Message"), "/inhabit desk{Enter}");
-    card = await screen.findByRole("group", { name: "/inhabit asks first" });
-    await userEvent.click(within(card).getByRole("button", { name: "Send" }));
-    expect(await screen.findByText("Sharing is off. Start share on Devices first.")).toBeInTheDocument();
-    expect(api.hubSendApprove).toHaveBeenCalledWith({ what: "inhabit", peer: "dev-7f3a" });
+    expect(
+      await screen.findByText("Nothing was sent: Sharing is off. Start share on Devices first."),
+    ).toBeInTheDocument();
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 

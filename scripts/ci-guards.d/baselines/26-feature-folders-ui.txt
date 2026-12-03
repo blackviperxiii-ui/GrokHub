@@ -105,7 +105,6 @@ ui/src/CodeTerminal.tsx
 ui/src/colors.test.ts
 ui/src/CommandBox.test.tsx
 ui/src/CommandBox.tsx
-ui/src/commandText.ts
 ui/src/composerGhost.test.ts
 ui/src/composerGhost.ts
 ui/src/ConnectorAdd.test.tsx

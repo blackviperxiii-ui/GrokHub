@@ -4449,8 +4449,7 @@ async fn command_box_view(state: State<'_, ShellState>) -> Result<command_box::V
     off_main(move || command_box::view(&config, &dir)).await
 }
 
-/// Command page: whether a line goes to the agent now, asks first, or is
-/// refused (forbidden, outside the project, or stopped by the push guard).
+/// Command page: whether a line goes to the agent now or is refused (forbidden, outside the project, or stopped by the push guard).
 #[tauri::command]
 async fn command_box_check(
     state: State<'_, ShellState>,
@@ -4463,22 +4462,7 @@ async fn command_box_check(
     off_main(move || command_box::check(&config, &dir, &line, ship)).await
 }
 
-/// Command page, and Yes on a `/sh` card: the checks run again, the line is
-/// remembered for this repo, and the agent's message comes back to queue.
-/// A chat's line is checked in that chat's folder (a Code tab session's own).
-#[tauri::command]
-async fn command_box_approve(
-    state: State<'_, ShellState>,
-    line: String,
-    conversation_id: Option<String>,
-) -> Result<String, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
-    let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || command_box::approve(&config, &dir, &line, ship)).await?
-}
-
-/// Command page: forget this repo's remembered lines, so each asks again.
+/// Command page: forget this repo's remembered lines.
 #[tauri::command]
 async fn command_box_forget(state: State<'_, ShellState>) -> Result<command_box::View, String> {
     let dir = workspace(&state);
@@ -8494,21 +8478,6 @@ async fn leave_hub(state: State<'_, ShellState>) -> Result<hub_join::JoinView, S
     off_main(move || hub_join::leave(&config_dir)).await?
 }
 
-/// Send on a `/sync` or `/inhabit` card. Its own command, not a slash line,
-/// so typing can't stand in for the click; the browser never reaches it.
-/// Reads chats and memory and writes the send log, so off the main thread.
-#[cfg(desktop)]
-#[tauri::command]
-async fn hub_send_approve(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-    send: slash::HubSend,
-) -> Result<String, String> {
-    let share = Arc::clone(&share);
-    let config_dir = state.config_dir.clone();
-    off_main(move || hub_send::approve(&config_dir, &share, send)).await?
-}
-
 /// Settings → Permissions → Paired computers: standing hub send grant.
 #[cfg(desktop)]
 #[tauri::command]
@@ -10591,7 +10560,6 @@ pub fn run() {
             code_test_forget,
             command_box_view,
             command_box_check,
-            command_box_approve,
             command_box_forget,
             code_ship_plan,
             code_ship_run,
@@ -10862,7 +10830,6 @@ pub fn run() {
             #[cfg(desktop)]
             set_fleet_row,
             #[cfg(desktop)]
-            hub_send_approve,
             #[cfg(desktop)]
             get_hub_send_grant,
             #[cfg(desktop)]

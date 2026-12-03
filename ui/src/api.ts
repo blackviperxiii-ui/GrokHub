@@ -1528,13 +1528,7 @@ export type SlashEffect =
   /** `/download <model>`: that model's download starts on this computer. */
   | { kind: "downloadModel"; id: string; name: string }
   /** `/sh <line>` or `$ <line>`: the Command page's checks on the line. */
-  | { kind: "shell"; check: CommandBoxVerdict }
-  /** `/sync` or `/inhabit <computer>`: a send to a paired computer asks
-   * first. Its Send is `hubSendApprove`, which checks again. */
-  | { kind: "hubAsk"; send: HubSend; prompt: string; note: string };
-
-/** What `/sync` or `/inhabit` sends. `peer` is the paired computer's id. */
-export type HubSend = { what: "sync" } | { what: "inhabit"; peer: string };
+  | { kind: "shell"; check: CommandBoxVerdict };
 
 export function slashHits(draft: string): Promise<SlashHit[]> {
   return invoke<SlashHit[]>("slash_hits", { draft });
@@ -6232,11 +6226,10 @@ export interface CommandBoxView {
   remembered: string[];
 }
 
-/** What the Command page does with a line: queue it to the agent now, ask
- * first (a first run, or a destructive or keyed line every time), or refuse it. */
+/** What the Command page does with a line: queue it to the agent now, or
+ * refuse it. */
 export type CommandBoxVerdict =
   | { verdict: "queue"; command: string; prompt: string }
-  | { verdict: "confirm"; command: string; destructive: boolean; secret: boolean }
   | { verdict: "blocked"; command: string; message: string };
 
 export function commandBoxView(): Promise<CommandBoxView> {
@@ -6245,19 +6238,6 @@ export function commandBoxView(): Promise<CommandBoxView> {
 
 export function commandBoxCheck(line: string): Promise<CommandBoxVerdict> {
   return invoke<CommandBoxVerdict>("command_box_check", { line });
-}
-
-/** The yes on a first run: the checks run again, and the agent's message
- * comes back. A chat's `/sh` line names its chat, so it is checked in that
- * chat's folder. */
-export function commandBoxApprove(line: string, conversationId?: string): Promise<string> {
-  return invoke<string>("command_box_approve", { line, conversationId });
-}
-
-/** Send on a `/sync` or `/inhabit` card: the checks run again before
- * anything leaves this computer, and the line to show comes back. */
-export function hubSendApprove(send: HubSend): Promise<string> {
-  return invoke<string>("hub_send_approve", { send });
 }
 
 export function commandBoxForget(): Promise<CommandBoxView> {
