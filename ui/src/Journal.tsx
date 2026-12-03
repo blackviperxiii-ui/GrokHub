@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   getJournal,
   journalAct,
@@ -25,9 +25,14 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    getJournal().then(setPage, fail);
-  }, [fail]);
+  const load = useCallback(() => {
+    getJournal().then((next) => {
+      setPage(next);
+      ok(null);
+    }, fail);
+  }, [ok, fail]);
+
+  useEffect(load, [load]);
 
   async function run(work: () => Promise<JournalPage>, done?: string) {
     setBusy(true);
@@ -99,6 +104,13 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
       </form>
       <StatusLine note={note} />
       {page === null && !note && <p className="empty">Loading the journal…</p>}
+      {page === null && note?.error && (
+        <div className="card-buttons">
+          <button type="button" onClick={load}>
+            Try again
+          </button>
+        </div>
+      )}
       {page && page.active.length === 0 && <p className="empty">{JOURNAL_EMPTY}</p>}
       {page && (
         <ul className="rows">
@@ -110,7 +122,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
               </div>
               <div className="card-title">{q.question}</div>
               {q.options.length > 0 && (
-                <div className="choices" role="group" aria-label="Options">
+                <div className="choices" role="group" aria-label={`Options for ${q.question}`}>
                   {q.options.map((o) => (
                     <button
                       key={o.id}
@@ -164,7 +176,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
                         )
                       }
                     >
-                      Decide
+                      {leaningLabel(q) ? `Decide on ${leaningLabel(q)}` : "Decide"}
                     </button>
                     <button
                       type="button"
@@ -200,6 +212,17 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
                   {q.chosen && ` · ${q.chosen}`}
                 </div>
                 <div className="card-title">{q.question}</div>
+                {q.status === "Abandoned" && (
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void act(q, { kind: "reopen" }, "Reopened.")}
+                    >
+                      Reopen
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
