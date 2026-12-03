@@ -210,6 +210,18 @@ pub fn draft_offers(config_dir: &Path) -> Vec<DraftOffer> {
         .collect()
 }
 
+fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
+    static SELECTED: OnceLock<(Option<Manifest>, Option<&'static str>)> = OnceLock::new();
+    SELECTED
+        .get_or_init(|| {
+            let gpus = grokhub_agent::route::local_autoconfig::profile()
+                .map(|p| p.gpus)
+                .unwrap_or_else(|| crate::local_ai::read_gpus().0);
+            rd::selected_manifest_for_host(&gpus)
+        })
+        .clone()
+}
+
 pub fn engine_info(config_dir: &Path) -> EngineInfo {
     let ready = rd::engine_binary_available(config_dir);
     let st = state().lock().ok();
@@ -233,24 +245,31 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
     });
 
     if ready && !downloading {
-        let version = rd::manifest_for_host()
+        let (manifest, note) = host_manifest();
+        let version = manifest
             .map(|m| m.version)
             .unwrap_or_else(|| "installed".into());
+        let mut hint = format!(
+            "llama-server is ready at {}",
+            rd::server_path(config_dir).display()
+        );
+        if let Some(note) = note {
+            hint.push_str(" · ");
+            hint.push_str(note);
+        }
         return EngineInfo {
             state: "ready".into(),
             version,
             size_label: String::new(),
-            hint: format!(
-                "llama-server is ready at {}",
-                rd::server_path(config_dir).display()
-            ),
+            hint,
             button: String::new(),
             progress: None,
             error: None,
         };
     }
 
-    let Some(manifest) = rd::manifest_for_host() else {
+    let (manifest_opt, note) = host_manifest();
+    let Some(manifest) = manifest_opt else {
         return EngineInfo {
             state: "noBuild".into(),
             version: String::new(),
@@ -262,15 +281,18 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         };
     };
 
+    let note_suffix = note.map(|n| format!(" · {n}")).unwrap_or_default();
+
     if downloading {
         return EngineInfo {
             state: "downloading".into(),
             version: manifest.version.clone(),
             size_label: ls::size_label(manifest.asset.size / MIB),
             hint: format!(
-                "llama.cpp {} · from {}",
+                "llama.cpp {} · from {}{}",
                 manifest.version,
-                manifest.asset.source_host().unwrap_or("github.com")
+                manifest.asset.source_host().unwrap_or("github.com"),
+                note_suffix
             ),
             button: "Cancel".into(),
             progress,
@@ -296,10 +318,11 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         version: manifest.version.clone(),
         size_label: ls::size_label(manifest.asset.size / MIB),
         hint: format!(
-            "llama.cpp {} · {} · from {}",
+            "llama.cpp {} · {} · from {}{}",
             manifest.version,
             ls::size_label(manifest.asset.size / MIB),
-            manifest.asset.source_host().unwrap_or("github.com")
+            manifest.asset.source_host().unwrap_or("github.com"),
+            note_suffix
         ),
         button,
         progress: None,
@@ -475,14 +498,23 @@ impl md::Fetch for HfFetch {
     }
 }
 
-fn outcome_message(manifest: &Manifest, out: &EngineOutcome) -> String {
+fn outcome_message(manifest: &Manifest, note: Option<&str>, out: &EngineOutcome) -> String {
     match out {
-        EngineOutcome::Done { bytes, server } => format!(
-            "Installed llama.cpp {} ({}) at {}",
-            manifest.version,
-            ls::size_label(bytes / MIB),
-            server.display()
-        ),
+        EngineOutcome::Done { bytes, server } => match note {
+            Some(note) => format!(
+                "Installed llama.cpp {} ({}) at {} · {}",
+                manifest.version,
+                ls::size_label(bytes / MIB),
+                server.display(),
+                note
+            ),
+            None => format!(
+                "Installed llama.cpp {} ({}) at {}",
+                manifest.version,
+                ls::size_label(bytes / MIB),
+                server.display()
+            ),
+        },
         EngineOutcome::Paused { done } => format!(
             "Paused llama.cpp {} at {}. Resume picks up where it stopped.",
             manifest.version,
@@ -562,7 +594,8 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     if rd::engine_binary_available(&config_dir) {
         return Ok(engine_info(&config_dir));
     }
-    let manifest = rd::manifest_for_host().ok_or_else(|| {
+    let (manifest, note) = host_manifest();
+    let manifest = manifest.ok_or_else(|| {
         "There's no llama.cpp build for this computer. Install llama-server and put it on PATH, or set GROKHUB_LLAMA_SERVER to its path.".to_string()
     })?;
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
@@ -635,7 +668,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 },
             );
         });
-        let message = outcome_message(&man, &out);
+        let message = outcome_message(&man, note, &out);
         let (state_name, error) = match &out {
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();

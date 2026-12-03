@@ -210,6 +210,36 @@ pub fn faster_engine_for_host(gpus: &[crate::local_profile::Gpu]) -> Option<Mani
     faster_engine_for(platform_key()?, gpus)
 }
 
+/// Quiet status note for a selected engine variant (`"cuda"`, `"rocm"`).
+pub fn engine_variant_note(variant: Option<&str>) -> Option<&'static str> {
+    match variant {
+        Some("cuda") => Some("Using CUDA engine for NVIDIA GPU"),
+        Some("rocm") => Some("Using ROCm engine for AMD GPU"),
+        _ => None,
+    }
+}
+
+/// Automatically choose the faster CUDA/ROCm engine build for `key` when the
+/// hardware probe qualifies, falling back to the standard manifest otherwise,
+/// along with the quiet status note (no modal or Settings prompt).
+pub fn selected_manifest_for(
+    key: &str,
+    gpus: &[crate::local_profile::Gpu],
+) -> Option<(Manifest, Option<&'static str>)> {
+    if let Some(m) = faster_engine_for(key, gpus) {
+        let note = engine_variant_note(m.variant.as_deref());
+        return Some((m, note));
+    }
+    manifest_for_key(key).map(|m| (m, None))
+}
+
+/// [`selected_manifest_for`] for this host platform.
+pub fn selected_manifest_for_host(
+    gpus: &[crate::local_profile::Gpu],
+) -> Option<(Manifest, Option<&'static str>)> {
+    selected_manifest_for(platform_key()?, gpus)
+}
+
 /// `560.94` → 560. `None` when the driver version is unknown.
 fn driver_major(v: &str) -> Option<u32> {
     v.trim().split('.').next()?.parse().ok()
@@ -1643,5 +1673,29 @@ mod tests {
             Some(lib)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_manifest_auto_picks_cuda_or_rocm_with_quiet_note() {
+        use crate::local_profile::GpuVendor::*;
+        let (cuda_m, cuda_note) =
+            selected_manifest_for("linux-x86_64", &[gpu(Nvidia, "560.94")]).expect("cuda");
+        assert_eq!(cuda_m.variant.as_deref(), Some("cuda"));
+        assert_eq!(cuda_note, Some("Using CUDA engine for NVIDIA GPU"));
+
+        let amd = crate::local_profile::Gpu {
+            name: "AMD Radeon RX 9070 XT".into(),
+            integrated: false,
+            ..gpu(Amd, "32.0.21001.9024")
+        };
+        let (rocm_m, rocm_note) =
+            selected_manifest_for("windows-x86_64", &[amd]).expect("rocm");
+        assert_eq!(rocm_m.variant.as_deref(), Some("rocm"));
+        assert_eq!(rocm_note, Some("Using ROCm engine for AMD GPU"));
+
+        let (std_m, std_note) =
+            selected_manifest_for("linux-x86_64", &[gpu(Intel, "xe")]).expect("standard");
+        assert_eq!(std_m.variant, None);
+        assert_eq!(std_note, None);
     }
 }

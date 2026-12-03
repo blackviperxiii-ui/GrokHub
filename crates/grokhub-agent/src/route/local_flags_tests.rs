@@ -276,3 +276,67 @@ fn help_text_does_not_cache_missing_binary_as_empty() {
     }
     assert!(engine_options(&bin).contains("--parallel"));
 }
+
+#[test]
+fn rocm_table_env_only_sets_vars_on_windows_rocm_table_rows() {
+    assert_eq!(
+        rocm_table_env_for(true, Backend::Rocm, true),
+        vec![
+            ("GGML_CUDA_NO_PINNED", "1".to_string()),
+            ("LLAMA_MMAP_RANDOM", "1".to_string()),
+        ]
+    );
+    assert!(rocm_table_env_for(false, Backend::Rocm, true).is_empty());
+    assert!(rocm_table_env_for(true, Backend::Vulkan, true).is_empty());
+    assert!(rocm_table_env_for(true, Backend::Rocm, false).is_empty());
+}
+
+#[test]
+fn vulkan_dgpu_device_selects_dgpu_only_when_igpu_also_present() {
+    let list_out = "\
+Available devices:
+  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 512 MiB free)
+  Vulkan1: AMD Radeon RX 9070 XT (16384 MiB, 16128 MiB free)
+";
+    let dgpu_only = [amd("AMD Radeon RX 9070 XT", false)];
+    assert_eq!(vulkan_dgpu_device(&dgpu_only, list_out), None);
+
+    let both = [
+        amd("AMD Radeon(TM) Graphics", true),
+        amd("AMD Radeon RX 9070 XT", false),
+    ];
+    assert_eq!(
+        vulkan_dgpu_device(&both, list_out).as_deref(),
+        Some("Vulkan1")
+    );
+
+    let intel_nvidia_out = "\
+Available devices:
+  Vulkan0: NVIDIA GeForce RTX 4090 (24564 MiB, 24000 MiB free)
+  Vulkan1: Intel(R) UHD Graphics 770 (16000 MiB, 15000 MiB free)
+";
+    let intel_nvidia = [
+        Gpu {
+            vendor: GpuVendor::Intel,
+            name: "Intel(R) UHD Graphics 770".into(),
+            vram_mb: 0,
+            free_vram_mb: None,
+            integrated: true,
+            unified: false,
+            driver: String::new(),
+        },
+        Gpu {
+            vendor: GpuVendor::Nvidia,
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vram_mb: 24_564,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: "560.94".into(),
+        },
+    ];
+    assert_eq!(
+        vulkan_dgpu_device(&intel_nvidia, intel_nvidia_out).as_deref(),
+        Some("Vulkan0")
+    );
+}

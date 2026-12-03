@@ -176,14 +176,34 @@ pub fn ram_share(mb: u64, launch: Option<&LaunchArgs>, bare_cpu: bool, unified: 
         return mb;
     }
     match launch {
-        Some(a) if a.cpu_only || a.ngl == 0 => mb,
+        Some(a)
+            if a.cpu_only
+                || a.placement == super::local_autoconfig::Placement::Cpu
+                || (!a.fit && a.ngl == 0) =>
+        {
+            mb
+        }
         Some(a) => {
             let all = u64::from(a.all_layers.max(1));
+            let experts = a
+                .experts_mb
+                .map(|e| e.min(mb))
+                .unwrap_or(mb * super::local_autoconfig::EXPERT_SHARE_PCT / 100);
+            if a.fit
+                && a.placement == super::local_autoconfig::Placement::Split
+                && a.n_cpu_moe.is_none()
+            {
+                if let Some((fb_ngl, Some(fb_moe))) = a.fallback_offload {
+                    let on_gpu = u64::from(fb_ngl).min(all);
+                    let cpu_experts = u64::from(fb_moe).min(on_gpu);
+                    return mb * (all - on_gpu) / all + experts * cpu_experts / all;
+                }
+                return experts;
+            }
             let on_gpu = u64::from(a.ngl).min(all);
             // A mixture of experts keeps the experts of `n_cpu_moe` of its
             // GPU layers in RAM.
             let cpu_experts = u64::from(a.n_cpu_moe.unwrap_or(0)).min(on_gpu);
-            let experts = mb * super::local_autoconfig::EXPERT_SHARE_PCT / 100;
             mb * (all - on_gpu) / all + experts * cpu_experts / all
         }
         None if bare_cpu => mb,
@@ -668,15 +688,22 @@ mod tests {
         };
         let gpu = LaunchArgs {
             backend: grokhub_core::local_profile::Backend::Vulkan,
+            fit: false,
+            placement: super::super::local_autoconfig::Placement::Split,
             ngl: 30,
             all_layers: 40,
             n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 8192,
             kv: KvType::Q8,
             threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: None,
             draft: None,
             cpu_only: false,
@@ -702,15 +729,22 @@ mod tests {
         use super::super::local_spec::DraftArgs;
         let gpu = LaunchArgs {
             backend: grokhub_core::local_profile::Backend::Vulkan,
+            fit: false,
+            placement: super::super::local_autoconfig::Placement::Split,
             ngl: 30,
             all_layers: 40,
             n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 8192,
             kv: KvType::Q8,
             threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: None,
             draft: None,
             cpu_only: false,
@@ -721,6 +755,7 @@ mod tests {
         assert_eq!(ram_share(8_000, Some(&gpu), false, false), 2_000);
         let all_gpu = LaunchArgs {
             ngl: 40,
+            placement: super::super::local_autoconfig::Placement::Gpu,
             ..gpu.clone()
         };
         assert_eq!(ram_share(8_000, Some(&all_gpu), false, false), 0);
@@ -734,6 +769,7 @@ mod tests {
         // layers in RAM: half of the 80% that is experts.
         let moe = LaunchArgs {
             n_cpu_moe: Some(20),
+            placement: super::super::local_autoconfig::Placement::Split,
             ..all_gpu.clone()
         };
         assert_eq!(ram_share(8_000, Some(&moe), false, false), 3_200);

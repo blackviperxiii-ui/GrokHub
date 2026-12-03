@@ -82,11 +82,11 @@ pub fn fits(
     if gpu == 0 {
         return (pair_need_mb(meta, a, drafter) <= ram).then_some(false);
     }
-    if a.ngl < a.all_layers {
+    if a.ngl < a.all_layers || a.fallback_offload.is_some_and(|(n, _)| n < a.all_layers) {
         return None;
     }
     let (on_gpu, in_ram) = autoconfig::launch_need_mb(meta, a);
-    let experts_fit = a.n_cpu_moe.is_none() || in_ram <= ram;
+    let experts_fit = (a.n_cpu_moe.is_none() && !a.fit) || in_ram <= ram;
     let proj_mb = a.projector.as_ref().map_or(0, |v| v.mb);
     (experts_fit && on_gpu + own_need_mb(drafter, a) + proj_mb <= gpu).then_some(true)
 }
