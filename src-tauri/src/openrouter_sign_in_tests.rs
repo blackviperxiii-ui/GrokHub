@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_agent::harness::{self as hx, use_key_store_for, MemoryKeyStore};
+use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
 use grokhub_agent::route::providers::{
     use_transport_for, use_vault_for, HttpReply, MemoryVault, ProviderTransport,
 };
@@ -150,7 +150,7 @@ fn a_sign_in_saves_the_key_at_once_and_the_provider_stays_off() {
         vec!["https://openrouter.ai/api/v1/auth/keys".to_string()]
     );
     // No card: the key is saved and the page never carries it.
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!config.join("harness").join("park").exists());
     let wire_json = serde_json::to_string(&v).expect("json");
     assert!(!wire_json.contains(KEY), "{wire_json}");
     assert_eq!(
@@ -217,7 +217,7 @@ fn a_second_start_picks_up_the_waiting_sign_in_and_an_unanswered_one_times_out()
 
     assert_eq!(wait().unwrap_err(), "OpenRouter sign-in timed out");
     assert!(wire.0.lock().unwrap().is_empty());
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!config.join("harness").join("park").exists());
     assert_eq!(wait().unwrap_err(), NO_SIGN_IN);
 }
 
@@ -241,7 +241,7 @@ fn only_the_newest_wait_gets_the_result() {
         "openrouter added, still off. Allow it so Auto can use its models."
     );
     assert!(providers::has_key(&config, "openrouter"));
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!config.join("harness").join("park").exists());
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn a_key_nobody_waited_for_is_still_saved_and_the_next_start_opens_a_new_page() 
     start(&config, silent(opened.clone())).expect("started again");
     assert_eq!(opened.lock().unwrap().len(), 2);
     assert!(providers::has_key(&config, "openrouter"));
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!config.join("harness").join("park").exists());
     stop();
     assert_eq!(wait().unwrap_err(), STOPPED);
 }
@@ -300,7 +300,7 @@ fn a_code_openrouter_refuses_saves_nothing() {
         wait().unwrap_err(),
         "OpenRouter didn't hand over a key (HTTP 403)"
     );
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!config.join("harness").join("park").exists());
     assert!(!providers::has_key(&config, "openrouter"));
 }
 

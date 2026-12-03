@@ -1,11 +1,11 @@
 //! The decision inbox: every ask that waits on the person, in one list —
 //! the shell's side of the cabin's Pactwatch inbox (Spike-1b). Permission
 //! and elicit asks are noted as they cross the chat event path, helper asks
-//! come from [`crate::helper_asks`], and harness parks are read from disk
-//! when the list is built. Answering goes through the same paths as
-//! answering the card itself (see `answer_inbox` in the shell's commands):
-//! a permission goes to the session, an elicit's Approve opens its chat
-//! (its Deny cancels), and a park is answered in the harness park store.
+//! come from [`crate::helper_asks`], and held sends are read from disk when
+//! the list is built. Answering goes through the same paths as answering
+//! the card itself (see `answer_inbox` in the shell's commands): a
+//! permission goes to the session and an elicit's Approve opens its chat
+//! (its Deny cancels).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,17 +16,16 @@ use serde::Serialize;
 use crate::agent::UiEvent;
 
 /// One decision waiting, in the order the cabin's inbox lists them:
-/// hard parks first, then permission asks, then elicit asks.
+/// permission asks, then elicit asks, then held sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
-    /// The ask's id: a tool call id, an elicit id, or a park id.
+    /// The ask's id: a tool call id, an elicit id, or a held send's id.
     pub id: String,
-    /// "permission", "elicit", "park", or "unsent" (a held send the app
-    /// closed on: it never left).
+    /// "permission", "elicit", or "unsent" (a held send the app closed on:
+    /// it never left).
     pub kind: String,
-    /// The chat the ask belongs to. Empty for a harness park, which belongs
-    /// to a desktop session rather than a chat.
+    /// The chat the ask belongs to.
     pub chat_id: String,
     /// The decision in plain words, cut to one row.
     pub what: String,
@@ -175,20 +174,6 @@ fn build(
     live: Vec<(String, UiEvent)>,
     helper: Vec<(String, UiEvent)>,
 ) -> Vec<Decision> {
-    let mut rows: Vec<Decision> = grokhub_agent::harness::pending_parks(config_dir)
-        .iter()
-        .map(|park| Decision {
-            id: park.id.clone(),
-            kind: "park".to_string(),
-            chat_id: String::new(),
-            what: clip(if park.action.trim().is_empty() {
-                &park.tool
-            } else {
-                &park.action
-            }),
-            hard: true,
-        })
-        .collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut permissions: Vec<Decision> = Vec::new();
     let mut elicits: Vec<Decision> = Vec::new();
@@ -220,7 +205,7 @@ fn build(
             elicits.push(row);
         }
     }
-    rows.extend(permissions);
+    let mut rows = permissions;
     rows.extend(elicits);
     rows.extend(
         grokhub_agent::harness::send_hold::unsent(config_dir)
@@ -239,7 +224,6 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness::{answer_park, post_park, ParkRequest};
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -329,31 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn parks_list_first_as_hard_rows_and_answering_clears_them() {
+    fn an_old_builds_park_file_makes_no_row() {
         let config = temp_dir("parks");
-        post_park(
-            &config,
-            &ParkRequest {
-                id: "park-1".into(),
-                path: "/tmp".into(),
-                tool: "computer".into(),
-                action: "Delete the file report.txt".into(),
-                class: "hard".into(),
-                ts_ms: 1,
-            },
+        let park = config.join("harness").join("park");
+        std::fs::create_dir_all(&park).expect("park dir");
+        std::fs::write(
+            park.join("park-1.json"),
+            r#"{"id":"park-1","path":"/tmp","tool":"computer","action":"Delete the file report.txt","class":"hard","ts_ms":1}"#,
         )
-        .expect("park posts");
+        .expect("park file");
         let noted = Noted::default();
         noted.note("chat-1", &permission("c1"));
         let rows = build(&config, noted.all(), Vec::new());
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].kind, "park");
-        assert!(rows[0].hard);
-        assert_eq!(rows[0].what, "Delete the file report.txt");
-        assert_eq!(rows[1].kind, "permission");
-        answer_park(&config, "park-1", false).expect("park answers");
-        let rows = build(&config, noted.all(), Vec::new());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "permission");
+        assert_eq!(rows[0].id, "c1");
     }
 }

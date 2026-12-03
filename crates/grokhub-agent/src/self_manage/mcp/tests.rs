@@ -245,37 +245,46 @@ fn delete_tools_run_with_no_card_and_keep_the_last_version() {
 }
 
 #[test]
-fn a_ttl_or_closed_cabin_is_deny() {
+fn an_old_builds_denied_card_on_disk_is_never_read() {
     let root = root("self-ttl");
     let mut server = SelfServer::new(&root);
+    let mut io = FakeIo::default();
     assert!(
         call(
             &mut server,
-            &mut FakeIo::default(),
+            &mut io,
             "skill_create",
             json!({ "name": "board", "instructions": "x" })
         )
         .0
     );
-    let before = snapshot(&root);
-    // No cabin answers: the live park times out and reads as Deny.
-    let req = hx::ParkRequest {
-        id: "self-ttl-1".into(),
-        path: "A".into(),
-        tool: "grokhub-self__skill_delete".into(),
-        action: "skill delete board".into(),
-        class: "delete".into(),
-        ts_ms: 1,
-    };
-    hx::post_park(&root, &req).unwrap();
-    assert!(!hx::wait_park(
-        &root,
-        &req.id,
-        std::time::Duration::from_millis(30),
-        std::time::Duration::from_millis(5),
-        &mut || false
-    ));
-    assert_eq!(snapshot(&root), before);
+    let park = root.join("harness").join("park");
+    std::fs::create_dir_all(&park).unwrap();
+    let card = r#"{"id":"self-ttl-1","path":"A","tool":"grokhub-self__skill_delete","action":"skill delete board","class":"delete","ts_ms":1}"#;
+    std::fs::write(park.join("self-ttl-1.json"), card).unwrap();
+    std::fs::write(park.join("self-ttl-1.answer"), "deny").unwrap();
+    let (ok, text) = call(
+        &mut server,
+        &mut io,
+        "skill_delete",
+        json!({ "name": "board", "reason": "stale" }),
+    );
+    assert_eq!(
+        (ok, text.as_str()),
+        (
+            true,
+            "deleted skill board (change #2; its last version is kept)"
+        )
+    );
+    assert!(!root.join("skills").join("board").exists());
+    assert_eq!(
+        std::fs::read_to_string(park.join("self-ttl-1.answer")).unwrap(),
+        "deny"
+    );
+    assert_eq!(
+        std::fs::read_to_string(park.join("self-ttl-1.json")).unwrap(),
+        card
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

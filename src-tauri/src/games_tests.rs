@@ -146,13 +146,13 @@ fn gw2_key_saves_at_once_with_no_card() {
     let empty = gw2_save_key(&dir, "   ", 0);
     assert_eq!(empty.unwrap_err(), "Type the Guild Wars 2 API key first.");
     assert!(TEST_GW2_KEY.lock().unwrap().is_none());
-    assert!(hx::pending_parks(&dir).is_empty());
+    assert!(!dir.join("harness").join("park").exists());
 
     let key = "ABCDEF01-2345-6789-ABCD-EF0123456789ABCDEF01-2345-6789-ABCD-EF0123456789";
     let saved = gw2_save_key(&dir, &format!("  {key}  "), 0).expect("save");
     assert!(saved.has_key);
     assert_eq!(TEST_GW2_KEY.lock().unwrap().as_deref(), Some(key));
-    assert!(hx::pending_parks(&dir).is_empty());
+    assert!(!dir.join("harness").join("park").exists());
 
     let removed = gw2_remove_key(&dir, 0).expect("remove");
     assert!(!removed.has_key);
@@ -289,14 +289,14 @@ fn destiny_key_saves_at_once_with_no_card_and_name() {
         "That doesn't look like a Bungie.net API key: it's 32 letters and numbers on your application page."
     );
     assert!(TEST_D2_KEY.lock().unwrap().is_none());
-    assert!(hx::pending_parks(&dir).is_empty());
+    assert!(!dir.join("harness").join("park").exists());
 
     let key = "0123456789abcdef0123456789abcdef";
     let saved = destiny_save_key(&dir, key, 0).expect("save");
     assert!(saved.has_key);
     assert_eq!(saved.note, "Key saved.");
     assert_eq!(TEST_D2_KEY.lock().unwrap().as_deref(), Some(key));
-    assert!(hx::pending_parks(&dir).is_empty());
+    assert!(!dir.join("harness").join("park").exists());
 
     let named = destiny_save_name(&dir, "Tester#42", 0);
     assert!(named.unwrap_err().contains("four-digit"));

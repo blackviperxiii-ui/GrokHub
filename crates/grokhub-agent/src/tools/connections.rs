@@ -1234,7 +1234,7 @@ mod tests {
             "Signed in to auth-chat. Its tools join the next turn once this chat's tool list refreshes."
         );
         assert!(
-            crate::harness::pending_parks(&root).is_empty(),
+            !root.join("harness").join("park").exists(),
             "chat sign-in posts no second approval"
         );
         assert!(crate::harness::open_mcp_signin(&root, "auth-chat").is_some());

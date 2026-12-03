@@ -246,7 +246,7 @@ fn episode_id(cfg: &std::path::Path) -> String {
 }
 
 fn park_files(cfg: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(grokhub_agent::harness::park_dir(cfg))
+    let mut names: Vec<String> = std::fs::read_dir(cfg.join("harness").join("park"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -333,7 +333,7 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
         Ok("episode_verified".to_string()),
         "the send rail refuses without parking a card"
     );
-    assert!(grokhub_agent::harness::pending_parks(&cfg).is_empty());
+    assert!(!cfg.join("harness").join("park").exists());
     assert!(
         !desk_calls().iter().any(|c| c == "click Send"),
         "nothing was sent by click Send: {:?}",
@@ -445,25 +445,18 @@ fn pause_keeps_the_episode_open_and_stop_ends_it_leaving_an_old_card_alone() {
     // A card an older build left, then Stop with nothing running: it ends and
     // the card is neither taken back nor denied.
     let card = format!("epk-{}-9", open.id);
-    grokhub_agent::harness::post_park(
-        &cfg,
-        &grokhub_agent::harness::ParkRequest {
-            id: card.clone(),
-            path: "E".into(),
-            tool: "click".into(),
-            action: "Click Send".into(),
-            class: "send".into(),
-            ts_ms: 1,
-        },
+    let park = cfg.join("harness").join("park");
+    std::fs::create_dir_all(&park).expect("park dir");
+    std::fs::write(
+        park.join(format!("{card}.json")),
+        format!(
+            r#"{{"id":"{card}","path":"E","tool":"click","action":"Click Send","class":"send","ts_ms":1}}"#
+        ),
     )
     .expect("park");
     assert!(session.stop_episode());
     assert!(session.episode().is_none());
-    let left: Vec<String> = grokhub_agent::harness::pending_parks(&cfg)
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    assert_eq!(left, vec![card]);
+    assert_eq!(park_files(&cfg), vec![format!("{card}.json")]);
     assert!(!spans(&cfg, &open.id)
         .iter()
         .any(|s| s.decision == "deny" && s.approval_class == "send"));

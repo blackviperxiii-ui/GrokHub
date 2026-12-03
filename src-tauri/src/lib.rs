@@ -1866,8 +1866,7 @@ fn decision_inbox(state: State<'_, ShellState>) -> Vec<inbox::Decision> {
 /// Answers one inbox decision through the same path as its card. A
 /// permission takes Allow or Deny (the inbox never offers Always); an
 /// elicit's Approve opens its chat instead — the page returns
-/// `open:<chat id>` and answers nothing — and its Deny cancels the ask; a
-/// park is answered in the harness park store.
+/// `open:<chat id>` and answers nothing — and its Deny cancels the ask.
 #[tauri::command]
 fn answer_inbox(
     app: AppHandle,
@@ -1878,10 +1877,6 @@ fn answer_inbox(
     approve: bool,
 ) -> Result<String, String> {
     match kind.as_str() {
-        "park" => {
-            grokhub_agent::harness::answer_park(&state.config_dir, &id, approve)?;
-            Ok("answered".to_string())
-        }
         // No step waits on a person's yes now: either button only clears a
         // permission row.
         "permission" => {

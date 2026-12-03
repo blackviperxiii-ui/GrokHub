@@ -152,8 +152,8 @@ export interface ReplyChipData {
 export interface Decision {
   id: string;
   /** "unsent": a held send the app closed on; it never left. */
-  kind: "permission" | "elicit" | "park" | "unsent";
-  /** The chat the ask belongs to; empty for a harness park. */
+  kind: "permission" | "elicit" | "unsent";
+  /** The chat the ask belongs to. */
   chatId: string;
   what: string;
   hard: boolean;

@@ -917,7 +917,7 @@ mod tests {
         );
         let approved =
             save_key(&d.workspace, "brave-search", "sk-abcdefghijklmnopqrstuv").expect("save");
-        assert!(hx::pending_parks(&d.config).is_empty(), "no card");
+        assert!(!d.config.join("harness").join("park").exists(), "no card");
         assert!(!approved.status.contains("abcdefghijklmnopqrstuv"));
         let saved = std::fs::read_to_string(d.config.join("mcp.json")).expect("read");
         assert!(!saved.contains("abcdefghijklmnopqrstuv"), "{saved}");
