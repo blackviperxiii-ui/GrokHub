@@ -8,7 +8,6 @@ const api = vi.hoisted(() => ({
   addCatalogConnector: vi.fn<(id: string, includeTools?: string[] | null) => Promise<ConnectorsChanged>>(),
   addConnectorConfig: vi.fn<(text: string) => Promise<ConnectorsChanged>>(),
   saveConnectorKey: vi.fn(),
-  answerConnectorKey: vi.fn<(id: string, approve: boolean) => Promise<ConnectorsChanged>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -56,7 +55,7 @@ describe("ConnectorAdd", () => {
     for (const fn of Object.values(api)) fn.mockReset();
   });
 
-  it("searches the catalog, picks tools, adds one and saves its key after the card", async () => {
+  it("searches the catalog, picks tools, adds one and saves its key at once", async () => {
     api.connectorCatalog.mockResolvedValue({
       rows: [
         entry({}),
@@ -77,12 +76,7 @@ describe("ConnectorAdd", () => {
       rows: [row("brave-search")],
     });
     api.saveConnectorKey.mockResolvedValue({
-      id: "mcp-key-brave-search-1",
-      name: "brave-search",
-      action: "Save its API key (brave-search)",
-    });
-    api.answerConnectorKey.mockResolvedValue({
-      status: "Nothing saved. brave-search's key was denied.",
+      status: "Saved the key for brave-search",
       rows: [row("brave-search")],
     });
     const onChanged = vi.fn();
@@ -108,11 +102,9 @@ describe("ConnectorAdd", () => {
     expect(api.saveConnectorKey).toHaveBeenCalledWith("brave-search", "sk-test-key");
     expect(field).toHaveValue("");
 
-    const card = await screen.findByRole("group", { name: "Save the brave-search key?" });
-    expect(api.answerConnectorKey).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Deny" }));
-    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-brave-search-1", false);
-    expect(await screen.findByRole("status")).toHaveTextContent("brave-search's key was denied");
+    expect(screen.queryByRole("group", { name: "Save the brave-search key?" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved the key for brave-search");
   });
 
   it("writes an include list when a subset of tools is picked", async () => {

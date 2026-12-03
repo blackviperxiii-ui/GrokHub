@@ -1851,13 +1851,6 @@ export interface CatalogView {
   note: string | null;
 }
 
-/** A key waiting on its approval card. */
-export interface KeyCard {
-  id: string;
-  name: string;
-  action: string;
-}
-
 /** `refresh` reads the official registry; only from the Refresh click. */
 export function connectorCatalog(refresh = false): Promise<CatalogView> {
   return invoke<CatalogView>("connector_catalog", { refresh });
@@ -1904,16 +1897,9 @@ export function connectGithubToken(name: string, token: string): Promise<Connect
   return invoke<ConnectorsChanged>("connect_github_token", { name, token });
 }
 
-/** Posts the approval card; nothing is saved until `answerConnectorKey`. */
-export function saveConnectorKey(name: string, key: string): Promise<KeyCard> {
-  return invoke<KeyCard>("save_connector_key", { name, key });
-}
-
-export function answerConnectorKey(
-  id: string,
-  approve: boolean,
-): Promise<ConnectorsChanged> {
-  return invoke<ConnectorsChanged>("answer_connector_key", { id, approve });
+/** Seals the key in the OS keyring at once; there is no card. */
+export function saveConnectorKey(name: string, key: string): Promise<ConnectorsChanged> {
+  return invoke<ConnectorsChanged>("save_connector_key", { name, key });
 }
 
 /** One Feed post: something that happened or was found. */

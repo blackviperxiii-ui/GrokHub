@@ -4,13 +4,9 @@
 //! its key after an approval card, switches one off and on, reconnects one,
 //! signs one out, and disconnects one after an OK.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::thread::JoinHandle;
-use std::time::Duration;
 
-use grokhub_agent::harness::{self as hx, ParkRequest};
 use grokhub_agent::mcp::{self, DoctorRow, SignIn};
 use grokhub_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
 use serde::{Deserialize, Serialize};
@@ -234,16 +230,6 @@ pub struct CatalogView {
     pub note: Option<String>,
 }
 
-/// A key waiting on its approval card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeyCard {
-    pub id: String,
-    pub name: String,
-    /// What the card says, with no key in it.
-    pub action: String,
-}
-
 fn auth_word(auth: CatalogAuth) -> &'static str {
     match auth {
         CatalogAuth::None => "none",
@@ -436,18 +422,10 @@ pub fn connect_github(workspace: &Path, name: &str, token: &str) -> Result<Chang
     }
 }
 
-/// Keys waiting on their card: the waiter thread holds the key, never this map.
-type Waiter = (std::path::PathBuf, JoinHandle<Result<String, String>>);
-static KEY_WAITERS: Mutex<Option<HashMap<String, Waiter>>> = Mutex::new(None);
-
-/// How long a key card waits before it counts as Deny.
-pub const KEY_CARD_WAIT: Duration = hx::APPROVAL_TTL;
-
-/// Post the credentials card for `name`'s key and wait for its answer on a
-/// background thread. Approve seals the key and names it in `mcp.json`;
-/// Deny, a timeout or a closed app saves nothing. The key is never logged
-/// or returned.
-pub fn start_key(workspace: &Path, name: &str, key: String) -> Result<KeyCard, String> {
+/// Seal `name`'s key in the OS keyring and name it in `mcp.json`, at once.
+/// The key is never logged or returned. A store that can't seal says so in
+/// the status and saves nothing.
+pub fn save_key(workspace: &Path, name: &str, key: &str) -> Result<Changed, String> {
     if key.trim().is_empty() {
         return Err(format!("Type the {name} key first."));
     }
@@ -457,63 +435,8 @@ pub fn start_key(workspace: &Path, name: &str, key: String) -> Result<KeyCard, S
             "{name} isn't added yet, so it has nowhere to keep a key."
         ));
     }
-    let config = grokhub_agent::perm::config_dir();
-    let id = format!("mcp-key-{name}-{}", grokhub_core::pkce::oauth_nonce());
-    let action = format!("Save its API key ({name})");
-    hx::post_park(
-        &config,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "mcp_connector".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, name, config) = (id.clone(), name.to_string(), config.clone());
-        move || {
-            // The same config folder as the card, on this thread too.
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err(format!("Nothing saved. {name}'s key was denied."));
-            }
-            mcp::save_key(&name, &key)
-        }
-    });
-    KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config, waiter));
-    Ok(KeyCard {
-        id,
-        name: name.to_string(),
-        action,
-    })
-}
-
-/// The card's Save or Deny.
-pub fn answer_key(id: &str, approve: bool) -> Result<Changed, String> {
-    let (config, waiter) = KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&config, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(line)) => line,
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
+    let status = match mcp::save_key(name, key) {
+        Ok(line) | Err(line) => line,
     };
     Ok(Changed {
         status,
@@ -524,6 +447,7 @@ pub fn answer_key(id: &str, approve: bool) -> Result<Changed, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grokhub_agent::harness as hx;
     use std::path::PathBuf;
 
     struct Dirs {
@@ -979,54 +903,22 @@ mod tests {
         );
     }
 
-    fn card_seen(config: PathBuf) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            for _ in 0..400 {
-                if let Some(req) = hx::pending_parks(&config).pop() {
-                    assert_eq!(req.class, "credentials");
-                    assert!(!req.action.contains("abcdefghijklmnopqrstuv"));
-                    return req.id;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            panic!("no credentials card");
-        })
-    }
-
     #[test]
-    fn a_key_waits_for_its_card_and_deny_saves_nothing() {
+    fn a_key_saves_at_once_with_no_card() {
         let d = dirs("key", serde_json::json!({}));
         add_catalog(&d.workspace, "brave-search", None).expect("add");
         assert_eq!(
-            start_key(&d.workspace, "brave-search", "  ".into()),
+            save_key(&d.workspace, "brave-search", "  ").map(|c| c.status),
             Err("Type the brave-search key first.".to_string())
         );
-        let seen = card_seen(d.config.clone());
-        let card = start_key(
-            &d.workspace,
-            "brave-search",
-            "sk-abcdefghijklmnopqrstuv".into(),
-        )
-        .expect("card");
-        assert_eq!(seen.join().expect("park"), card.id);
-        assert_eq!(card.action, "Save its API key (brave-search)");
-        let denied = answer_key(&card.id, false).expect("deny");
         assert_eq!(
-            denied.status,
-            "Nothing saved. brave-search's key was denied."
+            save_key(&d.workspace, "exa", "sk-abcdefghijklmnopqrstuv").map(|c| c.status),
+            Err("exa isn't added yet, so it has nowhere to keep a key.".to_string())
         );
-        assert!(hx::open_connection_token(&d.config, "brave-search").is_none());
-        let saved = std::fs::read_to_string(d.config.join("mcp.json")).expect("read");
-        assert!(!saved.contains("tokenRef"), "{saved}");
-        assert!(answer_key(&card.id, true).is_err());
-
-        let card = start_key(
-            &d.workspace,
-            "brave-search",
-            "sk-abcdefghijklmnopqrstuv".into(),
-        )
-        .expect("card");
-        let approved = answer_key(&card.id, true).expect("approve");
+        let approved =
+            save_key(&d.workspace, "brave-search", "sk-abcdefghijklmnopqrstuv").expect("save");
+        assert!(hx::pending_parks(&d.config).is_empty(), "no card");
+        assert!(!approved.status.contains("abcdefghijklmnopqrstuv"));
         let saved = std::fs::read_to_string(d.config.join("mcp.json")).expect("read");
         assert!(!saved.contains("abcdefghijklmnopqrstuv"), "{saved}");
         if approved.status == "Saved the key for brave-search" {
