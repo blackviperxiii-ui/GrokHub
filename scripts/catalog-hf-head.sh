@@ -14,76 +14,33 @@ fi
 
 mapfile -t urls < <(python3 - "$CATALOG" <<'PY'
 import sys
+import tomllib
 from pathlib import Path
 
-text = Path(sys.argv[1]).read_text()
+doc = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 seen = set()
 urls = []
 
-def add(repo: str, remote: str) -> None:
+def add(repo: str, rev: str, remote: str) -> None:
     if not repo or not remote:
         return
-    url = f"https://huggingface.co/{repo}/resolve/main/{remote}"
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{remote}"
     if url not in seen:
         seen.add(url)
         urls.append(url)
 
-model_repo = None
-model_file = None
-model_remote = None
-in_part = False
-part_repo = None
-part_file = None
-part_remote = None
+for m in doc.get("model", []):
+    repo = m.get("repo", "")
+    rev = m.get("revision") or "main"
+    remote = m.get("remote_file") or m.get("file") or ""
+    add(repo, rev, remote)
+    for p in m.get("parts", []):
+        p_repo = p.get("repo") or repo
+        p_remote = p.get("remote_file") or p.get("file") or ""
+        add(p_repo, "main", p_remote)
+    for s in m.get("shards", []):
+        add(repo, rev, s.get("file", ""))
 
-def flush_model() -> None:
-    global model_repo, model_file, model_remote
-    remote = model_remote or model_file
-    add(model_repo, remote)
-    model_repo = model_file = model_remote = None
-
-def flush_part() -> None:
-    global in_part, part_repo, part_file, part_remote
-    if not in_part:
-        return
-    remote = part_remote or part_file
-    add(part_repo or model_repo, remote)
-    in_part = False
-    part_repo = part_file = part_remote = None
-
-for raw in text.splitlines():
-    line = raw.strip()
-    if line.startswith("[[model]]"):
-        flush_part()
-        flush_model()
-        continue
-    if line.startswith("[[model.parts]]"):
-        flush_part()
-        in_part = True
-        part_repo = part_file = part_remote = None
-        continue
-    if "=" not in line or line.startswith("#"):
-        continue
-    key, _, val = line.partition("=")
-    key = key.strip()
-    val = val.strip().strip('"')
-    if in_part:
-        if key == "repo":
-            part_repo = val
-        elif key == "file":
-            part_file = val
-        elif key == "remote_file":
-            part_remote = val
-    else:
-        if key == "repo":
-            model_repo = val
-        elif key == "file":
-            model_file = val
-        elif key == "remote_file":
-            model_remote = val
-
-flush_part()
-flush_model()
 for u in urls:
     print(u)
 PY

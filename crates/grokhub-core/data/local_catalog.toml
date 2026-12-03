@@ -71,8 +71,88 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 8
+version = 9
 
+[[model]]
+id = "gpt-oss-120b-heretic-v2-mxfp4"
+name = "GPT-OSS 120B"
+repo = "llmfan46/gpt-oss-120b-heretic-v2-GGUF"
+revision = "2f898c5afe32aea41afa0c06496abc4e12529057"
+uploader = "llmfan46"
+evidence = "published" # Card reports 9/100 refusals (vs 98/100 original) and 0.0179 KLD
+file = "gpt-oss-120b-heretic-v2-MXFP4.gguf"
+sha256 = "8f2bc3ba1f84707ce18bbc75a4cdbb211f365928e60a1ed076238dfd3de0c0f7"
+download_mb = 62_341
+quant = "MXFP4"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+abliterated = { by = "llmfan46", method = "heretic" }
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 86, chat = 82, code = 84, reason = 88, write = 78, long = 80, adult = 88 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32_768
+params_b = 117
+active_b = 5.1
+ctx_max = 131_072
+run_mb = 65_536 # 62341 weights + 1152 KV (18 full-attn layers x 8 KV x hd64 at 32K) + ~2043 compute/scratch = 64 GB
+mem_mb = 65_536
+disk_mb = 62_341
+fit = true
+needs_avx2 = true
+min_budget = { gpu = 8_192, unified = 65_536, cpu = 65_536 }
+tok_s = { gpu = 18, unified = 16, cpu = 8 }
+[[model]]
+id = "qwen3.8-flash-next-abliterated-iq4_xs"
+name = "Qwen3.8-Flash-Next"
+repo = "AtomicChat/Qwen3.8-Flash-Next-Abliterated-Uncensored-GGUF"
+revision = "2a6816c498bad48856126911fb558761ad22259b"
+uploader = "AtomicChat"
+evidence = "published" # Card reports 0%/0.4% EN/XSTest refusals, 0.113 KLD, 87.8% top-1 vs BF16
+quant = "IQ4_XS"
+license = "Qwen Community License 1.0"
+license_url = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE"
+kind = "big"
+use_case = "reasoning"
+optional = true
+abliterated = { by = "AtomicChat", method = "abliteration" }
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 85, chat = 84, code = 86, reason = 86, write = 80, long = 88, adult = 86 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32_768
+params_b = 125
+active_b = 6
+ctx_max = 262_144
+run_mb = 52_224 # 50825 in-memory weight shards (shards 1+2) + ~1399 KV/SSM/compute; shard 3 is N-gram table on SSD (--ple)
+mem_mb = 52_224
+disk_mb = 81_343
+fit = true
+needs_avx2 = true
+min_llama_build = 12_233
+min_budget = { gpu = 8_192, unified = 53_248, cpu = 53_248 }
+tok_s = { gpu = 22, unified = 20, cpu = 10 }
+
+[[model.shards]]
+file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf"
+sha256 = "51f871b038bb1ea6f5123b01b2049827e41f08303018178970325da7143dc69d"
+bytes = 44_946_914_912
+place = "mem"
+
+[[model.shards]]
+file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00002-of-00003.gguf"
+sha256 = "a61a13c9bce5dac3e496756f0c10b9b138e758402e17030ac463bc2d180ef601"
+bytes = 8_347_137_440
+place = "mem"
+
+[[model.shards]]
+file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf"
+sha256 = "9e54ff562ca5165fe202a07d4350579b027fbecec492f2094d4db1bc1fe0f718"
+bytes = 32_000_153_792
+place = "disk"
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"
 name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B"

@@ -1270,7 +1270,7 @@ mod tests {
         let ids = |d: &Path| downloaded(d).iter().map(|m| m.id).collect::<Vec<_>>();
         let all: Vec<&LocalModel> = crate::local_setup::local_models()
             .iter()
-            .filter(|m| m.is_chat())
+            .filter(|m| m.is_chat() && m.shards.is_empty() && m.parts.is_empty())
             .collect();
         let (a, b) = (all[0], all[1]);
         assert_eq!(ids(&dir), Vec::<&str>::new());
