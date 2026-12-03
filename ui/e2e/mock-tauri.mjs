@@ -855,9 +855,10 @@ export function initScript(theme = "ops-dark") {
         case "learned_act":
           return fix.learned;
         case "openrouter_sign_in_status":
-          return { waiting: null, card: null };
+          return { waiting: null };
         case "get_ai_models":
-        case "answer_ai_models_card":
+        case "add_ai_provider":
+        case "allow_ai_provider":
         case "remove_ai_provider":
         case "save_ai_spend":
         case "save_web_search":

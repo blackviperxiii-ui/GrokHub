@@ -6,18 +6,14 @@
 //! the app starts (`run` in `lib.rs`), so a chat sent before this page is
 //! opened finds the saved keys.
 //!
-//! A provider key goes through a parked credentials card and is saved only on
-//! Approve. It is never returned or logged. A new provider stays off until
-//! its destination is allowed on a second card. Spend settings are limits
-//! only; nothing here can spend money.
+//! Adding a provider saves its key to the keyring at once; the key is never
+//! returned or logged. A new provider stays off until its Allow button grants
+//! its destination. Spend settings are limits only; nothing here can spend
+//! money.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::thread::JoinHandle;
-use std::time::Duration;
 
-use grokhub_agent::harness::{self as hx, ConsentLedger, ParkRequest, UserClick};
+use grokhub_agent::harness::{self as hx, ConsentLedger, UserClick};
 use grokhub_agent::route::providers::{self, Provider, ProviderState};
 use grokhub_agent::route::spend::{self, PREMIUM_PREFIX};
 use serde::Serialize;
@@ -176,18 +172,6 @@ pub fn save_brave_key(config_dir: &Path, key: &str) -> Result<AiModelsView, Stri
         "Brave search key cleared."
     };
     Ok(view(config_dir, status))
-}
-
-/// A card waiting for Save/Allow or Deny. It never holds a key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Card {
-    pub id: String,
-    /// "key" (save a provider and its key) or "allow" (allow its destination).
-    pub kind: String,
-    pub provider: String,
-    /// What the card says, with no key in it.
-    pub action: String,
 }
 
 fn provider_row(config_dir: &Path, ledger: &ConsentLedger, p: &Provider) -> ProviderRow {
@@ -397,178 +381,36 @@ pub fn remove_provider(config_dir: &Path, id: &str) -> Result<AiModelsView, Stri
     ))
 }
 
-enum Pending {
-    /// The waiter thread holds the key, never this map. It ends with the line
-    /// to show (saved, denied, timed out), or with why the key wasn't saved.
-    Key(PathBuf, JoinHandle<Result<String, String>>),
-    /// The provider whose destination the card would allow, and the
-    /// destination the card named.
-    Allow(PathBuf, String, String),
+/// What the page says once a provider and its key are saved.
+pub fn added_line(id: &str) -> String {
+    format!("{id} added, still off. Allow it so Auto can use its models.")
 }
 
-static CARDS: Mutex<Option<HashMap<String, Pending>>> = Mutex::new(None);
-
-fn park(map: &mut Option<HashMap<String, Pending>>) -> &mut HashMap<String, Pending> {
-    map.get_or_insert_with(HashMap::new)
+/// Save a new provider (still off) and its key to the keyring. A blank or
+/// partial key, an address that isn't a public https URL, or no keyring saves
+/// nothing and says why. The key is never returned or logged.
+pub fn add(config_dir: &Path, base_url: &str, key: &str) -> Result<AiModelsView, String> {
+    let p = providers::add_provider(config_dir, base_url, key, grokhub_core::now_ms())?;
+    Ok(view(config_dir, &added_line(&p.id)))
 }
 
-/// How long a key card waits before it counts as Deny.
-pub const CARD_WAIT: Duration = hx::APPROVAL_TTL;
-/// What a denied key card says.
-pub const KEY_DENIED: &str = "Nothing saved. The key was denied.";
-/// What a key card says when nobody answered it in [`CARD_WAIT`].
-pub const CARD_TIMED_OUT: &str = "Nothing saved. The card timed out.";
-/// What an Allow card says when its provider no longer points at the host it named.
-pub const CARD_STALE: &str = "That card is out of date. Start again.";
-
-/// Wait for the card's answer. `None` when the wait ran out with no answer;
-/// the request is cleared then, so nothing can approve it later.
-fn wait_card(config_dir: &Path, card_id: &str, wait: Duration) -> Option<bool> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(approve) = hx::take_answer(config_dir, card_id) {
-            return Some(approve);
-        }
-        if start.elapsed() >= wait {
-            hx::clear_park(config_dir, card_id);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Post the credentials card for a new provider and wait for its answer on a
-/// background thread. Approve saves the key to the keyring and the provider
-/// (still off); Deny, a timeout or a closed app saves nothing. A blank or
-/// partial key, or an address that isn't a public https URL, posts no card.
-pub fn start_add(config_dir: &Path, base_url: &str, key: String) -> Result<Card, String> {
-    start_add_within(config_dir, base_url, key, CARD_WAIT)
-}
-
-/// [`start_add`] with the time the card waits.
-fn start_add_within(
-    config_dir: &Path,
-    base_url: &str,
-    key: String,
-    wait: Duration,
-) -> Result<Card, String> {
-    let (_, _, id) = providers::parse_base_url(base_url)?;
-    providers::check_key(&key)?;
-    let card_id = format!("ai-key-{id}-{}", grokhub_core::pkce::oauth_nonce());
-    let action = format!("Save its API key ({id})");
-    hx::post_park(
-        config_dir,
-        &ParkRequest {
-            id: card_id.clone(),
-            path: "E".into(),
-            tool: "model_provider".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (card_id, base_url, config) = (
-            card_id.clone(),
-            base_url.to_string(),
-            config_dir.to_path_buf(),
-        );
-        move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            match wait_card(&config, &card_id, wait) {
-                Some(true) => {}
-                Some(false) => return Ok(KEY_DENIED.to_string()),
-                None => return Ok(CARD_TIMED_OUT.to_string()),
-            }
-            let p = providers::add_provider(&config, &base_url, &key, grokhub_core::now_ms())?;
-            Ok(format!(
-                "{} added, still off. Allow it so Auto can use its models.",
-                p.id
-            ))
-        }
-    });
-    park(&mut CARDS.lock().unwrap_or_else(|e| e.into_inner())).insert(
-        card_id.clone(),
-        Pending::Key(config_dir.to_path_buf(), waiter),
-    );
-    Ok(Card {
-        id: card_id,
-        kind: "key".into(),
-        provider: id,
-        action,
-    })
-}
-
-/// The card telling a person that Approve sends their chats and memory to this
-/// provider. Nothing is allowed until [`answer`] is called with Approve.
-pub fn start_allow(config_dir: &Path, provider_id: &str) -> Result<Card, String> {
+/// Allow a provider's destination so Auto can send it chats and memory. The
+/// Allow click is the user's own; it can be revoked in Settings → Permissions.
+pub fn allow(config_dir: &Path, provider_id: &str) -> Result<AiModelsView, String> {
     let p = providers::provider(config_dir, provider_id).ok_or("That provider isn't added.")?;
     if !providers::has_key(config_dir, &p.id) {
         return Err("Add its key first.".into());
     }
-    let card_id = format!("ai-allow-{}-{}", p.id, grokhub_core::pkce::oauth_nonce());
-    let dest = p.dest();
-    park(&mut CARDS.lock().unwrap_or_else(|e| e.into_inner())).insert(
-        card_id.clone(),
-        Pending::Allow(config_dir.to_path_buf(), p.id.clone(), dest.clone()),
-    );
-    Ok(Card {
-        id: card_id,
-        kind: "allow".into(),
-        provider: p.id.clone(),
-        action: format!("Send chats and memory to {dest}"),
-    })
-}
-
-/// True while the card waits for Save/Allow or Deny.
-pub fn card_open(card_id: &str) -> bool {
-    park(&mut CARDS.lock().unwrap_or_else(|e| e.into_inner())).contains_key(card_id)
-}
-
-/// The card's Save/Allow or Deny.
-pub fn answer(card_id: &str, approve: bool) -> Result<AiModelsView, String> {
-    let pending = park(&mut CARDS.lock().unwrap_or_else(|e| e.into_inner()))
-        .remove(card_id)
-        .ok_or("That card is closed. Start again.")?;
-    match pending {
-        Pending::Key(config, waiter) => {
-            // A waiter that gave up has cleared its request: an answer now
-            // would be a file nobody reads.
-            if !waiter.is_finished() {
-                hx::answer_park(&config, card_id, approve)?;
-            }
-            let ended = waiter.join();
-            // The waiter may have given up between the check and the answer.
-            hx::clear_park(&config, card_id);
-            match ended {
-                Ok(Ok(line)) => Ok(view(&config, &line)),
-                // The key wasn't saved (no keyring): an error, not a status.
-                Ok(Err(err)) => Err(err),
-                Err(_) => Ok(view(&config, "Nothing saved.")),
-            }
-        }
-        Pending::Allow(config, id, dest) => {
-            if !approve {
-                return Ok(view(&config, "Not allowed. Nothing was sent."));
-            }
-            let p = providers::provider(&config, &id).ok_or("That provider isn't added.")?;
-            // The grant goes to the host the card named, or nowhere.
-            if p.dest() != dest {
-                return Err(CARD_STALE.into());
-            }
-            // The Approve click on this card is the user's own.
-            hx::grant_destination(
-                &config,
-                &p.dest(),
-                providers::CALL_DATA,
-                UserClick::from_click(),
-            )?;
-            Ok(view(
-                &config,
-                "Allowed. Revoke it in Settings → Permissions any time.",
-            ))
-        }
-    }
+    hx::grant_destination(
+        config_dir,
+        &p.dest(),
+        providers::CALL_DATA,
+        UserClick::from_click(),
+    )?;
+    Ok(view(
+        config_dir,
+        "Allowed. Revoke it in Settings → Permissions any time.",
+    ))
 }
 
 #[cfg(test)]
@@ -616,47 +458,34 @@ mod tests {
     const BASE: &str = "https://openrouter.ai/api/v1";
     const KEY: &str = "test-key-aaaaaaaa";
 
-    fn pending_for(config: &Path) -> usize {
-        hx::pending_parks(config).len()
-    }
-
     #[test]
-    fn a_provider_without_a_whole_key_posts_no_card_and_stays_off() {
+    fn a_provider_without_a_whole_key_saves_nothing_and_stays_off() {
         let config = dir("nokey");
         for key in ["", "   ", "short", "has a space in it"] {
-            let err = start_add(&config, BASE, key.to_string()).unwrap_err();
+            let err = add(&config, BASE, key).unwrap_err();
             assert_eq!(err, "Paste the whole key.", "key {key:?}");
         }
-        assert_eq!(pending_for(&config), 0);
+        assert!(providers::load_providers(&config).is_empty());
         let v = view(&config, "");
         assert_eq!(v.providers, Vec::<ProviderRow>::new());
         assert!(!providers::has_key(&config, "openrouter"));
     }
 
     #[test]
-    fn a_plain_http_address_is_refused_before_any_card() {
+    fn a_plain_http_address_is_refused_and_saves_nothing() {
         let config = dir("http");
-        let err = start_add(&config, "http://openrouter.ai/api/v1", KEY.into()).unwrap_err();
+        let err = add(&config, "http://openrouter.ai/api/v1", KEY).unwrap_err();
         assert_eq!(err, "Use an https:// address.");
-        assert_eq!(pending_for(&config), 0);
+        assert!(providers::load_providers(&config).is_empty());
+        assert!(!providers::has_key(&config, "openrouter"));
     }
 
     #[test]
-    fn a_key_goes_through_a_parked_credentials_card_and_stays_off_until_allowed() {
+    fn a_key_is_saved_at_once_with_no_card_and_stays_off_until_allowed() {
         let config = dir("approve");
-        let card = start_add(&config, BASE, KEY.into()).expect("card");
-        assert_eq!(card.kind, "key");
-        assert_eq!(card.provider, "openrouter");
-        assert_eq!(card.action, "Save its API key (openrouter)");
-        let parked = hx::pending_parks(&config);
-        assert_eq!(parked.len(), 1);
-        assert_eq!(parked[0].class, "credentials");
-        assert_eq!(parked[0].id, card.id);
-        // Nothing is saved while the card waits.
-        assert!(providers::load_providers(&config).is_empty());
-        assert!(!providers::has_key(&config, "openrouter"));
-
-        let v = answer(&card.id, true).expect("answered");
+        let v = add(&config, BASE, KEY).expect("saved");
+        assert!(providers::has_key(&config, "openrouter"));
+        assert!(providers::usable(&config, providers::CALL_DATA).is_empty());
         assert_eq!(
             v.status,
             "openrouter added, still off. Allow it so Auto can use its models."
@@ -674,35 +503,32 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_saves_nothing() {
+    fn adding_the_same_provider_again_replaces_its_key_and_keeps_one_row() {
         let config = dir("deny");
-        let card = start_add(&config, BASE, KEY.into()).expect("card");
-        let v = answer(&card.id, false).expect("answered");
-        assert_eq!(v.status, "Nothing saved. The key was denied.");
-        assert!(v.providers.is_empty());
-        assert!(!providers::has_key(&config, "openrouter"));
-        assert!(providers::load_providers(&config).is_empty());
+        add(&config, BASE, KEY).expect("saved");
+        let v = add(&config, BASE, "test-key-bbbbbbbb").expect("saved again");
         assert_eq!(
-            answer(&card.id, true).unwrap_err(),
-            "That card is closed. Start again."
+            v.status,
+            "openrouter added, still off. Allow it so Auto can use its models."
         );
+        assert_eq!(v.providers.len(), 1);
+        assert_eq!(v.providers[0].id, "openrouter");
+        let wire = serde_json::to_string(&v).expect("json");
+        assert!(!wire.contains("test-key-bbbbbbbb"));
     }
 
     #[test]
-    fn an_allowed_provider_is_ready_and_a_denied_allow_is_not() {
+    fn allow_grants_the_destination_at_once_and_the_provider_is_ready() {
         let config = dir("allow");
-        let card = start_add(&config, BASE, KEY.into()).expect("card");
-        answer(&card.id, true).expect("saved");
-
-        let allow = start_allow(&config, "openrouter").expect("allow card");
-        assert_eq!(allow.kind, "allow");
-        assert_eq!(allow.action, "Send chats and memory to openrouter.ai");
-        let v = answer(&allow.id, false).expect("denied");
-        assert_eq!(v.status, "Not allowed. Nothing was sent.");
+        let v = add(&config, BASE, KEY).expect("saved");
         assert_eq!(v.providers[0].state, "Not allowed yet");
+        assert!(providers::usable(&config, providers::CALL_DATA).is_empty());
 
-        let allow = start_allow(&config, "openrouter").expect("allow card");
-        let v = answer(&allow.id, true).expect("allowed");
+        let v = allow(&config, "openrouter").expect("allowed");
+        assert_eq!(
+            v.status,
+            "Allowed. Revoke it in Settings → Permissions any time."
+        );
         assert_eq!(v.providers[0].state, "Allowed");
         assert!(v.providers[0].ready);
         assert_eq!(
@@ -715,7 +541,7 @@ mod tests {
     fn allowing_needs_an_added_provider_with_a_key() {
         let config = dir("allow-none");
         assert_eq!(
-            start_allow(&config, "openrouter").unwrap_err(),
+            allow(&config, "openrouter").unwrap_err(),
             "That provider isn't added."
         );
     }
@@ -723,8 +549,7 @@ mod tests {
     #[test]
     fn removing_a_provider_drops_its_row_and_key() {
         let config = dir("remove");
-        let card = start_add(&config, BASE, KEY.into()).expect("card");
-        answer(&card.id, true).expect("saved");
+        add(&config, BASE, KEY).expect("saved");
         let v = remove_provider(&config, "openrouter").expect("removed");
         assert!(v.providers.is_empty());
         assert!(!providers::has_key(&config, "openrouter"));
@@ -917,69 +742,42 @@ mod tests {
     fn a_key_the_keyring_cannot_take_is_an_error_in_plain_words() {
         // No keyring for this folder, and nothing on the page installs the OS one.
         let config = dir_without_keyring("keyring-off");
-        let card = start_add(&config, BASE, KEY.into()).expect("card");
         assert_eq!(
-            answer(&card.id, true).unwrap_err(),
+            add(&config, BASE, KEY).unwrap_err(),
             "The keyring isn't available, so the key wasn't saved."
         );
         assert!(providers::load_providers(&config).is_empty());
-        assert_eq!(pending_for(&config), 0);
     }
 
     #[test]
-    fn a_key_card_answered_after_its_wait_ran_out_says_so_and_leaves_no_file() {
-        let config = dir("timeout");
-        let card =
-            start_add_within(&config, BASE, KEY.into(), Duration::from_millis(50)).expect("card");
-        // The waiter gives up and clears its request.
-        let gone = std::time::Instant::now();
-        while pending_for(&config) > 0 && gone.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        let v = answer(&card.id, true).expect("answered");
-        assert_eq!(v.status, "Nothing saved. The card timed out.");
-        assert!(v.providers.is_empty());
-        assert!(!providers::has_key(&config, "openrouter"));
-        let left: Vec<String> = std::fs::read_dir(hx::park_dir(&config))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert_eq!(left, Vec::<String>::new());
-    }
-
-    #[test]
-    fn an_allow_card_grants_only_the_host_it_named() {
-        let config = dir("stale-allow");
-        let card =
-            start_add(&config, "https://router.huggingface.co/v1", KEY.into()).expect("card");
-        answer(&card.id, true).expect("saved");
-        let allow = start_allow(&config, "router").expect("allow card");
+    fn allow_on_a_removed_provider_is_refused_and_grants_nothing() {
+        let config = dir("allow-nokey");
+        providers::add_provider(&config, BASE, KEY, 1).expect("saved");
+        providers::remove_provider(&config, "openrouter").expect("removed");
         assert_eq!(
-            allow.action,
-            "Send chats and memory to router.huggingface.co"
+            allow(&config, "openrouter").unwrap_err(),
+            "That provider isn't added."
         );
+        assert!(providers::usable(&config, providers::CALL_DATA).is_empty());
+    }
+
+    #[test]
+    fn allow_grants_only_the_host_the_provider_points_at_now() {
+        let config = dir("stale-allow");
+        add(&config, "https://router.huggingface.co/v1", KEY).expect("saved");
         // The same id now points at another host.
         providers::add_provider(&config, "https://router.requesty.ai/v1", KEY, 2).expect("moved");
-        assert_eq!(
-            answer(&allow.id, true).unwrap_err(),
-            "That card is out of date. Start again."
-        );
+        allow(&config, "router").expect("allowed");
         let ledger = ConsentLedger::load(&config);
-        for host in ["router.requesty.ai", "router.huggingface.co"] {
-            assert!(
-                ledger
-                    .destination_grant(host, providers::CALL_DATA)
-                    .is_none(),
-                "{host} was granted"
-            );
-        }
+        assert!(ledger
+            .destination_grant("router.requesty.ai", providers::CALL_DATA)
+            .is_some());
+        assert!(ledger
+            .destination_grant("router.huggingface.co", providers::CALL_DATA)
+            .is_none());
         assert_eq!(
             providers::usable(&config, providers::CALL_DATA),
-            Vec::<String>::new()
+            vec!["router".to_string()]
         );
     }
 

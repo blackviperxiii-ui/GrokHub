@@ -2,7 +2,6 @@ import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import {
   addAiProvider,
   allowAiProvider,
-  answerAiModelsCard,
   getAiModels,
   openRouterSignInStatus,
   removeAiProvider,
@@ -12,7 +11,6 @@ import {
   stopOpenRouterSignIn,
   unbenchAiModel,
   waitOpenRouterSignIn,
-  type AiModelsCard,
   type AiModelsView,
   type AiWebSearch,
   type OpenRouterSignIn,
@@ -21,9 +19,9 @@ import {
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
 
-export const KEY_NOTE = "The key is saved to your keyring after you approve the card. It is never shown again.";
+export const KEY_NOTE = "Add provider saves the key to your keyring. It is never shown again.";
 export const ALLOW_NOTE =
-  "Your chats and memory would go to this provider. Allow keeps it until you revoke it in Settings → Permissions.";
+  "Allow sends your chats and memory to that provider until you revoke it in Settings → Permissions.";
 export const LOCAL_NOTE = "Models that run on this PC, and whether each task gets its own model, are set in Local AI.";
 export const BENCHED_NONE = "None. You can tell chat to stop using a model or provider at any time.";
 export const WEB_SEARCH_NOTE =
@@ -34,7 +32,6 @@ export const SEARXNG_NOTE =
 export const BRAVE_SET = "A Brave Search key is in your keyring. Paste a new one to replace it, or remove it.";
 export const OPENROUTER_NOTE = "No key to paste: sign in on OpenRouter's page and it hands over a new key.";
 export const OPENROUTER_WAIT = "Waiting for OpenRouter. Finish signing in in your browser.";
-export const OPENROUTER_KEY_WAIT = "OpenRouter sent a key. Save it on the card below.";
 export const OPENROUTER_BY_HAND = "Your browser didn't open. Open this link to sign in:";
 export const OPENROUTER_REOPEN = "No OpenRouter tab, or closed it? Open this link:";
 export const OPENROUTER_STOPPED = "Sign-in stopped. Nothing was saved.";
@@ -168,62 +165,33 @@ function quality(q: number | null): string {
   return q === null ? "unscored" : `${Math.round(q * 100)}%`;
 }
 
-/** Deny a card nobody is left to answer, so the app drops the key now and not after its wait. */
-function deny(id: string) {
-  void (async () => {
-    try {
-      await answerAiModelsCard(id, false);
-    } catch {
-      // The page is gone: there is nowhere to show it, and the card's own wait still ends it.
-    }
-  })();
-}
-
 /** Settings → AI models: other providers, the routing table, spend limits. */
 export function AiModels() {
   const [view, setView] = useState<AiModelsView | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
   const [key, setKey] = useState("");
-  const [card, setCard] = useState<AiModelsCard | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signIn, setSignIn] = useState<OpenRouterSignIn | null>(null);
   const { note, ok, fail } = useNote();
-  // The card on screen, for the moment the page is left.
-  const openCard = useRef<string | null>(null);
   // A browser sign-in this page waits for.
   const signingIn = useRef(false);
   // The newest follow(): only it may end the waiting state on this page.
   const followed = useRef(0);
   const gone = useRef(false);
 
-  // Settings unmounts this page when another section is picked. Leaving is a
-  // Deny, and stops a sign-in so its key never lands on a card nobody sees.
+  // Settings unmounts this page when another section is picked. Leaving stops
+  // a sign-in, so no key is saved for a page nobody sees.
   useEffect(() => {
     gone.current = false;
     return () => {
       gone.current = true;
-      const id = openCard.current;
-      openCard.current = null;
-      if (id) deny(id);
       if (signingIn.current) {
         signingIn.current = false;
         stopOpenRouterSignIn().catch(() => undefined);
       }
     };
   }, []);
-
-  /** False when the page was left while the card was on its way. */
-  function show(next: AiModelsCard): boolean {
-    if (gone.current) {
-      deny(next.id);
-      return false;
-    }
-    openCard.current = next.id;
-    setCard(next);
-    ok(null);
-    return true;
-  }
 
   const apply = useCallback(
     (next: AiModelsView) => {
@@ -266,14 +234,8 @@ export function AiModels() {
     const sent = key;
     // The field is empty the moment the key leaves it, win or lose.
     setKey("");
-    setBusy(true);
-    try {
-      show(await addAiProvider(baseUrl, sent));
-    } catch (err) {
-      fail(err);
-    } finally {
-      setBusy(false);
-    }
+    // A key that wasn't saved keeps its address, so only the key is pasted again.
+    if (await run(() => addAiProvider(baseUrl, sent))) setBaseUrl("");
   }
 
   async function startSignIn() {
@@ -290,7 +252,7 @@ export function AiModels() {
     await follow(started);
   }
 
-  /** Wait for a sign-in that reached the browser, then show its key card. */
+  /** Wait for a sign-in that reached the browser, then show the saved provider. */
   async function follow(started: OpenRouterSignIn) {
     if (gone.current) {
       stopOpenRouterSignIn().catch(() => undefined);
@@ -300,7 +262,7 @@ export function AiModels() {
     signingIn.current = true;
     setSignIn(started);
     ok(null);
-    let next: AiModelsCard;
+    let next: AiModelsView;
     try {
       next = await waitOpenRouterSignIn();
     } catch (err) {
@@ -316,22 +278,18 @@ export function AiModels() {
       return;
     }
     signingIn.current = false;
-    if (!gone.current) setSignIn(null);
-    if (show(next)) ok(OPENROUTER_KEY_WAIT);
+    if (gone.current) return;
+    setSignIn(null);
+    apply(next);
   }
 
   function stopSignIn() {
     stopOpenRouterSignIn().catch(fail);
   }
 
-  // A page that was reloaded mid sign-in picks it up again: the sign-in that
-  // still waits, or the key card it never got to show.
+  // A page that was reloaded mid sign-in picks up the sign-in that still waits.
   const pickUp = useEffectEvent((found: OpenRouterSignInStatus) => {
-    if (found.card) {
-      if (show(found.card)) ok(OPENROUTER_KEY_WAIT);
-    } else if (found.waiting) {
-      void follow(found.waiting);
-    }
+    if (found.waiting) void follow(found.waiting);
   });
   useEffect(() => {
     let live = true;
@@ -355,27 +313,6 @@ export function AiModels() {
     }
   }
 
-  async function startAllow(id: string) {
-    setBusy(true);
-    try {
-      show(await allowAiProvider(id));
-    } catch (err) {
-      fail(err);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function answer(approve: boolean) {
-    if (!card) return;
-    const id = card.id;
-    const wasKey = card.kind === "key";
-    openCard.current = null;
-    setCard(null);
-    const done = await run(() => answerAiModelsCard(id, approve));
-    // A key that wasn't saved keeps its address, so only the key is pasted again.
-    if (wasKey && approve && done) setBaseUrl("");
-  }
 
   if (!view) {
     return (
@@ -403,19 +340,9 @@ export function AiModels() {
       <p className="note">
         Bring your own key for OpenRouter, Anthropic or another provider. A provider stays off until you add its key and allow where chats go.
       </p>
-      {card && (
-        <div className="card-buttons confirm-row" role="group" aria-label={card.action}>
-          <span>
-            {card.action}? {card.kind === "key" ? KEY_NOTE : ALLOW_NOTE}
-          </span>
-          <button type="button" onClick={() => void answer(true)}>
-            {card.kind === "key" ? "Save" : "Allow"}
-          </button>
-          <button type="button" className="quiet" onClick={() => void answer(false)}>
-            Deny
-          </button>
-        </div>
-      )}
+      <p className="note">
+        {KEY_NOTE} {ALLOW_NOTE}
+      </p>
       <ul className="rows" aria-label="Providers">
         {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
         {view.providers.map((p) => (
@@ -429,7 +356,7 @@ export function AiModels() {
             </div>
             <div className="card-buttons">
               {p.hasKey && !p.ready && (
-                <button type="button" disabled={busy || card !== null || signIn !== null} onClick={() => void startAllow(p.id)}>
+                <button type="button" disabled={busy || signIn !== null} onClick={() => void run(() => allowAiProvider(p.id))}>
                   Allow {p.dest}
                 </button>
               )}
@@ -457,7 +384,7 @@ export function AiModels() {
         <button
           type="button"
           className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
-          disabled={busy || card !== null || signIn !== null}
+          disabled={busy || signIn !== null}
           onClick={() => void startSignIn()}
         >
           {view.providers.some((p) => p.id === "openrouter") ? "Sign in to OpenRouter again" : "Sign in with OpenRouter"}
@@ -501,7 +428,7 @@ export function AiModels() {
         />
         <button
           type="button"
-          disabled={busy || card !== null || signIn !== null || !baseUrl.trim() || !key.trim()}
+          disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}
           onClick={() => void startAdd()}
         >
           Add provider
