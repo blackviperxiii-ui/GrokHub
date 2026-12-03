@@ -3489,6 +3489,8 @@ export interface LibraryView {
   status: LibraryStatus;
   /** Files an older catalog downloaded that no row lists now. */
   retired: RetiredModelFile[];
+  /** What the app replaced or removed after a catalog update, newest first. */
+  notices: string[];
 }
 
 /** A download from before a catalog row moved to another file. */
