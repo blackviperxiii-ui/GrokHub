@@ -127,13 +127,15 @@ export function axisOf(list: HTMLElement): Axis {
 export function onArrowFocus(event: KeyboardEvent<HTMLElement>, axis: Axis = axisOf(event.currentTarget)): void {
   const back = axis === "y" ? "ArrowUp" : "ArrowLeft";
   const ahead = axis === "y" ? "ArrowDown" : "ArrowRight";
-  if (event.key !== back && event.key !== ahead) return;
+  const isHome = event.key === "Home";
+  const isEnd = event.key === "End";
+  if (event.key !== back && event.key !== ahead && !isHome && !isEnd) return;
   const list = event.currentTarget;
   const items = Array.from(list.children) as HTMLElement[];
   const from = items.findIndex((item) => item === document.activeElement);
-  if (from < 0) return;
-  const dir = event.key === ahead ? 1 : -1;
-  const to = Math.min(Math.max(from + dir, 0), items.length - 1);
+  if (from < 0 || items.length === 0) return;
+  const dir: 1 | -1 = event.key === ahead || isEnd ? 1 : -1;
+  const to = isHome ? 0 : isEnd ? items.length - 1 : Math.min(Math.max(from + dir, 0), items.length - 1);
   event.preventDefault();
   if (to === from) return;
   items[to].focus({ preventScroll: true });
