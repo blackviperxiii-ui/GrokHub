@@ -542,7 +542,20 @@ pub fn gaming_model(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> 
 /// The model this request should run on, and why when it isn't the pick.
 fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     let home_path = n.home.to_path_buf();
-    if n.kept_loaded || n.forced {
+    if n.forced {
+        return (home_path, None);
+    }
+    // An 18+ turn goes by what the job needs, not by the pick: a pick that
+    // still refuses (a third-party build with no abliterated or Heretic
+    // mark) hands it to the best uncensored model on disk, even with Keep
+    // loaded or Dynamic off. With none on disk the route says so first
+    // (`super::adult::no_local_notice`).
+    if n.task == Some(TaskKind::Adult) && !uncensored(n.home) {
+        if let Some(p) = best_uncensored(n) {
+            return (p, Some(StandIn::BestFor(TaskKind::Adult)));
+        }
+    }
+    if n.kept_loaded {
         return (home_path, None);
     }
     let Some(home) = catalog_for(n.home) else {
@@ -943,6 +956,62 @@ pub fn mode(stand_in: Option<StandIn>, scale: &Scale, dynamic: bool) -> local_sc
     } else {
         local_scale::Mode::Balanced
     }
+}
+
+/// What a model file's name says when its safety training was removed.
+pub const UNCENSORED_MARKS: [&str; 4] = ["abliterat", "uncensor", "decensor", "heretic"];
+
+/// `file` is an uncensored build: a catalog row with its `abliterated`
+/// record, or a third-party file whose name carries one of
+/// [`UNCENSORED_MARKS`]. A plain build (say a stock Hermes 4 from LM Studio)
+/// is not, and never takes an 18+ turn.
+pub fn uncensored(file: &Path) -> bool {
+    if let Some(m) = catalog_for(file) {
+        return m.abliterated.is_some();
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    UNCENSORED_MARKS.iter().any(|w| name.contains(w))
+}
+
+/// The uncensored chat model on disk best at 18+ chat: one that fits the
+/// room now when the room is known, else any; on a tie the lighter one.
+fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
+    // Starting it frees what runs now.
+    let resident = n.loaded.and_then(|(p, _)| catalog_for(p)).map_or(0, |m| {
+        grokhub_core::local_draft::pair_mb(m, n.loaded_paired)
+    });
+    let fits_now = |m: &LocalModel| {
+        n.scale
+            .room
+            .as_ref()
+            .is_none_or(|room| fits(n, m, room, resident, 0))
+    };
+    let pick = |only_fitting: bool| {
+        n.on_disk
+            .iter()
+            .filter(|(m, _)| m.abliterated.is_some())
+            .filter(|(m, _)| !only_fitting || fits_now(*m))
+            .max_by(|(a, _), (b, _)| {
+                local_skills::skill(a, TaskKind::Adult)
+                    .cmp(&local_skills::skill(b, TaskKind::Adult))
+                    .then(b.run_mb.cmp(&a.run_mb))
+            })
+            .map(|(_, p)| p.clone())
+    };
+    pick(true).or_else(|| pick(false))
+}
+
+/// An 18+ turn has an uncensored chat model to run on: the pick is one, or
+/// one is on disk.
+pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> bool {
+    uncensored(home)
+        || on_disk
+            .iter()
+            .any(|(m, p)| m.abliterated.is_some() && p.is_file())
 }
 
 pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {

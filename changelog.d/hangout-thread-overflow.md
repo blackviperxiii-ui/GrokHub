@@ -1,0 +1,1 @@
+- Hangout: the conversation no longer scrolls sideways. A short user message's action bar stays inside the thread, and wide code or tables scroll only inside their own block.
