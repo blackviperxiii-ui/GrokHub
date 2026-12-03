@@ -16,7 +16,7 @@ use grokhub_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
 use serde::{Deserialize, Serialize};
 
 /// One tool on a connector, for the per-tool on/off switch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolRow {
     pub name: String,
