@@ -350,7 +350,7 @@ fn place_narrow(
         .filter(|(_, id)| id.filter(|s| !s.is_empty()).is_some())
         .count() as f32;
     // One or two smalls sit in a column beside the mediums, so Up Next stays
-    // on screen at 900×700 instead of dropping under PC Loadout.
+    // on screen at 900×700 instead of dropping under PC Rig.
     let side = !as_m && n_m > 0.0 && (1..=2).contains(&smalls.len());
     let s_rows = if smalls.is_empty() || side {
         0.0
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn wide_places_slide09_three_columns() {
-        // Mission Control: Objectives | PC Loadout | Up Next (one each).
+        // Mission Control: Objectives | PC Rig | Up Next (one each).
         let layout = default_layout();
         let placed = place_slots((0.0, 0.0, 1600.0, 470.0), &layout);
         assert_eq!(placed.len(), 3);
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(large.x, 10.0);
         assert_eq!(large.size, ModuleSize::Large);
         assert_eq!(large.module_id.as_deref(), Some("objectives"));
-        // Large shrinks so PC Loadout + Up Next stay in the first viewport.
+        // Large shrinks so PC Rig + Up Next stay in the first viewport.
         assert!(large.h <= MIN_BODY_H + 0.01);
         assert!(large.h >= 120.0 - 0.01);
         let m1 = placed.iter().find(|p| p.slot == SlotId::Medium1).unwrap();
@@ -529,7 +529,7 @@ mod tests {
         assert!(m1.y > large.y);
         let s1 = placed.iter().find(|p| p.slot == SlotId::Small1).unwrap();
         assert_eq!(s1.module_id.as_deref(), Some("up_next"));
-        // Up Next sits beside PC Loadout, not under it.
+        // Up Next sits beside PC Rig, not under it.
         assert!((large.h - 259.0).abs() < 0.01, "large {}", large.h);
         assert!((m1.y - 291.0).abs() < 0.01, "m1 y {}", m1.y);
         assert!((s1.y - m1.y).abs() < 0.01);

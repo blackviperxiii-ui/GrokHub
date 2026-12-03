@@ -121,7 +121,7 @@ impl Mitm {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params
             .distinguished_name
-            .push(DnType::CommonName, "Loadout sandbox session CA");
+            .push(DnType::CommonName, "Nyx Agent sandbox session CA");
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.name_constraints = Some(NameConstraints {
             permitted_subtrees: hosts

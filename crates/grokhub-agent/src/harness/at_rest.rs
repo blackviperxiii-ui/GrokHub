@@ -927,7 +927,7 @@ mod tests {
         );
         let message = Locked::Unavailable.message();
         assert!(
-            message.starts_with("Your private data is locked because Loadout can't access your ")
+            message.starts_with("Your private data is locked because Nyx Agent can't access your ")
         );
         assert!(message.contains("Nothing was deleted."));
         assert!(!message.contains("keyring") && !message.contains("GrokHub"));

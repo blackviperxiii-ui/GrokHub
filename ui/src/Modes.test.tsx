@@ -111,7 +111,7 @@ describe("ElicitCard", () => {
   it("an accepted card says Sent, never Approved", () => {
     render(<ElicitCard item={card({ server: "Plan", fieldName: null, answer: "accept" })} onAnswer={() => {}} />);
     expect(screen.getByText("Sent.")).toBeVisible();
-    expect(screen.queryByText("Approved. Loadout can make the changes now.")).toBeNull();
+    expect(screen.queryByText("Approved. Nyx Agent can make the changes now.")).toBeNull();
   });
 
   it("there is no Ask for changes and no plan-change request to build", () => {

@@ -1,4 +1,4 @@
-//! What the Loadout WoW addon saved (`LoadoutDB`, see `wow_addon`), read
+//! What the Nyx Agent WoW addon saved (`LoadoutDB`, see `wow_addon`), read
 //! back from `WTF/Account/<account>/SavedVariables/Loadout.lua`.
 //!
 //! WoW writes saved variables as a Lua table literal. This reads that

@@ -868,13 +868,13 @@ mod tests {
         assert!(tape.calls.lock().unwrap().len() == 1);
 
         let marked = boards_from_search(&json!(
-            "<data-source url=\"collection://22222222-2222-2222-2222-222222222222\">Loadout</data-source>"
+            "<data-source url=\"collection://22222222-2222-2222-2222-222222222222\">Nyx Agent</data-source>"
         ));
         assert_eq!(marked.len(), 1);
         assert_eq!(
             marked[0].id,
             "collection://22222222-2222-2222-2222-222222222222"
         );
-        assert_eq!(marked[0].title, "Loadout");
+        assert_eq!(marked[0].title, "Nyx Agent");
     }
 }

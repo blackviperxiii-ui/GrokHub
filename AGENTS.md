@@ -69,7 +69,7 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 Canonical guide: `docs/agents/board-guide.md` (moved out of `.github`).
 
 Work is planned on the Notion board "Grok Bot Command Centre". Cards with
-Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout").
+Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Nyx Agent").
 You don't need Notion access: the issue is your copy of the card.
 
 ### Finding your work

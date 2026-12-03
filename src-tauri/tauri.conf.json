@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Loadout",
+  "productName": "Nyx Agent",
   "version": "3.9.0",
   "identifier": "dev.grokhub.shell",
   "build": {
@@ -15,7 +15,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Loadout",
+        "title": "Nyx Agent",
         "width": 900,
         "height": 700,
         "minWidth": 640,
@@ -45,6 +45,9 @@
         }
       },
       "deb": {
+        "conflicts": ["loadout", "grokhub-shell"],
+        "replaces": ["loadout", "grokhub-shell"],
+        "provides": ["loadout"],
         "files": {
           "/usr/lib/loadout/fps-probe": "../target/fps-probe/release/loadout-fps-probe",
           "/usr/lib/loadout/grokhub-hub": "../target/hub/release/grokhub-hub"

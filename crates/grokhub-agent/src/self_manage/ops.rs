@@ -289,7 +289,7 @@ fn skill_list(ctx: &SelfCtx<'_>) -> String {
             format!("{id}: {}", s.description)
         })
         .collect();
-    // The user's own skills first, then the built-in Loadout skills (active
+    // The user's own skills first, then the built-in Nyx Agent skills (active
     // synced or bundled vstack skills), each group sorted.
     rows.sort();
     let mut builtins = Vec::new();

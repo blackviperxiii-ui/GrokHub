@@ -1043,7 +1043,7 @@ mod tests {
             assert_eq!((status, token), (403, None), "{name}");
         }
         let (_, reply) = pair_reply(&state, port, "d-phone", "Pixel phone");
-        assert_eq!(reply["error"], "Phones can't pair with a Loadout hub.");
+        assert_eq!(reply["error"], "Phones can't pair with a Nyx Agent hub.");
         assert!(
             state.lock().unwrap().peers.is_empty(),
             "no phone may be registered"

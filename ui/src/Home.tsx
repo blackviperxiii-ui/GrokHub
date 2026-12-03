@@ -46,7 +46,7 @@ export interface HomeRoutes {
   /** Puts the text in the chat box; nothing is sent. */
   onAsk: (text: string) => void;
   onSettings: (section: Section) => void;
-  /** Opens a module's details sheet (PC Loadout → Details). */
+  /** Opens a module's details sheet (PC Rig → Details). */
   onDetails?: (module: string) => void;
 }
 

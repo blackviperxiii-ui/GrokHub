@@ -1,4 +1,4 @@
-//! The money rail's ledger: what Loadout spent in the world over the last
+//! The money rail's ledger: what Nyx Agent spent in the world over the last
 //! day, in cents. It lives in the config dir, so closing the app does not
 //! reset the daily cap. Model usage is never written here.
 

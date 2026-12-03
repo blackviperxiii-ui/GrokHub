@@ -165,12 +165,12 @@ pub struct UpdateFacts {
     pub steam: Vec<String>,
 }
 
-/// The Updates & Drivers tile in words: Loadout first, then games, the OS
+/// The Updates & Drivers tile in words: Nyx Agent first, then games, the OS
 /// and the GPU driver.
 pub fn updates_text(loadout_update: bool, f: &UpdateFacts, gpu_driver: Option<&str>) -> TileText {
     let mut waiting = Vec::new();
     if loadout_update {
-        waiting.push("Loadout".to_string());
+        waiting.push("Nyx Agent".to_string());
     }
     match f.steam.len() {
         0 => {}
@@ -191,9 +191,9 @@ pub fn updates_text(loadout_update: bool, f: &UpdateFacts, gpu_driver: Option<&s
     };
     let caption = if waiting.is_empty() {
         match f.os {
-            OsUpdates::NotAllowed => "Loadout and Steam checked · system checks off".into(),
-            OsUpdates::Unknown | OsUpdates::NoChecker => "Loadout and Steam checked".into(),
-            OsUpdates::Pending(_) => "Loadout, Steam and system checked".into(),
+            OsUpdates::NotAllowed => "Nyx Agent and Steam checked · system checks off".into(),
+            OsUpdates::Unknown | OsUpdates::NoChecker => "Nyx Agent and Steam checked".into(),
+            OsUpdates::Pending(_) => "Nyx Agent, Steam and system checked".into(),
         }
     } else {
         waiting.join(" · ")
@@ -223,7 +223,7 @@ pub fn game_mode_text(guard: GameGuard, game: Option<&str>, local_paused: bool) 
         (false, _) => "No game running".to_string(),
     };
     let caption = match (guard.anticheat, guard.idle_anticheat) {
-        (Some(ac), _) => format!("{ac} active · Loadout stays hands-off"),
+        (Some(ac), _) => format!("{ac} active · Nyx Agent stays hands-off"),
         (None, Some(ac)) => format!("{ac} installed · idle"),
         (None, None) if playing => "Desktop control paused while you play".to_string(),
         (None, None) => "Watching for games by process name only".to_string(),
@@ -448,7 +448,7 @@ fn gpu_line(g: &Gpu) -> String {
     parts.join(" · ")
 }
 
-/// The PC Loadout details sheet: every GPU, then CPU, RAM, free disk, power
+/// The PC Rig details sheet: every GPU, then CPU, RAM, free disk, power
 /// and heat, in reading order. A fact the hardware read missed is left out;
 /// power always shows.
 pub fn pc_sheet_rows(p: &LocalProfile) -> Vec<TileRow> {

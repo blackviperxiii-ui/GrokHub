@@ -1683,7 +1683,7 @@ describe("Chat", () => {
 
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
     expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
-    expect(screen.queryByText("Loadout wants to run")).toBeNull();
+    expect(screen.queryByText("Nyx Agent wants to run")).toBeNull();
     expect(screen.queryByText("note.txt")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
     expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
@@ -1727,7 +1727,7 @@ describe("Chat", () => {
       reason: "",
     });
     expect(screen.queryByRole("group", { name: "Approve merge_subagent_work" })).toBeNull();
-    expect(screen.queryByText("Loadout wants to merge a helper's work into the project")).toBeNull();
+    expect(screen.queryByText("Nyx Agent wants to merge a helper's work into the project")).toBeNull();
   });
 
   it("a turn that ends after a permission event leaves no Not run line", async () => {
@@ -2336,7 +2336,7 @@ describe("applyEvent", () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     // The composer names the product, not the model.
-    expect(screen.getByLabelText("Message")).toHaveAttribute("placeholder", "Message Loadout");
+    expect(screen.getByLabelText("Message")).toHaveAttribute("placeholder", "Message Nyx Agent");
     for (const name of ["Chat", "Plan", "btw", "Ask", "Auto", "Always"]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
@@ -2445,7 +2445,7 @@ describe("applyEvent", () => {
     expect(send).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Your answer"), "blue{Enter}");
     expect(api.answerElicit).toHaveBeenCalledWith(id, "ask-1", "accept", "answer", "blue");
-    expect(screen.getByRole("group", { name: "Loadout asks" })).toHaveTextContent("Sent.");
+    expect(screen.getByRole("group", { name: "Nyx Agent asks" })).toHaveTextContent("Sent.");
     emit(id, ask(2));
     finish();
     await waitFor(() =>
@@ -2463,11 +2463,11 @@ describe("applyEvent", () => {
     ]);
     expect(card).toHaveTextContent(
       "Sign in to start" +
-        "Loadout chats with your xAI API key. It's kept in this device's keychain, never in a file." +
+        "Nyx Agent chats with your xAI API key. It's kept in this device's keychain, never in a file." +
         "Add your API key" +
         "No key yet? Make one at console.x.ai.",
     );
-    expect(screen.queryByText("Ask Loadout anything.")).toBeNull();
+    expect(screen.queryByText("Ask Nyx Agent anything.")).toBeNull();
     await userEvent.click(within(card).getByRole("button", { name: "Add your API key" }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
@@ -2496,7 +2496,7 @@ describe("applyEvent", () => {
     render(<Chat onOpenSettings={() => {}} remote />);
     expect(
       await screen.findByText(
-        "Loadout on your computer isn't signed in yet. Sign in there, then chat here.",
+        "Nyx Agent on your computer isn't signed in yet. Sign in there, then chat here.",
       ),
     ).toBeVisible();
     expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
@@ -2932,15 +2932,15 @@ describe("Chat history", () => {
     await userEvent.click(screen.getByRole("button", { name: "Large" }));
     finish();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
-    const cards = () => screen.getAllByRole("group", { name: "Loadout asks" }).map((card) => card.textContent);
-    expect(cards()).toEqual(["Loadout asksWhich colour?You chose: Red", "Loadout asksWhich size?You chose: Large"]);
+    const cards = () => screen.getAllByRole("group", { name: "Nyx Agent asks" }).map((card) => card.textContent);
+    expect(cards()).toEqual(["Nyx Agent asksWhich colour?You chose: Red", "Nyx Agent asksWhich size?You chose: Large"]);
 
     const ask = screen.getByText("plan it");
     await userEvent.click(within(ask).getByRole("button", { name: MESSAGE_MENU_LABEL }));
     await userEvent.click(screen.getByRole("menuitem", { name: DELETE_MESSAGE_LABEL }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(screen.queryByText("plan it")).toBeNull());
-    expect(cards()).toEqual(["Loadout asksWhich colour?Sent.", "Loadout asksWhich size?Sent."]);
+    expect(cards()).toEqual(["Nyx Agent asksWhich colour?Sent.", "Nyx Agent asksWhich size?Sent."]);
   });
 
   it("deleting a message above two open questions keeps what was typed out of the other card", async () => {
@@ -2963,7 +2963,7 @@ describe("Chat history", () => {
     await waitFor(() => expect(screen.queryByText("go")).toBeNull());
     expect(boxes()).toEqual(["", ""]);
 
-    const second = screen.getAllByRole("group", { name: "Loadout asks" })[1];
+    const second = screen.getAllByRole("group", { name: "Nyx Agent asks" })[1];
     expect(second).toHaveTextContent("Token for B?");
     expect(within(second).getByRole("button", { name: "Send" })).toBeDisabled();
     await userEvent.type(within(second).getByRole("textbox", { name: "Answer" }), "beta-for-B");

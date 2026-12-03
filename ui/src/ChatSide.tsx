@@ -1,5 +1,5 @@
 // Chat's right column on wide windows (slides 02 and 20): under the docked
-// companion, the open mission's Objectives, the PC loadout and the newest
+// companion, the open mission's Objectives, the PC rig and the newest
 // Pulse posts. Each card is a glance with a way to its page; a card whose
 // data doesn't come (no mission yet, Pulse off, a desktop that refuses) says
 // so or stays out. The PC card reads this PC's tile on its own, whether or not
@@ -168,9 +168,9 @@ function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
   });
   if (!slot.visible) return null;
   return (
-    <section className="card side-glance rail-slot" aria-label="PC loadout" {...slot.slotProps}>
+    <section className="card side-glance rail-slot" aria-label="PC rig" {...slot.slotProps}>
       <div className="side-head">
-        <h3>PC loadout</h3>
+        <h3>PC rig</h3>
         <span className={`side-count tone-${view.text.tone}`}>{view.text.big}</span>
       </div>
       {view.text.caption && <p className="home-muted">{view.text.caption}</p>}
@@ -352,7 +352,7 @@ export function ChatLeft({
 }
 
 /** Objectives beside chat, the right column: three readings from this PC's
- * own PC Loadout tile. Phones have none, so it stays out there. */
+ * own PC Rig tile. Phones have none, so it stays out there. */
 export function ChatSnapshot({ active, onOpen }: { active: boolean; onOpen: (view: View) => void }) {
   const view = useSharedPcSnapshot(active);
   if (!view || view.state === "unsupported") return null;

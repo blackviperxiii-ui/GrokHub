@@ -25,7 +25,7 @@ pub const MAX_GAMES: usize = 5;
 pub const MAX_SUGGESTIONS: usize = 5;
 /// At most this many of them from one game, while other games have picks.
 pub const PER_GAME: usize = 2;
-/// A game Loadout found this recently counts a little before it is played.
+/// A game Nyx Agent found this recently counts a little before it is played.
 pub const NEW_GAME_SECS: u64 = 14 * 24 * 60 * 60;
 /// The weight a new, unplayed game gets.
 const NEW_GAME_WEIGHT: f64 = 0.5;
@@ -42,7 +42,7 @@ pub struct Play {
     pub game: String,
     pub playtime_min: u64,
     pub last_played: u64,
-    /// When Loadout first saw the game on this PC, 0 when unknown.
+    /// When Nyx Agent first saw the game on this PC, 0 when unknown.
     pub added: u64,
 }
 

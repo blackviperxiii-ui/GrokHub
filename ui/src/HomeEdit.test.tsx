@@ -26,7 +26,7 @@ const CATALOG: HomeCatalog = {
   modules: [
     mod("objectives", "Objectives", ["large", "medium"]),
     mod("clips", "Clips", ["large"]),
-    mod("pc_loadout", "PC Loadout", ["large", "medium"]),
+    mod("pc_loadout", "PC Rig", ["large", "medium"]),
     mod("squad", "Squad", ["medium"]),
     mod("pulse", "Pulse", ["medium"]),
     mod("up_next", "Up Next", ["small"]),
@@ -82,7 +82,7 @@ describe("Edit Home", () => {
     render(<HomeEdit onDone={vi.fn()} />);
     const big = await screen.findByRole("combobox", { name: "Big tile" });
     const names = [...big.querySelectorAll("option")].map((o) => o.textContent);
-    expect(names).toEqual(["Objectives", "Clips", "PC Loadout"]);
+    expect(names).toEqual(["Objectives", "Clips", "PC Rig"]);
     const small = screen.getByRole("combobox", { name: "Small tile 2" });
     expect(small.querySelector("option")?.textContent).toBe("Nothing here");
   });

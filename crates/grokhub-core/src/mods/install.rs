@@ -5,9 +5,9 @@
 //! manifest.json` lists each file to write with the hash it will have, and
 //! each file it replaces is copied to `backups/` before anything is written.
 //! Writes go to a temp file and are renamed into place. Uninstall deletes
-//! only files whose hash is still what Loadout wrote (anything changed since
+//! only files whose hash is still what Nyx Agent wrote (anything changed since
 //! is kept and listed), restores the backups, and removes only folders
-//! Loadout made, only when empty. A crash mid-way is rolled back by
+//! Nyx Agent made, only when empty. A crash mid-way is rolled back by
 //! [`recover`]. Nothing here runs a file from a mod.
 
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ pub enum Layout {
     Files(&'static str),
     /// A Thunderstore package for a BepInEx game.
     BepInEx,
-    /// Steam installs these (Workshop). Loadout only reads what Steam put there.
+    /// Steam installs these (Workshop). Nyx Agent only reads what Steam put there.
     Steam,
     /// Not in this version; the line says what to use instead.
     Manager(&'static str),
@@ -325,7 +325,7 @@ pub enum State {
     Removing,
 }
 
-/// One file Loadout wrote.
+/// One file Nyx Agent wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Written {
     pub to: String,
@@ -347,7 +347,7 @@ pub struct Manifest {
     pub state: State,
     pub root: PathBuf,
     pub files: Vec<Written>,
-    /// Folders Loadout created, shallowest first.
+    /// Folders Nyx Agent created, shallowest first.
     pub dirs: Vec<String>,
     #[serde(default)]
     pub build: Option<String>,
@@ -410,7 +410,7 @@ fn load(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()
 }
 
-/// Every mod Loadout installed for one game, or for all games with `None`.
+/// Every mod Nyx Agent installed for one game, or for all games with `None`.
 pub fn installed(config: &Path, game: Option<&str>) -> Vec<Manifest> {
     let mut out = Vec::new();
     let games: Vec<PathBuf> = match game {
@@ -454,7 +454,7 @@ pub struct ModInfo {
 }
 
 /// Plan an install: where each staged file goes, what it replaces, what
-/// folders it makes. Refuses a file another Loadout mod wrote, and a path
+/// folders it makes. Refuses a file another Nyx Agent mod wrote, and a path
 /// that runs through a link.
 pub fn plan(
     config: &Path,
@@ -487,7 +487,7 @@ pub fn plan(
             .find(|m| m.files.iter().any(|w| w.to.eq_ignore_ascii_case(&to_str)))
         {
             return Err(format!(
-                "{} already put {to_str} there. Uninstall it first; Loadout doesn't order mods yet.",
+                "{} already put {to_str} there. Uninstall it first; Nyx Agent doesn't order mods yet.",
                 other.name
             ));
         }
@@ -499,7 +499,7 @@ pub fn plan(
         }
         if through_link(root, &rel) {
             return Err(format!(
-                "{to_str} goes through a link, so Loadout won't write it."
+                "{to_str} goes through a link, so Nyx Agent won't write it."
             ));
         }
         let dest = root.join(&rel);
@@ -667,7 +667,7 @@ impl<'a> Installer<'a> {
         build_now: Option<&str>,
     ) -> Result<(Removal, Option<String>), String> {
         let m = load(&mod_dir(self.config, game, mod_key))
-            .ok_or("That mod isn't installed by Loadout.")?;
+            .ok_or("That mod isn't installed by Nyx Agent.")?;
         let removal = removal(&m);
         let warn = match (&m.build, build_now) {
             (Some(then), Some(now)) if then != now && !removal.restores.is_empty() => Some(
@@ -684,7 +684,7 @@ impl<'a> Installer<'a> {
     pub fn uninstall(&self, game: &str, mod_key: &str) -> Result<Removal, String> {
         self.check_running()?;
         let dir = mod_dir(self.config, game, mod_key);
-        let mut m = load(&dir).ok_or("That mod isn't installed by Loadout.")?;
+        let mut m = load(&dir).ok_or("That mod isn't installed by Nyx Agent.")?;
         m.state = State::Removing;
         save(&dir, &m)?;
         undo(&dir, &m)
@@ -778,17 +778,17 @@ pub fn recover(config: &Path) -> Vec<String> {
                     };
                     match undo(&dir, &m) {
                         Ok(_) => {
-                            lines.push(format!("Loadout {what} {} that was cut short.", m.name))
+                            lines.push(format!("Nyx Agent {what} {} that was cut short.", m.name))
                         }
                         Err(err) => lines.push(format!("Couldn't tidy up {}: {err}", m.name)),
                     }
                 }
                 Some(_) => {}
                 // A manifest that is there but won't read (damaged, or from a
-                // newer Loadout) may sit beside the only copies of game files
+                // newer Nyx Agent) may sit beside the only copies of game files
                 // the mod replaced, in `backups/`, so it stays.
                 None if dir.join("manifest.json").exists() => lines.push(format!(
-                    "Couldn't read the install record in {}, so Loadout left it as it is.",
+                    "Couldn't read the install record in {}, so Nyx Agent left it as it is.",
                     dir.display()
                 )),
                 None => {

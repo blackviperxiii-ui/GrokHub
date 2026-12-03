@@ -120,7 +120,7 @@ describe("Behavior", () => {
     expect(await screen.findByLabelText("Sentence autocomplete")).toBeChecked();
 
     api.saveBehavior.mockResolvedValueOnce(page({ autocomplete: true }, false));
-    await userEvent.click(screen.getByLabelText(/keeps Loadout in the tray/));
+    await userEvent.click(screen.getByLabelText(/keeps Nyx Agent in the tray/));
     expect(api.saveBehavior).toHaveBeenLastCalledWith(false, { ...OFF, autocomplete: true });
     expect(onCloseToTray).toHaveBeenCalledWith(false);
     expect(screen.queryByLabelText("Daily token budget")).toBeNull();

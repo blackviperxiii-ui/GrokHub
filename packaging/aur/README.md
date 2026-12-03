@@ -1,6 +1,6 @@
 # GrokHub — Arch Linux packaging
 
-Loadout is built with Tauri. The desktop app and the LAN hub, built from source. No Electron.
+Nyx Agent is built with Tauri. The desktop app and the LAN hub, built from source. No Electron.
 
 ## From a clone
 

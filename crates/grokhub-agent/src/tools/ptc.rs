@@ -1,6 +1,6 @@
 //! Programmatic Tool Calling (PTC) sandboxed script runner (`run_tool_script`).
 //!
-//! Runs a short deterministic Python 3 script inside Loadout's default-on OS
+//! Runs a short deterministic Python 3 script inside Nyx Agent's default-on OS
 //! sandbox (`crate::sandbox`) with a stdio JSON-RPC bridge limited strictly to
 //! allowlisted read-only workspace tools. Mutating or privileged actions are
 //! never reachable from PTC and must still go through the normal harness

@@ -618,7 +618,7 @@ mod tests {
         assert!(out.failed);
         assert_eq!(
             out.text,
-            "weather.example.com is a new host for Loadout. Grant it in Settings, Privacy before a connection can reach it. Nothing was added."
+            "weather.example.com is a new host for Nyx Agent. Grant it in Settings, Privacy before a connection can reach it. Nothing was added."
         );
         let out = ctx_run(
             &root,
@@ -809,7 +809,7 @@ mod tests {
         );
         assert_eq!(
             refused.text,
-            "grokhub-desktop is Loadout's own desktop server"
+            "grokhub-desktop is Nyx Agent's own desktop server"
         );
     }
 
@@ -860,7 +860,7 @@ mod tests {
         );
         assert_eq!(
             crate::mcp::disconnect("linear").unwrap_err(),
-            "linear isn't one of Loadout's connections"
+            "linear isn't one of Nyx Agent's connections"
         );
         crate::harness::undo_connection(&root, &mcp, "linear", UndoAsk::from_click()).unwrap();
         let names: Vec<String> = crate::mcp::load_servers().into_keys().collect();

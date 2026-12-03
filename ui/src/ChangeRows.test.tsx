@@ -14,12 +14,12 @@ vi.mock("./changeRowsApi", () => api);
 
 import { ChangeRows } from "./ChangeRows";
 
-const HEAD = "What Loadout changed on its own";
+const HEAD = "What Nyx Agent changed on its own";
 
 function view(over: Partial<ChangeRowsView> = {}): ChangeRowsView {
   return {
     heading: HEAD,
-    empty: "Nothing to undo. When Loadout changes a skill, connection or automation on its own, it shows here with Undo and Keep.",
+    empty: "Nothing to undo. When Nyx Agent changes a skill, connection or automation on its own, it shows here with Undo and Keep.",
     groups: [
       { kind: "skill", title: "Skills", rows: [{ id: "weekly-report", label: "weekly-report · added 2m ago", act: "undo", keep: true }] },
       { kind: "connection", title: "Connections", rows: [{ id: "notes", label: "notes · removed 1d ago", act: "restore", keep: false }] },

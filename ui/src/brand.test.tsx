@@ -30,7 +30,7 @@ function hardcoded(src: string, name: string): string[] {
 
 describe("brand", () => {
   it("reads the name, tagline and companion from brand/brand.json", () => {
-    expect(PRODUCT_NAME).toBe("Loadout");
+    expect(PRODUCT_NAME).toBe("Nyx Agent");
     expect(TAGLINE).toBe("Gear up. Level up.");
     expect(COMPANION_NAME).toBe("Nyx");
     expect(SUPPORT_LABEL).toBe("Support the developer");
@@ -57,7 +57,7 @@ describe("brand", () => {
   it("shows the logo mark and the name on the pairing screen", () => {
     render(<Pair onPaired={() => {}} />);
     const heading = screen.getByRole("heading", { level: 1 });
-    expect(heading).toHaveTextContent("Loadout");
+    expect(heading).toHaveTextContent("Nyx Agent");
     expect(heading.querySelector("img")?.getAttribute("src")).toBe(LOGO_MARK_URL);
   });
 });

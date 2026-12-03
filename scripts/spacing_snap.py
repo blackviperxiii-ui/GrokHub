@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Snap spacing literals onto Loadout's one spacing scale.
+"""Snap spacing literals onto Nyx Agent's one spacing scale.
 
 Scale (px): 0, 1 (hairline), 2, 4, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96.
 Off-scale values go to the nearest step; ties round up (6 -> 8, 10 -> 12).

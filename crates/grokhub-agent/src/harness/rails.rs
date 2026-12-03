@@ -9,11 +9,11 @@
 //! bypasses the repo's protection; GitHub writes leave main, protection and
 //! rulesets alone. A command the reader can't fully read is refused.
 //!
-//! Send: a send Loadout puts on the wire itself (a connector's send tool or
+//! Send: a send Nyx Agent puts on the wire itself (a connector's send tool or
 //! a shell mail command) runs, waits out the Undo hold, and counts toward a
 //! rate limit. A recipient or other value found only in outside text is
 //! refused. Any other send (a click, keystroke or typing in an app, or a
-//! tool Loadout can't hold) can't be held, counted or checked for its
+//! tool Nyx Agent can't hold) can't be held, counted or checked for its
 //! recipient, so it is refused and the model uses a connector's send tool. A send whose words hold a key, token or
 //! password is refused: secrets never leave.
 //!
@@ -187,7 +187,7 @@ fn leaf(word: &str) -> &str {
 }
 
 /// `None` for a send by click or keystroke: no rail reads it yet.
-const UNHELD_SEND: &str = "this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
+const UNHELD_SEND: &str = "this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
 
 fn send(subject: Subject<'_>) -> Result<(), String> {
     match subject {
@@ -575,7 +575,7 @@ fn amount_of(value: &serde_json::Value) -> Result<Option<f64>, String> {
 const SECRET_LEAVES: &str =
     "it holds a key, token or password, and secrets never leave this computer";
 
-const PASSWORDS: &str = "Loadout never sets or types this computer's account passwords";
+const PASSWORDS: &str = "Nyx Agent never sets or types this computer's account passwords";
 
 /// Programs that talk to another computer.
 const NET_HEADS: &[&str] = &[

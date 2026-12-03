@@ -1,7 +1,7 @@
 // Gray-outline sweep for the shots harness (LO-UI-5).
 //
 // Lists every rendered element whose border is a neutral gray or white
-// (not red-family, not transparent). The Loadout palette draws container
+// (not red-family, not transparent). The Nyx Agent palette draws container
 // outlines in red / red-dim; amber marks the one CTA, objectives and warnings.
 // A neutral outline is a leftover from the old gray hairlines.
 

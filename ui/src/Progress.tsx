@@ -1,5 +1,5 @@
 // Reusable progress meters and steppers for Fleet, Workboard, and onboarding.
-// Visual reference: Quix Studio free Progress & Steppers (restyled for Loadout).
+// Visual reference: Quix Studio free Progress & Steppers (restyled for Nyx Agent).
 import type { CSSProperties, ReactNode } from "react";
 import { CountText } from "./features/count/CountText";
 
@@ -58,7 +58,7 @@ export function statusFromWork(state: string): StatusStageId {
   }
 }
 
-/** Circular usage ring (Quix-style ring percent, Loadout palette). */
+/** Circular usage ring (Quix-style ring percent, Nyx Agent palette). */
 export function UsageRing({
   frac,
   label,

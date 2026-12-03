@@ -39,7 +39,7 @@ describe("Halt", () => {
     const onDismiss = vi.fn();
     render(<HaltNote text={HALT_DONE} onDismiss={onDismiss} />);
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Halted. Desktop steps stay off until you restart Loadout.",
+      "Halted. Desktop steps stay off until you restart Nyx Agent.",
     );
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(onDismiss).toHaveBeenCalledTimes(1);

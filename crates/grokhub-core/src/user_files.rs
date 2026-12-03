@@ -1,6 +1,6 @@
 //! Where the user's own files go: chat exports, diagnostics, recordings,
-//! images and reports. They live in one visible folder, `<Documents>/Loadout`
-//! by default, with a plain-named folder for each kind. The app's internal
+//! images and reports. They live in one visible folder, `<Documents>/Nyx Agent`
+//! by default (an existing `<Documents>/Loadout` from before the rename is kept), with a plain-named folder for each kind. The app's internal
 //! data stays in the hidden config folder.
 //!
 //! The chosen folder is remembered in `<config>/folders.json` the first time
@@ -78,12 +78,40 @@ fn write_folders(config: &Path, f: &FoldersFile) -> std::io::Result<()> {
 /// Where your files go when nothing was chosen yet: `<Documents>/<product>`,
 /// else `<home>/<product>`, else a `files` folder in the config folder.
 pub fn default_files_root(config: &Path) -> PathBuf {
-    default_files_root_in(
+    let picked = default_files_root_in(
         crate::documents_dir().filter(|d| d.is_dir()),
         crate::user_home(),
         config,
         crate::brand::product_name(),
+    );
+    keep_older_folder(
+        picked,
+        config,
+        crate::brand::LEGACY_PRODUCT_NAMES,
+        |p| p.is_dir(),
     )
+}
+
+/// The product was renamed (Loadout, then Nyx Agent). When the folder named
+/// after today's name isn't there yet but one named after an older name is,
+/// keep using the older one, so nobody's files are left behind.
+fn keep_older_folder(
+    picked: PathBuf,
+    config: &Path,
+    older: &[&str],
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if exists(&picked) || picked == config.join("files") {
+        return picked;
+    }
+    let Some(parent) = picked.parent() else {
+        return picked;
+    };
+    older
+        .iter()
+        .map(|name| parent.join(name))
+        .find(|old| exists(old))
+        .unwrap_or(picked)
 }
 
 fn default_files_root_in(
@@ -571,21 +599,49 @@ mod tests {
                 Some("/home/user/Documents".into()),
                 Some("/home/user".into()),
                 &cfg,
-                "Loadout"
+                "Nyx Agent"
             ),
-            PathBuf::from("/home/user/Documents/Loadout")
+            PathBuf::from("/home/user/Documents/Nyx Agent")
         );
         assert_eq!(
-            default_files_root_in(None, Some("/home/user".into()), &cfg, "Loadout"),
-            PathBuf::from("/home/user/Loadout")
+            default_files_root_in(None, Some("/home/user".into()), &cfg, "Nyx Agent"),
+            PathBuf::from("/home/user/Nyx Agent")
         );
         assert_eq!(
-            default_files_root_in(None, None, &cfg, "Loadout"),
+            default_files_root_in(None, None, &cfg, "Nyx Agent"),
             PathBuf::from("/cfg/files")
         );
         assert_eq!(
             default_files_root_in(None, Some("/h".into()), &cfg, "My: App?"),
             PathBuf::from("/h/My App")
+        );
+    }
+
+    #[test]
+    fn an_older_loadout_folder_is_kept_until_the_new_one_exists() {
+        let cfg = PathBuf::from("/cfg");
+        let picked = PathBuf::from("/home/user/Documents/Nyx Agent");
+        let older = ["Loadout", "GrokHub"];
+        let only_loadout = |p: &Path| p == Path::new("/home/user/Documents/Loadout");
+        assert_eq!(
+            keep_older_folder(picked.clone(), &cfg, &older, only_loadout),
+            PathBuf::from("/home/user/Documents/Loadout")
+        );
+        let both = |p: &Path| {
+            p == Path::new("/home/user/Documents/Loadout")
+                || p == Path::new("/home/user/Documents/Nyx Agent")
+        };
+        assert_eq!(
+            keep_older_folder(picked.clone(), &cfg, &older, both),
+            PathBuf::from("/home/user/Documents/Nyx Agent")
+        );
+        assert_eq!(
+            keep_older_folder(picked.clone(), &cfg, &older, |_: &Path| false),
+            PathBuf::from("/home/user/Documents/Nyx Agent")
+        );
+        assert_eq!(
+            keep_older_folder(PathBuf::from("/cfg/files"), &cfg, &older, |_: &Path| true),
+            PathBuf::from("/cfg/files")
         );
     }
 

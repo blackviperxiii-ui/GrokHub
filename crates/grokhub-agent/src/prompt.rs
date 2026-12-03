@@ -1298,7 +1298,7 @@ mod tests {
         assert!(text.contains("intelligent adult"));
         assert!(text.contains("real goal"));
         assert!(
-            text.starts_with("You are Grok inside Loadout. Help with the user's real goal."),
+            text.starts_with("You are Grok inside Nyx Agent. Help with the user's real goal."),
             "the prompt names the brand, not a placeholder"
         );
         assert!(

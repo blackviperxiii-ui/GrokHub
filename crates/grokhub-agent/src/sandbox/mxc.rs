@@ -248,7 +248,7 @@ mod win {
                 let backend = v1::available_backends()
                     .into_iter()
                     .find(|b| b.backend == "processcontainer")?;
-                // The proxy mode Loadout's own (unpackaged) proxy needs.
+                // The proxy mode Nyx Agent's own (unpackaged) proxy needs.
                 backend
                     .capabilities
                     .contains(&BackendCapability::IdentitylessLoopbackProxy)

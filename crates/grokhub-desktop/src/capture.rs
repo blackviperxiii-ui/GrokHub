@@ -566,12 +566,12 @@ mod tests {
         ]);
         let first = chain.capture("all", &[]).unwrap_err();
         let want = "Can't capture the screen: KDE refused the screenshot (KWin ScreenShot2: NoAuthorized), and Spectacle and the \
-                    Screenshot portal did not work either. Loadout will not ask KWin again this session. \
+                    Screenshot portal did not work either. Nyx Agent will not ask KWin again this session. \
                     To fix it, create /nonexistent-loadout-test/share/applications/grokhub-shell.desktop \
-                    with these lines: [Desktop Entry], Type=Application, Name=Loadout, NoDisplay=true, \
+                    with these lines: [Desktop Entry], Type=Application, Name=Nyx Agent, NoDisplay=true, \
                     Exec=/nonexistent-loadout-test/bin/grokhub-shell, \
                     X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2, run kbuildsycoca6, then \
-                    restart Loadout. Do not take another screenshot until then.";
+                    restart Nyx Agent. Do not take another screenshot until then.";
         assert_eq!(first, want);
         let seen = log.lock().unwrap_or_else(|err| err.into_inner()).clone();
         assert_eq!(
@@ -729,10 +729,10 @@ mod tests {
                 true
             ),
             "Can't capture the screen: KDE refused the screenshot (KWin ScreenShot2: NoAuthorized), and Spectacle and the \
-             Screenshot portal did not work either. Loadout will not ask KWin again this session. \
+             Screenshot portal did not work either. Nyx Agent will not ask KWin again this session. \
              To fix it, make /usr/share/applications/grokhub-shell.desktop contain the line \
              X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2 and an absolute \
-             Exec=/usr/bin/grokhub-shell, run kbuildsycoca6, then restart Loadout. Do not take \
+             Exec=/usr/bin/grokhub-shell, run kbuildsycoca6, then restart Nyx Agent. Do not take \
              another screenshot until then."
         );
     }

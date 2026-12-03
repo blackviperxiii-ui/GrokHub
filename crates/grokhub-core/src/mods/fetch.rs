@@ -12,7 +12,7 @@ pub const LIST_CAP: u64 = 96 * 1024 * 1024;
 pub const BODY_CAP: u64 = 8 * 1024 * 1024;
 /// Largest mod thumbnail read into memory for the UI.
 pub const IMAGE_CAP: u64 = 2 * 1024 * 1024;
-/// Largest mod file Loadout downloads (the unpack limit is the same).
+/// Largest mod file Nyx Agent downloads (the unpack limit is the same).
 pub const DOWNLOAD_CAP: u64 = 2 << 30;
 /// Redirects followed at most.
 pub const HOPS: usize = 3;
@@ -101,7 +101,7 @@ pub fn follow(
             .filter(|next| allowed(req, next))
             .ok_or_else(|| {
                 SourceError::Net(format!(
-                    "{} sent Loadout somewhere else, so it stopped",
+                    "{} sent Nyx Agent somewhere else, so it stopped",
                     req.source.label()
                 ))
             })?;

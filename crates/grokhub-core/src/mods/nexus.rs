@@ -2,9 +2,9 @@
 //! GraphQL API (`api.nexusmods.com/v2/graphql`), and the v1 REST trending list
 //! when the user saved a personal key. Every request names the app
 //! (`Application-Name` / `Application-Version`), and the `x-rl-*` limits are
-//! honored: at zero, Loadout stops asking until the window resets.
+//! honored: at zero, Nyx Agent stops asking until the window resets.
 //!
-//! Loadout never scrapes Nexus pages (the site's terms forbid it): only the
+//! Nyx Agent never scrapes Nexus pages (the site's terms forbid it): only the
 //! documented APIs.
 
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ fn game(game: GameKey) -> Result<(&'static str, u32), SourceError> {
 
 fn named(req: Request, key: Option<&str>) -> Request {
     let req = req
-        .header("application-name", "Loadout")
+        .header("application-name", "Nyx Agent")
         .header("application-version", env!("CARGO_PKG_VERSION"));
     match key {
         Some(k) => req.header("apikey", k),
@@ -346,7 +346,7 @@ mod tests {
         assert!(r.carries_text);
         assert!(r
             .headers
-            .contains(&("application-name".into(), "Loadout".into())));
+            .contains(&("application-name".into(), "Nyx Agent".into())));
         assert!(!r.headers.iter().any(|(n, _)| n == "apikey"));
         let t = search_request(SKY, &Query::browse(Browse::Trending), Some("k")).unwrap();
         assert_eq!(

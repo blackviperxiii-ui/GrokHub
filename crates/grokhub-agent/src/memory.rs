@@ -2134,7 +2134,7 @@ fn write_capped(path: &Path, body: &str) -> Result<(), String> {
 }
 
 const NOT_UTF8: &str =
-    "MEMORY.md has text that isn't UTF-8, so Loadout left it as it is. Save it as UTF-8 and try again.";
+    "MEMORY.md has text that isn't UTF-8, so Nyx Agent left it as it is. Save it as UTF-8 and try again.";
 
 /// Up to FILE_CAP bytes, less a character the cap cut in half.
 fn read_capped_bytes(path: &Path) -> Vec<u8> {

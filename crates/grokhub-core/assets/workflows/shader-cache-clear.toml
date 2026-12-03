@@ -1,4 +1,4 @@
-# Loadout workflow: clear a game's shader cache and check the frame rate after.
+# Nyx Agent workflow: clear a game's shader cache and check the frame rate after.
 #
 # A step is Done only when its check passes; the result is kept as proof.
 # Clearing the cache deletes files, so it asks you first every time. A gate

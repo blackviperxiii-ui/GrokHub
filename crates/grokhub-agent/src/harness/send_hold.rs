@@ -1,4 +1,4 @@
-//! Undo-send hold. After the Send card is approved, a send Loadout puts on
+//! Undo-send hold. After the Send card is approved, a send Nyx Agent puts on
 //! the wire itself waits [`WINDOW`] before it leaves, with one Undo on the
 //! chat's bar. Only the person's click can undo it ([`UndoAsk`]); no model
 //! tool, review pass or automation can cancel or release a hold. A record on

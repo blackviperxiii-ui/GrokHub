@@ -43,7 +43,7 @@ pub struct SkillInstallPreview {
     pub skills: Vec<String>,
 }
 
-/// True when `url` is a Loadout skill-install deep link.
+/// True when `url` is a Nyx Agent skill-install deep link.
 pub fn is_skill_install_url(url: &str) -> bool {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();

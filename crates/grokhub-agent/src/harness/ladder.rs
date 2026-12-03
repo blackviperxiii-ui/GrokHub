@@ -286,7 +286,7 @@ mod tests {
             .prompt
             .as_deref()
             .unwrap()
-            .starts_with("Loadout's check: `click` changed nothing on screen"));
+            .starts_with("Nyx Agent's check: `click` changed nothing on screen"));
         let b = ladder.next(&finding, &spans);
         assert_eq!(b.rung, Rung::Backtrack);
         assert!(b

@@ -355,7 +355,7 @@ pub fn plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args([AUTOSTART_ARG])
-                .app_name(grokhub_core::brand::product_name())
+                .app_name(grokhub_core::brand::AUTOSTART_NAME)
                 .build(),
         )
 }

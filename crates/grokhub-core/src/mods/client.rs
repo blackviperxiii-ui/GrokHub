@@ -71,7 +71,7 @@ impl ModClient {
             allowlist::Check::Blocked(why) => Err(SourceError::Unsupported(why)),
             allowlist::Check::Allowed(_) => ids::key(game_id, source).ok_or_else(|| {
                 SourceError::Unsupported(format!(
-                    "{} isn't a source Loadout uses for this game.",
+                    "{} isn't a source Nyx Agent uses for this game.",
                     source.label()
                 ))
             }),
@@ -242,7 +242,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.line(),
-            "Loadout doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned."
+            "Nyx Agent doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned."
         );
         assert!(c
             .search("unknown", Source::Nexus, &Query::browse(Browse::Popular), 0)
@@ -257,7 +257,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.line(),
-            "Modrinth isn't a source Loadout uses for this game."
+            "Modrinth isn't a source Nyx Agent uses for this game."
         );
         assert!(sent.lock().unwrap().is_empty());
     }

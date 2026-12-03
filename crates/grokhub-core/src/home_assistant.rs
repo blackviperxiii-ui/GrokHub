@@ -44,7 +44,7 @@ impl HomeAssistantSettings {
     }
 }
 
-/// Service domains that must never be called through Loadout.
+/// Service domains that must never be called through Nyx Agent.
 pub const BLOCKED_DOMAINS: &[&str] = &[
     "shell_command",
     "command_line",

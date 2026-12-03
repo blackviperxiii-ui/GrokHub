@@ -12,7 +12,7 @@ the upstream repo are Viper Stack / vstack.
 License: MIT. The upstream copyright and permission notice ships unchanged in
 [LICENSE-upstream](LICENSE-upstream) in this folder and must stay with these files.
 
-Skills shipped here (read-only built-ins inside Loadout / GrokHub):
+Skills shipped here (read-only built-ins inside Nyx Agent / GrokHub):
 
 - architect
 - arena

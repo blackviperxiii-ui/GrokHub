@@ -3,7 +3,7 @@
 //! listens for two events only: `Microsoft-Windows-DxgKrnl` Present (every
 //! present through the Windows display kernel, any graphics API) and
 //! `Microsoft-Windows-DXGI` Present start. Each event says which process
-//! presented; Loadout counts them per process and reports the busiest one
+//! presented; Nyx Agent counts them per process and reports the busiest one
 //! that isn't itself or the desktop compositor.
 //!
 //! Nothing here opens, reads or touches another process: the kernel writes
@@ -40,7 +40,7 @@ const DXGI_PRESENT: u16 = 0x002a;
 const DXGI_KEYWORDS: u64 = 0x2;
 const TRACE_LEVEL_INFORMATIONAL: u8 = 4;
 
-const SESSION: &str = "Loadout Frame Rate";
+const SESSION: &str = "Nyx Agent Frame Rate";
 
 /// Presents per process since the last read, written by the trace callback.
 /// One session at a time, so one table.

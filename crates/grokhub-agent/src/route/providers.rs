@@ -425,7 +425,7 @@ pub fn key_page(base_url: &str) -> Option<&'static str> {
 }
 
 /// The name the new key gets on OpenRouter's keys page.
-const OPENROUTER_KEY_LABEL: &str = "Loadout";
+const OPENROUTER_KEY_LABEL: &str = "Nyx Agent";
 
 /// OpenRouter's browser sign-in page (its OAuth PKCE flow) with our loopback.
 /// OpenRouter hands `state` back unchanged on the callback.
