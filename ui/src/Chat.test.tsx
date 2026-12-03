@@ -37,10 +37,8 @@ const api = vi.hoisted(() => ({
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     }),
   ),
   composerGhostSuggest: vi.fn<(draft: string) => Promise<string>>(() => Promise.resolve("")),
@@ -317,10 +315,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.composerGhostSuggest.mockReset().mockResolvedValue("");
     api.handler = null;
@@ -336,10 +332,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.composerGhostSuggest.mockResolvedValue(" world");
     render(<Chat onOpenSettings={() => {}} />);
@@ -375,10 +369,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.sendChat.mockReset();
     finish = holdTurn();

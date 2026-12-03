@@ -260,8 +260,6 @@ pub struct Behavior {
     /// Quiet hours for automations, as `HH:MM`. Both empty is none.
     pub quiet_start: String,
     pub quiet_end: String,
-    /// Tokens a day, one of [`grokhub_core::TOKEN_BUDGETS`]. 0 is off.
-    pub daily_token_budget: u64,
     /// Which way the composer's suggestions lean when two are close.
     #[serde(default)]
     pub lane: Lane,
@@ -299,7 +297,6 @@ impl Default for Behavior {
             suggestions: true,
             quiet_start: String::new(),
             quiet_end: String::new(),
-            daily_token_budget: 0,
             lane: Lane::Coding,
         }
     }
@@ -307,13 +304,11 @@ impl Default for Behavior {
 
 impl Behavior {
     /// The same choices with quiet hours written as `HH:MM`, or why not.
-    /// Legacy daily token budget caps are always cleared so no internal limit blocks work.
     pub fn checked(self) -> Result<Self, String> {
         let (quiet_start, quiet_end) = quiet_hours(&self.quiet_start, &self.quiet_end)?;
         Ok(Self {
             quiet_start,
             quiet_end,
-            daily_token_budget: 0,
             ..self
         })
     }
@@ -360,7 +355,6 @@ fn lenient_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<Behavior, D::Erro
             .unwrap_or(true),
         quiet_start,
         quiet_end,
-        daily_token_budget: 0,
         lane: Lane::read(text("lane")),
     })
 }
@@ -446,35 +440,18 @@ pub fn dial_heat(heat: Heat) -> Heat {
     }
 }
 
-/// One row of the daily token budget list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BudgetChoice {
-    pub value: u64,
-    /// "Off" or "1.0M tokens a day".
-    pub label: String,
-}
-
 /// Settings → Behavior as the page shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BehaviorView {
     pub close_to_tray: bool,
     pub behavior: Behavior,
-    pub budgets: Vec<BudgetChoice>,
 }
 
 pub fn behavior_view(settings: &ShellSettings) -> BehaviorView {
     BehaviorView {
         close_to_tray: settings.close_to_tray,
         behavior: settings.behavior.clone(),
-        budgets: grokhub_core::TOKEN_BUDGETS
-            .iter()
-            .map(|&value| BudgetChoice {
-                value,
-                label: grokhub_core::token_budget_label(value),
-            })
-            .collect(),
     }
 }
 
@@ -631,7 +608,6 @@ mod tests {
                 suggestions: false,
                 quiet_start: "22:00".into(),
                 quiet_end: "07:00".into(),
-                daily_token_budget: 0,
                 lane: Lane::Life,
             },
             summon_hotkey: true,
@@ -883,7 +859,6 @@ mod tests {
                 suggestions: true,
                 quiet_start: String::new(),
                 quiet_end: String::new(),
-                daily_token_budget: 0,
                 lane: Lane::Coding,
             }
         );
@@ -903,7 +878,6 @@ mod tests {
                 suggestions: false,
                 quiet_start: "23:00".into(),
                 quiet_end: "06:30".into(),
-                daily_token_budget: 0,
                 lane: Lane::Life,
             }
         );
@@ -932,12 +906,30 @@ mod tests {
         let picked = Behavior {
             quiet_start: "9:00".into(),
             quiet_end: "17:00".into(),
-            daily_token_budget: 500_000,
             ..Behavior::default()
         };
         let checked = picked.checked().unwrap();
         assert_eq!(checked.quiet_start, "09:00");
-        assert_eq!(checked.daily_token_budget, 0);
+    }
+
+    #[test]
+    fn an_old_shell_json_with_a_token_cap_loads_cleanly() {
+        let dir = temp_dir("old-budget");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{"closeToTray":false,"behavior":{"autocomplete":true,"quietStart":"22:00","quietEnd":"07:00","dailyTokenBudget":500000,"pauseOverBudget":true}}"#,
+        )
+        .expect("write");
+        let loaded = load(&dir);
+        assert!(!loaded.close_to_tray);
+        assert!(loaded.behavior.autocomplete);
+        assert_eq!(loaded.behavior.quiet_start, "22:00");
+        assert_eq!(loaded.behavior.quiet_end, "07:00");
+        let view = serde_json::to_value(behavior_view(&loaded)).expect("view");
+        assert!(view["behavior"].get("dailyTokenBudget").is_none());
+        assert!(view.get("budgets").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

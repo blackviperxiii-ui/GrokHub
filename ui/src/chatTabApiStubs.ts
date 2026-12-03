@@ -36,10 +36,8 @@ export function chatTabApiStubs() {
           suggestions: true,
           quietStart: "",
           quietEnd: "",
-          dailyTokenBudget: 0,
           lane: "coding",
         },
-        budgets: [] as { value: number; label: string }[],
       }),
     composerGhostSuggest: () => Promise.resolve(""),
     // The top bar's pills read these; a suite that cares mocks its own.
