@@ -176,6 +176,7 @@ pub mod objectives;
 pub mod offline;
 pub mod ollama_show;
 pub mod onboard_identity;
+pub mod open_guard;
 pub mod openclaw;
 pub mod organs;
 pub mod osrs_hiscores;

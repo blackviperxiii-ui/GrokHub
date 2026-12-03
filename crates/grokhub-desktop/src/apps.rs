@@ -690,6 +690,14 @@ mod win {
     }
 
     pub(crate) fn open_app(id: &str) -> Result<(), String> {
+        // ShellExecute looks in the current folder first: an id that names a
+        // plain file there would open the file (or the "Select an app"
+        // chooser for one with no extension), never an app.
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(why) = grokhub_core::open_guard::app_name_refusal(id, &cwd) {
+                return Err(why);
+            }
+        }
         let verb = wide("open");
         let file = wide(id);
         let code = unsafe {
