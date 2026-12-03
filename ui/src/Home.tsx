@@ -34,6 +34,9 @@ import type { View } from "./Palette";
 import type { Section } from "./sections";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 
+export const SETUP_COPIED = "Setup steps copied. Paste them in a terminal.";
+export const SETUP_NOT_COPIED = "Couldn't copy the setup steps. Try again.";
+
 const PRESETS: Record<string, string> = {
   mission_control: "Mission Control",
   streamer: "Streamer/Social",
@@ -79,8 +82,15 @@ const FIT: Record<SlotSize, { rows: number; buttons: number }> = {
 };
 
 /** Runs a tile action through Home's routes. On a paired browser nothing
- * starts on the computer (Play), and links open in the browser itself. */
-export function runAction(a: TileAction, go: HomeRoutes, remote: boolean, reload: () => void) {
+ * starts on the computer (Play), and links open in the browser itself.
+ * `say` shows a one-line result, such as what Set up did. */
+export function runAction(
+  a: TileAction,
+  go: HomeRoutes,
+  remote: boolean,
+  reload: () => void,
+  say: (text: string) => void = () => {},
+) {
   switch (a.kind) {
     case "ask":
       return go.onAsk(a.ask);
@@ -128,7 +138,18 @@ export function runAction(a: TileAction, go: HomeRoutes, remote: boolean, reload
       return;
     case "setup":
       // The OS prompt shows on the computer, so a paired browser can't run it.
-      if (!remote) void homeSetup(a.module, a.undo).then(reload, reload);
+      if (!remote) {
+        void homeSetup(a.module, a.undo).then(
+          (done) => {
+            say(done);
+            reload();
+          },
+          (err) => {
+            say(String(err));
+            reload();
+          },
+        );
+      }
       return;
     case "details":
       // The sheet reads this computer's hardware, so a paired browser stays put.
@@ -138,7 +159,10 @@ export function runAction(a: TileAction, go: HomeRoutes, remote: boolean, reload
       if (!remote) {
         void homeSetupSteps(a.module)
           .then((steps) => navigator.clipboard.writeText(steps))
-          .catch(() => {});
+          .then(
+            () => say(SETUP_COPIED),
+            () => say(SETUP_NOT_COPIED),
+          );
       }
       return;
     case "reroll":
@@ -147,7 +171,6 @@ export function runAction(a: TileAction, go: HomeRoutes, remote: boolean, reload
   }
 }
 
-/** Any module in the shared tile model, cut to what its size holds. */
 /** Home asks again no faster than this, whatever its fastest tile. */
 export const MIN_POLL_SECS = 10;
 
@@ -171,12 +194,14 @@ export function staleLabel(updatedMs: number | null, refreshSecs: number | null 
   return h < 24 ? `Updated ${h} h ago` : `Updated ${Math.floor(h / 24)} d ago`;
 }
 
+/** Any module in the shared tile model, cut to what its size holds. */
 function ViewBody({
   view,
   size,
   go,
   remote,
   reload,
+  say,
   stale,
 }: {
   view: TileView;
@@ -184,10 +209,11 @@ function ViewBody({
   go: HomeRoutes;
   remote: boolean;
   reload: () => void;
+  say: (text: string) => void;
   stale: string | null;
 }) {
   const fit = FIT[size];
-  const run = (a: TileAction) => runAction(a, go, remote, reload);
+  const run = (a: TileAction) => runAction(a, go, remote, reload, say);
   const rows = view.rows.slice(0, fit.rows);
   // A paired browser can't open this computer's Details sheet, so it gets
   // neither the button nor that tap; a Small tile falls back to its button.
@@ -200,7 +226,14 @@ function ViewBody({
       <span className="home-muted">{view.text.caption}</span>
       {size !== "small" && view.text.detail && <span>{view.text.detail}</span>}
       {size !== "small" && view.progress !== null && (
-        <span className="xp-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={view.progress}>
+        <span
+          className="xp-track"
+          role="progressbar"
+          aria-label={view.text.caption || view.text.big}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={view.progress}
+        >
           <span className="xp-fill" style={{ width: `${view.progress}%` }} />
         </span>
       )}
@@ -264,7 +297,15 @@ function Go({ label, onClick, children }: { label: string; onClick: () => void; 
   );
 }
 
-function body(tile: HomeTile, slot: HomeSlot, go: HomeRoutes, remote: boolean, reload: () => void, now: number): ReactNode {
+function body(
+  tile: HomeTile,
+  slot: HomeSlot,
+  go: HomeRoutes,
+  remote: boolean,
+  reload: () => void,
+  say: (text: string) => void,
+  now: number,
+): ReactNode {
   switch (tile.kind) {
     case "objectives": {
       const steps = tile.mission?.steps.filter((s) => s.status !== "cancelled") ?? [];
@@ -406,6 +447,7 @@ function body(tile: HomeTile, slot: HomeSlot, go: HomeRoutes, remote: boolean, r
           go={go}
           remote={remote}
           reload={reload}
+          say={say}
           stale={tile.view.state === "warming" ? null : staleLabel(tile.view.updatedMs, slot.refreshSecs, now)}
         />
       );
@@ -454,7 +496,9 @@ export function Home({
   }
   // The game a "Leave a note" chip opened the note dialog for.
   const [noteFor, setNoteFor] = useState<number | null>(null);
-  const [noteSaved, setNoteSaved] = useNoteStatus();
+  // One status line under the chips: a saved game note, or what a tile's
+  // Set up or Copy setup did.
+  const [status, say] = useNoteStatus();
 
   const [reads, setReads] = useState(0);
   const reload = () => setReads((n) => n + 1);
@@ -531,13 +575,20 @@ export function Home({
     }
   };
 
+  // A new read starts each slot over. Another chat's tiles are dropped; a
+  // re-read of the same chat (Try again, Set up, a saved layout) keeps what
+  // each tile showed until its new read lands, so nothing flashes Loading.
   const cycleKey = `${conversationId}:${reads}`;
   const [prevCycleKey, setPrevCycleKey] = useState(cycleKey);
+  const [prevChat, setPrevChat] = useState(conversationId);
   if (prevCycleKey !== cycleKey) {
     setPrevCycleKey(cycleKey);
-    setSlotTiles({});
     setSlotPending({});
     setSlotErrors({});
+    if (prevChat !== conversationId) {
+      setPrevChat(conversationId);
+      setSlotTiles({});
+    }
   }
 
   useEffect(() => {
@@ -621,15 +672,15 @@ export function Home({
       {noteFor !== null && (
         <GameNote
           appId={noteFor}
-          onDone={(status) => {
+          onDone={(done) => {
             setNoteFor(null);
-            setNoteSaved(status);
+            say(done);
           }}
         />
       )}
-      {noteSaved && (
+      {status && (
         <p className="status" role="status">
-          {noteSaved}
+          {status}
         </p>
       )}
       {page && (
@@ -663,7 +714,7 @@ export function Home({
                   ) : pending ? (
                     <span className="home-muted">Loading…</span>
                   ) : (
-                    body(tile, slot, routes, remote, reload, now)
+                    body(tile, slot, routes, remote, reload, say, now)
                   )}
                 </li>
               );

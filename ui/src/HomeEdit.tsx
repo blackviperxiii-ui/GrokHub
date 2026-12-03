@@ -1,6 +1,9 @@
 import { useEffect, useEffectEvent, useId, useState } from "react";
 import { homeCatalog, setHomeLayout, type HomeCatalog, type HomePick, type SlotSize } from "./api";
 
+/** The Big tile's empty choice, shown only after its module moved to another slot. */
+export const PICK_BIG = "Pick a big tile";
+
 /** The seven slots, in the order Home draws them. */
 export const SLOTS: { key: string; label: string; size: SlotSize }[] = [
   { key: "large", label: "Big tile", size: "large" },
@@ -102,7 +105,15 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
                   value={now}
                   onChange={(e) => setPick(place(pick, slot.key, e.target.value))}
                 >
-                  {slot.size !== "large" && <option value="">Nothing here</option>}
+                  {slot.size !== "large" ? (
+                    <option value="">Nothing here</option>
+                  ) : (
+                    !now && (
+                      <option value="" disabled>
+                        {PICK_BIG}
+                      </option>
+                    )
+                  )}
                   {fits.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
@@ -114,7 +125,7 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
             );
           })}
           <div className="home-edit-actions">
-            <button type="button" disabled={saving} onClick={() => void save()}>
+            <button type="button" disabled={saving || !pick.large} onClick={() => void save()}>
               Save
             </button>
             <button type="button" className="quiet" disabled={saving} onClick={() => onDone(false)}>
