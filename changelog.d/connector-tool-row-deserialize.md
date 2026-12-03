@@ -1,0 +1,1 @@
+- Fix: the Nyx Agent build compiles again. The connector tool list on the MCPs & Connectors page can be read back, which the last beta build needed to finish.
