@@ -777,3 +777,90 @@
 :root[data-reduce-motion="true"] .sessions-board .card.board-card.sessions-tile {
   transition: none;
 }
+
+/* ==========================================================================
+   Diff view: range and layout switches, hunks, unified and split tables
+   ========================================================================== */
+
+.code-diff-bar {
+  align-items: center;
+}
+
+.code-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.code-seg > button {
+  border-radius: 0;
+}
+
+.code-seg > button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 600;
+}
+
+.code-diff.diff-view {
+  padding: 0;
+  white-space: normal;
+}
+
+.diff-note {
+  margin: 0;
+  padding: 6px 8px;
+  color: var(--muted);
+}
+
+.diff-table {
+  border-collapse: collapse;
+  min-inline-size: 100%;
+}
+
+.diff-hunk-head td {
+  padding: 4px 8px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--steel) 10%, transparent);
+  white-space: pre;
+}
+
+.diff-num {
+  padding: 0 6px;
+  min-inline-size: 3ch;
+  text-align: end;
+  color: var(--muted);
+  user-select: none;
+  vertical-align: top;
+}
+
+.diff-text {
+  padding: 0 8px 0 2px;
+  white-space: pre;
+}
+
+.diff-view.split .diff-text {
+  inline-size: 50%;
+}
+
+.diff-sign {
+  display: inline-block;
+  inline-size: 1.5ch;
+}
+
+.diff-text.diff-add {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.diff-text.diff-del {
+  background: var(--red-wash);
+}
+
+.diff-text.diff-meta {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.diff-text.diff-none {
+  background: color-mix(in srgb, var(--muted) 6%, transparent);
+}
