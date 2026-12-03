@@ -633,7 +633,7 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         updated: stamp,
         source: "user".into(),
         confidence: 1.0,
-        tags: vec!["edited".into()],
+        tags: super::task_pref::edited_tags(&old.tags),
         body: format!("{text}\n"),
         sensitivity: if old.sensitivity.sealed() {
             old.sensitivity

@@ -54,6 +54,7 @@ mod rollup;
 mod schema;
 mod signal;
 mod store;
+mod task_pref;
 mod user_model;
 mod wiki;
 mod write;
@@ -95,6 +96,11 @@ pub use signal::{
     unsafe_to_learn, user_model_type, ChatLine, Correction, Noted, Usage, GUESS_CONFIDENCE,
 };
 pub use store::{AmrStore, ContextMeta, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport};
+pub use task_pref::{
+    decide as decide_task, entries as task_entries, is_question as is_task_question,
+    question as task_question, save as save_task_pref, Answer as TaskAnswer, Entry as TaskEntry,
+    Next as TaskNext, SaveError as TaskSaveError, TaskKind, Unsure as TaskUnsure,
+};
 pub use user_model::{
     add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
     canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,

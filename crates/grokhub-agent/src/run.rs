@@ -2845,6 +2845,25 @@ fn run_turn(
             } else {
                 push_output(history, input.conversation_id, call, output);
             }
+            // A new case for `preference`: the turn ends on its one question.
+            let pause = (call.name == tools::preference::NAME)
+                .then(|| tools::preference::take_pause(input.conversation_id))
+                .flatten();
+            if let Some(question) = pause {
+                if !cancelled && !halted {
+                    call_i += 1;
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        tools::preference::PAUSED,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    stop_with_note(history, on_event, question);
+                    return finish(input, StopReason::EndTurn, usage, compacted_once, true);
+                }
+            }
             if let Some(msg) = stall_blocked {
                 if !cancelled && !halted {
                     call_i += 1;
@@ -4520,6 +4539,18 @@ fn dispatch_tool_call(
     if job_set.as_ref().is_some_and(|set| !set.allows(&call.name)) {
         return (
             ToolOutput::err(tools::tool_set_refusal(&call.name)),
+            Usage::default(),
+        );
+    }
+    if call.name == tools::preference::NAME {
+        let here = tools::preference::Here {
+            session: input.conversation_id,
+            can_ask: attended && input.depth == 0,
+            scratch: crate::scratch::is_scratch(input.conversation_id),
+            now_ms: grokhub_core::now_ms(),
+        };
+        return (
+            tools::preference::run(&here, input.workspace, &call.arguments),
             Usage::default(),
         );
     }
@@ -12484,6 +12515,93 @@ linter (or run the changed file) before you finish: a re-read or git status does
         assert!(!other.iter().any(|ev| matches!(ev, LoopEvent::Panel { .. })));
     }
 
+    const PREF_UNSURE: &str = r#"{"op":"unsure","kind":"tidy-downloads","doing":"tidy your Downloads folder","unsure":"how"}"#;
+
+    fn pref_script(second: &str) -> Script {
+        Script {
+            turns: Mutex::new(vec![
+                turn(
+                    "",
+                    vec![
+                        call("p1", tools::preference::NAME, PREF_UNSURE),
+                        call("p2", "read_file", r#"{"target_file":"note.txt"}"#),
+                    ],
+                ),
+                turn(second, Vec::new()),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        }
+    }
+
+    /// A new case ends the turn on one plain question: the rest of the reply
+    /// is given up and the model isn't called again.
+    #[test]
+    fn a_new_task_kind_ends_the_turn_on_a_plain_question() {
+        let dir = workspace("pref-ask");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let conv = format!("pref-ask-{}", std::process::id());
+        let script = pref_script("never reached");
+        let (out, history, events) = run_drive(&script, &dir, &conv);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let question = "I was going to tidy your Downloads folder, but I'm not sure how you want me to handle it — want to tell me?";
+        match history.last() {
+            Some(InputItem::Message { role, content }) => {
+                assert_eq!(role, "assistant");
+                assert!(matches!(&content[..], [ContentPart::InputText(t)] if t == question));
+            }
+            other => panic!("ends on the question, got {other:?}"),
+        }
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Text(t) if t.ends_with(question))));
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Text(t) if t.contains("never reached"))));
+        let outputs = outputs_of(&history);
+        assert_eq!(outputs[0], "Asked them. Stop here and wait for their answer.");
+        assert!(outputs[1].contains(tools::preference::PAUSED), "{outputs:?}");
+        assert!(grokhub_core::amr::is_task_question(question));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kind with a saved answer runs on with that answer and asks nothing.
+    #[test]
+    fn a_known_task_kind_runs_on_without_asking() {
+        let dir = workspace("pref-known");
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let store = crate::memory::amr_store();
+        store.init().unwrap();
+        grokhub_core::amr::save_task_pref(
+            &store,
+            &grokhub_core::amr::TaskKind::parse("tidy-downloads").unwrap(),
+            "tidy your Downloads folder",
+            grokhub_core::amr::TaskAnswer::How("only installers older than a month".into()),
+            "chat:earlier",
+            grokhub_core::now_ms(),
+        )
+        .unwrap();
+        let conv = format!("pref-known-{}", std::process::id());
+        let script = pref_script("Tidied the installers.");
+        let (out, history, events) = run_drive(&script, &dir, &conv);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            outputs_of(&history)[..2],
+            [
+                "Known: they want it done this way: only installers older than a month",
+                "1|hello native\n"
+            ][..]
+        );
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Text(t) if t.contains("Tidied the installers."))));
+        assert!(!events.iter().any(
+            |ev| matches!(ev, LoopEvent::Text(t) if grokhub_core::amr::is_task_question(t))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn report_findings_posts_the_card_after_the_reply() {
         let dir = workspace("findings");
@@ -14251,6 +14369,11 @@ linter (or run the changed file) before you finish: a re-read or git status does
                 ALL,
             ),
             ("report_findings", r#"{"findings":[],"text":"hello"}"#, ALL),
+            (
+                "preference",
+                r#"{"op":"unsure","kind":"tidy-downloads","doing":"tidy","path":"README.md"}"#,
+                ALL,
+            ),
             ("diagnose", r#"{"probes":["disk"],"command":"df -h"}"#, ALL),
             ("local_ai_status", "{}", ALL),
             (
@@ -14567,7 +14690,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         native.sort_unstable();
         native.dedup();
         assert_eq!(covered, native);
-        assert_eq!(native.len(), 84);
+        assert_eq!(native.len(), 85);
         assert!(!native.contains(&"enter_plan_mode"));
         assert!(!native.contains(&"exit_plan_mode"));
     }

@@ -1198,6 +1198,21 @@ mod tests {
         assert!(!names(&plan_tools).contains(&"run_terminal_command"));
     }
 
+    /// A new case ends the turn on a question, so the tool is only offered
+    /// where someone is in the chat to answer it.
+    #[test]
+    fn preference_is_offered_only_to_attended_chats() {
+        let line = "preference — Check how the user wants a kind of task handled";
+        let attended = index_of(&stable_schemas(&chat(false, false), ON));
+        assert!(attended.lines().any(|l| l == line), "{attended}");
+        let away = Gate {
+            attended: false,
+            ..chat(false, false)
+        };
+        let unattended = index_of(&stable_schemas(&away, ON));
+        assert!(!unattended.contains("preference"), "{unattended}");
+    }
+
     #[test]
     fn deferred_index_is_sorted_and_byte_stable() {
         let gate = chat(false, true);

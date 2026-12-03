@@ -57,6 +57,7 @@ const LOOP_ONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
+    "preference",
 ];
 /// What a desktop task gets for a merge request. Helpers belong to a chat's
 /// lead, and only its card says whose work goes where.
