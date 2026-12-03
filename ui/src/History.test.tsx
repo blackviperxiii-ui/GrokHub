@@ -5,6 +5,7 @@ import { Activity, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatRow,
+  ChatTab,
   DeleteAllResult,
   ProjectNode,
   QuickChip,
@@ -19,7 +20,9 @@ const api = vi.hoisted(() => ({
   listChats: vi.fn<() => Promise<ChatRow[]>>(),
   searchChats: vi.fn<(query: string) => Promise<ChatRow[]>>(),
   renameChat: vi.fn<(id: string, title: string) => Promise<void>>(),
-  deleteChat: vi.fn<(id: string) => Promise<void>>(),
+  chatTabSoftDelete: vi.fn<(id: string) => Promise<ChatTab>>(),
+  chatTabRestoreDeleted: vi.fn<(id: string) => Promise<ChatTab>>(),
+  listDeletedChats: vi.fn<() => Promise<ChatTab[]>>(),
   exportChat: vi.fn<(id: string) => Promise<SavedFile>>(),
   openSaved: vi.fn<(token: string) => Promise<void>>(),
   revealSaved: vi.fn<(token: string) => Promise<void>>(),
@@ -53,10 +56,13 @@ import {
   DELETE_ALL_NONE,
   grouped,
   History,
+  HISTORY_CAPPED,
   HISTORY_CODE_IN_EDITOR,
   HISTORY_EMPTY,
   HISTORY_NO_HITS,
+  movedLine,
   projectTree,
+  SEARCH_CAP,
   SEARCH_DELAY_MS,
 } from "./History";
 import { groupOf } from "./when";
@@ -76,6 +82,26 @@ const row = (id: string, title: string, updated: number): ChatRow => ({
 const TODAY = row("shell-a", "Fix the build", at(0, 9));
 const WEEK = row("shell-b", "Plan a trip", at(3));
 const OLD = row("shell-c", "Paint colours", at(20));
+
+/** A tab-strip row, as Recently deleted lists it. */
+const tab = (id: string, title: string): ChatTab => ({
+  id,
+  title,
+  pinned: false,
+  updated: 0,
+  main: false,
+});
+
+/** The chat-tab calls every suite needs answered: nothing in the trash. */
+function tabDefaults() {
+  api.listDeletedChats.mockResolvedValue([]);
+  api.chatTabSoftDelete.mockImplementation((id) =>
+    Promise.resolve({ ...tab(id, ""), deletedAt: NOW.getTime() }),
+  );
+  api.chatTabRestoreDeleted.mockImplementation((id) =>
+    Promise.resolve(tab(id, "")),
+  );
+}
 
 /** The app's answer to the click that deletes: the chats it deleted. */
 const gone = (ids: string[]): DeleteAllResult & { ids: string[] } => ({
@@ -115,7 +141,7 @@ describe("History", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.listChats.mockResolvedValue([TODAY, WEEK, OLD]);
     api.renameChat.mockResolvedValue();
-    api.deleteChat.mockResolvedValue();
+    tabDefaults();
     api.listProjectNodes.mockResolvedValue([]);
     api.listReadOnlyChats.mockResolvedValue([]);
     api.searchSteps.mockResolvedValue([]);
@@ -183,34 +209,50 @@ describe("History", () => {
     expect(await screen.findByText("Fix the build")).toBeVisible();
   });
 
-  it("Delete asks first, and Keep deletes nothing", async () => {
+  it("Delete moves the chat to Recently deleted at once, and Undo brings it back", async () => {
     const onDeleted = vi.fn();
     render(<History onOpen={() => {}} onDeleted={onDeleted} />);
     await userEvent.click(
       await screen.findByRole("button", { name: "More for Plan a trip" }),
     );
+    // Recently deleted now holds it; the app still lists it as saved.
+    api.listDeletedChats.mockResolvedValue([tab("shell-b", "Plan a trip")]);
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-    const ask = screen.getByRole("group", { name: "Delete Plan a trip?" });
-    expect(api.deleteChat).not.toHaveBeenCalled();
-    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    // No question first: the delete can be undone.
+    expect(screen.queryByRole("group", { name: "Delete Plan a trip?" })).toBeNull();
+    expect(api.chatTabSoftDelete).toHaveBeenCalledWith("shell-b");
     expect(
-      screen.queryByRole("group", { name: "Delete Plan a trip?" }),
-    ).toBeNull();
-    expect(api.deleteChat).not.toHaveBeenCalled();
-
-    api.listChats.mockResolvedValue([TODAY, OLD]);
-    await userEvent.click(
-      screen.getByRole("button", { name: "More for Plan a trip" }),
-    );
-    await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-    await userEvent.click(
-      within(
-        screen.getByRole("group", { name: "Delete Plan a trip?" }),
-      ).getByRole("button", { name: "Delete" }),
-    );
-    expect(api.deleteChat).toHaveBeenCalledWith("shell-b");
+      await screen.findByText("Moved Plan a trip to Recently deleted."),
+    ).toBeVisible();
     expect(onDeleted).toHaveBeenCalledWith("shell-b");
-    await waitFor(() => expect(screen.queryByText("Plan a trip")).toBeNull());
+    expect(movedLine("Plan a trip")).toBe("Moved Plan a trip to Recently deleted.");
+    await waitFor(() =>
+      expect(screen.queryByRole("listitem", { name: "Plan a trip" })).toBeNull(),
+    );
+    expect(screen.getByText("Fix the build")).toBeVisible();
+
+    api.listDeletedChats.mockResolvedValue([]);
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.chatTabRestoreDeleted).toHaveBeenCalledWith("shell-b");
+    expect(
+      await screen.findByRole("listitem", { name: "Plan a trip" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Moved Plan a trip to Recently deleted.")).toBeNull();
+    expect(api.chatTabSoftDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves chats in Recently deleted off the page, and Delete all says it takes them too", async () => {
+    api.listChats.mockResolvedValue([TODAY, WEEK]);
+    api.listDeletedChats.mockResolvedValue([tab("shell-b", "Plan a trip")]);
+    api.deleteAllChats.mockResolvedValue({ state: "armed", count: 2 });
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    expect(await screen.findByText("Fix the build")).toBeVisible();
+    expect(screen.queryByText("Plan a trip")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Delete all" }));
+    await screen.findByRole("button", { name: "Delete all 2 chats?" });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Click again to delete every chat and its saved files, Recently deleted included. This can't be undone.",
+    );
   });
 
   it("Rename saves the new name and shows it", async () => {
@@ -231,22 +273,74 @@ describe("History", () => {
   });
 
   it("shows a failed delete as an error and keeps the row", async () => {
-    api.deleteChat.mockRejectedValue("disk full");
+    api.chatTabSoftDelete.mockRejectedValue("disk full");
     const onDeleted = vi.fn();
     render(<History onOpen={() => {}} onDeleted={onDeleted} />);
     await userEvent.click(
       await screen.findByRole("button", { name: "More for Fix the build" }),
     );
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-    await userEvent.click(
-      within(
-        screen.getByRole("group", { name: "Delete Fix the build?" }),
-      ).getByRole("button", { name: "Delete" }),
-    );
     expect(await screen.findByText("disk full")).toHaveClass("status--error");
     expect(onDeleted).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
     expect(screen.getByText("Fix the build")).toBeVisible();
   });
+
+  it("Escape drops a rename, and the same name again asks the app for nothing", async () => {
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "More for Fix the build" }),
+    );
+    await userEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    await userEvent.type(
+      screen.getByRole("textbox", { name: "Chat name" }),
+      " again{Escape}",
+    );
+    expect(screen.queryByRole("textbox", { name: "Chat name" })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Fix the build/ })).toBeVisible();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "More for Fix the build" }),
+    );
+    await userEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const name = screen.getByRole("textbox", { name: "Chat name" });
+    await userEvent.clear(name);
+    await userEvent.type(name, "  Fix the build  {Enter}");
+    expect(screen.queryByRole("textbox", { name: "Chat name" })).toBeNull();
+    expect(api.renameChat).not.toHaveBeenCalled();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "More for Fix the build" }),
+    );
+    await userEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const again = screen.getByRole("textbox", { name: "Chat name" });
+    await userEvent.clear(again);
+    await userEvent.type(again, "  CI fix  {Enter}");
+    expect(api.renameChat).toHaveBeenCalledWith("shell-a", "CI fix");
+  });
+
+  it("a search that fills the cap says only the first matches show", async () => {
+    expect(SEARCH_CAP).toBe(200);
+    expect(HISTORY_CAPPED).toBe(
+      "Showing the first 200 matches. Type more to narrow the search.",
+    );
+    const many = Array.from({ length: SEARCH_CAP }, (_, n) =>
+      row(`shell-hit-${n}`, `Trip ${n}`, at(20)),
+    );
+    api.searchChats.mockImplementation((q) =>
+      Promise.resolve(q === "trip" ? many : many.slice(0, 3)),
+    );
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    await screen.findByText("Fix the build");
+    expect(screen.queryByText(HISTORY_CAPPED)).toBeNull();
+    const box = screen.getByRole("searchbox", { name: "Search chats" });
+    await userEvent.type(box, "trip");
+    expect(await screen.findByText(HISTORY_CAPPED)).toBeVisible();
+    await userEvent.type(box, " 1");
+    await waitFor(() => expect(screen.queryByText(HISTORY_CAPPED)).toBeNull());
+    expect(screen.getByText("Trip 2")).toBeVisible();
+  });
+
   it("Export saves the chat and the card opens or shows the file by its token", async () => {
     api.exportChat.mockResolvedValue({
       token: "saved-1",
@@ -319,6 +413,7 @@ describe("Projects tree, Pinned group and read-only chats", () => {
     api.listReadOnlyChats.mockResolvedValue([]);
     api.searchSteps.mockResolvedValue([]);
     api.cancelDeleteAll.mockResolvedValue();
+    tabDefaults();
   });
 
   afterEach(() => {
@@ -734,6 +829,7 @@ describe("Delete all and the open chat", () => {
     api.listReadOnlyChats.mockResolvedValue([]);
     api.searchSteps.mockResolvedValue([]);
     api.cancelDeleteAll.mockResolvedValue();
+    tabDefaults();
     api.getSettings.mockResolvedValue(SETTINGS);
     api.quickChips.mockResolvedValue([]);
     api.slashHits.mockResolvedValue([]);

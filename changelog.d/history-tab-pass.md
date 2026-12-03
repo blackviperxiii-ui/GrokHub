@@ -1,0 +1,5 @@
+- Fix: History's Delete moves a chat to Recently deleted (kept 30 days) with an Undo on the page, like the tab strip. Before, it deleted the chat's file for good behind a "Delete <title>?" question.
+- Fix: chats in Recently deleted no longer list on History as if they were live, and Delete all's armed note says it takes them too ("…, Recently deleted included").
+- Fix: Escape drops a rename on History, a name is saved trimmed, and saving the same name again asks the app for nothing.
+- Fix: a History search that fills its 200-chat cap says "Showing the first 200 matches. Type more to narrow the search." instead of looking complete.
+- Fix: two identical tool-step hits in one turn no longer share a React key.
