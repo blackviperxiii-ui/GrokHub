@@ -1,0 +1,1 @@
+- Chat: fix `ElicitCard` dropping predicted `ReplyChips` when `options` is empty, harden `steerIn` against non-promise stubs, and resolve all 7 baseline failures in `Chat.test.tsx`.

@@ -131,4 +131,28 @@ describe("ElicitCard", () => {
       ["decline", ""],
     ]);
   });
+
+  it("renders predicted reply chips even when options is empty", async () => {
+    const onAnswer = vi.fn();
+    const onChipPick = vi.fn();
+    render(
+      <ElicitCard
+        item={card({
+          options: [],
+          chips: [
+            { key: "reply:prefill", label: "Edit first", act: "prefill", text: "Change: " },
+            { key: "reply:go", label: "Ship it", act: "send", text: "Ship it." },
+          ],
+        })}
+        onAnswer={onAnswer}
+        onChipPick={onChipPick}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Edit first" }));
+    expect(screen.getByLabelText("Your answer")).toHaveValue("Change: ");
+    expect(onAnswer).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Ship it" }));
+    expect(onAnswer).toHaveBeenCalledWith("accept", "Ship it.");
+    expect(onChipPick.mock.calls).toEqual([["reply:prefill"], ["reply:go"]]);
+  });
 });
