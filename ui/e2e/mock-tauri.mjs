@@ -485,7 +485,7 @@ const EMPTY_PULSE_SOURCES = {
     rss: false,
   },
   askOffersEnabled: false,
-  hobbyPaths: { tips: false, projects: false },
+  hobbyPaths: { printing3d: false, modeling3d: false, rust: false, gameModding: false, digitalArt: false, cad: false, dailyMax: 2 },
   releaseRadarOn: false,
 };
 const EMPTY_PULSE_AUTO = {
