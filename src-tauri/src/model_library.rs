@@ -593,7 +593,7 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
             ctl: ctl.clone(),
             model: m,
             done: md::partial_bytes(&dir, m).unwrap_or(0),
-            total: Some(m.download_mb * MIB),
+            total: Some(ls::total_download_mb(m) * MIB),
             verifying: false,
         });
     }
@@ -652,7 +652,7 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         Outcome::Paused { done } => Err(Halt::Stop(format!(
             "Paused {} at {}. Download it again to pick up where it stopped.",
             m.name,
-            md::progress_line(done, Some(m.download_mb * MIB))
+            md::progress_line(done, Some(ls::total_download_mb(m) * MIB))
         ))),
         Outcome::Cancelled => Err(Halt::Stop(format!("Cancelled the {} download.", m.name))),
         // Done: a failure already returned above.

@@ -37,13 +37,15 @@ pub struct TokS {
 }
 
 /// What a catalog model is for. Only [`ModelKind::Chat`] counts toward the
-/// [`STANDARD_MODEL_CAP`]; every other kind is a specialty model.
+/// [`STANDARD_MODEL_CAP`]; [`ModelKind::Big`] and every other kind sit outside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelKind {
-    /// A model you chat with.
+    /// A standard chat model (counts toward [`STANDARD_MODEL_CAP`]).
     #[default]
     Chat,
+    /// A large expert-offloaded chat model (outside [`STANDARD_MODEL_CAP`]).
+    Big,
     /// A speculative-decoding draft model for one chat model.
     Drafter,
     /// The image reader a chat model needs to see pictures.
@@ -99,7 +101,7 @@ impl ModelTab {
 impl ModelKind {
     pub fn tab(self) -> ModelTab {
         match self {
-            ModelKind::Chat => ModelTab::Chat,
+            ModelKind::Chat | ModelKind::Big => ModelTab::Chat,
             ModelKind::Drafter => ModelTab::Drafts,
             ModelKind::Image | ModelKind::ImageGuard => ModelTab::Image,
             ModelKind::SpeechToText | ModelKind::TextToSpeech => ModelTab::Voice,
@@ -180,6 +182,34 @@ pub struct ModelPart {
     pub bytes: u64,
 }
 
+/// Whether speed/fit numbers for a row came from published measurements or
+/// still await a run on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Evidence {
+    Published,
+    #[default]
+    None,
+}
+
+/// Where a shard stays while running (memory vs streamed from disk).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShardPlace {
+    #[default]
+    Mem,
+    Disk,
+}
+
+/// One GGUF shard of a split model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelShard {
+    pub file: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+    pub place: ShardPlace,
+}
+
 /// One on-device model in `data/local_catalog.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalModel {
@@ -187,6 +217,10 @@ pub struct LocalModel {
     pub name: &'static str,
     /// The Hugging Face repo and GGUF file it downloads from.
     pub repo: &'static str,
+    /// Optional git revision in `repo` (defaults to `"main"`).
+    pub revision: Option<&'static str>,
+    /// Optional uploader name (checked alongside repo owner for new rows).
+    pub uploader: Option<&'static str>,
     pub file: &'static str,
     /// The name in the repo when it isn't `file` (see [`LocalModel::remote_name`]).
     pub remote_file: Option<&'static str>,
@@ -237,6 +271,18 @@ pub struct LocalModel {
     pub template_file: Option<&'static str>,
     /// Expected lowercase hex SHA-256 of `template_file`.
     pub template_sha256: Option<&'static str>,
+    /// Whether published benchmarks exist for this row.
+    pub evidence: Evidence,
+    /// Total RAM+VRAM budget (MiB) when expert-offloaded across `shards`.
+    pub mem_mb: Option<u64>,
+    /// Disk footprint (MiB) for split/offloaded rows.
+    pub disk_mb: Option<u64>,
+    /// Optional URL to the model's license text.
+    pub license_url: Option<&'static str>,
+    /// Split GGUF shards (`[[model.shards]]`), empty for single-file rows.
+    pub shards: &'static [ModelShard],
+    /// Optional catalog version marker indicating when the row was added.
+    pub added_after: Option<u32>,
 }
 
 /// A chat model's built-in profile, derived by `.github/scripts/local_profiles.py`
@@ -295,13 +341,23 @@ struct CatalogRow {
     id: String,
     name: String,
     repo: String,
-    file: String,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
     #[serde(default)]
     remote_file: Option<String>,
-    sha256: String,
-    download_mb: u64,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    download_mb: Option<u64>,
     quant: String,
     license: String,
+    #[serde(default)]
+    license_url: Option<String>,
+    #[serde(default)]
     badges: Vec<String>,
     tier: String,
     route: String,
@@ -327,6 +383,7 @@ struct CatalogRow {
     abliterated: Option<AbliterationRow>,
     #[serde(default)]
     refusal_score: Option<u8>,
+    #[serde(default)]
     drafter: Option<String>,
     #[serde(default)]
     projector: Option<String>,
@@ -341,11 +398,31 @@ struct CatalogRow {
     #[serde(default)]
     parts: Vec<PartRow>,
     #[serde(default)]
+    shards: Vec<ShardRow>,
+    #[serde(default)]
     skills: crate::local_skills::Skills,
     #[serde(default)]
     template_file: Option<String>,
     #[serde(default)]
     template_sha256: Option<String>,
+    #[serde(default)]
+    evidence: Evidence,
+    #[serde(default)]
+    mem_mb: Option<u64>,
+    #[serde(default)]
+    disk_mb: Option<u64>,
+    #[serde(default)]
+    added_after: Option<u32>,
+}
+
+/// `[[model.shards]]`: one GGUF shard in a split model.
+#[derive(Deserialize)]
+struct ShardRow {
+    file: String,
+    sha256: String,
+    bytes: u64,
+    #[serde(default)]
+    place: ShardPlace,
 }
 
 /// `[[model.parts]]`: one of `sha256` (LFS) or `git_oid` (a small git file).
@@ -426,6 +503,15 @@ fn leak(s: String) -> &'static str {
     s.leak()
 }
 
+pub(crate) fn valid_rel_file(file: &str) -> bool {
+    !file.is_empty()
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
     let job = r.use_case;
     // The older `role = "drafter"` still marks a drafter.
@@ -435,6 +521,43 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
         ModelKind::Chat
     });
     let repo = leak(r.repo);
+    // Validate split GGUF shards when present; every shard must have a safe
+    // relative path, a non-empty hash, and a positive byte count.
+    let mut shards_vec = Vec::with_capacity(r.shards.len());
+    for s in r.shards {
+        if !valid_rel_file(&s.file) || s.sha256.is_empty() || s.bytes == 0 {
+            return None;
+        }
+        shards_vec.push(ModelShard {
+            file: leak(s.file),
+            sha256: leak(s.sha256),
+            bytes: s.bytes,
+            place: s.place,
+        });
+    }
+    let shard_mb = (!shards_vec.is_empty()).then(|| {
+        shards_vec
+            .iter()
+            .map(|s| s.bytes)
+            .sum::<u64>()
+            .div_ceil(1_024 * 1_024)
+    });
+    let file = match r.file {
+        Some(f) if valid_rel_file(&f) => leak(f),
+        None if !shards_vec.is_empty() => shards_vec[0].file,
+        _ => return None,
+    };
+    let sha256 = match r.sha256 {
+        Some(h) if !h.is_empty() => leak(h),
+        None if !shards_vec.is_empty() => shards_vec[0].sha256,
+        _ => return None,
+    };
+    let download_mb = match (r.download_mb, shard_mb) {
+        (Some(mb), _) => mb,
+        (None, Some(mb)) => mb,
+        (None, None) => return None,
+    };
+    let shards: &'static [ModelShard] = shards_vec.leak();
     // A part with neither check, or both, would download unchecked:
     // the row is dropped (a test pins that every row loads).
     let parts = r
@@ -476,12 +599,15 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             id: leak(r.id),
             name: leak(r.name),
             repo,
-            file: leak(r.file),
+            revision: r.revision.filter(|s| !s.trim().is_empty()).map(leak),
+            uploader: r.uploader.filter(|s| !s.trim().is_empty()).map(leak),
+            file,
             remote_file: r.remote_file.map(leak),
-            sha256: leak(r.sha256),
-            download_mb: r.download_mb,
+            sha256,
+            download_mb,
             quant: leak(r.quant),
             license: leak(r.license),
+            license_url: r.license_url.filter(|s| !s.trim().is_empty()).map(leak),
             badges: r.badges.into_iter().map(leak).collect::<Vec<_>>().leak(),
             tier: leak(r.tier),
             route: leak(r.route),
@@ -512,6 +638,11 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             skills: r.skills,
             template_file,
             template_sha256,
+            evidence: r.evidence,
+            mem_mb: r.mem_mb,
+            disk_mb: r.disk_mb,
+            shards,
+            added_after: r.added_after,
         },
         job,
     ))
@@ -548,6 +679,10 @@ fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
 
 pub(crate) fn parse_catalog(text: &str) -> Option<(u32, Vec<LocalModel>)> {
     parse_loaded(text).map(|loaded| (loaded.version, loaded.models))
+}
+
+pub(crate) fn bundled_models() -> Vec<LocalModel> {
+    parse_loaded(CATALOG_TOML).map_or_else(Vec::new, |loaded| loaded.models)
 }
 
 fn active_catalog() -> &'static LoadedCatalog {
@@ -602,10 +737,15 @@ impl LocalModel {
         self.remote_file.unwrap_or(self.file)
     }
 
-    /// A model you chat with: the picker, the router and the chat-cap list
-    /// only these, never a drafter, voice, image or other specialty row.
+    /// The git revision in `repo` (`"main"` when unset).
+    pub fn revision_or_main(&self) -> &'static str {
+        self.revision.unwrap_or("main")
+    }
+
+    /// A model you chat with: standard `chat` models and expert-offloaded
+    /// `big` models, never a drafter, voice, image or other specialty row.
     pub fn is_chat(&self) -> bool {
-        self.kind == ModelKind::Chat
+        matches!(self.kind, ModelKind::Chat | ModelKind::Big)
     }
 
     /// Its safety training was removed (the catalog's `abliterated` record).
@@ -645,21 +785,107 @@ pub fn model_by_id(id: &str) -> Option<&'static LocalModel> {
 
 /// The standard models: what you chat with, the ones the chat cap counts.
 pub fn standard_models() -> impl Iterator<Item = &'static LocalModel> {
-    local_models().iter().filter(|m| counts_toward_cap(m))
+    standard_models_in(local_models())
 }
 
-/// Only chat models use up the cap; drafters, projectors, image, voice and
-/// the rest don't.
+/// Standard (`chat`) models inside `catalog`.
+pub fn standard_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &LocalModel> {
+    catalog.iter().filter(|m| counts_toward_cap(m))
+}
+
+/// Large (`big`) models that live outside [`STANDARD_MODEL_CAP`].
+pub fn big_models() -> impl Iterator<Item = &'static LocalModel> {
+    big_models_in(local_models())
+}
+
+/// Large (`big`) models inside `catalog`.
+pub fn big_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &LocalModel> {
+    catalog.iter().filter(|m| m.kind == ModelKind::Big)
+}
+
+/// Only [`ModelKind::Chat`] rows use up the cap; [`ModelKind::Big`], drafters,
+/// projectors, image, voice and the rest don't.
 pub fn counts_toward_cap(m: &LocalModel) -> bool {
-    m.is_chat()
+    m.kind == ModelKind::Chat
 }
 
 /// Free disk kept spare after a download.
 pub const DISK_HEADROOM_MB: u64 = 2_048;
 
-/// Free disk a model needs: its download plus headroom.
+/// Total download size (MiB): sum of shard bytes (rounded up to MiB) when
+/// `shards` is non-empty, else `m.download_mb`.
+pub fn total_download_mb(m: &LocalModel) -> u64 {
+    if m.shards.is_empty() {
+        m.download_mb
+    } else {
+        m.shards
+            .iter()
+            .map(|s| s.bytes)
+            .sum::<u64>()
+            .div_ceil(1_024 * 1_024)
+    }
+}
+
+/// Free disk a model needs: its download (or shard sum) plus headroom.
 pub fn disk_needed_mb(m: &LocalModel) -> u64 {
-    m.download_mb + DISK_HEADROOM_MB
+    total_download_mb(m) + DISK_HEADROOM_MB
+}
+
+/// Uploader organizations/accounts trusted for new catalog rows (`kind = "big"`
+/// or added after catalog version 8).
+pub const TRUSTED_UPLOADERS: &[&str] = &[
+    "Qwen",
+    "unsloth",
+    "AtomicChat",
+    "huihui-ai",
+    "mradermacher",
+    "bartowski",
+    "ISTA-DASLab",
+    "llmfan46",
+    "TrevorJS",
+    "ggml-org",
+];
+
+/// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
+/// catalog with `catalog_version >= 9`) not in `grandfathered` uses a repo
+/// owner and optional `uploader` in [`TRUSTED_UPLOADERS`].
+pub fn validate_trusted_uploaders(
+    models: &[LocalModel],
+    catalog_version: u32,
+    grandfathered: &[&str],
+) -> Result<(), String> {
+    let is_allowed = |name: &str| {
+        TRUSTED_UPLOADERS
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(name))
+    };
+    for m in models {
+        if grandfathered.contains(&m.id) {
+            continue;
+        }
+        let is_new = m.kind == ModelKind::Big
+            || m.added_after.is_some_and(|v| v >= 8)
+            || catalog_version >= 9;
+        if !is_new {
+            continue;
+        }
+        let repo_owner = m.repo.split('/').next().unwrap_or("");
+        if !is_allowed(repo_owner) {
+            return Err(format!(
+                "{}: repo owner '{repo_owner}' is outside TRUSTED_UPLOADERS",
+                m.id
+            ));
+        }
+        if let Some(uploader) = m.uploader
+            && !is_allowed(uploader)
+        {
+            return Err(format!(
+                "{}: uploader '{uploader}' is outside TRUSTED_UPLOADERS",
+                m.id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The tier default for this machine: the picker's pre-selected model, or none
@@ -1339,6 +1565,117 @@ bytes = 9
         assert_eq!(
             parse_dxgi_dedicated_mb("Name,DedicatedVideoMemory\nAdapter,512\n"),
             None
+        );
+    }
+
+    #[test]
+    fn big_rows_stay_outside_the_standard_26_model_cap() {
+        let (v_base, mut combined) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
+        let (v_big, big) = parse_catalog(include_str!("../data/test_catalog/big_catalog.toml"))
+            .expect("test big_catalog.toml loads");
+        assert_eq!(v_base, 8);
+        assert_eq!(v_big, 9);
+        assert_eq!(big.len(), 2);
+        combined.extend(big);
+
+        assert!(
+            standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
+            "standard chat models stay within the 26-model cap"
+        );
+        assert_eq!(big_models_in(&combined).count(), 2);
+        for m in big_models_in(&combined) {
+            assert_eq!(m.kind, ModelKind::Big);
+            assert!(m.is_chat());
+            assert_eq!(m.kind.tab(), ModelTab::Chat);
+            assert!(!counts_toward_cap(m));
+        }
+    }
+
+    #[test]
+    fn sharded_disk_needed_mb_sums_all_shards_plus_headroom() {
+        let toml = r#"
+version = 9
+
+[[model]]
+id = "three-shard-big"
+name = "Three Shard Big"
+kind = "big"
+repo = "bartowski/three-shard-GGUF"
+revision = "abc123"
+uploader = "bartowski"
+quant = "Q4_K_M"
+license = "Apache 2.0"
+tier = "T4"
+route = "chat"
+ctx_default = 8192
+run_mb = 8000
+mem_mb = 8000
+needs_avx2 = true
+min_budget = { gpu = 4096 }
+tok_s = { gpu = 20, unified = 15, cpu = 8 }
+
+[[model.shards]]
+file = "s1.gguf"
+sha256 = "01"
+bytes = 1073741824
+
+[[model.shards]]
+file = "s2.gguf"
+sha256 = "02"
+bytes = 2147483648
+
+[[model.shards]]
+file = "s3.gguf"
+sha256 = "03"
+bytes = 3221225472
+"#;
+        let (_, rows) = parse_catalog(toml).expect("3-shard row parses");
+        let m = &rows[0];
+        assert_eq!(m.shards.len(), 3);
+        assert_eq!(total_download_mb(m), 1024 + 2048 + 3072);
+        assert_eq!(disk_needed_mb(m), 6144 + DISK_HEADROOM_MB);
+    }
+
+    #[test]
+    fn new_rows_must_use_trusted_uploaders() {
+        const GRANDFATHERED: &[&str] = &[
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m",
+            "qwen3.8-27b-heretic-q4_k_m",
+            "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "mistral-ministral3-3b-reasoning-heretic-q4_k_m",
+            "qwen3.6-35b-a3b-mtp",
+            "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+            "mistral-ministral3-3b-heretic-drafter-q4_k_m",
+            "parakeet-tdt-0.6b-v3-int8",
+            "kokoro-82m-multi-lang-v1_0",
+            "z-image-turbo-q4_k",
+            "chroma1-hd-q4_k_m",
+            "wan2.2-ti2v-5b-q4_k_m",
+        ];
+        assert_eq!(
+            validate_trusted_uploaders(local_models(), 9, GRANDFATHERED),
+            Ok(())
+        );
+        let (_, big_rows) =
+            parse_catalog(include_str!("../data/test_catalog/big_catalog.toml")).unwrap();
+        assert_eq!(
+            validate_trusted_uploaders(&big_rows, 9, GRANDFATHERED),
+            Ok(())
+        );
+
+        let mut bad = local_models().to_vec();
+        let mut spoofed = *model_by_id("qwen3.8-27b-heretic-q4_k_m").unwrap();
+        spoofed.id = "bad-new-big-row";
+        spoofed.kind = ModelKind::Big;
+        spoofed.repo = "Meta-muse/bad-model-GGUF";
+        spoofed.uploader = Some("Meta-muse");
+        bad.push(spoofed);
+        let err = validate_trusted_uploaders(&bad, 9, GRANDFATHERED).unwrap_err();
+        assert!(
+            err.contains("bad-new-big-row"),
+            "expected error naming offending id, got: {err}"
         );
     }
 }

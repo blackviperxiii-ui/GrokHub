@@ -459,7 +459,11 @@ impl md::Fetch for HfFetch {
     }
 
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
-        md::sha256_lookup(repo, file, &mut |url| {
+        self.sha256_at(repo, "main", file)
+    }
+
+    fn sha256_at(&self, repo: &str, rev: &str, file: &str) -> Result<String, String> {
+        md::sha256_lookup_at(repo, rev, file, &mut |url| {
             let resp = hf_get(url, None)?;
             let link = resp.header("link").map(str::to_owned);
             let mut body = String::new();

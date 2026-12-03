@@ -677,3 +677,68 @@ fn small_or_corrupt_unknown_gguf_cannot_hijack_auto_home() {
         Some(installed.path)
     );
 }
+
+#[test]
+fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
+    use crate::local_setup::{Evidence, ModelKind, ModelShard, ShardPlace};
+
+    let base = local_models()
+        .iter()
+        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
+        .expect("base model");
+
+    static SHARDS_40G: [ModelShard; 2] = [
+        ModelShard {
+            file: "big40-1.gguf",
+            sha256: "aa",
+            bytes: 16_000 * 1_024 * 1_024,
+            place: ShardPlace::Mem,
+        },
+        ModelShard {
+            file: "big40-2.gguf",
+            sha256: "bb",
+            bytes: 16_000 * 1_024 * 1_024,
+            place: ShardPlace::Disk,
+        },
+    ];
+    let big_fits: &'static [LocalModel] = Box::leak(Box::new([LocalModel {
+        id: "big-40g",
+        name: "Big 40G",
+        kind: ModelKind::Big,
+        optional: true,
+        evidence: Evidence::Published,
+        mem_mb: Some(40_000),
+        disk_mb: Some(32_000),
+        shards: &SHARDS_40G,
+        ..*base
+    }]));
+    let big_too_large: &'static [LocalModel] = Box::leak(Box::new([LocalModel {
+        id: "big-60g",
+        name: "Big 60G",
+        kind: ModelKind::Big,
+        optional: true,
+        evidence: Evidence::Published,
+        mem_mb: Some(60_000),
+        disk_mb: Some(32_000),
+        shards: &SHARDS_40G,
+        ..*base
+    }]));
+
+    // 12 GB VRAM + 32 GB RAM -> capacity() == 43_008 MiB (42 GB).
+    let pc = gpu(&[12_288], 32_768);
+    let picks_fit = score(&pc, big_fits, &BenchCache::new());
+    assert_eq!(picks_fit.len(), 1);
+    assert_ne!(
+        picks_fit[0].bucket, H,
+        "40_000 MiB model should not be hidden on 12 GB VRAM + 32 GB RAM: {:?}",
+        picks_fit[0]
+    );
+
+    let picks_hide = score(&pc, big_too_large, &BenchCache::new());
+    assert_eq!(picks_hide.len(), 1);
+    assert_eq!(picks_hide[0].bucket, H);
+    assert_eq!(
+        picks_hide[0].reason,
+        "Needs 58.6 GB of memory; this PC has 42 GB."
+    );
+}

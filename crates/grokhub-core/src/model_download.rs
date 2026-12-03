@@ -35,17 +35,27 @@ pub type Opened = (Box<dyn Read + Send>, u64, Option<u64>);
 pub trait Fetch {
     /// The file from `offset` on.
     fn open(&self, url: &str, offset: u64) -> Result<Opened, String>;
-    /// The publisher's SHA-256 for `file` in `repo`, lowercase hex.
+    /// The publisher's SHA-256 for `file` in `repo`, lowercase hex (at `main`).
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String>;
+    /// The publisher's SHA-256 for `file` in `repo` at `rev`, lowercase hex.
+    fn sha256_at(&self, repo: &str, _rev: &str, file: &str) -> Result<String, String> {
+        self.sha256(repo, file)
+    }
 }
 
 pub fn download_url(m: &LocalModel) -> String {
-    resolve_url(m.repo, m.remote_name())
+    resolve_url_at(m.repo, m.revision_or_main(), m.remote_name())
 }
 
-/// Where `remote` in `repo` downloads from.
+/// Where `remote` in `repo` downloads from (at `main`).
 pub fn resolve_url(repo: &str, remote: &str) -> String {
-    format!("https://huggingface.co/{repo}/resolve/main/{remote}")
+    resolve_url_at(repo, "main", remote)
+}
+
+/// Where `remote` in `repo` at `rev` downloads from.
+pub fn resolve_url_at(repo: &str, rev: &str, remote: &str) -> String {
+    let rev = encode_segment(if rev.is_empty() { "main" } else { rev });
+    format!("https://huggingface.co/{repo}/resolve/{rev}/{remote}")
 }
 
 /// The Hugging Face tree listing of `file`'s own folder, which carries its
@@ -53,7 +63,13 @@ pub fn resolve_url(repo: &str, remote: &str) -> String {
 /// `split_files/vae/` is never in the top one. Each folder name is
 /// percent-encoded on its own; the slashes between them stay.
 pub fn tree_url(repo: &str, file: &str) -> String {
-    let base = format!("https://huggingface.co/api/models/{repo}/tree/main");
+    tree_url_at(repo, "main", file)
+}
+
+/// [`tree_url`] at a specific git revision `rev`.
+pub fn tree_url_at(repo: &str, rev: &str, file: &str) -> String {
+    let rev = encode_segment(if rev.is_empty() { "main" } else { rev });
+    let base = format!("https://huggingface.co/api/models/{repo}/tree/{rev}");
     match file.rsplit_once('/') {
         Some((folder, _)) if !folder.is_empty() => {
             let path: Vec<String> = folder.split('/').map(encode_segment).collect();
@@ -108,17 +124,27 @@ pub fn sha256_lookup(
     file: &str,
     get: &mut dyn FnMut(&str) -> Result<Page, String>,
 ) -> Result<String, String> {
-    sha256_lookup_with_pin(repo, file, catalog_pin(repo, file), get)
+    sha256_lookup_at(repo, "main", file, get)
+}
+
+pub fn sha256_lookup_at(
+    repo: &str,
+    rev: &str,
+    file: &str,
+    get: &mut dyn FnMut(&str) -> Result<Page, String>,
+) -> Result<String, String> {
+    sha256_lookup_with_pin(repo, rev, file, catalog_pin(repo, file), get)
 }
 
 fn sha256_lookup_with_pin(
     repo: &str,
+    rev: &str,
     file: &str,
     pin: Option<&str>,
     get: &mut dyn FnMut(&str) -> Result<Page, String>,
 ) -> Result<String, String> {
     let pin = pin.filter(|p| is_sha256_hex(p));
-    let mut url = tree_url(repo, file);
+    let mut url = tree_url_at(repo, rev, file);
     let mut seen = Vec::new();
     let mut hidden = false;
     for _ in 0..MAX_PAGES {
@@ -204,6 +230,11 @@ fn catalog_pin(repo: &str, file: &str) -> Option<&'static str> {
         if m.repo == repo && m.remote_name() == file && is_sha256_hex(m.sha256) {
             return Some(m.sha256);
         }
+        for s in m.shards {
+            if m.repo == repo && s.file == file && is_sha256_hex(s.sha256) {
+                return Some(s.sha256);
+            }
+        }
         for p in m.parts {
             if p.repo == repo
                 && p.remote_file == file
@@ -218,11 +249,25 @@ fn catalog_pin(repo: &str, file: &str) -> Option<&'static str> {
 }
 
 pub fn part_path(dir: &Path, m: &LocalModel) -> PathBuf {
-    dir.join(format!("{}.part", m.file))
+    let f = m.shards.first().map_or(m.file, |s| s.file);
+    dir.join(format!("{f}.part"))
 }
 
 pub fn final_path(dir: &Path, m: &LocalModel) -> PathBuf {
-    dir.join(m.file)
+    let f = m.shards.first().map_or(m.file, |s| s.file);
+    dir.join(f)
+}
+
+/// Every file on disk belonging to `m` (shards when split, else `m.file`,
+/// followed by any `m.parts`).
+fn model_files(m: &LocalModel) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = if m.shards.is_empty() {
+        vec![m.file]
+    } else {
+        m.shards.iter().map(|s| s.file).collect()
+    };
+    out.extend(m.parts.iter().map(|p| p.file));
+    out
 }
 
 /// The folder under the models folder a kind downloads into. Speech, image
@@ -231,7 +276,9 @@ pub fn final_path(dir: &Path, m: &LocalModel) -> PathBuf {
 /// folder outside this one, so they map to the models folder itself here.
 pub fn kind_dir(models_dir: &Path, kind: ModelKind) -> PathBuf {
     match kind {
-        ModelKind::Chat | ModelKind::Drafter | ModelKind::VisionProjector => models_dir.into(),
+        ModelKind::Chat | ModelKind::Big | ModelKind::Drafter | ModelKind::VisionProjector => {
+            models_dir.into()
+        }
         ModelKind::Image | ModelKind::ImageGuard => models_dir.join("image"),
         ModelKind::SpeechToText | ModelKind::TextToSpeech => models_dir.join("voice"),
         ModelKind::Embed | ModelKind::Rerank | ModelKind::Ocr | ModelKind::Guard => {
@@ -242,15 +289,28 @@ pub fn kind_dir(models_dir: &Path, kind: ModelKind) -> PathBuf {
 
 /// Every file of `m` finished and checked in `dir`.
 pub fn complete(dir: &Path, m: &LocalModel) -> bool {
-    final_path(dir, m).is_file() && m.parts.iter().all(|p| dir.join(p.file).is_file())
+    if m.shards.is_empty() {
+        final_path(dir, m).is_file() && m.parts.iter().all(|p| dir.join(p.file).is_file())
+    } else {
+        m.shards.iter().all(|s| {
+            fs::metadata(dir.join(s.file)).is_ok_and(|md| md.is_file() && md.len() == s.bytes)
+        }) && m.parts.iter().all(|p| dir.join(p.file).is_file())
+    }
 }
 
 /// Bytes already on disk from an unfinished download.
 pub fn partial_bytes(dir: &Path, m: &LocalModel) -> Option<u64> {
-    fs::metadata(part_path(dir, m))
-        .ok()
-        .map(|md| md.len())
-        .filter(|n| *n > 0)
+    if m.shards.is_empty() {
+        return fs::metadata(part_path(dir, m))
+            .ok()
+            .map(|md| md.len())
+            .filter(|n| *n > 0);
+    }
+    if complete(dir, m) {
+        return None;
+    }
+    let bytes = bytes_on_disk(dir, m);
+    (bytes > 0).then_some(bytes)
 }
 
 /// The model that finished and passed its check.
@@ -274,7 +334,7 @@ pub fn installed(dir: &Path) -> Option<Installed> {
 pub fn downloaded(dir: &Path) -> Vec<&'static LocalModel> {
     crate::local_setup::local_models()
         .iter()
-        .filter(|m| m.is_chat() && final_path(dir, m).is_file())
+        .filter(|m| m.is_chat() && complete(dir, m))
         .collect()
 }
 
@@ -282,14 +342,22 @@ pub fn downloaded(dir: &Path) -> Vec<&'static LocalModel> {
 /// model with no new download. The file passed its check when it finished,
 /// so the record carries the catalog's pinned hash.
 pub fn activate(dir: &Path, m: &LocalModel) -> Result<Installed, String> {
+    if !complete(dir, m) {
+        return Err(format!("{} isn't downloaded.", m.name));
+    }
     let path = final_path(dir, m);
     let bytes = fs::metadata(&path)
         .map_err(|_| format!("{} isn't downloaded.", m.name))?
         .len();
+    let (file, sha256) = if let Some(s) = m.shards.first() {
+        (s.file, s.sha256)
+    } else {
+        (m.file, m.sha256)
+    };
     let rec = Installed {
         id: m.id.into(),
-        file: m.file.into(),
-        sha256: m.sha256.into(),
+        file: file.into(),
+        sha256: sha256.into(),
         bytes,
     };
     let json = serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?;
@@ -301,15 +369,15 @@ pub fn activate(dir: &Path, m: &LocalModel) -> Result<Installed, String> {
 /// Delete `m`'s file (and any `.part`) from `dir`. The installed model is
 /// refused: switch to another one first.
 pub fn remove(dir: &Path, m: &LocalModel) -> Result<(), String> {
-    if installed(dir).is_some_and(|rec| rec.file == m.file) {
+    let primary_file = m.shards.first().map_or(m.file, |s| s.file);
+    if installed(dir).is_some_and(|rec| rec.id == m.id || rec.file == primary_file) {
         return Err(format!(
             "{} is the model {product} runs. Switch to another one first.",
             m.name,
             product = crate::brand::product_name()
         ));
     }
-    let files = std::iter::once(m.file).chain(m.parts.iter().map(|p| p.file));
-    for file in files {
+    for file in model_files(m) {
         let fin = dir.join(file);
         let _ = fs::remove_file(part_of(&fin));
         match fs::remove_file(&fin) {
@@ -413,8 +481,8 @@ impl Step {
 
 /// Bytes of `m` already in `dir`: finished files and any `.part`.
 pub fn bytes_on_disk(dir: &Path, m: &LocalModel) -> u64 {
-    std::iter::once(m.file)
-        .chain(m.parts.iter().map(|p| p.file))
+    model_files(m)
+        .into_iter()
         .map(|f| {
             let fin = dir.join(f);
             fs::metadata(&fin)
@@ -436,14 +504,16 @@ const CHUNK: usize = 256 * 1024;
 /// One file of a model's download.
 struct Item {
     repo: &'static str,
+    rev: &'static str,
     remote: &'static str,
     file: &'static str,
     check: FileCheck,
+    bytes: Option<u64>,
 }
 
 /// Download `m` into `dir`, resuming any `.part`, then check each file: the
-/// main file, then its parts. A part already finished (it was checked before
-/// its rename) is kept.
+/// main file (or each shard in `shards`), then its parts. A file already
+/// finished (it was checked before its rename) is kept.
 pub fn download(
     dir: &Path,
     m: &LocalModel,
@@ -461,19 +531,37 @@ pub fn download(
             format!("Couldn't create {}: {e}", dir.display()),
         );
     }
-    let items: Vec<Item> = std::iter::once(Item {
-        repo: m.repo,
-        remote: m.remote_name(),
-        file: m.file,
-        check: FileCheck::Sha256(m.sha256),
-    })
-    .chain(m.parts.iter().map(|p| Item {
+    let rev = m.revision_or_main();
+    let mut items: Vec<Item> = if m.shards.is_empty() {
+        vec![Item {
+            repo: m.repo,
+            rev,
+            remote: m.remote_name(),
+            file: m.file,
+            check: FileCheck::Sha256(m.sha256),
+            bytes: None,
+        }]
+    } else {
+        m.shards
+            .iter()
+            .map(|s| Item {
+                repo: m.repo,
+                rev,
+                remote: s.file,
+                file: s.file,
+                check: FileCheck::Sha256(s.sha256),
+                bytes: Some(s.bytes),
+            })
+            .collect()
+    };
+    items.extend(m.parts.iter().map(|p| Item {
         repo: p.repo,
+        rev: "main",
         remote: p.remote_file,
         file: p.file,
         check: p.check,
-    }))
-    .collect();
+        bytes: Some(p.bytes),
+    }));
     // A listing that drifted from the pin means a file was swapped upstream:
     // stop before pulling gigabytes that would fail the check anyway. A small
     // git file has no SHA-256 listed; its pinned oid is checked after.
@@ -481,7 +569,7 @@ pub fn download(
         let FileCheck::Sha256(pin) = it.check else {
             continue;
         };
-        match fetch.sha256(it.repo, it.remote) {
+        match fetch.sha256_at(it.repo, it.rev, it.remote) {
             // A masked or missing listing hash comes back as this same pin.
             Ok(h) if h == pin => {}
             Ok(_) => {
@@ -498,18 +586,17 @@ pub fn download(
             }
         }
     }
-    let mut after: u64 = m.parts.iter().map(|p| p.bytes).sum();
     let mut base = 0;
     let mut main_bytes = 0;
     for (i, it) in items.iter().enumerate() {
-        if i > 0 {
-            after -= m.parts[i - 1].bytes;
-        }
+        let after: u64 = items[i + 1..].iter().filter_map(|x| x.bytes).sum();
         let fin = dir.join(it.file);
-        // A multi-file model's main file is kept too: its folder holds
-        // nothing else, and it was checked before its rename.
-        if (i > 0 || !m.parts.is_empty())
+        // A multi-file model's finished file (shard or part) was verified
+        // before its rename, so keep it when its byte size matches.
+        if (i > 0 || !m.parts.is_empty() || !m.shards.is_empty())
             && let Ok(md) = fs::metadata(&fin)
+            && md.is_file()
+            && it.bytes.is_none_or(|b| md.len() == b)
         {
             if i == 0 {
                 main_bytes = md.len();
@@ -545,15 +632,23 @@ pub fn download(
             Err(o) => return o,
         }
     }
+    let (rec_file, rec_sha) = if let Some(s) = m.shards.first() {
+        (s.file, s.sha256)
+    } else {
+        (m.file, m.sha256)
+    };
     let rec = Installed {
         id: m.id.into(),
-        file: m.file.into(),
-        sha256: m.sha256.into(),
+        file: rec_file.into(),
+        sha256: rec_sha.into(),
         bytes: main_bytes,
     };
-    // Only a chat model (or a drafter, in its own folder) is the one the
-    // engine runs; a voice or image model never takes that record.
-    if matches!(m.kind, ModelKind::Chat | ModelKind::Drafter) {
+    // Only a chat model (`chat` or `big`, or a drafter in its own folder) is
+    // one the engine runs; a voice or image model never takes that record.
+    if matches!(
+        m.kind,
+        ModelKind::Chat | ModelKind::Big | ModelKind::Drafter
+    ) {
         let json = serde_json::to_string_pretty(&rec).unwrap_or_default();
         if let Err(e) = fs::write(dir.join(INSTALLED_FILE), json) {
             return failed(Step::Download, format!("Couldn't record {}: {e}", m.name));
@@ -595,10 +690,11 @@ fn fetch_file(
     }
     let part = part_of(fin);
     let have = fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
-    let (mut body, start, total) = match fetch.open(&resolve_url(it.repo, it.remote), have) {
-        Ok(x) => x,
-        Err(e) => return failed(format!("Couldn't download {name}: {e}")),
-    };
+    let (mut body, start, total) =
+        match fetch.open(&resolve_url_at(it.repo, it.rev, it.remote), have) {
+            Ok(x) => x,
+            Err(e) => return failed(format!("Couldn't download {name}: {e}")),
+        };
     // The server ignored the range: start the file over.
     let mut out = match if start == 0 {
         File::create(&part)
@@ -775,12 +871,15 @@ mod tests {
             id: "test-model",
             name: "Test Model",
             repo: "acme/test-GGUF",
+            revision: None,
+            uploader: None,
             file: "test.gguf",
             remote_file: None,
             sha256: sha(BODY).leak(),
             download_mb: 1,
             quant: "Q4_K_M",
             license: "Apache-2.0",
+            license_url: None,
             badges: &[],
             tier: "T1",
             route: "local:tiny",
@@ -804,6 +903,11 @@ mod tests {
             profile: Default::default(),
             template_file: None,
             template_sha256: None,
+            evidence: Default::default(),
+            mem_mb: None,
+            disk_mb: None,
+            shards: &[],
+            added_after: None,
         }
     }
 
@@ -1396,7 +1500,7 @@ mod tests {
             tree: masked_tree(m.file),
             opens: Mutex::new(0),
             lookup: move |repo: &str, file: &str, tree: String| {
-                super::sha256_lookup_with_pin(repo, file, Some(body_pin), &mut |_| {
+                super::sha256_lookup_with_pin(repo, "main", file, Some(body_pin), &mut |_| {
                     Ok((tree.clone(), None))
                 })
             },
@@ -1555,6 +1659,199 @@ mod tests {
         assert!(!part_path(&dir, &m).exists());
         assert!(dir.join("quarantine/test.gguf").exists());
         assert!(installed(&dir).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn valid_gguf_named(tag: [u8; 5]) -> &'static [u8] {
+        let mut v = BODY.to_vec();
+        let n = v.len();
+        v[n - 5..].copy_from_slice(&tag);
+        v.leak()
+    }
+
+    #[test]
+    fn sharded_download_resumes_from_partial_shard_and_verifies_all_hashes() {
+        use crate::local_setup::{ModelKind, ModelShard, ShardPlace};
+        use std::sync::Arc;
+
+        let s1 = valid_gguf_named(*b"llam1");
+        let s2 = valid_gguf_named(*b"llam2");
+        let s3 = valid_gguf_named(*b"llam3");
+        let sha1: &'static str = sha(s1).leak();
+        let sha2: &'static str = sha(s2).leak();
+        let sha3: &'static str = sha(s3).leak();
+
+        let shards: &'static [ModelShard] = Box::leak(Box::new([
+            ModelShard {
+                file: "big-00001-of-00003.gguf",
+                sha256: sha1,
+                bytes: s1.len() as u64,
+                place: ShardPlace::Mem,
+            },
+            ModelShard {
+                file: "big-00002-of-00003.gguf",
+                sha256: sha2,
+                bytes: s2.len() as u64,
+                place: ShardPlace::Disk,
+            },
+            ModelShard {
+                file: "big-00003-of-00003.gguf",
+                sha256: sha3,
+                bytes: s3.len() as u64,
+                place: ShardPlace::Disk,
+            },
+        ]));
+        let m = LocalModel {
+            id: "big-sharded",
+            name: "Big Sharded",
+            kind: ModelKind::Big,
+            repo: "bartowski/big-sharded-GGUF",
+            revision: Some("revdeadbeef"),
+            uploader: Some("bartowski"),
+            file: "big-00001-of-00003.gguf",
+            sha256: sha1,
+            shards,
+            ..model()
+        };
+
+        assert_eq!(
+            resolve_url_at(m.repo, m.revision_or_main(), shards[0].file),
+            "https://huggingface.co/bartowski/big-sharded-GGUF/resolve/revdeadbeef/big-00001-of-00003.gguf"
+        );
+        assert_eq!(
+            tree_url_at(m.repo, m.revision_or_main(), shards[0].file),
+            "https://huggingface.co/api/models/bartowski/big-sharded-GGUF/tree/revdeadbeef"
+        );
+
+        struct Trickle {
+            data: &'static [u8],
+            pos: usize,
+            cancel_after: Option<(usize, Arc<Control>)>,
+        }
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(buf.len()).min(16);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                if let Some((limit, ctrl)) = &self.cancel_after
+                    && self.pos >= *limit
+                {
+                    ctrl.pause();
+                }
+                Ok(take)
+            }
+        }
+
+        struct ShardedServer {
+            entries: [(&'static str, &'static [u8], &'static str); 3],
+            opens: Mutex<Vec<(String, u64)>>,
+            cancel_shard2_at: Option<(usize, Arc<Control>)>,
+        }
+        impl Fetch for ShardedServer {
+            fn open(&self, url: &str, from: u64) -> Result<Opened, String> {
+                assert!(
+                    url.contains("/resolve/revdeadbeef/"),
+                    "expected pinned revision in url: {url}"
+                );
+                let name = url.rsplit('/').next().unwrap().to_string();
+                self.opens.lock().unwrap().push((name.clone(), from));
+                let &(_, data, _) = self
+                    .entries
+                    .iter()
+                    .find(|(f, _, _)| *f == name)
+                    .ok_or_else(|| format!("404 {name}"))?;
+                let cancel_after = if name == "big-00002-of-00003.gguf" {
+                    self.cancel_shard2_at.clone()
+                } else {
+                    None
+                };
+                Ok((
+                    Box::new(Trickle {
+                        data,
+                        pos: from as usize,
+                        cancel_after,
+                    }),
+                    from,
+                    Some(data.len() as u64),
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                unreachable!(
+                    "sha256 without revision should not be used when sha256_at is implemented"
+                )
+            }
+            fn sha256_at(&self, _: &str, rev: &str, file: &str) -> Result<String, String> {
+                assert_eq!(rev, "revdeadbeef");
+                self.entries
+                    .iter()
+                    .find(|(f, _, _)| *f == file)
+                    .map(|(_, _, h)| (*h).to_string())
+                    .ok_or_else(|| format!("404 {file}"))
+            }
+        }
+
+        let dir = tmp("sharded-resume");
+        let ctrl = Arc::new(Control::default());
+        let srv1 = ShardedServer {
+            entries: [
+                (shards[0].file, s1, sha1),
+                (shards[1].file, s2, sha2),
+                (shards[2].file, s3, sha3),
+            ],
+            opens: Mutex::new(Vec::new()),
+            cancel_shard2_at: Some((16, Arc::clone(&ctrl))),
+        };
+        let out1 = download(&dir, &m, &srv1, &ctrl, &mut |_| {});
+        assert!(
+            matches!(out1, Outcome::Paused { .. }),
+            "expected Outcome::Paused, got {out1:?}"
+        );
+        assert!(dir.join(shards[0].file).is_file(), "shard 1 finished");
+        let s2_part = dir.join(format!("{}.part", shards[1].file));
+        assert!(s2_part.is_file(), "shard 2 .part saved on pause");
+        assert!(fs::metadata(&s2_part).unwrap().len() > 0);
+        assert!(!complete(&dir, &m), "not complete after 1/3 shards");
+        assert!(
+            installed(&dir).is_none(),
+            "not installed until all shards complete"
+        );
+
+        let srv2 = ShardedServer {
+            entries: [
+                (shards[0].file, s1, sha1),
+                (shards[1].file, s2, sha2),
+                (shards[2].file, s3, sha3),
+            ],
+            opens: Mutex::new(Vec::new()),
+            cancel_shard2_at: None,
+        };
+        let out2 = download(&dir, &m, &srv2, &Control::default(), &mut |_| {});
+        assert!(
+            matches!(out2, Outcome::Done(ref r) if r.id == m.id),
+            "expected Outcome::Done, got {out2:?}"
+        );
+        let opens2 = srv2.opens.lock().unwrap().clone();
+        assert!(
+            !opens2.iter().any(|(f, _)| f == shards[0].file),
+            "shard 1 was already finished and must not be re-opened: {opens2:?}"
+        );
+        assert!(
+            opens2
+                .iter()
+                .any(|(f, off)| f == shards[1].file && *off > 0),
+            "shard 2 must resume from its .part offset: {opens2:?}"
+        );
+        assert!(
+            opens2
+                .iter()
+                .any(|(f, off)| f == shards[2].file && *off == 0),
+            "shard 3 must download from 0: {opens2:?}"
+        );
+        assert!(complete(&dir, &m));
+        assert_eq!(installed(&dir).map(|i| i.id), Some(m.id.to_string()));
         let _ = fs::remove_dir_all(dir);
     }
 }
