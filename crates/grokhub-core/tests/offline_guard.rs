@@ -62,7 +62,7 @@ const EXITS: &[&str] = &[
 /// `(path from the repo root, exits in it, how it obeys Offline only)`.
 ///
 /// "egress guard" means `guard_egress` / `guard_provider` (and the
-/// `guard_quiet`, `guard_or_park`, `provider_or_park`, cabin `egress_ok`
+/// `guard_quiet` and cabin `egress_ok`
 /// wrappers): it refuses any host that isn't loopback or the LAN while the
 /// switch is on. "loopback" and "LAN" sites stay allowed by design.
 const GUARDED: &[(&str, usize, &str)] = &[
@@ -72,7 +72,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/grokhub-agent/src/client.rs", 1, "XaiClient::once: egress guard (api.x.ai); a refusal is Protocol, never retried"),
     ("crates/grokhub-agent/src/providers/grok_cli_proxy.rs", 1, "GrokCliProxyClient::try_stream: offline::check_url + guard_egress before calling cli-chat-proxy.grok.com"),
     ("crates/grokhub-agent/src/ws_mode.rs", 2, "WsPool::turn (TCP connect, then the WebSocket upgrade): XaiClient::over_socket runs the egress guard (api.x.ai) first; a refusal is Protocol, never retried"),
-    ("crates/grokhub-agent/src/route/providers.rs", 1, "providers you added: guard_provider / provider_or_park"),
+    ("crates/grokhub-agent/src/route/providers.rs", 1, "providers you added: guard_provider"),
     // Model registry, probes, connectivity.
     ("crates/grokhub-agent/src/route/sources.rs", 1, "model listing: egress guard; token probe: offline::check_url"),
     ("crates/grokhub-core/src/connectivity.rs", 1, "default_http_client (facade agent) for the re-probe: run_probe_if_due sends nothing while on; the net log speed test calls offline::refuse first"),

@@ -26,8 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +34,7 @@ use crate::harness::approval::{decide, GateOutcome, Step};
 use crate::harness::at_rest::{self, Locked, AAD_EGRESS};
 use crate::harness::consent::ConsentLedger;
 use crate::harness::hard::HardClass;
-use crate::harness::park::{post_park, wait_park, ParkRequest};
-use crate::harness::span::{append_span, read_turn_context, Origin, Span};
+use crate::harness::span::Origin;
 
 /// The paired computers reached through the LAN hub (`/sync`).
 pub const HUB_DEST: &str = "hub";
@@ -178,7 +176,7 @@ pub(crate) fn check(
     (
         GateOutcome::Park {
             reason: format!(
-                "hard-class {}: {} to {dest} ({}) with no grant — Always cannot skip",
+                "hard-class {}: {} to {dest} ({}) with no grant, so the send rail kept it here. Nothing was sent.",
                 class.as_str(),
                 class.label(),
                 classes.join(", ")
@@ -426,39 +424,6 @@ pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String>
     }
 }
 
-/// The guard for a call that can wait on the user (Spike-4c, path E): on a
-/// hard Send it posts a park file the cabin shows as a hard card and waits.
-/// Approve logs one `approved_once` line and returns Ok; Deny, Esc, halt, or
-/// [`APPROVAL_TTL`] return Err and nothing is sent. The card text is the tool,
-/// host, and classes only.
-///
-/// [`APPROVAL_TTL`]: crate::harness::APPROVAL_TTL
-pub fn guard_or_park(
-    config_dir: &Path,
-    req: &EgressReq<'_>,
-    tool: &str,
-    halted: &mut dyn FnMut() -> bool,
-) -> Result<(), String> {
-    guard_or_park_within(config_dir, req, tool, crate::harness::APPROVAL_TTL, halted)
-}
-
-pub(crate) fn guard_or_park_within(
-    config_dir: &Path,
-    req: &EgressReq<'_>,
-    tool: &str,
-    ttl: Duration,
-    halted: &mut dyn FnMut() -> bool,
-) -> Result<(), String> {
-    park_unless_allowed(
-        config_dir,
-        req,
-        tool,
-        ttl,
-        halted,
-        guard_egress(config_dir, req),
-    )
-}
-
 /// The guard for a call to a provider you added (Router R3b). It goes only
 /// under your destination grant covering every class it carries: chat alone
 /// is not enough, unlike [`guard_egress`]. Allowed ⇒ one `egress.jsonl` line
@@ -492,76 +457,6 @@ pub fn guard_provider(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
         }
     }
     outcome
-}
-
-/// [`guard_provider`] for a call that can wait on you: with no grant it posts
-/// a hard send card and waits. Approve logs one `approved_once` line; Deny,
-/// Esc, halt or the timeout send nothing.
-pub fn provider_or_park(
-    config_dir: &Path,
-    req: &EgressReq<'_>,
-    tool: &str,
-    ttl: Duration,
-    halted: &mut dyn FnMut() -> bool,
-) -> Result<(), String> {
-    park_unless_allowed(
-        config_dir,
-        req,
-        tool,
-        ttl,
-        halted,
-        guard_provider(config_dir, req),
-    )
-}
-
-fn park_unless_allowed(
-    config_dir: &Path,
-    req: &EgressReq<'_>,
-    tool: &str,
-    ttl: Duration,
-    halted: &mut dyn FnMut() -> bool,
-    outcome: GateOutcome,
-) -> Result<(), String> {
-    // The card goes to the app's inbox, where the person sees it.
-    let config_dir = &shared_dir(config_dir);
-    let (reason, class) = match outcome {
-        GateOutcome::Allow | GateOutcome::AutoBackup { .. } => return Ok(()),
-        GateOutcome::Refuse { reason } => return Err(reason),
-        GateOutcome::Park { reason, hard, .. } => (reason, hard.unwrap_or(HardClass::Send)),
-    };
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = format!(
-        "egress-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    );
-    let dest = egress_dest(req.target);
-    let classes: Vec<&str> = req.data.iter().map(|c| c.label()).collect();
-    let action = format!("{tool} → {dest} ({})", classes.join(", "));
-    let park = ParkRequest {
-        id: id.clone(),
-        path: "E".into(),
-        tool: tool.into(),
-        action: action.clone(),
-        class: class.as_str().into(),
-        ts_ms: grokhub_core::now_ms(),
-    };
-    post_park(config_dir, &park).map_err(|why| format!("not sent: {why}"))?;
-    let ctx = read_turn_context(config_dir);
-    let trace = if ctx.chat_id.is_empty() {
-        "egress"
-    } else {
-        ctx.chat_id.as_str()
-    };
-    let span = Span::hard_park(trace, tool, &action, class)
-        .on_path("E")
-        .in_turn(&ctx.chat_id, ctx.turn)
-        .from_origin(req.origin);
-    let _ = append_span(config_dir, &span);
-    if !wait_park(config_dir, &id, ttl, Duration::from_millis(200), halted) {
-        return Err(format!("{reason}. Denied: nothing was sent."));
-    }
-    record_approved_once(config_dir, req).map_err(|why| format!("not sent: {why}"))
 }
 
 fn line_for(req: &EgressReq<'_>, dest: &str, basis: &str, grant_id: &str) -> EgressLine {
@@ -678,10 +573,10 @@ mod tests {
         (p.clone(), DirGuard(p))
     }
 
-    fn send_park(dest: &str, classes: &str) -> GateOutcome {
+    fn send_rail(dest: &str, classes: &str) -> GateOutcome {
         GateOutcome::Park {
             reason: format!(
-                "hard-class send: Send to {dest} ({classes}) with no grant — Always cannot skip"
+                "hard-class send: Send to {dest} ({classes}) with no grant, so the send rail kept it here. Nothing was sent."
             ),
             hard: Some(HardClass::Send),
             needs_user: true,
@@ -732,7 +627,7 @@ mod tests {
                 data: &[DataClass::Sensitive],
                 ledger: &none
             }),
-            send_park("api.x.ai", "sensitive"),
+            send_rail("api.x.ai", "sensitive"),
             "sensitive data needs a grant even to xAI"
         );
     }
@@ -746,7 +641,7 @@ mod tests {
                 data: &[DataClass::Personal],
                 ledger: &none
             }),
-            send_park("example.org", "personal")
+            send_rail("example.org", "personal")
         );
         assert_eq!(
             decide(Step::Egress {
@@ -754,7 +649,7 @@ mod tests {
                 data: HUB_SYNC_DATA,
                 ledger: &none
             }),
-            send_park("hub", "chat, personal")
+            send_rail("hub", "chat, personal")
         );
         assert_eq!(
             decide(Step::Egress {
@@ -788,13 +683,9 @@ mod tests {
             guard_quiet(&d, &EgressReq::new("https://example.org/feed", &[])),
             Err(MSG.to_string())
         );
-        // A send that would wait on a card refuses at once: no park file.
+        // A personal send refuses at once: no park file.
         let upload = EgressReq::new("https://example.org/upload", &[DataClass::Personal]);
-        assert_eq!(
-            guard_or_park(&d, &upload, "web_fetch", &mut || false),
-            Err(MSG.to_string())
-        );
-        assert!(!crate::harness::park_dir(&d).exists());
+        assert_eq!(guard_quiet(&d, &upload), Err(MSG.to_string()));
         assert!(read_egress(&d).is_empty(), "nothing left, nothing logged");
         // This computer and the LAN still go.
         let local = EgressReq::new("http://127.0.0.1:4711/v1/responses", &[DataClass::Chat]);
@@ -803,7 +694,7 @@ mod tests {
         assert_eq!(guard_egress(&d, &printer), GateOutcome::Allow);
         assert_eq!(
             guard_egress(&d, &EgressReq::new(HUB_DEST, HUB_SYNC_DATA)),
-            send_park("hub", "chat, personal"),
+            send_rail("hub", "chat, personal"),
             "the LAN hub keeps its own card"
         );
     }
@@ -812,7 +703,7 @@ mod tests {
     fn grant_allows_and_revoke_blocks_again() {
         let (d, _g) = dir("grant");
         let req = EgressReq::new("https://example.org/upload", &[DataClass::Personal]);
-        assert_eq!(guard_egress(&d, &req), send_park("example.org", "personal"));
+        assert_eq!(guard_egress(&d, &req), send_rail("example.org", "personal"));
         assert!(read_egress(&d).is_empty(), "a blocked call logs nothing");
         let g = grant_destination(
             &d,
@@ -829,7 +720,7 @@ mod tests {
         assert_eq!(log[0].basis, "grant");
         assert_eq!(log[0].data_classes, vec![DataClass::Personal]);
         assert_eq!(revoke_grant(&d, &g.id), Ok(true));
-        assert_eq!(guard_egress(&d, &req), send_park("example.org", "personal"));
+        assert_eq!(guard_egress(&d, &req), send_rail("example.org", "personal"));
         assert_eq!(read_egress(&d).len(), 1);
     }
 
@@ -851,7 +742,7 @@ mod tests {
         assert_eq!(shared_dir(&home), d);
         assert_eq!(
             guard_egress(&home, &req),
-            send_park("example.org", "personal")
+            send_rail("example.org", "personal")
         );
         let g = grant_destination(
             &d,
@@ -998,7 +889,7 @@ mod tests {
         store.forget();
         at_rest::use_key_store_for(&d, store.clone());
         // The ledger is locked too, so the grant no longer applies: back to the hard card.
-        assert_eq!(guard_egress(&d, &req), send_park("example.org", "personal"));
+        assert_eq!(guard_egress(&d, &req), send_rail("example.org", "personal"));
         let model = EgressReq::new("https://api.x.ai/v1/responses", &[DataClass::Chat]);
         assert_eq!(
             guard_egress(&d, &model),
@@ -1108,55 +999,38 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_send_times_out_to_deny_and_sends_nothing() {
-        let (d, _g) = dir("park-ttl");
+    fn a_personal_send_with_no_grant_is_refused_by_the_send_rail_and_sends_nothing() {
+        let (d, _g) = dir("send-rail");
         let req = EgressReq::new("https://example.org/upload", &[DataClass::Personal]);
         let started = std::time::Instant::now();
-        let got = guard_or_park_within(
-            &d,
-            &req,
-            "web_fetch",
-            Duration::from_millis(60),
-            &mut || false,
-        );
         assert_eq!(
-            got,
-            Err("hard-class send: Send to example.org (personal) with no grant — Always cannot skip. Denied: nothing was sent.".into())
+            guard_quiet(&d, &req),
+            Err("hard-class send: Send to example.org (personal) with no grant, so the send rail kept it here. Nothing was sent.".into())
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(
-            crate::harness::pending_parks(&d).is_empty(),
-            "the card is gone after TTL"
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "refused at once, no wait"
         );
         assert!(
             read_egress(&d).is_empty(),
             "no line for a send that never left"
         );
-        // Model hosts, plain reads, and loopback never wait on a card.
+        // Model hosts, plain reads, and loopback still go.
         assert_eq!(
-            guard_or_park(
+            guard_quiet(
                 &d,
-                &EgressReq::new("https://api.x.ai/v1/x", &[DataClass::Personal]),
-                "t",
-                &mut || false
+                &EgressReq::new("https://api.x.ai/v1/x", &[DataClass::Personal])
             ),
             Ok(())
         );
         assert_eq!(
-            guard_or_park(
-                &d,
-                &EgressReq::new("https://example.org/feed", &[]),
-                "t",
-                &mut || false
-            ),
+            guard_quiet(&d, &EgressReq::new("https://example.org/feed", &[])),
             Ok(())
         );
         assert_eq!(
-            guard_or_park(
+            guard_quiet(
                 &d,
-                &EgressReq::new("http://localhost:9/x", &[DataClass::Personal]),
-                "t",
-                &mut || false
+                &EgressReq::new("http://localhost:9/x", &[DataClass::Personal])
             ),
             Ok(())
         );

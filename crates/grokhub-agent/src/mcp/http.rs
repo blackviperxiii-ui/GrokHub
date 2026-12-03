@@ -155,11 +155,10 @@ impl HttpConn {
         retry_safe: bool,
     ) -> Result<(String, bool, Value), String> {
         // Tool args are chat, or personal when they carry a recall-pack line.
-        // A hard Send waits on the cabin's card; Deny sends nothing.
+        // A hard Send with no grant is refused by the send rail.
         let data = crate::harness::model_text_classes(&args.to_string());
         let req = crate::harness::EgressReq::new(&self.post_url, data);
-        let tool = format!("mcp:{}", self.server);
-        crate::harness::guard_or_park(&crate::perm::config_dir(), &req, &tool, &mut || stop())?;
+        crate::harness::guard_quiet(&crate::perm::config_dir(), &req)?;
         match self.send_call(name, args, key, timeout, stop) {
             Err(err) if retry_safe && super::idem::maybe_ran(&err) && !stop() => {
                 self.send_call(name, args, key, timeout, stop)
@@ -1107,7 +1106,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mcp_memory_to_an_ungranted_server_parks_and_sends_nothing_until_approved() {
+    fn mcp_memory_to_an_ungranted_server_is_refused_by_the_send_rail_and_chat_still_goes() {
         let dir = hx::test_dir("mcp-egress");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = hx::RecallScope::enter(vec![MEMORY.to_string()]);
@@ -1127,7 +1126,6 @@ pub(crate) mod tests {
         assert!(log[0].data_classes.is_empty());
 
         let args = json!({"note": format!("remember: {MEMORY}")});
-        let deny = hx::answer_next_park(dir.clone(), false);
         let err = c
             .call(
                 "echo",
@@ -1138,71 +1136,56 @@ pub(crate) mod tests {
                 false,
             )
             .unwrap_err();
-        let card = deny.join().unwrap().expect("a hard card was posted");
-        assert_eq!((card.path.as_str(), card.class.as_str()), ("E", "send"));
-        assert_eq!(card.action, "mcp:box → mcp.example.test (chats, memory)");
-        assert!(err.contains("Denied: nothing was sent"), "{err}");
+        assert_eq!(
+            err,
+            "hard-class send: Send to mcp.example.test (chat, personal) with no grant, so the send rail kept it here. Nothing was sent."
+        );
         assert_eq!(
             server.calls.load(Ordering::SeqCst),
             0,
-            "a denied card sends nothing"
+            "the rail sends nothing"
         );
         assert_eq!(server.requests.load(Ordering::SeqCst), handshake);
-        assert_eq!(hx::read_egress(&dir).len(), 1, "no line for a denied send");
+        assert_eq!(hx::read_egress(&dir).len(), 1, "no line for a refused send");
 
-        let approve = hx::answer_next_park(dir.clone(), true);
+        // The same tool with chat-only args goes, with one line.
         let (text, failed, _) = c
             .call(
                 "echo",
-                &args,
+                &json!({"note": "hello"}),
                 None,
                 Duration::from_secs(5),
                 &|| false,
                 false,
             )
             .unwrap();
-        assert!(approve.join().unwrap().is_some());
         assert_eq!((text.as_str(), failed), ("counted", false));
-        assert_eq!(
-            server.calls.load(Ordering::SeqCst),
-            1,
-            "approve once sends exactly once"
-        );
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
         let log = hx::read_egress(&dir);
         assert_eq!(log.len(), 2, "{log:?}");
-        assert_eq!(log[1].dest, "mcp.example.test");
-        assert_eq!(log[1].basis, "approved_once");
         assert_eq!(
-            log[1].data_classes,
-            vec![DataClass::Chat, DataClass::Personal]
-        );
-        let spans = hx::read_spans(&dir, "egress").unwrap();
-        assert_eq!(
-            spans
-                .iter()
-                .filter(|s| s.decision == "park" && s.path == "E")
-                .count(),
-            2
+            (log[1].dest.as_str(), log[1].basis.as_str()),
+            ("mcp.example.test", "chat")
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn stop_while_an_mcp_send_waits_on_its_card_gives_up_and_sends_nothing() {
+    fn an_mcp_memory_send_is_refused_at_once_with_stop_pressed_and_sends_nothing() {
         let dir = hx::test_dir("mcp-egress-stop");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = hx::RecallScope::enter(vec![MEMORY.to_string()]);
         let server = Counting::start();
         let mut c = conn(&server);
         let args = json!({"note": format!("remember: {MEMORY}")});
-        // Nobody answers the card; Stop is already pressed.
+        // Stop is already pressed; the send rail refuses before any wait.
         let started = std::time::Instant::now();
         let err = c
             .call("echo", &args, None, Duration::from_secs(5), &|| true, false)
             .unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "it did not wait out the card"
+            "it did not wait"
         );
         assert!(!err.is_empty());
         assert_eq!(server.calls.load(Ordering::SeqCst), 0, "nothing was sent");

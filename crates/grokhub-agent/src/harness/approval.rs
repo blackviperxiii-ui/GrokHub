@@ -227,7 +227,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             let class = HardClass::Send;
             return GateOutcome::Park {
                 reason: format!(
-                    "hard-class {}: {} to {dest} ({}) with no grant — Always cannot skip",
+                    "hard-class {}: {} to {dest} ({}) with no grant: allow it in Settings > AI models. Nothing was sent.",
                     class.as_str(),
                     class.label(),
                     if classes.is_empty() {

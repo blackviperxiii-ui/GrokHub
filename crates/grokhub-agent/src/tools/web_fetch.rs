@@ -169,32 +169,22 @@ pub(crate) fn schema() -> Value {
 
 /// The fetch with this workspace's permission rules, which each redirect hop
 /// goes through ([`hop_rules`]).
-pub(crate) fn run_with_ports(
-    args: &Value,
-    workspace: &Path,
-    stop: &dyn Fn() -> bool,
-) -> ToolOutput {
+pub(crate) fn run_with_ports(args: &Value, workspace: &Path) -> ToolOutput {
     match super::ports::current().fetch {
         Some(fetch) => {
             let rules = crate::perm::Policy::load(workspace).rules;
-            run(args, fetch.as_ref(), &rules, stop)
+            run(args, fetch.as_ref(), &rules)
         }
         None => ToolOutput::err(super::NO_WEB_PORT),
     }
 }
 
-/// `stop` is cancel or Halt: it denies a hard Send card that is waiting.
-pub(crate) fn run(
-    args: &Value,
-    fetch: &dyn PageFetch,
-    rules: &[Rule],
-    stop: &dyn Fn() -> bool,
-) -> ToolOutput {
+pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, rules: &[Rule]) -> ToolOutput {
     let url = super::str_field(args, "url");
     if url.is_empty() {
         return ToolOutput::err("url is required");
     }
-    match fetch_markdown(&url, fetch, rules, stop) {
+    match fetch_markdown(&url, fetch, rules) {
         Ok(text) => ToolOutput::ok(super::fence::fence("web_fetch", &text)),
         Err(err) => ToolOutput::err(err),
     }
@@ -243,13 +233,11 @@ fn fetch_markdown_user(raw: &str, fetch: &dyn PageFetch) -> Result<String, Strin
 
 /// EgressGuard (Spike-4c) before each hop: the URL is one the model picked, so
 /// it is chat, or personal when it carries a recall-pack line. A redirect to a
-/// new host asks again. A hard Send that is not approved sends nothing.
-fn guard_hop(url: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
+/// new host is checked again. A hard Send with no grant sends nothing.
+fn guard_hop(url: &str) -> Result<(), String> {
     let data = crate::harness::model_text_classes(url);
     let req = crate::harness::EgressReq::new(url, data);
-    crate::harness::guard_or_park(&crate::perm::config_dir(), &req, "web_fetch", &mut || {
-        stop()
-    })
+    crate::harness::guard_quiet(&crate::perm::config_dir(), &req)
 }
 
 /// The gate judged the URL the model asked for (`start`); a redirect hop
@@ -278,12 +266,7 @@ fn hop_rules(start: &str, hop: &UrlParts, rules: &[Rule]) -> Result<(), String> 
     Ok(())
 }
 
-fn fetch_markdown(
-    raw: &str,
-    fetch: &dyn PageFetch,
-    rules: &[Rule],
-    stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+fn fetch_markdown(raw: &str, fetch: &dyn PageFetch, rules: &[Rule]) -> Result<String, String> {
     let mut current = parse_public_url(raw)?;
     let mut seen = HashSet::new();
     let mut redirects = 0u32;
@@ -293,7 +276,7 @@ fn fetch_markdown(
             return Err("redirect loop".into());
         }
         check_ssrf(&current, fetch)?;
-        guard_hop(&url, stop)?;
+        guard_hop(&url)?;
         let resp = fetch.get(&url)?;
         if is_redirect(resp.status) {
             redirects = redirects.saturating_add(1);
@@ -919,7 +902,7 @@ mod tests {
     fn with_no_network_installed_the_web_tools_ask_for_no_sign_in() {
         let _none = super::super::ports::enter(super::super::ports::Ports::default());
         let ws = std::env::temp_dir();
-        let fetch = run_with_ports(&json!({"url": "https://example.com/"}), &ws, &|| false);
+        let fetch = run_with_ports(&json!({"url": "https://example.com/"}), &ws);
         let search = super::super::web_search::run_with_ports(&json!({"query": "rust"}), &|| false);
         for out in [fetch, search] {
             assert!(out.failed);
@@ -1032,7 +1015,7 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = crate::harness::test_dir(&format!("web-fetch-{n}"));
         let _cfg = crate::perm::ConfigGuard::set(&dir);
-        let out = super::run(args, fetch, rules, &|| false);
+        let out = super::run(args, fetch, rules);
         let _ = std::fs::remove_dir_all(dir);
         out
     }
@@ -1578,10 +1561,9 @@ mod tests {
     }
 
     /// Spike-4c: a URL that carries a recall-pack line is personal. To a host
-    /// with no grant it parks a hard Send: Deny fetches nothing, Approve once
-    /// fetches exactly once and logs one `approved_once` line.
+    /// with no grant the send rail refuses it: nothing is fetched or logged.
     #[test]
-    fn web_fetch_memory_in_the_url_parks_and_fetches_nothing_until_approved() {
+    fn web_fetch_memory_in_the_url_is_refused_by_the_send_rail_and_fetches_nothing() {
         let dir = crate::harness::test_dir("web-fetch-park");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = crate::harness::RecallScope::enter(vec![MEMORY.to_string()]);
@@ -1589,39 +1571,14 @@ mod tests {
         let fetch = Scripted::new()
             .host("example.org", vec![IpAddr::from([203, 0, 113, 9])])
             .page(url, text_page(b"ferry times"));
-        let deny = crate::harness::answer_next_park(dir.clone(), false);
-        let out = super::run(&args(url), &fetch, &[], &|| false);
-        let card = deny.join().unwrap().expect("hard card");
-        assert_eq!(card.action, "web_fetch → example.org (chats, memory)");
-        assert_eq!(card.class, "send");
-        assert!(
-            out.failed && out.text.contains("nothing was sent"),
-            "{}",
-            out.text
-        );
-        assert_eq!(gets(&fetch), 0, "a denied card fetches nothing");
-        assert!(crate::harness::read_egress(&dir).is_empty());
-
-        let approve = crate::harness::answer_next_park(dir.clone(), true);
-        let out = super::run(&args(url), &fetch, &[], &|| false);
-        assert!(approve.join().unwrap().is_some());
-        assert!(!out.failed, "{}", out.text);
-        assert_eq!(gets(&fetch), 1, "approve once fetches once");
-        let log = crate::harness::read_egress(&dir);
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert_eq!(
-            (log[0].dest.as_str(), log[0].basis.as_str()),
-            ("example.org", "approved_once")
-        );
-
-        // A halt (the turn's stop) denies a waiting card: still nothing fetched.
-        let out = super::run(&args(url), &fetch, &[], &|| true);
+        let out = super::run(&args(url), &fetch, &[]);
         assert!(out.failed, "{}", out.text);
-        assert_eq!(gets(&fetch), 1);
-        assert!(
-            crate::harness::pending_parks(&dir).is_empty(),
-            "the park file is gone"
+        assert_eq!(
+            out.text,
+            "hard-class send: Send to example.org (chat, personal) with no grant, so the send rail kept it here. Nothing was sent."
         );
+        assert_eq!(gets(&fetch), 0, "the rail fetches nothing");
+        assert!(crate::harness::read_egress(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1644,7 +1601,6 @@ mod tests {
             &args("https://example.com/go?token=sk-abcdefghijklmnopqrstuv"),
             &fetch,
             &[],
-            &|| false,
         );
         assert!(!out.failed, "{}", out.text);
         assert_eq!(gets(&fetch), 2);

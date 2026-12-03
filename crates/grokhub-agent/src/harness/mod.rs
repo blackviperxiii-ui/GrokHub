@@ -161,10 +161,9 @@ pub use detect::{
 pub(crate) use egress::shared_dir;
 pub use egress::{
     append_egress, current_origin, current_recall, egress_dest, egress_path, guard_egress,
-    guard_or_park, guard_provider, guard_quiet, is_local_dest, is_model_host, model_text_classes,
-    provider_or_park, read_egress, read_egress_report, record_approved_once, DataClass,
-    EgressBasis, EgressLine, EgressRead, EgressReq, OriginScope, RecallScope, EGRESS_FILE,
-    HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
+    guard_provider, guard_quiet, is_local_dest, is_model_host, model_text_classes, read_egress,
+    read_egress_report, record_approved_once, DataClass, EgressBasis, EgressLine, EgressRead,
+    EgressReq, OriginScope, RecallScope, EGRESS_FILE, HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
 };
 pub use evidence::{
     evidence_summary, latest_evidence_turn, run_evidence, RunEvidence, EVIDENCE_LINES_CAP,
@@ -233,24 +232,4 @@ pub(crate) fn test_dir(label: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&p).expect("harness test dir");
     use_key_store_for(&p, std::sync::Arc::new(MemoryKeyStore::new()));
     p
-}
-
-/// Test stand-in for the cabin's click: answer the first park that shows up
-/// under `dir` (Approve or Deny) and hand back what the card would show.
-#[cfg(test)]
-pub(crate) fn answer_next_park(
-    dir: std::path::PathBuf,
-    approve: bool,
-) -> std::thread::JoinHandle<Option<ParkRequest>> {
-    std::thread::spawn(move || {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < until {
-            if let Some(req) = pending_parks(&dir).into_iter().next() {
-                answer_park(&dir, &req.id, approve).expect("answer park");
-                return Some(req);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        None
-    })
 }

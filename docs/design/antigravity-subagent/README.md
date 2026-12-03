@@ -151,9 +151,9 @@ through `route::call_model`.
 - **Data leaves the machine.** AGY sends the folder's content to Google, and
   Google's terms say interactions may be reviewed by staff and used to improve
   products unless the user turned that off in AGY's own settings. So the first
-  hand-off needs an egress consent grant for the Google host, with a plain
-  card ("this folder goes to Google's agent"), through the same
-  `guard_or_park` path other outbound calls use. The child process is not a
+  hand-off needs an egress grant for the Google host, checked by the same
+  send rail (`guard_quiet`) other outbound calls use: no grant, nothing
+  goes. The child process is not a
   `ureq` call, so it gets its own row in the egress coverage list.
 - **Backup first.** Because AGY edits files, the tool takes the pre-action
   backup (Order 0.1172, `crates/grokhub-agent/src/harness/backup.rs`) of the

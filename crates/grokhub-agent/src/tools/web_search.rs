@@ -405,8 +405,8 @@ fn search(
         blocked: Vec::new(),
     };
     match settings.backend {
-        Backend::Searxng => search_searxng(query, &settings.searxng_url, fetch, stop).map(one),
-        Backend::Brave => search_brave(query, config_dir, fetch, stop).map(|hits| Found {
+        Backend::Searxng => search_searxng(query, &settings.searxng_url, fetch).map(one),
+        Backend::Brave => search_brave(query, config_dir, fetch).map(|hits| Found {
             from: Source::Brave,
             ..one(hits)
         }),
@@ -450,22 +450,19 @@ fn search_chain(
                 &grokhub_core::pulse_sources::duckduckgo_lite_url(query),
                 grokhub_core::pulse_sources::parse_duckduckgo_lite,
                 fetch,
-                stop,
             ),
             Source::DuckDuckGoHtml => keyless(
                 &grokhub_core::pulse_sources::duckduckgo_html_url(query),
                 grokhub_core::pulse_sources::parse_duckduckgo_html,
                 fetch,
-                stop,
             ),
             Source::Wikipedia => keyless(
                 &grokhub_core::pulse_sources::wikipedia_opensearch_url(query),
                 grokhub_core::pulse_sources::parse_wikipedia_opensearch,
                 fetch,
-                stop,
             ),
-            Source::Searxng => keyed(search_searxng(query, &settings.searxng_url, fetch, stop)),
-            Source::Brave => keyed(search_brave(query, config_dir, fetch, stop)),
+            Source::Searxng => keyed(search_searxng(query, &settings.searxng_url, fetch)),
+            Source::Brave => keyed(search_brave(query, config_dir, fetch)),
         };
         match answer {
             Answer::Hits(hits) if !hits.is_empty() || source.whole_web() => {
@@ -493,9 +490,8 @@ fn keyless(
     url: &str,
     parse: fn(&str, usize) -> Vec<grokhub_core::pulse_sources::WebHit>,
     fetch: &dyn PageFetch,
-    stop: &dyn Fn() -> bool,
 ) -> Answer {
-    if let Err(err) = guard_hop(url, stop) {
+    if let Err(err) = guard_hop(url) {
         return Answer::Failed(err);
     }
     let resp = match fetch.get(url) {
@@ -588,16 +584,14 @@ fn all_failed(tried: &[Source], blocked: &[Source], failed: &[Source]) -> String
     out
 }
 
-fn guard_hop(url: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
+fn guard_hop(url: &str) -> Result<(), String> {
     let data = crate::harness::model_text_classes(url);
     let req = crate::harness::EgressReq::new(url, data);
-    crate::harness::guard_or_park(&crate::perm::config_dir(), &req, "web_search", &mut || {
-        stop()
-    })
+    crate::harness::guard_quiet(&crate::perm::config_dir(), &req)
 }
 
-fn get_text(url: &str, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) -> Result<String, String> {
-    guard_hop(url, stop)?;
+fn get_text(url: &str, fetch: &dyn PageFetch) -> Result<String, String> {
+    guard_hop(url)?;
     ok_text(fetch.get(url)?)
 }
 
@@ -649,12 +643,7 @@ fn saved_server_get(base: &str, url: &str) -> Result<super::web_fetch::FetchResp
     }
 }
 
-fn search_searxng(
-    query: &str,
-    base: &str,
-    fetch: &dyn PageFetch,
-    stop: &dyn Fn() -> bool,
-) -> Result<Vec<Hit>, String> {
+fn search_searxng(query: &str, base: &str, fetch: &dyn PageFetch) -> Result<Vec<Hit>, String> {
     let base = base.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(format!("SearXNG needs a URL in {SETTINGS_PATH}."));
@@ -667,12 +656,12 @@ fn search_searxng(
         grokhub_core::pulse_sources::query_value(query)
     );
     let body = if on_your_network(&searxng_host(base)) {
-        guard_hop(&url, stop)?;
+        guard_hop(&url)?;
         saved_server_get(base, &url)
             .and_then(ok_text)
             .map_err(saved_server_refusal)?
     } else {
-        get_text(&url, fetch, stop).map_err(|e| {
+        get_text(&url, fetch).map_err(|e| {
             if is_refused_private(&e) {
                 fix_in_settings(SEARXNG_NAME_PRIVATE)
             } else {
@@ -716,7 +705,6 @@ fn search_brave(
     query: &str,
     config_dir: &std::path::Path,
     fetch: &dyn PageFetch,
-    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Hit>, String> {
     let key = brave_key(config_dir)?
         .ok_or_else(|| format!("Brave Search needs an API key in {SETTINGS_PATH}."))?;
@@ -725,7 +713,7 @@ fn search_brave(
         grokhub_core::pulse_sources::query_value(query),
         MAX_RESULTS
     );
-    guard_hop(&url, stop)?;
+    guard_hop(&url)?;
     // Brave needs an API key header; PageFetch::get has no headers. Use the HTTP
     // facade directly with the same public-only resolver as web_fetch.
     let _ = fetch; // SSRF path still goes through guard_hop + public host below.
