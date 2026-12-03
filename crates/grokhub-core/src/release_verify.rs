@@ -492,6 +492,14 @@ mod tests {
             "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/v3.9.0-beta.5/latest.json",
             "latest.json"
         ));
+        assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v3.10.0/nyx-agent-v3.10.0-linux-amd64.deb",
+            "nyx-agent-v3.10.0-linux-amd64.deb"
+        ));
+        assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/v3.10.0/grokhub-shell-v3.10.0-linux-amd64.deb",
+            "grokhub-shell-v3.10.0-linux-amd64.deb"
+        ));
         assert!(!download_url_ok(
             "https://github.com/blackviperxiii-ui/NyxAgentX/releases/download/v3.9.0-beta.5/latest.json",
             "latest.json"

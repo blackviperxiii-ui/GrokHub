@@ -34,10 +34,22 @@ use crate::game_watch_dota::{self, DotaState};
 pub const GSI_PORT: u16 = 29174;
 /// The cfg file name, the same in every supported game.
 pub const CFG_FILE: &str = "gamestate_integration_loadout.cfg";
-/// The first line of every cfg Loadout writes. Removal checks for it, so a
-/// file of the same name that Loadout didn't write is left alone.
+/// Target GSI cfg file name for the Nyx Agent internal rename.
+pub const NEW_CFG_FILE: &str = "gamestate_integration_nyx.cfg";
+/// Legacy GSI cfg file name preserved for compatibility removal.
+pub const LEGACY_CFG_FILE: &str = "gamestate_integration_loadout.cfg";
+/// The first line of every cfg this app writes. Removal checks for either
+/// marker, so a foreign file of the same name is left alone.
 pub const CFG_MARKER: &str =
     "// Written by Loadout's game watcher. Turning the watcher off in Loadout's Settings removes this file.";
+/// Target marker line for Nyx Agent GSI cfg files.
+pub const NEW_CFG_MARKER: &str =
+    "// Written by Nyx Agent's game watcher. Turning the watcher off in Nyx Agent's Settings removes this file.";
+
+/// True when `text` carries this app's current or legacy GSI ownership marker.
+pub fn is_owned_cfg(text: &str) -> bool {
+    text.starts_with(NEW_CFG_MARKER) || text.starts_with(CFG_MARKER)
+}
 /// The token file, under the config dir.
 pub const TOKEN_FILE: &str = "game-watch/gsi-token";
 /// The biggest POST body read. The cfg asks only for the few blocks the
@@ -226,20 +238,29 @@ pub fn write_cfg(
     Ok(path)
 }
 
-/// Remove Loadout's cfg from one game's folder. Only a file that starts with
-/// `CFG_MARKER` goes; nothing else in the folder is touched. True when a
-/// file was removed.
+/// Remove this app's GSI cfg (current or legacy filename) from one game's
+/// folder. Only a file that starts with [`is_owned_cfg`] goes; a foreign file
+/// of the same name is left alone. True when at least one file was removed.
 pub fn remove_cfg(game: GsiGame, game_dir: &Path) -> Result<bool, String> {
-    let path = game.cfg_path(game_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(false);
+    let root = game.cfg_root(game_dir);
+    let dir = match game {
+        GsiGame::Cs2 => root,
+        GsiGame::Dota2 => root.join("gamestate_integration"),
     };
-    if !text.starts_with(CFG_MARKER) {
-        return Ok(false);
+    let mut removed = false;
+    for name in [NEW_CFG_FILE, LEGACY_CFG_FILE] {
+        let path = dir.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !is_owned_cfg(&text) {
+            continue;
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Couldn't remove the {} game watcher file: {e}", game.name()))?;
+        removed = true;
     }
-    std::fs::remove_file(&path)
-        .map(|()| true)
-        .map_err(|e| format!("Couldn't remove the {} game watcher file: {e}", game.name()))
+    Ok(removed)
 }
 
 /// Write the cfg into every supported game found under `steam_root`.
@@ -950,5 +971,32 @@ mod tests {
         assert_eq!(GsiGame::from_app_id(730), Some(GsiGame::Cs2));
         assert_eq!(GsiGame::from_app_id(570), Some(GsiGame::Dota2));
         assert_eq!(GsiGame::from_app_id(440), None);
+    }
+
+    #[test]
+    fn remove_cfg_recognizes_both_nyx_and_legacy_markers_and_spares_foreign_files() {
+        let root = std::env::temp_dir().join(format!("gh-gsi-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_dir = GsiGame::Cs2.cfg_root(&root);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Owned legacy file is removed.
+        let legacy = cfg_dir.join(LEGACY_CFG_FILE);
+        std::fs::write(&legacy, format!("{CFG_MARKER}\n\"Loadout\" {{}}\n")).unwrap();
+        assert_eq!(remove_cfg(GsiGame::Cs2, &root), Ok(true));
+        assert!(!legacy.exists());
+
+        // Owned Nyx Agent file is removed.
+        let nyx = cfg_dir.join(NEW_CFG_FILE);
+        std::fs::write(&nyx, format!("{NEW_CFG_MARKER}\n\"Nyx Agent\" {{}}\n")).unwrap();
+        assert_eq!(remove_cfg(GsiGame::Cs2, &root), Ok(true));
+        assert!(!nyx.exists());
+
+        // Foreign file with the legacy filename is left untouched.
+        std::fs::write(&legacy, "// Custom user GSI file\n").unwrap();
+        assert_eq!(remove_cfg(GsiGame::Cs2, &root), Ok(false));
+        assert!(legacy.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

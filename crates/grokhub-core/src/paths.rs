@@ -27,11 +27,69 @@ pub fn user_home_in(
     }
 }
 
-/// `GROKHUB_CONFIG` when it names a folder (blank counts as unset).
+/// `NYX_CONFIG`, falling back to `GROKHUB_CONFIG`, when it names a folder
+/// (blank counts as unset).
 pub fn env_config_dir() -> Option<PathBuf> {
-    let raw = std::env::var("GROKHUB_CONFIG").ok()?;
-    let raw = raw.trim();
-    (!raw.is_empty()).then(|| PathBuf::from(raw))
+    crate::brand::env_var_compat("NYX_CONFIG", "GROKHUB_CONFIG").map(PathBuf::from)
+}
+
+/// Outcome of [`migrate_dir_if_needed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirMigration {
+    /// Target already existed; neither folder was overwritten or deleted.
+    KeptExistingNew,
+    /// Legacy folder did not exist; nothing to migrate.
+    NothingToMigrate,
+    /// Legacy folder was moved to the new path on the same volume.
+    Moved,
+    /// Legacy folder was copied to the new path (cross-volume fallback).
+    Copied,
+}
+
+/// Idempotently migrate a data directory from `old` to `new` without ever
+/// deleting the only copy or clobbering an existing `new` directory.
+pub fn migrate_dir_if_needed(
+    old: &std::path::Path,
+    new: &std::path::Path,
+) -> Result<DirMigration, std::io::Error> {
+    if new.exists() {
+        return Ok(DirMigration::KeptExistingNew);
+    }
+    if !old.exists() {
+        return Ok(DirMigration::NothingToMigrate);
+    }
+    if let Some(parent) = new.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(old, new) {
+        Ok(()) => Ok(DirMigration::Moved),
+        Err(_) => {
+            let staging = new.with_extension("migrating-tmp");
+            if staging.exists() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            copy_dir_recursive(old, &staging)?;
+            std::fs::rename(&staging, new)?;
+            let _ = std::fs::remove_dir_all(old);
+            Ok(DirMigration::Copied)
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// The app's own data folder when nothing pins another one:
@@ -58,7 +116,7 @@ fn default_config_dir_in(
     }
 }
 
-/// `GROKHUB_CONFIG`, else [`default_config_dir`].
+/// `NYX_CONFIG` / `GROKHUB_CONFIG`, else [`default_config_dir`].
 pub fn config_dir() -> PathBuf {
     env_config_dir().unwrap_or_else(default_config_dir)
 }
@@ -350,6 +408,62 @@ mod tests {
         let kept = ensure_chat_workspace(&missing_str, false, Some(&home_str), None);
         assert_eq!(kept, missing);
         assert!(!kept.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_dir_if_needed_moves_only_old_and_never_clobbers_existing_new() {
+        let root = std::env::temp_dir().join(format!("gh-migrate-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join(".config").join("GrokHub");
+        let new = root.join(".config").join("NyxAgent");
+
+        // Neither exists.
+        assert_eq!(
+            migrate_dir_if_needed(&old, &new).unwrap(),
+            DirMigration::NothingToMigrate
+        );
+
+        // Only old exists: moves into new and preserves files.
+        std::fs::create_dir_all(old.join("sub")).unwrap();
+        std::fs::write(old.join("app.json"), r#"{"ok":true}"#).unwrap();
+        std::fs::write(old.join("sub").join("note.txt"), "keep").unwrap();
+        assert_eq!(
+            migrate_dir_if_needed(&old, &new).unwrap(),
+            DirMigration::Moved
+        );
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("app.json")).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("sub").join("note.txt")).unwrap(),
+            "keep"
+        );
+
+        // Idempotent second run keeps new.
+        assert_eq!(
+            migrate_dir_if_needed(&old, &new).unwrap(),
+            DirMigration::KeptExistingNew
+        );
+
+        // Both exist: keeps new untouched and never deletes old.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("legacy.txt"), "old-copy").unwrap();
+        assert_eq!(
+            migrate_dir_if_needed(&old, &new).unwrap(),
+            DirMigration::KeptExistingNew
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("app.json")).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("legacy.txt")).unwrap(),
+            "old-copy"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
