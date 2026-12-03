@@ -45,9 +45,10 @@ describe("Privacy", () => {
     expect(screen.getByText("3 calls sent off-device this week")).toBeInTheDocument();
     expect(screen.getByText("api.x.ai")).toBeInTheDocument();
     expect(screen.getByText("/home/user/.config/GrokHub")).toBeInTheDocument();
-    const sealed = screen.getByLabelText("Encrypted memory");
-    expect(sealed).toBeChecked();
-    expect(sealed).toBeDisabled();
+    expect(
+      screen.getByText("Encrypted memory: Personal memory and the logs are sealed with your keyring."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("switch")).toHaveLength(1);
   });
 
   it("Offline only and Open data folder call their commands", async () => {
@@ -90,20 +91,16 @@ describe("Privacy", () => {
     expect(screen.getByText("/home/user/Documents/Loadout")).toBeInTheDocument();
   });
 
-  it("asks first when no local model is ready, and Cancel leaves it off", async () => {
+  it("turns on at once when no local model is ready, and says so", async () => {
     api.getPrivacy.mockResolvedValue(page({ localReady: false }));
     api.setOfflineOnly.mockResolvedValue(page({ offlineOnly: true, localReady: false }));
     render(<Privacy />);
     await userEvent.click(await screen.findByLabelText("Offline only"));
-    expect(screen.getByText(OFFLINE_NOT_READY)).toBeInTheDocument();
-    expect(api.setOfflineOnly).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.getByLabelText("Offline only")).not.toBeChecked();
-
-    await userEvent.click(screen.getByLabelText("Offline only"));
-    await userEvent.click(screen.getByRole("button", { name: "Turn on anyway" }));
     expect(api.setOfflineOnly).toHaveBeenCalledWith(true);
-    expect(screen.queryByText(OFFLINE_NOT_READY)).toBeNull();
+    expect(await screen.findByText(OFFLINE_NOT_READY)).toBeInTheDocument();
+    expect(screen.getByLabelText("Offline only")).toBeChecked();
+    expect(screen.queryByRole("button", { name: "Turn on anyway" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
   it("reads offline.toml again when the window gets focus", async () => {
