@@ -1,6 +1,6 @@
 //! Order 0.1195 Slice 2: intent- and path-matched slim local profile.
 //!
-//! For local sessions when `Local first` is off:
+//! For on-device turns (with or without `Local first` / `Local only`):
 //! - trims core rules via `lean_template_body`,
 //! - trims Hangout/social/game-goal cabin rules down to essential coding + safety/OS rules,
 //! - keeps only `vstack` skills (`<code_skills>`) matching intent or file paths,
@@ -8,8 +8,8 @@
 //!   and defers the rest to [`crate::prompt::NestedAgents`] for just-in-time loading,
 //! - filters tool schemas down to coding tools unless a connector or picture ask matches.
 //!
-//! `Local first` (`code_local_only` / `app_wide_local_only`) and online sessions keep
-//! the full prompt untouched.
+//! Online turns keep the full prompt untouched. The local-only toggles only keep
+//! routing on device; the prompt profile follows the routed model.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -99,19 +99,10 @@ pub(crate) struct SlimReport {
     pub deferred_agents: Vec<DeferredAgentSection>,
 }
 
-/// Whether this turn should use the slim local profile:
-/// local execution AND NOT under a `Local first` / `local-only` toggle.
-pub fn should_apply(config_dir: &Path, conversation_id: &str, model: &str) -> bool {
-    let on_local = crate::route::local::is_local(model) || crate::route::live::step_on_device();
-    if !on_local {
-        return false;
-    }
-    if crate::code_panel::call_code_local_only(conversation_id, "")
-        || crate::code_panel::app_wide_local_only(config_dir)
-    {
-        return false;
-    }
-    true
+/// Whether this turn should use the slim local profile: the step runs on device.
+/// `Local first` / `Local only` steer routing only, never the prompt profile.
+pub fn should_apply(model: &str) -> bool {
+    crate::route::local::is_local(model) || crate::route::live::step_on_device()
 }
 
 #[derive(Debug, Default)]
@@ -725,18 +716,17 @@ pub(crate) fn apply_slim_local_profile_for_model(
     report
 }
 
-/// Apply slim local profile when `Local first` is off, else Order 27 lean prompt,
-/// and append the repo map when enabled.
+/// Apply the slim local profile (plus small-model tool examples) for an on-device
+/// step, else the Order 27 lean prompt, and append the repo map when enabled.
 pub(crate) fn apply_coding_prompt(
     wire: &mut [InputItem],
     nested: &mut crate::prompt::NestedAgents,
     workspace: &Path,
-    conversation_id: &str,
     model: &str,
     user_text: &str,
     context_length: u64,
 ) {
-    if should_apply(&crate::perm::config_dir(), conversation_id, model) {
+    if should_apply(model) {
         let report = apply_slim_local_profile_for_model(wire, user_text, model);
         nested.defer_sections(report.deferred_agents);
     } else {
@@ -759,7 +749,7 @@ pub(crate) fn coding_tools(gate: &crate::gate::Gate, turn: &(&str, &str, &str)) 
         gate,
         &crate::tools::coding::tool_set_for_session(conversation_id),
     );
-    if should_apply(&crate::perm::config_dir(), conversation_id, model) {
+    if should_apply(model) {
         filter_tools(&mut list, conversation_id, user_text);
         crate::route::hybrid::apply_session_step_scope(conversation_id, &mut list);
     }
@@ -917,23 +907,11 @@ Push with `git push origin <branch>` on its own.",
             .any(|s| s == "av-qa-walkthrough"));
     }
 
-    #[test]
-    fn local_first_toggle_and_online_sessions_skip_slim_profile() {
-        let dir = crate::harness::test_dir("01195-s2-toggles");
-        let _cfg = crate::perm::ConfigGuard::set(&dir);
-        let _scope = TestSessionScope::enter();
-
-        // Online session -> never slimmed.
-        assert!(!should_apply(&dir, "code-1", "grok-4.7"));
-
-        // Local session with Local first off -> slimmed.
-        assert!(should_apply(&dir, "code-1", "local:small"));
-
-        // Code panel `code_local_only = true` -> keeps today's full prompt.
+    fn local_only_code_session(dir: &Path, session: &str) {
         let proj = dir.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         save_settings(
-            &dir,
+            dir,
             &proj,
             PanelSettings {
                 code_local_only: true,
@@ -941,8 +919,87 @@ Push with `git push origin <branch>` on its own.",
             },
         )
         .unwrap();
-        crate::code_panel::bind_session("code-local-only", &dir, Some(&proj));
-        assert!(!should_apply(&dir, "code-local-only", "local:small"));
+        crate::code_panel::bind_session(session, dir, Some(&proj));
+        assert!(crate::code_panel::call_code_local_only(session, ""));
+    }
+
+    fn system_text(input: &[InputItem]) -> String {
+        match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        }
+    }
+
+    #[test]
+    fn local_only_toggle_keeps_slim_profile_and_online_sessions_skip_it() {
+        let dir = crate::harness::test_dir("0129-toggles");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _scope = TestSessionScope::enter();
+
+        // Online session -> never slimmed.
+        assert!(!should_apply("grok-4.7"));
+
+        // Local session with Local first off -> slimmed.
+        assert!(should_apply("local:small"));
+
+        // Code panel `code_local_only = true` -> still slimmed (AC-3).
+        local_only_code_session(&dir, "code-local-only");
+        assert!(should_apply("local:small"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_only_code_prompt_gets_small_profile_and_tool_examples() {
+        let dir = crate::harness::test_dir("0129-local-only-prompt");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _scope = TestSessionScope::enter();
+        local_only_code_session(&dir, "code-0129");
+        std::fs::write(dir.join(crate::repo_map::CONFIG_NAME), "enabled = false\n").unwrap();
+        assert!(!crate::repo_map::enabled(&dir));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let build = |model: &str| {
+            let mut wire = vec![InputItem::Message {
+                role: "system".into(),
+                content: vec![ContentPart::InputText(full_code_system_prompt())],
+            }];
+            let mut nested = crate::prompt::NestedAgents::new(&ws);
+            apply_coding_prompt(
+                &mut wire,
+                &mut nested,
+                &ws,
+                model,
+                "rename parse_line in src/lib.rs",
+                32_768,
+            );
+            system_text(&wire)
+        };
+
+        // AC-1 + AC-4: Local only, on-device step, Qwen3-Coder 30B-A3B.
+        let local = {
+            let _on_device = crate::route::live::StepOnDeviceForTests::set(true);
+            build("qwen3-coder-30b-a3b-heretic-q4_k_m")
+        };
+        assert!(local.contains("## Tool Examples"), "{local}");
+        assert!(local.contains(SLIM_SKILLS_MARKER));
+        assert!(local.starts_with(lean_template_body().trim()));
+        let tokens = crate::tokens::estimate_tokens(&local);
+        assert!(
+            tokens <= SLIM_LOCAL_TOKEN_TARGET,
+            "local-only prompt tokens={tokens} exceeded target={SLIM_LOCAL_TOKEN_TARGET}"
+        );
+
+        // AC-2: same session with a frontier model id.
+        let frontier = build("grok-4");
+        assert!(!frontier.contains("## Tool Examples"));
+        let frontier_on_device = {
+            let _on_device = crate::route::live::StepOnDeviceForTests::set(true);
+            build("grok-4")
+        };
+        assert!(!frontier_on_device.contains("## Tool Examples"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

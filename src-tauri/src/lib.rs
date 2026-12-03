@@ -50,6 +50,7 @@ pub use grokhub_code::commit as code_commit;
 pub use grokhub_code::deploy as code_deploy;
 pub use grokhub_code::files as code_files;
 pub use grokhub_code::push as code_push;
+pub use grokhub_code::range as code_range;
 pub use grokhub_code::repo as code;
 pub use grokhub_code::runs as code_runs;
 pub use grokhub_code::secrets as code_secrets;
@@ -4296,6 +4297,37 @@ async fn code_repo(state: State<'_, ShellState>) -> Result<code::Repo, String> {
 async fn code_diff(state: State<'_, ShellState>, path: String) -> Result<code::Diff, String> {
     let dir = workspace(&state);
     off_main(move || code::diff(&dir, &path)).await?
+}
+
+/// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
+#[tauri::command]
+async fn code_turn_mark(state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::mark_turn(&config, &dir)).await?
+}
+
+/// Code tab: the files a diff range changed, read only.
+#[tauri::command]
+async fn code_range_changes(
+    state: State<'_, ShellState>,
+    range: code_range::Range,
+) -> Result<code_range::Changes, String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::changes(&config, &dir, range)).await?
+}
+
+/// Code tab: one file's diff in a diff range, read only.
+#[tauri::command]
+async fn code_range_diff(
+    state: State<'_, ShellState>,
+    path: String,
+    range: code_range::Range,
+) -> Result<code::Diff, String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::diff(&config, &dir, &path, range)).await?
 }
 
 /// Code tab: the app's built-in skills, read only.
@@ -10565,6 +10597,9 @@ pub fn run() {
             mcp_app_call_tool,
             code_repo,
             code_diff,
+            code_turn_mark,
+            code_range_changes,
+            code_range_diff,
             code_builtins,
             code_test_plan,
             code_test_run,

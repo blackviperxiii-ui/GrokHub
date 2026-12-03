@@ -2,11 +2,23 @@ import "@testing-library/jest-dom/vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CodeBuiltin, CodeDeployPlan, CodeDiff, CodeFileListing, CodeRepo, VstackStatus } from "./api";
+import type {
+  CodeBuiltin,
+  CodeDeployPlan,
+  CodeDiff,
+  CodeFileListing,
+  CodeRange,
+  CodeRangeChanges,
+  CodeRepo,
+  VstackStatus,
+} from "./api";
 
 const api = vi.hoisted(() => ({
   codeRepo: vi.fn<() => Promise<CodeRepo>>(),
   codeDiff: vi.fn<(path: string) => Promise<CodeDiff>>(),
+  codeRangeChanges: vi.fn<(range: CodeRange) => Promise<CodeRangeChanges>>(),
+  codeRangeDiff: vi.fn<(path: string, range: CodeRange) => Promise<CodeDiff>>(),
+  codeTurnMark: vi.fn(() => Promise.resolve()),
   codeBuiltins: vi.fn<() => Promise<CodeBuiltin[]>>(),
   codeTestPlan: vi.fn<(command?: string | null) => Promise<{ command: string; needsConfirm: boolean; remembered: string | null }>>(),
   codeTestRun: vi.fn<(command: string, confirmed: boolean) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
@@ -230,6 +242,10 @@ describe("Code tab", () => {
     api.codeSessionLeft.mockResolvedValue(null);
     api.codeSessionResume.mockReset();
     api.codeDiff.mockReset();
+    api.codeRangeChanges.mockReset();
+    api.codeRangeDiff.mockReset();
+    api.codeTurnMark.mockClear();
+    localStorage.removeItem("code.diffLayout");
     api.codeBuiltins.mockReset();
     api.codeBuiltins.mockResolvedValue([]);
     api.vstackSyncStatus.mockReset();
@@ -692,6 +708,113 @@ describe("Code tab", () => {
     api.codeRepo.mockResolvedValue(repo());
     render(<Code shown onOpenSettings={() => {}} />);
     expect(await screen.findByRole("list", { name: "Changed files" })).toHaveClass("rows", "code-changed");
+  });
+
+  it("shows a diff as numbered hunks with added and removed lines told apart", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({
+      path: "src/a.rs",
+      text: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -4,2 +4,2 @@ fn\n-const foo = 1;\n+const bar = 1;\n export {};\n",
+      cut: false,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    const diff = await screen.findByRole("region", { name: "Diff of src/a.rs" });
+    expect(diff).toHaveTextContent("@@ -4,2 +4,2 @@ fn");
+    const removed = diff.querySelector('[data-kind="del"].diff-text');
+    const added = diff.querySelector('[data-kind="add"].diff-text');
+    expect(removed).toHaveClass("diff-del");
+    expect(removed).toHaveTextContent("-const foo = 1;");
+    expect(added).toHaveClass("diff-add");
+    expect(added).toHaveTextContent("+const bar = 1;");
+    expect(diff.querySelector("tr.diff-del")).toHaveTextContent("4-const foo = 1;");
+    expect(diff.querySelector("tr.diff-add")).toHaveTextContent("4+const bar = 1;");
+  });
+
+  it("Split puts the removed line in the old column and its replacement in the new one, and stays picked", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "@@ -1 +1 @@\n-foo\n+bar\n", cut: false });
+    const { unmount } = render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    const unified = await screen.findByRole("region", { name: "Diff of src/a.rs" });
+    expect(unified.querySelectorAll("tr.diff-row")).toHaveLength(2);
+    expect(unified.querySelector('[data-side="old"]')).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Split" }));
+    const split = screen.getByRole("region", { name: "Diff of src/a.rs" });
+    const rows = split.querySelectorAll("tr.diff-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].querySelector('[data-side="old"]')).toHaveTextContent("-foo");
+    expect(rows[0].querySelector('[data-side="new"]')).toHaveTextContent("+bar");
+    expect(localStorage.getItem("code.diffLayout")).toBe("split");
+    unmount();
+
+    render(<Code shown onOpenSettings={() => {}} />);
+    expect(await screen.findByRole("button", { name: "Split" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("still says so when a file has no text changes", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "", cut: false });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    expect(await screen.findByRole("region", { name: "Diff of src/a.rs" })).toHaveTextContent(
+      "No text changes (binary or mode change).",
+    );
+  });
+
+  it("Last turn and Branch vs base list their own files and diffs", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeRangeChanges.mockImplementation((range) =>
+      Promise.resolve(
+        range === "turn"
+          ? { files: [{ path: "c.txt", status: "modified", staged: false }], more: false, base: null }
+          : {
+              files: [
+                { path: "a.txt", status: "modified", staged: false },
+                { path: "d.txt", status: "added", staged: false },
+              ],
+              more: false,
+              base: "origin/main",
+            },
+      ),
+    );
+    api.codeRangeDiff.mockResolvedValue({ path: "c.txt", text: "@@ -1 +1 @@\n-c1\n+c2\n", cut: false });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await screen.findByRole("button", { name: /src\/a\.rs/ });
+
+    await userEvent.click(screen.getByRole("button", { name: "Last turn" }));
+    expect(api.codeRangeChanges).toHaveBeenLastCalledWith("turn");
+    const list = await screen.findByRole("list", { name: "Changed files" });
+    await waitFor(() => expect(within(list).getAllByRole("button").map((b) => b.textContent)).toEqual(["modified c.txt"]));
+    await userEvent.click(within(list).getByRole("button", { name: /c\.txt/ }));
+    expect(api.codeRangeDiff).toHaveBeenCalledWith("c.txt", "turn");
+    expect(await screen.findByLabelText("Diff of c.txt")).toHaveTextContent("+c2");
+    expect(api.codeDiff).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Branch vs base" }));
+    expect(screen.queryByLabelText("Diff of c.txt")).toBeNull();
+    expect(await screen.findByText("Against origin/main")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(screen.getByRole("list", { name: "Changed files" })).getAllByRole("button").map((b) => b.textContent)).toEqual([
+        "modified a.txt",
+        "added d.txt",
+      ]),
+    );
+  });
+
+  it("says why a range can't be shown, and marks the turn when the agent starts", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeRangeChanges.mockRejectedValue("No agent turn has run in this project yet.");
+    render(<Code shown onOpenSettings={() => {}} />);
+    await screen.findByRole("button", { name: /src\/a\.rs/ });
+    await userEvent.click(screen.getByRole("button", { name: "Last turn" }));
+    expect(await screen.findByText("No agent turn has run in this project yet.")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Changed files" })).toBeNull();
+
+    expect(api.codeTurnMark).not.toHaveBeenCalled();
+    await userEvent.click(screen.getAllByRole("button", { name: "stub reply" })[0]);
+    expect(api.codeTurnMark).toHaveBeenCalledTimes(1);
   });
 
   it("gives the test output and a skill's body a role and a place in the tab order", async () => {

@@ -1,0 +1,1 @@
+- Stall recovery: step 4 now really moves the rest of a stalled turn to a stronger model. Online it picks the router's next stronger route; under `Local only` it picks the largest installed local model bigger than the current one and never goes online. When nothing stronger is available, step 4 is skipped and the turn stops at step 5 with a note that says why (Order 0.1292).

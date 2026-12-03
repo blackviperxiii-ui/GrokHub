@@ -14,6 +14,7 @@ pub mod deploy;
 pub mod files;
 pub mod link;
 pub mod push;
+pub mod range;
 pub mod repo;
 pub mod rollback;
 pub mod runs;
