@@ -160,6 +160,7 @@ pub mod mission;
 pub mod model_download;
 pub mod model_drop;
 pub mod model_library;
+pub mod model_lifecycle;
 pub mod model_lineup;
 pub mod model_offer;
 pub mod model_registry;

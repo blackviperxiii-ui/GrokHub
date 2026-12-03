@@ -299,70 +299,26 @@ fn every_reader_skips_a_catalog_from_another_channel() {
 }
 
 #[test]
-fn revoking_dropped_row_moves_files_to_quarantine_without_deleting() {
-    use crate::local_setup::{ModelKind, ModelShard, ShardPlace};
+fn adopting_a_catalog_lists_the_changed_and_dropped_rows_without_touching_files() {
+    let cfg = temp("ledger");
+    let built_in = crate::local_setup::bundled_models();
+    let models = cfg.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join(built_in[0].file), b"installed-bytes").unwrap();
 
-    let models = temp("revoke-models");
-    let (_, mut old) = crate::local_setup::parse_catalog(TEXT).unwrap();
-    let keep = old[0];
-    let mut dropped_single = keep;
-    dropped_single.id = "dropped-single";
-    dropped_single.file = "dropped-single.gguf";
-    old.push(dropped_single);
+    assert_eq!(adopt(&cfg, PUB, 2, "beta", TEXT, SUMS, SIG), Ok(Some(99)));
 
-    let shards: &'static [ModelShard] = Box::leak(Box::new([
-        ModelShard {
-            file: "dropped-big-1.gguf",
-            sha256: "aa",
-            bytes: 4,
-            place: ShardPlace::Mem,
-        },
-        ModelShard {
-            file: "dropped-big-2.gguf",
-            sha256: "bb",
-            bytes: 4,
-            place: ShardPlace::Disk,
-        },
-    ]));
-    let mut dropped_sharded = keep;
-    dropped_sharded.id = "dropped-big";
-    dropped_sharded.kind = ModelKind::Big;
-    dropped_sharded.file = "dropped-big-1.gguf";
-    dropped_sharded.shards = shards;
-    old.push(dropped_sharded);
-
-    std::fs::write(models.join(keep.file), b"keep-bytes").unwrap();
-    std::fs::write(models.join(dropped_single.file), b"single-bytes").unwrap();
-    std::fs::write(models.join(shards[0].file), b"shard-1-bytes").unwrap();
-    std::fs::write(models.join(shards[1].file), b"shard-2-bytes").unwrap();
-
-    let new = vec![keep];
-    let revoked = revoke_dropped(&old, &new, &models).unwrap();
-    assert_eq!(revoked.len(), 2);
-    assert_eq!(revoked[0].id, "dropped-single");
-    assert_eq!(revoked[0].note, REVOKED_NOTE);
-    assert_eq!(revoked[1].id, "dropped-big");
-    assert_eq!(revoked[1].note, REVOKED_NOTE);
-
+    let listed = crate::model_lifecycle::pending(&cfg);
+    assert_eq!(listed.len(), built_in.len());
+    assert_eq!(listed[0].id, built_in[0].id);
+    assert_eq!(listed[0].files[0], built_in[0].file);
+    assert!(!listed[0].told);
     assert_eq!(
-        std::fs::read(models.join(keep.file)).unwrap(),
-        b"keep-bytes"
+        std::fs::read(models.join(built_in[0].file)).unwrap(),
+        b"installed-bytes"
     );
-    assert!(!models.join(dropped_single.file).exists());
-    assert!(!models.join(shards[0].file).exists());
-    assert!(!models.join(shards[1].file).exists());
-
-    assert_eq!(
-        std::fs::read(models.join("quarantine/dropped-single/dropped-single.gguf")).unwrap(),
-        b"single-bytes"
-    );
-    assert_eq!(
-        std::fs::read(models.join("quarantine/dropped-big/dropped-big-1.gguf")).unwrap(),
-        b"shard-1-bytes"
-    );
-    assert_eq!(
-        std::fs::read(models.join("quarantine/dropped-big/dropped-big-2.gguf")).unwrap(),
-        b"shard-2-bytes"
-    );
-    let _ = std::fs::remove_dir_all(&models);
+    // The same catalog again isn't newer: nothing more is listed.
+    assert_eq!(adopt(&cfg, PUB, 99, "beta", TEXT, SUMS, SIG), Ok(None));
+    assert_eq!(crate::model_lifecycle::pending(&cfg).len(), built_in.len());
+    let _ = std::fs::remove_dir_all(&cfg);
 }

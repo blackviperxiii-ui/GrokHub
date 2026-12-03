@@ -23,6 +23,7 @@ pub mod browser_attach;
 pub mod capabilities;
 pub mod card_chat;
 mod catalog_refresh;
+mod model_lifecycle;
 pub mod change_rows;
 pub mod changes;
 pub mod channel_asks;

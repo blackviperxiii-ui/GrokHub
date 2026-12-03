@@ -76,6 +76,7 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
     retired: [],
+    notices: [],
     ...over,
   };
 }
@@ -111,6 +112,31 @@ describe("ModelLibrary", () => {
     await userEvent.click(within(section).getByRole("button", { name: `Remove ${old.file}` }));
     expect(api.removeRetiredModel).toHaveBeenCalledWith(old.file);
     expect(screen.queryByRole("region", { name: "Older downloads" })).toBeNull();
+  });
+
+  it("tells what an update replaced or removed, with nothing to approve", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        notices: [
+          "Updated Gemma 4 E2B to Gemma 4 E2B Q5 and removed the old files.",
+          "Removed Old Model: it is no longer in the catalog and nothing was using it.",
+        ],
+      }),
+    );
+    render(<ModelLibrary />);
+    const section = await screen.findByRole("region", { name: "Recent model changes" });
+    expect(within(section).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Updated Gemma 4 E2B to Gemma 4 E2B Q5 and removed the old files.",
+      "Removed Old Model: it is no longer in the catalog and nothing was using it.",
+    ]);
+    expect(within(section).queryByRole("button")).toBeNull();
+  });
+
+  it("shows no change list when nothing was replaced", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    await screen.findByRole("tablist", { name: "Model kinds" });
+    expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
   });
 
   it("shows the tabs and the rows, with In use and Download", async () => {

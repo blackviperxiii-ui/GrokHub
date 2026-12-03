@@ -91,6 +91,8 @@ pub struct LibraryView {
     pub status: LibraryStatus,
     /// Files an older catalog downloaded that no catalog row lists now.
     pub retired: Vec<RetiredFile>,
+    /// What the app replaced or removed after a catalog update, newest first.
+    pub notices: Vec<String>,
 }
 
 /// A download from before a catalog row moved to another file.
@@ -427,6 +429,7 @@ fn build(
         everything: offer(lib::queue(rows, None, free_mb)),
         status,
         retired: Vec::new(),
+        notices: Vec::new(),
     }
 }
 
@@ -462,6 +465,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         &queued,
     );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
+    page.notices = crate::model_lifecycle::notices(config_dir, grokhub_core::now_ms());
     page
 }
 

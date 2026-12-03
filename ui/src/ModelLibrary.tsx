@@ -407,6 +407,17 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
         </div>
       )}
+      {view.notices.length > 0 && (
+        <section className="local-library-notices" aria-label="Recent model changes">
+          <ul>
+            {view.notices.map((line) => (
+              <li key={line} className="note">
+                {line}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {view.retired.length > 0 && (
         <section className="local-library-retired" aria-label="Older downloads">
           <h4>Older downloads</h4>
