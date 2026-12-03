@@ -1348,7 +1348,7 @@ fn tool_schemas() -> Vec<Value> {
         ),
         tool(
             "delete_files",
-            "Delete files or empty folders by full path, or move them to the trash / Recycle Bin with to_trash. Always asks the user first, naming every path.",
+            "Delete files or empty folders by full path, or move them to the trash / Recycle Bin with to_trash. A delete is a hard step: backed up first, or refused with the reason when it can't be.",
             json!({
                 "paths": { "type": "array", "items": { "type": "string" } },
                 "to_trash": { "type": "boolean", "description": "Move to the trash or Recycle Bin instead of deleting." },

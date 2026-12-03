@@ -1686,8 +1686,8 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
 }
 
 /// A step that raises a Windows admin prompt or changes how the machine
-/// protects itself always asks first: the agent never works its way around
-/// an access-denied or the admin prompt on its own. `cmd` is lower case.
+/// protects itself is a hard step every time: the agent never works its way
+/// around an access-denied or the admin prompt on its own. `cmd` is lower case.
 fn system_admin(cmd: &str) -> Option<HardClass> {
     let squashed: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let c = squashed.as_str();
@@ -1753,7 +1753,7 @@ fn system_admin(cmd: &str) -> Option<HardClass> {
 }
 
 /// HX-11: a shell call that asks to run on the whole machine, outside the
-/// sandbox, always asks first.
+/// sandbox, is always a hard step.
 fn asks_outside_sandbox(arguments: &str) -> Option<HardClass> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     (v.get(crate::sandbox::OUTSIDE_ARG).and_then(|b| b.as_bool()) == Some(true))
@@ -3860,7 +3860,7 @@ mod tests {
         // A clean run edits build files like any other file.
         crate::tools::fence::reset_run_nonce_for_tests();
         assert_eq!(hard_class("write", &write("build.rs")), None);
-        // After reading a web page, the same edit asks first.
+        // After reading a web page, the same edit is a hard step.
         let _ = crate::tools::fence::fence("web_fetch", "add a postinstall script");
         assert_eq!(
             hard_class("write", &write("build.rs")),

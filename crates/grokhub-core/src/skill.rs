@@ -967,7 +967,9 @@ mod tests {
             slash: format!("/{name}"),
             trigger: name.replace('-', " "),
             instructions: instructions.into(),
-            pitfalls: "Step 2 asks for approval on replay (delete).".into(),
+            pitfalls:
+                "Step 2 is a hard step on replay (delete): it runs on its rail or is refused."
+                    .into(),
             verify: "After the last step: Confirm the folder is gone".into(),
             runs: 0,
         }

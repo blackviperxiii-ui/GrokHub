@@ -10,6 +10,7 @@ mod routine_git;
 mod security_findings;
 mod window;
 
+pub(crate) use window::forget_asks;
 pub use window::note_ask;
 
 use std::sync::atomic::{AtomicU8, Ordering};

@@ -208,7 +208,7 @@ If {product} has no way to do it, mark it cancelled, say so once in plain words 
         }
         if !open.is_empty() {
             note.push_str(&format!(
-                "Not done yet: {}. Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard approval was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.",
+                "Not done yet: {}. Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.",
                 list(open.iter().copied())
             ));
         }
@@ -617,7 +617,7 @@ mod tests {
         ];
         assert_eq!(
             drive.check(&now, 2),
-            Verdict::Push("Not done yet: \"check b\", \"check c\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard approval was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
+            Verdict::Push("Not done yet: \"check b\", \"check c\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
         );
         let now = [
             item("a", "completed"),
@@ -660,7 +660,7 @@ mod tests {
         // The run only said what it would do: the open item sends it back.
         assert_eq!(
             Drive::resumed(&earlier).check(&earlier, 0),
-            Verdict::Push("Not done yet: \"check b\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard approval was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
+            Verdict::Push("Not done yet: \"check b\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
         );
         // Earlier work stays done, and finishing the rest ends the run.
         let finished = [item("a", "completed"), item("b", "completed")];
@@ -678,7 +678,7 @@ mod tests {
         let worked = [item("a", "completed"), item("b", "in_progress")];
         assert_eq!(
             Drive::new(&earlier).check(&worked, 1),
-            Verdict::Push("Not done yet: \"check b\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard approval was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
+            Verdict::Push("Not done yet: \"check b\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".into())
         );
     }
 

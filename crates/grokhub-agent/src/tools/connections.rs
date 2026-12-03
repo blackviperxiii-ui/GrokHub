@@ -4,8 +4,9 @@
 //! Work-tree row and can undo it. The user's own Add MCP stays as it was.
 //!
 //! - `connection_delete` is hard class delete (its name), and a
-//!   `connection_add` with `needs_token` is hard class credentials: both park
-//!   a card before this code runs, even under Always.
+//!   `connection_add` with `needs_token` is hard class credentials: the
+//!   delete keeps its last version for Undo, and the token is typed only on
+//!   its own card.
 //! - A token is never an argument. The user types it on the cabin's masked
 //!   elicit card; it is sealed with the keyring key and the entry only names
 //!   it (`tokenRef`).
@@ -32,7 +33,7 @@ pub fn delete_schema() -> Value {
     json!({
         "type": "function",
         "name": "connection_delete",
-        "description": "Remove one MCP server. Always asks the user first.",
+        "description": "Remove one MCP server. It goes through the change history, so Undo puts it back.",
         "parameters": {
             "type": "object",
             "properties": {

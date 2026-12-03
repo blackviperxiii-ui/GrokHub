@@ -141,20 +141,31 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
         )
         .unwrap();
     assert!(out.contains("click done"), "{out}");
-    // A session-ending key parks; Halt while parked denies it.
+    // A session-ending key is hard class with nothing to back up, so the
+    // backup rail refuses it at once: no card, and the child never sees it.
     let out = proxy
         .handle_line(
             &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
             ON,
             &dir,
-            &mut || true,
+            &mut || false,
         )
         .unwrap();
-    assert!(out.contains("Denied: hard-class irreversible_os"), "{out}");
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({
+            "content": [{"type": "text", "text": "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"}],
+            "isError": true
+        }),
+        "{out}"
+    );
+    // Halt arrives with the next call: the child is stopped and nothing
+    // after it is sent.
     let out = proxy
         .handle_line(
             &call("type_text", json!({"text":"hello"})),
-            ON,
+            CuaGate { halted: true, ..ON },
             &dir,
             &mut || false,
         )
@@ -193,12 +204,13 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
         got,
         vec![
             ("click", "allow", "cua"),
-            ("key", "park", "cua"),
             ("key", "deny", "cua"),
             ("type", "deny", "cua")
         ]
     );
-    assert_eq!(spans[3].args_redacted, r#"{"chars":5}"#);
+    // The refused key keeps its hard class for the audit.
+    assert_eq!(spans[1].approval_class, "irreversible_os");
+    assert_eq!(spans[2].args_redacted, r#"{"chars":5}"#);
     drop(proxy);
     let _ = std::fs::remove_dir_all(dir);
 }

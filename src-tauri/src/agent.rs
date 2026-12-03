@@ -17,9 +17,9 @@ use grokhub_agent::{
 use grokhub_core::wire::{AcpEvent, ElicitChoice};
 use serde::Serialize;
 
-/// The cabin's attended chat gate in the mode Settings picked. In Ask, tools
-/// that change things ask first; Auto and Always approve more, but hard-class
-/// steps (delete, send, money, credentials) still ask in every mode.
+/// The cabin's attended chat gate in the mode Settings picked. A soft step
+/// runs in Auto and Always alike; a hard-class step (delete, send, money,
+/// credentials) runs on its rail or is refused with the reason in every mode.
 /// `desktop` is Settings → Let Grok control the desktop: off, the desktop
 /// tools are refused; on, they go through the same hard gate. Only btw, the
 /// side ask, is read-only; every other message works.

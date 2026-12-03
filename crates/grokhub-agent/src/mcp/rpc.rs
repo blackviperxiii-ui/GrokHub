@@ -577,6 +577,29 @@ pub(crate) fn complete(server: &str, result: Value) -> Result<Value, String> {
     }
 }
 
+/// How long a `tasks/cancel` sent on a stop waits for the server's answer.
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn never() -> bool {
+    false
+}
+
+/// The wait and stop one request of a tool call's exchange gets. A stop
+/// sends `tasks/cancel` for every open task ([`super::tasks`]), so that
+/// request must reach the server: the stop does not cut it off (on stdio it
+/// would kill the server first), and a short wait bounds it instead.
+pub(crate) fn wait_of<'a>(
+    method: &str,
+    timeout: std::time::Duration,
+    stop: &'a dyn Fn() -> bool,
+) -> (std::time::Duration, &'a dyn Fn() -> bool) {
+    if method == "tasks/cancel" {
+        (timeout.min(CANCEL_WAIT), &never)
+    } else {
+        (timeout, stop)
+    }
+}
+
 /// Rounds of server questions (`input_required`) one `tools/call` may take.
 pub(crate) const MAX_INPUT_ROUNDS: usize = 4;
 

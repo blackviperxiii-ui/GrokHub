@@ -18,7 +18,7 @@ backup = "Read-only unless the user asks to change a config; then copy the file 
 verify = "Ask whether the tip worked in-game or if a step needs adjusting."
 rollback = "Restore the backed-up config or undo the last change if something broke."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
   "no search tool worked; say so in one line and mark the answer as from memory",

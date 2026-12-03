@@ -7,7 +7,8 @@
 # replaces the shipped one; Reset puts the shipped one back.
 #
 # The look steps are fixed, read-only repair probes. Nothing changes until the
-# user picks a suggestion, and risky steps ask first, every time.
+# user picks a suggestion, and a risky hard-class step runs on its rail or is
+# refused with the reason.
 
 id = "pc-tuneup"
 name = "Check up this PC"

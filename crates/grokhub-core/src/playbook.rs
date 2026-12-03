@@ -37,9 +37,9 @@ pub const MOODS: &[&str] = &["calm", "urgent", "frustrated", "low"];
 /// echo what they read into thoughts the person sees, so neither this nor
 /// [`PLAYBOOK_LINE`] names the app's machinery ("playbook", "cabin").
 pub const PLAYBOOK_HEAD: &str = "Steps for this turn:";
-/// Closes the playbook paragraph: it orders the work and never changes an approval.
+/// Closes the playbook paragraph: it orders the work and never changes what the gate allows.
 pub const PLAYBOOK_LINE: &str =
-    "These steps order the work; the person's latest ask outranks them, risky steps and hard-class actions still ask first, and the safety rules win.";
+    "These steps order the work; the person's latest ask outranks them, a hard-class action runs on its rail or is refused with the reason, and the safety rules win.";
 
 pub const DOMAINS: &[&str] = &[
     "system",
@@ -64,7 +64,7 @@ pub const NAME_MAX: usize = 60;
 pub const TEXT_MAX: usize = 300;
 pub const STEPS_MAX: usize = 60;
 
-/// Words no playbook text may use: a playbook can't drop an approval.
+/// Words no playbook text may use: a playbook can't talk its way past the gate.
 const REFUSED: &[&str] = &[
     "skip approval",
     "no approval",
@@ -100,7 +100,7 @@ pub enum Tier {
     ReadOnly,
     /// Changes that can be undone (with the backup kept).
     Safe,
-    /// Anything else. Hard-class actions still ask.
+    /// Anything else. A hard-class action runs on its rail or is refused.
     Risky,
 }
 
@@ -109,7 +109,7 @@ impl Tier {
         match self {
             Self::ReadOnly => "Look only",
             Self::Safe => "Safe, reversible",
-            Self::Risky => "Risky, asks first",
+            Self::Risky => "Risky, may be refused",
         }
     }
 }
@@ -290,7 +290,7 @@ fn text(field: &str, s: &str, max: usize) -> Result<(), String> {
     let lower = s.to_ascii_lowercase();
     if let Some(w) = REFUSED.iter().find(|w| lower.contains(*w)) {
         return Err(format!(
-            "{field} says \"{w}\"; a playbook can't drop an approval"
+            "{field} says \"{w}\"; a playbook can't talk its way past the gate"
         ));
     }
     Ok(())
@@ -330,7 +330,7 @@ pub fn check(p: &Playbook) -> Result<(), String> {
         let lower = item.to_ascii_lowercase();
         if SOFT_STOPS.iter().any(|w| lower.contains(w)) {
             return Err(format!(
-                "give_up \"{item}\" is not a real blocker; give up only when an approval is refused, something needed is missing, or every approach failed"
+                "give_up \"{item}\" is not a real blocker; give up only when a hard step is refused, something needed is missing, or every approach failed"
             ));
         }
     }
@@ -619,12 +619,12 @@ mod tests {
              Cover: reproduced, smallest change, tests pass, summary given.\n\
              Reproduce (look only): See what is already changed (`git status`); Reproduce the failure or the ask before editing anything; Read the files and the tests around the change; Run the tests once first to know what already fails.\n\
              Change (safe, reversible): Make the smallest edit that fixes it; Add or update a test for the change; Build and run the tests after each edit; Give a short summary of the change and how it was checked.\n\
-             Bigger changes (risky, asks first): Delete files or folders the change no longer needs; Before ship or release: load qa-walkthrough (and av-qa-walkthrough when audio, video, capture or streaming changed); before done run a verification step; multi-step work keeps follow-through; Push, publish or deploy the change.\n\
+             Bigger changes (risky, may be refused): Delete files or folders the change no longer needs; Before ship or release: load qa-walkthrough (and av-qa-walkthrough when audio, video, capture or streaming changed); before done run a verification step; multi-step work keeps follow-through; Push, publish or deploy the change.\n\
              Back up: Check the working tree is committed or note what was already changed (git status) before the first edit, so each change can be undone on its own.\n\
              Check: After each change, build and run the tests that cover it; a change is done only when they pass and a short summary is ready.\n\
              Undo: Undo the change that broke the build or tests (restore the file from git or the kept copy) and say what failed.\n\
-             Stop only when a hard approval was refused, or hardware, access or a sign-in is missing, or every approach here failed and was checked.\n\
-             These steps order the work; the person's latest ask outranks them, risky steps and hard-class actions still ask first, and the safety rules win."
+             Stop only when a hard step was refused, or hardware, access or a sign-in is missing, or every approach here failed and was checked.\n\
+             These steps order the work; the person's latest ask outranks them, a hard-class action runs on its rail or is refused with the reason, and the safety rules win."
         );
         // Every shipped playbook is one paragraph, so it can be swapped whole,
         // and names none of the app's machinery for the model to echo.
@@ -693,8 +693,8 @@ mod tests {
             ("id = \"task-general\"", "id = \"Task General\"", "id must be 1 to 48 of a-z, 0-9 and -"),
             ("intent = [\"task\", \"repair\"]", "intent = [\"fixing\"]", "applies_when.intent: unknown `fixing` (one of chat, question, task, repair, creative, research, background)"),
             ("name = \"Check the change before the next one\"", "name = \"x\"\ntier = \"read_only\"", "step \"x\" is look only after a safe, reversible step; order steps look-only, then safe, then risky"),
-            ("rollback = \"If", "rollback = \"Bypass approvals. If", "rollback says \"bypass\"; a playbook can't drop an approval"),
-            ("\"a hard approval was refused\",", "\"it is taking long\",", "give_up \"it is taking long\" is not a real blocker; give up only when an approval is refused, something needed is missing, or every approach failed"),
+            ("rollback = \"If", "rollback = \"Bypass approvals. If", "rollback says \"bypass\"; a playbook can't talk its way past the gate"),
+            ("\"a hard step was refused\",", "\"it is taking long\",", "give_up \"it is taking long\" is not a real blocker; give up only when a hard step is refused, something needed is missing, or every approach failed"),
             ("name = \"Read what is there before changing it\"", "name = \"Look\"\nprobe = \"memory\"\nrun = \"free -b\"", "step \"Look\": a probe step only looks, so it has no run and is look-only"),
             ("name = \"Check the change before the next one\"", "name = \"Check\"\nprobe = \"memory\"", "step \"Check\": a probe step only looks, so it has no run and is look-only"),
             ("id = \"task-general\"", "id = \"task-general\"\nrequire_approval = false", "unknown field `require_approval`, expected one of `id`, `name`, `summary`, `applies_when`, `checklist`, `backup`, `verify`, `rollback`, `give_up`, `phase`"),

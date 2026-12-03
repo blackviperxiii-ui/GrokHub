@@ -48,7 +48,7 @@ pub const VAR_VALUE_MAX: usize = 300;
 /// The kind of a card's progress log line for a check.
 pub const LOG_KIND: &str = "check";
 
-/// Words no workflow text may use: a gate can't drop an approval.
+/// Words no workflow text may use: a check can't talk a step past the gate.
 const REFUSED: &[&str] = &[
     "skip approval",
     "no approval",
@@ -67,7 +67,7 @@ pub enum Gate {
     /// Exits 0, and its output matches `expect` when one is set. With
     /// `stays_up_s`, passes when it is still running after that many seconds
     /// (a game that launched and stayed up). A hard-class command must be
-    /// `risky`, and a risky one waits for your yes every time.
+    /// `risky`, and a risky one runs on its rail or is refused, every time.
     Command {
         run: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -344,7 +344,7 @@ fn text(field: &str, s: &str, max: usize) -> Result<(), String> {
     let lower = s.to_ascii_lowercase();
     if let Some(w) = REFUSED.iter().find(|w| lower.contains(*w)) {
         return Err(format!(
-            "{field} says \"{w}\"; a gate can't drop an approval"
+            "{field} says \"{w}\"; a check can't talk a step past the gate"
         ));
     }
     Ok(())

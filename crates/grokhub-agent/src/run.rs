@@ -12316,7 +12316,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             user_texts(&history),
             [
                 "scan my computer".to_string(),
-                "Not done yet: \"open ports\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard approval was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".to_string(),
+                "Not done yet: \"open ports\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why.".to_string(),
             ]
         );
         crate::session_tools::invalidate_todos(&conv);
