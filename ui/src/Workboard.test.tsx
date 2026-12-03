@@ -1323,4 +1323,23 @@ describe("Workboard", () => {
       kind: "unlink",
     });
   });
+
+  it("offers Try again when initial workboard load fails and recovers on retry", async () => {
+    api.getWorkboard
+      .mockRejectedValueOnce("workboard.json is locked")
+      .mockResolvedValueOnce(board({ todo: [card({ id: "w-ok", title: "Recovered card" })] }));
+    render(<Workboard onWork={() => {}} onResume={() => {}} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("workboard.json is locked");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Recovered card")).toBeInTheDocument();
+  });
+
+  it("closes an open card detail panel on Escape", async () => {
+    api.getWorkboard.mockResolvedValue(board({ todo: [card({ id: "w-esc", title: "Close me" })] }));
+    render(<Workboard onWork={() => {}} onResume={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Close me/ }));
+    expect(screen.getByRole("button", { name: "Log" })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "Log" })).toBeNull();
+  });
 });
