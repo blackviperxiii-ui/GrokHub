@@ -118,6 +118,15 @@ import { Episode } from "./Episode";
 import { ScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
 import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
+import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import {
+  hiddenRows,
+  loadActivityDensity,
+  saveActivityDensity,
+  showsThinking,
+  THINKING_LABEL,
+  type ActivityDensity,
+} from "./features/activity-density/density";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
@@ -1526,6 +1535,7 @@ export function Chat({
   /** Fold for each "Used N tools" group, keyed by the first tool id (or a
    * saved summary key). Default collapsed; a hand choice wins until remount. */
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
+  const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
   /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
   const [hangoutMode, setHangout] = useState<HangoutMode>("type");
@@ -2167,9 +2177,11 @@ export function Chat({
   // on, so rows that stream in, load above or go away don't move it; a new
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
+  const hidden = hiddenRows(items, density);
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
-  const hits = find ? findRows(items.map(itemText), find.query) : [];
+  const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
+  const hits = find ? findRows(visibleText(items), find.query) : [];
   // A folded or opened thought is a new object with the same words.
   const isAt = (item: Item) =>
     item === find?.at || (item.kind === "thought" && find?.at?.kind === "thought" && item.text === find.at.text);
@@ -2179,7 +2191,7 @@ export function Chat({
   const seek = find?.seek ?? 0;
 
   function findQuery(query: string) {
-    const rows = findRows(items.map(itemText), query);
+    const rows = findRows(visibleText(items), query);
     setFind({ query, at: items[rows[rows.length - 1]] ?? null, seek: seek + 1 });
   }
 
@@ -3117,6 +3129,10 @@ export function Chat({
   function foldTools(key: string, fold: Fold) {
     setToolFolds((now) => ({ ...now, [key]: fold }));
   }
+  function pickDensity(mode: ActivityDensity) {
+    setDensity(mode);
+    saveActivityDensity(mode);
+  }
 
   // The "…" bubble shows only while nothing else in the log is moving.
   const last = items[items.length - 1];
@@ -3172,6 +3188,7 @@ export function Chat({
           <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
         </>
       )}
+      {!embedded && <ActivityDensityPicker mode={density} onMode={pickDensity} />}
       <Inbox
         onOpenChat={openChat}
       />
@@ -3241,27 +3258,32 @@ export function Chat({
         {groupToolRows(items).map((row) => {
           if (row.type === "tools") {
             const tools: ToolRow[] = [];
+            let firstId: string | undefined;
             for (let i = row.start; i <= row.end; i++) {
               const item = items[i];
-              if (item.kind === "tool") tools.push(item);
+              if (item.kind !== "tool") continue;
+              if (firstId === undefined) firstId = item.id;
+              if (!hidden.has(i)) tools.push(item);
             }
-            const key = tools[0]?.id ?? `tools-${row.start}`;
+            const key = firstId ?? `tools-${row.start}`;
             return (
               <Fragment key={`tools-${key}`}>
                 {Array.from({ length: row.end - row.start + 1 }, (_, k) => (
                   <span key={row.start + k} hidden data-row={row.start + k} />
                 ))}
-                <ToolsUsedCard
-                  tools={tools}
-                  fold={toolsFoldOf(toolFolds[key])}
-                  onFold={(fold) => foldTools(key, fold)}
-                />
+                {tools.length > 0 && (
+                  <ToolsUsedCard
+                    tools={tools}
+                    fold={toolsFoldOf(toolFolds[key])}
+                    onFold={(fold) => foldTools(key, fold)}
+                  />
+                )}
               </Fragment>
             );
           }
           const i = row.index;
           const item = items[i];
-          if (item.kind === "thought" && settings?.showThinking === false && !embedded) {
+          if (hidden.has(i) || (item.kind === "thought" && settings?.showThinking === false && !embedded)) {
             return (
               <Fragment key={i}>
                 <span hidden data-row={i} />
@@ -3318,7 +3340,12 @@ export function Chat({
             </Fragment>
           );
         })}
-        {busy && waiting && (
+        {busy && waiting && showsThinking(density, busy) && (
+          <p className="activity-thinking" role="status">
+            {THINKING_LABEL}
+          </p>
+        )}
+        {busy && waiting && !showsThinking(density, busy) && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
           </div>

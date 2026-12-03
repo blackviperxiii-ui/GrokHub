@@ -3422,3 +3422,134 @@ describe("Chat steering", () => {
     finish();
   });
 });
+
+describe("Chat activity density", () => {
+  beforeEach(() => {
+    for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
+    api.closeChat.mockResolvedValue();
+    api.cancelChat.mockResolvedValue();
+    api.getSettings.mockReset().mockResolvedValue(SETTINGS);
+    api.getStartChat.mockReset().mockResolvedValue(null);
+    api.steerChat.mockReset().mockResolvedValue(true);
+    api.handler = null;
+    localStorage.clear();
+  });
+
+  function tools(id: string) {
+    emit(id, { kind: "tool", id: "t-run", title: "grep_files", status: "running", detail: "" });
+    emit(id, { kind: "tool", id: "t-ok", title: "read_file", status: "completed", detail: "" });
+    emit(id, { kind: "tool", id: "t-bad", title: "write_file", status: "failed", detail: "" });
+  }
+
+  async function turnWithTools() {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("do things");
+    emit(id, { kind: "text", text: "Looking around." });
+    tools(id);
+    emit(id, { kind: "text", text: "All finished." });
+    return { id, finish };
+  }
+
+  function pick(label: string) {
+    return userEvent.selectOptions(screen.getByRole("combobox", { name: "Activity log" }), label);
+  }
+
+  it("offers exactly the four modes and starts on Show all", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    const select = screen.getByRole("combobox", { name: "Activity log" });
+    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Show all",
+      "Hide successful",
+      "Hide all",
+      "Zen",
+    ]);
+    expect(select).toHaveValue("all");
+  });
+
+  it("Show all keeps the prompt, the intermediate message, the tool group and the reply", async () => {
+    await turnWithTools();
+    expect(screen.getByText("do things")).toBeVisible();
+    expect(screen.getByText("Looking around.")).toBeVisible();
+    expect(screen.getByText("Used 3 tools")).toBeVisible();
+    expect(screen.getByText("All finished.")).toBeVisible();
+  });
+
+  it("Hide successful keeps the running and the failed tool and drops the finished one", async () => {
+    await turnWithTools();
+    await pick("Hide successful");
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("grep_files")).toBeVisible();
+    expect(screen.getByText("write_file")).toBeVisible();
+    expect(screen.queryByText("read_file")).toBeNull();
+    expect(document.querySelectorAll(".card.tool")).toHaveLength(2);
+  });
+
+  it("Hide successful draws no group when every call succeeded", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("quiet");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
+    await pick("Hide successful");
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("Hide all drops every tool card, shows Thinking while the turn runs and clears it at the end", async () => {
+    const { id, finish } = await turnWithTools();
+    emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
+    await pick("Hide all");
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector(".card.tool")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking…");
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("Zen shows only the prompt and the final reply", async () => {
+    const { id, finish } = await turnWithTools();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await pick("Zen");
+    expect(screen.getByText("do things")).toBeVisible();
+    expect(screen.getByText("All finished.")).toBeVisible();
+    expect(screen.queryByText("Looking around.")).toBeNull();
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("Zen keeps a reply that finished before a steer", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("initial task");
+    emit(id, { kind: "text", text: "First answer." });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
+    await userEvent.type(screen.getByLabelText("Message"), "also check tests");
+    await userEvent.click(screen.getByRole("button", { name: "Steer" }));
+    await waitFor(() => expect(screen.getByText("Steered")).toBeVisible());
+    emit(id, { kind: "text", text: "Midway note." });
+    emit(id, { kind: "tool", id: "t2", title: "grep_files", status: "completed", detail: "" });
+    emit(id, { kind: "text", text: "Second answer." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await pick("Zen");
+    expect(screen.getByText("initial task")).toBeVisible();
+    expect(screen.getByText("First answer.")).toBeVisible();
+    expect(screen.getByText("also check tests")).toBeVisible();
+    expect(screen.getByText("Second answer.")).toBeVisible();
+    expect(screen.queryByText("Midway note.")).toBeNull();
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("the chosen mode is stored and read back after a restart", async () => {
+    const first = render(<Chat onOpenSettings={() => {}} />);
+    await pick("Zen");
+    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
+    first.unmount();
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("zen");
+  });
+});
