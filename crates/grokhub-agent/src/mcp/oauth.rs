@@ -46,7 +46,8 @@ fn get_json(url: &str) -> Result<Option<Value>, String> {
     }
 }
 
-fn post(url: &str, ctype: &str, body: &str) -> Result<(bool, Value), String> {
+/// A POST and the HTTP status the server answered with, plus its JSON body.
+fn post_status(url: &str, ctype: &str, body: &str) -> Result<(u16, Value), String> {
     guard_handshake(url)?;
     let resp = agent(Duration::from_secs(REQUEST_SECS))
         .post(url)
@@ -56,9 +57,16 @@ fn post(url: &str, ctype: &str, body: &str) -> Result<(bool, Value), String> {
         .any_status()
         .send_string(body);
     match resp {
-        Ok(r) => Ok((r.status() < 400, read_capped(r))),
+        Ok(r) => {
+            let status = r.status();
+            Ok((status, read_capped(r)))
+        }
         Err(err) => Err(err.to_string()),
     }
+}
+
+fn post(url: &str, ctype: &str, body: &str) -> Result<(bool, Value), String> {
+    post_status(url, ctype, body).map(|(status, v)| (status < 400, v))
 }
 
 fn form_error(v: &Value, fallback: &str) -> String {
@@ -208,7 +216,7 @@ fn preset_client(server: &str, preset: Option<&str>) -> Result<Client, String> {
         })
         .ok_or_else(|| {
             format!(
-                "{server} can't sign in through the browser: it needs a client id that {product} can't register on its own",
+                "{server} can't sign in through the browser: it needs a client id that {product} can't register on its own. Paste a token on its row under MCPs & Connectors instead",
                 product = grokhub_core::brand::product_name()
             )
         })
@@ -323,21 +331,41 @@ fn refresh_lock_for(server: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// What every "the grant is gone" error from [`refresh`] and [`refresh_now`]
+/// says after the server's name. [`sign_in_is_gone`] looks for it.
+const SIGN_IN_AGAIN: &str = ": sign in again";
+
+/// True for the error of a sign-in that can't be renewed (the server revoked
+/// the grant, or never gave a refresh token): only a new browser sign-in
+/// fixes it. A server that was down or slow is not this.
+pub(super) fn sign_in_is_gone(err: &str) -> bool {
+    err.contains(SIGN_IN_AGAIN)
+}
+
+/// A refused refresh is the grant being gone when the server answered 4xx
+/// (not a timeout or a rate limit). A 5xx or 429 is its bad moment: the
+/// stored sign-in stays so the next try can renew it.
+fn grant_refused(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
 fn refresh(server: &str, signin: &mut McpSignIn) -> Result<(), String> {
     let token = signin
         .refresh_token
         .clone()
-        .ok_or_else(|| format!("{server}: sign in again"))?;
-    let (ok, v) = post(
+        .ok_or_else(|| format!("{server}{SIGN_IN_AGAIN}"))?;
+    let (status, v) = post_status(
         &signin.token_endpoint,
         "application/x-www-form-urlencoded",
         &refresh_form(&token, &signin.client(), &signin.resource),
     )?;
-    if !ok {
-        return Err(format!(
-            "{server}: sign in again ({})",
-            form_error(&v, "the refresh was refused")
-        ));
+    if status >= 400 {
+        let why = form_error(&v, "the refresh was refused");
+        return Err(if grant_refused(status) {
+            format!("{server}{SIGN_IN_AGAIN} ({why})")
+        } else {
+            format!("{server}: the sign-in couldn't be renewed just now ({why})")
+        });
     }
     signin.take_tokens(grokhub_core::oauth::parse_token_json(
         &v,
@@ -369,15 +397,26 @@ pub(super) fn bearer(server: &str, url: &str) -> Option<String> {
     Some(signin.access_token)
 }
 
-/// After a 401: refresh now and hand back the new token.
+/// After a 401: refresh now and hand back the new token. When the server
+/// says the grant is gone (revoked, or no refresh token), the stale sealed
+/// sign-in is forgotten so the row reads "needs a sign-in" and its Sign in
+/// button starts a fresh browser sign-in, instead of the dead token being
+/// retried on every Reconnect.
 pub(super) fn refresh_now(server: &str, url: &str) -> Result<String, String> {
     let lock = refresh_lock_for(server);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut signin = load(server)
         .filter(|s| s.resource == resource_for(url))
-        .ok_or_else(|| format!("{server}: sign in again"))?;
-    refresh(server, &mut signin)?;
-    Ok(signin.access_token)
+        .ok_or_else(|| format!("{server}{SIGN_IN_AGAIN}"))?;
+    match refresh(server, &mut signin) {
+        Ok(()) => Ok(signin.access_token),
+        Err(err) => {
+            if sign_in_is_gone(&err) {
+                forget(server);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -847,9 +886,12 @@ pub(super) mod tests {
             Duration::from_millis(200),
         )
         .unwrap_err();
-        assert!(
-            err.starts_with("github can't sign in through the browser: it needs a client id"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "github can't sign in through the browser: it needs a client id that {} can't register on its own. Paste a token on its row under MCPs & Connectors instead",
+                grokhub_core::brand::product_name()
+            )
         );
         assert_eq!(opened.load(Ordering::SeqCst), 0);
         assert!(load("github").is_none());
@@ -1109,6 +1151,47 @@ pub(super) mod tests {
         );
         assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revoked_grant_forgets_the_sign_in_and_says_sign_in_again() {
+        let dir = hx::test_dir("mcp-oauth-revoked-grant");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let server = AuthMcp::start();
+        sign_in(
+            "linear",
+            &server.url(),
+            &approving_browser("good-code"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        // The server revoked the grant: it refuses this refresh token with 400 invalid_grant.
+        let mut signin = load("linear").unwrap();
+        signin.refresh_token = Some("rt-revoked".into());
+        save("linear", &signin, Seal::UserFinished).unwrap();
+        let err = refresh_now("linear", &server.url()).unwrap_err();
+        assert_eq!(err, "linear: sign in again (invalid_grant)");
+        assert!(sign_in_is_gone(&err));
+        assert!(load("linear").is_none(), "the stale sign-in is cleared");
+        assert_eq!(bearer("linear", &server.url()), None);
+        let again = refresh_now("linear", &server.url()).unwrap_err();
+        assert_eq!(again, "linear: sign in again");
+        assert!(sign_in_is_gone(&again));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_4xx_answer_means_the_grant_is_gone() {
+        for gone in [400u16, 401, 403] {
+            assert!(grant_refused(gone), "{gone}");
+        }
+        for kept in [408u16, 429, 500, 502, 503] {
+            assert!(!grant_refused(kept), "{kept}");
+        }
+        assert!(!sign_in_is_gone(
+            "linear: the sign-in couldn't be renewed just now (server_error)"
+        ));
+        assert!(!sign_in_is_gone("linear: saving sign-in was denied"));
     }
 
     #[test]

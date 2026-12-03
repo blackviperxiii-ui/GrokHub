@@ -1403,6 +1403,7 @@ mod tests {
             // The GitHub token is sent with these.
             "get_github",
             "save_github_token",
+            "connect_github_token",
             "run_github",
             // Local model suggestions read this PC's hardware and models.
             "get_local_model_news",

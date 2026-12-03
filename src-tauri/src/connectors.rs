@@ -13,7 +13,7 @@ use std::time::Duration;
 use grokhub_agent::harness::{self as hx, ParkRequest};
 use grokhub_agent::mcp::{self, DoctorRow, SignIn};
 use grokhub_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One tool on a connector, for the per-tool on/off switch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,7 +24,11 @@ pub struct ToolRow {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub name: String,
@@ -39,6 +43,16 @@ pub struct Row {
     pub account: String,
     /// An HTTP server with no sign-in yet that signs in through the browser.
     pub needs_sign_in: bool,
+    /// The GitHub MCP row: it signs in with a pasted GitHub token (Create
+    /// token, paste, connect) because GitHub gives no client id to register.
+    /// Defaults to false so an older payload still deserializes.
+    #[serde(default)]
+    pub token_sign_in: bool,
+    /// False when the browser Sign in can't start (GitHub's MCP with no
+    /// catalog client id), so the row offers no button that can only fail.
+    /// Defaults to true so an older payload still offers Sign in.
+    #[serde(default = "default_true")]
+    pub browser_sign_in: bool,
     /// Set when the server takes a pasted token or key instead of a browser
     /// sign-in and none is saved yet: where to get one, for the token box.
     pub key_hint: Option<String>,
@@ -98,9 +112,19 @@ fn key_entry<'a>(catalog: &'a Catalog, r: &DoctorRow) -> Option<&'a CatalogEntry
     })
 }
 
+/// The URL at the end of an HTTP row's detail ("http <url>" or "sse <url>").
+fn detail_url(detail: &str) -> &str {
+    detail.rsplit(' ').next().unwrap_or_default()
+}
+
 fn row(catalog: &Catalog, r: DoctorRow) -> Row {
     let key_hint = key_entry(catalog, &r).map(|e| e.key_hint.clone());
+    let url = detail_url(&r.detail);
+    let token_sign_in = mcp::is_github_server(url) && r.status != "disabled";
+    let browser_sign_in = mcp::browser_sign_in_ready(url);
     Row {
+        token_sign_in,
+        browser_sign_in,
         can_disconnect: !mcp::is_desktop_server(&r.name),
         needs_sign_in: key_hint.is_none() && r.sign_in == SignIn::SignedOut,
         key_hint,
@@ -380,6 +404,36 @@ pub fn sign_in(
         status,
         rows: rows(mcp::doctor()),
     })
+}
+
+/// MCPs & Connectors, GitHub row: save the pasted GitHub token in the
+/// keyring, then reconnect the row, which borrows it. When GitHub turns the
+/// token down (HTTP 401 or 403) it is removed again, so the row asks for a
+/// new one instead of holding a dead token. The token is never returned or
+/// logged.
+pub fn connect_github(workspace: &Path, name: &str, token: &str) -> Result<Changed, String> {
+    if token.trim().is_empty() {
+        return Err("Paste a GitHub token first.".into());
+    }
+    if !list(workspace)
+        .iter()
+        .any(|r| r.name == name && r.token_sign_in)
+    {
+        return Err(format!("{name} isn't the GitHub connector."));
+    }
+    let config = grokhub_agent::perm::config_dir();
+    crate::github::save_token(&config, token)?;
+    match mcp::restart(name) {
+        Ok(()) => Ok(Changed {
+            status: format!("Saved the token and connected {name}"),
+            rows: rows(mcp::doctor()),
+        }),
+        Err(err) if err.contains("HTTP 401") || err.contains("HTTP 403") => {
+            let _ = crate::github::save_token(&config, "");
+            Err("GitHub turned that token down. Check that it hasn't expired and was made with the repo scope, then paste it again.".into())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Keys waiting on their card: the waiter thread holds the key, never this map.
@@ -706,6 +760,64 @@ mod tests {
         let other = by("other");
         assert_eq!((other.key_hint.clone(), other.needs_sign_in), (None, true));
         assert_eq!(other.blocked().as_deref(), Some("needs sign-in"));
+        assert_eq!(
+            (other.token_sign_in, other.browser_sign_in),
+            (false, true),
+            "a server that registers itself keeps the browser Sign in"
+        );
+    }
+
+    #[test]
+    fn the_github_row_takes_a_pasted_token_and_hides_the_sign_in_that_cannot_start() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "gh-token-row",
+            serde_json::json!({
+                "github": { "url": github.url },
+                "other": { "url": "https://mcp.example.com/mcp" },
+            }),
+        );
+        let rows = list(&d.workspace);
+        let by = |name: &str| rows.iter().find(|r| r.name == name).expect(name);
+        let gh = by("github");
+        assert_eq!(
+            (gh.needs_sign_in, gh.token_sign_in, gh.browser_sign_in),
+            (true, true, false),
+            "{gh:?}"
+        );
+        let other = by("other");
+        assert_eq!(
+            (other.token_sign_in, other.browser_sign_in),
+            (false, true),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn connect_github_refuses_an_empty_token_and_a_row_that_is_not_github() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "gh-connect-refuse",
+            serde_json::json!({
+                "github": { "url": github.url },
+                "other": { "url": "https://mcp.example.com/mcp" },
+            }),
+        );
+        assert_eq!(
+            connect_github(&d.workspace, "github", "   ").unwrap_err(),
+            "Paste a GitHub token first."
+        );
+        assert_eq!(
+            connect_github(&d.workspace, "other", "ghp_FAKE0000000000000000000000000000")
+                .unwrap_err(),
+            "other isn't the GitHub connector."
+        );
     }
 
     #[test]

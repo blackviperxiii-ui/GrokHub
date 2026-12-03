@@ -145,7 +145,7 @@ fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
 
 /// Said when the GitHub MCP turns a request away and no token was found.
 const GITHUB_NEEDS_TOKEN: &str =
-    "GitHub needs a sign-in: use Sign in on its row under MCPs & Connectors, or save a token under Settings > Connectors > GitHub.";
+    "GitHub needs a token: paste one on its row under MCPs & Connectors (Create token opens GitHub with the scopes filled in), or save one under Settings > Connectors > GitHub.";
 
 /// The catalog's GitHub MCP address. An entry at this address signs in in the
 /// browser, or borrows the token saved under Connectors > GitHub.
@@ -906,6 +906,32 @@ fn client_id_in(entries: &[grokhub_core::mcp_catalog::CatalogEntry], url: &str) 
                 && e.url.trim_end_matches('/') == wanted
         })
         .map(|e| e.oauth_client_id.clone())
+}
+
+/// Whether `url` is the catalog's GitHub MCP address (a trailing slash
+/// aside). That server signs in with a pasted token on its row.
+pub fn is_github_server(url: &str) -> bool {
+    is_github_url(url, catalog_github_url())
+}
+
+/// Whether the browser Sign in can start for the server at `url`. GitHub's
+/// MCP has no dynamic client registration, so its browser sign-in needs a
+/// client id the catalog carries (`oauth_client_id`); with none, the row
+/// offers the token path instead of a Sign in that can only fail.
+pub fn browser_sign_in_ready(url: &str) -> bool {
+    browser_sign_in_ready_in(
+        &grokhub_core::mcp_catalog::bundled().entries,
+        catalog_github_url(),
+        url,
+    )
+}
+
+fn browser_sign_in_ready_in(
+    entries: &[grokhub_core::mcp_catalog::CatalogEntry],
+    github_url: &str,
+    url: &str,
+) -> bool {
+    !is_github_url(url, github_url) || client_id_in(entries, url).is_some()
 }
 
 /// Sign in to an HTTP server in the browser `open` launches, then reconnect
@@ -2296,7 +2322,15 @@ fn open_http(
                 ));
             }
             // The token was refused: refresh once and try again.
-            let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
+            let token = oauth::refresh_now(name, url).map_err(|e| {
+                if oauth::sign_in_is_gone(&e) {
+                    // The grant was revoked: the stale sign-in is gone, so the
+                    // row offers Sign in. No retry loop on a dead token.
+                    format!("{e}. Use Sign in on its row under MCPs & Connectors")
+                } else {
+                    format!("{err}. {e}")
+                }
+            })?;
             headers.insert("Authorization".into(), format!("Bearer {token}"));
             open(&headers)?
         }
@@ -4109,6 +4143,28 @@ mod tests {
     }
 
     #[test]
+    fn the_github_row_takes_a_token_until_the_catalog_carries_a_client_id() {
+        let github = "https://api.githubcopilot.com/mcp/";
+        assert!(super::is_github_server(github));
+        assert!(super::is_github_server("https://api.githubcopilot.com/mcp"));
+        assert!(!super::is_github_server("https://mcp.notion.com/mcp"));
+        let mut entry = grokhub_core::mcp_catalog::bundled()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        entry.oauth_client_id = String::new();
+        let bare = vec![entry.clone()];
+        assert!(!super::browser_sign_in_ready_in(&bare, github, github));
+        assert!(super::browser_sign_in_ready_in(
+            &bare,
+            github,
+            "https://mcp.notion.com/mcp"
+        ));
+        entry.oauth_client_id = "test-client".into();
+        assert!(super::browser_sign_in_ready_in(&[entry], github, github));
+    }
+
+    #[test]
     fn a_saved_sign_in_connects_on_a_fresh_load() {
         let (dir, server) = oauth_fixture("mcp-oauth-fresh");
         let _guard = ConfigGuard::set(&dir);
@@ -4151,6 +4207,46 @@ mod tests {
         let row = doctor().into_iter().find(|r| r.name == "linear").unwrap();
         assert_eq!(row.status, "error");
         assert!(row.last_error.contains("HTTP 401"), "{}", row.last_error);
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_revoked_grant_clears_the_stale_sign_in_so_the_row_offers_sign_in() {
+        let (dir, server) = oauth_fixture("mcp-oauth-revoked-row");
+        let _guard = ConfigGuard::set(&dir);
+        sign_in("linear", &oauth::tests::approving_browser("good-code")).unwrap();
+        // The server revoked the grant: it takes neither the access token nor the refresh token.
+        *server.live.lock().unwrap() = "at-revoked".into();
+        let mut stale = oauth::load("linear").unwrap();
+        stale.refresh_token = Some("rt-revoked".into());
+        crate::harness::seal_mcp_signin(
+            &crate::perm::config_dir(),
+            "linear",
+            &serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+        let err = super::restart("linear").unwrap_err();
+        assert_eq!(
+            err,
+            "linear: sign in again (invalid_grant). Use Sign in on its row under MCPs & Connectors"
+        );
+        assert!(oauth::load("linear").is_none(), "no dead token to retry");
+        let row = doctor().into_iter().find(|r| r.name == "linear").unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.sign_in),
+            ("error", super::SignIn::SignedOut)
+        );
+        // Sign in again from the row: connected, error gone.
+        *server.live.lock().unwrap() = "at-1".into();
+        let line = sign_in("linear", &oauth::tests::approving_browser("good-code")).unwrap();
+        assert_eq!(line, "Signed in to linear");
+        let row = doctor().into_iter().find(|r| r.name == "linear").unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.last_error.as_str()),
+            ("connected", "")
+        );
         shutdown_all();
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

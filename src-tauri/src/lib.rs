@@ -3914,6 +3914,18 @@ async fn sign_in_connector(
     off_main(move || connectors::sign_in(&workspace, &name, &opener::open)).await?
 }
 
+/// GitHub row on MCPs & Connectors: saves the pasted token in the keyring
+/// and connects the row with it. The token is never returned.
+#[tauri::command]
+async fn connect_github_token(
+    state: State<'_, ShellState>,
+    name: String,
+    token: String,
+) -> Result<connectors::Changed, String> {
+    let workspace = workspace(&state);
+    off_main(move || connectors::connect_github(&workspace, &name, &token)).await?
+}
+
 /// Posts the key's approval card; the page answers it with `answer_connector_key`.
 #[tauri::command]
 async fn save_connector_key(
@@ -10591,6 +10603,7 @@ pub fn run() {
             set_connector_enabled,
             set_connector_tool_enabled,
             sign_in_connector,
+            connect_github_token,
             save_connector_key,
             answer_connector_key,
             mcp_app_initialize,

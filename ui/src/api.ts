@@ -1793,6 +1793,10 @@ export interface ConnectorRow {
   account: string;
   /** A server that signs in through the browser and isn't signed in yet. */
   needsSignIn: boolean;
+  /** The GitHub row: it signs in with a pasted GitHub token. */
+  tokenSignIn: boolean;
+  /** False when the browser Sign in can't start (GitHub with no client id). */
+  browserSignIn: boolean;
   /** Set when the server takes a pasted token and none is saved: where to
    * get one. Such a row has no browser sign-in. */
   keyHint: string | null;
@@ -1899,6 +1903,11 @@ export function setConnectorToolEnabled(
 /** Opens the server's sign-in page in the browser and waits for it. */
 export function signInConnector(name: string): Promise<ConnectorsChanged> {
   return invoke<ConnectorsChanged>("sign_in_connector", { name });
+}
+
+/** The GitHub row: saves the pasted token in the keyring and connects with it. */
+export function connectGithubToken(name: string, token: string): Promise<ConnectorsChanged> {
+  return invoke<ConnectorsChanged>("connect_github_token", { name, token });
 }
 
 /** Posts the approval card; nothing is saved until `answerConnectorKey`. */
