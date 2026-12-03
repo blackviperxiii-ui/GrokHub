@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -61,6 +61,7 @@ import {
   NOT_INTERESTED_NOTE,
   DWELL_MS,
   DWELL_RATIO,
+  LOAD_RETRY_MS,
   PAGE_SIZE,
   Pulse,
   REFRESH_MS,
@@ -1382,5 +1383,59 @@ describe("Pulse", () => {
     expect(api.pulseReviewIssue).toHaveBeenCalledWith("sugg-2");
     expect(await screen.findByText("Issue copied. Paste it on GitHub.")).toBeInTheDocument();
     expect(write).toHaveBeenCalledWith("## Faster export\n\nProblem: slow");
+  });
+  it("a first look that fails shows the error, retries by itself and clears the error once posts load", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getPulse
+        .mockRejectedValueOnce("The Pulse store is busy. Try again.")
+        .mockResolvedValue(PAGE);
+      render(<Pulse onRun={() => {}} />);
+      expect(await screen.findByText("The Pulse store is busy. Try again.")).toBeInTheDocument();
+      expect(screen.queryByRole("listitem", { name: TITLE })).not.toBeInTheDocument();
+      expect(document.querySelectorAll(".skeleton")).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(LOAD_RETRY_MS);
+      expect(await screen.findByRole("listitem", { name: TITLE })).toBeInTheDocument();
+      expect(screen.queryByText("The Pulse store is busy. Try again.")).not.toBeInTheDocument();
+      expect(api.getPulse).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retrying every 5 s while the first look keeps failing", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getPulse.mockRejectedValue("offline");
+      render(<Pulse onRun={() => {}} />);
+      expect(await screen.findByText("offline")).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(LOAD_RETRY_MS));
+      expect(api.getPulse).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(LOAD_RETRY_MS));
+      expect(api.getPulse).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the Saved tab shows placeholder rows while it loads", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseSaved.mockReturnValue(new Promise(() => {}));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    const saved = screen.getByRole("list", { name: "Saved" });
+    expect(saved).toHaveAttribute("aria-busy", "true");
+    expect(saved.querySelectorAll(".skeleton")).toHaveLength(3);
+  });
+
+  it("the Saved tab shows the error and no placeholders when the list will not load", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseSaved.mockRejectedValue("Could not read the saved list.");
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    expect(await screen.findByText("Could not read the saved list.")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Saved" })).not.toBeInTheDocument();
   });
 });
