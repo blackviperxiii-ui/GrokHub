@@ -17,15 +17,15 @@ export const FILES_NOTE =
 export const DIAGNOSTICS_PRIVACY_NOTE =
   "A diagnostics bundle (Settings → Labs) hides keys, tokens, emails and your home folder name, holds chat text only for a chat you pick, is saved here and is never uploaded. Settings → Error reports never includes chat, prompts, or file contents.";
 export const OFFLINE_NOT_READY =
-  "No local model is ready, and nothing can be downloaded while Offline only is on.";
+  "Offline only is on, but no local model is ready, and nothing can be downloaded while it's on.";
 
 /** Settings → Privacy & data: Offline only (the same offline.toml the cabin
  * reads), what left this computer this week, where your files go (shared
- * with the cabin), the data folder and whether memory is sealed. It reads again whenever the window gets focus, so a flip
+ * with the cabin), the data folder and whether memory is sealed (a status
+ * line; the keyring decides it, so there is nothing to switch). It reads again whenever the window gets focus, so a flip
  * in the cabin shows here. `readOnly` is the web app's view. */
 export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
   const [page, setPage] = useState<PrivacyPage | null>(null);
-  const [confirming, setConfirming] = useState(false);
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
@@ -37,22 +37,16 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
 
   if (!page) return <p className="note">{note ?? "Loading…"}</p>;
 
+  // Offline only turns on at once; with no local model ready it says so
+  // instead of asking first.
   async function offline(on: boolean) {
-    setConfirming(false);
     try {
-      setPage(await setOfflineOnly(on));
-      setNote(on ? "Offline only is on." : "Offline only is off.");
+      const next = await setOfflineOnly(on);
+      setPage(next);
+      setNote(on ? (next.localReady ? "Offline only is on." : OFFLINE_NOT_READY) : "Offline only is off.");
     } catch (err) {
       setNote(String(err));
     }
-  }
-
-  function flip(on: boolean) {
-    if (on && !page?.localReady) {
-      setConfirming(true);
-      return;
-    }
-    void offline(on);
   }
 
   async function openFolder(open: () => Promise<void> = openDataFolder) {
@@ -106,25 +100,11 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
 
   return (
     <div className="privacy" role="group" aria-label="Privacy & data">
-      <Toggle checked={confirming || page.offlineOnly} onChange={flip}>
+      <Toggle checked={page.offlineOnly} onChange={(on) => void offline(on)}>
         Offline only
       </Toggle>
       <p className="note">{OFFLINE_NOTE}</p>
-      {confirming && (
-        <div className="confirm">
-          <p className="note warn">{OFFLINE_NOT_READY}</p>
-          <button type="button" onClick={() => void offline(true)}>
-            Turn on anyway
-          </button>
-          <button type="button" className="quiet" onClick={() => setConfirming(false)}>
-            Cancel
-          </button>
-        </div>
-      )}
-      <Toggle checked={page.encrypted} disabled onChange={() => {}}>
-        Encrypted memory
-      </Toggle>
-      <p className="note">{page.encryptedNote}</p>
+      <p className="note">Encrypted memory: {page.encryptedNote}</p>
       <h2>Your files</h2>
       <p className="note">
         <code>{page.filesFolder}</code>
