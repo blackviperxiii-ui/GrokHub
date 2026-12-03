@@ -479,7 +479,6 @@ mod tests {
     fn questions_skip_what_the_pc_says_and_stop_at_the_pace_limit() {
         let mut current = fresh();
         current.insert(Key::Notifications, Value::pick("all"));
-        current.insert(Key::Approvals, Value::pick("ask"));
         let mut s = Signals {
             device: beast(),
             current,
@@ -496,13 +495,7 @@ mod tests {
         // offer without free disk.
         assert_eq!(
             asked,
-            vec![
-                Qid::Talk,
-                Qid::Approvals,
-                Qid::Notifications,
-                Qid::Sleep,
-                Qid::Background
-            ]
+            vec![Qid::Talk, Qid::Notifications, Qid::Sleep, Qid::Background]
         );
         let mut quick = Signals {
             answers: Default::default(),
@@ -529,13 +522,7 @@ mod tests {
             next_question(&s, &[], Pace::Detailed).map(|q| q.id),
             Some(Qid::Talk)
         );
-        let mut asked = vec![
-            Qid::Talk,
-            Qid::Approvals,
-            Qid::Notifications,
-            Qid::Sleep,
-            Qid::Background,
-        ];
+        let mut asked = vec![Qid::Talk, Qid::Notifications, Qid::Sleep, Qid::Background];
         assert_eq!(
             next_question(&s, &asked, Pace::Detailed).map(|q| q.id),
             Some(Qid::LocalAi)

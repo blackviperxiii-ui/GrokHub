@@ -64,7 +64,9 @@ impl Entry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoStore {
+    #[serde(deserialize_with = "known_keys")]
     pub entries: BTreeMap<Key, Entry>,
+    #[serde(deserialize_with = "known_keys")]
     pub answers: Answers,
     pub pace: Pace,
     /// Rule ids the user undid twice: never proposed again.
@@ -80,6 +82,25 @@ pub struct AutoStore {
     pub fingerprint: String,
     /// The first-run setup has finished.
     pub setup_done: bool,
+}
+
+/// A map whose retired keys (a setting or question this build no longer has,
+/// such as the old `approvals`) load and are dropped, so the rest of the file
+/// still loads.
+fn known_keys<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: serde::de::DeserializeOwned + Ord,
+    V: serde::de::DeserializeOwned,
+{
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = serde_json::from_value(serde_json::Value::String(k)).ok()?;
+            Some((key, serde_json::from_value(v).ok()?))
+        })
+        .collect())
 }
 
 /// One line of the change history.
@@ -502,6 +523,37 @@ mod tests {
         assert!(s.resting("wide_screen", T + DAY_MS));
         assert!(!s.resting("wide_screen", T + SUGGESTION_REST_MS));
         assert!(!s.resting("two_screens", T));
+    }
+
+    #[test]
+    fn an_old_file_with_the_approvals_question_still_loads() {
+        let dir = std::env::temp_dir().join(format!("grokhub-auto-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{
+  "entries": {
+    "approvals": {"applied": {"t": "pick", "v": "risky"}, "source": {"kind": "asked", "rule": "answer_approvals"}, "atMs": 1800000000000, "reason": "You picked when I ask first."},
+    "textSize": {"applied": {"t": "pct", "v": 130}, "source": {"kind": "inferred", "rule": "os_text_size"}, "atMs": 1800000000000, "reason": "Text is bigger."}
+  },
+  "answers": {"talk": "direct", "approvals": "ask"},
+  "setupDone": true
+}"#,
+        )
+        .expect("write");
+        let s = load(&dir);
+        assert!(s.setup_done);
+        assert_eq!(
+            s.entries.keys().copied().collect::<Vec<_>>(),
+            vec![Key::TextSize]
+        );
+        assert_eq!(s.entries[&Key::TextSize].applied, Value::Pct(130));
+        assert_eq!(
+            s.answers.into_iter().collect::<Vec<_>>(),
+            vec![(super::super::questions::Qid::Talk, "direct".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

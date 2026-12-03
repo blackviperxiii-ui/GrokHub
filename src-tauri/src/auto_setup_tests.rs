@@ -1,3 +1,4 @@
+use crate::settings::Approvals;
 use grokhub_core::autotune::{GpuFact, OsLook};
 
 use super::*;
@@ -123,9 +124,10 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
         assert!(!t.set(key, &Value::Bool(true)), "{key:?}");
     }
     assert!(!t.set(Key::QuietHours, &Value::Hours(5, 5)));
-    assert_eq!(t.get(Key::Approvals), Some(Value::pick("always")));
-    assert!(!t.set(Key::Approvals, &Value::pick("risky")));
-    assert!(!t.set(Key::Approvals, &Value::pick("ask")));
+    // Auto setup has no "when I ask first" setting any more.
+    assert!(!auto_settings::all()
+        .iter()
+        .any(|spec| spec.label == "When I ask first"));
     t.tray = false;
     assert_eq!(t.get(Key::CloseToTray), None);
     assert!(!t.set(Key::CloseToTray, &Value::Bool(true)));
@@ -148,7 +150,7 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
 }
 
 #[test]
-fn auto_setup_keeps_a_chosen_voice_and_always_approve() {
+fn auto_setup_keeps_a_chosen_voice_and_leaves_approvals_alone() {
     let dir = temp_dir("limits");
     let mut settings = ShellSettings {
         personality: "viper".into(),
@@ -158,7 +160,6 @@ fn auto_setup_keeps_a_chosen_voice_and_always_approve() {
     let mut session = Session::default();
     let mut t = tuner(&mut settings, &mut session, &dir, beast());
     assert!(!t.set(Key::Personality, &Value::pick("friendly")));
-    assert!(!t.set(Key::Approvals, &Value::pick("ask")));
     assert_eq!(t.get(Key::Personality), Some(Value::pick("viper")));
     assert_eq!(settings.approvals, Approvals::Always);
     // The default voice is stored empty, as the Personality page keeps it.

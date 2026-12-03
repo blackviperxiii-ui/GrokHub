@@ -23,7 +23,7 @@ use grokhub_core::autotune::store::{self as auto_store, AutoStore, JournalLine};
 use grokhub_core::autotune::DeviceProfile;
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{Approvals, ShellSettings, Theme};
+use crate::settings::{ShellSettings, Theme};
 
 /// The desktop app's own record of what it learned and changed. Not the
 /// cabin's: the two apps hold different settings.
@@ -235,10 +235,6 @@ impl Target for Tuner<'_> {
             }),
             Key::Suggestions => Value::Bool(b.suggestions),
             Key::Personality => Value::pick(talk_word(&s.personality)),
-            Key::Approvals => Value::pick(match s.approvals {
-                Approvals::Auto => "risky",
-                Approvals::Always => "always",
-            }),
             _ => return None,
         })
     }
@@ -282,17 +278,6 @@ impl Target for Tuner<'_> {
                     return false;
                 };
                 s.personality = id.to_string();
-            }
-            (Key::Approvals, Value::Pick(a)) => {
-                // Always is the default and the person's own pick: leave it.
-                if s.approvals == Approvals::Always {
-                    return false;
-                }
-                // Nothing asks now: only "risky" (Auto) is a pick to make.
-                s.approvals = match a.as_str() {
-                    "risky" => Approvals::Auto,
-                    _ => return false,
-                };
             }
             _ => return false,
         }

@@ -378,18 +378,10 @@ fn each_miss_writes_one_ask_span_and_changes_nothing() {
             .collect()
     };
 
-    // Approvals start on Ask me first.
+    // Nothing asks first: the first miss is that Pause it was never tapped.
     assert_eq!(tick(&d, false, false), None);
     assert_eq!(tick(&d, false, false), None);
-    assert_eq!(asks(&d), vec!["pill"]);
-    assert_eq!(
-        held(&d, now(), 0).as_deref(),
-        Some("Waiting: \"When the AI wants to change things\" is on \"Ask me first\".")
-    );
-
-    approvals(&d, crate::settings::Approvals::Always);
-    assert_eq!(tick(&d, false, false), None);
-    assert_eq!(asks(&d), vec!["pill", "no_history"]);
+    assert_eq!(asks(&d), vec!["no_history"]);
     assert_eq!(
         held(&d, now(), 0).as_deref(),
         Some("Waiting: tap Pause it on a failing automation's Pulse card once first.")
@@ -398,7 +390,7 @@ fn each_miss_writes_one_ask_span_and_changes_nothing() {
     approve_once(&d);
     assert_eq!(tick(&d, true, false), None);
     assert_eq!(tick(&d, false, true), None);
-    assert_eq!(asks(&d), vec!["pill", "no_history", "quiet_hours", "busy"]);
+    assert_eq!(asks(&d), vec!["no_history", "quiet_hours", "busy"]);
     // Quiet hours and a busy moment pass on their own: nothing to show.
     assert_eq!(held(&d, now(), 0), None);
 
@@ -440,7 +432,6 @@ fn each_miss_writes_one_ask_span_and_changes_nothing() {
     assert_eq!(
         asks(&d),
         vec![
-            "pill",
             "no_history",
             "quiet_hours",
             "busy",
@@ -495,7 +486,7 @@ fn a_pass_that_pauses_the_job_takes_pause_it_off_its_failing_card() {
     let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     set_on(&d, true).unwrap();
-    // Held back by Ask me first: the normal card goes up with Pause it.
+    // Held back until Pause it is tapped once: the normal card goes up with it.
     assert_eq!(tick(&d, false, false), None);
     let health = health_card(&d);
     assert_eq!(pause_chips(&d), vec![health.id.clone()]);

@@ -43,7 +43,7 @@ pub const SWITCH_LABEL: &str = "Pause an automation that keeps failing";
 /// The switch's note in Settings → Pulse.
 pub fn switch_note() -> String {
     format!(
-        "Changes a {} setting, not your computer. Only after {PAUSE_AFTER} failed runs in a row, only when \"When the AI wants to change things\" isn't \"Ask me first\", and only after you've tapped Pause it once yourself. A card says what it did, with Undo.",
+        "Changes a {} setting, not your computer. Only after {PAUSE_AFTER} failed runs in a row, and only after you've tapped Pause it once yourself. A card says what it did, with Undo.",
         grokhub_core::brand::product_name()
     )
 }
@@ -821,9 +821,6 @@ pub fn held(config_dir: &Path, now_ms: u64, offset_min: i32) -> Option<String> {
 
 fn held_line(miss: CeilingMiss) -> Option<String> {
     let line = match miss {
-        CeilingMiss::Pill => {
-            "Waiting: \"When the AI wants to change things\" is on \"Ask me first\"."
-        }
         CeilingMiss::NoHistory => {
             "Waiting: tap Pause it on a failing automation's Pulse card once first."
         }
