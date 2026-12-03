@@ -413,16 +413,16 @@ fixture tasks and scripted model replies in every arm. No network, no paid runs.
     out.push_str(
         "Input usage is measured, not scripted: the replay captures every outbound request \
 (system messages, then the tools array, then the other input items, as the wire body sends \
-them) and estimates tokens as bytes / 4. The part of a request that repeats the start of \
-the previous request in the same task counts as cached, the way a provider prefix cache \
-would hit; the rest is billable. Output and reasoning tokens still come from the fixtures. \
+them) and estimates tokens as bytes / 4. The longest part of a request that repeats the \
+start of an earlier request in the same task counts as cached, the way a provider prefix \
+cache would hit; the rest is billable. Output and reasoning tokens still come from the fixtures. \
 Cost uses the offline tick model in `metrics::offline_cost_ticks` (1 tick / billable input \
 + 4 / output + 4 / reasoning). The scratch workspace path is replaced, terminal output (sh or \
 PowerShell, so it differs by platform) counts as a fixed placeholder, and wall time is \
 omitted, so the report is byte-stable.\n\n",
     );
     out.push_str(
-        "Columns: **Prefix-stable** = bytes shared with the previous request / bytes of every \
+        "Columns: **Prefix-stable** = bytes shared with an earlier request / bytes of every \
 request after a task's first. **Schema B/req** = tools-array bytes per model call. \
 **Calls/task** = model calls per task. **Tools/call** = tool calls per model call.\n\n",
     );

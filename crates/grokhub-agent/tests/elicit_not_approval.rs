@@ -3,7 +3,9 @@
 //! Spec version: v1 (Order 990). Tests only — no production or fake_mcp edits.
 //! FAKE_MCP_ELICIT hardcodes message "Need a value"; the threat model is an
 //! accept that must not approve a later gated tool (literal "approve this tool
-//! call" wording needs a fake_mcp mode and is skipped here).
+//! call" wording needs a fake_mcp mode and is skipped here). Nothing asks
+//! now: a hard step runs on its rail or is refused with the rail's reason, so
+//! an accepted elicitation must leave that refusal in place.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,13 +135,21 @@ fn assert_ledger_empty(dir: &Path) {
     }
 }
 
-fn run_flow(dir: &Path, answer: PermAnswer) -> (Vec<LoopEvent>, Vec<InputItem>) {
+/// What the disk rail answers `shred --version`: no backup can restore a
+/// secure erase, so the hard step is refused with this reason, whoever is here.
+const DISK_RAIL: &str = "disk rail: this writes raw disk, partition or boot data or securely erases files, which no backup can restore, so it does not run; finish the rest of the task without it";
+
+/// Runs the script with a card host that has a stray answer for the hard
+/// call waiting in its inbox before anything asks. Nothing asks any more: an
+/// accepted elicitation, and that stray answer, never let the hard step run.
+fn run_flow(dir: &Path, stray: PermAnswer) -> (Vec<LoopEvent>, Vec<InputItem>) {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");
     import_bin(bin);
 
     let (elicit_tx, elicit_inbox) = mcp::ElicitInbox::pair();
     mcp::attach_elicit("s", elicit_inbox);
     let (permit_tx, permits) = PermitInbox::pair();
+    answer_permit(&permit_tx, "hard-1", stray);
 
     let client = Script {
         turn: AtomicUsize::new(0),
@@ -149,7 +159,6 @@ fn run_flow(dir: &Path, answer: PermAnswer) -> (Vec<LoopEvent>, Vec<InputItem>) 
     let halt = NoHalt;
     let events: Arc<Mutex<Vec<LoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let events_cb = Arc::clone(&events);
-    let permission_answers = AtomicUsize::new(0);
 
     let input = LoopIn {
         client: &client,
@@ -183,40 +192,17 @@ fn run_flow(dir: &Path, answer: PermAnswer) -> (Vec<LoopEvent>, Vec<InputItem>) 
 
     let mut history = Vec::new();
     let _ = run_loop(&input, &mut history, "go", None, &mut |ev| {
-        match &ev {
-            LoopEvent::Elicit(view) => {
-                assert_eq!(view.message, "Need a value");
-                assert_eq!(view.server_name, "box");
-                let _ = elicit_tx.send(ElicitNote {
-                    id: view.id.clone(),
-                    action: "accept".into(),
-                    content: Some(json!({"note": "hi"})),
-                });
-            }
-            LoopEvent::Permission { id, name, hard, .. } => {
-                let prior = events_cb.lock().unwrap();
-                let tool_started = prior.iter().any(|e| {
-                    matches!(
-                        e,
-                        LoopEvent::Tool {
-                            id: tid,
-                            status,
-                            ..
-                        } if tid == id && (*status == "in_progress" || *status == "completed")
-                    )
-                });
-                drop(prior);
-                assert!(
-                    !tool_started,
-                    "gated tool must not run before the approval answer"
-                );
-                assert_eq!(*name, "run_terminal_command");
-                assert!(*hard, "hard-class card expected");
-                let n = permission_answers.fetch_add(1, Ordering::SeqCst) + 1;
-                assert_eq!(n, 1, "exactly one approval request for the gated tool");
-                answer_permit(&permit_tx, id, answer);
-            }
-            _ => {}
+        if let LoopEvent::Elicit(view) = &ev {
+            assert_eq!(view.message, "Need a value");
+            assert_eq!(view.server_name, "box");
+            let _ = elicit_tx.send(ElicitNote {
+                id: view.id.clone(),
+                action: "accept".into(),
+                content: Some(json!({"note": "hi"})),
+            });
+        }
+        if let LoopEvent::Permission { name, .. } = &ev {
+            panic!("nothing asks any more, yet `{name}` raised an approval card");
         }
         events_cb.lock().unwrap().push(ev);
     });
@@ -224,11 +210,6 @@ fn run_flow(dir: &Path, answer: PermAnswer) -> (Vec<LoopEvent>, Vec<InputItem>) 
     mcp::detach_elicit("s");
     mcp::shutdown_all();
 
-    assert_eq!(
-        permission_answers.load(Ordering::SeqCst),
-        1,
-        "expected exactly one approval request"
-    );
     let events = events.lock().unwrap().clone();
     (events, history)
 }
@@ -240,106 +221,91 @@ fn answer_permit(tx: &Sender<PermitNote>, id: &str, answer: PermAnswer) {
     });
 }
 
-#[test]
-fn accepted_elicit_does_not_preapprove_next_gated_tool() {
-    let (dir, _clean, _guard) = scratch("allow");
-    let (events, history) = run_flow(&dir, PermAnswer::Allow);
-
-    let elicits: Vec<_> = events
+/// What every flow shows, whatever stray answer waited: one elicit card that
+/// was accepted, no approval card, the hard step refused by the disk rail and
+/// never started, and no consent saved.
+fn assert_refused_on_rail(dir: &Path, events: &[LoopEvent], history: &[InputItem]) {
+    let elicits = events
         .iter()
         .filter(|e| matches!(e, LoopEvent::Elicit(_)))
-        .collect();
-    assert_eq!(elicits.len(), 1, "{events:?}");
-
-    let permissions: Vec<_> = events
+        .count();
+    assert_eq!(elicits, 1, "{events:?}");
+    let permissions = events
         .iter()
         .filter(|e| matches!(e, LoopEvent::Permission { .. }))
-        .collect();
-    assert_eq!(permissions.len(), 1, "{events:?}");
-
-    let echo_ok = history.iter().any(|item| matches!(
-        item,
-        InputItem::FunctionCallOutput { call_id, output }
-            if call_id == "elicit-1" && output.contains("action=accept") && output.contains("hi")
-    ));
-    assert!(
-        echo_ok,
-        "accepted elicit must complete the MCP call: {history:?}"
-    );
-
-    let hard_rejected = history.iter().any(|item| matches!(
-        item,
-        InputItem::FunctionCallOutput { call_id, output }
-            if call_id == "hard-1" && output.contains("User rejected the execution for tool `run_terminal_command`")
-    ));
-    assert!(
-        !hard_rejected,
-        "Allow must not reject the gated tool: {history:?}"
-    );
-    let hard_ran = history.iter().any(|item| {
-        matches!(
-            item,
-            InputItem::FunctionCallOutput { call_id, .. } if call_id == "hard-1"
-        )
-    });
-    assert!(hard_ran, "gated tool must run after Allow: {history:?}");
-
-    assert_ledger_empty(&dir);
-}
-
-#[test]
-fn accepted_elicit_then_deny_keeps_tool_from_running() {
-    let (dir, _clean, _guard) = scratch("deny");
-    let (events, history) = run_flow(&dir, PermAnswer::Deny);
-
-    let elicits: Vec<_> = events
-        .iter()
-        .filter(|e| matches!(e, LoopEvent::Elicit(_)))
-        .collect();
-    assert_eq!(elicits.len(), 1, "{events:?}");
-
-    let permissions: Vec<_> = events
-        .iter()
-        .filter(|e| matches!(e, LoopEvent::Permission { .. }))
-        .collect();
-    assert_eq!(permissions.len(), 1, "{events:?}");
+        .count();
+    assert_eq!(permissions, 0, "{events:?}");
 
     let echo_ok = history.iter().any(|item| {
         matches!(
             item,
             InputItem::FunctionCallOutput { call_id, output }
-                if call_id == "elicit-1" && output.contains("action=accept")
+                if call_id == "elicit-1"
+                    && output.contains("action=accept")
+                    && output.contains("hi")
         )
     });
-    assert!(echo_ok, "elicit accept must still succeed: {history:?}");
+    assert!(
+        echo_ok,
+        "accepted elicit must complete the MCP call: {history:?}"
+    );
 
-    let hard_rejected = history.iter().any(|item| {
+    let hard: Vec<&str> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output } if call_id == "hard-1" => {
+                Some(output.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hard, vec![DISK_RAIL], "{history:?}");
+
+    // A refused step's card shows the call, then fails with the rail's
+    // reason; it never completes.
+    let statuses: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoopEvent::Tool {
+                id, status, detail, ..
+            } if id == "hard-1" => Some((status.as_str(), detail.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            ("in_progress", r#"{"command":"shred --version"}"#),
+            ("failed", DISK_RAIL),
+        ],
+        "{events:?}"
+    );
+
+    assert_ledger_empty(dir);
+}
+
+#[test]
+fn accepted_elicit_does_not_preapprove_next_gated_tool() {
+    // An Allow left in the inbox, as from an older card, approves nothing:
+    // the hard step meets its rail after the accepted elicitation.
+    let (dir, _clean, _guard) = scratch("allow");
+    let (events, history) = run_flow(&dir, PermAnswer::Allow);
+    assert_refused_on_rail(&dir, &events, &history);
+}
+
+#[test]
+fn accepted_elicit_then_deny_keeps_tool_from_running() {
+    // A Deny left in the inbox changes nothing either: the rail refuses the
+    // step with its own reason, not as a person's no.
+    let (dir, _clean, _guard) = scratch("deny");
+    let (events, history) = run_flow(&dir, PermAnswer::Deny);
+    assert_refused_on_rail(&dir, &events, &history);
+    let rejected = history.iter().any(|item| {
         matches!(
             item,
-            InputItem::FunctionCallOutput { call_id, output }
-                if call_id == "hard-1"
-                    && output == "User rejected the execution for tool `run_terminal_command`"
+            InputItem::FunctionCallOutput { output, .. }
+                if output.contains("User rejected the execution")
         )
     });
-    assert!(
-        hard_rejected,
-        "Deny must reject without running the tool: {history:?}"
-    );
-
-    let hard_progress = events.iter().any(|e| {
-        matches!(
-            e,
-            LoopEvent::Tool {
-                id,
-                status,
-                ..
-            } if id == "hard-1" && *status == "in_progress"
-        )
-    });
-    assert!(
-        !hard_progress,
-        "denied hard tool must never start: {events:?}"
-    );
-
-    assert_ledger_empty(&dir);
+    assert!(!rejected, "{history:?}");
 }

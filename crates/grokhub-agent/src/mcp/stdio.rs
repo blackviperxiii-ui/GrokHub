@@ -126,6 +126,7 @@ impl StdioConn {
                     } else {
                         params
                     };
+                    let (timeout, stop) = rpc::wait_of(method, timeout, stop);
                     self.roundtrip_until(method, params, timeout, stop)
                 },
             )?;
