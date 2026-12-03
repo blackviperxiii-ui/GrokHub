@@ -5,7 +5,7 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-11-26"
+updated = "2026-12-01"
 
 [[model]]
 key = "grok-4.7"
@@ -354,11 +354,11 @@ tier = "paid"
 intelligence = 32
 roles = ["bulk", "cheap", "long_context"]
 caps = { chat = 75, code = 80, tools = 80, reasoning = 75, long_context = 100 }
-prompt = 1_500
-cached = 30
-completion = 6_000
+prompt = 200
+cached = 10
+completion = 2_000
 context = 1_048_576
-max_output = 393_216
+max_output = 384_000
 input = ["text", "image"]
 output = ["text"]
 tools = true
@@ -367,7 +367,7 @@ reasoning = true
 moderated = false
 hosts = 40
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-01"
 estimate = ["caps", "hosts"]
 
 [[model]]
@@ -378,11 +378,11 @@ tier = "paid"
 intelligence = 27
 roles = ["cheap_code"]
 caps = { chat = 70, code = 80, tools = 75, reasoning = 70 }
-prompt = 1_500
+prompt = 356
 cached = 300
-completion = 5_000
+completion = 815
 context = 1_048_576
-max_output = 943_717
+max_output = 131_072
 input = ["text", "image", "video"]
 output = ["text"]
 tools = true
@@ -390,7 +390,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-01"
 estimate = ["caps"]
 
 [[model]]
@@ -635,9 +635,9 @@ tier = "paid"
 intelligence = 46
 roles = ["long_code"]
 caps = { chat = 85, code = 93, tools = 90, reasoning = 90, long_context = 95 }
-prompt = 2_403
-cached = 2_000
-completion = 84_023
+prompt = 2_530
+cached = 1_800
+completion = 88_000
 context = 1_048_576
 max_output = 943_718
 input = ["text", "image", "video"]
@@ -647,7 +647,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-01"
 estimate = ["caps"]
 
 [[model]]
@@ -1051,6 +1051,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+gone_since = "2026-12-01"
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
