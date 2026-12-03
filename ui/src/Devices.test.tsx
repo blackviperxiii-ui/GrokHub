@@ -417,4 +417,19 @@ describe("Devices", () => {
     expect(run).toHaveBeenCalledWith("tidy my downloads");
     expect(screen.getByLabelText("Task for this PC")).toHaveValue("");
   });
+
+  it("submits Join another computer when Enter is pressed in the code input", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue({ joined: null, lastSentAt: null, lastError: null });
+    api.joinHub.mockResolvedValue({
+      joined: { hubId: "hub-1", hubName: "Desk", address: "http://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
+      lastSentAt: null,
+      lastError: null,
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.type(await screen.findByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(screen.getByLabelText("Other computer's code"), "123456{Enter}");
+    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "123456");
+    expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
+  });
 });

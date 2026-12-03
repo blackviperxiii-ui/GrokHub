@@ -110,8 +110,13 @@ export function JoinCard() {
     <div className="card device" aria-label="Join">
       <div className="card-title">Joined computer</div>
       <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
-      {join !== null && !join.joined && (
-        <>
+      {join !== null && !join.joined ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy && address.trim() && code.trim()) void step(() => joinHub(address, code));
+          }}
+        >
           <input
             aria-label="Other computer's address"
             placeholder="http://192.168.1.20:18766"
@@ -125,24 +130,29 @@ export function JoinCard() {
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
+          <StatusLine note={note} />
+          <div className="card-buttons">
+            <button type="submit" disabled={busy || !address.trim() || !code.trim()}>
+              {busy ? "Joining…" : "Join"}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <StatusLine note={note} />
+          <div className="card-buttons">
+            {join?.joined ? (
+              <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
+                Leave
+              </button>
+            ) : (
+              <button type="button" disabled>
+                Join
+              </button>
+            )}
+          </div>
         </>
       )}
-      <StatusLine note={note} />
-      <div className="card-buttons">
-        {join?.joined ? (
-          <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
-            Leave
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={busy || join === null || !address.trim() || !code.trim()}
-            onClick={() => void step(() => joinHub(address, code))}
-          >
-            {busy ? "Joining…" : "Join"}
-          </button>
-        )}
-      </div>
     </div>
   );
 }

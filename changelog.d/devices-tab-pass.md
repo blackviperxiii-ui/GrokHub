@@ -1,0 +1,1 @@
+- Devices: submit `Join another computer` on Enter in `Devices.tsx`, and guard `Pair.tsx` form submission against busy/whitespace-only codes while trimming pasted pairing codes.

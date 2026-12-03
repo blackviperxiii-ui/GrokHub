@@ -62,7 +62,9 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    connect(code);
+    const trimmed = code.trim();
+    if (busy || !trimmed) return;
+    connect(trimmed);
   }
 
   return (
