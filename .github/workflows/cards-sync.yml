@@ -1,5 +1,5 @@
 name: cards-sync
-# Sync Ready cards assigned to Antigravity and mark linked cards Working on it now / Completed.
+# Sync Ready cards assigned to Antigravity and mark linked cards Working on it now / Done.
 # Needs secret NOTION_TOKEN; no-ops without the token.
 on:
   schedule:
@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       reset_issues:
-        description: Comma-separated card issue numbers to put back to Ready for work
+        description: Comma-separated card issue numbers to put back to Ready
         required: false
         default: ""
   issues:
