@@ -1,0 +1,2 @@
+- Fix: Fleet keeps the Cursor and Antigravity cards when Claude's usage can't be read, no longer calls a Grok limit that already reset "High usage", and says when a filled-in period has reset instead of showing its old percent.
+- Fleet: Fill in puts the cursor in the first field, Enter saves, and focus returns to Update. Machines sit in the same two-column grid as the plans.

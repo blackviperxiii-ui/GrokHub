@@ -32,7 +32,10 @@ export const SKILLS_HUB_NOTE =
   "Search ClawHub, SkillsSH, GitHub (owner/repo), or a host with /.well-known/skills. New installs go through the skill scanner and quarantine.";
 
 export const SKILLS_LIBRARY_NOTE =
-  "Browse curated workflows and install the Everyday Life Pack in one click. Bundled and pack skills run through the same safety check as self-authored skills.";
+  "Browse curated workflows and install a whole pack in one click. Bundled and pack skills run through the same safety check as self-authored skills.";
+
+export const SKILLS_LIBRARY_FAILED =
+  "The Skills Library couldn't load. Refresh to try again.";
 
 /** The groups, in page order. Built-in vstack skills are read-only. */
 export const SKILL_GROUPS: { source: SkillSource; label: string }[] = [
@@ -148,14 +151,20 @@ export function Skills({
   const [libQuery, setLibQuery] = useState("");
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [libBusy, setLibBusy] = useState(false);
+  const [libFailed, setLibFailed] = useState(false);
+  const [installing, setInstalling] = useState<string | null>(null);
 
   async function loadLibrary() {
     if (remote || typeof getSkillLibrary !== "function") return;
     try {
       const page = await getSkillLibrary();
-      if (page) setLibrary(page);
+      if (page) {
+        setLibrary(page);
+        setLibFailed(false);
+      }
     } catch {
       // Optional browse surface: keep installed skills working if library fails.
+      setLibFailed(true);
     }
   }
 
@@ -179,7 +188,7 @@ export function Skills({
         ?.then((page) => {
           if (page) setLibrary(page);
         })
-        .catch(() => {});
+        .catch(() => setLibFailed(true));
     }
   }, [fail, remote]);
 
@@ -204,6 +213,7 @@ export function Skills({
   async function archiveRow(row: SkillRow) {
     try {
       setRows((await archiveSkill(row.name)).rows);
+      setEdit((open) => (open?.name === row.name ? null : open));
       ok(`Archived ${row.name}. Restore anytime — the files stay.`);
     } catch (err) {
       fail(err);
@@ -292,7 +302,7 @@ export function Skills({
       setHubHits(await searchSkillsHub(hubQuery));
       clear();
     } catch (err) {
-      setHubHits([]);
+      setHubHits(null);
       fail(err);
     } finally {
       setHubBusy(false);
@@ -302,9 +312,11 @@ export function Skills({
   async function installHubHit(hit: SkillsHubHit) {
     if (hubBusy) return;
     setHubBusy(true);
+    setInstalling(`hub:${hit.source}:${hit.id}`);
     try {
       const done = await installSkillsHub(hit);
       setRows(done.page.rows);
+      await loadLibrary();
       setHubHits((prev) =>
         prev ? prev.filter((row) => !(row.source === hit.source && row.id === hit.id)) : prev,
       );
@@ -313,12 +325,14 @@ export function Skills({
       fail(err);
     } finally {
       setHubBusy(false);
+      setInstalling(null);
     }
   }
 
   async function installOneFromLibrary(item: SkillLibraryItem) {
     if (libBusy) return;
     setLibBusy(true);
+    setInstalling(`item:${item.id}`);
     try {
       const done = await installLibrarySkill(item.id);
       setRows(done.page.rows);
@@ -328,12 +342,14 @@ export function Skills({
       fail(err);
     } finally {
       setLibBusy(false);
+      setInstalling(null);
     }
   }
 
   async function installPackFromLibrary(packId: string) {
     if (libBusy) return;
     setLibBusy(true);
+    setInstalling(`pack:${packId}`);
     try {
       const done = await installLibraryPack(packId);
       setRows(done.page.rows);
@@ -343,6 +359,7 @@ export function Skills({
       fail(err);
     } finally {
       setLibBusy(false);
+      setInstalling(null);
     }
   }
 
@@ -395,6 +412,9 @@ export function Skills({
           </Toggle>
         </div>
       )}
+      {!remote && !library && libFailed && (
+        <p className="note">{SKILLS_LIBRARY_FAILED}</p>
+      )}
       {!remote && library && library.items.length > 0 && (
         <section className="skill-group" aria-label="Skills Library">
           <h3>Skills Library</h3>
@@ -420,7 +440,11 @@ export function Skills({
                       disabled={libBusy || allInstalled}
                       onClick={() => void installPackFromLibrary(pack.id)}
                     >
-                      {allInstalled ? "Pack installed" : "Install pack"}
+                      {allInstalled
+                        ? "Pack installed"
+                        : installing === `pack:${pack.id}`
+                          ? "Installing…"
+                          : "Install pack"}
                     </button>
                   </div>
                 </div>
@@ -484,7 +508,7 @@ export function Skills({
                           disabled={libBusy}
                           onClick={() => void installOneFromLibrary(item)}
                         >
-                          Install
+                          {installing === `item:${item.id}` ? "Installing…" : "Install"}
                         </button>
                       )}
                       <button
@@ -552,7 +576,9 @@ export function Skills({
                       disabled={hubBusy}
                       onClick={() => void installHubHit(hit)}
                     >
-                      Install
+                      {installing === `hub:${hit.source}:${hit.id}`
+                        ? "Installing…"
+                        : "Install"}
                     </button>
                   </div>
                 </li>
@@ -587,7 +613,12 @@ export function Skills({
             lines={3}
           />
           <div className="card-buttons">
-            <button type="submit">Save skill</button>
+            <button
+              type="submit"
+              disabled={!newName.trim() || !newWhat.trim()}
+            >
+              Save skill
+            </button>
             <button
               type="button"
               className="quiet"

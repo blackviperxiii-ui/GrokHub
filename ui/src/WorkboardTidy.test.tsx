@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { WorkboardTidy } from "./WorkboardTidy";
+import { TIDY_NOTE, WorkboardTidy } from "./WorkboardTidy";
 
 describe("WorkboardTidy", () => {
   beforeEach(() => {
@@ -22,8 +22,9 @@ describe("WorkboardTidy", () => {
     api.getWorkboardTidy.mockResolvedValue({ autoArchiveDays: 30, autoDeleteDays: 0 });
     api.setWorkboardTidy.mockResolvedValue({ autoArchiveDays: 30, autoDeleteDays: 90 });
     render(<WorkboardTidy />);
-    expect(await screen.findByText("Auto-archive after 30 days")).toBeVisible();
-    const pick = screen.getByLabelText("Auto-delete archived");
+    const pick = await screen.findByLabelText("Auto-delete archived");
+    expect(screen.getByText(TIDY_NOTE)).toBeVisible();
+    expect(screen.queryByText("Auto-archive after 30 days")).toBeNull();
     expect(pick).toHaveValue("0");
     expect(screen.getByRole("option", { name: "Off" })).toBeVisible();
 

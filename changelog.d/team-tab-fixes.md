@@ -1,0 +1,1 @@
+- Team: the page no longer offers "Ask first" (nothing asks any more; new agents start on Auto), has a Try again button when the team file fails to load, keeps the task log on screen when a refresh fails, locks the Team choice of an agent that leads a team, says in the Remove question when a team goes with its lead, and puts the cursor in the Name field when a form opens.

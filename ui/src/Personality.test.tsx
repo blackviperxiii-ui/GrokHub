@@ -320,7 +320,14 @@ describe("Personality", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Personality pirate-copy: the name must be 1 to 32 characters.",
     );
-    await userEvent.click(editor.getByRole("button", { name: "Reset" }));
-    expect(editor.getByLabelText("Name")).toHaveValue("Pirate copy");
+    expect(editor.queryByRole("button", { name: "Reset" })).toBeNull();
+    await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("form", { name: "Edit Pirate copy" })).toBeNull();
+    await userEvent.click(
+      card("Pirate copy").getByRole("button", { name: "Edit" }),
+    );
+    expect(
+      within(screen.getByRole("form", { name: "Edit Pirate copy" })).getByLabelText("Name"),
+    ).toHaveValue("Pirate copy");
   });
 });

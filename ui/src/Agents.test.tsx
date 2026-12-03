@@ -697,9 +697,9 @@ describe("Agents", () => {
 
     const helpers = await screen.findByRole("list", { name: "Helpers and commands" });
     expect(within(helpers).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "task-1: Add the parserDone · s1Ready to merge · 3 files",
-      "task-2: Add the pageDone · s2No changes",
-      "task-3: Build itDone · s3",
+      "task-1: Add the parserDone · s1Ready to merge · 3 filesDetails",
+      "task-2: Add the pageDone · s2No changesDetails",
+      "task-3: Build itDone · s3Details",
     ]);
   });
 
@@ -2103,10 +2103,10 @@ describe("Agents", () => {
     ]);
     const hub = screen.getByRole("list", { name: "Helpers and commands" });
     expect(within(hub).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "cargo test --workspaceRunning · t1SteerStop",
+      "cargo test --workspaceRunning · t1SteerStopDetails",
       "failed to fetch the docsFailed · s2Step 3: read_file · 1.2k tokens · 2m 5sRan on grok-4.7 · quality · High: debugging.SteerStopDetails",
-      "npm run buildFailed · t3",
-      "Monitor: build logDone · m4",
+      "npm run buildFailed · t3Details",
+      "Monitor: build logDone · m4Details",
     ]);
     expect(within(hub).getByRole("listitem", { name: "failed to fetch the docs" })).toHaveAttribute(
       "data-model",
@@ -2116,7 +2116,10 @@ describe("Agents", () => {
     expect(route).toHaveClass("task-route");
     expect(route).toHaveAttribute("data-effort", "high");
     expect(screen.getAllByRole("button", { name: /details$/ }).map((b) => b.getAttribute("aria-label"))).toEqual([
+      "Task t1 details",
       "Helper s2 details",
+      "Task t3 details",
+      "Task m4 details",
     ]);
   });
 
@@ -2192,18 +2195,105 @@ describe("Agents", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "Helper s2 details" }));
     const dialog = await screen.findByRole("dialog", { name: "Helper s2" });
-    expect(await within(dialog).findByRole("status")).toHaveTextContent("task s2 not found");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("task s2 not found");
     expect(within(dialog).queryByRole("region", { name: "Result" })).toBeNull();
+    expect(within(dialog).queryByText("Loading…")).toBeNull();
   });
 
-  it("the Agents page shows no progress line and no Details", async () => {
+  it("the details window says Loading… until the first read answers", async () => {
     api.getQueue.mockResolvedValue(PROGRESS_QUEUE);
+    let answer: (detail: TaskDetail) => void = () => {};
+    api.getTaskDetail.mockReturnValue(new Promise<TaskDetail>((resolve) => (answer = resolve)));
+    render(<Agents conversationId="shell-c1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Helper s2 details" }));
+    const dialog = await screen.findByRole("dialog", { name: "Helper s2" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Loading…");
+    await act(async () => answer({ steps: ["shell"], result: "ok" }));
+    expect(within(dialog).queryByText("Loading…")).toBeNull();
+    expect(within(dialog).getByRole("region", { name: "Result" }).textContent).toBe("ok");
+  });
+
+  it("a running task's details window reads again every 2 seconds, a finished task's does not", async () => {
+    vi.useFakeTimers();
+    api.getQueue.mockResolvedValue(QUEUE);
+    api.getTaskDetail
+      .mockResolvedValueOnce({ steps: [], result: "building" })
+      .mockResolvedValue({ steps: [], result: "built" });
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+    await act(async () => {});
+
+    const live = screen.getByRole("button", { name: "Task t1 details" });
+    await act(async () => live.click());
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "Task t1" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Result" }).textContent).toBe("building");
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("region", { name: "Result" }).textContent).toBe("built");
+
+    await act(async () => screen.getByRole("button", { name: "Close" }).click());
+    api.getTaskDetail.mockClear();
+    await act(async () => screen.getByRole("button", { name: "Task t3 details" }).click());
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it("the Agents page shows no progress line, and a Details on every task, a command's included", async () => {
+    api.getQueue.mockResolvedValue(PROGRESS_QUEUE);
+    api.getTaskDetail.mockResolvedValue({ steps: [], result: "npm ERR! code 1" });
     render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
 
     const row = await screen.findByRole("listitem", { name: "failed to fetch the docs" });
-    expect(row.textContent).toBe("failed to fetch the docsFailed · s2SteerStop");
-    expect(screen.queryByRole("button", { name: "Helper s2 details" })).toBeNull();
+    expect(row.textContent).toBe("failed to fetch the docsFailed · s2SteerStopDetails");
     expect(document.querySelector(".task-progress")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Task t3 details" }));
+    expect(api.getTaskDetail).toHaveBeenCalledWith("shell-c1", "t3");
+    const dialog = await screen.findByRole("dialog", { name: "Task t3" });
+    expect(await within(dialog).findByText("npm ERR! code 1")).toBeInTheDocument();
+  });
+
+  it("a running task is listed before the ones that ended", async () => {
+    api.getQueue.mockResolvedValue({
+      todos: [],
+      tasks: [
+        { id: "t1", title: "npm run build", status: "failed", live: false },
+        { id: "t2", title: "cargo test", status: "done", live: false },
+        { id: "t3", title: "npm run dev", status: "running", live: true },
+      ],
+    });
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const tasks = await screen.findByRole("list", { name: "Tasks" });
+    expect(within(tasks).getAllByRole("listitem").map((row) => row.getAttribute("aria-label"))).toEqual([
+      "npm run dev",
+      "npm run build",
+      "cargo test",
+    ]);
+  });
+
+  it("Steer has a Send button that stays off until words are typed, and Escape puts focus back on Steer", async () => {
+    api.getQueue.mockResolvedValue(QUEUE);
+    api.steerTask.mockResolvedValue(QUEUE);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const row = await screen.findByRole("listitem", { name: "cargo test --workspace" });
+    await userEvent.click(within(row).getByRole("button", { name: "Steer" }));
+    const send = within(row).getByRole("button", { name: "Send" });
+    expect(send).toBeDisabled();
+    await userEvent.type(within(row).getByRole("textbox"), "use release");
+    expect(send).toBeEnabled();
+    await userEvent.click(send);
+    expect(api.steerTask).toHaveBeenCalledWith("shell-c1", "t1", "use release");
+
+    await userEvent.click(within(row).getByRole("button", { name: "Steer" }));
+    await userEvent.keyboard("{Escape}");
+    expect(within(row).queryByRole("textbox")).toBeNull();
+    expect(within(row).getByRole("button", { name: "Steer" })).toHaveFocus();
   });
 
   it("a queued job shows with Run, and Run sends its prompt in its chat and shows it running", async () => {
@@ -2222,6 +2312,23 @@ describe("Agents", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(onRun).toHaveBeenCalledWith("Summarize today's build logs", "shell-t7");
     expect(within(row).getByText("running")).toBeInTheDocument();
+  });
+
+  it("a job that leaves the queue does not hand its running label to the next one", async () => {
+    const first = { title: "Summarize the logs", status: "queued", prompt: "p1", threadId: "" };
+    const second = { title: "Write the notes", status: "queued", prompt: "p2", threadId: "" };
+    api.getQueue.mockResolvedValue({ tasks: [], todos: [], jobs: [first, second] } as Queue);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} onRun={() => {}} />);
+    const row = await screen.findByRole("listitem", { name: "Summarize the logs" });
+    await userEvent.click(within(row).getByRole("button", { name: "Run" }));
+    expect(within(row).getByText("running")).toBeInTheDocument();
+
+    api.getQueue.mockResolvedValue({ tasks: [], todos: [], jobs: [second] } as Queue);
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Summarize the logs" })).toBeNull(), {
+      timeout: 4000,
+    });
+    const next = screen.getByRole("listitem", { name: "Write the notes" });
+    expect(within(next).getByText("queued")).toBeInTheDocument();
   });
 
   it("an empty queue (as in practice) shows no Queued list, and the Code panel never shows jobs", async () => {
