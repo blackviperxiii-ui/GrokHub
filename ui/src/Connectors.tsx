@@ -66,6 +66,11 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
   const [asking, setAsking] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
 
+  function reload() {
+    clear();
+    listConnectors().then(setRows, fail);
+  }
+
   useEffect(() => {
     listConnectors().then(setRows, fail);
   }, [fail]);
@@ -123,7 +128,9 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
     try {
       const changed = await connectGithubToken(name, token);
       setRows(changed.rows);
-      ok(changed.status);
+      const mine = changed.rows.find((row) => row.name === name);
+      if (mine?.status === "error") fail(mine.error || changed.status);
+      else ok(changed.status);
     } catch (err) {
       fail(err);
       try {
@@ -167,6 +174,11 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       )}
       <StatusLine note={note} />
       {rows === null && !note && <p className="empty">Loading connectors…</p>}
+      {rows === null && note && (
+        <button type="button" className="quiet" onClick={reload}>
+          Try again
+        </button>
+      )}
       {rows?.length === 0 && <p className="empty">{remote ? REMOTE_EMPTY : CONNECTORS_EMPTY}</p>}
       <ul className="rows">
         {rows?.map((row) => {
@@ -282,7 +294,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                       {busy === row.name ? "Waiting for the browser…" : staleSignIn ? "Sign in again" : "Sign in"}
                     </button>
                   )}
-                  {row.account && (
+                  {!remote && row.account && (
                     <button
                       type="button"
                       className="quiet"
@@ -292,7 +304,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                       Sign out
                     </button>
                   )}
-                  {row.canDisconnect && (
+                  {!remote && row.canDisconnect && (
                     <button
                       type="button"
                       className="quiet connector-disconnect"

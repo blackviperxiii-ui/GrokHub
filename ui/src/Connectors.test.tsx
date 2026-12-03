@@ -421,17 +421,47 @@ describe("Connectors", () => {
   });
 
   it("the web remote lists and checks but adds and switches nothing", async () => {
-    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true, account: "user@example.com" })]);
     render(<Connectors remote />);
     const notion = await screen.findByRole("listitem", { name: "notion" });
     expect(screen.queryByRole("button", { name: "Add…" })).not.toBeInTheDocument();
     expect(within(notion).queryByRole("switch")).not.toBeInTheDocument();
     expect(within(notion).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(within(notion).queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+    expect(within(notion).queryByRole("button", { name: "Disconnect…" })).not.toBeInTheDocument();
     expect(screen.getByText(/Add, sign in and switch connectors in Nyx Agent on your computer/)).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Hooks" })).not.toBeInTheDocument();
     expect(api.getHooks).not.toHaveBeenCalled();
     expect(screen.queryByRole("region", { name: "GitHub" })).not.toBeInTheDocument();
     expect(api.getGithub).not.toHaveBeenCalled();
+  });
+
+  it("shows Try again when initial connector load fails and recovers on retry", async () => {
+    api.listConnectors
+      .mockRejectedValueOnce("mcp.json is unreadable")
+      .mockResolvedValueOnce([row({ name: "notion" })]);
+    render(<Connectors />);
+    expect(await screen.findByRole("status")).toHaveTextContent("mcp.json is unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "notion" })).toBeInTheDocument();
+  });
+
+  it("surfaces error state when connectGithubToken returns an error row", async () => {
+    const ghRow = row({
+      name: "github",
+      status: "error",
+      needsSignIn: true,
+      tokenSignIn: true,
+      browserSignIn: false,
+      error: "401 Unauthorized",
+    });
+    api.listConnectors.mockResolvedValue([ghRow]);
+    api.connectGithubToken.mockResolvedValue({ rows: [ghRow], status: "Token saved." });
+    render(<Connectors />);
+    const input = await screen.findByLabelText("Paste a GitHub token to connect");
+    await userEvent.type(input, "ghp_invalidtoken123456{Enter}");
+    expect(await screen.findByRole("status")).toHaveTextContent("401 Unauthorized");
+    expect(screen.getByRole("status")).toHaveClass("status--error");
   });
 
   it("shows this folder's hooks under the connectors on the computer", async () => {

@@ -126,6 +126,17 @@ export function ConnectorAdd({
       ),
   );
 
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented || busy !== null) return;
+      e.preventDefault();
+      if (picking) setPicking(null);
+      else onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, picking, onClose]);
+
   return (
     <div className="card connector-add" role="dialog" aria-label="Add a connector">
       <div className="card-buttons" role="tablist" aria-label="How to add">
