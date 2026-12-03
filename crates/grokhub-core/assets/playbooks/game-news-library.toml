@@ -6,18 +6,18 @@
 
 id = "game-news-library"
 name = "Game news & library"
-summary = "Summarize what is installed, on sale, or in patch notes from read-only library and web sources; purchases still ask first."
+summary = "Summarize what is installed, on sale, or in patch notes from read-only library and web sources; buy nothing unless the user says yes."
 
 checklist = [
   "library or sale source named",
   "patch or sale dates shown",
   "read-only unless user approves a buy",
 ]
-backup = "Purchases and account changes always ask first; keep links to anything bought."
+backup = "Buy or change an account only after the user says yes in chat; keep links to anything bought."
 verify = "Double-check sale end dates and patch version against a second source when possible."
 rollback = "Refund or undo only through the store the user approves."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]
@@ -48,4 +48,4 @@ name = "Buy"
 tier = "risky"
 
 [[phase.step]]
-name = "Never complete a purchase until the user approves on a risky step"
+name = "Never complete a purchase until the user says yes to it in chat"

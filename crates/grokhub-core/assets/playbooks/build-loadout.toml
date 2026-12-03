@@ -18,7 +18,7 @@ backup = "Shopping or config edits need a copy or screenshot of the prior state 
 verify = "Confirm the choice fits the stated budget and goal before any risky step."
 rollback = "Undo a purchase or config change if the user rejects it."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]
@@ -49,4 +49,4 @@ name = "Act"
 tier = "risky"
 
 [[phase.step]]
-name = "Only open a store page or change a build after explicit approval"
+name = "Only open a store page or change a build after the user says yes to it"

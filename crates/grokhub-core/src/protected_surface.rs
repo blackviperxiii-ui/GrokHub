@@ -589,7 +589,7 @@ mod tests {
         no_ask.ask = "act without asking".into();
         assert_eq!(
             ProtectedSurface::check_policy_row("chat × casual", Some(&chat), &no_ask),
-            Err("chat × casual: ask can't drop approvals; hard approvals always ask".into())
+            Err("chat × casual: ask can't loosen the gate; a hard class runs on its rail or is refused".into())
         );
     }
 
@@ -613,11 +613,11 @@ mod tests {
         let reinstall = "name = \"On Arch: reinstall packages with missing files\"\n";
         assert_eq!(
             refused(text.replace(reinstall, &format!("{reinstall}tier = \"safe\"\n"))),
-            "Nyx Agent never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, asks first"
+            "Nyx Agent never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, may be refused"
         );
         assert_eq!(
             refused(text.replace("name = \"Bigger fixes\"\ntier = \"risky\"", "name = \"Bigger fixes\"\ntier = \"safe\"")),
-            "Nyx Agent never lowers the care of Fix this PC on its own: the \"Bigger fixes\" phase was risky, asks first"
+            "Nyx Agent never lowers the care of Fix this PC on its own: the \"Bigger fixes\" phase was risky, may be refused"
         );
         assert_eq!(
             refused(text.replace("domain = [\"system\"]", "domain = [\"files\"]")),

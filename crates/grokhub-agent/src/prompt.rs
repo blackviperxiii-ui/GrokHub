@@ -935,7 +935,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 }
 
 /// The lean fixed prompt's rules after the safety block. Only behaviour the
-/// app relies on stays: tool honesty, approvals, the cabin note, sealed
+/// app relies on stays: tool honesty, hard-step rails, the cabin note, sealed
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
@@ -946,7 +946,7 @@ const LEAN_RULES: &str = "<rules>
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question. For a real decision, call ask_user_question with 2 to 4 options and one `recommended`.
-- Money, sending, deleting and credential steps still go through approval.
+- Money, sending, deleting and credential steps run on their rail or are refused with the reason.
 - Write GitHub-flavored markdown. When citing the web, don't name tool backends or providers.
 </rules>";
 
@@ -956,7 +956,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question.
-- Money, sending, deleting and credential steps still go through approval.
+- Money, sending, deleting and credential steps run on their rail or are refused with the reason.
 - Write GitHub-flavored markdown. When citing the web, don't name tool backends or providers.
 </rules>";
 
@@ -1282,7 +1282,7 @@ mod tests {
             .contains("no generic closing question such as \"What's next?\", \"Anything else?\""));
         assert!(rules.contains("When the next step is obvious, reversible and inside what the user asked, do it in this turn"));
         assert!(rules.contains("call ask_user_question with 2 to 4 concrete options and mark exactly one `recommended`"));
-        assert!(rules.contains("A suggestion or a chosen option never replaces it."));
+        assert!(rules.contains("A suggestion or a chosen option never lifts a refusal."));
         // The chat paints this block as the recap card, so the heading must match.
         assert!(
             rules.contains(&format!(
@@ -1483,7 +1483,7 @@ mod tests {
         assert!(lean.starts_with(template_body().split("\n\n").next().unwrap()));
         for kept in [
             "<cabin-volatile>",
-            "go through approval",
+            "run on their rail or are refused",
             "Don't invent tools or search results",
             "ask_user_question",
             "<memory-context>",

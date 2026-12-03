@@ -19,7 +19,7 @@ pub const DISCOVER_TIMEOUT_MS: u64 = 800;
 
 pub const SOURCE_PREFIX: &str = "printalert:";
 pub const LEDGER_FILE: &str = "print-alerts.json";
-/// Tool name parked on the hard approval card for pause/cancel.
+/// Tool name for a printer's pause/cancel/resume.
 pub const CONTROL_TOOL: &str = "printer_control";
 
 /// Settings → Pulse. Off by default; camera snapshots are a second opt-in.
@@ -135,7 +135,7 @@ impl ControlKind {
         }
     }
 
-    /// Pause/cancel/resume always need the hard approval card.
+    /// Pause/cancel/resume always count as a step that needs care.
     pub fn requires_approval(self) -> bool {
         true
     }
@@ -190,7 +190,7 @@ fn format_eta(secs: u64) -> String {
     }
 }
 
-/// Card meta so the cabin can park pause/cancel behind the approval card.
+/// Card meta so the cabin can run pause/cancel through the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintAlertMeta {
@@ -687,7 +687,7 @@ pub fn alert_card(result: &AlertResult, now_ms: u64) -> UpdateCard {
     {
         body = format!("{body}\n{msg}");
     }
-    body.push_str("\nPause and cancel need the approval card.");
+    body.push_str("\nPause and cancel run through the agent in chat.");
 
     let mut card = suggestion_card(&source, &result.kind.title(name), &body, now_ms);
     let controls = controls_for(result.status.state);
@@ -713,7 +713,7 @@ pub fn alert_card(result: &AlertResult, now_ms: u64) -> UpdateCard {
     }
     card.why = Some(why);
     card.details = Some(format!(
-        "{}\n\nControls require the approval card before {product} sends pause/cancel/resume to the printer.",
+        "{}\n\nControls run through the agent in chat before {product} sends pause/cancel/resume to the printer.",
         body, product = crate::brand::product_name()
     ));
     card.pulse = PulseMeta {

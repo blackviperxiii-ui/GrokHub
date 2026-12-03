@@ -48,8 +48,8 @@ use serde_json::Value;
 
 pub const CONFIG_NAME: &str = "shell_sandbox.toml";
 
-/// The call arg that asks to run outside the sandbox. It always asks first:
-/// the hard gate classes it as irreversible OS.
+/// The call arg that asks to run outside the sandbox. The hard gate classes
+/// it as irreversible OS: it is backed up first, or refused with the reason.
 pub const OUTSIDE_ARG: &str = "outside_sandbox";
 
 /// `shell_sandbox.toml` in the config folder:

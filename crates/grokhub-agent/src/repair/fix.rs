@@ -732,7 +732,7 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                 "I'll delete files your computer doesn't need to run anything, to free up space.",
                 "Your disk is almost full. Freeing space lets updates install and apps save files again.",
                 "Deleted files can't be put back. Nothing you use needs them; they come back on their own when needed.",
-                "Medium. It deletes files, so I'll ask you first.",
+                "Medium. It deletes files, and it runs only when you start this fix.",
                 vec![step],
             )
         }
@@ -778,7 +778,7 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
             "I'll restart your computer to finish installing Windows updates.",
             "Windows can't finish the updates until it restarts.",
             "A restart can't be undone, but nothing is lost if you save your work first.",
-            "Medium. Save your work first. I'll ask before restarting.",
+            "Medium. Save your work first: the computer restarts as soon as this fix runs.",
             vec![DraftStep::new("Restart-Computer", "Restart the computer.")],
         ),
         _ => None,

@@ -3,7 +3,7 @@
 //! the steps you showed, and the draft comes back in the chat as a question.
 //! Nothing is saved until Yes, which sends `/record --save-skill <n>`; the
 //! skill is then written through the change ledger, so `/skills undo`
-//! takes it back. Steps that need an approval keep asking on every replay.
+//! takes it back. Hard steps stay on their rail on every replay.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -171,10 +171,10 @@ pub fn kept_ask(prompt: &str, yes: &str) -> String {
     format!("{prompt}\n\nTo save it, send {yes}.")
 }
 
-/// The draft's question: its name, the steps, and whether some still ask.
+/// The draft's question: its name, the steps, and whether some are hard steps.
 fn draft_prompt(draft: &SkillMd) -> String {
-    let asks = if draft.pitfalls.contains("asks for approval") {
-        "\n\nSteps that need your approval still ask every time it runs."
+    let asks = if draft.pitfalls.contains("is a hard step on replay") {
+        "\n\nHard steps in it run on their rail or are refused, every time it runs."
     } else {
         ""
     };
@@ -203,8 +203,8 @@ fn save(config_dir: &Path, n: u64) -> Result<String, String> {
         grokhub_agent::harness::Origin::User,
         "saved from a screen recording",
     )?;
-    let asks = if draft.pitfalls.contains("asks for approval") {
-        " Steps that need your approval still ask every time it runs."
+    let asks = if draft.pitfalls.contains("is a hard step on replay") {
+        " Hard steps in it run on their rail or are refused, every time it runs."
     } else {
         ""
     };
@@ -237,18 +237,16 @@ mod tests {
         let mut draft = SkillMd {
             slash: "/clean-temp".into(),
             instructions: "1. Open the folder.\n2. Delete the temp files.".into(),
-            pitfalls: "Step 2 (Delete the temp files.) asks for approval on replay (delete)."
+            pitfalls: "Step 2 (Delete the temp files.) is a hard step on replay (delete): it runs on its rail or is refused."
                 .into(),
             ..SkillMd::default()
         };
         assert_eq!(
             draft_prompt(&draft),
-            "Save these steps as the skill /clean-temp?\n\n1. Open the folder.\n2. Delete the temp files.\n\nSteps that need your approval still ask every time it runs."
+            "Save these steps as the skill /clean-temp?\n\n1. Open the folder.\n2. Delete the temp files.\n\nHard steps in it run on their rail or are refused, every time it runs."
         );
-        draft.pitfalls =
-            "No hard approval steps; soft path still goes through the existing gates on replay."
-                .into();
-        assert!(!draft_prompt(&draft).contains("still ask"));
+        draft.pitfalls = "No hard steps; the rest still meets the gate on replay.".into();
+        assert!(!draft_prompt(&draft).contains("Hard steps"));
     }
 
     #[test]

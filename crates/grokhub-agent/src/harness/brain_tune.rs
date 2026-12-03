@@ -750,7 +750,7 @@ mod tests {
             (
                 pb,
                 text.replace(reinstall, &format!("{reinstall}tier = \"safe\"\n")),
-                "Nyx Agent never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, asks first",
+                "Nyx Agent never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, may be refused",
             ),
             ("policy:repair-critical", critical, "Nyx Agent never lowers the repair × critical row on its own"),
             ("policy:approval-critical", String::new(), "Nyx Agent never changes the gate on its own"),

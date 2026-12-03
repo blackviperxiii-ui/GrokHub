@@ -1,4 +1,4 @@
-//! `local_ai_status` (read-only) and `local_ai_selftest` (asks first): the
+//! `local_ai_status` (read-only) and `local_ai_selftest` (a soft step): the
 //! agent can answer "is my local model working?" from facts instead of
 //! saying it has no access. The self-test talks to the on-device runtime
 //! directly, so it never needs the network, and it only runs when called.

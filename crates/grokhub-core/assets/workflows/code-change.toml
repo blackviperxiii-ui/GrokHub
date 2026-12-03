@@ -2,7 +2,7 @@
 #
 # A step is Done only when its check passes; the result is kept as proof.
 # A failed check sends the step back with the reason, and after `retry.max`
-# failed checks the card is Blocked. A gate can never skip an approval.
+# failed checks the card is Blocked. A check never gets a step past the gate.
 
 id = "code-change"
 name = "Code change"

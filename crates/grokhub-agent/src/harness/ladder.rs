@@ -162,7 +162,7 @@ impl Ladder {
         };
         let reason = match hard {
             Some(c) => format!(
-                "{}: hard-class {} is never retried on its own; it needs your approval",
+                "{}: hard-class {} is never retried on its own",
                 finding.detector,
                 c.as_str()
             ),
@@ -345,7 +345,7 @@ mod tests {
             assert_eq!(step.prompt, None);
             assert_eq!(
                 step.reason,
-                "claimed_click_no_change: hard-class send is never retried on its own; it needs your approval"
+                "claimed_click_no_change: hard-class send is never retried on its own"
             );
         }
         // A named hard tool with a soft-looking span is still hard by its name.

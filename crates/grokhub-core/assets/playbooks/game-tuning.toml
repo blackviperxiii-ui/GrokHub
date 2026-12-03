@@ -4,8 +4,9 @@
 # Duplicate does it for you) to change it. A file there with the same id
 # replaces the shipped one; Reset puts the shipped one back.
 #
-# Look steps only read. Safe steps can be undone. Risky steps ask you first,
-# every time; a playbook can never make Nyx Agent skip an approval.
+# Look steps only read. Safe steps can be undone. A risky hard-class step runs
+# on its rail or is refused with the reason; a playbook can never get a step
+# past the gate.
 
 id = "game-tuning"
 name = "Game tuning"
@@ -22,7 +23,7 @@ backup = "Before editing a game config, driver panel or power plan, copy the ori
 verify = "After each change, check a frame-time or FPS reading when tools allow it, or ask how it feels; keep the tuning in memory for that game and PC."
 rollback = "Put the backed-up config or noted values back, say what was reverted, and stop changing more until that works again."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]
@@ -62,7 +63,7 @@ name = "Apply"
 tier = "risky"
 
 [[phase.step]]
-name = "Change a game config file only after approval, with the backup already made, and offer a one-click revert"
+name = "Change a game config file only after the user says yes, with the backup already made, and offer a one-click revert"
 
 [[phase.step]]
-name = "Change a driver setting or the power plan only after approval, with the old value noted for revert"
+name = "Change a driver setting or the power plan only after the user says yes, with the old value noted for revert"

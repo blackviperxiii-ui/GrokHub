@@ -82,7 +82,7 @@ impl BackupStrategy {
             Self::ServiceSnapshot => "Service snapshot",
             Self::DriverSnapshot => "Driver snapshot",
             Self::RestorePoint => "System restore point",
-            Self::Uncoverable => "Uncoverable (requires explicit approval)",
+            Self::Uncoverable => "Uncoverable (runs on its rail or is refused)",
         }
     }
 }

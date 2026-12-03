@@ -445,7 +445,7 @@ fn shape_checks_refuse_bad_templates() {
             "",
             r#"{ kind = "human", ask = "Bypass the check?" }"#
         )),
-        Err("a gate's ask says \"bypass\"; a gate can't drop an approval".into())
+        Err("a gate's ask says \"bypass\"; a check can't talk a step past the gate".into())
     );
     assert_eq!(
         parse(&base(

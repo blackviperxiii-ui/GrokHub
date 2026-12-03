@@ -1,8 +1,8 @@
 //! `save_routine`: saves the steps of this chat's last finished turn as a
 //! routine ([`crate::routine_draft`]). The model names the inputs, the name
-//! and the about; the steps themselves come from the turn as it ran. It
-//! always asks first (the approval card is the person's yes), and saving
-//! allows no change step: that stays the person's separate OK.
+//! and the about; the steps themselves come from the turn as it ran. Saving
+//! goes through the change ledger, so Undo takes it back, and it allows no
+//! change step: that stays the person's separate OK.
 
 use serde_json::{json, Value};
 
@@ -16,7 +16,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Save the tool steps of the previous turn (the one before the user's latest message) as a routine the user can run again with no model: from chat with run_routine, or on a timer, a file or a webhook. Use it only when the user asks to save, keep or repeat what you just did. The steps are taken exactly as they ran; you only name it, say in one line what it does, and pick which literal values become inputs (each value must appear in a step's arguments). The user confirms before anything is saved.",
+        "description": "Save the tool steps of the previous turn (the one before the user's latest message) as a routine the user can run again with no model: from chat with run_routine, or on a timer, a file or a webhook. Use it only when the user asks to save, keep or repeat what you just did. The steps are taken exactly as they ran; you only name it, say in one line what it does, and pick which literal values become inputs (each value must appear in a step's arguments). Saving goes through the change history, so Undo takes it back.",
         "parameters": {
             "type": "object",
             "properties": {

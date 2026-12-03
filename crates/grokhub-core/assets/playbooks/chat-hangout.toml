@@ -4,8 +4,8 @@
 # Duplicate does it for you) to change it. A file there with the same id
 # replaces the shipped one; Reset puts the shipped one back.
 #
-# Every step here only talks. A playbook can never make Nyx Agent skip an
-# approval.
+# Every step here only talks. A playbook can never get a step past the
+# gate.
 
 id = "chat-hangout"
 name = "Hanging out"
