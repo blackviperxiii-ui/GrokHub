@@ -218,6 +218,8 @@ fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
                 .map(|p| p.gpus)
                 .unwrap_or_else(|| crate::local_ai::read_gpus().0);
             rd::selected_manifest_for_host(&gpus)
+                .map(|(m, n)| (Some(m), n))
+                .unwrap_or((None, None))
         })
         .clone()
 }

@@ -59,6 +59,7 @@ vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
 import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE } from "./LocalAi";
+import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
 // stands in for an optional model the catalog no longer carries.
@@ -119,6 +120,7 @@ function config(over: Partial<LocalAiConfig> = {}): LocalAiConfig {
     pauseForGames: true,
     useIdleTime: true,
     throttleOnBattery: true,
+    autoSwitchTooSlow: false,
     manual: {
       ngl: null,
       ctx: null,
@@ -203,30 +205,30 @@ function view(
 const PROFILES: Record<string, LocalAiView> = {
   "T1 laptop": view(
     [
-      model("Gemma 4 E2B", "recommended", "Fits in 4 GB of spare RAM, about 7 tok/s.", {
+      model("Gemma 4 E2B", "ok", "Fits in 4 GB of spare RAM, about 7 tok/s.", {
         preselected: true,
       }),
       model(
         "Gemma 4 E4B",
-        "maySlow",
+        "slow",
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "hidden", "Needs 20.6 GB of memory; this PC has 6 GB."),
-      model("Muse Glimmer 30B", "hidden", "Needs 18.3 GB of memory; this PC has 6 GB."),
-      model("Gemma 4 26B-A4B", "hidden", "Needs 17 GB of memory; this PC has 6 GB."),
-      model("Gemma 4 12B", "hidden", "Needs 8.2 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
+      model("Muse Glimmer 30B", "wontFit", "Needs 18.3 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 26B-A4B", "wontFit", "Needs 17 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 12B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
     ],
     { tier: "T1", memory: "4 GB of spare RAM" },
   ),
   "8 GB GPU": view(
     [
-      model("Gemma 4 E4B", "recommended", "Fits in 8 GB of GPU memory, about 40 tok/s.", {
+      model("Gemma 4 E4B", "fast", "Fits in 8 GB of GPU memory, about 40 tok/s.", {
         preselected: true,
       }),
-      model("Gemma 4 E2B", "recommended", "Fits in 8 GB of GPU memory, about 60 tok/s."),
+      model("Gemma 4 E2B", "fast", "Fits in 8 GB of GPU memory, about 60 tok/s."),
       model(
         "Gemma 4 12B",
-        "maySlow",
+        "slow",
         "Needs 10 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow.",
       ),
     ],
@@ -236,14 +238,14 @@ const PROFILES: Record<string, LocalAiView> = {
     [
       model(
         "Gemma 4 26B-A4B",
-        "recommended",
+        "fast",
         "Fits in 15.9 GB of GPU memory, about 60 tok/s.",
         { preselected: true },
       ),
-      model("Gemma 4 12B", "recommended", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
+      model("Gemma 4 12B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
       model(
         "Muse Glimmer 30B",
-        "maySlow",
+        "slow",
         "Needs 22 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow.",
       ),
     ],
@@ -251,12 +253,12 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "24 GB GPU": view(
     [
-      model("Gemma 4 31B", "recommended", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
+      model("Gemma 4 31B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
         preselected: true,
       }),
       model(
         "Muse Glimmer 30B",
-        "recommended",
+        "fast",
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: GrokHub never picks it for you.",
       ),
     ],
@@ -266,17 +268,17 @@ const PROFILES: Record<string, LocalAiView> = {
     [
       model(
         "Gemma 4 E4B",
-        "recommended",
+        "fast",
         "Fits in 11.2 GB of unified memory, about 30 tok/s.",
         { preselected: true },
       ),
-      model("Gemma 4 E2B", "recommended", "Fits in 11.2 GB of unified memory, about 35 tok/s."),
+      model("Gemma 4 E2B", "fast", "Fits in 11.2 GB of unified memory, about 35 tok/s."),
       model(
         "Gemma 4 12B",
-        "maySlow",
+        "slow",
         "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "hidden", "Needs 20.6 GB of memory; this PC has 14 GB."),
+      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 14 GB."),
     ],
     { tier: "T2", memory: "11.2 GB of unified memory" },
   ),
@@ -557,6 +559,25 @@ describe("LocalAi", () => {
     );
     expect(
       await screen.findByText("Local AI keeps running while gaming or a fullscreen app is in front."),
+    ).toBeInTheDocument();
+  });
+
+  it("defaults Switch to a faster model when this one is too slow to off and saves when toggled", async () => {
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.saveLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ autoSwitchTooSlow: true }),
+    });
+    render(<LocalAi />);
+    const toggle = await screen.findByLabelText(/Switch to a faster model when this one is too slow/);
+    expect(toggle).not.toBeChecked();
+    await userEvent.click(toggle);
+    expect(api.saveLocalAi).toHaveBeenCalledWith(config({ autoSwitchTooSlow: true }));
+    expect(
+      await screen.findByText(
+        `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`,
+      ),
     ).toBeInTheDocument();
   });
 

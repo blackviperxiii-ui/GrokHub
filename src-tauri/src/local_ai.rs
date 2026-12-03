@@ -78,6 +78,9 @@ pub struct LocalAiConfig {
     pub use_idle_time: bool,
     /// Local AI slows down on battery.
     pub throttle_on_battery: bool,
+    /// Switch to a smaller, faster model on disk when measured decode falls
+    /// below 2.0 tok/s. Off by default.
+    pub auto_switch_too_slow: bool,
     pub manual: Manual,
     /// Model files the user added (`.gguf` paths). Auto scores them on merit
     /// (size, speed) alongside downloaded catalog models.
@@ -92,6 +95,7 @@ impl Default for LocalAiConfig {
             pause_for_games: true,
             use_idle_time: true,
             throttle_on_battery: true,
+            auto_switch_too_slow: false,
             manual: Manual::default(),
             own_files: Vec::new(),
             notice_seen: Vec::new(),
@@ -249,6 +253,7 @@ pub fn apply(config: &LocalAiConfig) {
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);
+    local_sidecar::set_auto_switch_too_slow(config.auto_switch_too_slow);
 }
 
 fn save_locked(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
@@ -290,6 +295,8 @@ pub struct Machine {
     pub free_disk_mb: Option<u64>,
     pub simd: CpuSimd,
     pub llama_build: Option<u32>,
+    pub disk_kind: lp::DiskKind,
+    pub ram_speed_mhz: Option<u32>,
 }
 
 impl Machine {
@@ -350,9 +357,11 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
 
 fn bucket_name(b: Bucket) -> &'static str {
     match b {
-        Bucket::Recommended => "recommended",
-        Bucket::MaySlow => "maySlow",
-        Bucket::Hidden => "hidden",
+        Bucket::Fast => "fast",
+        Bucket::Ok => "ok",
+        Bucket::Slow => "slow",
+        Bucket::TooSlow => "tooSlow",
+        Bucket::WontFit => "wontFit",
     }
 }
 
@@ -496,7 +505,13 @@ pub fn picker(
     let picks = local_picker::score(p, ls::local_models(), bench);
     let mut models: Vec<ModelRow> = Vec::new();
     // In each bucket the defaults come first, then the optional makers.
-    for bucket in [Bucket::Recommended, Bucket::MaySlow, Bucket::Hidden] {
+    for bucket in [
+        Bucket::Fast,
+        Bucket::Ok,
+        Bucket::Slow,
+        Bucket::TooSlow,
+        Bucket::WontFit,
+    ] {
         for optional in [false, true] {
             models.extend(
                 picks
@@ -752,15 +767,18 @@ pub fn read_machine(config_dir: &Path) -> Machine {
         read_gpus()
     };
     let disk_dir = models_dir().unwrap_or_else(|| config_dir.join("models"));
+    let disk_existing = existing(&disk_dir);
     Machine {
         gpus,
         reader,
         unified,
         ram_mb: ram_mb(),
-        free_disk_mb: free_disk_mb(&existing(&disk_dir)),
+        free_disk_mb: free_disk_mb(&disk_existing),
         simd: CpuSimd::detect(),
         llama_build: grokhub_core::runtime_download::manifest_for_host()
             .and_then(|m| local_picker::build_number(&m.version)),
+        disk_kind: grokhub_agent::device::disk_kind(&disk_existing),
+        ram_speed_mhz: grokhub_agent::device::ram_speed_mhz(),
     }
 }
 
@@ -869,7 +887,7 @@ pub fn view(config_dir: &Path) -> LocalAiView {
     apply(&config);
     let machine = read_machine(config_dir);
     let p = machine.profile();
-    let bench = BenchCache::new();
+    let bench = BenchCache::load(config_dir);
     let picker = picker(&p, &bench, &found_models(config_dir), &config);
     let set_up = local_sidecar::resolve_paths(config_dir).is_some();
     let status = status(

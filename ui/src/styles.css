@@ -8469,6 +8469,39 @@ button.primary:not(.quick-chip) {
   line-height: var(--lh-caption);
 }
 
+.local-library-row .badge {
+  margin-right: 8px;
+}
+
+.badge.local-bucket-fast {
+  color: var(--text);
+  background: color-mix(in srgb, var(--amber) 35%, transparent);
+  border-color: var(--amber);
+}
+
+.badge.local-bucket-ok {
+  color: var(--text);
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 60%, var(--border));
+}
+
+.badge.local-bucket-slow {
+  color: var(--text);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  border-color: var(--border);
+}
+
+.badge.local-bucket-tooSlow,
+.badge.local-bucket-wontFit {
+  color: var(--danger-text);
+  border-color: var(--danger-text);
+}
+
+.local-library-show-all {
+  display: flex;
+  justify-content: flex-start;
+}
+
 /* The model a Pulse card's Open in Settings landed on. */
 .local-library-row[aria-current="true"] {
   border-color: var(--accent);

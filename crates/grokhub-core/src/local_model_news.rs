@@ -185,7 +185,7 @@ pub fn upgrade(p: &Profile, installed_id: &str, bench: &BenchCache) -> Option<Su
     score(p, catalog, bench)
         .into_iter()
         .find(|pick| {
-            pick.bucket == Bucket::Recommended
+            (pick.bucket == Bucket::Fast || pick.bucket == Bucket::Ok)
                 && !pick.model.optional
                 && catalog
                     .iter()

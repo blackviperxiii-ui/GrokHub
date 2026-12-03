@@ -429,6 +429,25 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     }
   }
 
+  async function toggleAutoSwitchTooSlow(on: boolean) {
+    const nextConfig: LocalAiConfig = {
+      ...config,
+      autoSwitchTooSlow: on,
+      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
+    };
+    setDraft(nextConfig);
+    try {
+      show(await saveLocalAi(nextConfig));
+      tell(
+        on
+          ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
+          : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
+      );
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   return (
     <section className="local-ai" aria-label="Local AI">
       <h2>Local AI</h2>
@@ -498,6 +517,9 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       </div>
       <Toggle checked={config.pauseForGames} onChange={(on) => void togglePauseForGames(on)}>
         Pause while gaming or a fullscreen app is in front
+      </Toggle>
+      <Toggle checked={config.autoSwitchTooSlow} onChange={(on) => void toggleAutoSwitchTooSlow(on)}>
+        Switch to a faster model when this one is too slow
       </Toggle>
       {/* A running download keeps its progress and Cancel in view. */}
       {(draftProgress || paused) && draftBlock}

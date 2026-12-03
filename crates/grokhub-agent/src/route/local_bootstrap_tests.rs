@@ -12,6 +12,21 @@ fn llama_server_name() -> &'static str {
     }
 }
 
+fn minimal_gguf() -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes()); // version 3
+    out.extend(0u64.to_le_bytes()); // tensor_count = 0
+    out.extend(1u64.to_le_bytes()); // kv_count = 1
+    let key = "general.architecture";
+    out.extend((key.len() as u64).to_le_bytes());
+    out.extend(key.as_bytes());
+    out.extend(8u32.to_le_bytes()); // string
+    let val = "llama";
+    out.extend((val.len() as u64).to_le_bytes());
+    out.extend(val.as_bytes());
+    out
+}
+
 #[test]
 fn bootstrap_error_surfaces_when_sidecar_wont_start() {
     let dir = std::env::temp_dir().join(format!("gh-l2-boot-{}", std::process::id()));
@@ -19,7 +34,7 @@ fn bootstrap_error_surfaces_when_sidecar_wont_start() {
     std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
     std::fs::create_dir_all(dir.join("models")).expect("models dir");
     std::fs::write(dir.join("bin").join(llama_server_name()), b"not-a-server").expect("binary");
-    std::fs::write(dir.join("models").join("tiny.gguf"), b"gguf").expect("gguf");
+    std::fs::write(dir.join("models").join("tiny.gguf"), minimal_gguf()).expect("gguf");
 
     let prev = std::env::var_os("GROKHUB_CONFIG");
     unsafe { std::env::set_var("GROKHUB_CONFIG", dir.as_os_str()) };

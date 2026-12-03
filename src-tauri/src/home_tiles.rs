@@ -373,6 +373,8 @@ pub(crate) fn empty_machine_for_test() -> local_ai::Machine {
         free_disk_mb: None,
         simd: grokhub_core::local_picker::CpuSimd::Avx2,
         llama_build: None,
+        disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 

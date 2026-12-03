@@ -274,6 +274,8 @@ fn pc_loadout_shows_temps_and_what_starts_with_the_pc() {
         free_disk_mb: None,
         simd: grokhub_core::local_picker::CpuSimd::Avx2,
         llama_build: None,
+        disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+        ram_speed_mhz: None,
     };
     let extras = PcExtras {
         cpu_c: Some(55),
