@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FleetMachine, FleetRow, FleetUsage } from "./api";
@@ -12,7 +12,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Fleet, machineLine, NO_CLAUDE, NO_GROK, NO_OTHERS, PCT_ONLY, pctValue, resetsIn, ROLLING_NOTE, seenLine, tokens, tokensLine, usedOf } from "./Fleet";
+import { Fleet, GROK_RESET, machineLine, NO_CLAUDE, NO_GROK, NO_OTHERS, PCT_ONLY, pctValue, resetsIn, ROLLING_NOTE, seenLine, tokens, tokensLine, usedOf } from "./Fleet";
 
 const MINUTE = 60_000;
 const NOW = Date.now();
@@ -83,6 +83,7 @@ describe("Fleet lines", () => {
     expect(machineLine(DESK)).toBe("CPU 23% · 9.0 of 16 GB used · 3.6.0");
     expect(machineLine(LAPTOP)).toBe("CPU – · 6.0 of 8.0 GB used · 3.5.0");
     expect(machineLine({ ...LAPTOP, ramMb: null, freeRamMb: null })).toBe("CPU – · Memory – · 3.5.0");
+    expect(machineLine({ ...LAPTOP, freeRamMb: 9000 })).toBe("CPU – · 0.0 of 8.0 GB used · 3.5.0");
     expect(seenLine(DESK, NOW)).toBe("This computer");
     expect(seenLine(LAPTOP, NOW)).toBe("Asleep · last seen 20 min ago");
     expect(seenLine({ ...LAPTOP, online: true, atMs: NOW - MINUTE }, NOW)).toBe("Online · 1 min ago");
@@ -258,5 +259,52 @@ describe("Fleet page", () => {
     await userEvent.keyboard("{Escape}");
     expect(within(cursor).queryByLabelText("Short window % used")).not.toBeInTheDocument();
     expect(within(cursor).getByRole("button", { name: "Fill in" })).toBeInTheDocument();
+  });
+
+  it("keeps the manual cards when usage can't be read", async () => {
+    api.fleetUsage.mockRejectedValue("Couldn't read Claude's folder.");
+    render(<Fleet />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't read Claude's folder.");
+    expect(within(screen.getByLabelText("Claude")).getByText("Unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Cursor")).toHaveTextContent("Not filled in yet.");
+    expect(screen.getByLabelText("Antigravity")).toHaveTextContent("Not filled in yet.");
+    expect(screen.getByText("4 plans")).toBeInTheDocument();
+  });
+
+  it("doesn't call a Grok limit that already reset high usage", async () => {
+    api.fleetUsage.mockResolvedValue({
+      ...USAGE,
+      grok: { ...USAGE.grok!, resetsAtMs: NOW - 30 * MINUTE, seenMs: NOW - 150 * MINUTE },
+    });
+    render(<Fleet />);
+    const grok = await screen.findByLabelText("Grok");
+    expect(grok).toHaveTextContent(GROK_RESET);
+    expect(within(grok).getByText("Reset")).toBeInTheDocument();
+    expect(within(grok).queryByText("High usage")).not.toBeInTheDocument();
+    expect(within(grok).queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
+  it("says a filled-in period has reset instead of showing its old percent as current", async () => {
+    const old: FleetRow = { ...EMPTY_ROWS[0], windowPct: 40, periodPct: 70, periodResetsAtMs: NOW - 2 * 24 * 60 * MINUTE, updatedAt: NOW - 3 * 24 * 60 * MINUTE };
+    api.getFleetRows.mockResolvedValue([old, EMPTY_ROWS[1]]);
+    render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    expect(await within(cursor).findByText("This period reset since you filled in 70%. Update it.")).toBeInTheDocument();
+    expect(within(cursor).getByText("Reset")).toBeInTheDocument();
+    expect(within(cursor).queryByRole("progressbar", { name: "Cursor period used" })).not.toBeInTheDocument();
+    expect(within(cursor).getByRole("progressbar", { name: "Cursor short window used" })).toHaveAttribute("aria-valuenow", "40");
+  });
+
+  it("puts the cursor in the first field, saves on Enter and hands focus back to Update", async () => {
+    const saved: FleetRow = { ...EMPTY_ROWS[0], windowPct: 55, updatedAt: NOW };
+    api.setFleetRow.mockResolvedValue([saved, EMPTY_ROWS[1]]);
+    render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    expect(within(cursor).getByLabelText("Short window % used")).toHaveFocus();
+    await userEvent.keyboard("55{Enter}");
+    expect(api.setFleetRow).toHaveBeenCalledWith({ ...EMPTY_ROWS[0], windowPct: 55 });
+    expect(await within(cursor).findByText("Short window: 55% used")).toBeInTheDocument();
+    await waitFor(() => expect(within(cursor).getByRole("button", { name: "Update" })).toHaveFocus());
   });
 });
