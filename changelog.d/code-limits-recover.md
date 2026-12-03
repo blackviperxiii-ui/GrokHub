@@ -1,0 +1,1 @@
+- Code tab: repeated failures and no-progress no longer stop a nonstop run. Each now walks the stall recovery ladder (retry with a hint, switch tool, replan, escalate, then a blocked message). The "Stop after repeated failures" and "No-progress stop" settings are removed; saved values are ignored. Only the repetition guard still stops a run.

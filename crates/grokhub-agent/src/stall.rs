@@ -293,6 +293,12 @@ impl StallTracker {
         step
     }
 
+    /// Move up one rung for a stall the run loop saw outside the tracker, such
+    /// as the Code tab's failure streak or idle clock.
+    pub fn note_external(&mut self, cause: &str) -> RecoveryStep {
+        self.advance(cause, 1)
+    }
+
     /// Observe a single completed/failed call.
     pub fn note_call(
         &mut self,
@@ -809,6 +815,31 @@ mod tests {
         assert!(matches!(
             tracker.note_round_todos(1, 1),
             Some(RecoveryStep::RetryWithHint(_))
+        ));
+    }
+
+    #[test]
+    fn external_stalls_climb_the_ladder_and_hint_before_blocking() {
+        let mut tracker = StallTracker::default();
+        let first = tracker.note_external("no progress for 15 min at read_file");
+        assert_eq!(
+            first,
+            RecoveryStep::RetryWithHint(
+                "Stall recovery (1/5 retry with hint): no progress for 15 min at read_file. Adjust parameters or arguments instead of repeating the same call.".into()
+            )
+        );
+        assert_eq!(tracker.rung(), 1);
+        assert_eq!(
+            tracker.take_pending_hint().as_deref(),
+            Some(first.message())
+        );
+        for expected in 2..=4u8 {
+            tracker.note_external("again");
+            assert_eq!(tracker.rung(), expected);
+        }
+        assert!(matches!(
+            tracker.note_external("again"),
+            RecoveryStep::Blocked(msg) if msg.starts_with("Blocked after 5 recovery attempts: again.")
         ));
     }
 }

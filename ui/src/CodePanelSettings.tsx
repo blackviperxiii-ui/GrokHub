@@ -182,8 +182,8 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
                 <p className="note">
                   Applies to the Code tab only. Routes those turns to local models only (never escalates to a frontier
                   model), keeps working through the task list without waiting, checkpoints on a work branch before
-                  risky steps, and stops with a status card on repeated failures, no progress, or a repetition-guard
-                  cut.
+                  risky steps, and recovers from repeated failures or no progress by retrying with a hint, switching
+                  tools or replanning. Only a repetition-guard cut stops the run.
                 </p>
               </div>
               <button
@@ -200,42 +200,6 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
               >
                 {settings.codeLocalOnly ? "On" : "Off"}
               </button>
-            </div>
-            <div className="code-guard-limits">
-              <label>
-                <span>Stop after repeated failures</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={settings.maxRepeatedFailures}
-                  disabled={saving}
-                  aria-label="Stop after repeated failures"
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n) && n >= 1) {
-                      void save({ maxRepeatedFailures: Math.min(20, Math.round(n)) });
-                    }
-                  }}
-                />
-              </label>
-              <label>
-                <span>No-progress stop (minutes)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={240}
-                  value={settings.stallTimeoutMins}
-                  disabled={saving}
-                  aria-label="No-progress stop (minutes)"
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n) && n >= 1) {
-                      void save({ stallTimeoutMins: Math.min(240, Math.round(n)) });
-                    }
-                  }}
-                />
-              </label>
             </div>
           </section>
 

@@ -6522,8 +6522,6 @@ export interface CodePanelSettings {
   localOnlyNonstop: boolean;
   /** Code tab only. Separate from Settings → Privacy offline-only. */
   codeLocalOnly: boolean;
-  maxRepeatedFailures: number;
-  stallTimeoutMins: number;
   backupRetentionWarn: number;
 }
 
