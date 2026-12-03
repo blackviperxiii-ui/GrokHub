@@ -1063,7 +1063,10 @@ fn decide_inspect_inner(
             .is_some_and(|(_, ws, _)| {
                 crate::skills::heavy_skill_in_prompt(&ws, call.text).is_some()
             });
+    // Order 0.1292: stall step 4 moved this turn to a stronger model.
+    let stall_model = super::escalate::held(call.session);
     let sticky = sticky
+        .filter(|m| stall_model.as_deref().is_none_or(|s| s == m.as_str()))
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
         .filter(|m| !code_local_only || super::local::is_local(m))
@@ -1205,7 +1208,10 @@ fn decide_inspect_inner(
         prior_escalated,
         care_first,
         lane,
-        named_model: heavy_cloud_override.as_deref().or(named_model.as_deref()),
+        named_model: heavy_cloud_override
+            .as_deref()
+            .or(stall_model.as_deref())
+            .or(named_model.as_deref()),
         named_effort: named_effort.as_deref(),
         model_tier: agent_tier.as_deref(),
         size: Some(size_est),

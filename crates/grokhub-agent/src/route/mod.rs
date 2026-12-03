@@ -22,6 +22,7 @@ pub mod cleanup;
 pub mod coaching;
 pub mod connectivity;
 pub mod difficulty;
+pub mod escalate;
 pub mod feedback;
 pub mod frontier_usage;
 pub mod gaming;
