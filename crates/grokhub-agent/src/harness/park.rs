@@ -1,6 +1,7 @@
-//! Park handoff between the `grokhub --mcp-desktop` process (path A) and the
-//! cabin window. The MCP process writes a request file and waits; the cabin
-//! shows the white hard card and writes the answer. No answer within
+//! Park handoff between a call that waits on the person (outside-data
+//! consent, a connection's sign-in, a game install) and the cabin window.
+//! The caller writes a request file and waits; the cabin shows the card and
+//! writes the answer. No answer within
 //! [`APPROVAL_TTL`](crate::harness::APPROVAL_TTL), a halt, or a closed cabin
 //! means Deny.
 

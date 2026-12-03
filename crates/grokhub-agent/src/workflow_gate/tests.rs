@@ -60,12 +60,8 @@ fn fake(runs: Value) -> FakeGithub {
     }
 }
 
-fn ctx<'a>(cwd: &'a Path, github: &'a dyn GithubCall, approved: bool) -> GateCtx<'a> {
-    GateCtx {
-        cwd,
-        github,
-        approved,
-    }
+fn ctx<'a>(cwd: &'a Path, github: &'a dyn GithubCall) -> GateCtx<'a> {
+    GateCtx { cwd, github }
 }
 
 #[test]
@@ -81,7 +77,7 @@ fn every_builtin_passes_the_hard_class_lock() {
 fn a_hard_class_gate_command_must_be_marked_risky() {
     assert_eq!(
         lock_check(&one_command("rm -rf ~/Downloads/old", false)),
-        Err("step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it still asks you first".into())
+        Err("step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all".into())
     );
     assert_eq!(
         lock_check(&one_command("rm -rf ~/Downloads/old", true)),
@@ -103,33 +99,47 @@ fn a_filled_in_hard_class_command_is_refused_when_it_runs() {
         stays_up_s: 0,
     };
     assert_eq!(
-        run_gate("Test", &gate, &ctx(&dir, &NoGithub, true)),
+        run_gate("Test", &gate, &ctx(&dir, &NoGithub)),
         GateRun::Refused(
-            "step \"Test\" is a hard-class action (Delete) and must be marked risky; it still asks you first".into()
+            "step \"Test\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all".into()
         )
     );
 }
 
 #[test]
-fn a_risky_command_waits_for_your_yes() {
+fn a_risky_command_runs_on_its_rail_with_no_yes() {
     let dir = temp("risky");
+    let _config = crate::perm::ConfigGuard::set(dir.join("cfg"));
     let gate = Gate::Command {
         run: "echo updated".into(),
         expect: String::new(),
         risky: true,
         stays_up_s: 0,
     };
-    assert_eq!(
-        run_gate("Update", &gate, &ctx(&dir, &NoGithub, false)),
-        GateRun::Park {
-            reason: "Run `echo updated` to check \"Update\"?".into()
-        }
-    );
-    let GateRun::Done(p) = run_gate("Update", &gate, &ctx(&dir, &NoGithub, true)) else {
-        panic!("an approved risky command runs");
+    let GateRun::Done(p) = run_gate("Update", &gate, &ctx(&dir, &NoGithub)) else {
+        panic!("a risky command runs with no yes");
     };
     assert_eq!((p.verdict, p.reason.as_str()), (Verdict::Pass, "exit 0"));
     assert_eq!(p.evidence, ["updated"]);
+    // A hard-class delete is backed up first, then runs.
+    let old = dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("note.txt"), "keep me").unwrap();
+    assert!(crate::harness::list_backups(&dir.join("cfg")).is_empty());
+    let gate = Gate::Command {
+        run: format!("rm -rf {}", old.display()),
+        expect: String::new(),
+        risky: true,
+        stays_up_s: 0,
+    };
+    let GateRun::Done(p) = run_gate("Clean up", &gate, &ctx(&dir, &NoGithub)) else {
+        panic!("a risky delete runs behind its backup");
+    };
+    assert_eq!((p.verdict, p.reason.as_str()), (Verdict::Pass, "exit 0"));
+    assert!(!old.exists());
+    let backups = crate::harness::list_backups(&dir.join("cfg"));
+    assert_eq!(backups.len(), 1);
+    assert!(backups[0].verified);
 }
 
 #[test]
@@ -142,7 +152,7 @@ fn a_command_gate_needs_exit_0_and_its_match() {
             risky: false,
             stays_up_s: 0,
         };
-        match run_gate("Test", &gate, &ctx(&dir, &NoGithub, false)) {
+        match run_gate("Test", &gate, &ctx(&dir, &NoGithub)) {
             GateRun::Done(p) => (p.verdict, p.reason, p.evidence),
             other => panic!("{other:?}"),
         }
@@ -401,7 +411,7 @@ fn a_screenshot_is_held_to_its_threshold() {
             reference: "ref.png".into(),
             max_diff_pct: pct,
         };
-        match run_gate("Looks right", &gate, &ctx(&dir, &NoGithub, false)) {
+        match run_gate("Looks right", &gate, &ctx(&dir, &NoGithub)) {
             GateRun::Done(p) => (p.verdict, p.reason),
             other => panic!("{other:?}"),
         }
@@ -429,19 +439,14 @@ fn a_file_gate_looks_in_the_cards_folder() {
     let dir = temp("file");
     std::fs::write(dir.join("backup.zip"), b"x").unwrap();
     let gate = |path: &str| Gate::FileExists { path: path.into() };
-    let GateRun::Done(p) = run_gate("Back up", &gate("backup.zip"), &ctx(&dir, &NoGithub, false))
-    else {
+    let GateRun::Done(p) = run_gate("Back up", &gate("backup.zip"), &ctx(&dir, &NoGithub)) else {
         panic!("a file gate gives a result");
     };
     assert_eq!(
         (p.verdict, p.reason.as_str()),
         (Verdict::Pass, "the file is there")
     );
-    let GateRun::Done(p) = run_gate(
-        "Back up",
-        &gate("missing.zip"),
-        &ctx(&dir, &NoGithub, false),
-    ) else {
+    let GateRun::Done(p) = run_gate("Back up", &gate("missing.zip"), &ctx(&dir, &NoGithub)) else {
         panic!("a file gate gives a result");
     };
     assert_eq!(
@@ -457,7 +462,7 @@ fn reviewer_and_human_gates_are_not_run_here() {
         run_gate(
             "Ship",
             &Gate::Human { ask: "OK?".into() },
-            &ctx(&dir, &NoGithub, true)
+            &ctx(&dir, &NoGithub)
         ),
         GateRun::Refused("This check is run by a reviewer or by you.".into())
     );

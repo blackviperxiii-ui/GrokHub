@@ -94,9 +94,6 @@ struct Queued {
 pub enum StepMark {
     Pending,
     Running,
-    /// Waiting for the person's OK. The hard gate no longer parks, so the
-    /// fix itself never sets this.
-    NeedsOk,
     Done,
     Failed,
     /// Never ran: the floor refused it, or the fix stopped before it.
@@ -262,9 +259,7 @@ impl ApplyRun {
             .map(|q| ChecklistLine {
                 plain: q.plain.clone(),
                 mark: match q.mark {
-                    StepMark::Pending | StepMark::Running | StepMark::NeedsOk if over => {
-                        StepMark::Skipped
-                    }
+                    StepMark::Pending | StepMark::Running if over => StepMark::Skipped,
                     m => m,
                 },
             })

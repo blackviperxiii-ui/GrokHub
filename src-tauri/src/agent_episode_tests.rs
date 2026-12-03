@@ -355,7 +355,14 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
         denied.iter().any(|r| r.contains("send rail:")),
         "{denied:?}"
     );
-    assert!(crate::episode::answer(&cfg, &id, "epk-nope", true).is_err());
+    // No card exists to answer: the page's OK is refused with the rail line.
+    assert_eq!(
+        tauri::async_runtime::block_on(crate::episode_answer()),
+        Err(
+            "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused."
+                .into()
+        )
+    );
 }
 
 #[cfg(desktop)]
@@ -407,7 +414,7 @@ fn halt_mid_episode_stops_before_the_next_step_and_closes_it() {
 }
 
 #[test]
-fn pause_keeps_the_episode_open_and_stop_ends_it_and_denies_its_cards() {
+fn pause_keeps_the_episode_open_and_stop_ends_it_leaving_an_old_card_alone() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("pause-stop");
@@ -435,8 +442,9 @@ fn pause_keeps_the_episode_open_and_stop_ends_it_and_denies_its_cards() {
     assert_eq!(stop, Ok("cancelled".to_string()));
     let open = session.episode().expect("a paused episode stays open");
     assert!(open.paused);
-    // A card left open, then Stop with nothing running: it ends and denies the card.
-    let card = format!("{}{}-9", grokhub_agent::episode::PARK_PREFIX, open.id);
+    // A card an older build left, then Stop with nothing running: it ends and
+    // the card is neither taken back nor denied.
+    let card = format!("epk-{}-9", open.id);
     grokhub_agent::harness::post_park(
         &cfg,
         &grokhub_agent::harness::ParkRequest {
@@ -451,7 +459,14 @@ fn pause_keeps_the_episode_open_and_stop_ends_it_and_denies_its_cards() {
     .expect("park");
     assert!(session.stop_episode());
     assert!(session.episode().is_none());
-    assert!(grokhub_agent::harness::pending_parks(&cfg).is_empty());
+    let left: Vec<String> = grokhub_agent::harness::pending_parks(&cfg)
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(left, vec![card]);
+    assert!(!spans(&cfg, &open.id)
+        .iter()
+        .any(|s| s.decision == "deny" && s.approval_class == "send"));
     let end = spans(&cfg, &open.id).into_iter().last().expect("end span");
     assert_eq!(
         (
@@ -943,7 +958,10 @@ fn a_refused_step_leaves_no_card_for_the_last_model_call_to_settle() {
     );
     assert_eq!(*seen.lock().expect("seen"), vec![0]);
     assert_eq!(stop, Ok("episode_verified".to_string()));
-    assert!(!session.take_resume_owed(), "nothing to resume");
+    assert!(
+        !session.resume_due.load(Ordering::SeqCst),
+        "nothing to resume"
+    );
     assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     assert!(session.episode().is_none());
     assert_eq!(park_files(&cfg), Vec::<String>::new());
@@ -965,8 +983,8 @@ fn a_refused_step_owes_no_resume_when_the_reply_ends() {
     );
     assert_eq!(first, Ok("episode_verified".to_string()));
     assert!(!desk_calls().iter().any(|c| c == "click Delete"));
-    // No card was answered, so the end of the reply owes the window nothing.
-    assert!(!session.take_resume_owed());
+    // Nothing waits on an OK, so the end of the reply owes the window nothing.
+    assert!(!session.resume_due.load(Ordering::SeqCst));
     assert!(session.episode().is_none());
     let id = episode_id(&cfg);
     assert_eq!(
@@ -1059,8 +1077,8 @@ fn a_paused_session_after_a_refused_step_waits_for_the_person() {
     let open = session.episode().expect("a paused episode stays open");
     assert!(open.paused);
     assert_eq!(panel_of(&cfg, &open).parks.len(), 0, "no card");
-    // Pause was the person's word: nothing is sent for them.
-    assert!(!session.take_resume_owed());
+    // Pause was the person's word: only their own Continue resumes it.
+    assert!(session.resume_due.load(Ordering::SeqCst));
     assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     // Their own Continue finishes the goal; the Delete stays refused.
     let second = session.prompt(

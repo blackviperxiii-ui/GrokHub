@@ -763,19 +763,14 @@ pub struct Session {
     /// The latest screenshot, for the episode panel's thumbnail.
     frames: crate::episode::FrameSlot,
     /// Pause for the running episode turn: the kernel spends it and returns
-    /// before its next step, with the episode, its goal and its cards kept.
+    /// before its next step, with the episode and its goal kept.
     pause: Arc<AtomicBool>,
     /// The running turn was paused, so it ends as `cancelled` for the page
     /// (nothing queued behind it sends).
     paused_turn: Arc<AtomicBool>,
-    /// An Allow with no reply running, or a Pause: the next message, when it
-    /// is [`RESUME_TEXT`], goes on with the goal step kept.
+    /// A Pause: the next message, when it is [`RESUME_TEXT`], goes on with
+    /// the goal step kept.
     resume_due: AtomicBool,
-    /// An Allow landed while a reply ran, after its loop's last look: when
-    /// the reply ended the window was owed the resume ([`Self::take_resume_owed`]).
-    resume_owed: AtomicBool,
-    /// Halt was pressed on this chat since the app started.
-    halt_seen: AtomicBool,
     /// Settings → Let Grok control the desktop, live: off refuses every
     /// later desktop call of a turn that started with it on.
     desk_on: Arc<AtomicBool>,
@@ -856,8 +851,6 @@ impl Session {
             pause,
             paused_turn,
             resume_due: AtomicBool::new(false),
-            resume_owed: AtomicBool::new(false),
-            halt_seen: AtomicBool::new(false),
             desk_on,
             desk_turn: AtomicBool::new(false),
         }
@@ -917,39 +910,9 @@ impl Session {
         }
     }
 
-    /// OK or Deny on a card the open episode posted. True when the window
-    /// should send [`RESUME_TEXT`] now: an Allow with no reply running, which
-    /// no loop would pick up until the next message. An Allow while a reply
-    /// runs answers false: its loop takes it, or the end of the reply owes
-    /// the resume ([`Self::take_resume_owed`]). After Halt an Allow is
-    /// refused; a Deny still answers.
-    pub fn answer_episode(&self, park_id: &str, approve: bool) -> Result<bool, String> {
-        // Held over the answer and the look at `busy`, as the end of
-        // `prompt` holds it: exactly one of the two says the resume is due.
-        let slot = self.episode.lock().unwrap_or_else(|e| e.into_inner());
-        let open = slot
-            .as_ref()
-            .ok_or_else(|| "No desktop session is open on this chat.".to_string())?;
-        if approve && self.halt_seen.load(Ordering::SeqCst) {
-            return Err((*grokhub_core::desktop_mcp::HALT_MSG).to_string());
-        }
-        crate::episode::answer(&self.config_dir, &open.id, park_id, approve)?;
-        let due = approve && !self.busy.load(Ordering::SeqCst);
-        if due {
-            self.resume_due.store(true, Ordering::SeqCst);
-        }
-        Ok(due)
-    }
-
-    /// True once after a reply ended with an Allow nobody acted on (it landed
-    /// after the loop's last look): the window sends [`RESUME_TEXT`] now.
-    pub fn take_resume_owed(&self) -> bool {
-        self.resume_owed.swap(false, Ordering::SeqCst)
-    }
-
     /// Settings turned desktop control off: a running turn's later desktop
     /// calls are refused, the session ends (a running one stops, an idle one
-    /// is closed and its cards denied) and the chat is disarmed, so nothing
+    /// is closed) and the chat is disarmed, so nothing
     /// comes back when the switch does. True when a session was open.
     pub fn desktop_off(&self) -> bool {
         self.desk_on.store(false, Ordering::SeqCst);
@@ -991,7 +954,7 @@ impl Session {
     }
 
     /// Pause: the running step loop stops after the step it is on, the
-    /// episode stays open with its goal and its cards, and the next message
+    /// episode stays open with its goal, and the next message
     /// goes on with it. Nothing is cancelled or denied. False when no
     /// episode runs.
     pub fn pause_episode(&self) -> bool {
@@ -1009,8 +972,8 @@ impl Session {
         true
     }
 
-    /// Stop: ends the episode. A running loop ends it itself (every open
-    /// card is denied); with none running the end is written here.
+    /// Stop: ends the episode. A running loop ends it itself; with none
+    /// running the end is written here.
     pub fn stop_episode(&self) -> bool {
         if self.episode().is_none() {
             return false;
@@ -1092,7 +1055,6 @@ impl Session {
             .then(|| self.open_episode(resume));
         let in_episode = seed.is_some();
         let (done, wait) = channel();
-        self.resume_owed.store(false, Ordering::SeqCst);
         self.halted.store(false, Ordering::SeqCst);
         self.pause.store(false, Ordering::SeqCst);
         self.paused_turn.store(false, Ordering::SeqCst);
@@ -1116,10 +1078,8 @@ impl Session {
                 wait.recv()
                     .map_err(|_| "The chat worker stopped.".to_string())?
             });
-        // "No reply runs" and the look for an Allow no loop took are one
-        // step under the episode lock, as an answer is (`answer_episode`):
-        // an Allow lands wholly before (seen here) or wholly after (its own
-        // return says the resume is due).
+        // "No reply runs" and the episode's end are one step under the
+        // episode lock.
         let mut slot = self.episode.lock().unwrap_or_else(|e| e.into_inner());
         let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::SeqCst);
         let still_running = prev_in_flight > 1;
@@ -1129,14 +1089,6 @@ impl Session {
         }
         if let Ok(stop) = &ran {
             self.settle_episode(&mut slot, stop, in_episode);
-        }
-        // A paused session waits for the person; anything else goes on.
-        let owed = slot.as_ref().is_some_and(|open| {
-            !open.paused && crate::episode::allowed(&self.config_dir, &open.id)
-        });
-        if owed {
-            self.resume_due.store(true, Ordering::SeqCst);
-            self.resume_owed.store(true, Ordering::SeqCst);
         }
         drop(slot);
         ran
@@ -1180,12 +1132,10 @@ impl Session {
 
     /// Halt for this chat: the running prompt ends as `halted` and a waiting
     /// tool does not run. With no prompt running, an open desktop session
-    /// ends here (its loop is not there to end it): its cards are taken back,
-    /// an allowed one too, so nothing queued runs with a later message. True
-    /// when a prompt was running.
+    /// ends here (its loop is not there to end it). True when a prompt was
+    /// running.
     pub fn halt(&self) -> bool {
         self.halted.store(true, Ordering::SeqCst);
-        self.halt_seen.store(true, Ordering::SeqCst);
         self.cancel.cancel();
         let busy = self.busy.load(Ordering::SeqCst);
         if !busy {

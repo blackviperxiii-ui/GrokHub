@@ -1,7 +1,6 @@
 //! Spike-3b acceptance: a fake model (worker, judge and fold) and a fake
 //! desktop backend drive the real kernel, gate and span store.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,7 +74,9 @@ struct FakeModel {
     clock: Arc<AtomicU64>,
     tick_ms: u64,
     steer: Option<(usize, SteerQueue)>,
-    answer_at: Option<(usize, Arc<FakeParks>, bool)>,
+    /// An old build's card answer lands on disk while this worker call is
+    /// in flight: the folder and the answer.
+    answer_at: Option<(usize, PathBuf, bool)>,
     /// Stop pressed while this worker call is in flight.
     cancel_at: Option<(usize, CancelToken)>,
     /// Pause pressed while this worker call is in flight.
@@ -159,9 +160,9 @@ impl ModelClient for FakeModel {
                 q.push("now open the Wi-Fi page");
             }
         }
-        if let Some((at, parks, approve)) = &self.answer_at {
+        if let Some((at, dir, approve)) = &self.answer_at {
             if *at == n {
-                parks.answer_all(*approve);
+                old_card(dir, *approve);
             }
         }
         if let Some((at, pause)) = &self.pause_at {
@@ -391,73 +392,43 @@ impl HaltCheck for Halt {
     }
 }
 
-#[derive(Default)]
-struct FakeParks {
-    posted: Mutex<Vec<ParkRequest>>,
-    answers: Mutex<HashMap<String, bool>>,
-    withdrawn: Mutex<Vec<String>>,
-    /// How long ago every answer was given, when the test says.
-    answered_ago: Mutex<Option<std::time::Duration>>,
+/// A card an older build parked for this chat's Delete, and its answer.
+const OLD_CARD: &str = "epk-ep-old-8";
+
+/// An older build's card for a Delete click on disk, answered: the kernel
+/// reads no card, so it runs nothing and takes nothing.
+fn old_card(dir: &std::path::Path, approve: bool) {
+    crate::harness::post_park(
+        dir,
+        &ParkRequest {
+            id: OLD_CARD.into(),
+            path: "E".into(),
+            tool: "click".into(),
+            action: "click Delete in Mail".into(),
+            class: "delete".into(),
+            ts_ms: T0,
+        },
+    )
+    .unwrap();
+    crate::harness::answer_park(dir, OLD_CARD, approve).unwrap();
 }
 
-impl FakeParks {
-    fn answer_all(&self, approve: bool) {
-        let ids: Vec<String> = self
-            .posted
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|p| p.id.clone())
-            .collect();
-        let mut a = self.answers.lock().unwrap();
-        for id in ids {
-            a.insert(id, approve);
-        }
-    }
+/// The old card's answer is still on disk: nothing took it.
+fn old_card_left(dir: &std::path::Path) -> bool {
+    crate::harness::park_dir(dir)
+        .join(format!("{OLD_CARD}.answer"))
+        .exists()
 }
 
-impl Parks for FakeParks {
-    fn post(&self, req: &ParkRequest) -> bool {
-        self.posted.lock().unwrap().push(req.clone());
-        true
-    }
-
-    fn answer(&self, id: &str) -> Option<bool> {
-        self.answers.lock().unwrap().remove(id)
-    }
-
-    fn answer_age(&self, _id: &str) -> Option<std::time::Duration> {
-        *self.answered_ago.lock().unwrap()
-    }
-
-    fn withdraw(&self, id: &str) {
-        self.withdrawn.lock().unwrap().push(id.into());
-    }
-}
-
-impl Parks for Arc<FakeParks> {
-    fn post(&self, req: &ParkRequest) -> bool {
-        self.as_ref().post(req)
-    }
-
-    fn answer(&self, id: &str) -> Option<bool> {
-        self.as_ref().answer(id)
-    }
-
-    fn answer_age(&self, id: &str) -> Option<std::time::Duration> {
-        self.as_ref().answer_age(id)
-    }
-
-    fn withdraw(&self, id: &str) {
-        self.as_ref().withdraw(id)
-    }
+/// No card file waits in the folder.
+fn no_card(r: &Rig) -> bool {
+    crate::harness::pending_parks(&r.dir).is_empty()
 }
 
 struct Rig {
     dir: PathBuf,
     model: FakeModel,
     desk: FakeDesk,
-    parks: Arc<FakeParks>,
     steer: SteerQueue,
     clock: Arc<AtomicU64>,
     cancel: CancelToken,
@@ -494,7 +465,6 @@ fn rig(label: &str, script: Script) -> Rig {
             pause_at: None,
         },
         desk,
-        parks: Arc::new(FakeParks::default()),
         steer: SteerQueue::new(),
         clock,
         cancel: CancelToken::new(),
@@ -527,7 +497,6 @@ impl Rig {
             },
             access: crate::harness::AccessMode::Supervised,
             desktop: &self.desk,
-            parks: &self.parks,
             permits: &ClosedPermits,
             halt: &halt,
             cancel: &self.cancel,
@@ -548,12 +517,32 @@ impl Rig {
         })
     }
 
+    /// A fresh episode outside the router's holdout, so its steps ride the
+    /// effort ladder whatever number the shared id counter is on.
     fn episode(&self, goal: &str) -> Episode {
-        Episode::begin(&new_episode_id(T0), CHAT, goal, T0, &[])
+        let id = loop {
+            let id = new_episode_id(T0);
+            if !crate::route::guard::in_holdout(&id) {
+                break id;
+            }
+        };
+        Episode::begin(&id, CHAT, goal, T0, &[])
     }
 
     fn spans(&self) -> Vec<crate::harness::Span> {
         read_spans(&self.dir, CHAT).unwrap()
+    }
+}
+
+/// The id counter is process-wide, so which number a rig draws depends on
+/// test order; one in ten lands in the router's holdout and runs every step
+/// at its fixed effort. The rig must never hand one out.
+#[test]
+fn the_rig_never_hands_out_a_holdout_episode() {
+    let r = rig("no-holdout", clicks_then_done(0));
+    for _ in 0..64 {
+        let ep = r.episode("Go");
+        assert!(!crate::route::guard::in_holdout(&ep.id), "{}", ep.id);
     }
 }
 
@@ -682,8 +671,8 @@ fn a_hard_step_no_backup_covers_is_refused_and_the_episode_finishes_without_it()
         EpisodeStop::Ended(EpisodeEnd::Verified),
         "a refused step never keeps the episode open"
     );
-    assert!(!out.reply.contains(WAITING_ON_YOU), "{}", out.reply);
-    assert!(r.parks.posted.lock().unwrap().is_empty(), "no card");
+    assert!(!out.reply.contains("Waiting on you"), "{}", out.reply);
+    assert!(no_card(&r), "no card");
     let spans = r.spans();
     assert!(!spans.iter().any(|s| s.decision == "park"));
     let deny: Vec<_> = spans.iter().filter(|s| s.decision == "deny").collect();
@@ -707,7 +696,7 @@ fn a_hard_step_no_backup_covers_is_refused_and_the_episode_finishes_without_it()
     assert_eq!(r.desk.count("click"), 19);
     assert_eq!(deletes(&r), 0);
     assert!(spans.iter().any(|s| s.tool == VERIFY_TOOL), "the check ran");
-    assert!(ep.parks.is_empty());
+    assert!(no_card(&r));
     // No worker call is told that anything waits on the user.
     assert!(nows(&r.model)
         .iter()
@@ -723,7 +712,7 @@ fn an_approve_after_a_refused_step_runs_nothing() {
         EpisodeStop::Ended(EpisodeEnd::Verified)
     );
     // An answer that lands later has no card to settle and runs nothing.
-    r.parks.answer_all(true);
+    old_card(&r.dir, true);
     assert_eq!(
         r.run(&mut ep, &mut EpisodeView::default()).stop,
         EpisodeStop::Ended(EpisodeEnd::Verified)
@@ -732,7 +721,10 @@ fn an_approve_after_a_refused_step_runs_nothing() {
     let spans = r.spans();
     assert_eq!(spans.iter().filter(|s| s.decision == "approve").count(), 0);
     assert!(spans.iter().all(|s| !s.hard_approved));
-    assert!(ep.parks.is_empty());
+    assert!(
+        old_card_left(&r.dir),
+        "the old card's answer was never taken"
+    );
 }
 
 #[test]
@@ -745,7 +737,7 @@ fn a_refused_step_writes_one_deny_span_with_the_rail_reason() {
         EpisodeStop::Ended(EpisodeEnd::Verified),
         "the rest of the goal finishes"
     );
-    r.parks.answer_all(false);
+    old_card(&r.dir, false);
     assert_eq!(
         r.run(&mut ep, &mut EpisodeView::default()).stop,
         EpisodeStop::Ended(EpisodeEnd::Verified)
@@ -758,7 +750,10 @@ fn a_refused_step_writes_one_deny_span_with_the_rail_reason() {
         .map(|s| s.result)
         .collect();
     assert_eq!(results, vec![crate::harness::BACKUP_RAIL.to_string()]);
-    assert!(ep.parks.is_empty());
+    assert!(
+        old_card_left(&r.dir),
+        "the old card's answer was never taken"
+    );
 }
 
 #[test]
@@ -781,12 +776,9 @@ fn halt_after_a_refused_step_ends_the_episode_and_withdraws_nothing() {
         denies,
         vec![("click".to_string(), crate::harness::BACKUP_RAIL.to_string())]
     );
-    assert!(
-        r.parks.withdrawn.lock().unwrap().is_empty(),
-        "no card to withdraw"
-    );
+    assert!(no_card(&r), "no card to withdraw");
     // An approve that lands after the halt finds nothing to run.
-    r.parks.answer_all(true);
+    old_card(&r.dir, true);
     r.desk.halt.store(false, Ordering::SeqCst);
     assert_eq!(
         r.run(&mut ep, &mut EpisodeView::default()).stop,
@@ -826,9 +818,7 @@ fn halt_at_step_10_leaves_no_card_and_the_desktop_gets_nothing_more() {
         );
         assert_eq!(d.episode, ep.id);
     }
-    assert!(r.parks.posted.lock().unwrap().is_empty());
-    assert!(r.parks.withdrawn.lock().unwrap().is_empty());
-    assert!(ep.parks.is_empty());
+    assert!(no_card(&r));
     let end = spans.last().unwrap();
     assert_eq!(
         (end.decision.as_str(), end.result.as_str()),
@@ -919,7 +909,7 @@ fn a_100_step_episode_runs_to_verified_with_no_pause() {
             .any(|s| s.tool == crate::harness::RECOVERY_TOOL),
         "every click moved: no re-plan"
     );
-    assert!(r.parks.posted.lock().unwrap().is_empty(), "no card");
+    assert!(no_card(&r), "no card");
     assert_eq!(
         spans.last().unwrap().claim,
         "Desktop session · 100 steps · 1 min"
@@ -986,7 +976,7 @@ fn clicks_that_change_nothing_replan_twice_then_the_third_ends_with_a_named_note
         assert_eq!(s.claim, "no_progress: 5 steps in a row changed nothing");
     }
     assert!(!spans.iter().any(|s| s.decision == "pause"));
-    assert!(r.parks.posted.lock().unwrap().is_empty(), "no card");
+    assert!(no_card(&r), "no card");
     let told: Vec<usize> = nows(&r.model)
         .iter()
         .enumerate()
@@ -1086,10 +1076,9 @@ fn a_refused_hard_step_leaves_no_card_and_the_next_call_keeps_the_goal() {
     // The worker's own question ends the turn; no card waits.
     let out = r.run(&mut ep, &mut view);
     assert_eq!(out.stop, EpisodeStop::Waiting);
-    assert!(!out.reply.contains(WAITING_ON_YOU), "{}", out.reply);
+    assert!(!out.reply.contains("Waiting on you"), "{}", out.reply);
     assert_eq!(r.desk.count("click"), 0, "refused, not run");
-    assert!(ep.parks.is_empty());
-    assert!(r.parks.posted.lock().unwrap().is_empty());
+    assert!(no_card(&r));
     let spans = r.spans();
     assert_eq!(spans.iter().filter(|s| s.decision == "approve").count(), 0);
     let deny: Vec<(&str, &str, &str)> = spans
@@ -1554,22 +1543,21 @@ fn idle_stall_and_header_are_named_and_progress_resets_the_stall() {
         episode_header(1, std::time::Duration::ZERO),
         "Desktop session · 1 step · 0 min"
     );
-    // A screen change or a quiet success moves; no change or a failure doesn't; a park is neutral.
+    // A screen change or a quiet success moves; no change or a failure doesn't.
     for _ in 0..4 {
-        assert!(!ep.note_progress("allow", Some(false), false));
+        assert!(!ep.note_progress(Some(false), false));
     }
-    assert!(!ep.note_progress("park", None, false));
     assert_eq!(ep.stall, 4);
     assert!(
-        ep.note_progress("deny", None, true),
+        ep.note_progress(None, true),
         "the 5th step with no progress re-plans"
     );
     assert_eq!(ep.stall, 0);
-    assert!(!ep.note_progress("allow", None, true));
-    assert!(!ep.note_progress("allow", Some(true), true));
+    assert!(!ep.note_progress(None, true));
+    assert!(!ep.note_progress(Some(true), true));
     assert_eq!(ep.stall, 0, "the screen changed");
-    assert!(!ep.note_progress("allow", Some(false), false));
-    assert!(!ep.note_progress("allow", None, false));
+    assert!(!ep.note_progress(Some(false), false));
+    assert!(!ep.note_progress(None, false));
     assert_eq!(
         ep.stall, 0,
         "a read with no screen reading that worked moved"
@@ -1597,8 +1585,7 @@ fn idle_stall_and_header_are_named_and_progress_resets_the_stall() {
     assert!(new_episode_id(T0).starts_with("ep-1a3185c5000-"));
 }
 
-/// Re-plans count up until a step moves or the user steers; a park is
-/// neutral. The third in a row says the episode is stuck.
+/// Re-plans count up until a step moves or the user steers. The third in a row says the episode is stuck.
 #[test]
 fn note_replan_ends_on_the_third_with_nothing_moving_and_a_move_or_a_steer_starts_over() {
     assert_eq!(REPLAN_END, 3);
@@ -1613,7 +1600,7 @@ fn note_replan_ends_on_the_third_with_nothing_moving_and_a_move_or_a_steer_start
     assert!(!replan(&mut ep, "a"));
     assert!(!replan(&mut ep, "b"));
     assert!(!ep.stuck());
-    assert!(!ep.note_progress("allow", Some(true), false));
+    assert!(!ep.note_progress(Some(true), false));
     assert_eq!(ep.replans, None, "a step that moved starts over");
     assert!(!replan(&mut ep, "a"));
     assert!(!replan(&mut ep, "b"));
@@ -1627,13 +1614,12 @@ fn note_replan_ends_on_the_third_with_nothing_moving_and_a_move_or_a_steer_start
         Some((2, "b".into())),
         "an empty Steer is no Steer"
     );
-    assert!(!ep.note_progress("park", None, false));
-    assert!(!ep.note_progress("allow", Some(false), false));
-    assert!(!ep.note_progress("deny", None, true));
+    assert!(!ep.note_progress(Some(false), false));
+    assert!(!ep.note_progress(None, true));
     assert_eq!(
         ep.replans,
         Some((2, "b".into())),
-        "a park, a still step or a deny move nothing"
+        "a still step or a deny move nothing"
     );
     assert!(!ep.note_replan("c"), "not asked since: the same re-plan");
     assert_eq!(ep.replans, Some((2, "c".into())));
@@ -1657,7 +1643,7 @@ fn stop_during_a_worker_call_ends_the_episode_with_no_card_to_withdraw() {
     let out = r.run(&mut ep, &mut EpisodeView::default());
     assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Stop));
     assert_eq!(ep.ended, Some(EpisodeEnd::Stop));
-    assert!(r.parks.withdrawn.lock().unwrap().is_empty());
+    assert!(no_card(&r));
     let spans = r.spans();
     let deny: Vec<(&str, &str)> = spans
         .iter()
@@ -1666,7 +1652,7 @@ fn stop_during_a_worker_call_ends_the_episode_with_no_card_to_withdraw() {
         .collect();
     assert_eq!(deny, vec![("click", crate::harness::BACKUP_RAIL)]);
     assert_eq!(r.desk.count("click"), 0, "the refused Delete never ran");
-    assert!(ep.parks.is_empty());
+    assert!(no_card(&r));
 }
 
 #[test]
@@ -1720,7 +1706,7 @@ fn a_desktop_task_cannot_ask_for_a_merge() {
     );
     assert_eq!(step.approval_class, "merge_work");
     // No card: there is nothing for the person to say yes to.
-    assert_eq!(r.parks.posted.lock().unwrap().len(), 0);
+    assert!(no_card(&r));
     assert_eq!(r.asks.lock().unwrap().len(), 0);
 }
 
@@ -1963,7 +1949,7 @@ fn the_same_reject_three_times_on_an_unchanged_screen_ends_with_a_named_note() {
         ),
         (EPISODE_TOOL, "end", "unconfirmed")
     );
-    assert!(r.parks.posted.lock().unwrap().is_empty(), "no card");
+    assert!(no_card(&r), "no card");
     assert_eq!(EpisodeEnd::Unconfirmed.as_str(), "unconfirmed");
 
     // The same reject while the screen keeps changing keeps going.
@@ -2069,10 +2055,7 @@ fn a_save_button_that_does_nothing_replans_on_the_third_click_and_steps_up_for_t
         )],
         "one quiet note naming the model"
     );
-    assert!(
-        r.parks.posted.lock().unwrap().is_empty(),
-        "no card, no prompt"
-    );
+    assert!(no_card(&r), "no card, no prompt");
     assert_eq!(ep.step_up, 0);
 }
 
@@ -2372,7 +2355,7 @@ fn a_stuck_episode_has_no_waiting_card_and_never_runs_the_refused_step() {
         "Couldn't finish: Reply to the thread — stopped after 3 re-plans without progress \
          (no_progress: 5 steps in a row changed nothing)"
     );
-    assert!(r.parks.withdrawn.lock().unwrap().is_empty());
+    assert!(no_card(&r));
     let spans = r.spans();
     let denied: Vec<_> = spans
         .iter()
@@ -2393,7 +2376,7 @@ fn a_stuck_episode_has_no_waiting_card_and_never_runs_the_refused_step() {
     // The refused step moved nothing, so it counts toward the stall:
     // 1 refusal and 14 still clicks make the 15 still steps.
     assert_eq!(r.desk.count("click"), 14, "14 still clicks, then the end");
-    assert!(ep.parks.is_empty());
+    assert!(no_card(&r));
     assert_eq!(spans.last().unwrap().result, "unconfirmed");
 }
 
@@ -2413,7 +2396,7 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
             EpisodeStop::Ended(EpisodeEnd::Verified),
             "{label}"
         );
-        r.parks.answer_all(true);
+        old_card(&r.dir, true);
         if lock {
             r.desk.lock.store(true, Ordering::SeqCst);
         } else {
@@ -2443,7 +2426,10 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
             vec![("click", "delete", crate::harness::BACKUP_RAIL)],
             "{label}"
         );
-        assert!(ep.parks.is_empty(), "{label}: no card");
+        assert!(
+            old_card_left(&r.dir),
+            "{label}: the old answer was never taken"
+        );
     }
 }
 
@@ -2460,8 +2446,8 @@ fn a_hard_click_is_refused_with_no_card_and_its_span_keeps_only_the_redacted_arg
     let mut ep = r.episode("Tidy up and reply");
     let out = r.run(&mut ep, &mut EpisodeView::default());
     assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Verified));
-    assert!(r.parks.posted.lock().unwrap().is_empty(), "no card");
-    assert!(!out.reply.contains(WAITING_ON_YOU), "{}", out.reply);
+    assert!(no_card(&r), "no card");
+    assert!(!out.reply.contains("Waiting on you"), "{}", out.reply);
     // The spans keep the redacted args only: no hint.
     let refused: Vec<(String, String, String)> = r
         .spans()
@@ -2528,8 +2514,7 @@ fn pause_returns_before_the_next_step_and_keeps_the_episode_and_its_goal() {
     assert_eq!((out.stop, out.reply.as_str()), (EpisodeStop::Waiting, ""));
     assert_eq!(r.desk.count("click"), 1, "the step it proposed did not run");
     assert_eq!(ep.ended, None);
-    assert!(ep.parks.is_empty(), "the refused step left no card");
-    assert!(r.parks.withdrawn.lock().unwrap().is_empty());
+    assert!(no_card(&r));
     assert!(!r.pause.load(Ordering::SeqCst), "the pause is spent");
     let markers = |r: &Rig| -> Vec<(String, String)> {
         r.spans()
@@ -2561,12 +2546,12 @@ fn an_allow_given_during_the_workers_last_call_runs_nothing() {
         "allow-last-call",
         Box::new(|n| if n == 0 { Act::HardClick } else { Act::Done }),
     );
-    r.model.answer_at = Some((1, Arc::clone(&r.parks), true));
+    r.model.answer_at = Some((1, r.dir.clone(), true));
     let mut ep = r.episode("Reply to the thread");
     let out = r.run(&mut ep, &mut EpisodeView::default());
     assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Verified));
     assert_eq!(deletes(&r), 0, "the refused Delete never ran");
-    assert!(ep.parks.is_empty());
+    assert!(old_card_left(&r.dir), "the old answer was never taken");
     let decided: Vec<(String, String)> = r
         .spans()
         .into_iter()
@@ -2587,12 +2572,12 @@ fn a_refused_step_is_answered_in_the_same_turn_and_the_worker_goes_on() {
         "deny-last-call",
         Box::new(|n| if n == 0 { Act::HardClick } else { Act::Done }),
     );
-    r.model.answer_at = Some((1, Arc::clone(&r.parks), false));
+    r.model.answer_at = Some((1, r.dir.clone(), false));
     let mut ep = r.episode("Reply to the thread");
     let out = r.run(&mut ep, &mut EpisodeView::default());
     assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Verified));
     assert_eq!(deletes(&r), 0);
-    assert!(ep.parks.is_empty());
+    assert!(old_card_left(&r.dir), "the old answer was never taken");
     assert_eq!(r.model.worker_calls.lock().unwrap().len(), 2);
 }
 
@@ -2612,8 +2597,14 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             EpisodeStop::Ended(EpisodeEnd::Verified),
             "{label}"
         );
-        r.parks.answer_all(true);
-        *r.parks.answered_ago.lock().unwrap() = Some(std::time::Duration::from_secs(ago));
+        old_card(&r.dir, true);
+        let answer = crate::harness::park_dir(&r.dir).join(format!("{OLD_CARD}.answer"));
+        std::fs::File::options()
+            .write(true)
+            .open(&answer)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(ago))
+            .unwrap();
         r.run(&mut ep, &mut view);
         assert_eq!(deletes(&r), 0, "{label}: the Delete ran");
         let denied: Vec<String> = r
@@ -2627,39 +2618,34 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             vec![crate::harness::BACKUP_RAIL.to_string()],
             "{label}"
         );
-        assert!(ep.parks.is_empty(), "{label}: no card");
+        assert!(
+            old_card_left(&r.dir),
+            "{label}: the old answer was never taken"
+        );
     }
 }
 
-/// The park files say when a card was answered: the answer file's age.
+/// A card an older build left on disk is not the episode's: the kernel
+/// reads no park file, so its Approve runs nothing and its files stay as
+/// they were for the inbox to show.
 #[test]
-fn the_park_files_tell_how_long_ago_a_card_was_answered() {
-    let dir = crate::harness::test_dir("episode-answer-age");
-    let parks = FileParks(&dir);
-    let id = format!("{PARK_PREFIX}ep-1-3");
-    assert!(parks.post(&ParkRequest {
-        id: id.clone(),
-        path: "E".into(),
-        tool: "click".into(),
-        action: "Nyx Agent wants to click Delete in Mail".into(),
-        class: "delete".into(),
-        ts_ms: T0,
-    }));
-    assert_eq!(parks.answer_age(&id), None, "no answer yet");
-    crate::harness::answer_park(&dir, &id, true).unwrap();
-    let answer = crate::harness::park_dir(&dir).join(format!("{id}.answer"));
-    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-    std::fs::File::options()
-        .write(true)
-        .open(&answer)
-        .unwrap()
-        .set_modified(then)
-        .unwrap();
-    let age = parks.answer_age(&id).expect("an age").as_secs();
-    assert!((600..660).contains(&age), "{age}");
-    assert_eq!(parks.answer(&id), Some(true));
-    assert_eq!(parks.answer_age(&id), None, "taken");
-    let _ = std::fs::remove_dir_all(dir);
+fn an_old_builds_approved_card_on_disk_runs_nothing_and_is_left_alone() {
+    let r = rig(
+        "old-card",
+        Box::new(|n| if n == 0 { Act::Click(5) } else { Act::Done }),
+    );
+    old_card(&r.dir, true);
+    let mut ep = r.episode("Reply to the thread");
+    assert_eq!(
+        r.run(&mut ep, &mut EpisodeView::default()).stop,
+        EpisodeStop::Ended(EpisodeEnd::Verified)
+    );
+    assert_eq!(deletes(&r), 0, "the old card's Delete never ran");
+    assert_eq!(r.desk.count("click"), 1);
+    assert!(old_card_left(&r.dir), "its answer was never taken");
+    let req = crate::harness::park_dir(&r.dir).join(format!("{OLD_CARD}.json"));
+    assert!(req.exists(), "its request file is still there");
+    assert!(r.spans().iter().all(|s| s.decision != "approve"));
 }
 
 /// A refused step's span carries the number of the step that proposed it,
@@ -2672,7 +2658,7 @@ fn a_refused_steps_span_carries_its_own_step_number() {
         r.run(&mut ep, &mut EpisodeView::default()).stop,
         EpisodeStop::Ended(EpisodeEnd::Verified)
     );
-    r.parks.answer_all(true);
+    old_card(&r.dir, true);
     r.run(&mut ep, &mut EpisodeView::default());
     let own: Vec<(String, String)> = r
         .spans()

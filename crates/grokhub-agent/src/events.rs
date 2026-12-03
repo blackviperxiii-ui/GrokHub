@@ -688,19 +688,10 @@ impl NativeEngine {
         seed: &EpisodeSeed,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
-        use crate::episode::{
-            Episode, EpisodeEnd, EpisodeStop, EpisodeView, FileParks, KernelIn, Parks,
-        };
+        use crate::episode::{Episode, EpisodeEnd, EpisodeStop, EpisodeView, KernelIn};
         let now = grokhub_core::now_ms();
         let open = matches!(&self.episode, Some((ep, _)) if ep.id == seed.id && ep.ended.is_none());
         if !open {
-            // A replaced episode's parks can't run any more: take their files
-            // back so a late Approve answers nothing.
-            if let Some((old, _)) = self.episode.take() {
-                for park in &old.parks {
-                    FileParks(&seed.config_dir).withdraw(&park.id);
-                }
-            }
             let ep = Episode::begin(&seed.id, &seed.chat_id, text, now, &seed.held);
             self.episode = Some((ep, EpisodeView::default()));
         }
@@ -713,8 +704,7 @@ impl NativeEngine {
         }
         if open {
             if seed.resume {
-                // "Continue" is not a new goal: keep the goal step. Parks the
-                // user approved run at the top of the next loop.
+                // "Continue" is not a new goal: keep the goal step.
                 ep.last_ms = now;
             } else {
                 ep.steer(text, &seed.held);
@@ -729,7 +719,6 @@ impl NativeEngine {
         crate::mcp::set_workspace(&self.workspace);
         let _network = crate::tools::install_network(self.imagine.as_ref(), &self.conversation_id);
         let _origin = crate::harness::OriginScope::enter(self.origin);
-        let parks = FileParks(&seed.config_dir);
         let clock = grokhub_core::now_ms;
         let k = KernelIn {
             client: self.client.as_ref(),
@@ -742,7 +731,6 @@ impl NativeEngine {
             gate: self.gate,
             access: seed.access,
             desktop,
-            parks: &parks,
             permits: self.permits.as_ref(),
             halt: self.halt.as_ref(),
             cancel: &self.cancel,

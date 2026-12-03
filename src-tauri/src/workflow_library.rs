@@ -1,7 +1,8 @@
 //! Settings → Playbooks → Workflows: build your own workflow, edit a copy of
 //! a shipped one, and share one as a single TOML file. An import shows every
 //! command a gate would run and saves only on your yes; a hard-class command
-//! not marked risky is refused, and a risky one still asks you every run.
+//! not marked risky is refused, and a risky one runs behind its rail or not at
+//! all.
 
 use std::path::{Path, PathBuf};
 

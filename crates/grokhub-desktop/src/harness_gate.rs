@@ -3,8 +3,9 @@
 //! Same code on Linux and Windows (D3): `run_stdio` calls [`precheck`] before
 //! the server dispatches, so X11, Wayland, and the Windows SendInput tools are
 //! all gated by `harness::desk_decide`. The server keeps its own switch, halt,
-//! and lock checks. Hard floor ⇒ refuse. Hard class ⇒ park a cabin card and
-//! wait (TTL / halt ⇒ Deny). Runs under Always too.
+//! and lock checks. Hard floor ⇒ refuse. Hard class ⇒ its rail runs it, a
+//! verified backup is taken first, or it is refused; nothing waits for a
+//! person. Runs under Always too.
 
 use std::path::Path;
 use std::time::Duration;
@@ -23,8 +24,8 @@ const SHOT_WAIT: Duration = Duration::from_millis(150);
 const PROBE_STEP: Duration = Duration::from_millis(150);
 
 /// One stdin line through path A: the focused window for a Delete key, the
-/// pre-check (`harness::decide`), a park when hard, the server, the
-/// before/after check, and the span. Returns what `run_stdio` prints.
+/// pre-check (`harness::decide`), a backup or a refusal when hard, the
+/// server, the before/after check, and the span. Returns what `run_stdio` prints.
 pub(crate) fn handle_desk_line<B: DesktopBackend>(
     server: &mut DesktopServer<B>,
     line: &str,
@@ -34,8 +35,8 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
 ) -> RpcOutcome {
     let mut call = parse_call(line);
     let live = gate.enabled && !gate.halted;
-    // The game guard answers first: a held call reads no window, parks no
-    // card and reaches no backend.
+    // The game guard answers first: a held call reads no window and reaches
+    // no backend.
     if let Some(c) = call.as_ref().filter(|_| live)
         && let Some(msg) = server.guard_refusal(&c.tool)
     {
@@ -59,7 +60,7 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
             add_hints(server, &c.tool, &mut c.args);
         }
         if live && c.tool == "delete_files" && no_bin(&c.args) {
-            // The card must say the files go for good where there's no Recycle Bin.
+            // The span must say the files go for good where there's no Recycle Bin.
             c.args[hx::NO_BIN_HINT] = Value::Bool(true);
         }
         let access = access_now(dir, gate.enabled);
@@ -100,11 +101,6 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
                     parked = Some((class, false));
                 }
                 Some(reason)
-            }
-            Precheck::Park { class, reason } => {
-                let approved = park_and_wait(dir, c, &class, halted);
-                parked = hx::HardClass::parse(&class).map(|h| (h, approved));
-                (!approved).then(|| format!("Denied: {reason}. user did not approve it."))
             }
         };
         if let Some(reason) = refused {
@@ -299,10 +295,6 @@ pub(crate) enum Precheck {
         reason: String,
     },
     Refuse(String),
-    Park {
-        class: String,
-        reason: String,
-    },
 }
 
 /// Switch off or halted: the server refuses on its own (existing behavior).
@@ -316,11 +308,10 @@ pub(crate) fn precheck(call: &DeskCallLine, gate: CallGate) -> Precheck {
     }) {
         GateOutcome::Allow => Precheck::Pass,
         GateOutcome::AutoBackup { class, reason, .. } => Precheck::AutoBackup { class, reason },
-        GateOutcome::Refuse { reason } => Precheck::Refuse(reason),
-        GateOutcome::Park { reason, hard, .. } => Precheck::Park {
-            class: hard.map(|c| c.as_str()).unwrap_or("irreversible_os").into(),
-            reason,
-        },
+        // A desktop step never parks: its rail runs it or refuses it.
+        GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
+            Precheck::Refuse(reason)
+        }
     }
 }
 
@@ -359,23 +350,6 @@ pub(crate) fn reply_result(reply: &str) -> (bool, String) {
 
 pub(crate) fn access_now(config_dir: &Path, enabled: bool) -> AccessMode {
     hx::desk_access(config_dir, enabled)
-}
-
-/// Post a park for the cabin and wait. True only on user's Approve.
-pub(crate) fn park_and_wait(
-    config_dir: &Path,
-    call: &DeskCallLine,
-    class: &str,
-    halted: &mut dyn FnMut() -> bool,
-) -> bool {
-    hx::park_desk_call(
-        config_dir,
-        &call.tool,
-        &call.args,
-        class,
-        hx::ComputerUseBackend::GrokBuild,
-        halted,
-    )
 }
 
 /// Span for a call the pre-check or the server answered.
@@ -480,48 +454,39 @@ mod tests {
     }
 
     #[test]
-    fn park_waits_for_the_cabin_and_halt_denies() {
-        let dir = crate::test_root("desk-park");
+    fn a_pin_is_refused_by_its_rail_with_a_span_that_keeps_only_its_length() {
+        let dir = crate::test_root("desk-pin-rail");
         let _ = std::fs::create_dir_all(&dir);
-        let typed = line("type", json!({ "text": "rm -f disposable.txt" }));
-        assert!(!park_and_wait(&dir, &typed, "delete", &mut || true));
-        let spans = hx::read_spans(&dir, hx::CU_TRACE).unwrap();
-        assert_eq!(spans[0].decision, "park");
-        assert_eq!(spans[0].path, "A");
-        assert_eq!(spans[0].args_redacted, r#"{"chars":20}"#);
-        assert!(hx::pending_parks(&dir).is_empty());
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
+        let reason = match precheck(&pin, ON) {
+            Precheck::Refuse(msg) => msg,
+            other => panic!("credential field refused by credentials rail: {other:?}"),
+        };
         assert!(
-            matches!(
-                precheck(&pin, ON),
-                Precheck::Refuse(ref msg) if msg.starts_with("credentials rail: typing into a password field")
-            ),
-            "credential field refused by credentials rail: {:?}",
-            precheck(&pin, ON)
+            reason.starts_with("credentials rail: typing into a password field"),
+            "{reason}"
         );
-        // The cabin sees the park file while the MCP waits; Esc / Deny answers it.
-        let cabin_dir = dir.clone();
-        let waiter = std::thread::spawn(move || {
-            for _ in 0..200 {
-                if let Some(req) = hx::pending_parks(&cabin_dir).pop() {
-                    let _ = hx::answer_park(&cabin_dir, &req.id, false);
-                    return Some(req);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            None
-        });
-        assert!(!park_and_wait(&dir, &pin, "credentials", &mut || false));
-        let req = waiter.join().unwrap().expect("park file posted");
-        assert_eq!(req.action, "type into PIN (4 chars hidden)");
-        assert_eq!(req.class, "credentials");
+        write_span(
+            &dir,
+            &pin,
+            false,
+            &reason,
+            access_now(&dir, true),
+            None,
+            Some((hx::HardClass::Credentials, false)),
+        );
+        assert!(hx::pending_parks(&dir).is_empty(), "no card");
         let spans = hx::read_spans(&dir, hx::CU_TRACE).unwrap();
-        let last = spans.last().unwrap();
+        assert_eq!(spans.len(), 1);
         assert_eq!(
-            (last.decision.as_str(), last.approval_class.as_str()),
-            ("park", "credentials")
+            (
+                spans[0].decision.as_str(),
+                spans[0].approval_class.as_str(),
+                spans[0].path.as_str(),
+                spans[0].args_redacted.as_str(),
+            ),
+            ("deny", "credentials", "A", r#"{"chars":4}"#)
         );
-        assert_eq!(last.args_redacted, r#"{"chars":4}"#);
         // Check the text fields, not the raw file: `ts_ms` and other numbers
         // can contain the digits by chance.
         for span in &spans {

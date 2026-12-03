@@ -1556,30 +1556,11 @@ pub(crate) fn is_mcp_call(name: &str, arguments: &str) -> bool {
     matches!(resolve(name, arguments), Some(Resolved::Known { .. }))
 }
 
-/// An MCP call whose server marks the tool `destructiveHint: true`. The
-/// auto-review judge leaves its card to the user.
-pub(crate) fn is_destructive_call(name: &str, arguments: &str) -> bool {
-    matches!(
-        resolve(name, arguments),
-        Some(Resolved::Known {
-            destructive: true,
-            ..
-        })
-    )
-}
-
 pub(crate) fn has_ask_rule(policy: &Policy, name: &str, arguments: &str) -> bool {
     let Some(Resolved::Known { name: target, .. }) = resolve(name, arguments) else {
         return false;
     };
     rule(policy, &target, Action::Ask)
-}
-
-/// Why a destructive MCP tool did not run while nobody was there to approve it.
-fn destructive_unattended(name: &str) -> String {
-    format!(
-        "Tool `{name}` was not executed: its server marks it destructive, and nobody is here to approve it"
-    )
 }
 
 fn decide_mcp(
@@ -1601,24 +1582,23 @@ fn decide_mcp(
     if gate.readonly_session {
         return Decision::Refuse(gate::readonly_refusal(name));
     }
-    // Always (the mode or the card's latch) skips the card, except for a tool
-    // its server marks destructive: that one asks every time.
-    // Attended Auto runs non-destructive MCP tools with no card.
-    let always = !destructive
-        && (gate.mode == PermMode::Always
-            || (gate.mode == PermMode::Auto && gate.attended)
-            || latched_always);
-    let away = || {
-        if destructive {
-            Decision::Refuse(destructive_unattended(name))
-        } else {
-            Decision::Refuse(gate::mcp_policy_deny(name))
-        }
-    };
+    if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
+        return Decision::Refuse(gate::mcp_policy_deny(name));
+    }
+    // A tool its server marks destructive is a hard step on another server
+    // that nothing can back up first: the backup rail refuses it in every
+    // mode, as `harness::decide` does any other. The user's own allow rule
+    // for that tool is the one rail that runs it.
+    if destructive && !policy.is_some_and(|policy| rule(policy, name, Action::Allow)) {
+        return Decision::Refuse(crate::harness::BACKUP_RAIL.into());
+    }
+    // Always (the mode or the card's latch) skips the card. Attended Auto
+    // runs MCP tools with no card.
+    let always = gate.mode == PermMode::Always
+        || (gate.mode == PermMode::Auto && gate.attended)
+        || latched_always;
+    let away = || Decision::Refuse(gate::mcp_policy_deny(name));
     if let Some(policy) = policy {
-        if rule(policy, name, Action::Deny) {
-            return Decision::Refuse(gate::mcp_policy_deny(name));
-        }
         if rule(policy, name, Action::Ask) {
             // Always Allow: an ask rule is not a hard class, so it runs.
             return if gate.attended && always {
@@ -1973,7 +1953,7 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
-        hint("(server hint: destructive; asks you every time)");
+        hint("(server hint: destructive; runs only under your own allow rule for it)");
     }
     description
 }
@@ -3218,7 +3198,7 @@ mod tests {
     }
 
     #[test]
-    fn destructive_hint_asks_under_always_and_refuses_unattended() {
+    fn destructive_hint_is_refused_by_the_backup_rail_in_every_mode() {
         let _tools = super::install_test_listing("box", &rich_listing());
         let ws = Path::new(".");
         let decide = |mode, attended, latched, policy: Option<&Policy>| {
@@ -3232,31 +3212,28 @@ mod tests {
                 policy,
             )
         };
-        let away = Decision::Refuse(
-            "Tool `box__rebuild` was not executed: its server marks it destructive, and nobody is here to approve it"
+        let refused = Decision::Refuse(
+            "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"
                 .into(),
         );
-        assert_eq!(decide(PermMode::Always, true, false, None), Decision::Ask);
-        assert_eq!(decide(PermMode::Ask, true, true, None), Decision::Ask);
-        assert_eq!(decide(PermMode::Always, false, false, None), away);
+        assert_eq!(decide(PermMode::Always, true, false, None), refused);
+        assert_eq!(decide(PermMode::Ask, true, true, None), refused);
+        assert_eq!(decide(PermMode::Always, false, false, None), refused);
         let ask = policy(&[("MCPTool(box__rebuild)", Action::Ask)]);
-        assert_eq!(
-            decide(PermMode::Always, true, false, Some(&ask)),
-            Decision::Ask
-        );
-        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), away);
+        assert_eq!(decide(PermMode::Always, true, false, Some(&ask)), refused);
+        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), refused);
         let deny = policy(&[("MCPTool(box__rebuild)", Action::Deny)]);
         assert_eq!(
             decide(PermMode::Always, true, false, Some(&deny)),
             Decision::Refuse(mcp_policy_deny("box__rebuild"))
         );
-        // The user's own allow rule for the tool is their approval.
+        // The user's own allow rule for the tool is the one rail that runs it.
         let allow = policy(&[("MCPTool(box__rebuild)", Action::Allow)]);
         assert_eq!(
             decide(PermMode::Ask, false, false, Some(&allow)),
             Decision::Run
         );
-        // `use_tool` resolves to the same tool and the same card.
+        // `use_tool` resolves to the same tool and the same refusal.
         assert_eq!(
             decide_with(
                 &gate(PermMode::Always, false, true),
@@ -3267,7 +3244,7 @@ mod tests {
                 ws,
                 None,
             ),
-            Decision::Ask
+            refused
         );
         // `destructiveHint: false` (and read-only) keeps Always as it was.
         assert_eq!(
@@ -3282,7 +3259,7 @@ mod tests {
             ),
             Decision::Run
         );
-        // Auto mode's judge never sees it: the card stays the user's.
+        // Auto mode's judge never sees it: the rail already refused it.
         let judge = Scripted {
             text: "sure, allow it".into(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3302,17 +3279,11 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "s",
-            base: Decision::Ask,
+            base: refused.clone(),
             timeout: std::time::Duration::from_secs(2),
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(reviewed.decision, refused);
         assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(super::is_destructive_call("box__rebuild", "{}"));
-        assert!(super::is_destructive_call(
-            "use_tool",
-            r#"{"name":"box__rebuild"}"#
-        ));
-        assert!(!super::is_destructive_call("box__list", "{}"));
     }
 
     #[test]
@@ -3334,13 +3305,13 @@ mod tests {
                 ("box__list", "List indexes (server hint: read-only)"),
                 (
                     "box__rebuild",
-                    "Rebuild Index: Rebuild the search index (server hint: destructive; asks you every time)"
+                    "Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
                 ),
             ]
         );
         assert_eq!(
             search_output(&json!({"query": "rebuild index"})).text,
-            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; asks you every time)"
+            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
         );
         let listed = super::tool_list();
         let rebuild = listed.iter().find(|t| t.name == "rebuild").unwrap();
