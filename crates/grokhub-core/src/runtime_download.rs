@@ -294,17 +294,164 @@ pub fn partial_bytes(bin: &Path, asset: &PlatformAsset) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
+/// The app's own engine is in `{config}/bin` and its mark doesn't name a
+/// build below [`ENGINE_FLOOR`]; an older one is downloaded again.
 pub fn engine_installed(config_dir: &Path) -> bool {
     server_path(config_dir).is_file()
+        && installed_version(config_dir).is_none_or(|v| engine_ok(&v).is_ok())
+}
+
+fn installed_version(config_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(bin_dir(config_dir).join(ENGINE_MARK)).ok()?;
+    Some(serde_json::from_str::<EngineMark>(&text).ok()?.version)
 }
 
 /// `llama-server` is available from env, `{config}/bin`, or `PATH`.
 pub fn engine_binary_available(config_dir: &Path) -> bool {
+    find_engine(config_dir).is_some()
+}
+
+/// The engine to run: `GROKHUB_LLAMA_SERVER`, the app's own in
+/// `{config}/bin`, then `PATH`. An engine from env or `PATH` is skipped when
+/// its `--version` is below [`ENGINE_FLOOR`] (see [`refused_engine`]).
+pub fn find_engine(config_dir: &Path) -> Option<PathBuf> {
     std::env::var_os("GROKHUB_LLAMA_SERVER")
         .map(PathBuf::from)
-        .is_some_and(|p| p.is_file())
-        || engine_installed(config_dir)
-        || find_on_path(server_binary_name()).is_some()
+        .filter(|p| p.is_file() && outside_engine_ok(p))
+        .or_else(|| engine_installed(config_dir).then(|| server_path(config_dir)))
+        .or_else(|| find_on_path(server_binary_name()).filter(|p| outside_engine_ok(p)))
+}
+
+/// Oldest llama.cpp build the app runs: older builds load model files unsafely.
+pub const ENGINE_FLOOR: u32 = 11_996;
+
+/// `Ok` when `version` (a `bNNNNN` tag or `llama-server --version` output)
+/// names build [`ENGINE_FLOOR`] or newer.
+pub fn engine_ok(version: &str) -> Result<(), String> {
+    match engine_build(version) {
+        Some(b) if b >= ENGINE_FLOOR => Ok(()),
+        Some(b) => Err(format!(
+            "This llama.cpp build is b{b}; the app needs b{ENGINE_FLOOR} or newer for safe model loading."
+        )),
+        None => Err(format!(
+            "This llama.cpp build doesn't say its version; the app needs b{ENGINE_FLOOR} or newer for safe model loading."
+        )),
+    }
+}
+
+/// The build number in a `bNNNNN` tag or in `--version` output, which reads
+/// `version: 12963 (abc1234)` or `version: ... (build 12963, commit abc1234)`.
+fn engine_build(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if let Some(n) = text.strip_prefix('b').and_then(|n| n.parse().ok()) {
+        return Some(n);
+    }
+    if let Some((_, rest)) = text.split_once("(build ") {
+        return rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok();
+    }
+    let line = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version: "))?;
+    line.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+type Seen = (PathBuf, u64, Option<std::time::SystemTime>);
+static CHECKED: std::sync::Mutex<Vec<(Seen, Result<(), String>)>> =
+    std::sync::Mutex::new(Vec::new());
+static REFUSED: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+/// The last engine from env or `PATH` skipped for its version, and why.
+pub fn refused_engine() -> Option<(PathBuf, String)> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn outside_engine_ok(binary: &Path) -> bool {
+    let out = check_engine(binary);
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    match out {
+        Ok(()) => {
+            if refused.as_ref().is_some_and(|(p, _)| p == binary) {
+                *refused = None;
+            }
+            true
+        }
+        Err(why) => {
+            *refused = Some((binary.to_path_buf(), why));
+            false
+        }
+    }
+}
+
+/// Runs `binary --version` once per file (path, size and mtime) and checks
+/// the build against [`ENGINE_FLOOR`].
+pub fn check_engine(binary: &Path) -> Result<(), String> {
+    let md = fs::metadata(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
+    let seen: Seen = (binary.to_path_buf(), md.len(), md.modified().ok());
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, out)) = checked.iter().find(|(s, _)| *s == seen) {
+        return out.clone();
+    }
+    let out = engine_ok(&version_output(binary).unwrap_or_default());
+    checked.retain(|(s, _)| s.0 != seen.0);
+    checked.push((seen, out.clone()));
+    out
+}
+
+/// stdout and stderr of `binary --version` (llama.cpp prints it on stderr),
+/// or `None` when it can't start or runs past ten seconds.
+fn version_output(binary: &Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::proc_util::hide_windows_console(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for pipe in pipes.into_iter().flatten() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let limit = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    for _ in 0..2 {
+        let buf = rx
+            .recv_timeout(limit.saturating_sub(start.elapsed()))
+            .ok()?;
+        text.push_str(&String::from_utf8_lossy(&buf));
+        text.push('\n');
+    }
+    Some(text)
 }
 
 /// Bytes source for [`download_engine`].
@@ -749,11 +896,11 @@ mod tests {
         let _off = crate::offline::force_for_thread(true);
         assert_eq!(
             manifest_for_key("linux-x86_64").map(|m| m.version),
-            Some("b12017".to_string())
+            Some("b12963".to_string())
         );
         assert_eq!(
             variant_for_key("linux-x86_64", "cuda").map(|(m, _)| m.version),
-            Some("b12017".to_string())
+            Some("b12963".to_string())
         );
         // Downloading it is still refused.
         let m = manifest_for_key("linux-x86_64").unwrap();
@@ -772,20 +919,20 @@ mod tests {
     fn manifest_parses_and_every_url_is_https_and_allowlisted() {
         validate_manifest_urls().expect("manifest");
         let m = manifest_for_key("linux-x86_64").expect("linux asset");
-        assert_eq!(m.version, "b12017");
+        assert_eq!(m.version, "b12963");
         assert!(m.asset.url.starts_with("https://github.com/"));
-        assert_eq!(m.asset.size, 35_665_113);
+        assert_eq!(m.asset.size, 36_503_186);
         // x86_64 gets the Vulkan build (GPU when a driver loads, CPU otherwise).
         assert_eq!(
             m.asset.archive_file_name(),
-            "llama-b12017-bin-ubuntu-vulkan-x64.tar.gz"
+            "llama-b12963-bin-ubuntu-vulkan-x64.tar.gz"
         );
         let w = manifest_for_key("windows-x86_64").expect("windows asset");
         assert_eq!(
             w.asset.archive_file_name(),
-            "llama-b12017-bin-win-vulkan-x64.zip"
+            "llama-b12963-bin-win-vulkan-x64.zip"
         );
-        assert_eq!(w.asset.size, 37_514_219);
+        assert_eq!(w.asset.size, 38_595_205);
         // Arm gets the Vulkan builds too; Macs get Metal (Apple Silicon) or CPU (Intel).
         let names: Vec<String> = [
             "linux-aarch64",
@@ -799,12 +946,153 @@ mod tests {
         assert_eq!(
             names,
             [
-                "llama-b12017-bin-ubuntu-vulkan-arm64.tar.gz",
-                "llama-b12017-bin-win-vulkan-arm64.zip",
-                "llama-b12017-bin-macos-arm64.tar.gz",
-                "llama-b12017-bin-macos-x64.tar.gz",
+                "llama-b12963-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b12963-bin-win-vulkan-arm64.zip",
+                "llama-b12963-bin-macos-arm64.tar.gz",
+                "llama-b12963-bin-macos-x64.tar.gz",
             ]
         );
+    }
+
+    #[test]
+    fn every_platform_and_variant_is_pinned_to_the_b12963_release_files() {
+        for (key, file) in [
+            ("windows-x86_64", "llama-b12963-bin-win-vulkan-x64.zip"),
+            ("windows-aarch64", "llama-b12963-bin-win-vulkan-arm64.zip"),
+            ("linux-x86_64", "llama-b12963-bin-ubuntu-vulkan-x64.tar.gz"),
+            (
+                "linux-aarch64",
+                "llama-b12963-bin-ubuntu-vulkan-arm64.tar.gz",
+            ),
+            ("macos-aarch64", "llama-b12963-bin-macos-arm64.tar.gz"),
+            ("macos-x86_64", "llama-b12963-bin-macos-x64.tar.gz"),
+        ] {
+            let m = manifest_for_key(key).expect(key);
+            assert_eq!(m.version, "b12963", "{key}");
+            assert_eq!(m.asset.archive_file_name(), file, "{key}");
+            assert_eq!(
+                m.asset.url,
+                format!("https://github.com/ggml-org/llama.cpp/releases/download/b12963/{file}")
+            );
+        }
+        for (key, backend, files) in [
+            (
+                "windows-x86_64",
+                "cuda",
+                vec![
+                    "llama-b12963-bin-win-cuda-12.4-x64.zip",
+                    "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                ],
+            ),
+            (
+                "linux-x86_64",
+                "cuda",
+                vec![
+                    "llama-b12963-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "cudart-llama-b12963-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                ],
+            ),
+            (
+                "windows-x86_64",
+                "rocm",
+                vec!["llama-b12963-bin-win-rocm-10.0-x64.zip"],
+            ),
+        ] {
+            let (m, _) = variant_for_key(key, backend).expect(backend);
+            assert_eq!(m.version, "b12963", "{key} {backend}");
+            let names: Vec<String> = m.assets().map(|a| a.archive_file_name()).collect();
+            assert_eq!(names, files, "{key} {backend}");
+        }
+    }
+
+    #[test]
+    fn engines_below_b11996_are_refused_with_a_plain_reason() {
+        assert_eq!(ENGINE_FLOOR, 11_996);
+        assert_eq!(
+            engine_ok("b11995"),
+            Err("This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string())
+        );
+        assert_eq!(engine_ok("b11996"), Ok(()));
+        assert_eq!(engine_ok("b12963"), Ok(()));
+        assert_eq!(
+            engine_ok(&manifest_for_host().map_or("b12963".into(), |m| m.version)),
+            Ok(())
+        );
+        // What `llama-server --version` prints, old and new layouts.
+        assert_eq!(
+            engine_ok("version: 0.0.12963 (build 12963, commit 1a2b3c4)\nbuilt with GNU 13.3.0 for Linux x86_64"),
+            Ok(())
+        );
+        assert_eq!(
+            engine_ok("\nversion: 4040 (7e1f2a3)\nbuilt with cc for x86_64-linux-gnu"),
+            Err("This llama.cpp build is b4040; the app needs b11996 or newer for safe model loading.".to_string())
+        );
+        assert_eq!(
+            engine_ok(""),
+            Err("This llama.cpp build doesn't say its version; the app needs b11996 or newer for safe model loading.".to_string())
+        );
+    }
+
+    #[test]
+    fn an_own_engine_marked_below_the_floor_counts_as_not_installed() {
+        let dir = tmp("old-engine");
+        fs::create_dir_all(bin_dir(&dir)).unwrap();
+        fs::write(server_path(&dir), b"x").unwrap();
+        assert!(engine_installed(&dir), "an engine with no mark is kept");
+        let mark = |v: &str| {
+            fs::write(
+                bin_dir(&dir).join(ENGINE_MARK),
+                format!("{{\"version\":\"{v}\"}}"),
+            )
+            .unwrap()
+        };
+        mark("b11602");
+        assert!(!engine_installed(&dir));
+        assert_eq!(find_engine(&dir).filter(|p| p.starts_with(&dir)), None);
+        mark("b12963");
+        assert!(engine_installed(&dir));
+        assert!(find_engine(&dir).is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn fake_engine(dir: &Path, stderr_line: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let p = dir.join("llama-server");
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho '{stderr_line}' >&2\necho 'built with cc for x86_64' >&2\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_outside_engine_is_checked_by_its_version_output() {
+        let old = fake_engine(&tmp("outside-old"), "version: 1 (build 11995, commit abc)");
+        assert_eq!(
+            check_engine(&old),
+            Err("This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string())
+        );
+        assert!(!outside_engine_ok(&old));
+        assert_eq!(
+            refused_engine(),
+            Some((old.clone(), "This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string()))
+        );
+        let new = fake_engine(&tmp("outside-new"), "version: 1 (build 12963, commit abc)");
+        assert_eq!(check_engine(&new), Ok(()));
+        // Updated in place to a new enough build, it's no longer skipped.
+        fake_engine(
+            old.parent().unwrap(),
+            "version: 1 (build 12963, commit abc)",
+        );
+        assert!(outside_engine_ok(&old));
+        assert_eq!(refused_engine(), None);
+        let _ = fs::remove_dir_all(old.parent().unwrap());
+        let _ = fs::remove_dir_all(new.parent().unwrap());
     }
 
     #[test]

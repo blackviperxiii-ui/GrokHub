@@ -474,7 +474,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 12_017), "{}", m.id);
+        assert!(m.min_llama_build.is_none_or(|b| b <= 12_963), "{}", m.id);
     }
     // The defaults the picker chooses from stay the five Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -550,7 +550,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     // The pinned engine is new enough for every row, and its x86 builds carry
     // the AVX-only CPU variants.
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(12_017));
+    assert_eq!(build_number(&pinned.version), Some(12_963));
 }
 
 #[test]

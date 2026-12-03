@@ -6,7 +6,7 @@ const G26B: &str = "Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-Q
 const G26B_MTP: &str = "Huihui-gemma-4-26B-A4B-it-abliterated-MTP-BF16.gguf";
 const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 
-/// Lines of llama.cpp b11602's `llama-server --help` (the build pinned before b12017).
+/// Lines of llama.cpp b11602's `llama-server --help` (pinned before b12017).
 const B11602_HELP: &str = "\
 --spec-draft-n-max N                    number of tokens to draft for speculative decoding (default: 3)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MAX)
@@ -24,8 +24,11 @@ const B11602_HELP: &str = "\
 --draft-min, --draft-n-min N            the argument has been removed. use --spec-draft-n-min or
 ";
 
-/// The whole `llama-server --help` of the pinned llama.cpp b12017.
+/// The whole `llama-server --help` of llama.cpp b12017 (pinned before b12963).
 const B12017_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12017.txt");
+
+/// The whole `llama-server --help` of the pinned llama.cpp b12963.
+const B12963_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12963.txt");
 
 /// An older engine, before `--spec-*`.
 const OLD_HELP: &str = "\
@@ -135,6 +138,82 @@ fn b12017_help_marks_the_removed_and_deprecated_flags() {
         let name = picked.as_deref().expect("picked");
         assert_eq!(all.get(name), Some(&false), "{name}");
     }
+}
+
+#[test]
+fn b12963_drafts_with_the_spec_flags_and_lists_every_kind() {
+    let f = parse_help(B12963_HELP);
+    assert_eq!(
+        f,
+        DraftFlags {
+            model: Some("--spec-draft-model".into()),
+            ngl: Some("--spec-draft-ngl".into()),
+            max: Some("--spec-draft-n-max".into()),
+            spec_type: Some("--spec-type".into()),
+            kinds: [
+                "none",
+                "draft-simple",
+                "draft-eagle3",
+                "draft-mtp",
+                "draft-dflash",
+                "draft-dspark",
+                "draft-dflash2",
+                "draft-lilicorr",
+                "ngram-simple",
+                "ngram-map-k",
+                "ngram-map-k4v",
+                "ngram-mod",
+                "ngram-cache"
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    );
+    assert!(f.supports(DraftKind::Simple));
+    assert!(f.supports(DraftKind::Dflash));
+    assert!(f.supports(DraftKind::Mtp));
+}
+
+#[test]
+fn b12963_help_lists_the_new_flags_live_and_the_removed_ones_retired() {
+    let all = help_flags(B12963_HELP);
+    for live in [
+        "--lazy-mode",
+        "--ple",
+        "--fit",
+        "--n-cpu-moe",
+        "--moe-cache-mib",
+        "--chat-template-file",
+        "--spec-draft-model",
+        "--spec-draft-ngl",
+        "--spec-draft-n-max",
+        "--spec-type",
+        "--reasoning-effort",
+        "--api-key",
+    ] {
+        assert_eq!(all.get(live), Some(&false), "{live}");
+    }
+    let retired: Vec<&str> = all
+        .iter()
+        .filter(|(_, r)| **r)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(
+        retired,
+        [
+            "--draft",
+            "--draft-max",
+            "--draft-min",
+            "--draft-n",
+            "--draft-n-min",
+            "--spec-ngram-min-hits",
+            "--spec-ngram-size-m",
+            "--spec-ngram-size-n"
+        ]
+    );
+    // b12963 dropped `--defrag-thold` outright.
+    assert_eq!(all.get("--defrag-thold"), None);
+    assert!(!all.keys().any(|n| n.starts_with("---")));
 }
 
 #[test]
