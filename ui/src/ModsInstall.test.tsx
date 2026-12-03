@@ -32,7 +32,16 @@ const inst = vi.hoisted(() => ({
 const asked = vi.hoisted(() => ({ handler: null as (() => void) | null, pickups: [] as (() => void)[] }));
 vi.mock("./modsInstallApi", () => inst);
 
-import { InstalledTab, InstallSheet, ModDrawerPanel, RequestedCard, StepLine, useInstall } from "./ModsInstall";
+import {
+  byline,
+  InstalledTab,
+  InstallSheet,
+  ModDrawerPanel,
+  noFiles,
+  RequestedCard,
+  StepLine,
+  useInstall,
+} from "./ModsInstall";
 
 const GAME: ModGame = {
   id: "stardew",
@@ -67,7 +76,7 @@ const INSTALL_SHEET: ModSheet = {
   notes: ["Nexus Mods publishes no hash Nyx Agent can check for this file."],
 };
 
-function Drawer() {
+function Drawer({ mod = MOD }: { mod?: ModRow }) {
   const install = useInstall();
   return (
     <>
@@ -76,7 +85,7 @@ function Drawer() {
         game={GAME}
         source="nexus"
         sourceLabel="Nexus Mods"
-        mod={MOD}
+        mod={mod}
         offline={false}
         install={install}
         onClose={() => {}}
@@ -95,6 +104,11 @@ function Installed() {
       <InstallSheet install={install} />
     </>
   );
+}
+
+function Switch({ game }: { game: ModGame }) {
+  const install = useInstall();
+  return <InstalledTab game={game} install={install} />;
 }
 
 function Asked({ offline = false }: { offline?: boolean }) {
@@ -201,6 +215,54 @@ describe("the install sheet", () => {
     await user.click(files.getByRole("button", { name: "Install" }));
     expect(await screen.findByText("Close Stardew Valley first.")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("the drawer", () => {
+  it("names the author only when the source gives one", async () => {
+    expect(byline("farmer", "Nexus Mods")).toBe("by farmer on Nexus Mods");
+    expect(byline("  ", "Nexus Mods")).toBe("on Nexus Mods");
+    render(<Drawer mod={{ ...MOD, author: "" }} />);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    expect(drawer.getByText("on Nexus Mods")).toBeInTheDocument();
+    expect(drawer.queryByText(/^by /)).not.toBeInTheDocument();
+  });
+
+  it("says why it won't install and that no file is listed, even with no files", async () => {
+    inst.modsFiles.mockResolvedValue({
+      files: [],
+      blocked: "Nyx Agent couldn't find Stardew Valley's folder on this PC.",
+      needs: [],
+      about: "Crops grow better.",
+      note: null,
+    });
+    render(<Drawer />);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    expect(
+      await drawer.findByText("Nyx Agent couldn't find Stardew Valley's folder on this PC."),
+    ).toBeInTheDocument();
+    expect(noFiles("Nexus Mods")).toBe("Nexus Mods lists no files for this mod.");
+    expect(drawer.getByText("Nexus Mods lists no files for this mod.")).toBeInTheDocument();
+    expect(drawer.queryByRole("region", { name: "Files" })).not.toBeInTheDocument();
+    expect(drawer.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+  });
+
+  it("shows the blocked line once above the files", async () => {
+    inst.modsFiles.mockResolvedValue({
+      files: [{ id: "7", name: "Main file", line: "1.0.0 · 880 KB", offer: { kind: "blocked" }, waiting: false }],
+      blocked: "Vortex looks after Stardew Valley on this PC, so install its mods there.",
+      needs: [],
+      about: "",
+      note: null,
+    });
+    render(<Drawer />);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    expect(
+      await drawer.findAllByText("Vortex looks after Stardew Valley on this PC, so install its mods there."),
+    ).toHaveLength(1);
+    expect(drawer.getByText("Main file")).toBeInTheDocument();
+    expect(drawer.queryByText("Nexus Mods lists no files for this mod.")).not.toBeInTheDocument();
+    expect(drawer.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
   });
 });
 
@@ -353,5 +415,31 @@ describe("the Installed tab", () => {
     expect(
       await screen.findByText("No mods found for this game yet. Mods Nyx Agent installs will list here too."),
     ).toBeInTheDocument();
+  });
+
+  it("a failed read says why, and Retry reads again", async () => {
+    const user = userEvent.setup();
+    inst.modsInstalled
+      .mockRejectedValueOnce("Mods is off on this device.")
+      .mockResolvedValue({ ours: [], others: [{ name: "Workshop item 5", detail: "1.0 MB, from Steam Workshop", link: null }], recovered: null });
+    render(<Installed />);
+    const line = await screen.findByText("Mods is off on this device.", { exact: false });
+    await user.click(within(line).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("1 on this PC")).toBeInTheDocument();
+    expect(screen.queryByText(/Mods is off on this device/)).not.toBeInTheDocument();
+    expect(inst.modsInstalled).toHaveBeenCalledTimes(2);
+  });
+
+  it("a failed read for one game doesn't stay when another game opens", async () => {
+    inst.modsInstalled
+      .mockRejectedValueOnce("Stardew Valley's record couldn't be read.")
+      .mockResolvedValue({ ours: [], others: [], recovered: null });
+    const { rerender } = render(<Switch game={GAME} />);
+    expect(await screen.findByText("Stardew Valley's record couldn't be read.", { exact: false })).toBeInTheDocument();
+    rerender(<Switch game={{ ...GAME, id: "minecraft", name: "Minecraft: Java Edition" }} />);
+    expect(
+      await screen.findByText("No mods found for this game yet. Mods Nyx Agent installs will list here too."),
+    ).toBeInTheDocument();
+    expect(inst.modsInstalled).toHaveBeenLastCalledWith("minecraft");
   });
 });
