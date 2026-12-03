@@ -103,4 +103,27 @@ describe("Updates & Drivers", () => {
     expect(await screen.findByText("The old driver is back. Restart to load it.")).toBeInTheDocument();
     expect(api.getUpdatesPage).toHaveBeenCalledTimes(2);
   });
+
+  it("enables Check again after an offline/load error and recovers on retry", async () => {
+    api.getUpdatesPage
+      .mockRejectedValueOnce("Offline: couldn't reach GitHub")
+      .mockResolvedValueOnce(PAGE);
+    render(<UpdatesDrivers />);
+    expect(await screen.findByText("Couldn't check for updates.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Offline: couldn't reach GitHub");
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    expect(checkAgain).toBeEnabled();
+
+    await userEvent.click(checkAgain);
+    expect(await screen.findByText("3 waiting")).toBeInTheDocument();
+    expect(screen.queryByText("Offline: couldn't reach GitHub")).toBeNull();
+  });
+
+  it("shows a download error when updating the app fails", async () => {
+    api.installShellUpdate.mockRejectedValueOnce("Signature check failed");
+    render(<UpdatesDrivers />);
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
+    await userEvent.click(within(own).getByRole("button", { name: "Update" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Signature check failed");
+  });
 });
