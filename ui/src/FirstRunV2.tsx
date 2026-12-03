@@ -475,7 +475,7 @@ export function FirstRunV2({
 function LocalOffer({ view }: { view: LocalAiView | null }) {
   if (view === null) return <p className="note">Checking this PC…</p>;
   const can =
-    view.picker.models.some((m) => m.bucket === "recommended" || m.bucket === "maySlow") ||
+    view.picker.models.some((m) => m.bucket === "fast" || m.bucket === "ok" || m.bucket === "slow") ||
     view.engine.state === "ready" ||
     view.engine.state === "missing" ||
     view.status.state !== "Not set up";

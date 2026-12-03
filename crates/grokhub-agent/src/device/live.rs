@@ -83,11 +83,14 @@ pub fn apply_to_router(d: &DeviceProfile, first: bool) {
             .discrete()
             .max_by_key(|g| g.vram_mb)
             .or_else(|| d.gpus.iter().find(|g| g.unified));
+        let lp = crate::route::local_autoconfig::profile();
         local_perf::apply_hardware(&Hardware {
             gpu: main.map(|g| g.name.clone()).unwrap_or_default(),
             vram_mb: main.map(|g| g.vram_mb).unwrap_or(0),
             ram_mb: d.ram_mb,
             free_disk_mb: d.free_disk_mb,
+            disk_kind: lp.as_ref().map_or(Default::default(), |p| p.disk_kind),
+            ram_speed_mhz: lp.and_then(|p| p.ram_speed_mhz),
         });
     }
 }
@@ -257,6 +260,8 @@ mod tests {
             power: PowerInfo::default(),
             thermal: grokhub_core::local_profile::Thermal::Nominal,
             free_disk_mb: 100_000,
+            disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         };
         let read = |_: &Path| {
             reads.fetch_add(1, Ordering::SeqCst);

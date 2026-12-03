@@ -17,6 +17,8 @@ pub struct Hardware {
     pub ram_mb: u64,
     /// Free space on the drive the models folder is on.
     pub free_disk_mb: u64,
+    pub disk_kind: crate::local_profile::DiskKind,
+    pub ram_speed_mhz: Option<u32>,
 }
 
 /// Usable memory (MiB) a model needs to be Recommended on each kind of
@@ -1052,6 +1054,8 @@ mod tests {
             vram_mb,
             ram_mb,
             free_disk_mb,
+            disk_kind: crate::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         }
     }
 

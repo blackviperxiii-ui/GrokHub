@@ -1506,6 +1506,75 @@ pub fn keep_loaded() -> bool {
     KEEP_LOADED.load(Ordering::SeqCst)
 }
 
+/// Switch to a smaller, faster model on disk when measured decode falls below
+/// 2.0 tok/s ("Switch to a faster model when this one is too slow"). Off by default.
+static AUTO_SWITCH_TOO_SLOW: AtomicBool = AtomicBool::new(false);
+
+pub fn set_auto_switch_too_slow(on: bool) {
+    AUTO_SWITCH_TOO_SLOW.store(on, Ordering::SeqCst);
+}
+
+pub fn auto_switch_too_slow() -> bool {
+    AUTO_SWITCH_TOO_SLOW.load(Ordering::SeqCst)
+}
+
+pub fn should_auto_switch_too_slow(enabled: bool, decode_tok_s: f64) -> bool {
+    enabled && decode_tok_s.is_finite() && decode_tok_s < 2.0
+}
+
+pub(crate) fn log_first_load_bench(
+    config_dir: &Path,
+    model_id: &str,
+    decode_tok_s: f64,
+    prefill_tok_s: Option<f64>,
+) {
+    let detail = match prefill_tok_s {
+        Some(p) => format!("{model_id}: decode {decode_tok_s:.1} tok/s, prefill {p:.1} tok/s"),
+        None => format!("{model_id}: decode {decode_tok_s:.1} tok/s"),
+    };
+    health::log_to(config_dir, "first_load_bench", Some(&detail), None);
+}
+
+/// When `auto_switch_too_slow` is enabled and measured decode speed is below
+/// 2.0 tok/s, activate the next smaller downloaded catalog model so subsequent
+/// turns run faster.
+pub fn maybe_auto_switch_too_slow(
+    config_dir: &Path,
+    current_model: &Path,
+    decode_tok_s: f64,
+) -> Option<&'static grokhub_core::local_setup::LocalModel> {
+    if !should_auto_switch_too_slow(auto_switch_too_slow(), decode_tok_s) {
+        return None;
+    }
+    let current = autoconfig::catalog_model_for(current_model)?;
+    let mut cursor = current;
+    while let Some(smaller) = autoconfig::next_smaller(cursor.id) {
+        for dir in [user_models_dir(), Some(config_dir.join("models"))]
+            .into_iter()
+            .flatten()
+        {
+            if grokhub_core::model_download::complete(&dir, smaller)
+                && grokhub_core::model_download::activate(&dir, smaller).is_ok()
+            {
+                clear_paths_cache();
+                health::log_to(
+                    config_dir,
+                    "auto_switch_too_slow",
+                    Some(&format!(
+                        "{} ({decode_tok_s:.2} tok/s < 2.0) -> {}",
+                        current.name, smaller.name
+                    )),
+                    None,
+                );
+                stop_global();
+                return Some(smaller);
+            }
+        }
+        cursor = smaller;
+    }
+    None
+}
+
 /// What the loaded model runs with, for the running-model rows.
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -1793,6 +1862,13 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                         a,
                     );
                 }
+                super::local_bench::spawn_first_load_bench(
+                    config_dir.to_path_buf(),
+                    side.base_url(),
+                    side.token.clone(),
+                    side.binary.clone(),
+                    side.model.clone(),
+                );
                 set_last_error(None);
                 note_chat_request(want);
                 let busy = side.busy();
@@ -4553,6 +4629,8 @@ mod tests {
             power: PowerInfo::default(),
             thermal: Thermal::Nominal,
             free_disk_mb: 500_000,
+            disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         }
     }
 
@@ -4998,6 +5076,8 @@ mod tests {
             vram_mb: 16_384,
             ram_mb: 32_768,
             free_disk_mb: 100_000,
+            disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         });
         let args = llama_args_with_perf(Path::new("/m.gguf"), "127.0.0.1", 9, &perf);
         assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
@@ -5031,12 +5111,7 @@ mod tests {
             run: Default::default(),
             projector: None,
         };
-        let args = llama_args_with_launch(
-            Path::new("/tmp/m.gguf"),
-            "127.0.0.1",
-            8080,
-            &launch,
-        );
+        let args = llama_args_with_launch(Path::new("/tmp/m.gguf"), "127.0.0.1", 8080, &launch);
         assert!(
             args.windows(2)
                 .any(|w| w == ["-ot", "per_layer_token_embd=CPU"]),
@@ -5892,6 +5967,44 @@ mod tests {
         assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
         assert!(!model.exists());
         assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
+        let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "gh-auto-switch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        let big =
+            grokhub_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
+        let small =
+            grokhub_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
+        let big_path = grokhub_core::model_download::final_path(&models, big);
+        let small_path = grokhub_core::model_download::final_path(&models, small);
+        std::fs::write(&big_path, b"big").unwrap();
+        std::fs::write(&small_path, b"small").unwrap();
+        grokhub_core::model_download::activate(&models, big).unwrap();
+
+        set_auto_switch_too_slow(false);
+        assert!(maybe_auto_switch_too_slow(&dir, &big_path, 1.5).is_none());
+
+        set_auto_switch_too_slow(true);
+        assert!(maybe_auto_switch_too_slow(&dir, &big_path, 2.5).is_none());
+        let switched = maybe_auto_switch_too_slow(&dir, &big_path, 1.5)
+            .expect("should switch when enabled and < 2.0 tok/s");
+        assert_eq!(switched.id, small.id);
+        let active = grokhub_core::model_download::installed(&models).unwrap();
+        assert_eq!(active.id, small.id);
+
+        set_auto_switch_too_slow(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

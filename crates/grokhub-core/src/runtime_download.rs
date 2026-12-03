@@ -336,6 +336,14 @@ fn installed_version(config_dir: &Path) -> Option<String> {
     Some(serde_json::from_str::<EngineMark>(&text).ok()?.version)
 }
 
+/// Build number of the installed engine under `config_dir` (from its mark
+/// file, falling back to the host manifest's pinned build).
+pub fn installed_build(config_dir: &Path) -> Option<u32> {
+    installed_version(config_dir)
+        .and_then(|v| engine_build(&v))
+        .or_else(|| manifest_for_host().and_then(|m| engine_build(&m.version)))
+}
+
 /// `llama-server` is available from env, `{config}/bin`, or `PATH`.
 pub fn engine_binary_available(config_dir: &Path) -> bool {
     find_engine(config_dir).is_some()
@@ -1688,8 +1696,7 @@ mod tests {
             integrated: false,
             ..gpu(Amd, "32.0.21001.9024")
         };
-        let (rocm_m, rocm_note) =
-            selected_manifest_for("windows-x86_64", &[amd]).expect("rocm");
+        let (rocm_m, rocm_note) = selected_manifest_for("windows-x86_64", &[amd]).expect("rocm");
         assert_eq!(rocm_m.variant.as_deref(), Some("rocm"));
         assert_eq!(rocm_note, Some("Using ROCm engine for AMD GPU"));
 

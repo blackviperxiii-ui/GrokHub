@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use Bucket::{Hidden as H, MaySlow as S, Recommended as R};
+use Bucket::{Fast as R, Ok as K, Slow as S, TooSlow as TS, WontFit as H};
 
 const ALL: [&str; 5] = [
     "Gemma 4 31B",
@@ -108,7 +108,7 @@ fn an_avx_only_cpu_with_room_tops_out_at_e2b() {
         ..cpu_only(16_384)
     };
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, H, R]);
+    assert_eq!(buckets(&picks), [H, H, H, H, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
 }
@@ -134,7 +134,7 @@ fn an_8_gb_laptop_on_its_igpu_gets_e2b() {
     // Iris Xe / Vega iGPUs share RAM, so the probe leaves them out.
     let p = cpu_only(8_192);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, S, R]);
+    assert_eq!(buckets(&picks), [H, H, H, S, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
     assert_eq!(
@@ -155,7 +155,7 @@ fn an_8_gb_laptop_on_its_igpu_gets_e2b() {
 fn a_16_gb_pc_without_a_gpu_gets_e4b_and_12b_is_slow_on_the_cpu() {
     let p = cpu_only(16_384);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, S, R, R]);
+    assert_eq!(buckets(&picks), [H, H, S, K, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&p), "T2");
     assert_eq!(
@@ -192,7 +192,7 @@ fn a_2_gb_gpu_falls_back_to_the_ram_budget() {
     let p = gpu(&[2_048], 8_192);
     assert_eq!(p.budget(), (Memory::System, 4_096));
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, S, R]);
+    assert_eq!(buckets(&picks), [H, H, H, S, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(
         why(&picks, "Gemma 4 E2B"),
@@ -406,16 +406,16 @@ fn a_slow_speed_test_demotes_the_default_to_the_next_model() {
     let p = gpu(&[16_384], 32_768);
     let bench: BenchCache = [("gemma-4-26b-a4b-it-abliterated-q4_k".to_string(), 7.5)].into();
     let picks = score(&p, defaults(), &bench);
-    assert_eq!(buckets(&picks), [S, S, R, R, R]);
+    assert_eq!(buckets(&picks), [S, K, R, R, R]);
     assert_eq!(pre(&picks), Some("Gemma 4 12B"));
     assert_eq!(
         why(&picks, "Gemma 4 26B-A4B"),
-        "Measured 7.5 tok/s on this PC, so it may be slow."
+        "Fits in 16 GB of GPU memory, measured 7.5 tok/s."
     );
     let fast: BenchCache = [("gemma-4-26b-a4b-it-abliterated-q4_k".to_string(), 72.0)].into();
     assert_eq!(
         why(&score(&p, defaults(), &fast), "Gemma 4 26B-A4B"),
-        "Fits in 16 GB of GPU memory, measured 72 tok/s."
+        "Fits in 16 GB of GPU memory, measured 72.0 tok/s."
     );
 }
 
@@ -741,4 +741,72 @@ fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
         picks_hide[0].reason,
         "Needs 58.6 GB of memory; this PC has 42 GB."
     );
+}
+
+#[test]
+fn measured_decode_thresholds_map_to_too_slow_slow_and_fast() {
+    let p = gpu(&[16_384], 32_768);
+    let model = "gemma-4-26b-a4b-it-abliterated-q4_k";
+
+    let too_slow: BenchCache = [(model.to_string(), 1.9)].into();
+    assert_eq!(
+        score(&p, defaults(), &too_slow)[1].bucket,
+        TS,
+        "1.9 tok/s (< 2.0) must be Too slow"
+    );
+
+    let slow: BenchCache = [(model.to_string(), 4.2)].into();
+    assert_eq!(
+        score(&p, defaults(), &slow)[1].bucket,
+        S,
+        "4.2 tok/s (< 5.0) must be Slow"
+    );
+
+    let fast: BenchCache = [(model.to_string(), 30.0)].into();
+    assert_eq!(
+        score(&p, defaults(), &fast)[1].bucket,
+        R,
+        "30.0 tok/s (>= 30.0 on GPU) must be Fast"
+    );
+}
+
+#[test]
+fn slow_prefill_caps_bucket_at_ok_and_adds_long_document_note() {
+    let p = gpu(&[16_384], 32_768);
+    let model = "gemma-4-26b-a4b-it-abliterated-q4_k";
+    let mut bench = BenchCache::new();
+    bench.insert_measured("gpu:16384", model, None, 25.0, Some(80.0));
+    let picks = score(&p, defaults(), &bench);
+    assert_eq!(picks[1].bucket, K);
+    assert!(
+        picks[1]
+            .reason
+            .contains("Slow with long documents or agent tasks."),
+        "reason should note slow prefill: {}",
+        picks[1].reason
+    );
+}
+
+#[test]
+fn legacy_bench_json_loads_without_deleting_legacy_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-bench-legacy-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let local_dir = dir.join("local");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let legacy = local_dir.join("bench_cache.json");
+    std::fs::write(&legacy, r#"{"gemma-4-26b-a4b-it-abliterated-q4_k": 14.5}"#).unwrap();
+
+    let loaded = BenchCache::load(&dir);
+    assert!(legacy.exists(), "legacy bench file must remain untouched");
+    let e = loaded
+        .entry("gemma-4-26b-a4b-it-abliterated-q4_k")
+        .expect("legacy entry parsed");
+    assert_eq!(e.decode_tok_s, 14.5);
+    assert_eq!(e.prefill_tok_s, None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

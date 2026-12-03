@@ -1,0 +1,1 @@
+- Local AI: add disk type and RAM speed probes, first-load tok/s bench caching (`bench_cache_v2.json`), five-bucket speed badges (`Fast`, `OK`, `Slow`, `Too slow`, `Won't fit`), `"Show all models"` reveal for `Too slow` rows, and opt-in auto-switch-when-too-slow toggle.

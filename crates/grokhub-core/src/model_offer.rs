@@ -103,6 +103,7 @@ mod tests {
         Row {
             model: m(id),
             fit,
+            bucket: crate::local_picker::Bucket::Fast,
             why: String::new(),
             on_disk: false,
         }

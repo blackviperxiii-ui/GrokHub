@@ -47,6 +47,8 @@ fn machine(gpus: Vec<Gpu>, ram_mb: u64, free_ram_mb: u64) -> LocalProfile {
         power: PowerInfo::default(),
         thermal: Thermal::Nominal,
         free_disk_mb: 500_000,
+        disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 

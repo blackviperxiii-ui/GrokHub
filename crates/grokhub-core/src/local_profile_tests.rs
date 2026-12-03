@@ -42,6 +42,8 @@ fn machine(os: &'static str, gpus: Vec<Gpu>, ram_mb: u64, simd: CpuSimd) -> Loca
         power: PowerInfo::default(),
         thermal: Thermal::Nominal,
         free_disk_mb: 500_000,
+        disk_kind: DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 
@@ -688,4 +690,80 @@ fn vulkan_zero_vram_discrete_gpus_zero_tensor_split_and_unquoted_battery_headers
             power_saver: false,
         }
     );
+}
+
+#[test]
+fn disk_kind_parsers_classify_rotational_windows_and_macos() {
+    assert_eq!(parse_rotational("0\n"), DiskKind::Ssd);
+    assert_eq!(parse_rotational("1\n"), DiskKind::Hdd);
+    assert_eq!(parse_rotational(""), DiskKind::Unknown);
+
+    assert_eq!(
+        linux_block_name("/dev/nvme0n1p2").as_deref(),
+        Some("nvme0n1")
+    );
+    assert_eq!(linux_block_name("/dev/sda1").as_deref(), Some("sda"));
+    assert_eq!(
+        parse_linux_block_disk("nvme0n1", Some("0\n")),
+        DiskKind::Nvme
+    );
+    assert_eq!(parse_linux_block_disk("sda", Some("0\n")), DiskKind::Ssd);
+    assert_eq!(parse_linux_block_disk("sdb", Some("1\n")), DiskKind::Hdd);
+
+    assert_eq!(
+        parse_windows_physical_disk("\"MediaType\",\"BusType\"\n\"SSD\",\"NVMe\"\n"),
+        DiskKind::Nvme
+    );
+    assert_eq!(
+        parse_windows_physical_disk("MediaType,BusType\nSSD,SATA\n"),
+        DiskKind::Ssd
+    );
+    assert_eq!(
+        parse_windows_physical_disk("\"MediaType\",\"BusType\"\n\"HDD\",\"SATA\"\n"),
+        DiskKind::Hdd
+    );
+
+    assert_eq!(
+        parse_macos_diskutil(
+            "   Solid State:              Yes\n   Protocol:                 Apple Fabric\n"
+        ),
+        DiskKind::Nvme
+    );
+    assert_eq!(
+        parse_macos_diskutil(
+            "   Solid State:              Yes\n   Protocol:                 SATA\n"
+        ),
+        DiskKind::Ssd
+    );
+    assert_eq!(
+        parse_macos_diskutil("   Solid State:              No\n   Protocol:                 USB\n"),
+        DiskKind::Hdd
+    );
+
+    assert_eq!(
+        parse_windows_ram_speed_mhz("\"ConfiguredClockSpeed\"\n\"4800\"\n\"4800\"\n"),
+        Some(4800)
+    );
+    assert_eq!(
+        parse_windows_ram_speed_mhz("\"ConfiguredClockSpeed\"\n\"0\"\n"),
+        None
+    );
+}
+
+#[test]
+fn probe_model_file_read_measures_a_local_file_without_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-disk-probe-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.gguf");
+    std::fs::write(&path, vec![0x42u8; 512 * 1024]).unwrap();
+    let probe = probe_model_file_read(&path).expect("probe should succeed");
+    assert!(probe.seq_mb_s > 0.0);
+    assert!(probe.rand_mb_s > 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

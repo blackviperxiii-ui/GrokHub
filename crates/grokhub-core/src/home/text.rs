@@ -627,6 +627,8 @@ mod tests {
             power: PowerInfo::default(),
             thermal: Thermal::Unknown,
             free_disk_mb: 512_000,
+            disk_kind: crate::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         };
         assert_eq!(
             sheet(&p),
@@ -681,6 +683,8 @@ mod tests {
             },
             thermal: Thermal::Serious,
             free_disk_mb: 900,
+            disk_kind: crate::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         };
         assert_eq!(
             sheet(&p),
@@ -742,6 +746,8 @@ mod tests {
             },
             thermal: Thermal::Unknown,
             free_disk_mb: 0,
+            disk_kind: crate::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         };
         assert_eq!(
             sheet(&p),

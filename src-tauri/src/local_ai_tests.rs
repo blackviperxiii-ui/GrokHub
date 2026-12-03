@@ -25,6 +25,8 @@ fn machine(gpus: Vec<Gpu>, ram_mb: u64) -> Machine {
         free_disk_mb: Some(500_000),
         simd: CpuSimd::Avx2,
         llama_build: Some(11_602),
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 
@@ -69,11 +71,11 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 E4B", "maySlow"),
-            ("Gemma 4 31B", "hidden"),
-            ("Gemma 4 26B-A4B", "hidden"),
-            ("Gemma 4 12B", "hidden"),
+            ("Gemma 4 E2B", "ok"),
+            ("Gemma 4 E4B", "slow"),
+            ("Gemma 4 31B", "wontFit"),
+            ("Gemma 4 26B-A4B", "wontFit"),
+            ("Gemma 4 12B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e2b-it-abliterated-q4_k");
@@ -98,11 +100,11 @@ fn an_8_gb_gpu_preselects_e4b() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 31B", "maySlow"),
-            ("Gemma 4 26B-A4B", "maySlow"),
-            ("Gemma 4 12B", "maySlow"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 31B", "slow"),
+            ("Gemma 4 26B-A4B", "slow"),
+            ("Gemma 4 12B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
@@ -118,11 +120,11 @@ fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 26B-A4B", "recommended"),
-            ("Gemma 4 12B", "recommended"),
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 31B", "maySlow"),
+            ("Gemma 4 26B-A4B", "fast"),
+            ("Gemma 4 12B", "fast"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 31B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
@@ -135,16 +137,16 @@ fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
 #[test]
 fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RTX 4090", 24_576)], 65_536));
-    assert!(order.iter().all(|(_, b)| *b == "recommended"), "{order:?}");
+    assert!(order.iter().all(|(_, b)| *b == "fast"), "{order:?}");
     assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 31B", "recommended"),
-            ("Gemma 4 26B-A4B", "recommended"),
-            ("Gemma 4 12B", "recommended"),
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
+            ("Gemma 4 31B", "fast"),
+            ("Gemma 4 26B-A4B", "fast"),
+            ("Gemma 4 12B", "fast"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
         ]
     );
     assert!(
@@ -164,11 +166,11 @@ fn an_apple_16_gb_mac_preselects_e4b_on_unified_memory() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 12B", "maySlow"),
-            ("Gemma 4 31B", "hidden"),
-            ("Gemma 4 26B-A4B", "hidden"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 12B", "slow"),
+            ("Gemma 4 31B", "wontFit"),
+            ("Gemma 4 26B-A4B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
@@ -745,5 +747,31 @@ fn concurrent_saves_stay_consistent_and_preserve_case_distinct_notices() {
         &std::fs::read_to_string(dir.join("local").join("governor.json")).unwrap(),
     );
     assert_eq!(loaded.pause_for_games, rules.pause_for_games);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-auto-switch-{}-{}",
+        std::process::id(),
+        grokhub_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defaults = load(&dir);
+    assert!(!defaults.auto_switch_too_slow);
+    apply(&defaults);
+    assert!(!local_sidecar::auto_switch_too_slow());
+
+    let enabled = LocalAiConfig {
+        auto_switch_too_slow: true,
+        ..LocalAiConfig::default()
+    };
+    save(&dir, &enabled).unwrap();
+    assert!(load(&dir).auto_switch_too_slow);
+    apply(&enabled);
+    assert!(local_sidecar::auto_switch_too_slow());
+
+    apply(&LocalAiConfig::default());
     let _ = std::fs::remove_dir_all(dir);
 }

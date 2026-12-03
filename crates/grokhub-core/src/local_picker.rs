@@ -1,13 +1,14 @@
 //! The on-device model picker: scores every catalog model against this
-//! machine's memory, CPU, engine and disk, sorts them into Recommended, May be
-//! slow and Hidden with a plain reason, and pre-selects the tier default.
+//! machine's memory, CPU, engine and disk, sorts them into Fast, OK, Slow,
+//! Too slow and Won't fit with a plain reason, and pre-selects the tier default.
 //! Pure: the hardware probe and the speed test hand their readings here.
 //! Auto also scores user-added `.gguf` files ([`AutoFile`] / [`auto_home`])
 //! against downloads by the same quality × speed rule.
 
 use crate::local_setup::{disk_needed_mb, local_models, size_label, Hardware, LocalModel};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// RAM left to the OS when a model runs from RAM.
 pub const SYSTEM_RESERVE_MB: u64 = 4_096;
@@ -137,9 +138,11 @@ pub fn build_number(version: &str) -> Option<u32> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bucket {
-    Recommended,
-    MaySlow,
-    Hidden,
+    Fast,
+    Ok,
+    Slow,
+    TooSlow,
+    WontFit,
 }
 
 /// One scored catalog model.
@@ -152,8 +155,237 @@ pub struct Pick {
     pub preselected: bool,
 }
 
-/// Measured generation tok/s on this machine, by model id (the speed test's cache).
-pub type BenchCache = BTreeMap<String, f64>;
+/// Relative paths under the config directory for cached speed measurements.
+pub const BENCH_CACHE_FILE: &str = "local/bench_cache_v2.json";
+pub const LEGACY_BENCH_CACHE_FILE: &str = "local/bench_cache.json";
+pub const LEGACY_BENCH_FILE: &str = "local/bench.json";
+
+/// One measured decode + optional prefill reading, optionally scoped to machine and engine build.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchEntry {
+    pub decode_tok_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_build: Option<u32>,
+}
+
+/// Measured decode/prefill tok/s on this machine (the speed test's cache).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BenchCache {
+    entries: BTreeMap<String, BenchEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BenchValue {
+    Entry(BenchEntry),
+    DecodeOnly(f64),
+}
+
+impl Serialize for BenchCache {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BenchCache {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, BenchValue>::deserialize(deserializer)?;
+        let entries = raw
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                BenchValue::Entry(e) if e.decode_tok_s.is_finite() => Some((k, e)),
+                BenchValue::DecodeOnly(t) if t.is_finite() => Some((
+                    k,
+                    BenchEntry {
+                        decode_tok_s: t,
+                        prefill_tok_s: None,
+                        machine: None,
+                        engine_build: None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        Ok(BenchCache { entries })
+    }
+}
+
+impl BenchCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn scoped_key(machine: &str, model_id: &str, engine_build: Option<u32>) -> String {
+        match engine_build {
+            Some(b) => format!("{machine}::{model_id}::b{b}"),
+            None => format!("{machine}::{model_id}"),
+        }
+    }
+
+    pub fn insert(&mut self, model_id: String, decode_tok_s: f64) {
+        self.entries.insert(
+            model_id,
+            BenchEntry {
+                decode_tok_s,
+                prefill_tok_s: None,
+                machine: None,
+                engine_build: None,
+            },
+        );
+    }
+
+    pub fn insert_entry(&mut self, key: String, entry: BenchEntry) {
+        self.entries.insert(key, entry);
+    }
+
+    pub fn insert_measured(
+        &mut self,
+        machine: &str,
+        model_id: &str,
+        engine_build: Option<u32>,
+        decode_tok_s: f64,
+        prefill_tok_s: Option<f64>,
+    ) {
+        let key = Self::scoped_key(machine, model_id, engine_build);
+        self.entries.insert(
+            key,
+            BenchEntry {
+                decode_tok_s,
+                prefill_tok_s,
+                machine: Some(machine.to_string()),
+                engine_build,
+            },
+        );
+    }
+
+    pub fn has_bench(&self, machine: &str, model_id: &str, engine_build: Option<u32>) -> bool {
+        self.entries
+            .contains_key(&Self::scoped_key(machine, model_id, engine_build))
+    }
+
+    /// Best matching entry for `model_id`, checking exact un-scoped key first,
+    /// then any scoped `{machine}::{model_id}(::b{build})?` entry.
+    pub fn entry(&self, model_id: &str) -> Option<&BenchEntry> {
+        if let Some(exact) = self.entries.get(model_id) {
+            return Some(exact);
+        }
+        let suffix_bare = format!("::{model_id}");
+        let needle_build = format!("::{model_id}::b");
+        self.entries
+            .iter()
+            .filter(|(k, _)| k.ends_with(&suffix_bare) || k.contains(&needle_build))
+            .max_by_key(|(_, e)| e.engine_build.unwrap_or(0))
+            .map(|(_, e)| e)
+    }
+
+    /// Entry matching `(machine, model_id, engine_build)` when given, falling back
+    /// to machine-scoped or bare `model_id` entries.
+    pub fn resolve(
+        &self,
+        model_id: &str,
+        machine: Option<&str>,
+        engine_build: Option<u32>,
+    ) -> Option<&BenchEntry> {
+        if let Some(m) = machine {
+            if let Some(e) = self
+                .entries
+                .get(&Self::scoped_key(m, model_id, engine_build))
+            {
+                return Some(e);
+            }
+            if engine_build.is_some()
+                && let Some(e) = self.entries.get(&Self::scoped_key(m, model_id, None))
+            {
+                return Some(e);
+            }
+        }
+        self.entry(model_id)
+    }
+
+    pub fn get(&self, model_id: &str) -> Option<f64> {
+        self.entry(model_id).map(|e| e.decode_tok_s)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Loads cached measurements from disk, migrating legacy decode-only files
+    /// in memory without deleting them.
+    pub fn load(config_dir: &Path) -> Self {
+        let mut out = Self::new();
+        for rel in [LEGACY_BENCH_FILE, LEGACY_BENCH_CACHE_FILE, BENCH_CACHE_FILE] {
+            let p = config_dir.join(rel);
+            if let Ok(text) = std::fs::read_to_string(p)
+                && let Ok(parsed) = Self::from_json(&text)
+            {
+                for (k, v) in parsed.entries {
+                    out.entries.insert(k, v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Saves the cache atomically under `local/bench_cache_v2.json` without
+    /// deleting any legacy file.
+    pub fn save(&self, config_dir: &Path) -> Result<(), String> {
+        let path = config_dir.join(BENCH_CACHE_FILE);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl FromIterator<(String, f64)> for BenchCache {
+    fn from_iter<T: IntoIterator<Item = (String, f64)>>(iter: T) -> Self {
+        let mut cache = BenchCache::new();
+        for (k, v) in iter {
+            cache.insert(k, v);
+        }
+        cache
+    }
+}
+
+impl FromIterator<(String, BenchEntry)> for BenchCache {
+    fn from_iter<T: IntoIterator<Item = (String, BenchEntry)>>(iter: T) -> Self {
+        BenchCache {
+            entries: iter.into_iter().collect(),
+        }
+    }
+}
+
+impl<const N: usize> From<[(String, f64); N]> for BenchCache {
+    fn from(items: [(String, f64); N]) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl<const N: usize> From<[(String, BenchEntry); N]> for BenchCache {
+    fn from(items: [(String, BenchEntry); N]) -> Self {
+        items.into_iter().collect()
+    }
+}
 
 /// Every catalog model but the drafters, scored for `p`, biggest first.
 pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) -> Vec<Pick> {
@@ -161,7 +393,7 @@ pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) ->
         .iter()
         .filter(|m| m.is_chat())
         .map(|m| {
-            let (bucket, reason) = rate(p, m, bench.get(m.id).copied());
+            let (bucket, reason) = rate(p, m, bench.entry(m.id));
             Pick {
                 model: m,
                 bucket,
@@ -171,7 +403,7 @@ pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) ->
         })
         .collect();
     let best = recommended_default(&picks, quick_floor(p), |m| {
-        speed_here(p, m, bench.get(m.id).copied())
+        speed_here(p, m, bench.get(m.id))
     });
     if let Some(top) = picks.iter_mut().find(|x| Some(x.model.id) == best) {
         top.preselected = true;
@@ -228,7 +460,7 @@ fn recommended_default(
 ) -> Option<&'static str> {
     let pool: Vec<(&'static str, f64, u8)> = picks
         .iter()
-        .filter(|x| x.bucket == Bucket::Recommended && !x.model.optional)
+        .filter(|x| matches!(x.bucket, Bucket::Fast | Bucket::Ok) && !x.model.optional)
         .map(|x| {
             let q = crate::local_skills::resolved(x.model).quality;
             (x.model.id, speed(x.model), q)
@@ -274,29 +506,29 @@ fn best_default(pool: Vec<(&'static str, f64, u8)>, floor: f64) -> Option<&'stat
         .map(|r| r.0)
 }
 
-fn rate(p: &Profile, m: &LocalModel, measured: Option<f64>) -> (Bucket, String) {
-    let hidden = |why: String| (Bucket::Hidden, why);
+fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, String) {
+    let wont_fit = |why: String| (Bucket::WontFit, why);
     match p.simd {
         CpuSimd::NoAvx => {
-            return hidden(format!(
+            return wont_fit(format!(
                 "This CPU has no AVX, so local AI is off and {product} uses the cloud.",
                 product = crate::brand::product_name()
             ))
         }
         CpuSimd::AvxOnly if m.needs_avx2 => {
-            return hidden("Needs AVX2; this CPU has AVX only.".into())
+            return wont_fit("Needs AVX2; this CPU has AVX only.".into())
         }
         _ => {}
     }
     if let (Some(need), Some(have)) = (m.min_llama_build, p.llama_build) {
         if have < need {
-            return hidden(format!(
+            return wont_fit(format!(
                 "Needs llama.cpp b{need} or newer; this engine is b{have}."
             ));
         }
     }
     if p.free_disk_mb < disk_needed_mb(m) {
-        return hidden(format!(
+        return wont_fit(format!(
             "Needs {} of free disk; this PC has {}.",
             size_label(disk_needed_mb(m)),
             size_label(p.free_disk_mb)
@@ -308,7 +540,7 @@ fn rate(p: &Profile, m: &LocalModel, measured: Option<f64>) -> (Bucket, String) 
         m.run_mb
     };
     if p.capacity() < mem_need {
-        return hidden(format!(
+        return wont_fit(format!(
             "Needs {} of memory; this PC has {}.",
             size_label(mem_need),
             size_label(p.capacity())
@@ -320,46 +552,110 @@ fn rate(p: &Profile, m: &LocalModel, measured: Option<f64>) -> (Bucket, String) 
         Memory::Unified => (m.min_budget.unified, m.tok_s.unified),
         Memory::System => (m.min_budget.cpu, m.tok_s.cpu),
     };
-    let slow = |why: String| (Bucket::MaySlow, why);
-    let Some(min) = min else {
-        return slow(format!(
-            "Runs on the CPU here at about {est} tok/s, so it may be slow."
-        ));
-    };
-    if budget < min {
-        let tail = if mem == Memory::Gpu {
-            "so part of it runs on the CPU and it may be slow"
-        } else {
-            "so it may be slow"
-        };
-        return slow(format!(
-            "Needs {} of {}; this PC has {}, {tail}.",
-            size_label(min),
-            mem.words(),
-            size_label(budget)
-        ));
-    }
-    let floor = if mem == Memory::System { 5.0 } else { 10.0 };
-    let speed = match measured {
-        Some(t) if t < floor => {
-            return slow(format!("Measured {t} tok/s on this PC, so it may be slow."))
-        }
-        Some(t) => format!("measured {t} tok/s"),
-        None => format!("about {est} tok/s"),
-    };
     let optional = if m.optional {
         crate::brand::filled(" Optional: {product} never picks it for you.")
     } else {
         ""
     };
-    (
-        Bucket::Recommended,
-        format!(
-            "Fits in {} of {}, {speed}.{optional}",
-            size_label(budget),
-            mem.words()
+    let measured = bench.map(|e| e.decode_tok_s);
+    let prefill = bench.and_then(|e| e.prefill_tok_s);
+    let (bucket, mut reason) = match measured {
+        Some(t) if t < 2.0 => (
+            Bucket::TooSlow,
+            format!("About {t:.1} tok/s here, too slow for chat.{optional}"),
         ),
-    )
+        Some(t) if t < 5.0 => (
+            Bucket::Slow,
+            format!("About {t:.1} tok/s here, so replies will be slow.{optional}"),
+        ),
+        Some(t) => match min {
+            None => (
+                Bucket::Slow,
+                format!("Measured {t:.1} tok/s on the CPU here, so it may be slow.{optional}"),
+            ),
+            Some(min) if budget < min => (
+                Bucket::Slow,
+                format!(
+                    "Measured {t:.1} tok/s (part runs on the CPU), so it may be slow.{optional}"
+                ),
+            ),
+            Some(_) if t >= quick_floor(p) => (
+                Bucket::Fast,
+                format!(
+                    "Fits in {} of {}, measured {t:.1} tok/s.{optional}",
+                    size_label(budget),
+                    mem.words()
+                ),
+            ),
+            Some(_) => (
+                Bucket::Ok,
+                format!(
+                    "Fits in {} of {}, measured {t:.1} tok/s.{optional}",
+                    size_label(budget),
+                    mem.words()
+                ),
+            ),
+        },
+        None => {
+            if est < 2 {
+                (
+                    Bucket::TooSlow,
+                    format!("About {est} tok/s here, too slow for chat.{optional}"),
+                )
+            } else {
+                match min {
+                    None => (
+                        Bucket::Slow,
+                        format!("Runs on the CPU here at about {est} tok/s, so it may be slow."),
+                    ),
+                    Some(min) if budget < min => {
+                        let tail = if mem == Memory::Gpu {
+                            "so part of it runs on the CPU and it may be slow"
+                        } else {
+                            "so it may be slow"
+                        };
+                        (
+                            Bucket::Slow,
+                            format!(
+                                "Needs {} of {}; this PC has {}, {tail}.",
+                                size_label(min),
+                                mem.words(),
+                                size_label(budget)
+                            ),
+                        )
+                    }
+                    Some(_) if est < 5 => (
+                        Bucket::Slow,
+                        format!(
+                            "Fits in {} of {}, about {est} tok/s, so replies will be slow.{optional}",
+                            size_label(budget),
+                            mem.words()
+                        ),
+                    ),
+                    Some(_) if f64::from(est) >= quick_floor(p) => (
+                        Bucket::Fast,
+                        format!(
+                            "Fits in {} of {}, about {est} tok/s.{optional}",
+                            size_label(budget),
+                            mem.words()
+                        ),
+                    ),
+                    Some(_) => (
+                        Bucket::Ok,
+                        format!(
+                            "Fits in {} of {}, about {est} tok/s.{optional}",
+                            size_label(budget),
+                            mem.words()
+                        ),
+                    ),
+                }
+            }
+        }
+    };
+    if prefill.is_some_and(|pf| pf < 100.0) {
+        reason.push_str(" Slow with long documents or agent tasks.");
+    }
+    (bucket, reason)
 }
 
 /// The tier default for `p`, scored without a speed test.
@@ -376,7 +672,7 @@ pub fn preselected(p: &Profile) -> Option<&'static LocalModel> {
 pub fn tier(p: &Profile) -> &'static str {
     let biggest = score(p, local_models(), &BenchCache::new())
         .into_iter()
-        .find(|x| x.bucket == Bucket::Recommended && !x.model.optional)
+        .find(|x| matches!(x.bucket, Bucket::Fast | Bucket::Ok) && !x.model.optional)
         .map(|x| x.model);
     match biggest {
         None => "T0",

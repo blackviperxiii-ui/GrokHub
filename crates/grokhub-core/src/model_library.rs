@@ -32,6 +32,7 @@ impl Fit {
 pub struct Row {
     pub model: &'static LocalModel,
     pub fit: Fit,
+    pub bucket: Bucket,
     /// Why it fits as it does, from the picker.
     pub why: String,
     pub on_disk: bool,
@@ -100,9 +101,9 @@ pub fn empty_tab_line(tab: ModelTab) -> &'static str {
 
 fn fit_of(b: Bucket) -> Fit {
     match b {
-        Bucket::Recommended => Fit::Yes,
-        Bucket::MaySlow => Fit::Tight,
-        Bucket::Hidden => Fit::No,
+        Bucket::Fast | Bucket::Ok => Fit::Yes,
+        Bucket::Slow => Fit::Tight,
+        Bucket::TooSlow | Bucket::WontFit => Fit::No,
     }
 }
 
@@ -127,15 +128,20 @@ fn rows_from(
         .map(|m| (m, on_disk(m)))
         .filter(|&(m, on_disk)| on_disk || m.offered)
         .map(|(m, on_disk)| {
-            let (fit, why) = if let Some(x) = pick(m.id) {
-                (fit_of(x.bucket), x.reason.clone())
+            let (fit, bucket, why) = if let Some(x) = pick(m.id) {
+                (fit_of(x.bucket), x.bucket, x.reason.clone())
             } else if let Some(x) = m.pairs_with.and_then(pick) {
-                (fit_of(x.bucket), format!("Comes with {}.", x.model.name))
+                (
+                    fit_of(x.bucket),
+                    x.bucket,
+                    format!("Comes with {}.", x.model.name),
+                )
             } else if p.free_disk_mb >= ls::disk_needed_mb(m) {
-                (Fit::Yes, String::new())
+                (Fit::Yes, Bucket::Fast, String::new())
             } else {
                 (
                     Fit::No,
+                    Bucket::WontFit,
                     format!(
                         "Needs {} of free disk.",
                         ls::size_label(ls::disk_needed_mb(m))
@@ -145,6 +151,7 @@ fn rows_from(
             Row {
                 model: m,
                 fit,
+                bucket,
                 why,
                 on_disk,
             }

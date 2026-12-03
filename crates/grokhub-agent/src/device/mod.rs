@@ -443,6 +443,112 @@ impl MemoryProbe for System {
     fn free_disk_mb(&self) -> Option<u64> {
         free_disk_mb(&self.home)
     }
+
+    fn disk_kind(&self) -> lp::DiskKind {
+        disk_kind(&self.home)
+    }
+
+    fn ram_speed_mhz(&self) -> Option<u32> {
+        ram_speed_mhz()
+    }
+}
+
+/// Detect whether `dir` resides on NVMe, SATA/SSD, or spinning HDD.
+#[cfg(target_os = "linux")]
+pub fn disk_kind(dir: &Path) -> lp::DiskKind {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        dir
+    };
+    let Some(df_out) = run("df", &["-Pk", &target.to_string_lossy()]) else {
+        return lp::DiskKind::Unknown;
+    };
+    let Some(dev) = df_out
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_whitespace().next())
+    else {
+        return lp::DiskKind::Unknown;
+    };
+    let Some(blk) = lp::linux_block_name(dev) else {
+        return lp::DiskKind::Unknown;
+    };
+    let rotational = read(PathBuf::from(format!("/sys/block/{blk}/queue/rotational")));
+    let transport = read(PathBuf::from(format!("/sys/block/{blk}/device/transport")));
+    let is_nvme = transport
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("nvme"));
+    if is_nvme {
+        return lp::DiskKind::Nvme;
+    }
+    lp::parse_linux_block_disk(&blk, rotational.as_deref())
+}
+
+/// Detect whether `dir` resides on NVMe, SATA/SSD, or spinning HDD.
+#[cfg(windows)]
+pub fn disk_kind(dir: &Path) -> lp::DiskKind {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new("C:\\")
+    } else {
+        dir
+    };
+    let escaped = target.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$p = (Get-Item -LiteralPath '{escaped}').PSDrive.Name; Get-Partition -DriveLetter $p | Get-Disk | Select-Object MediaType,BusType | ConvertTo-Csv -NoTypeInformation"
+    );
+    run("powershell", &["-NoProfile", "-Command", &script])
+        .map(|s| lp::parse_windows_physical_disk(&s))
+        .unwrap_or(lp::DiskKind::Unknown)
+}
+
+/// Detect whether `dir` resides on NVMe, SATA/SSD, or spinning HDD.
+#[cfg(target_os = "macos")]
+pub fn disk_kind(dir: &Path) -> lp::DiskKind {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        dir
+    };
+    run("diskutil", &["info", &target.to_string_lossy()])
+        .map(|s| lp::parse_macos_diskutil(&s))
+        .unwrap_or(lp::DiskKind::Unknown)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn disk_kind(_dir: &Path) -> lp::DiskKind {
+    lp::DiskKind::Unknown
+}
+
+/// Read configured system RAM speed in MHz where unprivileged OS APIs expose it.
+#[cfg(windows)]
+pub fn ram_speed_mhz() -> Option<u32> {
+    let out = run(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_PhysicalMemory | Select-Object ConfiguredClockSpeed,Speed | ConvertTo-Csv -NoTypeInformation",
+        ],
+    )?;
+    lp::parse_windows_ram_speed_mhz(&out)
+}
+
+#[cfg(not(windows))]
+pub fn ram_speed_mhz() -> Option<u32> {
+    None
+}
+
+/// Measure sequential and random read throughput on the first GGUF in `models_dir`.
+pub fn disk_read_probe(models_dir: &Path) -> Option<lp::DiskReadProbe> {
+    let entry = std::fs::read_dir(models_dir).ok()?.flatten().find(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+    })?;
+    lp::probe_model_file_read(&entry.path())
 }
 
 #[cfg(target_os = "linux")]
