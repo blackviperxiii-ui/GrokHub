@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import "./Settings.css";
 import {
   approveCompanion,
   forgetAllDevices,
@@ -63,24 +64,38 @@ export function JoinCard() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
+  const genRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getHubJoin().then((next) => {
-        setJoin(next);
-        setNow(Date.now());
-        clear();
-      }, fail);
+      const gen = genRef.current;
+      getHubJoin().then(
+        (next) => {
+          if (!live || gen !== genRef.current) return;
+          setJoin(next);
+          setNow(Date.now());
+        },
+        (err) => {
+          if (live && gen === genRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [fail, clear]);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [fail]);
 
   async function step(run: () => Promise<HubJoin>) {
+    const gen = ++genRef.current;
     setBusy(true);
     try {
-      setJoin(await run());
+      const next = await run();
+      if (gen !== genRef.current) return;
+      setJoin(next);
       setNow(Date.now());
       setCode("");
       clear();
@@ -248,23 +263,38 @@ export function CompanionsCard() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
+  const genRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getCompanions().then((next) => {
-        setView(next);
-        setNow(Date.now());
-      }, fail);
+      const gen = genRef.current;
+      getCompanions().then(
+        (next) => {
+          if (!live || gen !== genRef.current) return;
+          setView(next);
+          setNow(Date.now());
+        },
+        (err) => {
+          if (live && gen === genRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, COMPANION_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   async function step(run: () => Promise<Companions>) {
+    const gen = ++genRef.current;
     setBusy(true);
     try {
-      setView(await run());
+      const next = await run();
+      if (gen !== genRef.current) return;
+      setView(next);
       setNow(Date.now());
       clear();
     } catch (err) {
@@ -361,35 +391,59 @@ export function Devices({
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const devicesGenRef = useRef(0);
+  const shareGenRef = useRef(0);
 
   useEffect(() => {
+    let live = true;
     function read() {
+      const gen = devicesGenRef.current;
       getDevices().then(
         (next) => {
+          if (!live || gen !== devicesGenRef.current) return;
           setDevices(next);
           setNow(Date.now());
         },
-        fail,
+        (err) => {
+          if (live && gen === devicesGenRef.current) fail(err);
+        },
       );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   useEffect(() => {
+    let live = true;
     function read() {
-      getShare().then(setShare, fail);
+      const gen = shareGenRef.current;
+      getShare().then(
+        (next) => {
+          if (live && gen === shareGenRef.current) setShare(next);
+        },
+        (err) => {
+          if (live && gen === shareGenRef.current) fail(err);
+        },
+      );
     }
     read();
     const timer = window.setInterval(read, REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [fail]);
 
   async function shareStep(step: () => Promise<Share>) {
+    const gen = ++shareGenRef.current;
     setBusy(true);
     try {
-      setShare(await step());
+      const next = await step();
+      if (gen === shareGenRef.current) setShare(next);
     } catch (err) {
       fail(err);
     } finally {
@@ -405,9 +459,12 @@ export function Devices({
   }
 
   async function signOutAll() {
+    const gen = ++devicesGenRef.current;
     setBusy(true);
     try {
-      setDevices(await forgetAllDevices());
+      const next = await forgetAllDevices();
+      if (gen !== devicesGenRef.current) return;
+      setDevices(next);
       setNow(Date.now());
       ok(SIGNED_OUT);
     } catch (err) {
@@ -420,112 +477,124 @@ export function Devices({
   return (
     <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
-      <div className="card device" aria-label="This computer">
-        <div className="card-title">{devices?.computer ?? "This computer"}</div>
-        <div className="card-status">This computer</div>
-        {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
+      <div className="devices-overview">
+        <div className="card device" aria-label="This computer">
+          <div className="card-title">{devices?.computer ?? "This computer"}</div>
+          <div className="card-status">This computer</div>
+          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
+        </div>
+        <div className="card device" aria-label="Web access">
+          <div className="card-title">Web access</div>
+          <div className="card-status">{devices === null ? "Checking…" : devices.on ? "On" : "Off"}</div>
+          <div className="card-buttons">
+            <button type="button" className="quiet" onClick={onOpenWebAccess}>
+              Open Web access settings
+            </button>
+          </div>
+        </div>
       </div>
-      <div className="card device" aria-label="Web access">
-        <div className="card-title">Web access</div>
-        <div className="card-status">{devices === null ? "Checking…" : devices.on ? "On" : "Off"}</div>
+      <section className="devices-section" aria-label="Share with another computer">
+        <h2>Share with another computer</h2>
+        <p className="note">{SHARE_NOTE}</p>
+        <div className="card device" aria-label="Share">
+          <div className="card-title">Sharing</div>
+          <div className="card-status">
+            {share === null ? "Checking…" : share.on ? `On, port ${share.port}` : SHARE_OFF}
+          </div>
+          {share?.on && share.code && (
+            <>
+              <p className="device-code" aria-label="Pairing code">
+                {share.code}
+              </p>
+              <div className="card-detail-line">{`${PAIR_STEP} ${share.address}`}</div>
+            </>
+          )}
+          {share?.on && !share.code && (
+            <div className="card-detail-line">{share.pairedSinceCode ? PAIRED_NOTE : CODE_GONE}</div>
+          )}
+          <div className="card-buttons">
+            {share?.on ? (
+              <>
+                <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(newShareCode)}>
+                  New code
+                </button>
+                <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(stopShare)}>
+                  Stop share
+                </button>
+              </>
+            ) : (
+              <button type="button" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
+                Start share
+              </button>
+            )}
+          </div>
+        </div>
+        {share && share.peers.length > 0 && (
+          <ul className="rows" aria-label="Paired computers">
+            {share.peers.map((peer) => (
+              <li key={peer.id} className="card device">
+                <div className="card-title">{peer.name}</div>
+                <div className="card-status">
+                  {peer.lastSeen > 0 ? `Last used ${ago(peer.lastSeen, now)}` : "Paired, not used yet"}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="devices-section" aria-label="Join another computer">
+        <h2>Join another computer</h2>
+        <p className="note">{JOIN_NOTE}</p>
+        <JoinCard />
+      </section>
+      <section className="devices-section" aria-label="Companions section">
+        <h2>Companions</h2>
+        <p className="note">{COMPANIONS_NOTE}</p>
+        <CompanionsCard />
+      </section>
+      <section className="devices-section" aria-label="Run a task on this PC">
+        <h2>Run a task on this PC</h2>
+        <p className="note">{RUN_NOTE}</p>
+        <textarea
+          aria-label="Task for this PC"
+          rows={3}
+          placeholder="What should this computer do?"
+          value={task}
+          onChange={(e) => setTask(e.target.value)}
+        />
         <div className="card-buttons">
-          <button type="button" className="quiet" onClick={onOpenWebAccess}>
-            Open Web access settings
+          <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
+            Run it here
           </button>
         </div>
-      </div>
-      <h2>Share with another computer</h2>
-      <p className="note">{SHARE_NOTE}</p>
-      <div className="card device" aria-label="Share">
-        <div className="card-title">Sharing</div>
-        <div className="card-status">
-          {share === null ? "Checking…" : share.on ? `On, port ${share.port}` : SHARE_OFF}
-        </div>
-        {share?.on && share.code && (
-          <>
-            <p className="device-code" aria-label="Pairing code">
-              {share.code}
-            </p>
-            <div className="card-detail-line">{`${PAIR_STEP} ${share.address}`}</div>
-          </>
-        )}
-        {share?.on && !share.code && (
-          <div className="card-detail-line">{share.pairedSinceCode ? PAIRED_NOTE : CODE_GONE}</div>
+      </section>
+      <section className="devices-section" aria-label="Paired browsers section">
+        <h2>Paired browsers</h2>
+        <p className="note">{DEVICES_NOTE}</p>
+        <StatusLine note={note} />
+        {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
+        {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
+        {devices?.on && devices.browsers.length > 0 && (
+          <ul className="rows" aria-label="Paired browsers">
+            {devices.browsers.map((browser, i) => (
+              <li key={`${browser.name}-${browser.firstSeen}-${i}`} className="card device">
+                <div className="card-title">{browser.name}</div>
+                <div className="card-status">{browserLine(browser, now)}</div>
+              </li>
+            ))}
+          </ul>
         )}
         <div className="card-buttons">
-          {share?.on ? (
-            <>
-              <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(newShareCode)}>
-                New code
-              </button>
-              <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(stopShare)}>
-                Stop share
-              </button>
-            </>
-          ) : (
-            <button type="button" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
-              Start share
-            </button>
-          )}
+          <button
+            type="button"
+            className="danger"
+            disabled={busy || !devices?.on}
+            onClick={() => void signOutAll()}
+          >
+            {busy ? "Signing out…" : "Sign out all browsers"}
+          </button>
         </div>
-      </div>
-      {share && share.peers.length > 0 && (
-        <ul className="rows" aria-label="Paired computers">
-          {share.peers.map((peer) => (
-            <li key={peer.id} className="card device">
-              <div className="card-title">{peer.name}</div>
-              <div className="card-status">
-                {peer.lastSeen > 0 ? `Last used ${ago(peer.lastSeen, now)}` : "Paired, not used yet"}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      <h2>Join another computer</h2>
-      <p className="note">{JOIN_NOTE}</p>
-      <JoinCard />
-      <h2>Companions</h2>
-      <p className="note">{COMPANIONS_NOTE}</p>
-      <CompanionsCard />
-      <h2>Run a task on this PC</h2>
-      <p className="note">{RUN_NOTE}</p>
-      <textarea
-        aria-label="Task for this PC"
-        rows={3}
-        placeholder="What should this computer do?"
-        value={task}
-        onChange={(e) => setTask(e.target.value)}
-      />
-      <div className="card-buttons">
-        <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
-          Run it here
-        </button>
-      </div>
-      <h2>Paired browsers</h2>
-      <p className="note">{DEVICES_NOTE}</p>
-      <StatusLine note={note} />
-      {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
-      {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
-      {devices?.on && devices.browsers.length > 0 && (
-        <ul className="rows" aria-label="Paired browsers">
-          {devices.browsers.map((browser, i) => (
-            <li key={`${browser.name}-${browser.firstSeen}-${i}`} className="card device">
-              <div className="card-title">{browser.name}</div>
-              <div className="card-status">{browserLine(browser, now)}</div>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="card-buttons">
-        <button
-          type="button"
-          className="danger"
-          disabled={busy || !devices?.on}
-          onClick={() => void signOutAll()}
-        >
-          {busy ? "Signing out…" : "Sign out all browsers"}
-        </button>
-      </div>
+      </section>
     </PageShell>
   );
 }

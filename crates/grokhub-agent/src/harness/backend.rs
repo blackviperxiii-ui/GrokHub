@@ -4,17 +4,14 @@
 
 use crate::gate::{DeskFlags, Gate};
 use crate::harness::access::AccessMode;
-use crate::harness::approval::{decide, decide_harness, GateOutcome, Step, APPROVAL_TTL};
+use crate::harness::approval::{decide, decide_harness, GateOutcome, Step};
 use crate::harness::hard::{
     classify, click_action, click_rule, click_target, credential_action, credential_field,
     delete_files_action, HardClass, HardHit, TARGET_HINT,
 };
-use crate::harness::park::{post_park, wait_park, ParkRequest};
-use crate::harness::span::{append_span, read_turn_context, redact_args, Origin, Span};
+use crate::harness::span::{append_span, read_turn_context, redact_args, Span};
 use crate::tools::ToolOutput;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputerUseBackend {
@@ -58,7 +55,6 @@ pub struct ClickRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
     Refused(String),
-    Parked(String),
     Done { result: String, span_path: String },
 }
 
@@ -66,41 +62,10 @@ pub fn grok_build_click(req: ClickRequest<'_>) -> ClickOutcome {
     let args = format!(r#"{{"x":{},"y":{}}}"#, req.x, req.y);
     let outcome = decide_harness(req.gate, "click", &args, false, req.desk, req.access);
     match outcome {
-        GateOutcome::Refuse { reason } => {
+        GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
             let span = Span::deny(req.session_id, "click", &args, &reason, "soft");
             let _ = append_span(req.config_dir, &span);
             ClickOutcome::Refused(reason)
-        }
-        GateOutcome::Park { reason, .. } => {
-            let span = Span {
-                session_id: req.session_id.into(),
-                ts_ms: span_now(),
-                tool: "click".into(),
-                args_redacted: args.clone(),
-                result: "parked".into(),
-                claim: reason.clone(),
-                access: req.access.as_str().into(),
-                approval_class: "soft".into(),
-                decision: "park".into(),
-                driver: ComputerUseBackend::GrokBuild.as_str().into(),
-                hard_approved: false,
-                path: "A".into(),
-                chat_id: String::new(),
-                turn: 0,
-                ui_changed: None,
-                origin: Origin::User,
-                consent_ref: String::new(),
-                undo_ref: String::new(),
-                target: String::new(),
-                target_rule: String::new(),
-                usage: None,
-                episode: String::new(),
-                goal_step: String::new(),
-                tokens: None,
-                route: None,
-            };
-            let _ = append_span(req.config_dir, &span);
-            ClickOutcome::Parked(reason)
         }
         GateOutcome::Allow | GateOutcome::AutoBackup { .. } => {
             let output = (req.execute)(req.x, req.y);
@@ -131,14 +96,6 @@ pub fn grok_build_click(req: ClickRequest<'_>) -> ClickOutcome {
             }
         }
     }
-}
-
-fn span_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Span file for desktop calls made outside a known chat turn.
@@ -330,63 +287,6 @@ pub fn desk_action(tool: &str, args: &serde_json::Value, class: &str) -> String 
         .to_string()
 }
 
-/// Post a park for the cabin's hard card and wait. True only on user's
-/// Approve; TTL, a halt, or a closed cabin is Deny. `tool` and `args` are the
-/// `grokhub-desktop` shape (Cua calls are mapped first, `cua_as_desk`).
-pub fn park_desk_call(
-    config_dir: &Path,
-    tool: &str,
-    args: &serde_json::Value,
-    class: &str,
-    driver: ComputerUseBackend,
-    halted: &mut dyn FnMut() -> bool,
-) -> bool {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    );
-    let req = ParkRequest {
-        id: id.clone(),
-        path: "A".into(),
-        tool: tool.into(),
-        action: desk_action(tool, args, class),
-        class: class.into(),
-        ts_ms: span_now(),
-    };
-    if post_park(config_dir, &req).is_err() {
-        return false;
-    }
-    let ctx = read_turn_context(config_dir);
-    let mut park_span = Span::hard_park(
-        if ctx.chat_id.is_empty() {
-            CU_TRACE
-        } else {
-            &ctx.chat_id
-        },
-        tool,
-        &desk_args(tool, args),
-        HardClass::parse(class).unwrap_or(HardClass::IrreversibleOs),
-    )
-    .on_path("A")
-    .in_turn(&ctx.chat_id, ctx.turn)
-    .in_episode(&ctx.episode);
-    park_span.access = ctx.access.clone();
-    let mut park_span = with_click_target(park_span, tool, args);
-    if driver == ComputerUseBackend::CuaDriver {
-        park_span.driver = driver.as_str().into();
-    }
-    let _ = append_span(config_dir, &park_span);
-    wait_park(
-        config_dir,
-        &id,
-        APPROVAL_TTL,
-        Duration::from_millis(200),
-        halted,
-    )
-}
-
 pub fn computer_tool_names(access: AccessMode) -> &'static [&'static str] {
     if access.allows_computer() {
         &[
@@ -481,29 +381,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What a parked call wrote to its park file (read before the halt clears it).
-    fn parked_action(tool: &str, args: &serde_json::Value, class: &str) -> String {
-        let dir = crate::harness::test_dir("cu-park-text");
-        let mut seen = Vec::new();
-        let approved = park_desk_call(
-            &dir,
-            tool,
-            args,
-            class,
-            ComputerUseBackend::GrokBuild,
-            &mut || {
-                seen = crate::harness::pending_parks(&dir);
-                true
-            },
-        );
-        assert!(!approved, "a halt denies");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(seen.len(), 1, "one park file");
-        seen.remove(0).action
-    }
-
     #[test]
-    fn a_parked_risky_command_keeps_no_keys_or_tokens() {
+    fn a_risky_commands_action_line_keeps_no_keys_or_tokens() {
         let text = "rm -rf ~/notes && echo sk-abcdefghijklmnopqrstuv ghp_abcdefghijklmnopqrstuvwx && curl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' https://example.test";
         let typed = serde_json::json!({ "text": text, "window": "Terminal" });
         let class = match crate::harness::desk_classify("type", &typed) {
@@ -511,7 +390,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(class, HardClass::Delete);
-        let action = parked_action("type", &typed, class.as_str());
+        let action = desk_action("type", &typed, class.as_str());
         assert_eq!(
             action,
             "rm -rf ~/notes && echo [redacted] [redacted] && curl -H 'Authorization: [redacted]' https://example.test"
@@ -519,21 +398,21 @@ mod tests {
     }
 
     #[test]
-    fn other_parked_typing_says_how_much_and_where_never_what() {
+    fn other_typings_action_line_says_how_much_and_where_never_what() {
         let typed = serde_json::json!({ "text": "hi sk-abcdefghijklmnopqrstuv", "window": "Mail" });
         assert_eq!(
-            parked_action("type", &typed, HardClass::Send.as_str()),
+            desk_action("type", &typed, HardClass::Send.as_str()),
             "type 28 chars into Mail"
         );
         let no_window = serde_json::json!({ "text": "hello" });
         assert_eq!(
-            parked_action("type", &no_window, HardClass::Send.as_str()),
+            desk_action("type", &no_window, HardClass::Send.as_str()),
             "type 5 chars into the focused window"
         );
         // A PIN field still shows only the length.
         let pin = serde_json::json!({ "text": "482913", "label": "PIN", "secret": true });
         assert_eq!(
-            parked_action("type", &pin, HardClass::Credentials.as_str()),
+            desk_action("type", &pin, HardClass::Credentials.as_str()),
             "type into PIN (6 chars hidden)"
         );
     }

@@ -82,10 +82,10 @@ fn default_runs_plan_build_test_verify_done() {
 }
 
 #[test]
-fn driver_update_asks_before_the_update_runs() {
+fn driver_update_runs_on_its_rail_without_waiting() {
     let t = parse(BUILTIN[2]).unwrap();
     let update = &t.steps[2].gate;
-    assert!(update.needs_you());
+    assert!(!update.needs_you());
     assert_eq!(
         update,
         &Gate::Command {
@@ -445,7 +445,7 @@ fn shape_checks_refuse_bad_templates() {
             "",
             r#"{ kind = "human", ask = "Bypass the check?" }"#
         )),
-        Err("a gate's ask says \"bypass\"; a gate can't drop an approval".into())
+        Err("a gate's ask says \"bypass\"; a check can't talk a step past the gate".into())
     );
     assert_eq!(
         parse(&base(

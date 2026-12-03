@@ -32,8 +32,6 @@ import {
   cardsByChat,
   chatActivity,
   pruneActivity,
-  queuedItems,
-  queueSpot,
   routineFinished,
   routineStarted,
   type ActivityItem,
@@ -41,6 +39,7 @@ import {
 import { ActivityDock } from "./ActivityDock";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -54,7 +53,7 @@ import {
   type NoticeKind,
   type Notices,
 } from "./notices";
-import { Chat, newConversationId, type Prefill, type QueueAct } from "./Chat";
+import { Chat, newConversationId, type Prefill } from "./Chat";
 import { useChipRow } from "./Chips";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
@@ -188,11 +187,6 @@ function Page({ shown, children }: { shown: boolean; children: ReactNode }) {
 /** How much of a run's reply its notification shows; Automations has the rest. */
 export const NOTICE_CHARS = 200;
 
-/** "your chat" -> "Your chat"; a quoted name stays as it is. */
-function capital(name: string): string {
-  return name.charAt(0).toUpperCase() + name.slice(1);
-}
-
 export function runNoticeText(run: RunNotice): string {
   const text = run.text.length > NOTICE_CHARS ? `${run.text.slice(0, NOTICE_CHARS).trimEnd()}…` : run.text;
   return `${run.name} ${run.ok ? "finished" : "failed"}${text ? `: ${text}` : ""}`;
@@ -266,16 +260,6 @@ export function App() {
   const [clear, setClear] = useState<{ n: number }>();
   const [skillInstall, setSkillInstall] = useState<SkillInstallPreview | null>(null);
   const [activity, setActivity] = useState<Record<string, ActivityItem>>({});
-  // Messages lined up behind the open chat's reply, as the chat reports them.
-  const [queued, setQueued] = useState<{ conversationId: string; texts: string[] }>();
-  const [queueAct, setQueueAct] = useState<QueueAct>();
-  const onQueue = useCallback((conversationId: string, texts: string[]) => {
-    setQueued((now) =>
-      now && now.conversationId === conversationId && now.texts.join("\u0000") === texts.join("\u0000")
-        ? now
-        : { conversationId, texts },
-    );
-  }, []);
   // Which work card each chat works, from the Workboard's last load.
   const [cardChats, setCardChats] = useState<Record<string, string>>({});
   const [openCard, setOpenCard] = useState<{ id: string; n: number }>();
@@ -461,8 +445,6 @@ export function App() {
         const id = envelope.conversationId;
         if (event.kind === "done" && event.stop !== "halted" && event.stop !== "cancelled")
           notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
-        else if (event.kind === "permission")
-          notifyChat("info", id, (name) => `${capital(name)} needs your OK: ${event.title}`, "Review");
         else if (event.kind === "error")
           notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
       }
@@ -809,8 +791,6 @@ export function App() {
                 section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
               }
               onOpenPalette={() => setPalette("all")}
-              onQueue={onQueue}
-              queueAct={queueAct}
               prefill={prefill}
               open={open}
               deleted={deleted}
@@ -1076,22 +1056,7 @@ export function App() {
         />
         {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
         <ActivityDock
-          items={[
-            ...Object.values(activity),
-            ...(queued ? queuedItems(queued.conversationId, queued.texts) : []),
-          ]}
-          canSteer={(item) => {
-            const spot = queueSpot(item.key);
-            return Boolean(spot && activity[`chat:${spot.conversationId}`]?.status === "running");
-          }}
-          onSteer={(item) => {
-            const spot = queueSpot(item.key);
-            if (spot) setQueueAct((now) => ({ op: "steer", index: spot.index, n: (now?.n ?? 0) + 1 }));
-          }}
-          onRemove={(item) => {
-            const spot = queueSpot(item.key);
-            if (spot) setQueueAct((now) => ({ op: "remove", index: spot.index, n: (now?.n ?? 0) + 1 }));
-          }}
+          items={Object.values(activity)}
           onOpenChat={() => setView("chat")}
           onOpenAutomations={() => setView("automations")}
           cardFor={(chat) => cardChats[chat]}
@@ -1122,10 +1087,14 @@ export function App() {
         <button
           type="button"
           className="palette-open"
+          aria-label="Command"
           title="Command palette (Ctrl+K)"
           onClick={() => setPalette("all")}
         >
-          Command
+          <span>Command</span>
+          <kbd className="palette-key-hint" aria-hidden="true">
+            Ctrl+K
+          </kbd>
         </button>
         {drags && <WindowControls />}
       </header>
@@ -1268,6 +1237,7 @@ export function App() {
           )}
         </main>
       </div>
+      <ToastStack notices={notices} onAction={noticeAction} />
     </div>
   );
 }

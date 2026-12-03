@@ -50,6 +50,7 @@ pub use grokhub_code::commit as code_commit;
 pub use grokhub_code::deploy as code_deploy;
 pub use grokhub_code::files as code_files;
 pub use grokhub_code::push as code_push;
+pub use grokhub_code::range as code_range;
 pub use grokhub_code::repo as code;
 pub use grokhub_code::runs as code_runs;
 pub use grokhub_code::secrets as code_secrets;
@@ -181,8 +182,8 @@ pub mod screenshot_offer;
 pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
-pub mod sessions_board;
 mod send_hold;
+pub mod sessions_board;
 pub mod settings;
 pub mod shell_update;
 pub mod ship_gate;
@@ -284,6 +285,8 @@ pub struct SettingsView {
     pub approvals: settings::Approvals,
     /// Settings → Defaults → Always collapse: thoughts start folded.
     pub always_collapse_thoughts: bool,
+    /// Settings → Defaults → Show thinking. Off hides Hangout thought cards.
+    pub show_thinking: bool,
     pub desktop_control: bool,
     pub theme: settings::Theme,
     /// Settings → About.
@@ -338,6 +341,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
             .to_string(),
         approvals: settings.approvals,
         always_collapse_thoughts: settings.always_collapse_thoughts,
+        show_thinking: settings.show_thinking,
         desktop_control: settings.desktop_control,
         theme: settings.theme,
         version: shell_update::version(),
@@ -1323,6 +1327,9 @@ async fn send_chat(
     // words it had.
     let untyped = untyped.unwrap_or_default();
     let typed = turns::typed_of(&state.config_dir, &conversation_id, &text, &untyped);
+    if let Some(ref reply) = reply_to {
+        history::note_quoted_reply(&state.config_dir, &conversation_id, reply, typed.as_str());
+    }
     // A chat opened from a Pulse card: its first message carries the card.
     let carry = state
         .card_carry
@@ -1351,7 +1358,10 @@ async fn send_chat(
     };
     let (mut text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
     if let Some(ref reply) = reply_to {
-        text = format!("{}{text}", grokhub_core::chat_meta::format_reply_context(reply));
+        text = format!(
+            "{}{text}",
+            grokhub_core::chat_meta::format_reply_context(reply)
+        );
     }
     let turn = Turn {
         text,
@@ -1379,8 +1389,8 @@ struct Turn {
     text: String,
     /// The words in `text` the person typed: only their `@` references expand.
     typed: grokhub_core::Typed,
-    /// `/plan` or a follow-up chip names it; otherwise the app reads the
-    /// message and picks Chat or Plan (`turns::pick_mode`).
+    /// `/plan` or a follow-up chip names it; otherwise the app sends the
+    /// message as a chat turn (`turns::pick_mode`).
     mode: Option<agent::SessionMode>,
     attachments: Vec<String>,
     /// The page's local clock, for the day a finished step's XP lands on.
@@ -1491,11 +1501,10 @@ async fn chat_turn(
     card_chat::turn_began(&conversation_id);
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     // A session the agent window started, while it shows it, has a lead: it
-    // plans first, until its first plan is approved.
+    // works its task list from the first message, with nothing to approve.
     let lead = state.code_sessions.holds(&conversation_id)
         && lead::is_lead(&state.config_dir, &conversation_id);
-    let approved = lead && lead::approved(&state.config_dir, &conversation_id);
-    let mode = lead::first_mode(mode, lead, approved)
+    let mode = lead::first_mode(mode, lead)
         .unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
     let session = session(state, &conversation_id);
     let config_dir = state.config_dir.clone();
@@ -1622,7 +1631,6 @@ async fn chat_turn(
                 );
             })
         });
-        let resume_to = app.clone();
         let board_dir = config_dir.clone();
         let stop = session.prompt_typed(
             &text,
@@ -1652,14 +1660,6 @@ async fn chat_turn(
         halt_watch.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(watcher) = watcher {
             let _ = watcher.join();
-        }
-        // An Allow that landed after the session's last look at its cards:
-        // the page sends the resume, so the step runs now and not with
-        // whatever message comes next.
-        if let Some(open) = session.episode().filter(|_| session.take_resume_owed()) {
-            let panel =
-                episode::resume_panel(&config_dir, &conversation_id, &open, session.frame());
-            let _ = resume_to.emit(episode::EPISODE_EVENT, &panel);
         }
         if stop
             .as_deref()
@@ -1824,37 +1824,7 @@ async fn transcribe(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn answer_permission(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    call_id: String,
-    answer: String,
-) -> Result<(), String> {
-    let answer = agent::parse_answer(&answer)?;
-    inbox::answered(&conversation_id, &call_id);
-    let session = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conversation_id)
-        .cloned()
-        .ok_or_else(|| "That chat is closed.".to_string())?;
-    // A notification for this ask comes down, and can't answer it after this.
-    #[cfg(desktop)]
-    os_extras::answered_in_window(&app, &conversation_id, &call_id, || {
-        session.answer(&call_id, answer)
-    });
-    #[cfg(mobile)]
-    {
-        let _ = app;
-        session.answer(&call_id, answer);
-    }
-    Ok(())
-}
-
-/// Answers a plan card, a question or a connector form in an open chat.
+/// Answers a question or a connector form in an open chat.
 #[tauri::command]
 fn answer_elicit(
     state: State<'_, ShellState>,
@@ -1912,29 +1882,14 @@ fn answer_inbox(
             grokhub_agent::harness::answer_park(&state.config_dir, &id, approve)?;
             Ok("answered".to_string())
         }
+        // No step waits on a person's yes now: either button only clears a
+        // permission row.
         "permission" => {
-            let answer = if approve {
-                grokhub_agent::PermAnswer::Allow
-            } else {
-                grokhub_agent::PermAnswer::Deny
-            };
             inbox::answered(&conversation_id, &id);
-            let session = state
-                .chats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&conversation_id)
-                .cloned()
-                .ok_or_else(|| "That chat is closed.".to_string())?;
             #[cfg(desktop)]
-            os_extras::answered_in_window(&app, &conversation_id, &id, || {
-                session.answer(&id, answer)
-            });
+            os_extras::answered_in_window(&app, &conversation_id, &id, || {});
             #[cfg(mobile)]
-            {
-                let _ = app;
-                session.answer(&id, answer);
-            }
+            let _ = app;
             Ok("answered".to_string())
         }
         "elicit" => {
@@ -2162,44 +2117,16 @@ fn episode_armed(state: State<'_, ShellState>, conversation_id: String) -> bool 
         .is_some_and(|s| s.episode_armed() || s.episode().is_some())
 }
 
-/// OK or Deny on a card the episode parked. True when the window should
-/// send the resume ([`agent::RESUME_TEXT`]) now: an Allow with no reply
-/// running, which no loop would pick up until the next message. The page is
-/// told where the episode stands (the watcher only runs with a prompt).
+/// What OK or Deny on an episode card answers now: no desktop step waits on
+/// an OK, so there is no card to answer. Kept until the page stops calling it.
+pub(crate) const NO_EPISODE_CARD: &str =
+    "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused.";
+
+/// The page's OK or Deny on an episode card. No step parks one any more, so
+/// this always answers [`NO_EPISODE_CARD`].
 #[tauri::command]
-async fn episode_answer(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    park_id: String,
-    approve: bool,
-) -> Result<bool, String> {
-    let session = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&conversation_id)
-        .cloned()
-        .ok_or_else(|| "That chat is closed.".to_string())?;
-    let config_dir = state.config_dir.clone();
-    off_main(move || {
-        let resume = session.answer_episode(&park_id, approve)?;
-        if let Some(open) = session.episode() {
-            let panel = episode::panel(
-                &config_dir,
-                &conversation_id,
-                &open.id,
-                open.started_ms,
-                grokhub_core::now_ms(),
-                session.frame(),
-                open.paused,
-                open.cua,
-            );
-            let _ = app.emit(episode::EPISODE_EVENT, &panel);
-        }
-        Ok(resume)
-    })
-    .await?
+async fn episode_answer() -> Result<bool, String> {
+    Err(NO_EPISODE_CARD.into())
 }
 
 /// Pause the open episode after the step it is on; the next message runs it
@@ -3592,7 +3519,7 @@ async fn get_home(
     home_read(home_args(&state, clock, conversation_id, None), home::page).await
 }
 
-/// Chat's side column: the PC Loadout tile, without reading the rest of Home.
+/// Chat's side column: the PC Rig tile, without reading the rest of Home.
 #[tauri::command]
 async fn get_pc_snapshot(
     state: State<'_, ShellState>,
@@ -4370,6 +4297,37 @@ async fn code_repo(state: State<'_, ShellState>) -> Result<code::Repo, String> {
 async fn code_diff(state: State<'_, ShellState>, path: String) -> Result<code::Diff, String> {
     let dir = workspace(&state);
     off_main(move || code::diff(&dir, &path)).await?
+}
+
+/// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
+#[tauri::command]
+async fn code_turn_mark(state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::mark_turn(&config, &dir)).await?
+}
+
+/// Code tab: the files a diff range changed, read only.
+#[tauri::command]
+async fn code_range_changes(
+    state: State<'_, ShellState>,
+    range: code_range::Range,
+) -> Result<code_range::Changes, String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::changes(&config, &dir, range)).await?
+}
+
+/// Code tab: one file's diff in a diff range, read only.
+#[tauri::command]
+async fn code_range_diff(
+    state: State<'_, ShellState>,
+    path: String,
+    range: code_range::Range,
+) -> Result<code::Diff, String> {
+    let dir = workspace(&state);
+    let config = state.config_dir.clone();
+    off_main(move || code_range::diff(&config, &dir, &path, range)).await?
 }
 
 /// Code tab: the app's built-in skills, read only.
@@ -5257,7 +5215,6 @@ fn start_card_queue(app: AppHandle) {
             };
             let now = grokhub_core::now_ms();
             let mode = match current(&state).approvals {
-                settings::Approvals::Ask => grokhub_core::wire::PermissionMode::Ask,
                 settings::Approvals::Auto => grokhub_core::wire::PermissionMode::Auto,
                 settings::Approvals::Always => grokhub_core::wire::PermissionMode::AlwaysApprove,
             };
@@ -7235,7 +7192,7 @@ async fn home_open_clip(index: usize) -> Result<(), String> {
     off_main(move || home_tiles::open_clip(index)).await?
 }
 
-/// Home's PC Loadout → Details: the hardware read as rows, or None until the
+/// Home's PC Rig → Details: the hardware read as rows, or None until the
 /// launch read lands.
 #[cfg(desktop)]
 #[tauri::command]
@@ -7377,26 +7334,26 @@ async fn pulse_live_current() -> Result<Option<pulse_live::LiveView>, String> {
     pulse_live::current()
 }
 
-/// Start the live checklist, or Allow the step waiting for an OK.
+/// Start the live checklist: every step runs with no OK asked per step.
 #[tauri::command]
 async fn pulse_live_allow(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::start_or_allow(&dir, grokhub_core::now_ms())).await?
+    off_main(move || pulse_live::start(&dir, grokhub_core::now_ms())).await?
 }
 
+/// Kept for the page: no step of a live fix waits for an OK.
 #[tauri::command]
-async fn pulse_live_deny(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
+async fn pulse_live_deny() -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || pulse_live::deny(&dir, grokhub_core::now_ms())).await?
+    pulse_live::deny()
 }
 
+/// Kept for the page: Start finishes before it returns, so nothing runs.
 #[tauri::command]
-async fn pulse_live_stop(state: State<'_, ShellState>) -> Result<pulse_live::LiveView, String> {
+async fn pulse_live_stop() -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || pulse_live::stop(&dir, grokhub_core::now_ms())).await?
+    pulse_live::stop()
 }
 
 #[tauri::command]
@@ -8666,12 +8623,14 @@ fn save_defaults(
     workspace: String,
     approvals: settings::Approvals,
     always_collapse_thoughts: bool,
+    show_thinking: bool,
 ) -> Result<SettingsView, String> {
     let next = with_defaults(
         current(&state),
         &workspace,
         approvals,
         always_collapse_thoughts,
+        show_thinking,
     );
     settings::save(&state.config_dir, &next)?;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
@@ -8684,11 +8643,13 @@ fn with_defaults(
     workspace: &str,
     approvals: settings::Approvals,
     always_collapse_thoughts: bool,
+    show_thinking: bool,
 ) -> ShellSettings {
     ShellSettings {
         workspace: workspace.trim().to_string(),
         approvals,
         always_collapse_thoughts,
+        show_thinking,
         ..settings
     }
 }
@@ -9098,16 +9059,6 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             )?;
             Ok(Value::Null)
         }
-        "answer_permission" => {
-            answer_permission(
-                app.clone(),
-                state,
-                drive(args)?,
-                arg(args, "callId")?,
-                arg(args, "answer")?,
-            )?;
-            Ok(Value::Null)
-        }
         "cancel_chat" => {
             cancel_chat(state, own(args)?);
             Ok(Value::Null)
@@ -9270,8 +9221,8 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
         ))?),
         "pulse_live_current" => out(block_on(pulse_live_current())?),
         "pulse_live_allow" => out(block_on(pulse_live_allow(state))?),
-        "pulse_live_deny" => out(block_on(pulse_live_deny(state))?),
-        "pulse_live_stop" => out(block_on(pulse_live_stop(state))?),
+        "pulse_live_deny" => out(block_on(pulse_live_deny())?),
+        "pulse_live_stop" => out(block_on(pulse_live_stop())?),
         "pulse_live_undo" => out(block_on(pulse_live_undo(state))?),
         "pulse_live_close" => out(block_on(pulse_live_close())?),
         "pulse_remind" => out(block_on(pulse_remind(
@@ -10529,7 +10480,6 @@ pub fn run() {
             voice_live::voice_speak,
             voice_live::get_voice_route,
             voice_live::set_voice_route,
-            answer_permission,
             answer_elicit,
             send_hold::undo_send_hold,
             helper_questions,
@@ -10616,6 +10566,9 @@ pub fn run() {
             export_memory_wiki,
             memory_graph,
             wipe_personal,
+            memory::undo_profile_cleanup,
+            memory::cleanup_raw_chat_noise,
+            memory::undo_raw_chat_noise,
             get_memory_files,
             save_memory_file,
             restore_memory_file,
@@ -10644,6 +10597,9 @@ pub fn run() {
             mcp_app_call_tool,
             code_repo,
             code_diff,
+            code_turn_mark,
+            code_range_changes,
+            code_range_diff,
             code_builtins,
             code_test_plan,
             code_test_run,
@@ -11591,13 +11547,22 @@ mod defaults_tests {
             personality: "pirate".into(),
             ..ShellSettings::default()
         };
-        let next = with_defaults(before, "  /work/notes ", settings::Approvals::Auto, true);
+        let next = with_defaults(
+            before,
+            "  /work/notes ",
+            settings::Approvals::Auto,
+            true,
+            true,
+        );
         assert_eq!(next.workspace, "/work/notes");
         assert_eq!(next.approvals, settings::Approvals::Auto);
         assert!(next.always_collapse_thoughts);
+        assert!(next.show_thinking);
         assert_eq!(next.personality, "pirate");
-        let back = with_defaults(next, "", settings::Approvals::Ask, false);
+        let back = with_defaults(next, "", settings::Approvals::Always, false, false);
+        assert_eq!(back.approvals, settings::Approvals::Always);
         assert!(!back.always_collapse_thoughts);
+        assert!(!back.show_thinking);
         assert_eq!(back.workspace, "");
     }
 }
@@ -11745,7 +11710,7 @@ mod web_command_tests {
         // The arms that steer a reply or answer its asks go through it;
         // stopping a reply stays open to the browser that started the chat.
         let body = remote_call_src();
-        for name in ["answer_elicit", "answer_permission", "steer_chat"] {
+        for name in ["answer_elicit", "steer_chat"] {
             assert!(arm(&body, name).contains("drive(args)?"), "{name}");
             assert!(!arm(&body, name).contains("own(args)?"), "{name}");
         }
@@ -12160,6 +12125,7 @@ mod web_command_tests {
             gate(RunOrigin::Window),
             RunGate {
                 mode: PermMode::Always,
+                readonly: false,
                 desktop: true,
                 origin: RunOrigin::Window,
             }
@@ -12169,6 +12135,7 @@ mod web_command_tests {
             web,
             RunGate {
                 mode: PermMode::Always,
+                readonly: false,
                 desktop: false,
                 origin: RunOrigin::Browser,
             }
@@ -12866,7 +12833,7 @@ mod web_command_tests {
     }
 
     /// Runs `text` in chat `chat` with `model` and the route a browser's send
-    /// gets (Ask, no desktop).
+    /// gets (Auto, no desktop).
     fn prompt_in_chat(
         dir: &std::path::Path,
         chat: &str,
@@ -12877,7 +12844,7 @@ mod web_command_tests {
             client: model,
             auth_kind: grokhub_agent::AuthKind::ApiKey,
             workspace: temp_dir(&format!("{chat}-ws")),
-            mode: grokhub_agent::PermMode::Ask,
+            mode: grokhub_agent::PermMode::Auto,
             desktop: false,
             session: crate::agent::SessionMode::Chat,
             voice: String::new(),

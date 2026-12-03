@@ -1,4 +1,4 @@
-//! What Loadout knows about one game on this PC, read without touching it.
+//! What Nyx Agent knows about one game on this PC, read without touching it.
 //!
 //! Round 3 item 35: a game's profile records the anti-cheat it uses. The
 //! probe only lists names: the game folder's top level (an `EasyAntiCheat`
@@ -142,7 +142,7 @@ pub fn profile<S: AsRef<str>>(
         Protection::None => Profile::default(),
         Protection::UserMode(name) | Protection::Kernel(name) => Profile {
             anti_cheat: Some(name.to_string()),
-            sign: Some("Loadout's game list".to_string()),
+            sign: Some("Nyx Agent's game list".to_string()),
         },
     }
 }

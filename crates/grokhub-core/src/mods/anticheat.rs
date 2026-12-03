@@ -34,7 +34,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ),
     (
         "ReShade and SweetFX",
-        "https://www.battleye.com/support/faq/ (blocked in PUBG, Fortnite and Islands of Nyne; Loadout treats them as blocked online under any anti-cheat)",
+        "https://www.battleye.com/support/faq/ (blocked in PUBG, Fortnite and Islands of Nyne; Nyx Agent treats them as blocked online under any anti-cheat)",
     ),
     (
         "anti-cheat tampering",
@@ -159,7 +159,7 @@ pub fn screen(plan: &Plan, entry: &Entry, profile: &Profile) -> Screen {
         .unwrap_or_else(|| "the game's anti-cheat".to_string());
     if let Some(file) = tampering(plan) {
         return Screen::Refused(format!(
-            "Loadout won't install this: {file} touches {ac}. Turning anti-cheat off or around it can get the account banned, so Loadout never does it."
+            "Nyx Agent won't install this: {file} touches {ac}. Turning anti-cheat off or around it can get the account banned, so Nyx Agent never does it."
         ));
     }
     if !profile.protected() {
@@ -173,7 +173,7 @@ pub fn screen(plan: &Plan, entry: &Entry, profile: &Profile) -> Screen {
     };
     if entry.allowed.contains(&Mode::Online) {
         return Screen::Refused(format!(
-            "Loadout won't install this: {file} is {kind}, and {} is played online under {ac}, which blocks it.",
+            "Nyx Agent won't install this: {file} is {kind}, and {} is played online under {ac}, which blocks it.",
             entry.name
         ));
     }

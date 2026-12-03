@@ -107,7 +107,7 @@ pub fn search_schema() -> Value {
     json!({
         "type": "function",
         "name": SEARCH,
-        "description": "Search mods for a game on its sanctioned mod sources (official APIs only). Returns names, ids, authors, downloads and summaries. A game Loadout won't mod returns the reason: tell the user that reason as given.",
+        "description": "Search mods for a game on its sanctioned mod sources (official APIs only). Returns names, ids, authors, downloads and summaries. A game Nyx Agent won't mod returns the reason: tell the user that reason as given.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -143,7 +143,7 @@ pub fn installed_schema() -> Value {
     json!({
         "type": "function",
         "name": INSTALLED,
-        "description": "The mods installed for a game on this PC: Loadout's own installs, Workshop items and WoW addons.",
+        "description": "The mods installed for a game on this PC: Nyx Agent's own installs, Workshop items and WoW addons.",
         "parameters": {
             "type": "object",
             "properties": {"game": game_prop()},
@@ -203,13 +203,13 @@ fn allowed_game(args: &Value) -> Result<&'static Entry, String> {
     }
     let Some(entry) = find_game(&raw) else {
         return Err(format!(
-            "Loadout won't mod {raw}: {}",
+            "Nyx Agent won't mod {raw}: {}",
             allowlist::UNKNOWN_REASON
         ));
     };
     match allowlist::check(entry.id) {
         Check::Allowed(e) => Ok(e),
-        Check::Blocked(reason) => Err(format!("Loadout won't mod {}: {reason}", entry.name)),
+        Check::Blocked(reason) => Err(format!("Nyx Agent won't mod {}: {reason}", entry.name)),
     }
 }
 
@@ -361,7 +361,7 @@ mod tests {
             for name in [SEARCH, DETAIL, INSTALLED, PREPARE] {
                 let out = call(name, json!({"game": game, "id": "1"}));
                 assert!(out.failed, "{name} {game}");
-                assert!(out.text.starts_with("Loadout won't mod"), "{}", out.text);
+                assert!(out.text.starts_with("Nyx Agent won't mod"), "{}", out.text);
             }
         }
         let apex = call(SEARCH, json!({"game": "apex"}));
@@ -421,7 +421,7 @@ mod tests {
     fn the_four_tools_are_deferred_and_prepare_hides_in_readonly_sessions() {
         use crate::gate::{Gate, PermMode};
         let gate = |readonly| Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: readonly,
             attended: true,
             desktop: false,
@@ -462,7 +462,7 @@ mod tests {
         );
         assert_eq!(
             crate::gate::decide(&gate(false), PREPARE, false, None),
-            crate::gate::Decision::Ask
+            crate::gate::Decision::Run
         );
         crate::tools::registry::set_enabled_for_tests(None);
     }

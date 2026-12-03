@@ -1,11 +1,11 @@
-//! The Loadout addon for The Elder Scrolls Online (`addons/eso/Loadout/`),
+//! The Nyx Agent addon for The Elder Scrolls Online (`addons/eso/Loadout/`),
 //! built into the app, and what it saved.
 //!
 //! The addon only listens to ZeniMax's public addon events and writes the
 //! `LoadoutDB` saved variable (see its README). The app installs it into a
 //! server folder's `AddOns/Loadout` (`live` for NA, `liveeu` for EU) when the
 //! user clicks Install, keeps that copy in step with the version built in,
-//! and removes only that folder on Remove. A `Loadout` folder this app
+//! and removes only that folder on Remove. A `Nyx Agent` folder this app
 //! didn't write is never touched. `SavedVariables/Loadout.lua` is read as
 //! data with the WoW saved-variables parser and never run.
 
@@ -23,7 +23,7 @@ pub const NAME: &str = "The Elder Scrolls Online";
 pub const MANIFEST: &str = include_str!("../../../addons/eso/Loadout/Loadout.txt");
 pub const LUA: &str = include_str!("../../../addons/eso/Loadout/Loadout.lua");
 
-pub const FOLDER: &str = "Loadout";
+pub const FOLDER: &str = "Nyx Agent";
 const MANIFEST_FILE: &str = "Loadout.txt";
 const LUA_FILE: &str = "Loadout.lua";
 /// The manifest line that marks a copy this app wrote.
@@ -100,7 +100,7 @@ pub enum AddonState {
     Outdated {
         version: String,
     },
-    /// A `Loadout` folder this app didn't write; left alone.
+    /// A `Nyx Agent` folder this app didn't write; left alone.
     Foreign,
 }
 
@@ -140,7 +140,7 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 pub fn install(server_dir: &Path) -> Result<(), String> {
     if state(server_dir) == AddonState::Foreign {
         return Err(format!(
-            "{} already holds an addon named {FOLDER} that Loadout didn't install, so it was left alone.",
+            "{} already holds an addon named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             addon_dir(server_dir).display()
         ));
     }
@@ -159,7 +159,7 @@ pub fn remove(server_dir: &Path) -> Result<(), String> {
     match state(server_dir) {
         AddonState::NotInstalled => Ok(()),
         AddonState::Foreign => Err(format!(
-            "{} is an addon Loadout didn't install, so it was left alone.",
+            "{} is an addon Nyx Agent didn't install, so it was left alone.",
             addon_dir(server_dir).display()
         )),
         AddonState::Current { .. } | AddonState::Outdated { .. } => {

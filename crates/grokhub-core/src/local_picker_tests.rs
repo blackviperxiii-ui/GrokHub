@@ -125,7 +125,7 @@ fn a_cpu_without_avx_hides_local_ai() {
     assert_eq!(tier(&p), "T0");
     assert_eq!(
         why(&picks, "Gemma 4 E2B"),
-        "This CPU has no AVX, so local AI is off and Loadout uses the cloud."
+        "This CPU has no AVX, so local AI is off and Nyx Agent uses the cloud."
     );
 }
 
@@ -295,7 +295,7 @@ fn a_24_gb_gpu_gets_the_fast_26b_a4b_and_never_picks_an_optional_model() {
     assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
     assert_eq!(
         why(&picks, "Optional 30B"),
-        "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: Loadout never picks it for you."
+        "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: Nyx Agent never picks it for you."
     );
 }
 
@@ -645,5 +645,35 @@ fn auto_home_keeps_the_only_file_and_prefers_a_capable_fast_one() {
     assert!(
         (own_speed(3_258 * 1_024 * 1_024) - OWN_REF_TOK_S).abs() < 1e-6,
         "the size reference matches the published tiny-model speed"
+    );
+}
+
+#[test]
+fn small_or_corrupt_unknown_gguf_cannot_hijack_auto_home() {
+    let chat = local_models()
+        .iter()
+        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
+        .expect("chat model");
+    let installed = AutoFile {
+        path: PathBuf::from("/models").join(chat.file),
+        model: Some(chat),
+        bytes: chat.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let embed = AutoFile {
+        path: PathBuf::from("/models/nomic-embed.gguf"),
+        model: None,
+        bytes: 150 * 1_024 * 1_024,
+        measured: None,
+    };
+    let corrupt = AutoFile {
+        path: PathBuf::from("/models/broken.gguf"),
+        model: None,
+        bytes: 0,
+        measured: None,
+    };
+    assert_eq!(
+        auto_home(&[installed.clone(), embed, corrupt]),
+        Some(installed.path)
     );
 }

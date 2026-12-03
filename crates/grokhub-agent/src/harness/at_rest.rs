@@ -621,10 +621,12 @@ fn record_key_id(config_dir: &Path, id: &str) -> Result<(), String> {
 
 /// Write a whole file through a 0600 temp file and a rename.
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = path.parent().ok_or("no parent dir")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -748,14 +750,19 @@ pub fn migrate_file(key: &LearnedKey, path: &Path, aad: &str) -> Result<bool, St
     // already; this check reads one small chunk, not the whole log.
     let mut head = [0u8; 64];
     let n = f.read(&mut head).map_err(|e| e.to_string())?;
-    let head = String::from_utf8_lossy(&head[..n]);
-    if head.trim_start().is_empty() || is_sealed_line(head.trim_start()) {
+    let start = head[..n]
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(n);
+    let tail = &head[start..n];
+    if (tail.is_empty() && n < head.len()) || tail.starts_with(SEALED_PREFIX.as_bytes()) {
         return Ok(false);
     }
-    let mut text = head.into_owned();
+    let mut raw = head[..n].to_vec();
     f.take(MIGRATE_CAP)
-        .read_to_string(&mut text)
+        .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw);
     let mut out = String::with_capacity(text.len() * 2);
     for row in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if is_sealed_line(row) {
@@ -920,7 +927,7 @@ mod tests {
         );
         let message = Locked::Unavailable.message();
         assert!(
-            message.starts_with("Your private data is locked because Loadout can't access your ")
+            message.starts_with("Your private data is locked because Nyx Agent can't access your ")
         );
         assert!(message.contains("Nothing was deleted."));
         assert!(!message.contains("keyring") && !message.contains("GrokHub"));
@@ -1072,5 +1079,24 @@ mod tests {
             !d.join("amr/nodes/fact-boat.sealed").exists()
                 && !d.join("amr/nodes/fact-boat.md").exists()
         );
+    }
+
+    #[test]
+    fn migrate_file_handles_multibyte_utf8_straddling_64_byte_boundary() {
+        let (d, _store, _g) = dir("utf8-boundary");
+        let key = write_key(&d).unwrap();
+        let path = d.join("consent.jsonl");
+        let mut line = "{\"k\":\"".to_string();
+        while line.len() < 62 {
+            line.push('a');
+        }
+        line.push('—'); // 3-byte em-dash straddling byte 64
+        line.push_str("\"}\n");
+        fs::write(&path, &line).unwrap();
+        assert_eq!(migrate_file(&key, &path, AAD_CONSENT), Ok(true));
+        let disk = fs::read_to_string(&path).unwrap();
+        let opened = read_sealed_jsonl(&d, &disk, AAD_CONSENT, true);
+        assert_eq!(opened.locked, None);
+        assert_eq!(opened.lines, vec![line.trim_end_matches('\n').to_string()]);
     }
 }

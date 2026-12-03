@@ -1,11 +1,11 @@
-//! The Loadout addon for World of Warcraft (`addons/wow/Loadout/`), built
+//! The Nyx Agent addon for World of Warcraft (`addons/wow/Loadout/`), built
 //! into the app.
 //!
 //! The addon only listens to Blizzard's public addon events and writes the
 //! `LoadoutDB` saved variable (see its README). The app installs it into a
 //! flavor's `Interface/AddOns/Loadout` when the user clicks Install, keeps
 //! that copy in step with the version built into the app, and removes only
-//! that folder on Remove. A folder named `Loadout` that this app didn't
+//! that folder on Remove. A folder named `Nyx Agent` that this app didn't
 //! write is never touched.
 //!
 //! WoW marks an addon whose `## Interface:` is older than the client as out
@@ -22,7 +22,7 @@ pub const TOC: &str = include_str!("../../../addons/wow/Loadout/Loadout.toc");
 pub const LUA: &str = include_str!("../../../addons/wow/Loadout/Loadout.lua");
 
 /// The addon's folder and file names under `Interface/AddOns`.
-pub const FOLDER: &str = "Loadout";
+pub const FOLDER: &str = "Nyx Agent";
 const TOC_FILE: &str = "Loadout.toc";
 const LUA_FILE: &str = "Loadout.lua";
 /// The toc line that marks a copy this app wrote.
@@ -151,7 +151,7 @@ pub enum AddonState {
     Outdated {
         version: String,
     },
-    /// A `Loadout` folder this app didn't write; left alone.
+    /// A `Nyx Agent` folder this app didn't write; left alone.
     Foreign,
 }
 
@@ -191,7 +191,7 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 pub fn install(install: &Path, flavor_dir: &Path) -> Result<(), String> {
     if state(flavor_dir) == AddonState::Foreign {
         return Err(format!(
-            "{} already holds an addon named {FOLDER} that Loadout didn't install, so it was left alone.",
+            "{} already holds an addon named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             addon_dir(flavor_dir).display()
         ));
     }
@@ -210,7 +210,7 @@ pub fn remove(flavor_dir: &Path) -> Result<(), String> {
     match state(flavor_dir) {
         AddonState::NotInstalled => Ok(()),
         AddonState::Foreign => Err(format!(
-            "{} is an addon Loadout didn't install, so it was left alone.",
+            "{} is an addon Nyx Agent didn't install, so it was left alone.",
             addon_dir(flavor_dir).display()
         )),
         AddonState::Current { .. } | AddonState::Outdated { .. } => {
@@ -241,7 +241,7 @@ pub fn sync(install_root: &Path, flavor_dir: &Path) -> Result<bool, String> {
 /// Install or update the addon in every flavor of an install that lacks
 /// it or has an older copy, on the user's one click. Each flavor's result
 /// comes back; a flavor already current, or holding someone else's
-/// `Loadout` folder, is left alone and not listed.
+/// `Nyx Agent` folder, is left alone and not listed.
 pub fn install_all(install_root: &Path) -> Vec<(WowFlavor, Result<(), String>)> {
     states(install_root)
         .into_iter()
@@ -421,7 +421,7 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         for f in ["_retail_", "_classic_", "_anniversary_", "_classic_era_"] {
             std::fs::create_dir_all(root.join(f).join("WTF")).unwrap();
         }
-        // Someone else's Loadout folder in Classic Era stays as it is.
+        // Someone else's Nyx Agent folder in Classic Era stays as it is.
         let foreign = root.join("_classic_era_/Interface/AddOns/Loadout");
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("Loadout.toc"), "## Interface: 11509\n").unwrap();
@@ -470,7 +470,7 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         assert_eq!(names(&retail.join("interface")), vec!["Addons"]);
         assert_eq!(
             names(&retail.join("interface/Addons")),
-            vec!["Details", "Loadout"]
+            vec!["Details", "Nyx Agent"]
         );
         assert!(addon_dir(&retail).join("Loadout.toc").is_file());
         assert!(state(&retail).installed());

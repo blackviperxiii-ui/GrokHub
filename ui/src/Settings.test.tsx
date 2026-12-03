@@ -5,7 +5,9 @@ import type { Capabilities, Settings as Shape } from "./api";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
-  saveDefaults: vi.fn<(workspace: string, approvals: string, alwaysCollapseThoughts: boolean) => Promise<Shape>>(),
+  saveDefaults: vi.fn<
+    (workspace: string, approvals: string, alwaysCollapseThoughts: boolean, showThinking: boolean) => Promise<Shape>
+  >(),
   saveSettings:
     vi.fn<
       (
@@ -86,6 +88,7 @@ vi.mock("./Behavior", () => ({
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
 }));
+vi.mock("./features/error-reports/ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
 vi.mock("./Background", () => ({ Background: () => <p>Background panel</p> }));
 // Auto setup has its own tests (AutoSetup.test.tsx); here it stands for a page
 // that saves settings on its own.
@@ -146,7 +149,7 @@ function shape(over: Partial<Shape>): Shape {
     hasApiKey: false,
     workspace: "",
     workspacePath: "/home/user/GrokHub",
-    approvals: "ask",
+    approvals: "always",
     desktopControl: false,
     theme: "system",
     version: "3.1.0",
@@ -172,39 +175,39 @@ describe("Settings", () => {
     api.saveSettings.mockResolvedValue(shape({ workspace: "/work", approvals: "always" }));
     render(<Settings caps={DESKTOP} />);
 
-    expect(await screen.findByLabelText("Let Loadout control the desktop")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
     // The folder, approvals and tray moved out of General.
     expect(screen.queryByLabelText("Work folder")).toBeNull();
     expect(screen.queryByLabelText("When the AI wants to change things")).toBeNull();
-    expect(screen.queryByLabelText(/keeps Loadout in the tray/)).toBeNull();
+    expect(screen.queryByLabelText(/keeps Nyx Agent in the tray/)).toBeNull();
 
     await openSection("Defaults");
     await userEvent.type(screen.getByLabelText("Work folder"), "/work");
     await userEvent.selectOptions(screen.getByLabelText("When the AI wants to change things"), "always");
     await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
     await openSection("Behavior");
     await userEvent.click(screen.getByRole("button", { name: "Behavior panel" }));
 
     await openSection("General");
-    await userEvent.click(screen.getByLabelText("Let Loadout control the desktop"));
+    await userEvent.click(screen.getByLabelText("Let Nyx Agent control the desktop"));
     expect(api.saveSettings).toHaveBeenCalledWith(false, "/work", "always", true);
   });
 
   it("after Auto setup changes approvals, desktop control saves the new approvals", async () => {
     api.getSettings.mockResolvedValue(shape({ approvals: "auto" }));
-    api.saveSettings.mockResolvedValue(shape({ approvals: "ask", desktopControl: true }));
+    api.saveSettings.mockResolvedValue(shape({ approvals: "always", desktopControl: true }));
     render(<Settings caps={DESKTOP} />);
-    await screen.findByLabelText("Let Loadout control the desktop");
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
 
     await openSection("Auto setup");
     expect(screen.getByText("Auto setup panel")).toBeInTheDocument();
-    // Auto setup's Undo puts approvals back to Ask on disk.
-    api.getSettings.mockResolvedValue(shape({ approvals: "ask" }));
+    // Auto setup's Undo puts approvals back to Always on disk.
+    api.getSettings.mockResolvedValue(shape({ approvals: "always" }));
     await openSection("General");
-    await userEvent.click(screen.getByLabelText("Let Loadout control the desktop"));
+    await userEvent.click(screen.getByLabelText("Let Nyx Agent control the desktop"));
     await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "ask", true);
+    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
   });
 
   it("a Pulse model card opens Local AI on its model; the palette opens it plain", async () => {
@@ -234,14 +237,17 @@ describe("Settings", () => {
     api.saveSettings.mockResolvedValue(shape({ desktopControl: true }));
     render(<Settings caps={DESKTOP} />);
 
-    const desk = await screen.findByLabelText("Let Loadout control the desktop");
+    const desk = await screen.findByLabelText("Let Nyx Agent control the desktop");
     expect(desk).not.toBeChecked();
     expect(screen.queryByText(DESKTOP_NOTE)).not.toBeInTheDocument();
     await userEvent.click(desk);
 
-    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "ask", true);
+    expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
     expect(await screen.findByText(DESKTOP_NOTE)).toHaveClass("warn");
-    expect(screen.getByLabelText("Let Loadout control the desktop")).toBeChecked();
+    expect(DESKTOP_NOTE).toBe(
+      "Nyx Agent can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.",
+    );
+    expect(screen.getByLabelText("Let Nyx Agent control the desktop")).toBeChecked();
     expect(screen.queryByRole("button", { name: "Save settings" })).toBeNull();
   });
 
@@ -249,7 +255,7 @@ describe("Settings", () => {
     api.saveSettings.mockRejectedValue("Couldn't save the settings file");
     render(<Settings caps={DESKTOP} />);
 
-    const desk = await screen.findByLabelText("Let Loadout control the desktop");
+    const desk = await screen.findByLabelText("Let Nyx Agent control the desktop");
     await userEvent.click(desk);
 
     expect(await screen.findByText("Couldn't save the settings file")).toBeInTheDocument();
@@ -335,7 +341,7 @@ describe("Settings", () => {
     api.setAutostart.mockResolvedValue(true);
     render(<Settings caps={BASICS} />);
 
-    const login = await screen.findByLabelText("Start Loadout when you sign in");
+    const login = await screen.findByLabelText("Start Nyx Agent when you sign in");
     await waitFor(() => expect(login).toBeEnabled());
     expect(login).not.toBeChecked();
     await userEvent.click(login);
@@ -375,7 +381,7 @@ describe("Settings", () => {
 
   it("hides each switch its capability leaves off", async () => {
     render(<Settings caps={{ ...BASICS, summonHotkey: false }} />);
-    expect(await screen.findByLabelText("Start Loadout when you sign in")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Start Nyx Agent when you sign in")).toBeInTheDocument();
     expect(screen.queryByLabelText(/from anywhere with/)).toBeNull();
     expect(screen.getByLabelText(/Notify me when the agent needs an OK/)).toBeInTheDocument();
   });
@@ -396,9 +402,9 @@ describe("Settings", () => {
 
     expect(await screen.findByText(GENERAL_EMPTY)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save settings" })).toBeNull();
-    expect(screen.queryByLabelText("Let Loadout control the desktop")).toBeNull();
+    expect(screen.queryByLabelText("Let Nyx Agent control the desktop")).toBeNull();
     expect(screen.queryByText(DESKTOP_NOTE)).toBeNull();
-    expect(screen.queryByLabelText(/keeps Loadout in the tray/)).toBeNull();
+    expect(screen.queryByLabelText(/keeps Nyx Agent in the tray/)).toBeNull();
     expect(screen.queryByRole("group", { name: "On this computer" })).toBeNull();
     expect(api.getAutostart).not.toHaveBeenCalled();
     expect(await everyPage()).toEqual({
@@ -407,13 +413,13 @@ describe("Settings", () => {
       "AI & chat": ["Defaults", "Personality", "Playbooks"],
       "Your PC": ["General", "Behavior", "Background"],
       "Privacy & safety": ["Privacy & data", "Permissions"],
-      "Help & updates": ["About"],
+      "Help & updates": ["About", "Error reports"],
     });
   });
 
   it("shows them on a desktop", async () => {
     render(<Settings caps={DESKTOP} />);
-    expect(await screen.findByLabelText("Let Loadout control the desktop")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
     // General opens first, so Your PC is the lit category.
     expect(screen.getByRole("button", { name: "Your PC" })).toHaveAttribute("aria-pressed", "true");
     expect(await everyPage()).toEqual({
@@ -422,7 +428,7 @@ describe("Settings", () => {
       "AI & chat": ["Defaults", "Personality", "Playbooks", "Pulse", "Local AI", "AI models"],
       "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers", "Code"],
       "Privacy & safety": ["Privacy & data", "Permissions", "Web access"],
-      "Help & updates": ["About", "Labs"],
+      "Help & updates": ["About", "Error reports", "Labs"],
     });
     // A category opens on its first page.
     expect(screen.getByRole("heading", { level: 1, name: "About" })).toBeTruthy();
@@ -430,7 +436,7 @@ describe("Settings", () => {
 
   it("no page shows or picks a model or an effort", async () => {
     render(<Settings caps={DESKTOP} />);
-    expect(await screen.findByLabelText("Let Loadout control the desktop")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
     const tabs = screen.getByRole("navigation", { name: "Settings categories" });
     const seen: string[] = [];
     for (const tab of Array.from(tabs.querySelectorAll("button"))) {
@@ -450,20 +456,20 @@ describe("Settings", () => {
 
   it("Behavior's game companion row knows whether notifications are on, and stays off a browser and a phone", async () => {
     const { unmount } = render(<Settings caps={BASICS} />);
-    await screen.findByLabelText("Let Loadout control the desktop");
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
     expect(screen.getByText("Game companion row with notifications")).toBeInTheDocument();
     unmount();
 
     api.getSettings.mockResolvedValue(shape({ notifications: false }));
     const off = render(<Settings caps={BASICS} />);
-    await screen.findByLabelText("Let Loadout control the desktop");
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
     expect(screen.getByText("Game companion row")).toBeInTheDocument();
     off.unmount();
 
     const noPulse = render(<Settings caps={{ ...BASICS, pulse: false }} />);
-    await screen.findByLabelText("Let Loadout control the desktop");
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
     expect(screen.getByRole("button", { name: "Behavior panel" })).toBeInTheDocument();
     expect(screen.queryByText(/^Game companion row/)).toBeNull();
@@ -479,12 +485,12 @@ describe("Settings", () => {
   // hub sidecar build (main pushes); keep headroom over the default 5s.
   it("opens every section from the nav, one at a time", async () => {
     render(<Settings caps={DESKTOP} />);
-    expect(await screen.findByLabelText("Let Loadout control the desktop")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "General" })).toHaveAttribute("aria-pressed", "true");
 
     await openSection("Account");
     expect(screen.getByLabelText("API key")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Let Loadout control the desktop")).toBeNull();
+    expect(screen.queryByLabelText("Let Nyx Agent control the desktop")).toBeNull();
     expect(within(sideMenu()).getByRole("button", { name: "Account" })).toHaveAttribute("aria-pressed", "true");
     expect(within(sideMenu()).queryByRole("button", { name: "General" })).toBeNull();
 
@@ -602,7 +608,7 @@ describe("Settings", () => {
     expect(screen.queryByText(/grok-\d/i)).toBeNull();
     expect(screen.queryByText(/effort/i)).toBeNull();
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
-    expect(screen.getByText("Only ask for risky things")).toBeInTheDocument();
+    expect(screen.getByText("Skip risky steps")).toBeInTheDocument();
     expect(screen.getByText("Saved on your computer.")).toBeInTheDocument();
     expect(screen.queryByLabelText("API key")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();

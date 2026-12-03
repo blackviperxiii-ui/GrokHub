@@ -5,7 +5,6 @@ import { DOCK_MAX, dockItems, dockSummary, stepsLine, type ActivityItem } from "
 const STATUS_WORD: Record<ActivityItem["status"], string> = {
   running: "Running",
   waiting: "Waiting on you",
-  queued: "Queued",
   done: "Done",
   failed: "Failed",
 };
@@ -20,9 +19,6 @@ export function ActivityDock({
   onOpenAutomations,
   cardFor,
   onOpenCard,
-  canSteer,
-  onSteer,
-  onRemove,
   now: fixedNow,
 }: {
   items: ActivityItem[];
@@ -31,12 +27,6 @@ export function ActivityDock({
   /** The work card a chat works, if any (keyed by conversation id). */
   cardFor?: (conversationId: string) => string | undefined;
   onOpenCard?: (cardId: string) => void;
-  /** A queued message can join the running reply now. */
-  canSteer?: (item: ActivityItem) => boolean;
-  /** Steer now: the queued message joins the running reply at its next step. */
-  onSteer?: (item: ActivityItem) => void;
-  /** Remove: the queued message leaves the line (its words go back to the box). */
-  onRemove?: (item: ActivityItem) => void;
   /** Tests pin the clock; the app ticks it so finished items age out. */
   now?: number;
 }) {
@@ -90,20 +80,7 @@ export function ActivityDock({
                 </div>
               )}
               {stepsLine(item) && <div className="activity-steps">{stepsLine(item)}</div>}
-              {item.kind === "queued" ? (
-                <div className="activity-buttons">
-                  {canSteer?.(item) && onSteer && (
-                    <button type="button" className="quiet" onClick={() => onSteer(item)}>
-                      Steer now
-                    </button>
-                  )}
-                  {onRemove && (
-                    <button type="button" className="quiet" onClick={() => onRemove(item)}>
-                      Remove
-                    </button>
-                  )}
-                </div>
-              ) : (
+              <div className="activity-buttons">
                 <button
                   type="button"
                   className="quiet"
@@ -119,22 +96,22 @@ export function ActivityDock({
                       : "Open chat"
                     : "Open result"}
                 </button>
-              )}
-              {(() => {
-                const card = item.kind === "chat" ? cardFor?.(item.key.slice("chat:".length)) : undefined;
-                return card && onOpenCard ? (
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenCard(card);
-                    }}
-                  >
-                    Open card
-                  </button>
-                ) : null;
-              })()}
+                {(() => {
+                  const card = item.kind === "chat" ? cardFor?.(item.key.slice("chat:".length)) : undefined;
+                  return card && onOpenCard ? (
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenCard(card);
+                      }}
+                    >
+                      Open card
+                    </button>
+                  ) : null;
+                })()}
+              </div>
             </li>
           ))}
           {more > 0 && <li className="activity-more">{more} more</li>}

@@ -534,6 +534,52 @@ fn chip_rows_become_signals_for_the_chip_and_its_surface() {
 }
 
 #[test]
+fn reactions_become_tone_signals_for_the_answers_shape() {
+    use super::sources;
+    use crate::chat_meta::{sentiment_of, tone_features, Sentiment};
+    let subjects = |v: &[Signal]| -> Vec<(Kind, String)> {
+        v.iter()
+            .map(|s| (s.kind, s.subject.as_str().to_string()))
+            .collect()
+    };
+    let tone = |kind: Kind, id: &str| (kind, format!("tone:{id}"));
+    let short_code = tone_features("Run this:\n```sh\nls\n```");
+    let react = |emoji: &str| {
+        let (sentiment, rating) = sentiment_of(emoji);
+        sources::reaction(&short_code, sentiment, f64::from(rating.abs()), T0)
+    };
+    // 🔥 is strong: each tag twice.
+    assert_eq!(
+        subjects(&react("🔥")),
+        vec![
+            tone(Kind::Liked, "short"),
+            tone(Kind::Liked, "short"),
+            tone(Kind::Liked, "code"),
+            tone(Kind::Liked, "code"),
+        ]
+    );
+    assert_eq!(
+        subjects(&react("👍")),
+        vec![tone(Kind::Liked, "short"), tone(Kind::Liked, "code")]
+    );
+    assert_eq!(subjects(&react("👎")).len(), 4);
+    assert!(react("👎").iter().all(|s| s.kind == Kind::Disliked));
+    assert_eq!(
+        subjects(&react("🤔")),
+        vec![tone(Kind::Corrected, "clarity")]
+    );
+    assert_eq!(subjects(&react("😂")), vec![tone(Kind::Liked, "fun")]);
+    assert!(react("🦄").is_empty());
+    // A quoted correction (-2 at half weight) is a single dislike per tag.
+    assert_eq!(
+        subjects(&sources::reaction(&["long"], Sentiment::Negative, 1.0, T0)),
+        vec![tone(Kind::Disliked, "long")]
+    );
+    // A tag that isn't an id never becomes a subject.
+    assert!(sources::reaction(&["two words"], Sentiment::Positive, 1.0, T0).is_empty());
+}
+
+#[test]
 fn card_events_become_signals_and_a_read_card_closed_is_not_a_no() {
     use super::sources;
     use crate::card_signals::{signal_for, CardEvent};
@@ -782,11 +828,9 @@ fn a_plan_reply_pick_counts_for_it_and_against_the_replies_passed_over() {
     // A question's option is the agent's words: it never becomes a subject.
     assert_eq!(reply_subject("ask:deploy to prod now"), None);
     assert_eq!(reply_picked("ask:deploy to prod now", T0), Vec::new());
-    // Every reply counted as passed over is one a plan card always shows.
-    let shown = crate::reply_chips::plan_reply_chips("Just do it.", &crate::ChipMemory::default());
-    for id in PLAN_REPLIES {
-        assert!(shown.iter().any(|c| c.key == format!("plan:{id}")), "{id}");
-    }
+    // Every reply counted as passed over is one an old plan card always
+    // showed; no card offers them now, but a saved pick still reads.
+    assert_eq!(PLAN_REPLIES, ["go", "more", "change", "go-but", "not-now"]);
 }
 
 #[test]
@@ -1803,4 +1847,98 @@ fn a_yes_to_a_waiting_offer_lets_it_through_once_and_a_no_rests_it() {
         said(&mut back, &p, calm, t + 1),
         (Verdict::Act, Reason::YouSaidYes)
     );
+}
+
+#[test]
+fn contextual_cards_drive_habits_beliefs_and_briefs_while_filtering_raw_chat_noise() {
+    use crate::amr::{remember_context, AmrStore, ContextCard, Node, NodeType};
+
+    let now = 1_800_000_000_000u64;
+    let dir = temp("context-habits");
+    let store = AmrStore::at(dir.join("amr"));
+    remember_context(
+        &store,
+        &ContextCard {
+            summary: "Runs cargo check before full builds in Rust workspaces".into(),
+            why_saved: "Catches type errors faster during iterative edits".into(),
+            learned: "Prefers running cargo check and clippy before full release builds".into(),
+            continue_learning:
+                "Verify whether cargo check catches all workspace feature errors first".into(),
+            category: "work".into(),
+            source: "reflect:context".into(),
+            tags: vec!["context".into(), "rust".into()],
+            confidence: 0.85,
+            node_type: Some(NodeType::Routine),
+            ..Default::default()
+        },
+        now,
+    )
+    .expect("remember context card");
+
+    // Legacy raw chat / QA / chitchat noise nodes that must never enter habits or beliefs.
+    let noise_qa = Node {
+        id: "noise-qa".into(),
+        node_type: NodeType::Fact,
+        source: "chat:qa#1".into(),
+        confidence: 0.9,
+        body: "QA check: reply with just the word ok.".into(),
+        ..Default::default()
+    };
+    let noise_cmd = Node {
+        id: "noise-cmd".into(),
+        node_type: NodeType::Routine,
+        source: "reflect:fallback".into(),
+        confidence: 0.9,
+        body: "Run the shell command ls -la".into(),
+        continue_learning: "QA check: reply with just ok".into(),
+        ..Default::default()
+    };
+    let noise_lol = Node {
+        id: "noise-lol".into(),
+        node_type: NodeType::Preference,
+        source: "chat:banter#2".into(),
+        confidence: 0.9,
+        body: "lol".into(),
+        ..Default::default()
+    };
+
+    let (mut nodes, _) = store.recallable();
+    nodes.extend([noise_qa, noise_cmd, noise_lol]);
+
+    let extracted = habit::extract_context_habits(&nodes, now);
+    assert_eq!(extracted.len(), 1, "only clean contextual node survives");
+    assert_eq!(extracted[0].category, "work");
+    assert!(extracted[0].has_active_loop());
+    assert!(extracted[0].learned.contains("cargo check"));
+
+    let mut beliefs = Beliefs::default();
+    assert_eq!(beliefs.apply_context_nodes(&nodes, now), 1);
+    assert_eq!(beliefs.active_context_loop_count(now), 1);
+    let sub = extracted[0].subject().expect("context subject");
+    let loop_sub = extracted[0].loop_subject().expect("loop subject");
+    assert!(beliefs.get(&sub).is_some());
+    assert!(beliefs.get(&loop_sub).is_some());
+
+    // View renders contextual beliefs without leaking raw text into Subject ids.
+    let view = super::view::view(&beliefs, now);
+    assert!(view.rows.iter().any(|r| r.key == sub.as_str()));
+    assert!(view
+        .rows
+        .iter()
+        .any(|r| r.key == loop_sub.as_str() && r.title.contains("Continue-learning loop")));
+
+    // Marking the loop wrong suppresses it from hub contextual habits and behavioral briefs.
+    let brief_before = super::hub::behavioral_brief_in(&dir, Some(&beliefs), now, 800);
+    assert!(brief_before.contains("Active continue-learning loops:"));
+    assert!(brief_before.contains("cargo check"));
+    assert!(!brief_before.contains("QA check"));
+    assert!(!brief_before.contains("shell command"));
+
+    beliefs.mark_wrong(&loop_sub, now + 1);
+    assert!(super::hub::context_habits_in(&dir, Some(&beliefs), now + 1).is_empty());
+    assert_eq!(
+        super::hub::behavioral_brief_in(&dir, Some(&beliefs), now + 1, 800),
+        ""
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

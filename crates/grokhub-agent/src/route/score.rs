@@ -114,7 +114,7 @@ pub const HELPER_FREE_FLOOR: u64 = 4 * crate::subagent_policy::EXPLORE_TURNS as 
 
 /// Why a candidate may not take this task at all, as the rule id the
 /// route record carries. `None` weighs the candidate instead.
-fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
+pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
     let card = &rec.meta.card;
     let route = rec.route();
     if ctx.adult && route != Route::Local {
@@ -163,7 +163,12 @@ fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
         // its canary turns and its own small work (see super::trial).
         return Some("score:probation");
     }
-    if let Some(expires) = card.expires.as_deref() {
+    if let Some(expires) = card
+        .expires
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if expires <= utc_day_key(ctx.now_ms + EXPIRY_STOP_DAYS * DAY_MS).as_str() {
             return Some("score:expiring");
         }
@@ -391,7 +396,12 @@ fn risk(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
     // No app-side remaining-quota threshold steers away from OpenRouterFree;
     // server responses govern limits.
     let _ = &ctx.quota;
-    if let Some(expires) = card.expires.as_deref() {
+    if let Some(expires) = card
+        .expires
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if expires <= utc_day_key(ctx.now_ms + EXPIRY_RISK_DAYS * DAY_MS).as_str() {
             risk += 0.2;
         }
@@ -527,6 +537,15 @@ fn tier(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> u8 {
 /// every candidate is filtered out, the incoming order stands
 /// untouched (`score:filters_kept`): a working route beats a dead
 /// stop. Rules that fired are pushed onto `rules`, each at most once.
+fn is_safety_privacy_bar(rule: &str) -> bool {
+    matches!(rule, "score:adult:cloud" | "score:data:trains")
+}
+
+/// Rank `ranked` by cost/quality fit, barring ineligible models.
+/// When every candidate is barred by soft operational rules, the incoming
+/// order (excluding hard safety/privacy bars) stands untouched
+/// (`score:filters_kept`). Models barred by `score:adult:cloud` or
+/// `score:data:trains` are never resurrected.
 pub fn order(
     ranked: Vec<String>,
     reg: &Registry,
@@ -540,19 +559,34 @@ pub fn order(
     }
     let mut barred: Vec<&'static str> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
+    let mut soft_fallback: Vec<String> = Vec::new();
     for id in &ranked {
         match reg.get(id).and_then(|rec| bar(rec, ctx)) {
             Some(rule) => {
                 if !barred.contains(&rule) {
                     barred.push(rule);
                 }
+                if !is_safety_privacy_bar(rule) {
+                    soft_fallback.push(id.clone());
+                }
             }
-            None => kept.push(id.clone()),
+            None => {
+                kept.push(id.clone());
+                soft_fallback.push(id.clone());
+            }
         }
     }
     if kept.is_empty() {
-        rules.push("score:filters_kept".into());
-        return ranked;
+        rules.extend(
+            barred
+                .iter()
+                .filter(|r| is_safety_privacy_bar(r))
+                .map(|r| r.to_string()),
+        );
+        if !soft_fallback.is_empty() {
+            rules.push("score:filters_kept".into());
+        }
+        return soft_fallback;
     }
     rules.extend(barred.iter().map(|r| r.to_string()));
     if !reorder || ctx.size.is_none() {
@@ -718,7 +752,7 @@ mod tests {
         let quota = QuotaLedger::default();
         let c = ctx(&quota, Some(TaskSize::Short));
         assert_eq!(bar(&free, &c), None);
-        // On a Paid account, no internal counter blocks free models; let the server decide.
+        // A spent free daily quota bars :free models even on a Paid account, while paid models remain routable.
         let quota = QuotaLedger {
             openrouter: OpenRouterQuota {
                 state: OpenRouterState::Paid,
@@ -728,7 +762,18 @@ mod tests {
             ..QuotaLedger::default()
         };
         let c = ctx(&quota, Some(TaskSize::Short));
-        assert_eq!(bar(&free, &c), None);
+        assert_eq!(bar(&free, &c), Some("score:quota:openrouter"));
+        let paid = rec("openrouter/vendor/paid", &[SourceKind::OpenAiCompatible]);
+        assert_eq!(bar(&paid, &c), None);
+        let quota_left = QuotaLedger {
+            openrouter: OpenRouterQuota {
+                state: OpenRouterState::Paid,
+                free_daily_remaining: Some(1),
+                ..OpenRouterQuota::default()
+            },
+            ..QuotaLedger::default()
+        };
+        assert_eq!(bar(&free, &ctx(&quota_left, Some(TaskSize::Short))), None);
     }
 
     #[test]
@@ -966,6 +1011,11 @@ mod tests {
         let mut early = ctx(&quota, Some(TaskSize::Short));
         early.now_ms = 1_793_548_800_000; // 2026-11-01
         assert_eq!(bar(&dots, &early), None);
+        // Empty/whitespace expires string does not falsely bar or penalize.
+        let mut blank = dots.clone();
+        blank.meta.card.expires = Some("  ".into());
+        assert_eq!(bar(&blank, &c), None);
+        assert_eq!(risk(&blank, &c), 0.0);
     }
 
     #[test]
@@ -1277,5 +1327,53 @@ mod tests {
         let mut rules = Vec::new();
         let out = order(ranked(), &reg, &table, &canary, true, &mut rules);
         assert_eq!(out, vec!["grok-4.7".to_string()]);
+    }
+
+    #[test]
+    fn order_filters_kept_never_resurrects_adult_or_training_barred_routes() {
+        let mut reg = Registry::default();
+        let mut trainer = ModelRecord::default();
+        trainer.meta.id = "openrouter/v/trainer".into();
+        trainer.sources = vec![SourceKind::OpenAiCompatible];
+        trainer.meta.card.data_policy.trains = Some(true);
+        reg.models.insert("openrouter/v/trainer".into(), trainer);
+        let mut cloud_only = ModelRecord::default();
+        cloud_only.meta.id = "grok-4.7".into();
+        cloud_only.sources = vec![SourceKind::XaiApi];
+        reg.models.insert("grok-4.7".into(), cloud_only);
+
+        let table = super::super::table::RoutingTable::default();
+        let quota = grokhub_core::model_registry::quota::QuotaLedger::default();
+        let sens = ScoreCtx {
+            sensitive: true,
+            ..ctx(&quota, Some(TaskSize::Short))
+        };
+        let mut rules = Vec::new();
+        let kept = order(
+            vec!["openrouter/v/trainer".into()],
+            &reg,
+            &table,
+            &sens,
+            true,
+            &mut rules,
+        );
+        assert!(kept.is_empty(), "{kept:?} {rules:?}");
+        assert!(rules.contains(&"score:data:trains".to_string()));
+
+        let adult = ScoreCtx {
+            adult: true,
+            ..ctx(&quota, Some(TaskSize::Short))
+        };
+        let mut rules = Vec::new();
+        let kept = order(
+            vec!["grok-4.7".into()],
+            &reg,
+            &table,
+            &adult,
+            true,
+            &mut rules,
+        );
+        assert!(kept.is_empty(), "{kept:?} {rules:?}");
+        assert!(rules.contains(&"score:adult:cloud".to_string()));
     }
 }

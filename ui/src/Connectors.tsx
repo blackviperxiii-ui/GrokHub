@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import "./Settings.css";
 import {
   checkConnectors,
   disconnectConnector,
@@ -146,8 +147,8 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       <ul className="rows">
         {rows?.map((row) => (
           <li key={row.name} className="card connector" aria-label={row.name}>
-            <div className="card-title">
-              {row.name}
+            <div className="connector-head">
+              <div className="card-title">{row.name}</div>
               {!remote && row.canDisconnect && (
                 <label className="switch">
                   <input
@@ -164,9 +165,16 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                 </label>
               )}
             </div>
-            <div className="card-status">{statusLine(row)}</div>
+            <div className="connector-status-row">
+              <span
+                className={`connector-pill connector-pill--${row.status === "connected" ? "connected" : row.status === "error" ? "error" : "idle"}`}
+              >
+                <span className="connector-dot" aria-hidden="true" />
+                {statusLine(row)}
+              </span>
+              {row.account && <span className="card-status">{row.account}</span>}
+            </div>
             <div className="card-detail-line">{row.detail}</div>
-            {row.account && <div className="card-status">{row.account}</div>}
             {row.needsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
             {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
             {row.error && <div className="card-health">{row.error}</div>}
@@ -220,6 +228,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                 {row.status !== "disabled" && (
                   <button
                     type="button"
+                    className={!remote && row.needsSignIn && row.enabled ? "quiet" : undefined}
                     disabled={busy !== null}
                     onClick={() => void act(row.name, () => restartConnector(row.name))}
                   >
@@ -248,7 +257,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
                 {row.canDisconnect && (
                   <button
                     type="button"
-                    className="quiet danger"
+                    className="quiet connector-disconnect"
                     disabled={busy !== null}
                     onClick={() => setAsking(row.name)}
                   >

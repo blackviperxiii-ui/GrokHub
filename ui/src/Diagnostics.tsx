@@ -79,7 +79,15 @@ export function Diagnostics() {
     }
   }
 
-  if (!page) return <StatusLine note={note} className="note" />;
+  if (!page) {
+    return note ? (
+      <StatusLine note={note} className="note" />
+    ) : (
+      <p className="note settings-loading" role="status">
+        Loading diagnostics…
+      </p>
+    );
+  }
 
   return (
     <div className="labs" role="group" aria-label="Diagnostics">

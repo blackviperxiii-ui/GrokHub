@@ -730,7 +730,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// The first `dir/name` that is a file. An empty or relative entry would mean
-/// whatever folder Loadout was started from, so only absolute folders count.
+/// whatever folder Nyx Agent was started from, so only absolute folders count.
 fn find_in_dirs(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
     dirs.into_iter()
         .filter(|dir| dir.is_absolute())

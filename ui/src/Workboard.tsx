@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type DragEvent,
   type FormEvent,
 } from "react";
 import {
@@ -32,22 +31,37 @@ import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
 import { PageShell } from "./LayoutPrimitives";
 import { Menu, MenuItem } from "./Menu";
-import { PageHead } from "./ui";
+import { PageHead, StatusLine, useNote } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
+import {
+  BoardCardPreview,
+  BoardDndProvider,
+  BoardLaneSection,
+  useBoardCard,
+  type ActiveDrag,
+} from "./features/workboard-drag/BoardDnd";
+import {
+  KEYBOARD_HELP,
+  cardIdOf,
+  cardKey,
+  laneKey,
+  laneOf,
+  type DragTarget,
+} from "./features/workboard-drag/dragTargets";
+import "./Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
 export const BOARD_EMPTY = "No cards yet. A chat run files one here, or add your own.";
 export const BOARD_HELP =
-  "Drag a card to move it, or drop it on a card to put it above that one. Work puts the card in the chat box for you to send. Agent runs change the board too, and this page shows their changes within a few seconds.";
+  `Drag a card to move it, or drop it on a card to put it above that one. ${KEYBOARD_HELP} Work puts the card in the chat box for you to send. Agent runs change the board too, and this page shows their changes within a few seconds.`;
 /** How often the page checks whether the cabin saved the board. */
 export const STAMP_EVERY_MS = 3000;
 /** Longest "Left off" text on a compact card, like the cabin's meta line. */
 const LEFT_OFF_MAX = 60;
-const DRAG_TYPE = "application/x-workboard-card";
 
 const STEP_MARK: Record<BoardCard["steps"][number]["status"], string> = {
   done: "✓",
@@ -125,13 +139,14 @@ export function Workboard({
   const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok: noteOk, fail: noteFail, clear: noteClear } = useNote();
   const [busy, setBusy] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState("");
   /** A bulk delete waiting for its confirm: days, 0 for all. */
   const [bulk, setBulk] = useState<number | null>(null);
-  const [dragging, setDragging] = useState<{ id: string; lane: BoardLane } | null>(null);
+  const [dragging, setDragging] = useState<ActiveDrag | null>(null);
+  const [dragOver, setDragOver] = useState<DragTarget | null>(null);
   const [open, setOpen] = useState<string | null>(null);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
@@ -147,9 +162,9 @@ export function Workboard({
         setPage(next);
         setNow(Date.now());
       },
-      (err) => setNote(String(err)),
+      noteFail,
     );
-  }, []);
+  }, [noteFail]);
 
   useEffect(() => {
     if (page) onCards?.(cardsByChat(page));
@@ -160,18 +175,32 @@ export function Workboard({
   }, [swept, onSwept]);
 
   // The cabin may save meanwhile: check the file's mtime, reload on a change.
+  const mutationGenRef = useRef(0);
   const stamp = page?.stamp;
   useEffect(() => {
     if (stamp === undefined) return;
+    let live = true;
     const timer = window.setInterval(() => {
+      const gen = mutationGenRef.current;
       workboardStamp().then(
         (current) => {
-          if (current !== stamp) getWorkboard().then(setPage, () => {});
+          if (!live || gen !== mutationGenRef.current) return;
+          if (current !== stamp) {
+            getWorkboard().then(
+              (next) => {
+                if (live && gen === mutationGenRef.current) setPage(next);
+              },
+              () => {},
+            );
+          }
         },
         () => {},
       );
     }, STAMP_EVERY_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
   }, [stamp]);
 
   // The Activity dock asked for a card: open it once per request.
@@ -182,13 +211,15 @@ export function Workboard({
   }
 
   async function run(work: () => Promise<BoardPage>, done?: string) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       setPage(await work());
-      setNote(done ?? null);
+      if (done) noteOk(done);
+      else noteClear();
       return true;
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       // The cabin may have changed it; show what the file holds now.
       await getWorkboard().then(setPage, () => {});
       return false;
@@ -217,14 +248,15 @@ export function Workboard({
   }
 
   async function startWork(start: () => Promise<BoardWork>) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       const started = await start();
       setPage(started.page);
-      setNote(null);
+      noteClear();
       onWork(started.prompt);
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       await getWorkboard().then(setPage, () => {});
     } finally {
       setBusy(false);
@@ -232,19 +264,20 @@ export function Workboard({
   }
 
   async function resume(card: BoardCard) {
+    mutationGenRef.current += 1;
     setBusy(true);
     try {
       // A cabin chat is not one of this app's: the card resumes in a new one.
       const started = await workboardResume(card.id, ownChat(card) ?? newConversationId());
       setPage(started.page);
       if (started.background) {
-        setNote("Resumed in the background from where it left off.");
+        noteOk("Resumed in the background from where it left off.");
         return;
       }
-      setNote(null);
+      noteClear();
       onResume?.({ conversationId: started.conversationId, prompt: started.prompt });
     } catch (err) {
-      setNote(String(err));
+      noteFail(err);
       // A card that is gone leaves the page: show what the file holds now.
       await getWorkboard().then(setPage, () => {});
     } finally {
@@ -252,51 +285,60 @@ export function Workboard({
     }
   }
 
-  /** A drop on a card: into its column, just above it. */
-  function dropOn(event: DragEvent, lane: BoardLane, before: string) {
-    event.preventDefault();
-    event.stopPropagation();
-    const from = dragging;
-    setDragging(null);
-    if (!from || from.id === before || busy) return;
-    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === from.id);
-    if (card) void act(card, { kind: "place", to: lane, before });
-  }
-
-  function drop(event: DragEvent, lane: BoardLane) {
-    event.preventDefault();
-    const from = dragging;
-    setDragging(null);
-    if (!from || from.lane === lane || busy) return;
-    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === from.id);
-    if (card) void act(card, { kind: "move", to: lane });
+  /** A drop: onto a card puts the dragged card just above it, onto a lane at its end. */
+  function dropCard(id: string, what: BoardAct) {
+    if (busy) return;
+    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === id);
+    if (card) void act(card, what);
   }
 
   const total = page ? page.columns.reduce((n, c) => n + c.cards.length, 0) : 0;
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
+  const shown = page
+    ? page.columns.filter((col) => col.lane !== "followUp" || col.cards.length > 0 || dragging)
+    : [];
+  // Keyboard drag walks these in reading order. Follow up's own cards are not
+  // drop spots, so only its lane is.
+  const dropOrder = shown.flatMap((col) => [
+    ...(col.lane === "followUp" ? [] : col.cards.map((c) => cardKey(c.id))),
+    laneKey(col.lane),
+  ]);
+  function describeSpot(key: string): string {
+    const id = cardIdOf(key);
+    if (id !== null) {
+      const hit = page?.columns.flatMap((c) => c.cards).find((c) => c.id === id);
+      return hit ? hit.title : "a card";
+    }
+    const lane = laneOf(key);
+    return page?.columns.find((c) => c.lane === lane)?.label ?? "a lane";
+  }
 
   return (
     <PageShell className="workboard" aria-label="Workboard">
-      <PageHead title="Workboard" />
-      <div className="workboard-kinds" role="tablist" aria-label="Board kind">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "cards"}
-          className={kind === "cards" ? "active" : undefined}
-          onClick={() => setKind("cards")}
-        >
-          Cards
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "sessions"}
-          className={kind === "sessions" ? "active" : undefined}
-          onClick={() => setKind("sessions")}
-        >
-          Sessions
-        </button>
+      <div className="wb-topbar">
+        <PageHead title="Workboard">
+          Track tasks, active runs, and verified workflows across lanes.
+        </PageHead>
+        <div className="workboard-kinds" role="tablist" aria-label="Board kind">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "cards"}
+            className={kind === "cards" ? "active" : undefined}
+            onClick={() => setKind("cards")}
+          >
+            Cards
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "sessions"}
+            className={kind === "sessions" ? "active" : undefined}
+            onClick={() => setKind("sessions")}
+          >
+            Sessions
+          </button>
+        </div>
       </div>
       {kind === "sessions" ? (
         <SessionsBoard
@@ -306,56 +348,85 @@ export function Workboard({
         />
       ) : (
         <>
-      <form className="workboard-add" onSubmit={(e) => void add(e)}>
-        <input
-          aria-label="Card title"
-          placeholder="Card title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        <input
-          aria-label="Card detail"
-          placeholder="Detail (optional)"
-          value={detail}
-          onChange={(e) => setDetail(e.target.value)}
-        />
-        <WorkflowPicker value={pick} onChange={setPick} />
-        <button type="submit" disabled={busy || !title.trim()}>
-          Add card
-        </button>
-      </form>
-      <p className="card-status">{BOARD_HELP}</p>
-      {note && (
-        <p className="status" role="status">
-          {note}
-        </p>
+      <div className="wb-composer">
+        <form className="workboard-add" onSubmit={(e) => void add(e)}>
+          <input
+            aria-label="Card title"
+            placeholder="Card title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+          <input
+            aria-label="Card detail"
+            placeholder="Detail (optional)"
+            value={detail}
+            onChange={(e) => setDetail(e.target.value)}
+          />
+          <WorkflowPicker value={pick} onChange={setPick} />
+          <button type="submit" className="wb-primary-btn" disabled={busy || !title.trim()}>
+            Add card
+          </button>
+        </form>
+        <div className="wb-help-row">
+          <p className="wb-help-text">{BOARD_HELP}</p>
+        </div>
+      </div>
+      <StatusLine note={note} />
+      {page?.queueNote && <p className="wb-queue-note">{page.queueNote}</p>}
+      {page === null && !note && (
+        <div className="wb-skel-grid" aria-busy="true">
+          <span className="sr-only">Loading the workboard…</span>
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="wb-skel-card" aria-hidden="true">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </div>
       )}
-      {page?.queueNote && <p className="card-status">{page.queueNote}</p>}
-      {page === null && !note && <p className="empty">Loading the workboard…</p>}
-      {page && total === 0 && <p className="empty">{BOARD_EMPTY}</p>}
+      {page && total === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">{BOARD_EMPTY}</p>
+        </div>
+      )}
       {page && total > 0 && (
+        <BoardDndProvider
+          active={dragging}
+          over={dragOver}
+          onActiveChange={setDragging}
+          onOverChange={setDragOver}
+          order={dropOrder}
+          describe={describeSpot}
+          onDrop={dropCard}
+          preview={(id) => {
+            const lifted = page.columns.find((c) => c.cards.some((c2) => c2.id === id));
+            const card = lifted?.cards.find((c) => c.id === id);
+            return card && lifted ? (
+              <BoardCardPreview title={card.title} owner={card.owner} laneLabel={lifted.label} />
+            ) : null;
+          }}
+        >
         <div className="board-columns">
-          {page.columns
-            // Follow up shows while it has cards, or as a drop target.
-            .filter((col) => col.lane !== "followUp" || col.cards.length > 0 || dragging)
-            .map((col) => (
-              <section
+          {shown.map((col) => (
+              <BoardLaneSection
                 key={col.lane}
+                lane={col.lane}
+                label={col.label}
                 className={col.lane === "followUp" ? "board-column follow-up" : "board-column"}
-                aria-label={col.label}
-                data-drop={dragging && dragging.lane !== col.lane ? "yes" : undefined}
-                onDragOver={(e) => {
-                  if (dragging && dragging.lane !== col.lane) e.preventDefault();
-                }}
-                onDrop={(e) => drop(e, col.lane)}
               >
-                <h2>
-                  {col.label}
-                  {col.lane === "followUp" &&
-                    col.cards.some((c) => c.fresh) &&
-                    ` · ${col.cards.filter((c) => c.fresh).length} new`}
-                </h2>
-                {col.cards.length === 0 && <p className="card-status">—</p>}
+                <div className="wb-col-head">
+                  <h2>
+                    {col.label}
+                    {col.lane === "followUp" &&
+                      col.cards.some((c) => c.fresh) &&
+                      ` · ${col.cards.filter((c) => c.fresh).length} new`}
+                  </h2>
+                  <span className="wb-col-count" aria-hidden="true">
+                    {col.cards.length}
+                  </span>
+                </div>
+                {col.cards.length === 0 && <p className="wb-lane-empty">No cards</p>}
                 <ul className="rows">
                   {col.cards.map((card, at) => (
                     <BoardCardRow
@@ -373,13 +444,6 @@ export function Workboard({
                       onAct={(what, done) => act(card, what, done)}
                       onWork={() => void work(card)}
                       onResume={() => void resume(card)}
-                      onDragStart={() => setDragging({ id: card.id, lane: col.lane })}
-                      onDragEnd={() => setDragging(null)}
-                      onDropHere={
-                        dragging && dragging.id !== card.id && col.lane !== "followUp"
-                          ? (e) => dropOn(e, col.lane, card.id)
-                          : undefined
-                      }
                       onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name))}
                       onRecur={(choice) =>
                         void run(
@@ -389,35 +453,40 @@ export function Workboard({
                       }
                       onNow={() => setNow(Date.now())}
                       onPage={setPage}
-                      onError={(err) => setNote(String(err))}
+                      onError={noteFail}
                     />
                   ))}
                 </ul>
-              </section>
+              </BoardLaneSection>
             ))}
         </div>
+        </BoardDndProvider>
       )}
       {page && page.archived.length > 0 && (
         <div className="board-archived">
-          <button
-            type="button"
-            className="quiet"
-            aria-pressed={showArchived}
-            onClick={() => {
-              setShowArchived((v) => !v);
-              setBulk(null);
-            }}
-          >
-            Archived ({page.archived.length})
-          </button>
-          {showArchived && (
-            <>
+          <div className="wb-archived-bar">
+            <button
+              type="button"
+              className="quiet"
+              aria-pressed={showArchived}
+              onClick={() => {
+                setShowArchived((v) => !v);
+                setBulk(null);
+              }}
+            >
+              Archived ({page.archived.length})
+            </button>
+            {showArchived && (
               <input
                 aria-label="Find an archived card"
                 placeholder="Find an archived card"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
+            )}
+          </div>
+          {showArchived && (
+            <>
               <BulkDelete
                 cards={page.archived}
                 now={now}
@@ -461,7 +530,7 @@ function DeleteButton({ card, busy, onAct }: { card: BoardCard; busy: boolean; o
   const [asking, setAsking] = useState(false);
   if (!asking) {
     return (
-      <button type="button" className="quiet" disabled={busy} onClick={() => setAsking(true)}>
+      <button type="button" className="quiet wb-delete-btn" disabled={busy} onClick={() => setAsking(true)}>
         Delete
       </button>
     );
@@ -577,6 +646,7 @@ function MoveMenu({
       <button
         ref={button}
         type="button"
+        className="quiet"
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={busy}
@@ -826,9 +896,6 @@ function BoardCardRow({
   onAct,
   onWork,
   onResume,
-  onDragStart,
-  onDragEnd,
-  onDropHere,
   onPlaybook,
   onRecur,
   onNow,
@@ -848,10 +915,6 @@ function BoardCardRow({
   onAct: OnAct;
   onWork: () => void;
   onResume: () => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
-  /** Set while another card is dragged over this one's column. */
-  onDropHere?: (event: DragEvent) => void;
   onPlaybook: (id: string, name: string) => void;
   onRecur: (choice: number) => void;
   onNow: () => void;
@@ -863,6 +926,11 @@ function BoardCardRow({
   const [editPick, setEditPick] = useState<WorkflowPick>(null);
   const [checking, setChecking] = useState<number | null>(null);
   const [done, total] = card.progress;
+  const canDrag = editing === null && notes === null;
+  const { attach, attachHandle, rowProps, handleProps, dragging, dropAbove } = useBoardCard(
+    { id: card.id, lane },
+    { draggable: !busy && canDrag, droppable: lane !== "followUp" },
+  );
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
@@ -894,21 +962,25 @@ function BoardCardRow({
 
   return (
     <li
+      ref={attach}
       className={card.fresh ? "card board-card fresh" : "card board-card"}
       aria-label={card.title}
-      draggable={!busy && editing === null && notes === null}
-      onDragStart={(e) => {
-        e.dataTransfer?.setData(DRAG_TYPE, card.id);
-        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-        onDragStart();
-      }}
-      onDragEnd={onDragEnd}
-      data-drop-above={onDropHere ? "yes" : undefined}
-      onDragOver={(e) => {
-        if (onDropHere) e.preventDefault();
-      }}
-      onDrop={onDropHere}
+      data-dragging={dragging ? "yes" : undefined}
+      data-drop-above={dropAbove ? "yes" : undefined}
+      {...rowProps}
     >
+      {canDrag && (
+        <button
+          type="button"
+          ref={attachHandle}
+          className="card-grip"
+          aria-label="Drag card"
+          disabled={busy}
+          {...handleProps}
+        >
+          <span aria-hidden="true">⠿</span>
+        </button>
+      )}
       {editing ? (
         <form className="board-edit" onSubmit={(e) => void saveEdit(e)}>
           <input
@@ -1037,7 +1109,7 @@ function BoardCardRow({
       {editing === null && notes === null && (
         <div className="card-buttons">
           {lane !== "done" && (
-            <button type="button" disabled={busy} onClick={onWork}>
+            <button type="button" className="wb-card-primary" disabled={busy} onClick={onWork}>
               Work
             </button>
           )}

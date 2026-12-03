@@ -135,7 +135,7 @@ pub fn check_row(r: &PolicyRow) -> Result<(), String> {
     let ask = r.ask.to_ascii_lowercase();
     if ASK_REFUSED.iter().any(|w| ask.contains(w)) {
         return Err(format!(
-            "{key}: ask can't drop approvals; hard approvals always ask"
+            "{key}: ask can't loosen the gate; a hard class runs on its rail or is refused"
         ));
     }
     Ok(())
@@ -311,7 +311,7 @@ mod tests {
         );
         assert_eq!(
             parse_policy(&row("", "act without asking")).unwrap_err(),
-            "chat × casual: ask can't drop approvals; hard approvals always ask"
+            "chat × casual: ask can't loosen the gate; a hard class runs on its rail or is refused"
         );
         assert!(parse_policy(&row("colour = \"red\"\n", "act"))
             .unwrap_err()

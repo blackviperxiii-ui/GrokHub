@@ -571,7 +571,7 @@ try_pkgs() {
     echo "pkgs: skipped (you declined earlier). Run: sudo $*"
     return 0
   fi
-  echo "Loadout needs packages: $*"
+  echo "Nyx Agent needs packages: $*"
   echo -n "Install with sudo now? [y/N] "
   local ans=
   read -r ans || ans=

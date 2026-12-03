@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use crate::gate::{Gate, PermMode};
+use crate::gate::Gate;
 use crate::route::{read_intent, IntentCtx, UserIntent};
 use crate::session_tools::seed_from_card;
 use crate::slim_profile::{pick_model_size_profile, ModelSizeProfile, SLIM_LOCAL_TOKEN_TARGET};
@@ -343,7 +343,6 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
     let code_rules = grokhub_core::cabin_rules::cabin_code_rules(false);
     let chat_rules_tokens = crate::tokens::estimate_tokens(&chat_rules);
     let code_rules_tokens = crate::tokens::estimate_tokens(&code_rules);
-    let _unused_gate = PermMode::Ask;
     push_case(
         &mut cases,
         "hb-20",

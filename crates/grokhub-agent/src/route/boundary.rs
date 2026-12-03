@@ -148,7 +148,13 @@ pub fn missing_brief(prompt: &str) -> Vec<&'static str> {
         .filter_map(|line| {
             let line = line.trim().trim_start_matches(['-', '*', '#', ' ']);
             let (label, _) = line.split_once(':')?;
-            Some(label.trim().to_ascii_lowercase().replace(['-', '_'], " "))
+            Some(
+                label
+                    .trim()
+                    .trim_matches(['*', '`', ' '])
+                    .to_ascii_lowercase()
+                    .replace(['-', '_'], " "),
+            )
         })
         .collect();
     BRIEF

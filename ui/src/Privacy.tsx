@@ -15,7 +15,7 @@ export const OFFLINE_NOTE = `${PRODUCT_NAME} stays off the internet. Chat uses L
 export const FILES_NOTE =
   "Chats you export, diagnostics bundles, screen recordings and PC reports go here, with any images brought over from before.";
 export const DIAGNOSTICS_PRIVACY_NOTE =
-  "A diagnostics bundle (Settings → Labs) hides keys, tokens, emails and your home folder name, holds chat text only for a chat you pick, is saved here and is never uploaded.";
+  "A diagnostics bundle (Settings → Labs) hides keys, tokens, emails and your home folder name, holds chat text only for a chat you pick, is saved here and is never uploaded. Settings → Error reports never includes chat, prompts, or file contents.";
 export const OFFLINE_NOT_READY =
   "No local model is ready, and nothing can be downloaded while Offline only is on.";
 

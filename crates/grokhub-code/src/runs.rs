@@ -524,8 +524,8 @@ pub fn running() -> bool {
 /// Stop the test run or deploy in progress, and everything it started. False
 /// when nothing is running. The stopped run ends by itself, with exit -1.
 pub fn stop() -> bool {
-    let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    match *current {
+    let pid = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    match pid {
         Some(pid) => kill_tree(pid),
         None => false,
     }

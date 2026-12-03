@@ -169,15 +169,27 @@ fn system_prompt(cap: u32) -> String {
     format!(
         "You are the sleep-time memory pass. Reply with one JSON object and no other text. \
 A lesson is {{\"text\",\"source\"}}. An insight is {{\"block\":\"user\" or \"soul\",\"text\",\"source\"}}. \
-Each text is one line the user already showed you. Do not invent facts. \
-Do not agree with a wrong claim. Do not drop a stored fact. Stay under {cap} output tokens."
+Boundary rules: \"soul\" is strictly for synthesized assistant identity, tone, voice, and communication style \
+(never one-off task prompts, tool or shell instructions, QA checks, or raw user chat turns). \
+\"user\" is strictly for durable synthesized facts or preferences about the user \
+(never noisy chitchat, greetings, or one-off task commands). \
+Synthesize concise lines grounded in the active facts. Do not copy raw imperative prompts. \
+Do not invent facts. Do not agree with a wrong claim. Do not drop a stored fact. Stay under {cap} output tokens."
     )
 }
 
 fn user_prompt(store: &grokhub_core::amr::AmrStore, report: &DreamReport) -> String {
     let (rows, _) = memory_rows(store);
     let mut lines = String::new();
-    for row in rows.into_iter().filter(|row| row.in_use()).take(24) {
+    for row in rows
+        .into_iter()
+        .filter(|row| {
+            row.in_use()
+                && !grokhub_core::learn_notes::is_imperative_task_prompt(&row.text)
+                && !grokhub_core::learn_notes::is_noisy_chat_chatter(&row.text)
+        })
+        .take(24)
+    {
         let text: String = row.text.chars().take(120).collect();
         lines.push_str(&text);
         lines.push('\n');
@@ -204,7 +216,7 @@ fn cap_text(text: &str, tokens: u32) -> String {
     text[..end].to_string()
 }
 
-fn strip_fence(text: &str) -> &str {
+pub(crate) fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let without = trimmed
         .strip_prefix("```json")
@@ -320,6 +332,21 @@ fn apply_insights(
             report.refused.push("insight refused: unsafe".into());
             continue;
         }
+        let boundary_ok = match block {
+            "soul" => grokhub_core::learn_notes::is_valid_soul_line(text),
+            "user" => {
+                !grokhub_core::learn_notes::is_imperative_task_prompt(text)
+                    && !grokhub_core::learn_notes::is_noisy_chat_chatter(text)
+                    && grokhub_core::learning::is_durable_fact(text)
+            }
+            _ => false,
+        };
+        if !boundary_ok {
+            report
+                .refused
+                .push(format!("insight refused: {block} boundary"));
+            continue;
+        }
         let bit = insight.source.trim();
         let bit = if bit.is_empty() { "model" } else { bit };
         let source = format!("dream:{date}:{block}:{bit}");
@@ -331,10 +358,11 @@ fn apply_insights(
             revive: false,
         };
         match stage_core_line(store, &write, now_ms, true, CoreWriter::DreamPass) {
-            Ok(StagedCore::Proposed(Noted::New(_) | Noted::Known(_))) => {
+            // A guess over the bar is live at once; `proposed` counts it.
+            Ok(StagedCore::Guessed(Noted::New(_) | Noted::Known(_))) => {
                 report.proposed.push(text.to_string());
             }
-            Ok(StagedCore::Proposed(Noted::Skipped(_))) | Ok(StagedCore::Remembered(_)) => {
+            Ok(StagedCore::Guessed(Noted::Skipped(_))) | Ok(StagedCore::Remembered(_)) => {
                 report.refused.push("insight skipped".into());
             }
             Err(_) => report.refused.push("insight skipped".into()),
@@ -352,7 +380,7 @@ mod tests {
 
     use grokhub_core::amr::DreamOpts as CoreDreamOpts;
     use grokhub_core::amr::{
-        dream_report_path, memory_rows, remember_line, AmrStore, EdgeRel, LineWrite, SourceLink,
+        dream_report_path, memory_rows, remember_line, AmrStore, EdgeRel, LineWrite,
         MODEL_DREAM_OUTPUT_TOKEN_CAP,
     };
 
@@ -464,8 +492,10 @@ mod tests {
             .exists());
     }
 
+    /// AC-9: with model dream on, a remember at confidence 1.0 goes live at
+    /// once and the dream's 0.4 insights, under the bar, are not written.
     #[test]
-    fn enabled_dream_proposes_lessons_and_leaves_identity_files() {
+    fn enabled_dream_writes_lessons_and_only_guesses_over_the_bar() {
         let (cfg, ws, _guard) = pair("on");
         fs::write(
             cfg.join("app.json"),
@@ -484,10 +514,7 @@ mod tests {
         store.link(new.id(), old.id(), EdgeRel::Supersedes).unwrap();
 
         let status = remember(&ws, "prefers harbor ink").unwrap();
-        assert_eq!(
-            status,
-            "Proposed for approval. Nothing was added to core memory."
-        );
+        assert_eq!(status, "Saved to memory.");
         assert!(!ws.join("MEMORY.md").exists());
 
         let script = Script::new(HAPPY);
@@ -527,7 +554,7 @@ mod tests {
         assert!(!block.contains("paper notebook"), "{block}");
         assert!(!block.contains("quiet mornings"), "{block}");
         assert!(!block.contains("short lines"), "{block}");
-        assert!(!block.contains("harbor ink"), "{block}");
+        assert!(block.contains("harbor ink"), "{block}");
         assert_eq!(
             fs::read_to_string(cfg.join("memory").join("USER.md")).unwrap(),
             user
@@ -540,24 +567,25 @@ mod tests {
         let lesson =
             fs::read_to_string(cfg.join("skills").join("dream-lessons").join("SKILL.md")).unwrap();
         assert!(lesson.contains("4419"), "{lesson}");
+        assert!(out.report.proposed.is_empty());
+        assert_eq!(
+            out.report
+                .refused
+                .iter()
+                .filter(|line| *line == "insight skipped")
+                .count(),
+            2
+        );
         let (rows, _) = memory_rows(&store);
-        let quiet = rows
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert!(!texts.contains(&"prefers quiet mornings"), "{texts:?}");
+        assert!(!texts.contains(&"speaks in short lines"), "{texts:?}");
+        let ink = rows
             .iter()
-            .find(|row| row.text == "prefers quiet mornings")
-            .expect("proposed user line");
-        assert!(quiet.proposed);
-        match &quiet.source {
-            SourceLink::Other(source) => {
-                assert!(source.contains("dream:2026-10-26:user:"), "{source}");
-            }
-            other => panic!("provenance was {other:?}"),
-        }
-        assert!(rows
-            .iter()
-            .any(|row| row.text == "speaks in short lines" && row.proposed));
-        assert!(rows
-            .iter()
-            .any(|row| row.text == "prefers harbor ink" && row.proposed));
+            .find(|row| row.text == "prefers harbor ink")
+            .expect("live user line");
+        assert!(!ink.proposed);
+        assert!(rows.iter().all(|row| !row.proposed));
     }
 
     #[test]
@@ -598,5 +626,106 @@ mod tests {
             .join("dream-lessons")
             .join("SKILL.md")
             .exists());
+    }
+
+    #[test]
+    fn dream_rejects_raw_imperative_prompts_and_chitchat_for_soul_and_user() {
+        let (cfg, _ws, _guard) = pair("boundary");
+        fs::write(
+            cfg.join("app.json"),
+            "{\"memory_backend\":\"amr\",\"dream_model\":true}\n",
+        )
+        .unwrap();
+        let store = AmrStore::at(cfg.join("amr"));
+        store.init().unwrap();
+        let payload = serde_json::json!({
+            "lessons": [],
+            "insights": [
+                {
+                    "block": "soul",
+                    "text": "Don't just plan — actually investigate my machine now with your tools. Summarize when done.",
+                    "source": "chat:bad#1"
+                },
+                {
+                    "block": "soul",
+                    "text": "Don't just plan — drive the desktop now with computer-use. Summarize when done.",
+                    "source": "chat:bad#2"
+                },
+                {
+                    "block": "soul",
+                    "text": "QA check: reply with just the word ok.",
+                    "source": "chat:bad#3"
+                },
+                {
+                    "block": "user",
+                    "text": "sup girl",
+                    "source": "chat:bad#4"
+                },
+                {
+                    "block": "user",
+                    "text": "Run the shell command ls -la",
+                    "source": "chat:bad#5"
+                },
+                {
+                    "block": "soul",
+                    "text": "speaks in short lines",
+                    "source": "chat:ok#1"
+                },
+                {
+                    "block": "user",
+                    "text": "prefers quiet mornings",
+                    "source": "chat:ok#2"
+                }
+            ]
+        })
+        .to_string();
+        let script = Script::new(&payload);
+        let out = sleep_dream(
+            &script,
+            &CancelToken::new(),
+            "grok-4.7",
+            &cfg,
+            &store,
+            NOW,
+            &opts(),
+            &ModelDreamOpts {
+                enabled: true,
+                output_token_cap: MODEL_DREAM_OUTPUT_TOKEN_CAP,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out.report
+                .refused
+                .iter()
+                .filter(|r| *r == "insight refused: soul boundary")
+                .count(),
+            3,
+            "{:?}",
+            out.report.refused
+        );
+        assert_eq!(
+            out.report
+                .refused
+                .iter()
+                .filter(|r| *r == "insight refused: user boundary")
+                .count(),
+            2,
+            "{:?}",
+            out.report.refused
+        );
+        assert_eq!(
+            out.report
+                .refused
+                .iter()
+                .filter(|r| *r == "insight skipped")
+                .count(),
+            2,
+            "{:?}",
+            out.report.refused
+        );
+        let sys = system_prompt(MODEL_DREAM_OUTPUT_TOKEN_CAP);
+        assert!(sys.contains("identity, tone, voice"), "{sys}");
+        assert!(sys.contains("Do not copy raw imperative prompts"), "{sys}");
     }
 }

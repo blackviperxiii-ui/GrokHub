@@ -13,7 +13,7 @@
 //! their speed.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grokhub_core::local_setup::{self, LocalModel};
 use grokhub_core::local_skills::{self, TaskKind};
@@ -24,67 +24,116 @@ use super::local_task::Marks;
 
 /// When set, a `needs: deep-tools` heavy skill is running without a
 /// LocalAnyway override: never silently stand in a weaker model.
-static HEAVY_NO_DOWNGRADE: AtomicBool = AtomicBool::new(false);
+struct RefLatch(AtomicUsize);
+
+impl RefLatch {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    fn set(&self, on: bool) {
+        if on {
+            let _ = self
+                .0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.max(1)));
+        } else {
+            self.0.store(0, Ordering::SeqCst);
+        }
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+
+    fn arm(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        let _ = self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
+}
+
+/// When set, a `needs: deep-tools` heavy skill is running without a
+/// same-capability sibling on disk; swap down on capacity (`StandIn::Tight`)
+/// and fail-closed on OOM (`StandIn::OutOfMemory`) are refused so the task
+/// routes cleanly instead of running a weaker model.
+static HEAVY_NO_DOWNGRADE: RefLatch = RefLatch::new();
 
 /// When set (Code tab local-only), only `use_case = coding` models may run
 /// or stand in — never Hermes / general chat.
-static CODING_ONLY: AtomicBool = AtomicBool::new(false);
+static CODING_ONLY: RefLatch = RefLatch::new();
 
 /// Pin or clear the heavy-skill no-silent-downgrade latch for this process.
 pub fn set_heavy_no_downgrade(on: bool) {
-    HEAVY_NO_DOWNGRADE.store(on, Ordering::SeqCst);
+    HEAVY_NO_DOWNGRADE.set(on);
 }
 
 /// True while a heavy skill must not fall back to a capacity stand-in.
 pub fn heavy_no_downgrade() -> bool {
-    HEAVY_NO_DOWNGRADE.load(Ordering::SeqCst)
+    HEAVY_NO_DOWNGRADE.get()
 }
 
-/// Clears [`set_heavy_no_downgrade`] when dropped.
-pub struct HeavyNoDowngradeGuard;
+/// Clears this guard's hold on [`heavy_no_downgrade`] when dropped.
+pub struct HeavyNoDowngradeGuard(bool);
 
 impl HeavyNoDowngradeGuard {
     pub fn arm(on: bool) -> Self {
-        set_heavy_no_downgrade(on);
-        Self
+        if on {
+            HEAVY_NO_DOWNGRADE.arm();
+        }
+        Self(on)
     }
 }
 
 impl Drop for HeavyNoDowngradeGuard {
     fn drop(&mut self) {
-        set_heavy_no_downgrade(false);
+        if self.0 {
+            HEAVY_NO_DOWNGRADE.release();
+        }
     }
 }
 
 /// Pin or clear the Code-tab coding-only latch for this process.
 pub fn set_coding_only(on: bool) {
-    CODING_ONLY.store(on, Ordering::SeqCst);
+    CODING_ONLY.set(on);
 }
 
 /// True while Code local-only must stay on coding-tagged models.
 pub fn coding_only() -> bool {
-    CODING_ONLY.load(Ordering::SeqCst)
+    CODING_ONLY.get()
 }
 
-/// Clears [`set_coding_only`] when dropped.
-pub struct CodingOnlyGuard;
+/// Clears this guard's hold on [`coding_only`] when dropped.
+pub struct CodingOnlyGuard(bool);
 
 impl CodingOnlyGuard {
     pub fn arm(on: bool) -> Self {
-        set_coding_only(on);
-        Self
+        if on {
+            CODING_ONLY.arm();
+        }
+        Self(on)
     }
 }
 
 impl Drop for CodingOnlyGuard {
     fn drop(&mut self) {
-        set_coding_only(false);
+        if self.0 {
+            CODING_ONLY.release();
+        }
     }
+}
+
+/// True when this catalog row may run under the given `coding_only` flag.
+fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
+    !only_coding || local_setup::use_case(m.id) == local_setup::UseCase::Coding
 }
 
 /// True when this catalog row may run under the current coding-only latch.
 fn coding_ok(m: &LocalModel) -> bool {
-    !coding_only() || local_setup::use_case(m.id) == local_setup::UseCase::Coding
+    coding_ok_for(m, coding_only())
 }
 
 /// Why a model other than the Settings pick runs.
@@ -339,7 +388,7 @@ fn speed(n: &Now<'_>, m: &LocalModel, room: &Room, resident: u64) -> u32 {
 /// What runs still fits, sized by what it really loaded.
 fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     let mb = grokhub_core::local_draft::pair_mb(running, n.loaded_paired);
-    local_scale::fits(mb, room, mb, 0)
+    local_scale::fits(mb, room, mb, local_scale::HEADROOM_MB)
 }
 
 /// The model the next load should run.
@@ -493,7 +542,20 @@ pub fn gaming_model(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> 
 /// The model this request should run on, and why when it isn't the pick.
 fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     let home_path = n.home.to_path_buf();
-    if n.kept_loaded || n.forced {
+    if n.forced {
+        return (home_path, None);
+    }
+    // An 18+ turn goes by what the job needs, not by the pick: a pick that
+    // still refuses (a third-party build with no abliterated or Heretic
+    // mark) hands it to the best uncensored model on disk, even with Keep
+    // loaded or Dynamic off. With none on disk the route says so first
+    // (`super::adult::no_local_notice`).
+    if n.task == Some(TaskKind::Adult) && !uncensored(n.home) {
+        if let Some(p) = best_uncensored(n) {
+            return (p, Some(StandIn::BestFor(TaskKind::Adult)));
+        }
+    }
+    if n.kept_loaded {
         return (home_path, None);
     }
     let Some(home) = catalog_for(n.home) else {
@@ -532,7 +594,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     // walk down for a pick that doesn't fit is left after it.
     let auto = n.chat.is_none();
     if let Some((tier, source)) = n.chat {
-        if let Some(p) = chat_target(n, home, tier, source, resident) {
+        if let Some(p) = chat_target(n, home, tier, source, resident, coding_only()) {
             return p;
         }
     } else if n.dynamic {
@@ -616,6 +678,7 @@ fn chat_target(
     tier: SpeedQuality,
     source: Source,
     resident: u64,
+    only_coding: bool,
 ) -> Option<(PathBuf, Option<StandIn>)> {
     let room = n.scale.room;
     let (m, p) = match tier {
@@ -627,7 +690,7 @@ fn chat_target(
             };
             n.on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb <= home.run_mb)
+                .filter(|(m, _)| m.run_mb <= home.run_mb && coding_ok_for(m, only_coding))
                 .filter(|(m, _)| room.is_none_or(|r| fits(n, m, &r, resident, 0)))
                 .max_by(|(a, _), (b, _)| rate(a).cmp(&rate(b)).then(b.run_mb.cmp(&a.run_mb)))?
         }
@@ -638,7 +701,7 @@ fn chat_target(
             let room = room?;
             n.on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb > home.run_mb)
+                .filter(|(m, _)| m.run_mb > home.run_mb && coding_ok_for(m, only_coding))
                 .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| {
                     speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
@@ -673,6 +736,10 @@ fn vision_mb(n: &Now<'_>, m: &LocalModel) -> u64 {
 /// aren't tried. A picture loads now, past the cooldown and the wait for a
 /// quiet chat, like an ask; the pick comes back once the chat is quiet.
 pub fn vision_plan(n: &Now<'_>, seeing: &[&'static str]) -> Option<Plan> {
+    vision_plan_with(n, seeing, coding_only())
+}
+
+fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> Option<Plan> {
     if n.in_flight > 0 && n.loaded.is_some() {
         return None;
     }
@@ -710,7 +777,12 @@ pub fn vision_plan(n: &Now<'_>, seeing: &[&'static str]) -> Option<Plan> {
     let (m, p) = n
         .on_disk
         .iter()
-        .filter(|(m, p)| m.run_mb < t.run_mb && seeing.contains(&m.id) && free_to_load(p))
+        .filter(|(m, p)| {
+            m.run_mb < t.run_mb
+                && seeing.contains(&m.id)
+                && free_to_load(p)
+                && coding_ok_for(m, only_coding)
+        })
         .filter(|(m, _)| fits(m))
         .max_by_key(|(m, _)| m.run_mb)?;
     let home = catalog_for(n.home).map(|h| h.id);
@@ -884,6 +956,62 @@ pub fn mode(stand_in: Option<StandIn>, scale: &Scale, dynamic: bool) -> local_sc
     } else {
         local_scale::Mode::Balanced
     }
+}
+
+/// What a model file's name says when its safety training was removed.
+pub const UNCENSORED_MARKS: [&str; 4] = ["abliterat", "uncensor", "decensor", "heretic"];
+
+/// `file` is an uncensored build: a catalog row with its `abliterated`
+/// record, or a third-party file whose name carries one of
+/// [`UNCENSORED_MARKS`]. A plain build (say a stock Hermes 4 from LM Studio)
+/// is not, and never takes an 18+ turn.
+pub fn uncensored(file: &Path) -> bool {
+    if let Some(m) = catalog_for(file) {
+        return m.abliterated.is_some();
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    UNCENSORED_MARKS.iter().any(|w| name.contains(w))
+}
+
+/// The uncensored chat model on disk best at 18+ chat: one that fits the
+/// room now when the room is known, else any; on a tie the lighter one.
+fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
+    // Starting it frees what runs now.
+    let resident = n.loaded.and_then(|(p, _)| catalog_for(p)).map_or(0, |m| {
+        grokhub_core::local_draft::pair_mb(m, n.loaded_paired)
+    });
+    let fits_now = |m: &LocalModel| {
+        n.scale
+            .room
+            .as_ref()
+            .is_none_or(|room| fits(n, m, room, resident, 0))
+    };
+    let pick = |only_fitting: bool| {
+        n.on_disk
+            .iter()
+            .filter(|(m, _)| m.abliterated.is_some())
+            .filter(|(m, _)| !only_fitting || fits_now(*m))
+            .max_by(|(a, _), (b, _)| {
+                local_skills::skill(a, TaskKind::Adult)
+                    .cmp(&local_skills::skill(b, TaskKind::Adult))
+                    .then(b.run_mb.cmp(&a.run_mb))
+            })
+            .map(|(_, p)| p.clone())
+    };
+    pick(true).or_else(|| pick(false))
+}
+
+/// An 18+ turn has an uncensored chat model to run on: the pick is one, or
+/// one is on disk.
+pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> bool {
+    uncensored(home)
+        || on_disk
+            .iter()
+            .any(|(m, p)| m.abliterated.is_some() && p.is_file())
 }
 
 pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {

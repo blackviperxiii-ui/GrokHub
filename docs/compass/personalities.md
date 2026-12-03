@@ -12,7 +12,7 @@
 - `crates/grokhub-core/src/personality.rs`: `Heat`, `prompt_block_for`, `ADULT_HUMOR`, `RETIRED`, `find`.
 - `crates/grokhub-core/src/voice_flow.rs`: `Flow::step` with momentum, two wins to switch and a minimum stay; `voice_for` never returns an explicit voice.
 - `crates/grokhub-core/src/quips.rs`: `Planner::step`, `Trigger::detect`, `nudge`.
-- `crates/grokhub-agent/src/voice_session.rs`: `register`, `step` (called from `write_brief`), `turn_block` (read by the run into the volatile block).
+- `crates/grokhub-agent/src/voice_session.rs`: `register`, `step` (called from `write_brief`), `turn_block` (read by the run into the volatile block). A Code tab chat (`code_guard::is_set`) keeps its work voice when the user is frustrated or urgent: `conversation::cue` returns `None` and no mood hands the work to another voice. A go-on line ("keep going", "you stopped again keep going", "dont stop until done") adds a resume note (the earlier ask from `brain::carried_ask` plus the chat's open to-do rows).
 - the retired cabin's personality_ui.rs: Settings → Personality, chat_voice_config, open_chat_guest_voice.
 
 ## Change recipe

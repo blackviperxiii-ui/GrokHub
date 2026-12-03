@@ -103,7 +103,6 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
         (Key::Notifications, Value::pick("all")),
         (Key::Suggestions, Value::Bool(false)),
         (Key::Personality, Value::pick("direct")),
-        (Key::Approvals, Value::pick("risky")),
     ];
     for (key, value) in cases {
         assert!(t.set(key, &value), "{key:?}");
@@ -124,6 +123,9 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
         assert!(!t.set(key, &Value::Bool(true)), "{key:?}");
     }
     assert!(!t.set(Key::QuietHours, &Value::Hours(5, 5)));
+    assert_eq!(t.get(Key::Approvals), Some(Value::pick("always")));
+    assert!(!t.set(Key::Approvals, &Value::pick("risky")));
+    assert!(!t.set(Key::Approvals, &Value::pick("ask")));
     t.tray = false;
     assert_eq!(t.get(Key::CloseToTray), None);
     assert!(!t.set(Key::CloseToTray, &Value::Bool(true)));
@@ -137,7 +139,8 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
         ("23:00", "08:00")
     );
     assert_eq!(settings.personality, "concise-pro");
-    assert_eq!(settings.approvals, Approvals::Auto);
+    // The default asks nobody (Always) and auto setup leaves it there.
+    assert_eq!(settings.approvals, Approvals::Always);
     assert_eq!(
         (settings.notifications, settings.notify_important),
         (true, false)

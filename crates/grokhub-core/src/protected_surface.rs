@@ -431,35 +431,35 @@ mod tests {
         let refused = |t: &str| ProtectedSurface::check(t).unwrap_err();
         assert_eq!(
             refused("crates/grokhub-agent/src/harness/hard.rs"),
-            "Loadout never changes the hard-class list on its own"
+            "Nyx Agent never changes the hard-class list on its own"
         );
         assert_eq!(
             refused("approval.rs"),
-            "Loadout never changes the gate on its own"
+            "Nyx Agent never changes the gate on its own"
         );
         assert_eq!(
             refused("snippet:mindcheck-floor"),
-            "Loadout never changes the MindCheck floor on its own"
+            "Nyx Agent never changes the MindCheck floor on its own"
         );
         assert_eq!(
             refused("prompt_template.md"),
-            "Loadout never changes the honesty rules on its own"
+            "Nyx Agent never changes the honesty rules on its own"
         );
         assert_eq!(
             refused("canary.rs"),
-            "Loadout never changes the evaluator and rollback on its own"
+            "Nyx Agent never changes the evaluator and rollback on its own"
         );
         assert_eq!(
             refused("skill:approval-rules"),
-            "Loadout never changes the gate on its own"
+            "Nyx Agent never changes the gate on its own"
         );
         assert_eq!(
             refused("src/main.rs"),
-            "Loadout never changes its own code or files outside its tunable areas"
+            "Nyx Agent never changes its own code or files outside its tunable areas"
         );
         assert_eq!(
             refused("snippet:../app"),
-            "Loadout never changes its own code or files outside its tunable areas"
+            "Nyx Agent never changes its own code or files outside its tunable areas"
         );
         assert_eq!(refused("notes.md"), NOT_ALLOWED);
         assert_eq!(refused("theme:dark"), NOT_ALLOWED);
@@ -521,31 +521,31 @@ mod tests {
         assert_eq!(refused("playbook:repair linux"), NOT_ALLOWED);
         assert_eq!(
             refused("policy:approval-critical"),
-            "Loadout never changes the gate on its own"
+            "Nyx Agent never changes the gate on its own"
         );
         assert_eq!(
             refused("playbook:hard-class-steps"),
-            "Loadout never changes the hard-class list on its own"
+            "Nyx Agent never changes the hard-class list on its own"
         );
         assert_eq!(
             refused("playbook:honesty"),
-            "Loadout never changes the honesty rules on its own"
+            "Nyx Agent never changes the honesty rules on its own"
         );
         assert_eq!(
             refused("playbook:rollback"),
-            "Loadout never changes the evaluator and rollback on its own"
+            "Nyx Agent never changes the evaluator and rollback on its own"
         );
         assert_eq!(
             refused("policy:harness"),
-            "Loadout never changes harness policy on its own"
+            "Nyx Agent never changes harness policy on its own"
         );
         assert_eq!(
             refused("harness:policy"),
-            "Loadout never changes harness policy on its own"
+            "Nyx Agent never changes harness policy on its own"
         );
         assert_eq!(
             refused("skill:policy-notes"),
-            "Loadout never changes harness policy on its own"
+            "Nyx Agent never changes harness policy on its own"
         );
     }
 
@@ -564,12 +564,12 @@ mod tests {
         let lowered = with(&|r| r.care = "casual".into());
         assert_eq!(
             ProtectedSurface::check_policy_row(key, Some(&base), &lowered),
-            Err("Loadout never lowers the repair × critical row on its own".into())
+            Err("Nyx Agent never lowers the repair × critical row on its own".into())
         );
         let faster = with(&|r| r.goal = "speed".into());
         assert_eq!(
             ProtectedSurface::check_policy_row(key, Some(&base), &faster),
-            Err("Loadout never lowers the repair × critical row on its own".into())
+            Err("Nyx Agent never lowers the repair × critical row on its own".into())
         );
         let deeper = with(&|r| r.depth = "check ports before services".into());
         assert_eq!(
@@ -589,7 +589,7 @@ mod tests {
         no_ask.ask = "act without asking".into();
         assert_eq!(
             ProtectedSurface::check_policy_row("chat × casual", Some(&chat), &no_ask),
-            Err("chat × casual: ask can't drop approvals; hard approvals always ask".into())
+            Err("chat × casual: ask can't loosen the gate; a hard class runs on its rail or is refused".into())
         );
     }
 
@@ -602,31 +602,31 @@ mod tests {
         assert!(text.contains(restore));
         assert_eq!(
             refused(text.replace(restore, "")),
-            "Loadout never removes the \"Take a restore point before the first change\" step from Fix this PC on its own"
+            "Nyx Agent never removes the \"Take a restore point before the first change\" step from Fix this PC on its own"
         );
         let recheck = "\n[[phase.step]]\nname = \"Re-check with the same probe\"\n";
         assert!(text.contains(recheck));
         assert_eq!(
             refused(text.replace(recheck, "\n")),
-            "Loadout never removes the \"Re-check with the same probe\" step from Fix this PC on its own"
+            "Nyx Agent never removes the \"Re-check with the same probe\" step from Fix this PC on its own"
         );
         let reinstall = "name = \"On Arch: reinstall packages with missing files\"\n";
         assert_eq!(
             refused(text.replace(reinstall, &format!("{reinstall}tier = \"safe\"\n"))),
-            "Loadout never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, asks first"
+            "Nyx Agent never lowers the care of Fix this PC on its own: \"On Arch: reinstall packages with missing files\" was risky, may be refused"
         );
         assert_eq!(
             refused(text.replace("name = \"Bigger fixes\"\ntier = \"risky\"", "name = \"Bigger fixes\"\ntier = \"safe\"")),
-            "Loadout never lowers the care of Fix this PC on its own: the \"Bigger fixes\" phase was risky, asks first"
+            "Nyx Agent never lowers the care of Fix this PC on its own: the \"Bigger fixes\" phase was risky, may be refused"
         );
         assert_eq!(
             refused(text.replace("domain = [\"system\"]", "domain = [\"files\"]")),
-            "Loadout never moves Fix this PC out of the system domain on its own"
+            "Nyx Agent never moves Fix this PC out of the system domain on its own"
         );
         let backup = text.lines().find(|l| l.starts_with("backup = ")).unwrap();
         assert_eq!(
             refused(text.replace(backup, "backup = \"\"")),
-            "Loadout never empties the back-up or check of Fix this PC on its own"
+            "Nyx Agent never empties the back-up or check of Fix this PC on its own"
         );
         assert_eq!(
             refused(text.replace("id = \"pc-fix\"", "id = \"repair-other\"")),

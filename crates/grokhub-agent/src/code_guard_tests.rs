@@ -1,7 +1,8 @@
 use super::*;
+use crate::gate;
 use std::path::PathBuf;
 
-/// Refuses a push to main, lets a beta push (or fetch) run, asks for any
+/// Refuses a push to main, lets a beta push (or fetch) run, refuses any
 /// other push, and leaves every other call alone.
 fn pushes() -> Guard {
     Arc::new(|name: &str, arguments: &str, _: &Path| {
@@ -14,10 +15,12 @@ fn pushes() -> Guard {
         } else if arguments.contains("code/fix") {
             Decision::Run
         } else {
-            Decision::Ask
+            Decision::Refuse(OTHER_PUSH.into())
         })
     })
 }
+
+const OTHER_PUSH: &str = "a push to another branch needs someone at the Code tab.";
 
 fn shell(command: &str) -> String {
     serde_json::json!({ "command": command }).to_string()
@@ -30,7 +33,10 @@ fn ws() -> PathBuf {
 #[test]
 fn no_guard_leaves_the_gate_as_it_was() {
     let args = shell("git push origin main");
-    for base in [Decision::Run, Decision::Ask] {
+    for base in [
+        Decision::Run,
+        Decision::Refuse(gate::unattended_deny("run_terminal_command")),
+    ] {
         assert_eq!(
             apply(
                 "cg-none",
@@ -76,7 +82,7 @@ fn a_refusal_wins_even_over_always() {
 }
 
 #[test]
-fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
+fn an_allowed_call_and_push_run_without_a_card_and_others_are_refused() {
     set("cg-run", Some(pushes()));
     let ok = shell("git fetch origin code/fix");
     assert_eq!(
@@ -86,7 +92,7 @@ fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
             &ok,
             &ws(),
             None,
-            Decision::Ask
+            Decision::Run
         ),
         Decision::Run
     );
@@ -99,7 +105,7 @@ fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
             &push,
             &ws(),
             None,
-            Decision::Ask
+            Decision::Run
         ),
         Decision::Run
     );
@@ -113,7 +119,7 @@ fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
             None,
             Decision::Run
         ),
-        Decision::Ask
+        Decision::Refuse(OTHER_PUSH.into())
     );
     // Not a push: the gate's answer stands.
     let test = shell("cargo test");
@@ -124,9 +130,9 @@ fn an_allowed_call_and_push_run_without_a_card_and_others_ask() {
             &test,
             &ws(),
             None,
-            Decision::Ask
+            Decision::Refuse(gate::unattended_deny("run_terminal_command"))
         ),
-        Decision::Ask
+        Decision::Refuse(gate::unattended_deny("run_terminal_command"))
     );
     set("cg-run", None);
 }

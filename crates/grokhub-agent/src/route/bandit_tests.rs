@@ -299,6 +299,11 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
         "{:?}",
         d.route.rule_ids
     );
+    // The turn's end reads back the task type and the arm that served it.
+    assert_eq!(
+        pending_arm(ep, 2_000),
+        Some((r.kind.id().to_string(), up.clone()))
+    );
     live::route_log(&dir, &call, &d, &done(0));
     turn(&dir, &chat(ep, "thanks!"), 3_000, 0);
     let log = read_log(&dir);
@@ -306,4 +311,116 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
     assert!(log[0].p > 0.9 && log[0].p <= 1.0, "{}", log[0].p);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pending_arm_never_names_a_stale_or_skipped_turn() {
+    let steered = Pending {
+        turn: 1,
+        at: 5_000,
+        ctx: "chat|code_small|d0".into(),
+        arm: "grok-4.3@low".into(),
+        ..Pending::default()
+    };
+    put("bandit-ep-arm", steered.clone());
+    assert_eq!(
+        pending_arm("bandit-ep-arm", 5_000),
+        Some(("code_small".to_string(), "grok-4.3@low".to_string()))
+    );
+    // A turn that started after the learner's last pick is not that pick's.
+    assert_eq!(pending_arm("bandit-ep-arm", 5_001), None);
+    put(
+        "bandit-ep-arm",
+        Pending {
+            skip: true,
+            ..steered
+        },
+    );
+    assert_eq!(pending_arm("bandit-ep-arm", 0), None);
+    assert_eq!(pending_arm("bandit-ep-none", 0), None);
+}
+
+/// Two arms on the same rung, strength and cost (`a` the read's): `a`'s 200
+/// settled turns averaged 0.80, `b`'s 0.75, and the context hasn't explored.
+fn tied_pair() -> (Turn, Ctx) {
+    let arm = |model: &str| ArmSpec {
+        model: model.into(),
+        rung: 3,
+        strength: 5,
+        provider: false,
+        cost_usd: 0.0,
+    };
+    let seen = |q: f64| Stats {
+        n: 200.0,
+        sum: 200.0 * q,
+        sumsq: 200.0 * q * q,
+    };
+    let turn = Turn {
+        arms: vec![arm("a"), arm("b")],
+        base: 0,
+        guard: None,
+    };
+    let mut ctx = Ctx::default();
+    ctx.arms.insert(turn.arms[0].id(), seen(0.80));
+    ctx.arms.insert(turn.arms[1].id(), seen(0.75));
+    (turn, ctx)
+}
+
+#[test]
+fn reactions_shift_a_tied_pick_only_past_the_gap_between_arms() {
+    let (turn, ctx) = tied_pair();
+    let a = turn.arms[0].id();
+    let pick = |nudge: f64| {
+        let bias = BTreeMap::from([(a.clone(), nudge)]);
+        choose_with(&turn, &ctx, &bias, &mut Rng::new(7))
+    };
+    let none = choose(&turn, &ctx, &mut Rng::new(7));
+    assert!(none.arm == 0 && none.p >= 0.9, "{none:?}");
+    // One 😡 (-0.03) on `a`: still `a`.
+    let angry = pick(-0.03);
+    assert!(angry.arm == 0 && angry.p >= 0.9, "{angry:?}");
+    // Three 👎 (-0.06): `b` takes over.
+    let three = pick(-0.06);
+    assert!(three.arm == 1 && three.p >= 0.9, "{three:?}");
+}
+
+#[test]
+fn bias_never_unlocks_an_unproven_arm() {
+    let (mut turn, mut ctx) = tied_pair();
+    let c = ArmSpec {
+        model: "c".into(),
+        ..turn.arms[1].clone()
+    };
+    ctx.arms.insert(
+        c.id(),
+        Stats {
+            n: 5.0,
+            sum: 5.0,
+            sumsq: 5.0,
+        },
+    );
+    turn.arms[1] = c.clone();
+    let bias = BTreeMap::from([(c.id(), 0.30)]);
+    for seed in 0..32 {
+        let got = choose_with(&turn, &ctx, &bias, &mut Rng::new(seed));
+        assert_eq!((got.arm, got.p), (0, 1.0), "seed {seed}");
+    }
+}
+
+#[test]
+fn pending_cap_evicts_oldest_instead_of_clearing_all() {
+    let mut map = BTreeMap::new();
+    for i in 0..PENDING_CAP {
+        map.insert(
+            format!("k{i}"),
+            Pending {
+                at: (i + 1) as u64,
+                ..Pending::default()
+            },
+        );
+    }
+    evict_oldest_if_full(&mut map, "new-key");
+    assert_eq!(map.len(), PENDING_CAP - 1);
+    assert!(!map.contains_key("k0"));
+    assert!(map.contains_key("k1"));
 }

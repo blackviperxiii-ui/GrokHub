@@ -81,13 +81,12 @@ pub(crate) fn keep_mode(chat: &str, mode: PermissionMode) {
 pub fn turn_mode(chat: &str, mode: grokhub_agent::PermMode) -> grokhub_agent::PermMode {
     use grokhub_agent::PermMode as P;
     let rank = |m: P| match m {
-        P::Ask => 0,
-        P::Auto => 1,
-        P::Always => 2,
+        P::Auto => 0,
+        P::Always => 1,
     };
+    // A card kept in the old `ask` mode reads as Auto: nothing asks any more.
     let kept = match with_chats(|c| c.kept.get(chat).copied()) {
-        Some(PermissionMode::Ask) => P::Ask,
-        Some(PermissionMode::Auto) => P::Auto,
+        Some(PermissionMode::Ask | PermissionMode::Auto) => P::Auto,
         Some(PermissionMode::AlwaysApprove) | None => return mode,
     };
     if rank(kept) < rank(mode) {

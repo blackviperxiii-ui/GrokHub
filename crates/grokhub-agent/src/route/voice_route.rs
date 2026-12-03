@@ -388,9 +388,9 @@ pub fn plan_stage(cfg: &VoiceRouteConfig, kind: StageKind, env: &VoiceEnv) -> St
     let offline = env.offline_only || env.net.prefer_local();
     match cfg.mode {
         VoiceRouteMode::LocalOnly => {
-            if env.local_ready {
+            if env.local_enabled && env.local_ready {
                 StagePlan::Try(vec![SpeechSource::Local])
-            } else if !offline && env.local_ai_capable {
+            } else if env.local_enabled && !offline && env.local_ai_capable {
                 StagePlan::DownloadLocal
             } else {
                 StagePlan::Blocked(local_offline_blocker(kind, env))
@@ -948,5 +948,23 @@ mod tests {
             assert_eq!(voice_turn_goal(&dir), None);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_only_requires_local_enabled() {
+        let cfg = VoiceRouteConfig {
+            mode: VoiceRouteMode::LocalOnly,
+            ..VoiceRouteConfig::default()
+        };
+        let env = VoiceEnv {
+            local_enabled: false,
+            local_ready: true,
+            local_ai_capable: true,
+            ..VoiceEnv::default()
+        };
+        assert!(matches!(
+            plan_stage(&cfg, StageKind::Stt, &env),
+            StagePlan::Blocked(_)
+        ));
     }
 }

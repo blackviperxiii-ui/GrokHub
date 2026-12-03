@@ -1,15 +1,16 @@
 // Portions derived from xai-org/grok-build (Apache-2.0, © SpaceXAI), commit 2bdd1d6a; modified.
 
-//! Auto mode review. Routine git and read-only `gh` skip the model.
-//! Everything else that the gate would ask about goes to a short judge call.
-//! A judge error, timeout, or unparsable verdict fails closed: ask when someone
-//! is present, refuse when nobody is. A failure never allows.
+//! Auto mode review, for unattended Auto runs. Routine git and read-only `gh`
+//! skip the model. Every other soft step goes to a short judge call. A judge
+//! error, timeout, or unparsable verdict fails closed: the step is refused. A
+//! failure never allows.
 
 mod gh;
 mod routine_git;
 mod security_findings;
 mod window;
 
+pub(crate) use window::forget_asks;
 pub use window::note_ask;
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -30,7 +31,6 @@ use crate::{
 
 pub const JUDGE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const JUDGE_MARK: &str = "You are the Auto mode permission judge.";
-pub(crate) const FAIL_CLOSED_REASON: &str = "Auto-review could not decide";
 
 const ARG_CHARS: usize = 1_500;
 const REASON_MAX: usize = 400;
@@ -97,7 +97,6 @@ pub struct ReviewIn<'a> {
 
 pub struct Reviewed {
     pub decision: Decision,
-    pub ask_reason: String,
     pub judge_usage: Option<Usage>,
     pub cancelled: bool,
     pub halted: bool,
@@ -110,7 +109,6 @@ pub fn review(input: &ReviewIn<'_>) -> Reviewed {
     if fast_allowed(input.name, input.arguments) {
         return Reviewed {
             decision: Decision::Run,
-            ask_reason: String::new(),
             judge_usage: None,
             cancelled: false,
             halted: false,
@@ -140,14 +138,14 @@ pub fn review(input: &ReviewIn<'_>) -> Reviewed {
         return stopped(&input.base, usage, false, true);
     }
     let Ok(out) = result else {
-        return fail_closed(input.gate, input.name, None);
+        return fail_closed(input.name, None);
     };
     if why == TIMED_OUT {
-        return fail_closed(input.gate, input.name, usage);
+        return fail_closed(input.name, usage);
     }
     match parse_verdict(&out.text) {
-        Some(parsed) => apply(input.gate, input.name, parsed, usage),
-        None => fail_closed(input.gate, input.name, usage),
+        Some(parsed) => apply(input.name, parsed, usage),
+        None => fail_closed(input.name, usage),
     }
 }
 
@@ -259,25 +257,22 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     {
         return false;
     }
-    // Attended Auto already Runs soft tools at the gate (no card, no judge).
-    // Unattended Auto still judges what Ask mode would park.
+    // Attended Auto already runs soft steps at the gate, with no judge.
+    // Unattended Auto judges each soft step.
     if input.gate.attended {
         return false;
     }
-    if !matches!(ask_mode_decision(input), Decision::Ask) {
+    if !matches!(soft_class(input), gate::Class::Soft(_)) {
         return false;
     }
-    // A hard class keeps its card: the judge can't approve what Always can't skip.
+    // A hard class stays on its rail: the judge can't approve what Always can't skip.
     if !matches!(
         crate::harness::classify(input.name, input.arguments),
         crate::harness::HardHit::None
     ) {
         return false;
     }
-    // A tool its MCP server marks destructive keeps its card for the user.
-    if hard_shell(input.name, input.arguments)
-        || crate::mcp::is_destructive_call(input.name, input.arguments)
-    {
+    if hard_shell(input.name, input.arguments) {
         return false;
     }
     !input.policy.is_some_and(|policy| {
@@ -285,11 +280,14 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     })
 }
 
-fn ask_mode_decision(input: &ReviewIn<'_>) -> Decision {
-    let mut gate = *input.gate;
-    gate.mode = gate::PermMode::Ask;
-    gate.attended = true;
-    gate::decide_with(
+/// The step's class as someone here would meet it: a grant from this chat
+/// counts, as it does when someone is here.
+fn soft_class(input: &ReviewIn<'_>) -> gate::Class {
+    let gate = Gate {
+        attended: true,
+        ..*input.gate
+    };
+    gate::class_of(
         &gate,
         input.name,
         input.arguments,
@@ -375,39 +373,22 @@ fn command_text(arguments: &str) -> Option<String> {
     }
 }
 
-fn apply(gate: &Gate, name: &str, parsed: Parsed, usage: Option<Usage>) -> Reviewed {
+fn apply(name: &str, parsed: Parsed, usage: Option<Usage>) -> Reviewed {
     match parsed.verdict {
         Verdict::Allow => Reviewed {
             decision: Decision::Run,
-            ask_reason: String::new(),
-            judge_usage: usage,
-            cancelled: false,
-            halted: false,
-        },
-        Verdict::Block if gate.attended => Reviewed {
-            decision: Decision::Ask,
-            ask_reason: parsed.reason,
             judge_usage: usage,
             cancelled: false,
             halted: false,
         },
         Verdict::Block => Reviewed {
             decision: Decision::Refuse(auto_blocked(name, &parsed.reason)),
-            ask_reason: String::new(),
-            judge_usage: usage,
-            cancelled: false,
-            halted: false,
-        },
-        Verdict::Ask if gate.attended => Reviewed {
-            decision: Decision::Ask,
-            ask_reason: parsed.reason,
             judge_usage: usage,
             cancelled: false,
             halted: false,
         },
         Verdict::Ask => Reviewed {
             decision: Decision::Refuse(gate::unattended_deny(name)),
-            ask_reason: String::new(),
             judge_usage: usage,
             cancelled: false,
             halted: false,
@@ -415,23 +396,12 @@ fn apply(gate: &Gate, name: &str, parsed: Parsed, usage: Option<Usage>) -> Revie
     }
 }
 
-fn fail_closed(gate: &Gate, name: &str, usage: Option<Usage>) -> Reviewed {
-    if gate.attended {
-        Reviewed {
-            decision: Decision::Ask,
-            ask_reason: FAIL_CLOSED_REASON.to_string(),
-            judge_usage: usage,
-            cancelled: false,
-            halted: false,
-        }
-    } else {
-        Reviewed {
-            decision: Decision::Refuse(gate::unattended_deny(name)),
-            ask_reason: String::new(),
-            judge_usage: usage,
-            cancelled: false,
-            halted: false,
-        }
+fn fail_closed(name: &str, usage: Option<Usage>) -> Reviewed {
+    Reviewed {
+        decision: Decision::Refuse(gate::unattended_deny(name)),
+        judge_usage: usage,
+        cancelled: false,
+        halted: false,
     }
 }
 
@@ -451,7 +421,6 @@ fn keep(base: &Decision) -> Reviewed {
 fn stopped(base: &Decision, usage: Option<Usage>, cancelled: bool, halted: bool) -> Reviewed {
     Reviewed {
         decision: base.clone(),
-        ask_reason: String::new(),
         judge_usage: usage,
         cancelled,
         halted,
@@ -832,7 +801,6 @@ mod tests {
         // Attended Auto runs soft tools at the gate: no judge, no card.
         let attended = review_write(&err, true, Duration::from_secs(2));
         assert_eq!(attended.decision, Decision::Run);
-        assert!(attended.ask_reason.is_empty());
         assert!(attended.judge_usage.is_none());
         let away = review_write(&err, false, Duration::from_secs(2));
         assert_eq!(
@@ -856,7 +824,6 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(timed.decision, Decision::Run);
-        assert!(timed.ask_reason.is_empty());
         let started = Instant::now();
         let timed_away = review_write(&hang, false, Duration::from_millis(80));
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -878,7 +845,6 @@ mod tests {
         );
         let bad = review_write(&garbage, true, JUDGE_TIMEOUT);
         assert_eq!(bad.decision, Decision::Run);
-        assert!(bad.ask_reason.is_empty());
         assert!(bad.judge_usage.is_none());
         let bad_away = review_write(&garbage, false, JUDGE_TIMEOUT);
         assert_eq!(
@@ -1117,11 +1083,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Refuse(gate::unattended_deny("run_terminal_command")),
             timeout: JUDGE_TIMEOUT,
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
-        assert!(reviewed.ask_reason.is_empty());
+        assert_eq!(
+            reviewed.decision,
+            Decision::Refuse(gate::unattended_deny("run_terminal_command"))
+        );
 
         let unsplittable = r#"{"command":"echo $(whoami)","timeout":3000}"#;
         let reviewed = review(&ReviewIn {
@@ -1137,10 +1105,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Refuse(gate::unattended_deny("run_terminal_command")),
             timeout: JUDGE_TIMEOUT,
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(
+            reviewed.decision,
+            Decision::Refuse(gate::unattended_deny("run_terminal_command"))
+        );
 
         let mut ask_policy = Policy::empty();
         ask_policy
@@ -1160,10 +1131,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Refuse(gate::unattended_deny("run_terminal_command")),
             timeout: JUDGE_TIMEOUT,
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(
+            reviewed.decision,
+            Decision::Refuse(gate::unattended_deny("run_terminal_command"))
+        );
 
         let mut deny_policy = Policy::empty();
         deny_policy
@@ -1231,8 +1205,8 @@ mod tests {
         // Attended Auto runs desktop soft tools with no card and no judge.
         assert_eq!(reviewed.decision, Decision::Run);
 
-        let ask_mode = Gate {
-            mode: PermMode::Ask,
+        let here = Gate {
+            mode: PermMode::Auto,
             readonly_session: false,
             attended: true,
             desktop: false,
@@ -1241,7 +1215,7 @@ mod tests {
             client: &client,
             cancel: &CancelToken::new(),
             halt: &|| false,
-            gate: &ask_mode,
+            gate: &here,
             name: "write",
             arguments: r#"{"path":"a.txt","content":"x"}"#,
             workspace: Path::new("."),
@@ -1250,10 +1224,10 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "conv",
-            base: Decision::Ask,
+            base: Decision::Run,
             timeout: JUDGE_TIMEOUT,
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(reviewed.decision, Decision::Run);
 
         // Attended Auto already Runs soft shell at the gate (no judge needed).
         let fast = review(&ReviewIn {
@@ -1614,14 +1588,13 @@ mod tests {
         };
         let (_, history, events) = drive(&dangerous, &dir, true, None, &asker);
         assert_eq!(judge_calls(&dangerous), 0);
-        assert_eq!(asker.asks.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            LoopEvent::Permission { reason, .. } if reason.is_empty()
-        )));
+        assert_eq!(asker.asks.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         assert!(history.iter().any(|item| matches!(
             item,
-            InputItem::FunctionCallOutput { output, .. } if output.contains("User rejected")
+            InputItem::FunctionCallOutput { output, .. } if output == crate::harness::DISK_RAIL
         )));
 
         let away = LoopFake {
@@ -2072,36 +2045,21 @@ mod tests {
     }
 
     /// The gate's read-only pass runs a read with no judge and no card in
-    /// any mode. It stops at a git read pointed at another folder too, so a
-    /// supervised run shows the card; a read that stays put still runs.
+    /// any mode. It stops at a git read pointed at another folder too, so the
+    /// strict probe holds it as a soft step; a read that stays put still runs.
     #[test]
     fn a_git_read_pointed_at_another_folder_asks_and_one_that_stays_put_runs() {
-        let gate = Gate {
-            mode: PermMode::Ask,
-            readonly_session: false,
-            attended: true,
-            desktop: false,
-        };
-        let policy = Policy::empty();
-        let ws = Path::new("/home/user/my-app");
-        let decide = |cmd: &str| {
-            let args = serde_json::json!({ "command": cmd }).to_string();
-            gate::decide_with(
-                &gate,
-                "run_terminal_command",
-                &args,
-                false,
-                None,
-                ws,
-                Some(&policy),
-            )
-        };
+        let decide = supervised_with_policy;
         for cmd in [
             "git -C vendor/hist log -p -n1",
             "env -C vendor/hist git log -p -n1",
             "env --chdir=vendor/hist git show",
         ] {
-            assert_eq!(decide(cmd), Decision::Ask, "{cmd}");
+            assert_eq!(
+                decide(cmd),
+                Decision::Refuse(gate::unattended_deny("run_terminal_command")),
+                "{cmd}"
+            );
             assert!(!command_fast_allows(cmd), "{cmd} must not fast-allow");
         }
         // The push guard reads these as git that could ship, so the ship
@@ -2234,15 +2192,18 @@ mod tests {
         supervised_under(cmd, &Policy::empty())
     }
 
+    /// The strict probe ([`gate::class_of`]) the judge's selection and a
+    /// routine's consent use: a soft step reads as the refusal it meets with
+    /// nobody here, a hard one as its own refusal.
     fn supervised_under(cmd: &str, policy: &Policy) -> Decision {
         let gate = Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             attended: true,
             desktop: false,
         };
         let args = serde_json::json!({ "command": cmd }).to_string();
-        gate::decide_with(
+        match gate::class_of(
             &gate,
             "run_terminal_command",
             &args,
@@ -2250,7 +2211,10 @@ mod tests {
             None,
             Path::new("/home/user/my-app"),
             Some(policy),
-        )
+        ) {
+            gate::Class::Runs => Decision::Run,
+            gate::Class::Soft(why) | gate::Class::Refused(why) => Decision::Refuse(why),
+        }
     }
 
     /// A repository that tracks `zz.txt`, which holds `needle`, beside a
@@ -2268,14 +2232,14 @@ mod tests {
     /// The shell fills `*` with the workspace's file names after the fast
     /// path and the read-only pass have read the words, so a planted
     /// `-O<program>` reaches `git grep`. Unattended Auto mode sends each
-    /// spelling to the judge, which blocks it with no card; a supervised run
-    /// with a policy loaded shows the card, which is denied. The program
-    /// never runs.
+    /// spelling to the judge, which blocks it, and the program never runs.
+    /// With someone there nothing judges a soft step and nothing asks, so the
+    /// command runs, planted program and all, as attended Auto always did.
     #[test]
-    fn a_loop_sends_a_read_whose_glob_can_fill_an_option_to_the_judge_or_a_card() {
+    fn a_loop_sends_a_read_whose_glob_can_fill_an_option_to_the_judge_or_runs_it_attended() {
         let policy = Policy::empty();
         let supervised = Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             attended: true,
             desktop: false,
@@ -2290,7 +2254,7 @@ mod tests {
         {
             for (tag, gate, perms, judged, asks) in [
                 ("auto", auto_gate(false), None, 1, 0),
-                ("supervised", supervised, Some(&policy), 0, 1),
+                ("supervised", supervised, Some(&policy), 0, 0),
             ] {
                 let dir = planted_dash_name(&format!("dash-glob-{tag}-{n}"));
                 let fake = LoopFake {
@@ -2321,7 +2285,11 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 assert_eq!(judge_calls(&fake), judged, "{tag}: {cmd}");
                 assert_eq!(permits.asks.load(Ordering::SeqCst), asks, "{tag}: {cmd}");
-                assert!(!ran, "the planted -O program ran: {tag}: {cmd}");
+                assert_eq!(
+                    ran,
+                    tag == "supervised",
+                    "the planted -O program: {tag}: {cmd}"
+                );
                 let blocked = history.iter().any(|item| {
                     matches!(
                         item,
@@ -2373,7 +2341,11 @@ mod tests {
             "uniq -f 1 src/*.log",
             "date -d *",
         ] {
-            assert_eq!(supervised_with_policy(cmd), Decision::Ask, "{cmd}");
+            assert_eq!(
+                supervised_with_policy(cmd),
+                Decision::Refuse(gate::unattended_deny("run_terminal_command")),
+                "{cmd}"
+            );
             assert!(!command_fast_allows(cmd), "{cmd} must not fast-allow");
         }
         assert_eq!(
@@ -2474,13 +2446,14 @@ mod tests {
     /// the name `env -u` unsets, the value `nice -n` reads) before the
     /// wrapped `git log` runs, so the file names it lists name the program
     /// that runs. Unattended Auto mode sends each spelling to the judge,
-    /// which blocks it; a supervised run with a policy loaded shows the
-    /// card, which is denied. The planted script never runs.
+    /// which blocks it, and the planted script never runs. With someone
+    /// there nothing judges a soft step and nothing asks, so the command
+    /// runs, planted script and all, as attended Auto always did.
     #[test]
-    fn a_loop_sends_a_glob_in_a_wrapper_word_to_the_judge_or_a_card() {
+    fn a_loop_sends_a_glob_in_a_wrapper_word_to_the_judge_or_runs_it_attended() {
         let policy = Policy::empty();
         let supervised = Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             attended: true,
             desktop: false,
@@ -2491,7 +2464,7 @@ mod tests {
         {
             for (tag, gate, perms, judged, asks) in [
                 ("auto", auto_gate(false), None, 1, 0),
-                ("supervised", supervised, Some(&policy), 0, 1),
+                ("supervised", supervised, Some(&policy), 0, 0),
             ] {
                 let dir = planted_wrapper_value(&format!("wrap-glob-{tag}-{n}"));
                 let fake = LoopFake {
@@ -2526,7 +2499,11 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 assert_eq!(judge_calls(&fake), judged, "{tag}: {cmd}");
                 assert_eq!(permits.asks.load(Ordering::SeqCst), asks, "{tag}: {cmd}");
-                assert_eq!(markers, Vec::<String>::new(), "{tag}: {cmd}");
+                let planted: &[&str] = match tag {
+                    "supervised" => &["PWNED_git_log"],
+                    _ => &[],
+                };
+                assert_eq!(markers, planted, "{tag}: {cmd}");
                 let blocked = history.iter().any(|item| {
                     matches!(
                         item,
@@ -2562,7 +2539,11 @@ mod tests {
             "stdbuf -o * git log",
             "ionice -c * git log",
         ] {
-            assert_eq!(supervised_with_policy(cmd), Decision::Ask, "{cmd}");
+            assert_eq!(
+                supervised_with_policy(cmd),
+                Decision::Refuse(gate::unattended_deny("run_terminal_command")),
+                "{cmd}"
+            );
             assert!(!command_fast_allows(cmd), "{cmd} must not fast-allow");
             assert!(!perm::shell_is_readonly(cmd), "{cmd} must not be a read");
         }
@@ -2604,7 +2585,7 @@ mod tests {
             );
             assert_eq!(
                 supervised_under("timeout * git commit -m x", policy),
-                Decision::Ask,
+                Decision::Refuse(gate::unattended_deny("run_terminal_command")),
                 "{tag}"
             );
         }

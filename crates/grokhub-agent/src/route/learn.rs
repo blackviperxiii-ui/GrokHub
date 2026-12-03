@@ -136,18 +136,23 @@ pub struct LiveTune {
     pub state: TuneState,
 }
 
-type Stamp = (PathBuf, Option<SystemTime>, Option<SystemTime>);
+type Stamp = (
+    PathBuf,
+    Option<(SystemTime, u64)>,
+    Option<(SystemTime, u64)>,
+);
 static LIVE: Mutex<Option<(Stamp, Arc<LiveTune>)>> = Mutex::new(None);
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    fs::metadata(p).and_then(|m| m.modified()).ok()
+fn file_stamp(p: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 pub fn live_tune(config_dir: &Path) -> Arc<LiveTune> {
     let stamp = (
         config_dir.to_path_buf(),
-        mtime(&tuning_path(config_dir)),
-        mtime(&state_path(config_dir)),
+        file_stamp(&tuning_path(config_dir)),
+        file_stamp(&state_path(config_dir)),
     );
     let mut c = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     match &*c {
@@ -297,7 +302,7 @@ pub fn routine_from<'a>(
     // The highest rung each episode of this class sent, read once.
     let mut ran_by_episode: HashMap<&str, Option<usize>> = HashMap::new();
     for (_, r) in records.into_iter().filter(|(_, r)| {
-        !r.episode.is_empty() && !r.holdout && table_class(&r.class) == Some(class)
+        !r.episode.is_empty() && !r.holdout && !r.shadow && table_class(&r.class) == Some(class)
     }) {
         let slot = ran_by_episode.entry(r.episode.as_str()).or_default();
         *slot = (*slot).max(r.used.effort.as_deref().and_then(rung));
@@ -514,8 +519,30 @@ pub fn tick_under(
         let Some(change) = c.change.clone() else {
             continue;
         };
+        let same_kind = |a: &Change, b: &Change| {
+            matches!(
+                (a, b),
+                (Change::Order { .. }, Change::Order { .. })
+                    | (Change::Start { .. }, Change::Start { .. })
+            )
+        };
+        let superseded = matches!(c.stage, Stage::Watch | Stage::Kept)
+            && state.candidates.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && matches!(other.stage, Stage::Watch | Stage::Kept)
+                    && other.class == c.class
+                    && other
+                        .change
+                        .as_ref()
+                        .is_some_and(|oc| same_kind(oc, &change))
+                    && (other.promoted_at, j) > (c.promoted_at, i)
+            });
         // You undid it (Undo on the ledger line): it stays off for a while.
-        if matches!(c.stage, Stage::Watch | Stage::Kept) && !tuning.has(&c.class, &change) {
+        // Superseded older promotions stay intact so they do not trip false undos.
+        if matches!(c.stage, Stage::Watch | Stage::Kept)
+            && !superseded
+            && !tuning.has(&c.class, &change)
+        {
             let c = &mut state.candidates[i];
             c.stage = Stage::Rejected;
             c.reason = "undone".into();
@@ -588,6 +615,7 @@ pub fn tick_under(
                 c.promoted_snap = Some(ev.canary);
                 c.before = before;
                 run.promoted.push(c.id.clone());
+                write_json(&state_path(config_dir), &state)?;
             }
             Verdict::Reject { why, rollback } => {
                 if rollback {
@@ -609,6 +637,9 @@ pub fn tick_under(
                 c.reason = why;
                 c.ended_at = Some(now_ms);
                 c.until = Some(now_ms + REJECT_DAYS * DAY_MS);
+                if rollback {
+                    write_json(&state_path(config_dir), &state)?;
+                }
             }
             Verdict::Keep => {
                 state.candidates[i].stage = Stage::Kept;
@@ -639,7 +670,12 @@ pub fn tick_under(
     }
     // Ended candidates older than their block, and their history, stay 8 weeks.
     state.candidates.retain(|c| {
-        c.active() || c.ended_at.or(c.promoted_at).unwrap_or(c.created_at) + 8 * WEEK_MS > now_ms
+        c.active()
+            || c.ended_at
+                .or(c.promoted_at)
+                .unwrap_or(c.created_at)
+                .saturating_add(8 * WEEK_MS)
+                > now_ms
     });
     write_json(&state_path(config_dir), &state)?;
     // Built-in attention feedback: learn escalate bias from outcomes (no LLM).
@@ -715,4 +751,36 @@ pub fn step_tune(
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod w2_tests {
+    use super::*;
+    use crate::route::log::Chosen;
+
+    #[test]
+    fn routine_from_excludes_shadow_records() {
+        let records = vec![(
+            1_000,
+            RouteRecord {
+                episode: "ep-1".into(),
+                class: "chat:default".into(),
+                shadow: true,
+                used: Chosen {
+                    effort: Some("high".into()),
+                    ..Chosen::default()
+                },
+                ..RouteRecord::default()
+            },
+        )];
+        let outcomes = vec![TaskOutcome {
+            signature: "sig".into(),
+            episode: "ep-1".into(),
+            result: grokhub_core::outcome::OutcomeResult::Success,
+            finished_at: 2_000,
+            ..TaskOutcome::default()
+        }];
+        let learned = routine_from(&records, &outcomes, "sig", "chat:default", 3_000);
+        assert!(learned.successes.is_empty());
+    }
 }

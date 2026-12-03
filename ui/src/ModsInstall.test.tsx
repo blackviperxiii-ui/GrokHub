@@ -64,7 +64,7 @@ const INSTALL_SHEET: ModSheet = {
   primary: "Install",
   into: "Into Stardew Valley",
   lists: [{ title: "Adds (2)", rows: ["Mods/BetterCrops/BetterCrops.dll", "Mods/BetterCrops/manifest.json"] }],
-  notes: ["Nexus Mods publishes no hash Loadout can check for this file."],
+  notes: ["Nexus Mods publishes no hash Nyx Agent can check for this file."],
 };
 
 function Drawer() {
@@ -162,7 +162,7 @@ describe("the install sheet", () => {
     expect(sheet.getByText("Mods/BetterCrops/BetterCrops.dll")).toBeInTheDocument();
     expect(sheet.getByText("Mods/BetterCrops/manifest.json")).toBeInTheDocument();
     expect(sheet.getByText("Adds (2)")).toBeInTheDocument();
-    expect(sheet.getByText("Nexus Mods publishes no hash Loadout can check for this file.")).toBeInTheDocument();
+    expect(sheet.getByText("Nexus Mods publishes no hash Nyx Agent can check for this file.")).toBeInTheDocument();
     await user.click(sheet.getByRole("button", { name: "Install" }));
     expect(inst.modsConfirm).toHaveBeenCalledWith(7);
     expect(await screen.findByText("Better Crops 1.0.0 is in. Uninstall puts every file back.")).toBeInTheDocument();
@@ -333,7 +333,7 @@ describe("the Installed tab", () => {
     render(<Installed />);
     const rows = within(await screen.findByRole("list", { name: "Installed mods" }));
     expect(screen.getByText("2 on this PC")).toBeInTheDocument();
-    expect(rows.getByText("1.0.0, installed by Loadout")).toBeInTheDocument();
+    expect(rows.getByText("1.0.0, installed by Nyx Agent")).toBeInTheDocument();
     expect(rows.getByText("Workshop item 5")).toBeInTheDocument();
     await user.click(rows.getByRole("button", { name: "Uninstall" }));
     expect(inst.modsPlanUninstall).toHaveBeenCalledWith("stardew", "nexus:2100");
@@ -351,7 +351,7 @@ describe("the Installed tab", () => {
     inst.modsInstalled.mockResolvedValue({ ours: [], others: [], recovered: null });
     render(<Installed />);
     expect(
-      await screen.findByText("No mods found for this game yet. Mods Loadout installs will list here too."),
+      await screen.findByText("No mods found for this game yet. Mods Nyx Agent installs will list here too."),
     ).toBeInTheDocument();
   });
 });

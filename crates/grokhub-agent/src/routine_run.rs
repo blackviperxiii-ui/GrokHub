@@ -2,7 +2,7 @@
 //!
 //! Each `tool`, `script` and `desktop` step goes through the same gate as a
 //! model's tool call ([`crate::gate::decide_with`]: the hard floor, hard
-//! classes, the permission policy and Ask / unattended rules), then through
+//! classes, the permission policy and the unattended rule), then through
 //! the native tool dispatch. `expect` steps are checked here. The model
 //! wakes only to fill a missing input, pick an `ask` step's branch or repair
 //! a failed step ([`crate::routine_wake`]); with no model those stop the run
@@ -19,21 +19,22 @@ use grokhub_core::routine::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::gate::{self, Decision, DeskFlags, Gate, PermMode};
+use crate::gate::{self, Class, DeskFlags, Gate, PermMode};
 use crate::routine_wake::{Brain, Repair};
 use crate::tools::{self, DesktopOps, ToolCtx};
 
 /// Most of a step's output kept in a report line.
 const LINE_CHARS: usize = 400;
 
-/// Who answers when the gate asks about a change step.
+/// What lets a soft change step run ([`gate::Class::Soft`]): a person who
+/// started the run, or the routine's saved consent. Nothing here asks.
 pub trait Approve {
     /// `true` runs the step once.
     fn approve(&self, step: &str, tool: &str, arguments: &str) -> bool;
 }
 
-/// Nobody is there: the gate's Ask becomes a refusal, as in an unattended
-/// automation.
+/// Nobody is there and nothing is consented: a soft change step is refused,
+/// as in an unattended automation.
 pub struct Nobody;
 
 impl Approve for Nobody {
@@ -214,8 +215,10 @@ pub fn run(spec: &RunSpec<'_>) -> Report {
             }
         }
     }
+    // Attended only for the grants it counts: the gate's class of each step
+    // decides, and `approve` lets a soft one run.
     let gate = Gate {
-        mode: PermMode::Ask,
+        mode: PermMode::Auto,
         readonly_session: false,
         attended: spec.approve.is_some(),
         desktop: spec.desktop.is_some(),
@@ -535,9 +538,9 @@ impl Runner<'_> {
             .map_err(Fail::Broke)
     }
 
-    /// The gate's answer for one call, with the person's answer for an Ask.
+    /// The gate's answer for one call; a soft step runs on `approve`.
     fn cleared(&self, step: &str, tool: &str, arguments: &str) -> Result<(), String> {
-        let decision = gate::decide_with(
+        let class = gate::class_of(
             &self.gate,
             tool,
             arguments,
@@ -546,14 +549,14 @@ impl Runner<'_> {
             self.spec.workspace,
             Some(self.policy),
         );
-        match decision {
-            Decision::Run => Ok(()),
-            Decision::Ask => match self.spec.approve {
+        match class {
+            Class::Runs => Ok(()),
+            Class::Soft(why) => match self.spec.approve {
                 Some(a) if a.approve(step, tool, arguments) => Ok(()),
                 Some(_) => Err(format!("you didn't allow {tool}")),
-                None => Err(gate::unattended_deny(tool)),
+                None => Err(why),
             },
-            Decision::Refuse(why) => Err(why),
+            Class::Refused(why) => Err(why),
         }
     }
 
@@ -649,7 +652,8 @@ impl Runner<'_> {
     /// says. Outputs of earlier steps don't exist yet, so they stay as
     /// `{{step.field}}`.
     fn preview(&self, kind: &StepKind, values: &Values) -> String {
-        let gated = |tool: &str, arguments: &str| match gate::decide_with(
+        // A dry run calls no `approve`: a soft step reads as what it needs.
+        let gated = |tool: &str, arguments: &str| match gate::class_of(
             &self.gate,
             tool,
             arguments,
@@ -658,10 +662,9 @@ impl Runner<'_> {
             self.spec.workspace,
             Some(self.policy),
         ) {
-            Decision::Run => "runs".to_string(),
-            Decision::Ask if self.spec.approve.is_some() => "asks you first".to_string(),
-            Decision::Ask => format!("refused: {}", gate::unattended_deny(tool)),
-            Decision::Refuse(why) => format!("refused: {why}"),
+            Class::Runs => "runs".to_string(),
+            Class::Soft(_) if self.spec.approve.is_some() => "runs if allowed".to_string(),
+            Class::Soft(why) | Class::Refused(why) => format!("refused: {why}"),
         };
         match kind {
             StepKind::Tool { tool, args } => {
@@ -835,7 +838,7 @@ fn desktop_call(op: &ComputerOp) -> Result<(&'static str, Value), String> {
 }
 
 /// `routine run <name> [--dry-run] [--set key=value]…` from a terminal, in
-/// the current folder. Change steps ask on the terminal. Returns the exit
+/// the current folder. The person's command runs its change steps. Returns the exit
 /// code: 0 finished or done, 1 stopped, 2 the routine couldn't load.
 pub fn run_cli(args: &[String], config_dir: &Path) -> i32 {
     let mut name = None;
@@ -923,21 +926,18 @@ fn parse_sets(routine: &Routine, sets: &[String]) -> Result<Map<String, Value>, 
 
 /// The id a repaired retry of `step` runs under. Consent names the step as
 /// saved, so a retry with arguments the model chose never matches it: it
-/// asks a person, or stops while nobody is there.
+/// runs only when a person started the run, and stops while nobody is there.
 fn retry_id(step: &str) -> String {
     format!("{step} (retry)")
 }
 
-/// Asks on the terminal before a change step runs.
+/// The person ran the routine at the terminal: their command runs its soft
+/// steps. The gate still refuses a hard one.
 struct Terminal;
 
 impl Approve for Terminal {
-    fn approve(&self, step: &str, tool: &str, arguments: &str) -> bool {
-        use std::io::Write;
-        eprint!("{step}: run {tool} {arguments}? [y/N] ");
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
+    fn approve(&self, _step: &str, _tool: &str, _arguments: &str) -> bool {
+        true
     }
 }
 

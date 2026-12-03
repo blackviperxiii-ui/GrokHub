@@ -1,5 +1,6 @@
 //! Sync unattended runs. One prompt, no permission card, no human wait.
-//! Ask denies every non-read-only tool. Auto uses the Phase 5 judge and fails closed.
+//! Auto sends each soft step to the Phase 5 judge and fails closed; Always runs it.
+//! A read-only session refuses every non-read-only tool.
 //! Halt and quit cancel the same token the attended engine watches.
 
 use std::path::PathBuf;
@@ -355,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn ask_denies_non_readonly_without_a_card_and_allows_read() {
+    fn an_unattended_run_denies_non_readonly_without_a_card_and_allows_read() {
         let dir = workspace("ask");
         std::fs::write(dir.join("alpha.txt"), "alpha-line\n").unwrap();
         let desk = Arc::new(AtomicUsize::new(0));
@@ -365,7 +366,7 @@ mod tests {
             final_blob: Mutex::new(String::new()),
         });
         let shared: Arc<dyn ModelClient + Send + Sync> = client.clone();
-        let done = run_in(&dir, PermMode::Ask, shared, Arc::clone(&desk));
+        let done = run_in(&dir, PermMode::Auto, shared, Arc::clone(&desk));
         let seen = client
             .final_blob
             .lock()
@@ -386,7 +387,7 @@ mod tests {
         assert!(seen.contains(&unattended_deny("screenshot")), "{seen}");
         assert!(seen.contains(&unattended_deny("web_fetch")), "{seen}");
         // Order 0.095: image tools refuse when the turn did not ask for a picture
-        // (they no longer hit the unattended Ask deny).
+        // (they no longer hit the unattended deny).
         assert!(seen.contains(crate::run::IMAGE_NOT_ASKED), "{seen}");
         assert!(
             seen.contains("docs__lookup")
@@ -396,7 +397,8 @@ mod tests {
         assert!(!dir.join("nope.txt").exists());
         assert!(!dir.join("shell-ran.txt").exists());
         assert_eq!(desk.load(Ordering::SeqCst), 0);
-        assert!(!client.saw_judge.load(Ordering::SeqCst));
+        // The judge answers "banana", so each soft step fails closed on its deny.
+        assert!(client.saw_judge.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -603,7 +605,7 @@ mod tests {
             auth_kind: AuthKind::ApiKey,
             prompt: "go".into(),
             image: None,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             desktop: false,
             cancel: CancelToken::new(),
@@ -642,7 +644,7 @@ mod tests {
             auth_kind: AuthKind::ApiKey,
             prompt: "go".into(),
             image: None,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             desktop: false,
             cancel: CancelToken::new(),
@@ -683,7 +685,7 @@ mod tests {
             auth_kind: AuthKind::ApiKey,
             prompt: "report the spend".into(),
             image: None,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             desktop: false,
             cancel: CancelToken::new(),
@@ -770,7 +772,7 @@ mod tests {
         });
         let done = run_in(
             &dir,
-            PermMode::Ask,
+            PermMode::Auto,
             client.clone(),
             Arc::new(AtomicUsize::new(0)),
         );

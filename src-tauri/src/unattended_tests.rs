@@ -99,21 +99,20 @@ fn write_reply(client: &WantsToWrite) -> Option<String> {
 
 #[test]
 fn ask_is_a_read_only_unattended_session_and_always_is_not() {
-    let ask = RunGate::scheduled(PermMode::Ask, false, None).gate();
+    // A run stored as `ask` resumes read-only.
+    let ask = RunGate::scheduled(PermMode::Auto, false, None)
+        .in_mode(PermissionMode::Ask)
+        .gate();
     assert_eq!(
         (ask.mode, ask.readonly_session, ask.attended, ask.desktop),
-        (PermMode::Ask, true, false, false)
+        (PermMode::Auto, true, false, false)
     );
     let always = RunGate::scheduled(PermMode::Always, false, None).gate();
     assert_eq!((always.readonly_session, always.attended), (false, false));
     assert_eq!(RunGate::BACKGROUND.gate(), ask);
     assert_eq!(RunGate::BACKGROUND.wire(), PermissionMode::Ask);
-    assert_eq!(
-        RunGate::BACKGROUND
-            .in_mode(PermissionMode::AlwaysApprove)
-            .mode,
-        PermMode::Always
-    );
+    let resumed = RunGate::BACKGROUND.in_mode(PermissionMode::AlwaysApprove);
+    assert_eq!((resumed.mode, resumed.readonly), (PermMode::Always, false));
 }
 
 #[test]
@@ -132,7 +131,8 @@ fn an_ask_run_fails_closed_on_a_write() {
     assert_eq!(
         write_reply(&client).as_deref(),
         Some(
-            "read-only in this phase: `write` is not available. Use read_file, list_dir, grep, or glob."
+            "read-only in this phase: `write` is not available. \
+             Use read_file, list_dir, grep, glob, web search or a read-only connector tool."
         )
     );
 }

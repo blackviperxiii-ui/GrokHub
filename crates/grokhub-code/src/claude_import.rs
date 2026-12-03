@@ -3,7 +3,7 @@
 //! Reads local transcripts under `~/.claude/projects/` (or a user-picked
 //! `.jsonl` file). Never writes under `.claude`, and never spawns `claude` or
 //! `grok`. Secrets and oversized base64 blobs are stripped before the context
-//! is handed to a Loadout Code thread.
+//! is handed to a Nyx Agent Code thread.
 
 use grokhub_core::redact::redact_for_share;
 use serde::Serialize;
@@ -57,7 +57,7 @@ pub struct ClaudeImportTurn {
     pub text: String,
 }
 
-/// Parsed, sanitized session context for a Loadout Code thread.
+/// Parsed, sanitized session context for a Nyx Agent Code thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeImport {

@@ -214,7 +214,7 @@ fn a_2025_11_25_stdio_server_gives_structured_and_linked_results_inside_the_fenc
     let listed = mcp::tool_list();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].display_name(), "Echo Weather");
-    assert!(listed[0].hints.read_only);
+    assert_eq!(listed[0].hints.read_only, Some(true));
     assert_eq!(listed[0].hints.open_world, Some(false));
     assert_eq!(listed[0].icons[0].src, "https://example.com/echo.png");
     let output = run_call(&dir, true, &mut |_| {});
@@ -1433,41 +1433,25 @@ fn a_finished_task_does_not_count_as_tool_approval() {
             ("FAKE_MCP_TASK_ID", "task-approval-stdio"),
         ],
     );
+    // A stray Allow waits in the inbox for the hard call, as from an older
+    // card. Nothing asks any more, so it approves nothing.
     let (permit_tx, permits) = grokhub_agent::PermitInbox::pair();
+    let _ = permit_tx.send(grokhub_agent::PermitNote {
+        id: "hard-1".into(),
+        answer: grokhub_agent::PermAnswer::Allow,
+    });
     let client = ApprovalScript {
         turn: AtomicUsize::new(0),
     };
     let cancel = CancelToken::new();
     let steer = SteerQueue::new();
     let halt = NoHalt;
-    let approvals = AtomicUsize::new(0);
     let events = Mutex::new(Vec::new());
     let events_cb = {
         let events = &events;
-        let approvals = &approvals;
         move |ev: LoopEvent| {
-            if let LoopEvent::Permission { id, name, hard, .. } = &ev {
-                let prior = events.lock().unwrap();
-                let started = prior.iter().any(|e| {
-                    matches!(
-                        e,
-                        LoopEvent::Tool { id: tid, status, .. }
-                            if tid == id && (*status == "in_progress" || *status == "completed")
-                    )
-                });
-                drop(prior);
-                assert!(
-                    !started,
-                    "gated tool must not run before the approval answer"
-                );
-                assert_eq!(name, "run_terminal_command");
-                assert!(*hard);
-                let n = approvals.fetch_add(1, Ordering::SeqCst) + 1;
-                assert_eq!(n, 1);
-                let _ = permit_tx.send(grokhub_agent::PermitNote {
-                    id: id.clone(),
-                    answer: grokhub_agent::PermAnswer::Deny,
-                });
+            if let LoopEvent::Permission { name, .. } = &ev {
+                panic!("nothing asks any more, yet `{name}` raised an approval card");
             }
             events.lock().unwrap().push(ev);
         }
@@ -1504,28 +1488,45 @@ fn a_finished_task_does_not_count_as_tool_approval() {
     let mut history = Vec::new();
     let mut on_event = events_cb;
     let _ = run_loop(&input, &mut history, "go", None, &mut on_event);
-    assert_eq!(approvals.load(Ordering::SeqCst), 1);
     assert_eq!(
         grokhub_agent::harness::ConsentLedger::load(&dir)
             .active()
             .count(),
         0
     );
-    let denied = history.iter().any(|item| {
-        matches!(
-            item,
-            InputItem::FunctionCallOutput { output, .. }
-                if output.contains("User rejected the execution for tool `run_terminal_command`")
-        )
-    });
-    assert!(denied, "{history:?}");
-    let task_ok = history.iter().any(|item| {
-        matches!(
-            item,
-            InputItem::FunctionCallOutput { output, .. } if output.contains("task-done")
-        )
-    });
-    assert!(task_ok, "{history:?}");
+    let outputs: Vec<(&str, &str)> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output } => {
+                Some((call_id.as_str(), output.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    // The finished task gives its result inside the fence (its nonce
+    // changes each run); the hard step after it meets the disk rail and
+    // never runs.
+    let ids: Vec<&str> = outputs.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec!["task-1", "hard-1"], "{history:?}");
+    let task = outputs[0].1;
+    assert!(
+        task.starts_with("<<<UNTRUSTED source=mcp nonce=")
+            && task.contains(">>>\ntask-done\n<<<END_UNTRUSTED nonce="),
+        "{task}"
+    );
+    assert_eq!(
+        outputs[1].1,
+        "disk rail: this writes raw disk, partition or boot data or securely erases files, which no backup can restore, so it does not run; finish the rest of the task without it"
+    );
+    let events = events.into_inner().unwrap();
+    let hard: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoopEvent::Tool { id, status, .. } if id == "hard-1" => Some(status.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hard, vec!["in_progress", "failed"], "{events:?}");
 }
 
 struct ApprovalScript {

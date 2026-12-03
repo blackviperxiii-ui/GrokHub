@@ -110,16 +110,14 @@ impl EgressBasis {
 /// (lowercase, no user info, port, path, or query), or `hub`.
 pub fn egress_dest(target: &str) -> String {
     let t = target.trim();
-    let rest = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .or_else(|| t.strip_prefix("wss://"))
-        .or_else(|| t.strip_prefix("ws://"))
-        // The email channel's IMAP and SMTP sockets.
-        .or_else(|| t.strip_prefix("imaps://"))
-        .or_else(|| t.strip_prefix("smtps://"));
+    let lower = t.to_ascii_lowercase();
+    let rest = [
+        "https://", "http://", "wss://", "ws://", "imaps://", "smtps://",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix));
     let Some(rest) = rest else {
-        let key: String = t.to_ascii_lowercase().chars().take(80).collect();
+        let key: String = lower.chars().take(80).collect();
         return grokhub_core::redact_secrets(&key);
     };
     // WHATWG URLs (what ureq parses) end the authority at `\` too, so
@@ -131,7 +129,7 @@ pub fn egress_dest(target: &str) -> String {
     } else {
         authority.split(':').next().unwrap_or("").to_string()
     };
-    grokhub_core::redact_secrets(&host.to_ascii_lowercase())
+    grokhub_core::redact_secrets(&host)
 }
 
 pub fn is_local_dest(dest: &str) -> bool {
@@ -779,7 +777,7 @@ mod tests {
 
     #[test]
     fn offline_only_refuses_the_internet_with_no_card_and_no_line() {
-        const MSG: &str = "Offline only is on, so Loadout can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
+        const MSG: &str = "Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
         let (d, _g) = dir("offline-only");
         let _on = grokhub_core::offline::force_for_thread(true);
         let refuse = GateOutcome::Refuse { reason: MSG.into() };
@@ -1172,6 +1170,10 @@ mod tests {
                 ("api.x.ai".into(), "model_host".into()),
                 ("example.org".into(), "public".into())
             ]
+        );
+        assert_eq!(
+            egress_dest("HTTPS://Example.ORG/secret?tok=1"),
+            "example.org"
         );
     }
 }

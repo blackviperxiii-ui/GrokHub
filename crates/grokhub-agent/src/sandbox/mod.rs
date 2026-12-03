@@ -17,7 +17,7 @@
 //! (`./sudo`) stays in the sandbox, where it fails or was never a raise:
 //! nothing rides along on a dialog that never shows.
 //!
-//! Loadout's config folder stays read-only to commands: it holds the
+//! Nyx Agent's config folder stays read-only to commands: it holds the
 //! permission policy and the consent ledger, so a command that could write it
 //! could loosen its own gate.
 
@@ -48,8 +48,8 @@ use serde_json::Value;
 
 pub const CONFIG_NAME: &str = "shell_sandbox.toml";
 
-/// The call arg that asks to run outside the sandbox. It always asks first:
-/// the hard gate classes it as irreversible OS.
+/// The call arg that asks to run outside the sandbox. The hard gate classes
+/// it as irreversible OS: it is backed up first, or refused with the reason.
 pub const OUTSIDE_ARG: &str = "outside_sandbox";
 
 /// `shell_sandbox.toml` in the config folder:

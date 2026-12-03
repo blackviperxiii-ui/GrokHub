@@ -67,7 +67,7 @@ pub struct BriefInputs {
     pub last_dream: Option<(String, WhatChanged)>,
     /// Meaningful wins (applied self-review, ledger notes), newest first.
     pub progress_wins: Vec<String>,
-    /// Exact blocked / waiting lines (parked hard approvals, etc.).
+    /// Exact blocked / waiting lines (a refused hard step, a missing key, etc.).
     pub blocked: Vec<String>,
     /// Questions still open in the Journal (`journal::open_questions`).
     pub open_decisions: Vec<String>,
@@ -734,7 +734,7 @@ mod tests {
             generated_at: 100,
             skill_stats: vec![skill("deploy", 6, 4), skill("lint", 2, 1)],
             blocked: vec![
-                "Approve: send invoice email (hard)".into(),
+                "Refused: send invoice email (send rail)".into(),
                 "Need API key for Stripe".into(),
             ],
             cabin_update: Some("v3.0.2".into()),
@@ -762,7 +762,7 @@ mod tests {
             .iter()
             .any(|a| a.text.contains("blocked")));
         assert!(brief.executive_summary.contains("waiting on you"));
-        assert!(brief.render().contains("Approve: send invoice email"));
+        assert!(brief.render().contains("Refused: send invoice email"));
     }
 
     #[test]

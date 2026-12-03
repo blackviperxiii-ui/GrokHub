@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep Loadout's built-in vstack skills in step with vstack releases (stdlib only).
+"""Keep Nyx Agent's built-in vstack skills in step with vstack releases (stdlib only).
 
     python3 .github/scripts/vstack_sync.py newer
     python3 .github/scripts/vstack_sync.py sync --tag v1.3.0 [--src PATH] [--summary FILE]
@@ -302,7 +302,7 @@ the upstream repo are Viper Stack / vstack.
 License: MIT. The upstream copyright and permission notice ships unchanged in
 [LICENSE-upstream](LICENSE-upstream) in this folder and must stay with these files.
 
-Skills shipped here (read-only built-ins inside Loadout / GrokHub):
+Skills shipped here (read-only built-ins inside Nyx Agent / GrokHub):
 
 {skills}
 

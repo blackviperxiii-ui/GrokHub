@@ -1,7 +1,7 @@
 # Command Centre board guide (GitHub access only)
 
 Work is planned on the Notion board "Grok Bot Command Centre". Cards with
-Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout").
+Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Nyx Agent").
 You don't need Notion access: the issue is your copy of the card.
 
 ## Finding your work
@@ -38,9 +38,10 @@ You don't need Notion access: the issue is your copy of the card.
 - No force-pushes.
 - Run fmt, lint and tests locally before pushing, then push once.
 - At most 2 open PRs per coder.
-- Merges: auto-merge (squash) turns on when a PR into beta opens, and GitHub
-  merges it once the required checks pass. If auto-merge is off and the PR is
-  green and not held, squash-merge it into beta yourself. Never merge into main.
+- Merges: open the PR with the hold label and stop; auto-merge skips held PRs
+  and runs only for a PR labelled `merge-ok`. The builder never creates or applies
+  `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
+  and squash-merges once required checks pass. Never merge into main.
 - No personal info in the repo: write 'user' for names and /home/user for paths.
 
 ## vstack skills

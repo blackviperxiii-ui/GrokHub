@@ -364,7 +364,6 @@ impl hx::Clock for At {
 
 fn pill(config_dir: &Path) -> PillMode {
     match crate::settings::load(config_dir).approvals {
-        crate::settings::Approvals::Ask => PillMode::Ask,
         crate::settings::Approvals::Auto => PillMode::Auto,
         crate::settings::Approvals::Always => PillMode::Always,
     }

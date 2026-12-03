@@ -252,14 +252,52 @@ pub fn note_clock(config_dir: &Path, hour: u32, minute: u32, now_ms: u64) -> Res
     with_state(config_dir, |s| s.utc_offset_min = Some(offset))
 }
 
+fn is_clean_chat_signal(text: &str) -> bool {
+    pc::clean_pulse_text(text, false).is_some() || pc::clean_pulse_topic(text).is_some()
+}
+
+/// Sync "From memory" Pulse topics from clean, non-noise AMR contextual cards
+/// (`learned`, `continue_learning`, `why_saved`, `category`), pruning any
+/// legacy noisy `Memory` / `Chats` topics and excluding `is_raw_chat_noise_node`.
+pub(crate) fn sync_memory_interests(config_dir: &Path, now_ms: u64) -> pc::PulseMemoryContext {
+    let store = grokhub_core::amr::AmrStore::at(config_dir.join("amr"));
+    let memory = pc::PulseMemoryContext::from_store(&store, now_ms);
+    let _ = crate::interests::update(config_dir, |profile| {
+        use grokhub_core::interests::InterestSource;
+        let before = profile.topics.len();
+        profile.topics.retain(|t| {
+            t.pinned
+                || t.source == InterestSource::Explicit
+                || !matches!(t.source, InterestSource::Memory | InterestSource::Chats)
+                || pc::clean_pulse_topic(&t.topic).is_some()
+        });
+        let mut changed = profile.topics.len() != before;
+        for topic in &memory.focus_topics {
+            if profile.add(topic, InterestSource::Memory, now_ms) {
+                changed = true;
+            }
+        }
+        changed
+    });
+    memory
+}
+
 /// Something the person said in a chat: taste summary + interest evidence.
+/// Raw chat banter, QA prompts, and shell commands are filtered out.
 pub fn note_chat_in(config_dir: &Path, chat_id: &str, text: &str, now_ms: u64) {
+    if !is_clean_chat_signal(text) {
+        return;
+    }
     let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
     let _ = crate::interests::observe_chat(config_dir, chat_id, text, now_ms);
 }
 
 /// Something the person said in the main chat: taste, never engagement.
+/// Raw chat banter, QA prompts, and shell commands are filtered out.
 pub fn note_chat(config_dir: &Path, text: &str, now_ms: u64) {
+    if !is_clean_chat_signal(text) {
+        return;
+    }
     let _ = with_state(config_dir, |s| s.note_taste(TasteKind::Chat, text, now_ms));
 }
 
@@ -472,13 +510,14 @@ pub(crate) fn run_ideas_with_steam(
     let goals: Vec<String> = crate::journal::load(config_dir)
         .map(|page| page.active.into_iter().map(|q| q.question).collect())
         .unwrap_or_default();
+    let memory = sync_memory_interests(config_dir, now_ms);
     let profile =
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
     let chats: Vec<String> = state(config_dir)
         .taste_events
         .into_iter()
         .rev()
-        .filter(|e| e.kind == TasteKind::Chat)
+        .filter(|e| e.kind == TasteKind::Chat && is_clean_chat_signal(&e.text))
         .map(|e| e.text)
         .collect();
     let posts = pw::recent_titles(&cards);
@@ -494,6 +533,8 @@ pub(crate) fn run_ideas_with_steam(
         pc: &pc,
         goals: &goals,
         topics: &profile.prompt_section(),
+        memory_context: &memory.learned_insights,
+        continue_learning: &memory.continue_learning,
         chats: &chats,
         posts: &posts,
         more_like: &ideas.more_like,
@@ -527,7 +568,13 @@ fn taste_summary(
     if !state.taste_stale() {
         return current;
     }
-    let Some(messages) = pw::taste_messages(&current, &state.taste_events) else {
+    let clean_events: Vec<pw::TasteEvent> = state
+        .taste_events
+        .iter()
+        .filter(|e| e.kind != TasteKind::Chat || is_clean_chat_signal(&e.text))
+        .cloned()
+        .collect();
+    let Some(messages) = pw::taste_messages(&current, &clean_events) else {
         return current;
     };
     if !cache.take_call_on(day) {
@@ -567,6 +614,7 @@ fn write_post(
     now_ms: u64,
 ) -> Result<Outcome, String> {
     crate::interests::sync_periodic(config_dir, games, now_ms)?;
+    let memory = sync_memory_interests(config_dir, now_ms);
     let profile =
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
     let cache_path = config_dir.join(ps::CACHE_FILE);
@@ -581,7 +629,8 @@ fn write_post(
         &reactions_store,
         now_ms,
     );
-    let topics = signals.search_topics(&profile.search_topics());
+    let topics =
+        ps::merge_context_topics(&signals.search_topics(&profile.search_topics()), &memory);
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
     let taste_hint = std::fs::read_to_string(config_dir.join(pw::TASTE_FILE)).unwrap_or_default();
@@ -650,10 +699,18 @@ fn write_post(
     let mut research = pw::research_from(&picks);
     let pages = read_pages(net, &mut research);
     let recent = pw::recent_titles(&cards);
+    let mut topics_section = profile.prompt_section();
+    let mem_section = memory.prompt_section();
+    if !mem_section.is_empty() {
+        if !topics_section.is_empty() {
+            topics_section.push_str("\n\n");
+        }
+        topics_section.push_str(&mem_section);
+    }
     let messages = pw::writer_messages(&pw::WriterInput {
         prompt: state.prompt_or_default(),
         taste: &taste,
-        topics: &profile.prompt_section(),
+        topics: &topics_section,
         recent_titles: &recent,
         research: &research,
     });
@@ -2484,5 +2541,88 @@ mod tests {
                 .is_empty(),
             "parse_written failure must not burn picks in seen cache"
         );
+    }
+
+    #[test]
+    fn noisy_chats_are_blocked_while_contextual_cards_seed_from_memory_and_ideas() {
+        use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
+        use grokhub_core::interests::{self, InterestProfile, InterestSource};
+
+        let d = dirs("contextual-memory-pulse");
+        // Seed legacy polluted From-memory / From-chats topics in interests.json.
+        let mut profile = InterestProfile::default();
+        profile.add("QA check", InterestSource::Memory, NOW);
+        profile.add("lol", InterestSource::Chats, NOW);
+        interests::save(&d.config.join(interests::FILE_NAME), &profile).expect("save interests");
+
+        // Raw chat noise must not enter taste_events or interests evidence.
+        note_chat_in(
+            &d.config,
+            "chat-qa",
+            "QA check: reply with just the word ok.",
+            NOW,
+        );
+        note_chat_in(
+            &d.config,
+            "chat-cmd",
+            "Run the shell command ls -la",
+            NOW + 1,
+        );
+        note_chat(&d.config, "lol", NOW + 2);
+        assert!(state(&d.config).taste_events.is_empty());
+
+        // Write a clean contextual card AND an on-disk raw chat noise card into AMR.
+        let store = AmrStore::at(d.config.join("amr"));
+        remember_context(
+            &store,
+            &ContextCard {
+                summary: "Follows tokio async runtime releases for Rust services".into(),
+                why_saved: "Maintains async Rust microservices".into(),
+                learned: "Prefers tokio and Rust async patterns".into(),
+                continue_learning: "Track Rust 1.99 async closures ergonomics".into(),
+                category: "work".into(),
+                source: "reflect:context".into(),
+                tags: vec!["context".into(), "tokio".into()],
+                confidence: 0.9,
+                node_type: Some(NodeType::Preference),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .expect("remember context");
+
+        std::fs::create_dir_all(d.config.join("amr/nodes")).expect("mkdir");
+        std::fs::write(
+            d.config.join("amr/nodes/legacy-qa.md"),
+            "---\nid: legacy-qa\ntype: fact\ncreated: 2026-11-11T08:00:00Z\nupdated: 2026-11-11T08:00:00Z\nsource: chat:qa#1\nconfidence: 0.9\n---\nQA check: reply with just the word ok.\n",
+        )
+        .expect("write noise");
+
+        let client = Script::new(&[IDEAS]);
+        assert_eq!(run_ideas(&d.config, "grok-test", &client, NOW), Ok(1));
+
+        let synced = interests::load(&d.config.join(interests::FILE_NAME));
+        assert!(
+            synced.find("tokio").is_some(),
+            "clean contextual topic added"
+        );
+        assert!(
+            synced.find("QA check").is_none(),
+            "noisy memory topic pruned"
+        );
+        assert!(synced.find("lol").is_none(), "noisy chat topic pruned");
+
+        let seen = client.seen.lock().unwrap().join("\n");
+        assert!(
+            seen.contains("Prefers tokio and Rust async patterns"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("Track Rust 1.99 async closures ergonomics"),
+            "{seen}"
+        );
+        assert!(!seen.contains("QA check"), "{seen}");
+        assert!(!seen.contains("shell command"), "{seen}");
+        assert!(!seen.contains("lol"), "{seen}");
     }
 }

@@ -2,7 +2,7 @@
 // them without loading Settings.
 import type { Capabilities } from "./api";
 
-export type Section = "general" | "account" | "defaults" | "behavior" | "appearance" | "personality" | "playbooks" | "permissions" | "privacy" | "background" | "autoSetup" | "pcHelpers" | "code" | "pulse" | "localAi" | "aiModels" | "webAccess" | "labs" | "about";
+export type Section = "general" | "account" | "defaults" | "behavior" | "appearance" | "personality" | "playbooks" | "permissions" | "privacy" | "background" | "autoSetup" | "pcHelpers" | "code" | "pulse" | "localAi" | "aiModels" | "webAccess" | "labs" | "errorReports" | "about";
 
 export const SECTION_LABELS: Record<Section, string> = {
   general: "General",
@@ -23,6 +23,7 @@ export const SECTION_LABELS: Record<Section, string> = {
   aiModels: "AI models",
   webAccess: "Web access",
   labs: "Labs",
+  errorReports: "Error reports",
   about: "About",
 };
 
@@ -47,6 +48,7 @@ export function sections(caps: Capabilities): Section[] {
     ...(caps.localAi ? (["aiModels"] as const) : []),
     ...(caps.webAccess ? (["webAccess"] as const) : []),
     ...(caps.plugins ? (["labs"] as const) : []),
+    "errorReports",
     "about",
   ];
 }
@@ -72,7 +74,7 @@ const CATEGORY_SECTIONS: Record<SettingsCategory, readonly Section[]> = {
   pc: ["general", "behavior", "background", "autoSetup", "pcHelpers", "code"],
   privacy: ["privacy", "permissions", "webAccess"],
   // About first: the version is what people come here for.
-  help: ["about", "labs"],
+  help: ["about", "errorReports", "labs"],
 };
 
 const CATEGORY_ORDER: readonly SettingsCategory[] = ["account", "look", "ai", "pc", "privacy", "help"];

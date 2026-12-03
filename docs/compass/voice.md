@@ -1,4 +1,4 @@
-# Compass: voice mode (Hey Grok in Loadout)
+# Compass: voice mode (Hey Grok in Nyx Agent)
 
 ## Owns
 - Open mic, Smart Turn STT, spoken replies, barge-in, shared STT/reply/TTS routing, and opt-in on-device wake word (Order 970).

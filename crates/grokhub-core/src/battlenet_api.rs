@@ -473,7 +473,7 @@ impl FetchError {
         match self {
             Self::SignIn(m) | Self::Other(m) => m.clone(),
             Self::RateLimited { retry_after_s } => format!(
-                "Battle.net asked Loadout to slow down, so it waits {} before trying again.",
+                "Battle.net asked Nyx Agent to slow down, so it waits {} before trying again.",
                 if *retry_after_s >= 60 {
                     format!("{} minutes", retry_after_s.div_ceil(60))
                 } else {
@@ -500,7 +500,7 @@ fn get(
             retry_after_s: retry_after_s.unwrap_or(60).clamp(10, 3600),
         },
         SendError::Status { code, .. } => FetchError::Other(format!(
-            "Battle.net answered {code}. Loadout tries again later."
+            "Battle.net answered {code}. Nyx Agent tries again later."
         )),
         SendError::Other(m) => FetchError::Other(m),
     })?;

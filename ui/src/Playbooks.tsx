@@ -8,6 +8,8 @@ import {
   type PlaybookRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { StatusLine, useNote } from "./ui";
+import "./Workboard.css";
 
 export const PLAYBOOKS_NOTE =
   "How the agent works through a task: look first, then safe steps, then risky ones, with a backup, a check and a way back. Risky steps still ask you first; a playbook never changes an approval.";
@@ -20,18 +22,24 @@ const SOURCE_LABEL: Record<PlaybookRow["source"], string> = {
   yours: "Yours",
 };
 
+const SOURCE_PILL: Record<PlaybookRow["source"], string> = {
+  shipped: "wb-pill",
+  edited: "wb-pill wb-pill--warn",
+  yours: "wb-pill wb-pill--accent",
+};
+
 /** Settings → Playbooks: the shipped ones with yours on top, from the same
  * files the cabin and the agent read. */
 export function Playbooks() {
   const [page, setPage] = useState<PlaybookPage | null>(null);
   const [draft, setDraft] = useState<{ id: string; name: string; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getPlaybooks().then(setPage, (err) => setNote(String(err)));
-  }, []);
+    getPlaybooks().then(setPage, fail);
+  }, [fail]);
 
   function open(row: PlaybookRow) {
     setDraft({ id: row.id, name: row.name, text: row.text });
@@ -46,7 +54,7 @@ export function Playbooks() {
       const [name, next] = await savePlaybook(draft.text);
       setPage(next);
       setDraft(null);
-      setNote(`Saved playbook ${name}.`);
+      ok(`Saved playbook ${name}.`);
     } catch (err) {
       // The editor stays open with the reason.
       setError(String(err));
@@ -62,9 +70,9 @@ export function Playbooks() {
       setPage(next);
       const copy = next.rows.find((r) => r.id === id);
       if (copy) open(copy);
-      setNote(`Made ${copy?.name ?? id}.`);
+      ok(`Made ${copy?.name ?? id}.`);
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -75,9 +83,9 @@ export function Playbooks() {
     try {
       setPage(await resetPlaybook(row.id));
       if (draft?.id === row.id) setDraft(null);
-      setNote(row.source === "yours" ? `Removed ${row.name}.` : `${row.name} is back to the built-in one.`);
+      ok(row.source === "yours" ? `Removed ${row.name}.` : `${row.name} is back to the built-in one.`);
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -85,12 +93,12 @@ export function Playbooks() {
 
   return (
     <div className="playbooks" role="group" aria-label="Playbooks">
+      <div className="wb-section-head">
+        <h2>Playbooks</h2>
+        {page && <span className="wb-section-meta">{page.rows.length}</span>}
+      </div>
       <p className="note">{PLAYBOOKS_NOTE}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+      <StatusLine note={note} />
       {draft && (
         <form className="card playbook-editor" aria-label={`Edit ${draft.name}`} onSubmit={(e) => void save(e)}>
           <div className="card-title">Edit {draft.name}</div>
@@ -105,7 +113,7 @@ export function Playbooks() {
           />
           {error && <p className="note warn">{error}</p>}
           <div className="card-buttons">
-            <button type="submit" disabled={busy}>
+            <button type="submit" className="wb-primary-btn" disabled={busy}>
               Save
             </button>
             <button type="button" className="quiet" onClick={() => setDraft(null)}>
@@ -119,13 +127,31 @@ export function Playbooks() {
           Skipped {problem}
         </p>
       ))}
-      {page === null && !note && <p className="empty">Loading playbooks…</p>}
-      {page && (
+      {page === null && !note && (
+        <div className="wb-skel-grid" aria-busy="true">
+          <span className="sr-only">Loading playbooks…</span>
+          {[0, 1].map((i) => (
+            <div key={i} className="wb-skel-card" aria-hidden="true">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </div>
+      )}
+      {page && page.rows.length === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">No playbooks found in your settings folder yet.</p>
+        </div>
+      )}
+      {page && page.rows.length > 0 && (
         <ul className="rows" aria-label="All playbooks">
           {page.rows.map((row) => (
             <li key={row.id} className="card" aria-label={row.name}>
-              <div className="card-status">{SOURCE_LABEL[row.source]}</div>
-              <div className="card-title">{row.name}</div>
+              <div className="wb-card-head">
+                <div className="card-title">{row.name}</div>
+                <span className={SOURCE_PILL[row.source]}>{SOURCE_LABEL[row.source]}</span>
+              </div>
               <p className="card-detail-line">{row.summary}</p>
               <p className="card-detail-line">
                 {row.fits} · {row.steps}

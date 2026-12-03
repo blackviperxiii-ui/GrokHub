@@ -5,7 +5,7 @@
 //! Project skills (`.grok/skills`, then `.claude/skills`, from the workspace up to the
 //! git root) win over the user directory, then cabin skills under
 //! `{GROKHUB_CONFIG}/skills` (the same store `skill_list` / `skill_create` use),
-//! then plugins, then Loadout built-ins shipped under `assets/skills/` (the
+//! then plugins, then Nyx Agent built-ins shipped under `assets/skills/` (the
 //! vstack skills listed in `assets/skills/vstack.json`). Same-name duplicates keep the winner; the walk
 //! order is sorted so the choice does not depend on directory iteration.
 
@@ -1614,7 +1614,7 @@ mod tests {
         assert_eq!(
             credit_list(
                 &credits,
-                "Skills shipped here (read-only built-ins inside Loadout / GrokHub):"
+                "Skills shipped here (read-only built-ins inside Nyx Agent / GrokHub):"
             ),
             skills
         );

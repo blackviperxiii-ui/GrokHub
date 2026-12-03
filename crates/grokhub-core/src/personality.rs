@@ -246,6 +246,19 @@ impl Personality {
         if self.tone_rules.trim().is_empty() {
             return Err(format!("Personality {id}: tone rules are empty."));
         }
+        if !crate::is_plain_text(name)
+            || !crate::is_plain_text(description)
+            || !crate::is_plain_text(&self.tone_rules)
+        {
+            return Err(format!("Personality {id}: secrets are not allowed."));
+        }
+        let has_ctrl = |s: &str| {
+            s.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+        };
+        if has_ctrl(name) || has_ctrl(description) || has_ctrl(&self.tone_rules) {
+            return Err(format!("Personality {id}: text must be plain text."));
+        }
         Ok(())
     }
 
@@ -888,11 +901,27 @@ mod tests {
         assert!(two_lines.check().is_err());
         let empty = Personality {
             tone_rules: " ".into(),
-            ..base
+            ..base.clone()
         };
         assert_eq!(
             empty.check(),
             Err("Personality pirate: tone rules are empty.".into())
+        );
+        let secret = Personality {
+            tone_rules: "Use key sk-abcdefghijklmnopqrstuv in replies.".into(),
+            ..base.clone()
+        };
+        assert_eq!(
+            secret.check(),
+            Err("Personality pirate: secrets are not allowed.".into())
+        );
+        let ctrl = Personality {
+            tone_rules: "Be brief.\x00".into(),
+            ..base
+        };
+        assert_eq!(
+            ctrl.check(),
+            Err("Personality pirate: text must be plain text.".into())
         );
         let dup = format!("{0}\n{0}", "[[preset]]\nid = \"a\"\nname = \"A\"\ndescription = \"x\"\ntone_rules = \"Be a.\"\nemoji = \"none\"\nverbosity = \"normal\"\n");
         assert_eq!(parse(&dup), Err("Personality id a appears twice.".into()));

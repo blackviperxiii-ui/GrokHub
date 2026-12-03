@@ -1,5 +1,5 @@
-# GrokHub personalities. Each one changes tone and style only. Safety, approvals,
-# honesty and the no-fabrication rules always win, and approval cards, security
+# GrokHub personalities. Each one changes tone and style only. Safety, honesty
+# and the no-fabrication rules always win, and questions to the person, security
 # warnings and error facts stay plain under every preset.
 #
 # Fields: id, name, description (one line), sample (a reply to "my build failed"),

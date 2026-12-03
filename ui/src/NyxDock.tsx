@@ -35,11 +35,11 @@ export function NyxDeskControls({ framed = false, active = true }: { framed?: bo
   const controls = (
     <div className="nyx-dock-desktop">
       {desk.undocked ? (
-        <button type="button" className="ghost" onClick={() => void desktopNyxDock().then(setDesk)}>
+        <button type="button" className="ghost" onClick={() => void desktopNyxDock().then(setDesk, () => {})}>
           Bring her back
         </button>
       ) : (
-        <button type="button" className="ghost" onClick={() => void desktopNyxUndock().then(setDesk)}>
+        <button type="button" className="ghost" onClick={() => void desktopNyxUndock().then(setDesk, () => {})}>
           Put her on the desktop
         </button>
       )}
@@ -49,7 +49,7 @@ export function NyxDeskControls({ framed = false, active = true }: { framed?: bo
           value={desk.outfit ?? ""}
           onChange={(e) => {
             const id = e.target.value;
-            void desktopNyxSetOutfit(id === "" ? null : id).then(setDesk);
+            void desktopNyxSetOutfit(id === "" ? null : id).then(setDesk, () => {});
           }}
         >
           <option value="">Pick for me</option>

@@ -1,7 +1,7 @@
 # AGENTS.md — GrokHub notes
 
 ## Base branch
-Feature/fix PRs → `beta`; every agent squash-merges its own PR into `beta` as soon as CI is green (no review hold). `.github/`, clippy, and release-script changes ship the same way. Only `beta` → `main` promotion, tags, and releases need the maintainer's approval. Hotfixes → `main` only with the maintainer's approval, then merge-back PR into beta (merge commit). No version bump on beta PRs — add `changelog.d/<slug>.md`; promotions run `cargo xtask bump`.
+Feature/fix PRs → `beta`. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (Linux and Windows CI green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. `.github/`, clippy, and release-script changes go the same way. Only `beta` → `main` promotion, tags, and releases need the maintainer's approval. Hotfixes → `main` only with the maintainer's approval, then merge-back PR into beta (merge commit). No version bump on beta PRs — add `changelog.d/<slug>.md`; promotions run `cargo xtask bump`.
 
 ## Bot
 Prefer Grok Build on the box (roles: explore, plan, implementer). Cursor Cloud paused until Oct 11. One bot per job.
@@ -69,7 +69,7 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 Canonical guide: `docs/agents/board-guide.md` (moved out of `.github`).
 
 Work is planned on the Notion board "Grok Bot Command Centre". Cards with
-Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout").
+Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Nyx Agent").
 You don't need Notion access: the issue is your copy of the card.
 
 ### Finding your work
@@ -106,9 +106,10 @@ You don't need Notion access: the issue is your copy of the card.
 - No force-pushes.
 - Run fmt, lint and tests locally before pushing, then push once.
 - At most 2 open PRs per coder.
-- Merges: auto-merge (squash) turns on when a PR into beta opens, and GitHub
-  merges it once the required checks pass. If auto-merge is off and the PR is
-  green and not held, squash-merge it into beta yourself. Never merge into main.
+- Merges: open the PR with the hold label and stop; auto-merge skips held PRs
+  and runs only for a PR labelled `merge-ok`. The builder never creates or applies
+  `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
+  and squash-merges once required checks pass. Never merge into main.
 - No personal info in the repo: write 'user' for names and /home/user for paths.
 
 Coders with Notion access: see `docs/agents/board-guide-notion.md`.

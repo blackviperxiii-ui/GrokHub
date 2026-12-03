@@ -203,3 +203,72 @@ fn helper_offer_accept_and_dismiss_paths() {
         .any(|d| d == "wind_down"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn digests_surface_contextual_continue_learning_and_exclude_raw_chat_noise() {
+    use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
+
+    let dir = temp_config();
+    let store = AmrStore::at(dir.join("amr"));
+    remember_context(
+        &store,
+        &ContextCard {
+            summary: "Tracks Rust 1.99 compiler diagnostics workflow".into(),
+            why_saved: "Avoids stale feature warnings".into(),
+            learned: "Prefers running cargo clippy with -D warnings before merges".into(),
+            continue_learning:
+                "Verify whether cargo check catches workspace feature mismatches early".into(),
+            category: "work".into(),
+            source: "reflect:context".into(),
+            confidence: 0.9,
+            node_type: Some(NodeType::Routine),
+            ..Default::default()
+        },
+        WED_8AM,
+    )
+    .expect("remember context");
+
+    // Raw chat noise card written on disk must be filtered out of all digests.
+    std::fs::create_dir_all(dir.join("amr/nodes")).expect("mkdir");
+    std::fs::write(
+        dir.join("amr/nodes/noise-qa.md"),
+        "---\nid: noise-qa\ntype: fact\ncreated: 2026-11-11T08:00:00Z\nupdated: 2026-11-11T08:00:00Z\nsource: chat:qa#1\nconfidence: 0.9\n---\nQA check: reply with just the word ok.\n",
+    )
+    .expect("write noise node");
+
+    let day_ctx = ctx(&dir, WED_8AM);
+    assert_eq!(day_brief(&day_ctx), 1);
+
+    let sun_ctx = ctx(&dir, SUN_8PM);
+    let sw = switches(&dir);
+    assert_eq!(systems_brief(&sun_ctx, &sw), 1);
+    assert_eq!(week_recap(&sun_ctx), 1);
+
+    let all = live_cards(&dir);
+    let day_card = all
+        .iter()
+        .find(|k| k.source_id.starts_with(db::CARD_SOURCE_PREFIX))
+        .expect("day brief card");
+    let day_details = day_card.details.as_deref().unwrap_or("");
+    assert!(day_details.contains("Verify whether cargo check catches"));
+    assert!(!day_details.contains("QA check"));
+
+    let sys_card = all
+        .iter()
+        .find(|k| k.source_id.starts_with(sb::CARD_SOURCE_PREFIX))
+        .expect("systems brief card");
+    let sys_details = sys_card.details.as_deref().unwrap_or("");
+    assert!(sys_details.contains("Continue learning [work]"));
+    assert!(sys_details.contains("cargo clippy"));
+    assert!(!sys_details.contains("QA check"));
+
+    let recap_card = all
+        .iter()
+        .find(|k| k.source_id.starts_with(wr::CARD_SOURCE_PREFIX))
+        .expect("week recap card");
+    let recap_details = recap_card.details.as_deref().unwrap_or("");
+    assert!(recap_details.contains("Verify whether cargo check catches"));
+    assert!(!recap_details.contains("QA check"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

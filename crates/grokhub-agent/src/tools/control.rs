@@ -755,7 +755,7 @@ mod tests {
         write_automation("sweep the inbox", Some(30), false, None, now, None).unwrap();
         assert_eq!(
             write_automation("water the plants", Some(60), false, None, now + 1, None).unwrap_err(),
-            "Not added: Loadout already made 2 automations on its own this week. \
+            "Not added: Nyx Agent already made 2 automations on its own this week. \
              Keep one from its Work-tree row, or add this one yourself on the Automations page."
         );
         assert_eq!(

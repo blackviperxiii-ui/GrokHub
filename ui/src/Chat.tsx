@@ -1,20 +1,21 @@
 import {
-  Fragment,
   memo,
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   addAutomation,
   answerElicit,
   codeSessionPlan,
-  answerPermission,
   answerHeavySkillConfirm,
   type HeavySkillConfirmChoice,
   cancelChat,
@@ -45,7 +46,6 @@ import {
   hubSendApprove,
   runSlash,
   saveChatMediaToLibrary,
-  saveSettings,
   sendChat,
   setHangoutMode,
   sideChat,
@@ -53,7 +53,6 @@ import {
   tellMain,
   toggleMessageReaction,
   workboardAddFromSession,
-  type Answer,
   type ChatEvent,
   type ElicitAction,
   type HangoutMode,
@@ -121,6 +120,15 @@ import { Episode } from "./Episode";
 import { ScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
 import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
+import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import {
+  hiddenRows,
+  loadActivityDensity,
+  saveActivityDensity,
+  showsThinking,
+  THINKING_LABEL,
+  type ActivityDensity,
+} from "./features/activity-density/density";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
@@ -207,20 +215,6 @@ export type Item =
       error?: string;
       tiles?: ImagineTile[];
     }
-  | {
-      kind: "permission";
-      id: string;
-      title: string;
-      action: string;
-      reason: string;
-      /** "ended": the turn stopped before anyone answered, so nothing ran;
-       * "halted": Halt stopped it. */
-      answer: Answer | Ended | null;
-      /** A helper asked; it waits past the end of the reply. */
-      helper?: boolean;
-      /** It asks every time whatever Settings says (the Claude plan). */
-      asksEveryTime?: boolean;
-    }
   /** A saved chat's tool steps, named on one muted line instead of cards. */
   | { kind: "tools"; text: string }
   /** Halt stopped this reply. */
@@ -262,13 +256,6 @@ type Ended = "ended" | "halted";
 export const HALTED_STOP = "halted";
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
 
-/** Steer now or Remove on the `index`th queued message; a new `n` runs it. */
-export interface QueueAct {
-  op: "steer" | "remove";
-  index: number;
-  n: number;
-}
-
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
  * `data-row` marker. A tools group shares one card after several markers. */
@@ -296,7 +283,7 @@ function computeRowMsgIds(items: Item[]): (string | undefined)[] {
   });
 }
 
-function withQueued(draft: string, texts: readonly string[]): string {
+function withLines(draft: string, texts: readonly string[]): string {
   const back = texts.join("\n\n");
   return draft.trim() ? `${draft.trimEnd()}\n\n${back}` : back;
 }
@@ -306,7 +293,7 @@ export interface Prefill {
   n: number;
   conversationId?: string;
   /** Send it as a chat message instead of filling the box (the Command
-   * line's run); behind a running reply it waits its turn. */
+   * line's run); a running reply takes it at its next step. */
   send?: boolean;
 }
 
@@ -326,18 +313,10 @@ export const UNDO_NA = "N/A on native threads: the session is append-only.";
 /** Bare `/btw`: side questions need no command. */
 export const BTW_HINT =
   "No command needed: ask your question while a reply runs and it's answered on the side.";
-/** A permission card's Stop asking me, once the setting moved. */
-export const STOP_ASKING_DONE =
-  "Allowed. From now on only risky things ask. Settings → Defaults changes it back.";
-
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-/** Messages typed in the agent window while a reply runs. */
-export function waitingLine(count: number): string {
-  return count === 1 ? "1 message waits for this reply to end." : `${count} messages wait for this reply to end.`;
-}
 export const SIGNED_OUT =
   `${PRODUCT_NAME} chats with your xAI API key. It's kept in this device's keychain, never in a file.`;
 export const SIGNED_OUT_GROK =
@@ -411,7 +390,7 @@ function stillBusy(now: string | null) {
   return now === OPEN_BUSY || now === MISSION_BUSY ? null : now;
 }
 /** Slash lines that leave the running reply alone, so they run beside it. */
-const BESIDE_REPLY = /^\/(queue|bg|background|send|consult|deep-research)(\s|$)/i;
+const BESIDE_REPLY = /^\/(bg|background|send|consult)(\s|$)/i;
 /** Every other slash line typed during a reply stays in the box with this. */
 export const SLASH_WAITS = "That command waits for the reply. /stop ends it.";
 /** A `/sh` card's question for a line that asks every time. */
@@ -450,14 +429,62 @@ export function isScratchChat(conversationId: string): boolean {
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
+/** `Hey there.` emitted twice in one bubble stays one copy. `haha` stays. */
+export function collapseExactRepeat(text: string): string {
+  const chars = [...text];
+  if (chars.length < 2 || chars.length % 2 !== 0) return text;
+  const mid = chars.length / 2;
+  const unit = chars.slice(0, mid).join("");
+  if (unit !== chars.slice(mid).join("")) return text;
+  return /[.!?]$/.test(unit.trimEnd()) ? unit : text;
+}
+
+function sameTurnReply(items: Item[], text: string): boolean {
+  if (!/[.!?]$/.test(text.trimEnd())) return false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user") return false;
+    if (item.kind === "assistant" && item.text === text) return true;
+  }
+  return false;
+}
+
+/** Whether a reply answered by `model` shows the model badge: the first
+ * reply of the chat, or one whose model differs from the previous reply's.
+ * The previous reply's model is the newest badge's, since a reply that
+ * would repeat it is never kept. A reply with no model id always shows. */
+export function modelBadgeShows(items: Item[], model: string | undefined): boolean {
+  if (model === undefined) return true;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "modelLine" && item.model !== undefined) return item.model !== model;
+  }
+  return true;
+}
+
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
   switch (event.kind) {
     case "text": {
       const last = items[items.length - 1];
       if (last?.kind === "assistant" && last.streaming) {
-        return [...items.slice(0, -1), { ...last, text: last.text + event.text }];
+        if (event.text === last.text && /[.!?]$/.test(last.text.trimEnd())) return items;
+        const joined = collapseExactRepeat(last.text + event.text);
+        return [...items.slice(0, -1), { ...last, text: joined }];
       }
+      if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
+    }
+    // A repair retry drops the attempt that made no tool call. A tool card
+    // after that text does not commit it; text that already followed a tool
+    // stays in its own bubble.
+    case "draftDropped": {
+      let end = items.length - 1;
+      while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
+      const item = end >= 0 ? items[end] : undefined;
+      if (item?.kind === "assistant" && item.streaming) {
+        return items.filter((_, i) => i !== end);
+      }
+      return items;
     }
     // Thinking streams into the thought just above, until a tool card or
     // anything else comes between; then a new thought starts. Thinking that
@@ -477,15 +504,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (at < 0) return [...items, card];
       return items.map((item, i) => (i === at ? card : item));
     }
+    // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
-      return [...items, { ...event, answer: null }];
-    // Deny on a notification: the card shows what ran, unless the turn already ended or was halted.
     case "answered":
-      return items.map((item) =>
-        item.kind === "permission" && item.id === event.id && item.answer !== "ended" && item.answer !== "halted"
-          ? { ...item, answer: event.answer }
-          : item,
-      );
+      return items;
     // The plan comes again on its approval card; one copy is enough.
     case "elicit":
       return [...items, { ...event, answer: null }];
@@ -512,8 +534,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "findings":
     case "evidence":
       return [...items, { ...event }];
-    // The model line sits right under the reply it names.
+    // The model line sits right under the reply it names, and only when it
+    // is news: the chat's first, or a different model than the reply before.
     case "modelLine": {
+      if (!modelBadgeShows(items, event.model)) return items;
       let at = items.length;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
@@ -607,8 +631,7 @@ function withNotice(items: Item[], notice: Item): Item[] {
 function settle(items: Item[], how: Ended = "ended"): Item[] {
   return items.map((item) => {
     if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
-    const asks = item.kind === "permission" || item.kind === "elicit";
-    if (asks && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
+    if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
     return item;
   });
 }
@@ -616,8 +639,8 @@ function settle(items: Item[], how: Ended = "ended"): Item[] {
 /** A helper's question, added once: it can come after the reply ended, and
  * again when the chat opens. */
 export function withHelperAsk(items: Item[], event: ChatEvent): Item[] {
-  if (event.kind !== "permission" && event.kind !== "elicit") return items;
-  const shown = items.some((item) => (item.kind === "permission" || item.kind === "elicit") && item.id === event.id);
+  if (event.kind !== "elicit") return items;
+  const shown = items.some((item) => item.kind === "elicit" && item.id === event.id);
   return shown ? items : [...items, { ...event, answer: null, helper: true }];
 }
 
@@ -635,14 +658,6 @@ function settleHalted(items: Item[]): Item[] {
   const settled = settle(items, "halted");
   return settled.at(-1)?.kind === "halted" ? settled : [...settled, { kind: "halted" }];
 }
-
-const ANSWERED: Record<Answer | Ended, string> = {
-  allow: "Allowed once",
-  always: "Always allowed",
-  deny: "Denied",
-  ended: "Not run: the turn ended",
-  halted: "Not run: halted",
-};
 
 // Typing in the composer re-renders Chat, and a reply streaming in re-renders it
 // on every chunk. These take plain values and are memoized, so only the message
@@ -1129,65 +1144,6 @@ const ChatMediaCard = memo(function ChatMediaCard({
   );
 });
 
-/** The lead's request to merge a helper's work. It asks every time, so its
- * card has no button that says it will stop asking. */
-const MERGE_TOOL = "merge_subagent_work";
-
-function PermissionCard({
-  item,
-  onAnswer,
-  onStopAsking,
-}: {
-  item: Extract<Item, { kind: "permission" }>;
-  onAnswer: (answer: Answer) => void;
-  /** Allow this and ask less from now on; absent when it can't change here. */
-  onStopAsking?: () => void;
-}) {
-  const merge = item.title === MERGE_TOOL;
-  return (
-    <div className="card permission" role="group" aria-label={`Approve ${item.title}`}>
-      <div className="card-title">
-        {merge ? (
-          `${PRODUCT_NAME} wants to merge a helper's work into the project`
-        ) : (
-          <>
-            {PRODUCT_NAME} wants to run <code>{item.title}</code>
-          </>
-        )}
-      </div>
-      {item.action && <pre className="card-action">{item.action}</pre>}
-      {item.reason && <p className="card-reason">{item.reason}</p>}
-      {item.answer ? (
-        <p className="card-answer">{ANSWERED[item.answer]}</p>
-      ) : (
-        <div className="card-buttons">
-          <button type="button" className="cta" onClick={() => onAnswer("allow")}>
-            Allow once
-          </button>
-          {!merge && (
-            <button type="button" className="quiet" onClick={() => onAnswer("always")}>
-              Always allow
-            </button>
-          )}
-          <button type="button" className="quiet danger" onClick={() => onAnswer("deny")}>
-            Deny
-          </button>
-          {!merge && onStopAsking && (
-            <button
-              type="button"
-              className="link"
-              title="Allows this, and from now on only risky things ask. Settings → Defaults changes it back."
-              onClick={onStopAsking}
-            >
-              Stop asking me
-            </button>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 /** One entry in the log. It and Chat are compiled ("use memo"), and Chat passes
  * the same handlers every render, so a reply streaming in redraws only the
  * bubble it changes; a card above it is not drawn again. Cards come in as a
@@ -1201,17 +1157,14 @@ function LogItem({
   onReply,
   onJumpReply,
   onToggleReaction,
-  onAnswer,
   onAnswerCard,
   onConfirm,
-  onStopAsking,
   onPanelAction,
   onPanelDismiss,
   onFix,
   onChipPick,
   onAnswerHeavySkill,
   nyxUrl,
-  editable,
   thoughtsFolded,
   onFold,
 }: {
@@ -1223,8 +1176,6 @@ function LogItem({
   thoughtsFolded: boolean;
   /** Collapse or Expand on this item's thought. */
   onFold: (fold: Fold) => void;
-  /** The agent window: a plan card can be edited and sent back. */
-  editable: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
@@ -1232,13 +1183,9 @@ function LogItem({
   onToggleReaction?: (msgId: string, emoji: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
-  /** The reply's follow-ups / heavy-skill confirmation. */
-  onAnswer: (id: string, answer: Answer) => void;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
   onConfirm: (item: Item, yes: boolean) => void;
-  /** Stop asking me on a permission card, while the setting is Ask me first. */
-  onStopAsking?: (id: string) => void;
   /** A findings pill: put the fix in the composer, unsent. */
   onFix: (text: string) => void;
   /** A panel button: the chat sends its action as the next turn. */
@@ -1317,20 +1264,11 @@ function LogItem({
       );
     case "media":
       return <ChatMediaCard item={item} />;
-    case "permission":
-      return (
-        <PermissionCard
-          item={item}
-          onAnswer={(a) => onAnswer(item.id, a)}
-          onStopAsking={onStopAsking && !item.asksEveryTime ? () => onStopAsking(item.id) : undefined}
-        />
-      );
     case "elicit":
       return (
         <ElicitCard
           key={item.id}
           item={item}
-          editable={editable}
           onAnswer={(action, value, field) => onAnswerCard(item, action, value, field)}
           onChipPick={onChipPick}
         />
@@ -1504,11 +1442,269 @@ function atLogEnd(log: HTMLElement): boolean {
 
 /** Snap the conversation log and end marker to the real bottom edge. */
 export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | null): void {
-  if (log) {
+  if (log && (log.scrollHeight > 0 || log.clientHeight > 0)) {
     log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
   }
   endEl?.scrollIntoView?.({ block: "end" });
 }
+
+type VirtualLogRow =
+  | {
+      type: "tools";
+      key: string;
+      start: number;
+      end: number;
+      tools: ToolRow[];
+      afterThought: boolean;
+    }
+  | {
+      type: "savedTools";
+      key: string;
+      index: number;
+      text: string;
+      afterThought: boolean;
+    }
+  | {
+      type: "single";
+      key: string;
+      index: number;
+      item: Item;
+      afterThought: boolean;
+    };
+
+function buildVirtualRows(
+  items: readonly Item[],
+  rowMsgIds: readonly (string | undefined)[],
+  hidden: ReadonlySet<number>,
+  showThinking: boolean,
+  embedded: boolean,
+): {
+  rows: VirtualLogRow[];
+  itemToRow: Map<number, number>;
+  msgIdToRow: Map<string, number>;
+} {
+  const rows: VirtualLogRow[] = [];
+  const itemToRow = new Map<number, number>();
+  const msgIdToRow = new Map<string, number>();
+  let prevWasThought = false;
+  for (const row of groupToolRows(items)) {
+    if (row.type === "tools") {
+      const tools: ToolRow[] = [];
+      let firstId: string | undefined;
+      for (let i = row.start; i <= row.end; i++) {
+        const item = items[i];
+        if (item.kind !== "tool") continue;
+        if (firstId === undefined) firstId = item.id;
+        if (!hidden.has(i)) tools.push(item);
+      }
+      if (tools.length === 0) continue;
+      const rowIndex = rows.length;
+      rows.push({
+        type: "tools",
+        key: `tools-${firstId ?? row.start}`,
+        start: row.start,
+        end: row.end,
+        tools,
+        afterThought: false,
+      });
+      for (let i = row.start; i <= row.end; i++) {
+        if (!hidden.has(i)) itemToRow.set(i, rowIndex);
+      }
+      prevWasThought = false;
+      continue;
+    }
+    const i = row.index;
+    const item = items[i];
+    if (hidden.has(i) || (item.kind === "thought" && !showThinking && !embedded)) {
+      continue;
+    }
+    const rowIndex = rows.length;
+    itemToRow.set(i, rowIndex);
+    const msgId = rowMsgIds[i];
+    if (msgId) msgIdToRow.set(msgId, rowIndex);
+    if (item.kind === "tools") {
+      rows.push({
+        type: "savedTools",
+        key: `saved-${i}-${item.text}`,
+        index: i,
+        text: item.text,
+        afterThought: false,
+      });
+      prevWasThought = false;
+    } else {
+      rows.push({
+        type: "single",
+        key: `row-${i}`,
+        index: i,
+        item,
+        afterThought: prevWasThought && item.kind === "thought",
+      });
+      prevWasThought = item.kind === "thought";
+    }
+  }
+  return { rows, itemToRow, msgIdToRow };
+}
+
+function estimateVirtualRowHeight(
+  row: VirtualLogRow | undefined,
+  toolFolds: Readonly<Record<string, Fold>>,
+  thoughtsFolded: boolean,
+): number {
+  if (!row) return 60;
+  if (row.type === "tools") {
+    return toolsFoldOf(toolFolds[row.key]) === "minimized"
+      ? 38
+      : Math.max(92, row.tools.length * 46 + 24);
+  }
+  if (row.type === "savedTools") {
+    return toolsFoldOf(toolFolds[row.key]) === "minimized" ? 38 : 96;
+  }
+  const item = row.item;
+  if (item.kind === "thought") {
+    if (foldOf(item.fold, thoughtsFolded) === "minimized") return 38;
+    const approxLines = Math.max(1, Math.ceil((item.text.length || 40) / 70));
+    return Math.min(260, approxLines * 20 + 46);
+  }
+  if (item.kind === "user" || item.kind === "assistant") {
+    const lineBreaks = item.text ? item.text.split("\n").length - 1 : 0;
+    const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
+    return Math.min(480, Math.max(54, approxLines * 22 + 34));
+  }
+  if (item.kind === "halted" || item.kind === "modelLine" || item.kind === "slash") return 48;
+  return 112;
+}
+
+type VirtualRowHandlers = {
+  foldThought: (index: number, fold: Fold) => void;
+  foldTools: (key: string, fold: Fold) => void;
+  openMenu: (index: number, x: number, y: number) => void;
+  startReply: (ref: ReplyRef) => void;
+  jumpReply: (id: string) => void;
+  toggleReaction: (msgId: string, emoji: string) => void;
+  answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
+  settleConfirm: (item: Item, yes: boolean) => void;
+  applyFix: (text: string) => void;
+  panelAction: (panelId: string, action: string) => void;
+  dismissPanel: (index: number) => void;
+  chipPick: (key: string) => void;
+  answerHeavySkill: (
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) => void;
+};
+
+const MemoToolsGroupRow = memo(
+  function MemoToolsGroupRow({
+    rowKey,
+    start,
+    end,
+    tools,
+    fold,
+    onFoldTools,
+  }: {
+    rowKey: string;
+    start: number;
+    end: number;
+    tools: ToolRow[];
+    fold: Fold;
+    onFoldTools: (key: string, fold: Fold) => void;
+  }) {
+    return (
+      <>
+        {Array.from({ length: end - start + 1 }, (_, k) => (
+          <span key={start + k} hidden data-row={start + k} />
+        ))}
+        <ToolsUsedCard
+          tools={tools}
+          fold={fold}
+          onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
+        />
+      </>
+    );
+  },
+  (prev, next) =>
+    prev.rowKey === next.rowKey &&
+    prev.start === next.start &&
+    prev.end === next.end &&
+    prev.fold === next.fold &&
+    prev.onFoldTools === next.onFoldTools &&
+    prev.tools.length === next.tools.length &&
+    prev.tools.every((tool, i) => tool === next.tools[i]),
+);
+
+const MemoSavedToolsRow = memo(function MemoSavedToolsRow({
+  rowKey,
+  index,
+  text,
+  fold,
+  onFoldTools,
+}: {
+  rowKey: string;
+  index: number;
+  text: string;
+  fold: Fold;
+  onFoldTools: (key: string, fold: Fold) => void;
+}) {
+  return (
+    <>
+      <span hidden data-row={index} />
+      <ToolsUsedCard
+        tools={toolsFromNames(text)}
+        fold={fold}
+        onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
+      />
+    </>
+  );
+});
+
+const MemoLogItemRow = memo(function MemoLogItemRow({
+  index,
+  item,
+  msgId,
+  highlighted,
+  busy,
+  thoughtsFolded,
+  canAct,
+  nyxUrl,
+  handlers,
+}: {
+  index: number;
+  item: Item;
+  msgId?: string;
+  highlighted: boolean;
+  busy: boolean;
+  thoughtsFolded: boolean;
+  canAct: boolean;
+  nyxUrl?: string;
+  handlers: VirtualRowHandlers;
+}) {
+  return (
+    <>
+      {/* Find's marker for row i (display: none takes no gap). */}
+      <span hidden data-row={index} />
+      <LogItem
+        item={item}
+        msgId={msgId}
+        highlighted={highlighted}
+        busy={busy}
+        thoughtsFolded={thoughtsFolded}
+        onFold={(fold) => handlers.foldThought(index, fold)}
+        onMenu={canAct ? (x, y) => handlers.openMenu(index, x, y) : undefined}
+        onReply={canAct ? handlers.startReply : undefined}
+        onJumpReply={handlers.jumpReply}
+        onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        nyxUrl={nyxUrl}
+        onAnswerCard={handlers.answerCard}
+        onConfirm={handlers.settleConfirm}
+        onFix={handlers.applyFix}
+        onPanelAction={handlers.panelAction}
+        onPanelDismiss={() => handlers.dismissPanel(index)}
+        onChipPick={handlers.chipPick}
+        onAnswerHeavySkill={handlers.answerHeavySkill}
+      />
+    </>
+  );
+});
 
 /** `prefill`: text another page put in the box (Pulse's Run, Journal's To
  * mission). A new `n` replaces the draft; nothing is sent until the person
@@ -1529,8 +1725,6 @@ export function Chat({
   onOpenView,
   onOpenSection,
   onOpenPalette,
-  onQueue,
-  queueAct,
   prefill,
   open,
   deleted,
@@ -1539,7 +1733,6 @@ export function Chat({
   remote = false,
   grokSignIn = false,
   embedded = false,
-  lead = false,
   side,
   left,
   snapshot,
@@ -1558,11 +1751,6 @@ export function Chat({
   onOpenSection?: (section: "labs" | "localAi") => void;
   /** `/palette` opens the command palette. */
   onOpenPalette?: () => void;
-  /** The messages waiting behind the running reply, for the Activity menu. */
-  onQueue?: (conversationId: string, texts: string[]) => void;
-  /** Steer now or Remove, pressed on a queued row in the Activity menu. A new
-   * `n` runs it once. */
-  queueAct?: QueueAct;
   prefill?: Prefill;
   open?: { id: string; n: number };
   deleted?: { id: string; ids?: string[]; n: number };
@@ -1574,8 +1762,6 @@ export function Chat({
   /** The Code tab's agent window: it starts on a new session instead of the
    * last chat, has no dock, and names itself Agent. */
   embedded?: boolean;
-  /** The agent window's session has a lead: its plan card can be edited. */
-  lead?: boolean;
   /** Cards for the right column under the docked companion, on wide windows. */
   side?: ReactNode;
   /** Objectives beside chat (Settings → Appearance): the column on the
@@ -1609,6 +1795,7 @@ export function Chat({
   /** Fold for each "Used N tools" group, keyed by the first tool id (or a
    * saved summary key). Default collapsed; a hand choice wins until remount. */
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
+  const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
   /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
   const [hangoutMode, setHangout] = useState<HangoutMode>("type");
@@ -1638,29 +1825,29 @@ export function Chat({
   /** A chat picked in that wrap-up: it opens as soon as the reply settles,
    * so the person never sees "still running" for a reply that finished. */
   const openAfter = useRef<string | null>(null);
-  /** Messages sent while a reply runs wait here, in order, and show only in
-   * the Activity menu. The next one sends when the reply ends. */
-  const [queue, setQueue] = useState<string[]>([]);
-  const queueRef = useRef<string[]>([]);
+  /** Words a running reply couldn't take: it ended before they reached it,
+   * or it runs in another chat. Nothing shows them as waiting; they go as
+   * the next message once that reply ends, or back to the box on Stop. */
+  const afterReply = useRef<string[]>([]);
   /** Texts the window put in the box for the app, a card or a model (a fix
    * button's prompt, a Pulse card's offer, a resume block Stop put back).
    * Sent from the box they aren't typed, so their `@` references stay text
    * (`send_chat`'s `untyped`). A stale one only keeps a reference to the
    * same thing unread. */
   const boxUntyped = useRef<string[]>([]);
-  /** The same, by message, once a message leaves the box: to wait in the
-   * queue, as a side question, as a slash line's text. */
+  /** The same, by message, once a message leaves the box: to steer in, as
+   * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
-  /** What of a queued line the person didn't give the window (a resume
-   * block that came while a reply ran, a told side answer), by line, for
-   * when Stop puts it back in the box. */
+  /** What of a line held for after the reply the person didn't give the
+   * window (a resume block that came while a reply ran, a told side answer),
+   * by line, for when Stop puts it back in the box. */
   const backUntyped = useRef(new Map<string, string[]>());
   const deskChat = useRef(Symbol("chat"));
   const voice = useVoiceMode();
   const voiceSession = voice.session;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
-  /** The queued message whose turn came: it sends after this render. */
+  /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
     n: number;
@@ -1830,15 +2017,16 @@ export function Chat({
     composerRef.current?.focus();
   }
 
+  const virtualRevealRef = useRef<{
+    jumpToMessage: (targetId: string) => void;
+    jumpToItem: (index: number) => void;
+  }>({
+    jumpToMessage: () => {},
+    jumpToItem: () => {},
+  });
+
   function jumpToMessage(targetId: string) {
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
-    const el = logRef.current?.querySelector(`[data-msg-id="${escaped}"]`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    virtualRevealRef.current.jumpToMessage(targetId);
     setHighlightedMsgId(targetId);
   }
 
@@ -1906,12 +2094,6 @@ export function Chat({
     setAck(null);
   }
 
-  /** A new conversation; the old one stays saved for History. */
-  function changeQueue(next: string[]) {
-    queueRef.current = next;
-    setQueue(next);
-  }
-
   /** Notes `untyped`, what the window put in message `text` for the app, a
    * card or a model, as `text` leaves the box. A text with no `@` holds no
    * reference, so only those with one go with the message. */
@@ -1920,22 +2102,37 @@ export function Chat({
     if (kept.length > 0) untypedOf.current.set(text, kept);
   }
 
-  /** Queued `lines` go back in the box: what the window put in them stays
+  /** Held `lines` go back in the box: what the window put in them stays
    * untyped there. */
   function untypedBack(lines: readonly string[]) {
     const back = lines.flatMap((line) => untypedOf.current.get(line) ?? backUntyped.current.get(line) ?? []);
     boxUntyped.current = [...boxUntyped.current, ...back];
   }
 
-  /** Messages lined up in the chat being left go back in the box, never
-   * into the next chat by themselves. */
-  function queueBackToBox() {
-    const waiting = queueRef.current;
+  /** Lines held for after the reply go back in the box when the chat is
+   * left or the reply stops, never into the next chat by themselves. */
+  function heldBackToBox() {
+    const waiting = afterReply.current;
     if (waiting.length > 0) {
-      changeQueue([]);
+      afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
+      setDraft((now) => withLines(now, waiting));
     }
+  }
+
+  /** A message sent while a reply runs joins that reply at its next step and
+   * shows in the chat as sent; it never waits behind it. A reply that ended
+   * before the words reached it, or one running in another chat, takes them
+   * as the next message instead. */
+  async function steerIn(text: string) {
+    const here = conversationId;
+    const took = busyHere ? await steerChat(here, text).catch(() => false) : false;
+    if (took) {
+      if (openNow.current === here) setItems((now) => [...now, { kind: "user", text, steered: true }]);
+      return;
+    }
+    if (busyRef.current) afterReply.current = [...afterReply.current, text];
+    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
   }
 
   function startFresh(scratch = false) {
@@ -1943,7 +2140,7 @@ export function Chat({
     openAfter.current = null;
     opening.current += 1;
     openNow.current = nextId;
-    queueBackToBox();
+    heldBackToBox();
     leaveSides();
     touched.current = true;
     setGoalAsk(null);
@@ -1967,7 +2164,7 @@ export function Chat({
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
-    queueBackToBox();
+    heldBackToBox();
     show(fresh);
   }
 
@@ -2011,9 +2208,9 @@ export function Chat({
       return;
     }
     if (busyRef.current) {
-      // Past its `done` with nothing queued, the reply here only wraps up:
+      // Past its `done` with nothing held, the reply here only wraps up:
       // the pick waits for it rather than refusing.
-      if (replyDone.current && queueRef.current.length === 0 && runIn === conversationId) {
+      if (replyDone.current && afterReply.current.length === 0 && runIn === conversationId) {
         openAfter.current = id;
         window.setTimeout(() => {
           if (openAfter.current === id) setError(OPEN_BUSY);
@@ -2111,7 +2308,7 @@ export function Chat({
       touched.current = true;
       if (busyRef.current) {
         backUntyped.current.set(next.text, [next.text]);
-        changeQueue([...queueRef.current, next.text]);
+        void steerIn(next.text);
       } else {
         // The Command page's line shows as typed, as `/sh` does.
         const shown = shownText(next.text);
@@ -2135,6 +2332,7 @@ export function Chat({
   }, [prefill]);
 
   const endRef = useRef<HTMLDivElement>(null);
+  const sideFold = useRef(new Map<string, { text: string; mark: number; afterTool: boolean }>());
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -2144,9 +2342,24 @@ export function Chat({
     void onChatEvent(({ conversationId: id, event, helper }) => {
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix)) {
-        if (event.kind === "text")
-          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: s.answer + event.text } : s)));
-        else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
+        const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
+        if (event.kind === "text") {
+          if (fold.afterTool) {
+            fold.mark = fold.text.length;
+            fold.afterTool = false;
+          }
+          fold.text += event.text;
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "tool") {
+          fold.afterTool = true;
+          sideFold.current.set(id, fold);
+        } else if (event.kind === "draftDropped") {
+          fold.text = fold.text.slice(0, fold.mark);
+          fold.afterTool = false;
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
         return;
       }
       // A helper's question or a report shows whether or not a reply runs.
@@ -2225,9 +2438,97 @@ export function Chat({
   // on, so rows that stream in, load above or go away don't move it; a new
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
+  const hidden = hiddenRows(items, density);
+  // Code's agent window (embedded) starts thoughts collapsed so a finished
+  // run shows the Thought row, not thought text as a chat message.
+  const thoughtsFolded = startsCollapsed(
+    Boolean(settings?.alwaysCollapseThoughts) || embedded,
+    foldedChat === conversationId,
+  );
+  const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
+  const showThinking = settings?.showThinking !== false;
+  const {
+    rows: virtualRows,
+    itemToRow,
+    msgIdToRow,
+  } = useMemo(
+    () => buildVirtualRows(items, rowMsgIds, hidden, showThinking, embedded),
+    [items, rowMsgIds, hidden, showThinking, embedded],
+  );
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
-  const hits = find ? findRows(items.map(itemText), find.query) : [];
+  const virtualizer = useVirtualizer({
+    count: virtualRows.length,
+    useFlushSync: false,
+    getScrollElement: () => logRef.current,
+    getItemKey: (rowIndex) => virtualRows[rowIndex]?.key ?? rowIndex,
+    estimateSize: (rowIndex) =>
+      estimateVirtualRowHeight(virtualRows[rowIndex], toolFolds, thoughtsFolded),
+    overscan: 4,
+    initialRect: { width: 800, height: 600 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      const readRect = () => {
+        const rect = el.getBoundingClientRect();
+        const width = Math.round(rect.width || el.clientWidth);
+        const height = Math.round(rect.height || el.clientHeight);
+        if (width === 0 && height === 0) {
+          return instance.options.initialRect ?? { width: 800, height: 600 };
+        }
+        return {
+          width: width || 800,
+          height: height || 600,
+        };
+      };
+      cb(readRect());
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(() => cb(readRect()));
+      observer.observe(el);
+      return () => observer.disconnect();
+    },
+    scrollToFn: (offset, { behavior }, instance) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      if (behavior === "smooth" && typeof el.scrollTo === "function") {
+        el.scrollTo({ top: offset, behavior });
+        return;
+      }
+      el.scrollTop = offset;
+      const inJsdom =
+        typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent ?? "");
+      if (
+        (inJsdom || (el.scrollHeight === 0 && el.clientHeight === 0)) &&
+        typeof Event !== "undefined"
+      ) {
+        el.dispatchEvent(new Event("scroll"));
+      }
+    },
+    measureElement: (el) => {
+      const rectHeight = el.getBoundingClientRect().height;
+      if (rectHeight > 0) return rectHeight;
+      const offsetHeight = (el as HTMLElement).offsetHeight;
+      if (offsetHeight > 0) return offsetHeight;
+      return Number((el as HTMLElement).dataset.estSize) || 60;
+    },
+  });
+  const virtualItems = virtualizer.getVirtualItems();
+  const virtualTotalSize = virtualizer.getTotalSize();
+
+  function scrollToItemIndex(
+    itemIndex: number,
+    align: "start" | "center" | "end" = "center",
+  ): boolean {
+    const rowIndex = itemToRow.get(itemIndex);
+    if (rowIndex === undefined || virtualRows.length === 0) return false;
+    virtualizer.scrollToIndex(rowIndex, { align });
+    return true;
+  }
+
+  const pendingSeekRef = useRef<number | null>(null);
+  const pendingMsgJumpRef = useRef<string | null>(null);
+  const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
+  const hits = find ? findRows(visibleText(items), find.query) : [];
   // A folded or opened thought is a new object with the same words.
   const isAt = (item: Item) =>
     item === find?.at || (item.kind === "thought" && find?.at?.kind === "thought" && item.text === find.at.text);
@@ -2237,7 +2538,7 @@ export function Chat({
   const seek = find?.seek ?? 0;
 
   function findQuery(query: string) {
-    const rows = findRows(items.map(itemText), query);
+    const rows = findRows(visibleText(items), query);
     setFind({ query, at: items[rows[rows.length - 1]] ?? null, seek: seek + 1 });
   }
 
@@ -2281,32 +2582,118 @@ export function Chat({
     if (!log) return;
     for (const el of log.querySelectorAll("[data-find]")) el.removeAttribute("data-find");
     if (!hitRows) return;
-    for (const i of hitRows.split(",").map(Number)) findRow(log, i)?.setAttribute("data-find", i === current ? "current" : "hit");
-  }, [hitRows, current, items]);
+    for (const i of hitRows.split(",").map(Number)) {
+      findRow(log, i)?.setAttribute("data-find", i === current ? "current" : "hit");
+    }
+    if (pendingSeekRef.current === current && current >= 0) {
+      const el = findRow(log, current);
+      if (el) {
+        pendingSeekRef.current = null;
+        el.scrollIntoView?.({ block: "center" });
+        logAtEnd.current = atLogEnd(log);
+      }
+    }
+  }, [hitRows, current, items, virtualItems]);
   const centreMatch = useEffectEvent(() => {
     const log = logRef.current;
-    if (log) findRow(log, current)?.scrollIntoView?.({ block: "center" });
+    if (!log || current < 0) return;
+    pendingSeekRef.current = current;
+    scrollToItemIndex(current, "center");
+    const el = findRow(log, current);
+    if (el) {
+      pendingSeekRef.current = null;
+      el.setAttribute("data-find", "current");
+      el.scrollIntoView?.({ block: "center" });
+    }
+    logAtEnd.current = atLogEnd(log);
   });
   useEffect(() => {
     if (seek > 0) centreMatch();
   }, [seek]);
+
+  const jumpRevealAction = useEffectEvent((targetId: string) => {
+    const log = logRef.current;
+    if (!log) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el) {
+      pendingMsgJumpRef.current = null;
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      logAtEnd.current = atLogEnd(log);
+      return;
+    }
+    pendingMsgJumpRef.current = targetId;
+    const rowIndex = msgIdToRow.get(targetId);
+    if (rowIndex !== undefined && virtualRows.length > 0) {
+      virtualizer.scrollToIndex(rowIndex, { align: "center" });
+      logAtEnd.current = atLogEnd(log);
+    }
+  });
+  const jumpItemRevealAction = useEffectEvent((itemIndex: number) => {
+    const log = logRef.current;
+    if (!log) return;
+    scrollToItemIndex(itemIndex, "center");
+    findRow(log, itemIndex)?.scrollIntoView?.({ block: "center" });
+    logAtEnd.current = atLogEnd(log);
+  });
+  useLayoutEffect(() => {
+    virtualRevealRef.current = {
+      jumpToMessage: jumpRevealAction,
+      jumpToItem: jumpItemRevealAction,
+    };
+  });
+  useEffect(() => {
+    const targetId = pendingMsgJumpRef.current;
+    const log = logRef.current;
+    if (!targetId || !log) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el) {
+      pendingMsgJumpRef.current = null;
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      logAtEnd.current = atLogEnd(log);
+    }
+  }, [virtualItems]);
 
   // The log follows new rows and late layout changes to the real bottom edge
   // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
   // thought or finding in chat keeps the view where the person left it.
   const scrolledFor = useRef<Item[]>([]);
   const logAtEnd = useRef(true);
+  const lastLogHeight = useRef(0);
   const snapping = useRef(false);
   const skipNextResize = useRef(false);
-  const snapToEnd = useEffectEvent(() => {
+  function runSnap() {
     snapping.current = true;
+    if (virtualRows.length > 0) {
+      virtualizer.scrollToEnd();
+    }
     scrollLogToBottom(logRef.current, endRef.current);
+    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
     snapping.current = false;
+  }
+  const snapToEnd = useEffectEvent(runSnap);
+  const snapIfNotFinding = useEffectEvent(() => {
+    if (!findOpen) snapToEnd();
   });
+  const snapIfPinnedAndNotFinding = useEffectEvent(() => {
+    if (!findOpen && logAtEnd.current) snapToEnd();
+  });
+  const shouldSnapOnResume = useEffectEvent(() => !findOpen && logAtEnd.current);
   useLayoutEffect(() => {
     logAtEnd.current = true;
     skipNextResize.current = false;
-    if (!findOpen) snapToEnd();
+    snapIfNotFinding();
   }, [conversationId]);
   const followEnd = useEffectEvent((before: Item[]) => {
     if (findOpen) return;
@@ -2326,12 +2713,12 @@ export function Chat({
   useLayoutEffect(() => {
     const resumed = !wasActive.current && active;
     wasActive.current = active;
-    if (!resumed || findOpen || !logAtEnd.current) return;
+    if (!resumed || !shouldSnapOnResume()) return;
     snapToEnd();
     const raf =
       typeof requestAnimationFrame === "function"
         ? requestAnimationFrame(() => {
-            if (!findOpen && logAtEnd.current) snapToEnd();
+            snapIfPinnedAndNotFinding();
           })
         : 0;
     return () => {
@@ -2346,7 +2733,7 @@ export function Chat({
         skipNextResize.current = false;
         return;
       }
-      if (!findOpen && logAtEnd.current) snapToEnd();
+      snapIfPinnedAndNotFinding();
     };
     log.addEventListener("load", onLateLayout, true);
     if (typeof ResizeObserver === "undefined") {
@@ -2476,9 +2863,9 @@ export function Chat({
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
     if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
-    // The reply ended well: the next queued message goes. Halt, Stop or a
-    // failure sends nothing more; what waited goes back in the box.
-    const waiting = queueRef.current;
+    // The reply ended well: a line it couldn't take goes next. Halt, Stop or
+    // a failure sends nothing more; what was held goes back in the box.
+    const waiting = afterReply.current;
     // A chat picked while this reply wrapped up opens now, unless a message
     // waits to go here: that next reply wins and the pick is dropped.
     const picked = openAfter.current;
@@ -2486,12 +2873,12 @@ export function Chat({
     if (picked && !moved && waiting.length === 0) setOpenNext((now) => ({ id: picked, n: (now?.n ?? 0) + 1 }));
     if (waiting.length === 0) return;
     if (moved || (stop && stop !== HALTED_STOP && stop !== "cancelled")) {
-      changeQueue(waiting.slice(1));
+      afterReply.current = waiting.slice(1);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
-      changeQueue([]);
+      afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
+      setDraft((now) => withLines(now, waiting));
     }
   }
 
@@ -2527,12 +2914,12 @@ export function Chat({
     };
   }, [modelBack, conversationId, busy]);
 
-  // Voice mode: what it hears goes as a message, or waits behind a running
-  // reply; what it has to say shows where errors do.
+  // Voice mode: what it hears goes as a message, or steers a running reply;
+  // what it has to say shows where errors do.
   const showVoiceNote = (note: string) => setError(note);
   useEffect(() => {
     voiceSession.handlers((words) => {
-      if (busyRef.current) changeQueue([...queueRef.current, words]);
+      if (busyRef.current) void steerIn(words);
       else void deliver(words, [], false);
     }, showVoiceNote);
     // The chat on screen picks where voice mode hears and speaks.
@@ -2541,12 +2928,12 @@ export function Chat({
   // Push to talk's line belongs to the chat it was heard for.
   useEffect(() => setMicLine(""), [conversationId]);
 
-  /** A panel button sends its action as a turn, behind a running reply if
-   * there is one, so any step it leads to asks like any other. */
+  /** A panel button sends its action as a turn, or steers it into a running
+   * reply, so any step it leads to asks like any other. */
   function panelAction(panelId: string, action: string) {
     const text = panelActionText(panelId, action);
     if (!text) return;
-    if (busyRef.current) changeQueue([...queueRef.current, text]);
+    if (busyRef.current) void steerIn(text);
     else void deliver(text, [], false);
   }
 
@@ -2554,42 +2941,11 @@ export function Chat({
     setItems((now) => now.map((item, i) => (i === row && item.kind === "panel" ? { ...item, dismissed: true } : item)));
   }
 
-  /** Stop: the reply ends, and the messages lined up behind it come back to
-   * the box instead of sending. */
+  /** Stop: the reply ends, and any line held for after it comes back to the
+   * box instead of sending. */
   function stopReply() {
-    const waiting = queueRef.current;
-    if (waiting.length > 0) {
-      changeQueue([]);
-      untypedBack(waiting);
-      setDraft((now) => withQueued(now, waiting));
-    }
+    heldBackToBox();
     void cancelChat(conversationId);
-  }
-
-  /** Remove puts the words back in an empty box, so nothing typed is lost. */
-  function removeQueued(index: number) {
-    const text = queueRef.current[index];
-    if (text === undefined) return;
-    changeQueue(queueRef.current.filter((_, i) => i !== index));
-    untypedBack([text]);
-    setDraft((now) => (now.trim() ? now : text));
-  }
-
-  /** Steer now: the words join the running reply at its next step and show
-   * in the chat as sent. If the reply ended first they stay in line. */
-  async function steerQueued(index: number) {
-    const text = queueRef.current[index];
-    if (text === undefined) return;
-    let took: boolean;
-    try {
-      took = await steerChat(conversationId, text);
-    } catch (err) {
-      setError(String(err));
-      return;
-    }
-    if (!took || queueRef.current[index] !== text) return;
-    changeQueue(queueRef.current.filter((_, i) => i !== index));
-    setItems((now) => [...now, { kind: "user", text, steered: true }]);
   }
 
   /** Steer immediately from the active-turn composer without cancelling the turn. */
@@ -2640,41 +2996,6 @@ export function Chat({
       if (shouldSend) {
         await deliver(item.prompt, [], false, undefined, true);
       }
-    } catch (err) {
-      setError(String(err));
-    }
-  }
-
-  async function answer(id: string, choice: Answer) {
-    const mark = (from: Answer | null, to: Answer | null) =>
-      setItems((now) =>
-        now.map((item) =>
-          item.kind === "permission" && item.id === id && item.answer === from
-            ? { ...item, answer: to }
-            : item,
-        ),
-      );
-    mark(null, choice);
-    try {
-      await answerPermission(conversationId, id, choice);
-    } catch (err) {
-      // It never reached the agent, which is still waiting: give the buttons back.
-      mark(choice, null);
-      setError(String(err));
-    }
-  }
-
-  /** Stop asking me: allow this step, and Ask me first becomes Only ask for
-   * risky things. Settings → Defaults is where it changes back. */
-  async function stopAsking(id: string) {
-    if (!settings || settings.approvals !== "ask") return;
-    void answer(id, "allow");
-    try {
-      // Read again first: a typed setting ask or the cabin may have changed
-      // the other settings since this chat loaded them.
-      const now = await getSettings();
-      setSettings(await saveSettings(now.closeToTray, now.workspace, "auto", now.desktopControl));
-      setAck(STOP_ASKING_DONE);
     } catch (err) {
       setError(String(err));
     }
@@ -2731,7 +3052,7 @@ export function Chat({
   }
 
   /** Tell the main task: the side answer joins the running reply at its next
-   * step, waits its turn behind it, or goes as the next message. */
+   * step, or goes as the next message. */
   async function tellSide(side: Side) {
     dismissSide(side);
     try {
@@ -2741,7 +3062,7 @@ export function Chat({
       if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text }]);
       else if (busyRef.current) {
         backUntyped.current.set(told.text, untyped);
-        changeQueue([...queueRef.current, told.text]);
+        void steerIn(told.text);
       }
       else void deliver(told.text, [], false, "chat");
     } catch (err) {
@@ -2750,7 +3071,7 @@ export function Chat({
   }
 
   /** A message typed while a reply runs, as the app read it: a side
-   * question, a correction for the work, stop, or a new job that waits. */
+   * question, stop, or words that steer the work. */
   async function routeRunning(typed: string, read: TurnRead) {
     const text = read.text.trim() || typed;
     noteUntyped(text, untypedOf.current.get(typed) ?? []);
@@ -2762,24 +3083,15 @@ export function Chat({
       case "stop":
         stopReply();
         return;
-      case "steer": {
-        const took = await steerChat(conversationId, text).catch(() => false);
-        if (took) {
-          setItems((now) => [...now, { kind: "user", text, steered: true }]);
-          return;
-        }
-        // The reply ended first: the words wait their turn instead.
-        break;
-      }
-      case "queue":
-        break;
+      case "steer":
+        await steerIn(text);
+        return;
     }
-    changeQueue([...queueRef.current, text]);
   }
 
   /** A checked shell line's message goes to the chat it was checked for,
-   * shown as typed. It never waits in the queue: a reply that started
-   * meanwhile puts the line back in the box, to be checked again. */
+   * shown as typed. A reply that started meanwhile puts the line back in
+   * the box, to be checked again. */
   function sendShell(prompt: string, line: string, from: string) {
     if (openNow.current !== from) return;
     if (busyRef.current) {
@@ -2856,7 +3168,7 @@ export function Chat({
     const command = line.split(/\s+/)[0];
     // A line's text keeps what the window put in the box for the app.
     const untyped = untypedOf.current.get(line) ?? untypedOf.current.get(box.trim()) ?? [];
-    if ((effect.kind === "mode" || effect.kind === "queue") && effect.text) {
+    if ((effect.kind === "mode" || effect.kind === "turn") && effect.text) {
       noteUntyped(effect.text, untyped);
       noteUntyped(effect.text.trim(), untyped);
     }
@@ -2997,8 +3309,8 @@ export function Chat({
         startFresh();
         setItems([{ kind: "slash", command, text: `Deleted ${effect.title}` }]);
         break;
-      case "queue":
-        if (busyRef.current) changeQueue([...queueRef.current, effect.text]);
+      case "turn":
+        if (busyRef.current) void steerIn(effect.text);
         // Sent from the next render: the reply may have ended while the line
         // was read, and this render's `deliver` still sees it running.
         else setNextUp((now) => ({ text: effect.text, n: (now?.n ?? 0) + 1, as: "chat", files }));
@@ -3110,17 +3422,17 @@ export function Chat({
       setDraft("");
       boxUntyped.current = [];
       setReplyTo(null);
-      // The web app lines messages up behind the reply, as before. In a chat
-      // opened while another chat's reply ends, the message waits for it.
+      // The web app can't read the turn, so its words steer the reply. In a
+      // chat opened while another chat's reply ends, they go once it ends.
       if (remote || !busyHere) {
-        changeQueue([...queueRef.current, text]);
+        await steerIn(text);
         return;
       }
       let read: TurnRead;
       try {
         read = await readTurn(text, conversationId);
       } catch {
-        read = { route: "queue", text, ack: "" };
+        read = { route: "steer", text, ack: "" };
       }
       await routeRunning(text, read);
       return;
@@ -3128,7 +3440,7 @@ export function Chat({
     if (!text && files.length === 0) return;
     touched.current = true;
     if (isSlashCommand(text, remote)) {
-      // A line that becomes a message (/queue, /deep-research) takes the files.
+      // A line that becomes a message (/deep-research) takes the files.
       await slash(text, text, files);
       return;
     }
@@ -3221,12 +3533,6 @@ export function Chat({
     }
   }
 
-  // Code's agent window (embedded) starts thoughts collapsed so a finished
-  // run shows the Thought row, not thought text as a chat message.
-  const thoughtsFolded = startsCollapsed(
-    Boolean(settings?.alwaysCollapseThoughts) || embedded,
-    foldedChat === conversationId,
-  );
   /** Collapse folds every thought in this chat and keeps new ones folded;
    * Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
@@ -3240,24 +3546,17 @@ export function Chat({
   function foldTools(key: string, fold: Fold) {
     setToolFolds((now) => ({ ...now, [key]: fold }));
   }
+  function pickDensity(mode: ActivityDensity) {
+    setDensity(mode);
+    saveActivityDensity(mode);
+  }
 
   // The "…" bubble shows only while nothing else in the log is moving.
   const last = items[items.length - 1];
   const waiting =
     !(last?.kind === "assistant" && last.streaming) &&
-    !(last?.kind === "permission" && last.answer === null) &&
     !(last?.kind === "elicit" && last.answer === null);
 
-  useEffect(() => {
-    onQueue?.(conversationId, queue);
-  }, [conversationId, queue, onQueue]);
-  const actN = useRef<number>(undefined);
-  const applyQueueAct = useEffectEvent((act: QueueAct) => {
-    if (act.n === actN.current) return;
-    actN.current = act.n;
-    if (act.op === "remove") removeQueued(act.index);
-    else void steerQueued(act.index);
-  });
   const sendNext = useEffectEvent(
     (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
       void deliver(text, files, files.length > 0 && "files", as, false, shown),
@@ -3272,15 +3571,139 @@ export function Chat({
     const timer = window.setTimeout(() => sendNext(text, as, files, shown), 0);
     return () => window.clearTimeout(timer);
   }, [nextUp]);
-  useEffect(() => {
-    if (!queueAct) return;
-    const act = queueAct;
-    // After this render, as Delete does, so the change is a render of its own.
-    const timer = window.setTimeout(() => applyQueueAct(act), 0);
-    return () => window.clearTimeout(timer);
-  }, [queueAct]);
 
-  const rowMsgIds = computeRowMsgIds(items);
+  const rawRowHandlersRef = useRef<VirtualRowHandlers>({
+    foldThought,
+    foldTools,
+    openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
+    startReply,
+    jumpReply: jumpToMessage,
+    toggleReaction: (msgId, emoji) => {
+      void handleToggleReaction(msgId, emoji);
+    },
+    answerCard,
+    settleConfirm,
+    applyFix: (text) => {
+      boxUntyped.current = [text];
+      setDraft(text);
+    },
+    panelAction,
+    dismissPanel: dismissPanel,
+    chipPick: (key) => {
+      void Promise.resolve()
+        .then(() => replyPick(key))
+        .catch(() => {});
+    },
+    answerHeavySkill: (it, choice) => {
+      void answerHeavySkill(it, choice);
+    },
+  });
+  useLayoutEffect(() => {
+    rawRowHandlersRef.current = {
+      foldThought,
+      foldTools,
+      openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
+      startReply,
+      jumpReply: jumpToMessage,
+      toggleReaction: (msgId, emoji) => {
+        void handleToggleReaction(msgId, emoji);
+      },
+      answerCard,
+      settleConfirm,
+      applyFix: (text) => {
+        // A model wrote the fix's prompt: in the box, it isn't typed.
+        boxUntyped.current = [text];
+        setDraft(text);
+      },
+      panelAction,
+      dismissPanel: dismissPanel,
+      chipPick: (key) => {
+        void Promise.resolve()
+          .then(() => replyPick(key))
+          .catch(() => {});
+      },
+      answerHeavySkill: (it, choice) => {
+        void answerHeavySkill(it, choice);
+      },
+    };
+  });
+  const stableFoldTools = useCallback((key: string, fold: Fold) => {
+    rawRowHandlersRef.current.foldTools(key, fold);
+  }, []);
+  const stableFoldThought = useCallback((index: number, fold: Fold) => {
+    rawRowHandlersRef.current.foldThought(index, fold);
+  }, []);
+  const stableOpenMenu = useCallback((index: number, x: number, y: number) => {
+    rawRowHandlersRef.current.openMenu(index, x, y);
+  }, []);
+  const stableStartReply = useCallback((ref: ReplyRef) => {
+    rawRowHandlersRef.current.startReply(ref);
+  }, []);
+  const stableJumpReply = useCallback((id: string) => {
+    rawRowHandlersRef.current.jumpReply(id);
+  }, []);
+  const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
+    rawRowHandlersRef.current.toggleReaction(msgId, emoji);
+  }, []);
+  const stableAnswerCard = useCallback(
+    (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
+      rawRowHandlersRef.current.answerCard(item, action, value, field);
+    },
+    [],
+  );
+  const stableSettleConfirm = useCallback((item: Item, yes: boolean) => {
+    rawRowHandlersRef.current.settleConfirm(item, yes);
+  }, []);
+  const stableApplyFix = useCallback((text: string) => {
+    rawRowHandlersRef.current.applyFix(text);
+  }, []);
+  const stablePanelAction = useCallback((panelId: string, action: string) => {
+    rawRowHandlersRef.current.panelAction(panelId, action);
+  }, []);
+  const stableDismissPanel = useCallback((index: number) => {
+    rawRowHandlersRef.current.dismissPanel(index);
+  }, []);
+  const stableChipPick = useCallback((key: string) => {
+    rawRowHandlersRef.current.chipPick(key);
+  }, []);
+  const stableAnswerHeavySkill = useCallback(
+    (it: Extract<Item, { kind: "heavySkillConfirm" }>, choice: HeavySkillConfirmChoice) => {
+      rawRowHandlersRef.current.answerHeavySkill(it, choice);
+    },
+    [],
+  );
+  const rowHandlers = useMemo<VirtualRowHandlers>(
+    () => ({
+      foldThought: stableFoldThought,
+      foldTools: stableFoldTools,
+      openMenu: stableOpenMenu,
+      startReply: stableStartReply,
+      jumpReply: stableJumpReply,
+      toggleReaction: stableToggleReaction,
+      answerCard: stableAnswerCard,
+      settleConfirm: stableSettleConfirm,
+      applyFix: stableApplyFix,
+      panelAction: stablePanelAction,
+      dismissPanel: stableDismissPanel,
+      chipPick: stableChipPick,
+      answerHeavySkill: stableAnswerHeavySkill,
+    }),
+    [
+      stableFoldThought,
+      stableFoldTools,
+      stableOpenMenu,
+      stableStartReply,
+      stableJumpReply,
+      stableToggleReaction,
+      stableAnswerCard,
+      stableSettleConfirm,
+      stableApplyFix,
+      stablePanelAction,
+      stableDismissPanel,
+      stableChipPick,
+      stableAnswerHeavySkill,
+    ],
+  );
 
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
@@ -3313,6 +3736,7 @@ export function Chat({
           <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
         </>
       )}
+      {!embedded && <ActivityDensityPicker mode={density} onMode={pickDensity} />}
       <Inbox
         onOpenChat={openChat}
       />
@@ -3341,6 +3765,12 @@ export function Chat({
         onScroll={(e) => {
           const el = e.currentTarget;
           if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+          const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
+          lastLogHeight.current = el.clientHeight;
+          if (shrank && logAtEnd.current) {
+            runSnap();
+            return;
+          }
           logAtEnd.current = atLogEnd(el);
         }}
       >
@@ -3352,6 +3782,11 @@ export function Chat({
             <div className="nyx-empty">
               {nyx && <NyxFace url={nyx.url} size={96} />}
               <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
+              <p className="empty-hint">
+                {embedded
+                  ? "Type below or press / for project commands."
+                  : "Type below, tap a starter chip, or press / for commands."}
+              </p>
               {!embedded && !remote && onOpenView && (
                 <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
               )}
@@ -3368,83 +3803,66 @@ export function Chat({
             Show earlier messages ({earlier})
           </button>
         )}
-        {groupToolRows(items).map((row) => {
-          if (row.type === "tools") {
-            const tools: ToolRow[] = [];
-            for (let i = row.start; i <= row.end; i++) {
-              const item = items[i];
-              if (item.kind === "tool") tools.push(item);
-            }
-            const key = tools[0]?.id ?? `tools-${row.start}`;
-            return (
-              <Fragment key={`tools-${key}`}>
-                {Array.from({ length: row.end - row.start + 1 }, (_, k) => (
-                  <span key={row.start + k} hidden data-row={row.start + k} />
-                ))}
-                <ToolsUsedCard
-                  tools={tools}
-                  fold={toolsFoldOf(toolFolds[key])}
-                  onFold={(fold) => foldTools(key, fold)}
-                />
-              </Fragment>
-            );
-          }
-          const i = row.index;
-          const item = items[i];
-          if (item.kind === "tools") {
-            const key = `saved-${i}-${item.text}`;
-            return (
-              <Fragment key={i}>
-                <span hidden data-row={i} />
-                <ToolsUsedCard
-                  tools={toolsFromNames(item.text)}
-                  fold={toolsFoldOf(toolFolds[key])}
-                  onFold={(fold) => foldTools(key, fold)}
-                />
-              </Fragment>
-            );
-          }
-          return (
-            <Fragment key={i}>
-              {/* Find's marker for row i (display: none takes no gap). */}
-              <span hidden data-row={i} />
-              <LogItem
-                item={item}
-                msgId={rowMsgIds[i]}
-                highlighted={Boolean(rowMsgIds[i] && rowMsgIds[i] === highlightedMsgId)}
-                busy={busy}
-                thoughtsFolded={thoughtsFolded}
-                onFold={(fold) => foldThought(i, fold)}
-                onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
-                onReply={remote ? undefined : startReply}
-                onJumpReply={jumpToMessage}
-                onToggleReaction={remote ? undefined : handleToggleReaction}
-                nyxUrl={nyx?.url}
-                onAnswer={answer}
-                onAnswerCard={answerCard}
-                editable={embedded && lead}
-                onConfirm={settleConfirm}
-                onStopAsking={!remote && settings?.approvals === "ask" ? stopAsking : undefined}
-                onFix={(text) => {
-                  // A model wrote the fix's prompt: in the box, it isn't typed.
-                  boxUntyped.current = [text];
-                  setDraft(text);
-                }}
-                onPanelAction={panelAction}
-                onPanelDismiss={() => dismissPanel(i)}
-                onChipPick={(key) => {
-                  void Promise.resolve()
-                    .then(() => replyPick(key))
-                    .catch(() => {});
-                }}
-                onAnswerHeavySkill={(it, choice) => {
-                  void answerHeavySkill(it, choice);
-                }}
-              />
-            </Fragment>
-          );
-        })}
-        {busy && waiting && (
+        {virtualRows.length > 0 && (
+          <div className="log-virtual-list" style={{ height: `${virtualTotalSize}px` }}>
+            {virtualItems.map((virtualRow) => {
+              const row = virtualRows[virtualRow.index];
+              if (!row) return null;
+              const lastRow = virtualRow.index === virtualRows.length - 1;
+              return (
+                <div
+                  key={row.key}
+                  ref={virtualizer.measureElement}
+                  data-index={virtualRow.index}
+                  data-est-size={virtualRow.size}
+                  data-after-thought={row.afterThought ? "true" : undefined}
+                  data-last={lastRow ? "true" : undefined}
+                  className="log-virtual-row"
+                  style={{ transform: `translateY(${virtualRow.start}px)` }}
+                >
+                  {row.type === "tools" ? (
+                    <MemoToolsGroupRow
+                      rowKey={row.key}
+                      start={row.start}
+                      end={row.end}
+                      tools={row.tools}
+                      fold={toolsFoldOf(toolFolds[row.key])}
+                      onFoldTools={stableFoldTools}
+                    />
+                  ) : row.type === "savedTools" ? (
+                    <MemoSavedToolsRow
+                      rowKey={row.key}
+                      index={row.index}
+                      text={row.text}
+                      fold={toolsFoldOf(toolFolds[row.key])}
+                      onFoldTools={stableFoldTools}
+                    />
+                  ) : (
+                    <MemoLogItemRow
+                      index={row.index}
+                      item={row.item}
+                      msgId={rowMsgIds[row.index]}
+                      highlighted={Boolean(
+                        rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
+                      )}
+                      busy={busy}
+                      thoughtsFolded={thoughtsFolded}
+                      canAct={!remote}
+                      nyxUrl={nyx?.url}
+                      handlers={rowHandlers}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {busy && waiting && showsThinking(density, busy) && (
+          <p className="activity-thinking" role="status">
+            {THINKING_LABEL}
+          </p>
+        )}
+        {busy && waiting && !showsThinking(density, busy) && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
           </div>
@@ -3476,11 +3894,6 @@ export function Chat({
           {ack}
         </p>
       )}
-      {embedded && queue.length > 0 && (
-        <p className="note" role="status">
-          {waitingLine(queue.length)}
-        </p>
-      )}
       <SideCards sides={sides} onStop={stopSide} onTell={(side) => void tellSide(side)} onDismiss={dismissSide} />
       <Episode
         key={conversationId}
@@ -3489,7 +3902,7 @@ export function Chat({
         onResume={(text) => {
           // A reply still running or ending here takes the resume when it
           // ends (a send now would be dropped); otherwise it goes at once.
-          if (busyRef.current) changeQueue([text, ...queueRef.current]);
+          if (busyRef.current) afterReply.current = [text, ...afterReply.current];
           else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
@@ -3691,8 +4104,7 @@ export function Chat({
             <NeedsYouCard
               notices={needsYou}
               onJump={(index) => {
-                const target = logRef.current ? findRow(logRef.current, index) : null;
-                target?.scrollIntoView?.({ block: "center" });
+                virtualRevealRef.current.jumpToItem(index);
               }}
             />
           )}

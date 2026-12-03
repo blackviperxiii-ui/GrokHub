@@ -1,7 +1,7 @@
-//! Which games Loadout may mod, in which modes, and from which sources.
+//! Which games Nyx Agent may mod, in which modes, and from which sources.
 //!
 //! The allowlist is the only door: a game that isn't listed is Blocked
-//! ("Loadout hasn't checked this game's mod rules yet"), and a listed game is
+//! ("Nyx Agent hasn't checked this game's mod rules yet"), and a listed game is
 //! Allowed only in the modes its entry names. A game with a kernel anti-cheat
 //! is never Allowed in any mode, and no game is Allowed in competitive play;
 //! the table's own tests hold every entry to that.
@@ -57,7 +57,7 @@ impl Source {
         }
     }
 
-    /// The only hosts Loadout talks to for this source: its API, and the CDN
+    /// The only hosts Nyx Agent talks to for this source: its API, and the CDN
     /// it serves files from. A redirect anywhere else is refused.
     pub fn hosts(self) -> &'static [&'static str] {
         match self {
@@ -119,7 +119,7 @@ impl Mode {
     }
 }
 
-/// Whether Loadout may mod a game in one mode.
+/// Whether Nyx Agent may mod a game in one mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Allowed,
@@ -137,7 +137,7 @@ pub struct Entry {
     pub protection: Protection,
     /// Sanctioned sources, the game's preferred one first. Empty when Blocked.
     pub sources: &'static [Source],
-    /// The modes Loadout may mod. Empty means the game is Blocked.
+    /// The modes Nyx Agent may mod. Empty means the game is Blocked.
     pub allowed: &'static [Mode],
     /// One line: why every mode not in `allowed` is Blocked.
     pub blocked: &'static str,
@@ -149,7 +149,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// True when Loadout may mod this game in at least one mode.
+    /// True when Nyx Agent may mod this game in at least one mode.
     pub fn moddable(&self) -> bool {
         !self.allowed.is_empty() && !self.sources.is_empty()
     }
@@ -201,13 +201,13 @@ impl Check {
 }
 
 /// The line for a game the allowlist doesn't list.
-pub const UNKNOWN_REASON: &str = "Loadout hasn't checked this game's mod rules yet.";
+pub const UNKNOWN_REASON: &str = "Nyx Agent hasn't checked this game's mod rules yet.";
 
 const SP: &[Mode] = &[Mode::Singleplayer];
 const SP_OWN: &[Mode] = &[Mode::Singleplayer, Mode::OwnServers];
 const NO_ONLINE: &str =
-    "Online and competitive play stay unmodded: Loadout only mods singleplayer and your own games.";
-const NO_PUBLIC: &str = "Public servers set their own mod rules, and competitive play stays unmodded: Loadout only mods singleplayer and your own servers.";
+    "Online and competitive play stay unmodded: Nyx Agent only mods singleplayer and your own games.";
+const NO_PUBLIC: &str = "Public servers set their own mod rules, and competitive play stays unmodded: Nyx Agent only mods singleplayer and your own servers.";
 const NO_AC: &str = "No anti-cheat; mods run only in your own games.";
 const CHECKED: &str = "2026-11-01";
 
@@ -263,7 +263,7 @@ const fn never(
 
 use Source::{CurseForge, Modrinth, Nexus, Thunderstore, Workshop};
 
-/// Every game Loadout has checked, moddable games first.
+/// Every game Nyx Agent has checked, moddable games first.
 pub const ALLOWLIST: &[Entry] = &[
     allowed("skyrimse", "The Elder Scrolls V: Skyrim Special Edition", Some(489830), &[Nexus], SP,
         "https://www.nexusmods.com/skyrimspecialedition"),
@@ -311,55 +311,55 @@ pub const ALLOWLIST: &[Entry] = &[
     allowed("tmodloader", "tModLoader (Terraria)", Some(1281930), &[Workshop], SP_OWN,
         "https://steamcommunity.com/app/1281930/workshop/"),
     never("league", "League of Legends", None, Protection::Kernel("Riot Vanguard"),
-        "League of Legends runs Riot Vanguard, a kernel anti-cheat. Loadout never mods it.",
+        "League of Legends runs Riot Vanguard, a kernel anti-cheat. Nyx Agent never mods it.",
         "https://www.leagueoflegends.com/"),
     never("valorant", "VALORANT", None, Protection::Kernel("Riot Vanguard"),
-        "VALORANT runs Riot Vanguard, a kernel anti-cheat. Loadout never mods it.",
+        "VALORANT runs Riot Vanguard, a kernel anti-cheat. Nyx Agent never mods it.",
         "https://playvalorant.com/"),
     never("fortnite", "Fortnite", None, Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod Fortnite: Easy Anti-Cheat. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Fortnite: Easy Anti-Cheat. Mods there can get accounts banned.",
         "https://www.fortnite.com/"),
     never("apex", "Apex Legends", Some(1172470), Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/1172470/"),
     never("eldenring", "ELDEN RING", Some(1245620), Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod ELDEN RING: Easy Anti-Cheat guards its online play. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod ELDEN RING: Easy Anti-Cheat guards its online play. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/1245620/"),
     never("rust", "Rust", Some(252490), Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod Rust: Easy Anti-Cheat. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Rust: Easy Anti-Cheat. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/252490/"),
     never("halomcc", "Halo: The Master Chief Collection", Some(976730), Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod Halo: The Master Chief Collection: Easy Anti-Cheat guards its online play.",
+        "Nyx Agent doesn't mod Halo: The Master Chief Collection: Easy Anti-Cheat guards its online play.",
         "https://store.steampowered.com/app/976730/"),
     never("rocketleague", "Rocket League", Some(252950), Protection::Kernel("Easy Anti-Cheat"),
-        "Loadout doesn't mod Rocket League: Easy Anti-Cheat. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Rocket League: Easy Anti-Cheat. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/252950/"),
     never("pubg", "PUBG: BATTLEGROUNDS", Some(578080), Protection::Kernel("BattlEye"),
-        "Loadout doesn't mod PUBG: BattlEye. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod PUBG: BattlEye. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/578080/"),
     never("destiny2", "Destiny 2", Some(1085660), Protection::Kernel("BattlEye"),
-        "Loadout doesn't mod Destiny 2: BattlEye. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Destiny 2: BattlEye. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/1085660/"),
     never("gta5", "Grand Theft Auto V", Some(271590), Protection::Kernel("BattlEye"),
-        "Loadout doesn't mod Grand Theft Auto V or GTA Online: BattlEye. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Grand Theft Auto V or GTA Online: BattlEye. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/271590/"),
     never("gta5e", "Grand Theft Auto V Enhanced", Some(3240220), Protection::Kernel("BattlEye"),
-        "Loadout doesn't mod Grand Theft Auto V or GTA Online: BattlEye. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Grand Theft Auto V or GTA Online: BattlEye. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/3240220/"),
     never("r6siege", "Tom Clancy's Rainbow Six Siege", Some(359550), Protection::Kernel("BattlEye"),
-        "Loadout doesn't mod Rainbow Six Siege: BattlEye. Mods there can get accounts banned.",
+        "Nyx Agent doesn't mod Rainbow Six Siege: BattlEye. Mods there can get accounts banned.",
         "https://store.steampowered.com/app/359550/"),
     Entry {
         bnet_products: &["auks", "viper", "odin", "lazr", "zeus", "fore"],
         ..never("cod", "Call of Duty", Some(1938090), Protection::Kernel("Ricochet"),
-            "Loadout doesn't mod Call of Duty: Ricochet, a kernel anti-cheat. Mods there can get accounts banned.",
+            "Nyx Agent doesn't mod Call of Duty: Ricochet, a kernel anti-cheat. Mods there can get accounts banned.",
             "https://www.callofduty.com/ricochet")
     },
     never("cs2", "Counter-Strike 2", Some(730), Protection::UserMode("VAC"),
-        "Counter-Strike 2 is competitive and runs VAC (and FACEIT for many players). Loadout only reads Valve's Game State Integration feed and never mods it.",
+        "Counter-Strike 2 is competitive and runs VAC (and FACEIT for many players). Nyx Agent only reads Valve's Game State Integration feed and never mods it.",
         "https://store.steampowered.com/app/730/"),
     never("dota2", "Dota 2", Some(570), Protection::UserMode("VAC"),
-        "Dota 2 is competitive and runs VAC. Loadout only reads Valve's Game State Integration feed and never mods it.",
+        "Dota 2 is competitive and runs VAC. Nyx Agent only reads Valve's Game State Integration feed and never mods it.",
         "https://store.steampowered.com/app/570/"),
 ];
 
@@ -383,7 +383,7 @@ fn check_entry(entry: Option<&'static Entry>) -> Check {
     }
 }
 
-/// The allowlist's word on one game by Loadout id.
+/// The allowlist's word on one game by Nyx Agent id.
 pub fn check(id: &str) -> Check {
     check_entry(by_id(id))
 }
@@ -502,13 +502,13 @@ mod tests {
         assert_eq!(
             check("valorant"),
             Check::Blocked(
-                "VALORANT runs Riot Vanguard, a kernel anti-cheat. Loadout never mods it.".into()
+                "VALORANT runs Riot Vanguard, a kernel anti-cheat. Nyx Agent never mods it.".into()
             )
         );
         assert_eq!(
             check_steam(1172470),
             Check::Blocked(
-                "Loadout doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned."
+                "Nyx Agent doesn't mod Apex Legends: Easy Anti-Cheat. Mods there can get accounts banned."
                     .into()
             )
         );

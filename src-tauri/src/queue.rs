@@ -394,7 +394,7 @@ pub struct ReviewView {
     pub findings: Vec<ReviewFinding>,
     pub blockers: u32,
     pub at_ms: u64,
-    /// False when the session had no approved plan to review against.
+    /// False when the session had no task list or saved plan to review against.
     pub plan_given: bool,
     /// True when the helper was shown only part of the change.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1692,7 +1692,6 @@ mod tests {
                 title: "write".into(),
                 action: "parser.rs".into(),
                 reason: String::new(),
-                asks_every_time: false,
                 hard: false,
             },
         );

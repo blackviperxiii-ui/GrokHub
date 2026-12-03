@@ -177,7 +177,7 @@ export function EvidenceCard({ event }: { event: EvidenceEvent }) {
   );
 }
 
-/** Model badge under an on-device reply (Order 0.104 Spec v2): the display
+/** Model badge under a reply (Order 0.104 Spec v2): the display
  * name only, with an optional under-bar marker and a separate non-routing
  * warning (for example "The picture wasn't read"). */
 export function ModelLine({

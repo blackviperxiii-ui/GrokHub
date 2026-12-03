@@ -1543,7 +1543,7 @@ mod tests {
             DiagnosticsPlace::Diagnostics
         );
         // A files folder inside OneDrive is skipped for the old chain.
-        let synced = root.join("OneDrive").join("Loadout");
+        let synced = root.join("OneDrive").join("Nyx Agent");
         crate::user_files::set_files_root(&config, &synced).unwrap();
         if let Ok(other) = diagnostics_zip_path_in(&config, at) {
             assert!(!other.starts_with(&synced), "{other:?}");

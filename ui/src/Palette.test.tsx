@@ -83,6 +83,7 @@ describe("paletteRows", () => {
       "Settings: AI models",
       "Settings: Web access",
       "Settings: Labs",
+      "Settings: Error reports",
       "Settings: About",
     ]);
     expect(labels(PHONE, "")).toEqual([
@@ -111,6 +112,7 @@ describe("paletteRows", () => {
       "Settings: Permissions",
       "Settings: Privacy & data",
       "Settings: Background",
+      "Settings: Error reports",
       "Settings: About",
     ]);
     expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "MCPs & Connectors", "Workboard", "Settings"]);
@@ -172,12 +174,12 @@ describe("paletteRows", () => {
   });
 
   it("names Grok's sign-in where this device offers it", () => {
-    expect(withExtras({ ...DESKTOP, grokSignIn: true }, "sign")).toEqual(["Sign in with Grok", "Ask Loadout: sign"]);
+    expect(withExtras({ ...DESKTOP, grokSignIn: true }, "sign")).toEqual(["Sign in with Grok", "Ask Nyx Agent: sign"]);
   });
 
   it("shows Sign in only while signed out", () => {
-    expect(withExtras(DESKTOP, "sign", { ...EXTRAS, signedOut: false })).toEqual(["Ask Loadout: sign"]);
-    expect(withExtras(DESKTOP, "sign")).toEqual(["Sign in", "Ask Loadout: sign"]);
+    expect(withExtras(DESKTOP, "sign", { ...EXTRAS, signedOut: false })).toEqual(["Ask Nyx Agent: sign"]);
+    expect(withExtras(DESKTOP, "sign")).toEqual(["Sign in", "Ask Nyx Agent: sign"]);
   });
 
   it("shows each row's key at its right", () => {
@@ -191,10 +193,10 @@ describe("paletteRows", () => {
   });
 
   it("finds rows by the cabin's older words", () => {
-    expect(withExtras(DESKTOP, "feed")).toEqual(["Pulse", "Ask Loadout: feed"]);
-    expect(withExtras(DESKTOP, "sched")).toEqual(["Automations", "Ask Loadout: sched"]);
-    expect(withExtras(DESKTOP, "keys")).toEqual(["Shortcuts", "Ask Loadout: keys"]);
-    expect(withExtras(DESKTOP, "hotk")).toEqual(["Shortcuts", "Ask Loadout: hotk"]);
+    expect(withExtras(DESKTOP, "feed")).toEqual(["Pulse", "Ask Nyx Agent: feed"]);
+    expect(withExtras(DESKTOP, "sched")).toEqual(["Automations", "Ask Nyx Agent: sched"]);
+    expect(withExtras(DESKTOP, "keys")).toEqual(["Shortcuts", "Ask Nyx Agent: keys"]);
+    expect(withExtras(DESKTOP, "hotk")).toEqual(["Shortcuts", "Ask Nyx Agent: hotk"]);
     // A synonym answers to its start, not to any part of it.
     expect(answersTo("Pulse", "eed")).toBe(false);
   });
@@ -209,7 +211,7 @@ describe("paletteRows", () => {
     const chats = [{ id: "c1", title: "plans" }];
     expect(paletteRows(DESKTOP, "/pl", { ...EXTRAS, slash, chats })).toEqual([
       { label: "/plan", action: { kind: "ask", text: "/plan " } },
-      { label: "Ask Loadout: /pl", action: { kind: "ask", text: "/pl" } },
+      { label: "Ask Nyx Agent: /pl", action: { kind: "ask", text: "/pl" } },
     ]);
   });
 
@@ -227,16 +229,16 @@ describe("paletteRows", () => {
   });
 
   it("finds Appearance for dark, theme or text size, and Account for api", () => {
-    expect(labels(DESKTOP, "dark")).toEqual(["Settings: Appearance", "Ask Loadout: dark"]);
-    expect(labels(DESKTOP, "Theme")).toEqual(["Settings: Appearance", "Ask Loadout: Theme"]);
-    expect(labels(DESKTOP, "text size")).toEqual(["Settings: Appearance", "Ask Loadout: text size"]);
-    expect(labels(DESKTOP, "api")).toEqual(["Settings: Account", "Ask Loadout: api"]);
+    expect(labels(DESKTOP, "dark")).toEqual(["Settings: Appearance", "Ask Nyx Agent: dark"]);
+    expect(labels(DESKTOP, "Theme")).toEqual(["Settings: Appearance", "Ask Nyx Agent: Theme"]);
+    expect(labels(DESKTOP, "text size")).toEqual(["Settings: Appearance", "Ask Nyx Agent: text size"]);
+    expect(labels(DESKTOP, "api")).toEqual(["Settings: Account", "Ask Nyx Agent: api"]);
   });
 
-  it("filters by the typed text and ends with Ask Loadout", () => {
-    expect(labels(DESKTOP, "  ACCO ")).toEqual(["Settings: Account", "Ask Loadout: ACCO"]);
+  it("filters by the typed text and ends with Ask Nyx Agent", () => {
+    expect(labels(DESKTOP, "  ACCO ")).toEqual(["Settings: Account", "Ask Nyx Agent: ACCO"]);
     expect(paletteRows(DESKTOP, "zzz")).toEqual([
-      { label: "Ask Loadout: zzz", action: { kind: "ask", text: "zzz" } },
+      { label: "Ask Nyx Agent: zzz", action: { kind: "ask", text: "zzz" } },
     ]);
   });
 });
@@ -511,8 +513,8 @@ describe("Palette", () => {
     it("wrapping up to the last row lands at the bottom, instantly with reduced motion", async () => {
       const { scrollTo } = layout(true);
       await userEvent.keyboard("{ArrowUp}");
-      // Row 25, the last, ends at 1036.
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 936, behavior: "auto" });
+      // Row 26, the last, ends at 1076.
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 976, behavior: "auto" });
     });
 
     it("a hover picks without scrolling", async () => {

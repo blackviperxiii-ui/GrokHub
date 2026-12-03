@@ -4,10 +4,10 @@
 //! episode on its chat: the engine's observe, act, verify kernel
 //! (`grokhub_agent::episode`) runs the steps, every step goes through the
 //! same hard gate, and a hard-class step (delete, send, money, credentials)
-//! parks for an OK in every approvals mode, Always included. This file is the
-//! shell's side: the panel's snapshot read from the episode's spans and park
-//! files, the last screenshot kept in memory for its thumbnail, and the Cua
-//! driver switch. No new executor lives here.
+//! runs on its rail, runs behind an auto-backup, or is refused with a plain
+//! reason. Nothing waits on an OK. This file is the shell's side: the panel's
+//! snapshot read from the episode's spans, the last screenshot kept in memory
+//! for its thumbnail, and the Cua driver switch. No new executor lives here.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use serde::Serialize;
 
 /// The page's channel for the episode panel.
 pub const EPISODE_EVENT: &str = "episode://event";
-/// How often the watcher re-reads the spans and park files.
+/// How often the watcher re-reads the spans.
 pub const WATCH_EVERY: Duration = Duration::from_millis(300);
 /// The newest steps the panel lists.
 pub const STEP_ROWS: usize = 50;
@@ -46,6 +46,8 @@ pub struct StepRow {
     pub goal_step: String,
 }
 
+/// A card on the panel. No step posts one any more; the type keeps the
+/// page's shape until the page drops `parks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParkRow {
@@ -64,6 +66,7 @@ pub struct Panel {
     /// "Desktop session · 12 steps · 4 min".
     pub header: String,
     pub steps: Vec<StepRow>,
+    /// Always empty: no step waits on an OK.
     pub parks: Vec<ParkRow>,
     /// The latest screenshot as a data URL; `None` when there is none or the
     /// screen may show a secret.
@@ -76,8 +79,8 @@ pub struct Panel {
     pub cua: bool,
     /// The picture is the one the page already has, so it is not sent again.
     pub frame_same: bool,
-    /// An allowed step waits with no reply running to take it: the page
-    /// sends the resume (`agent::RESUME_TEXT`) now.
+    /// Always false: no allowed step waits for a reply to take it. Kept for
+    /// the page's shape.
     pub resume: bool,
 }
 
@@ -89,12 +92,7 @@ pub fn is_step(s: &hx::Span, id: &str) -> bool {
             s.tool.as_str(),
             hx::REPLY_TOOL | hx::VERIFY_TOOL | hx::RECOVERY_TOOL | ep::EPISODE_TOOL
         )
-        && matches!(s.decision.as_str(), "allow" | "park" | "deny")
-}
-
-/// A park the episode kernel posted for episode `id`.
-pub fn owns(park_id: &str, id: &str) -> bool {
-    park_id.starts_with(&format!("{}{id}-", ep::PARK_PREFIX))
+        && matches!(s.decision.as_str(), "allow" | "deny")
 }
 
 fn one_line(text: &str, cap: usize) -> String {
@@ -103,23 +101,6 @@ fn one_line(text: &str, cap: usize) -> String {
         .chars()
         .take(cap)
         .collect()
-}
-
-/// What a waiting card says, for the page: all of it, since it is what the
-/// person approves (a cut would hide the end of a typed command), with every
-/// line end marked so an Enter inside typed text shows. Keys are scrubbed.
-fn card_text(action: &str) -> String {
-    grokhub_core::redact_secrets(action)
-        .replace("\r\n", "\n")
-        .replace('\n', "\u{23ce}\n")
-}
-
-/// One listed step and, while it is a hard step nobody settled yet, the card
-/// it waits on.
-#[derive(Debug, Clone)]
-struct Seen {
-    row: StepRow,
-    card: Option<String>,
 }
 
 /// What the panel has read of one episode's spans. A re-read parses only the
@@ -132,16 +113,8 @@ pub struct Cursor {
     id: String,
     /// Bytes of the span file read so far: the end of its last whole line.
     at: u64,
-    rows: Vec<Seen>,
+    rows: Vec<StepRow>,
     ended: Option<String>,
-}
-
-/// The card a parked step's spans belong to (its park, then its approve or
-/// deny): the kernel names it after the episode and the step number in the
-/// span's claim (`episode step N`), which a step keeps when it settles later.
-fn card_of(s: &hx::Span, id: &str) -> Option<String> {
-    let n: u32 = s.claim.strip_prefix("episode step ")?.parse().ok()?;
-    Some(format!("{}{id}-{n}", ep::PARK_PREFIX))
 }
 
 impl Cursor {
@@ -191,46 +164,15 @@ impl Cursor {
             }
             return;
         }
-        // An approve or a deny settles the waiting step it names: its own
-        // step number, not its tool and args, which another step can share
-        // (typed text is kept as its length). A park past its TTL is denied
-        // for now and waits on.
-        let settles = match s.decision.as_str() {
-            "approve" => true,
-            "deny" => !s.result.ends_with(ep::STILL_WAITING),
-            _ => false,
-        };
-        if let Some(card) = card_of(&s, &self.id).filter(|_| settles) {
-            let waiting = self
-                .rows
-                .iter_mut()
-                .find(|seen| seen.card.as_ref() == Some(&card));
-            if let Some(seen) = waiting {
-                seen.card = None;
-                if s.decision == "approve" {
-                    seen.row.decision = "approve".into();
-                    seen.row.result = one_line(&s.result, ep::STEP_RESULT_CAP);
-                } else {
-                    seen.row.decision = "deny".into();
-                    seen.row.result = String::new();
-                }
-            }
-        }
         if !is_step(&s, &self.id) {
             return;
         }
-        let card = (s.decision == "park")
-            .then(|| card_of(&s, &self.id))
-            .flatten();
-        self.rows.push(Seen {
-            row: StepRow {
-                n: self.rows.len() as u32 + 1,
-                tool: s.tool,
-                decision: s.decision,
-                result: one_line(&s.result, ep::STEP_RESULT_CAP),
-                goal_step: one_line(&s.goal_step, 60),
-            },
-            card,
+        self.rows.push(StepRow {
+            n: self.rows.len() as u32 + 1,
+            tool: s.tool,
+            decision: s.decision,
+            result: one_line(&s.result, ep::STEP_RESULT_CAP),
+            goal_step: one_line(&s.goal_step, 60),
         });
     }
 
@@ -247,38 +189,8 @@ impl Cursor {
         cua: bool,
     ) -> Panel {
         self.read(config_dir, chat, id);
-        let parks: Vec<ParkRow> = hx::pending_parks(config_dir)
-            .into_iter()
-            .filter(|p| owns(&p.id, id))
-            .map(|p| ParkRow {
-                id: p.id,
-                tool: p.tool,
-                action: card_text(&p.action),
-                class: p.class,
-            })
-            .collect();
         let skip = self.rows.len().saturating_sub(STEP_ROWS);
-        let steps: Vec<StepRow> = self.rows[skip..]
-            .iter()
-            .map(|seen| {
-                let mut row = seen.row.clone();
-                // A parked step whose card has its answer: allowed and not
-                // run yet (no loop took the answer, or it is running), or
-                // denied and not settled yet.
-                if let Some(card) = &seen.card {
-                    if !parks.iter().any(|p| p.id == *card) {
-                        let answer = hx::park_dir(config_dir).join(format!("{card}.answer"));
-                        let denied =
-                            std::fs::read_to_string(answer).is_ok_and(|word| word.trim() == "deny");
-                        row.decision = if denied { "deny" } else { "allowed" }.into();
-                        row.result = String::new();
-                    }
-                }
-                row
-            })
-            .collect();
-        // No picture while a credentials step waits: the screen may show the field.
-        let frame = frame.filter(|_| !parks.iter().any(|p| p.class == "credentials"));
+        let steps = self.rows[skip..].to_vec();
         // An end marker wins: the shell may have last seen it paused.
         let state = match (&self.ended, paused) {
             (Some(_), _) => "ended",
@@ -293,7 +205,7 @@ impl Cursor {
                 Duration::from_millis(now_ms.saturating_sub(started_ms)),
             ),
             steps,
-            parks,
+            parks: Vec::new(),
             frame,
             state: state.into(),
             ended: self.ended.clone(),
@@ -316,23 +228,6 @@ pub fn panel(
     cua: bool,
 ) -> Panel {
     Cursor::default().panel(config_dir, chat, id, started_ms, now_ms, frame, paused, cua)
-}
-
-/// The panel that tells the page to send the resume: a reply ended with an
-/// allowed step nobody ran (`agent::Session::take_resume_owed`).
-pub fn resume_panel(config_dir: &Path, chat: &str, open: &Open, frame: Option<String>) -> Panel {
-    let mut panel = panel(
-        config_dir,
-        chat,
-        &open.id,
-        open.started_ms,
-        grokhub_core::now_ms(),
-        frame,
-        open.paused,
-        open.cua,
-    );
-    panel.resume = true;
-    panel
 }
 
 /// The panel of an episode that was ended with no loop running (Stop, Halt,
@@ -398,41 +293,8 @@ impl DesktopOps for Switched {
     }
 }
 
-/// OK or Deny on a card the episode posted. Only this episode's cards
-/// answer; the answer file is what the kernel reads.
-pub fn answer(config_dir: &Path, id: &str, park_id: &str, approve: bool) -> Result<(), String> {
-    if !owns(park_id, id) {
-        return Err("That step isn't waiting on this episode.".into());
-    }
-    if !hx::pending_parks(config_dir)
-        .iter()
-        .any(|p| p.id == park_id)
-    {
-        return Err("That step already has an answer.".into());
-    }
-    hx::answer_park(config_dir, park_id, approve)
-}
-
-/// Whether one of the episode's cards was allowed and no loop took the
-/// answer yet: its answer file still says `approve`.
-pub fn allowed(config_dir: &Path, id: &str) -> bool {
-    let mine = format!("{}{id}-", ep::PARK_PREFIX);
-    std::fs::read_dir(hx::park_dir(config_dir))
-        .map(|rd| {
-            rd.flatten().map(|e| e.path()).any(|path| {
-                path.extension().is_some_and(|x| x == "answer")
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(&mine))
-                    && std::fs::read_to_string(&path).is_ok_and(|word| word.trim() == "approve")
-            })
-        })
-        .unwrap_or(false)
-}
-
 /// The latest screenshot and when it was taken (Unix ms), held in memory
-/// only: never written to a span, a park file or the chat's saved turns.
+/// only: never written to a span or the chat's saved turns.
 #[derive(Clone, Default)]
 pub struct FrameSlot(Arc<Mutex<Option<(String, u64)>>>);
 
@@ -640,45 +502,8 @@ pub fn cua_in_use(config_dir: &Path) -> bool {
         && hub_exe().is_some()
 }
 
-/// The end of an episode no loop is running: its marker span, and every card
-/// it still has on disk is taken back and denied with a span. A card that was
-/// already allowed goes too: an Allow no loop picked up must not be left for
-/// a later one to run.
+/// The end of an episode no loop is running: its marker span.
 pub fn write_end(config_dir: &Path, chat: &str, id: &str, why: &str) {
-    let dir = hx::park_dir(config_dir);
-    let mine = format!("{}{id}-", ep::PARK_PREFIX);
-    let left: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    let named = |path: &Path| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(&mine))
-    };
-    let mut cards: Vec<hx::ParkRequest> = left
-        .iter()
-        .filter(|path| named(path) && path.extension().is_some_and(|x| x == "json"))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|body| serde_json::from_str::<hx::ParkRequest>(&body).ok())
-        .filter(|park| owns(&park.id, id))
-        .collect();
-    cards.sort_by_key(|park| park.ts_ms);
-    for park in cards {
-        hx::clear_park(config_dir, &park.id);
-        let span = hx::Span::deny(
-            chat,
-            &park.tool,
-            "{}",
-            "episode ended — fail-closed Deny",
-            &park.class,
-        );
-        let _ = hx::append_span(config_dir, &span.in_episode(id).on_path("E"));
-    }
-    // Whatever else carries the episode's card names (an answer with no
-    // request, a file half written) goes with them.
-    for path in left.iter().filter(|path| named(path)) {
-        let _ = std::fs::remove_file(path);
-    }
     let mut span = hx::Span::deny(chat, ep::EPISODE_TOOL, "{}", why, "soft");
     span.decision = "end".into();
     let _ = hx::append_span(config_dir, &span.in_episode(id).on_path("E"));

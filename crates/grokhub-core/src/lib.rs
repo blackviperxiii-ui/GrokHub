@@ -403,15 +403,16 @@ pub use chat_job::{
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
-    chat_find_step, cluster_gap, effective_thought_fold, is_skill_saved_mark, is_workload_user,
-    merge_thinking, merge_thinking_capped, message_origin, quote_for_reply, refresh_last_stretch,
-    scrolled_off_tail, scrub_thought, session_thoughts_start_collapsed, stretch_saved_skill,
-    strip_thinking, thought_body_key, thought_control_act, thought_fold_controls,
-    thought_fold_draws, thought_fold_transition, thought_shows_acts, thought_shows_label,
-    visible_chat, visible_chat_refs, visible_turn_count, visible_turn_count_from, BubbleDelete,
-    ChatKind, ChatView, MessageOrigin, ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct,
-    CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES, CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE,
-    THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
+    chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
+    is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
+    prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
+    session_thoughts_start_collapsed, stretch_saved_skill, strip_known_prompt_echo,
+    strip_prompt_echo, strip_thinking, thought_body_key, thought_control_act,
+    thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
+    thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
+    visible_turn_count_from, BubbleDelete, ChatKind, ChatView, MessageOrigin, PromptEcho,
+    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES,
+    CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
 };
 pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
@@ -424,7 +425,7 @@ pub use chip_store::{
     CHIP_LOG_MAX, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
-    chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
+    chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
     ChipTrailerFilter, CHIP_TRAILER_RULE,
 };
 pub use chips::{
@@ -825,9 +826,8 @@ pub use update_feed::{
     PAUSE_OFFER_MS, RECOVERED_SOURCE_PREFIX, SCREEN_RECORDING_SOURCE_PREFIX, TAKEAWAY_MAX,
 };
 pub use usage::{
-    add_tokens, budget_holds_scheduled, budget_level, budget_line, bump_usage, compact_tokens,
-    roll_usage_day, take_budget_note, token_budget_label, token_delta, tokens_today, usage_line,
-    BudgetLevel, UsageDay, BUDGET_NEAR_PCT, TOKEN_BUDGETS,
+    add_tokens, bump_usage, compact_tokens, roll_usage_day, token_delta, tokens_today, usage_line,
+    UsageDay,
 };
 pub use verify::{
     can_mark_done, has_goal_complete, has_verify_ok, interpret_verify, verify_ok_after_user_turn,

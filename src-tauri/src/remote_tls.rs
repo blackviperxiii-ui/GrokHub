@@ -72,7 +72,8 @@ impl Cert {
         let cert = Cert::make(hosts)?;
         let save = |e: std::io::Error| format!("Couldn't save the web access certificate: {e}");
         std::fs::create_dir_all(&dir).map_err(save)?;
-        write_private(&dir.join("key.pem"), &cert.key_pem).map_err(save)?;
+        grokhub_core::state::write_private_synced(&dir.join("key.pem"), cert.key_pem.as_bytes())
+            .map_err(|e| format!("Couldn't save the web access certificate: {e}"))?;
         std::fs::write(dir.join("cert.pem"), &cert.cert_pem).map_err(save)?;
         std::fs::write(dir.join("hosts"), &wanted).map_err(save)?;
         Ok(cert)
@@ -109,17 +110,6 @@ impl Cert {
             .map_err(|e| format!("Bad web access certificate: {e}"))?;
         Ok(Arc::new(config))
     }
-}
-
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
 }
 
 /// The TLS front, serving until dropped.

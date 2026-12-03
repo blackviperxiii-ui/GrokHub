@@ -1107,7 +1107,7 @@ describe("Pulse", () => {
           why: "Frames past your refresh rate are heat you never see.",
           steps: ["Set a frame limit at your monitor's refresh rate."],
         },
-        { kind: "ask", title: "Ask Loadout about it", why: "Open a chat with this session's numbers.", steps: [] },
+        { kind: "ask", title: "Ask Nyx Agent about it", why: "Open a chat with this session's numbers.", steps: [] },
       ],
       compare: [
         { session: "This one", time: "40 min", gpuPeak: "88°C", cpuPeak: "70°C", gpuBusy: "90%" },

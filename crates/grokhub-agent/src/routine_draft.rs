@@ -3,8 +3,7 @@
 //! call that went through is one step, with the arguments it ran with. The
 //! chat model names the inputs (which literal values become
 //! `{{inputs.…}}`), the name and the one-line about. The draft is saved
-//! only after the person says yes on the approval card, and it goes through
-//! the change ledger, so `grokhub-hub routine undo` takes it back.
+//! through the change ledger, so `grokhub-hub routine undo` takes it back.
 //!
 //! Saving never allows a change step: that is [`crate::routine_consent`].
 

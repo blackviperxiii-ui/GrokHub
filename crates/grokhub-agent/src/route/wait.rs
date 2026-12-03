@@ -139,6 +139,8 @@ pub fn model_back(
     heal::stand_in(reg, model, &ids).or_else(|| ids.first().map(|id| id.to_string()))
 }
 
+static RECHECK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One check: if a model is back already, name it; otherwise ping the resting
 /// models the wait is on (`ping` sends one small call) until one answers.
 /// A model that answers leaves its rest and routes again.
@@ -153,24 +155,38 @@ pub fn recheck(
     if let Some(back) = model_back(&reg, &profiles, model, now_ms) {
         return Some(back);
     }
-    let mut changed = false;
-    for id in waiting_models(&reg, model) {
-        let Some(rec) = reg.get(&id).filter(|r| r.state == ModelState::Quarantined) else {
-            continue;
-        };
-        let meta = rec.meta.clone();
-        reg.mark_half_open(&id);
+    let candidates: Vec<(String, ModelMeta)> = waiting_models(&reg, model)
+        .into_iter()
+        .filter_map(|id| {
+            reg.get(&id)
+                .filter(|r| r.state == ModelState::Quarantined)
+                .map(|r| (id, r.meta.clone()))
+        })
+        .collect();
+    let mut ping_results = Vec::new();
+    for (id, meta) in candidates {
         let ok = ping(&meta);
-        if let Some(ev) = reg.half_open_result(&id, ok, now_ms) {
-            let _ = append_span(config_dir, &super::refresh::event_span(&ev));
-        }
-        changed = true;
+        ping_results.push((id, ok));
         if ok {
             break;
         }
     }
-    if changed {
-        let _ = save_registry(config_dir, &reg);
+    if !ping_results.is_empty() {
+        let _lock = RECHECK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh = load_registry(config_dir);
+        for (id, ok) in ping_results {
+            if fresh
+                .get(&id)
+                .is_some_and(|r| r.state == ModelState::Quarantined)
+            {
+                fresh.mark_half_open(&id);
+                if let Some(ev) = fresh.half_open_result(&id, ok, now_ms) {
+                    let _ = append_span(config_dir, &super::refresh::event_span(&ev));
+                }
+            }
+        }
+        let _ = save_registry(config_dir, &fresh);
+        reg = fresh;
     }
     model_back(&reg, &profiles, model, now_ms)
 }
@@ -347,6 +363,29 @@ mod tests {
             Some("grok-4.6")
         );
         assert_eq!(pings, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recheck_preserves_concurrent_registry_updates_made_during_ping() {
+        let dir = crate::harness::test_dir("wait-concurrent");
+        let (mut reg, _) = fleet();
+        down(&mut reg, &IDS);
+        save_registry(&dir, &reg).unwrap();
+        let dir_clone = dir.clone();
+        let back = recheck(&dir, "grok-4.7", NOW + 10, &mut |_| {
+            let mut other = load_registry(&dir_clone);
+            let mut added = other.get("grok-4.7").unwrap().clone();
+            added.meta.id = "concurrent-model".into();
+            added.state = ModelState::Live;
+            other.models.insert("concurrent-model".into(), added);
+            save_registry(&dir_clone, &other).unwrap();
+            true
+        });
+        assert_eq!(back.as_deref(), Some("grok-4.7"));
+        let saved = load_registry(&dir);
+        assert!(saved.models.contains_key("concurrent-model"));
+        assert_eq!(saved.get("grok-4.7").unwrap().state, ModelState::Live);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

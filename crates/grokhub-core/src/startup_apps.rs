@@ -1,4 +1,4 @@
-//! The apps that start with the PC, for Home's PC Loadout tile. Read only:
+//! The apps that start with the PC, for Home's PC Rig tile. Read only:
 //! the Linux autostart folder, and on Windows the `Run` keys and Startup
 //! folders as `reg query` and the folder listing show them, minus the ones
 //! turned off in Task Manager (`StartupApproved`). Nothing here changes them.

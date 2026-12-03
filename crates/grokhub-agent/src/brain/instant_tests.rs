@@ -360,7 +360,7 @@ mod engine {
             steer: SteerQueue::new(),
             halt: Box::new(NoHalt),
             gate: Gate {
-                mode: PermMode::Ask,
+                mode: PermMode::Auto,
                 readonly_session: false,
                 attended: true,
                 desktop: false,

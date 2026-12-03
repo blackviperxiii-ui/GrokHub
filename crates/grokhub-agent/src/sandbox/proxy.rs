@@ -1,7 +1,7 @@
 //! The egress proxy for sandboxed shell commands. It listens on loopback and
 //! runs [`guard_egress`] on every host a command asks for, so offline mode and
 //! the egress log cover `curl`, `git`, `cargo` and the rest the same way they
-//! cover Loadout's own calls. A refused host gets a 403 with the reason.
+//! cover Nyx Agent's own calls. A refused host gets a 403 with the reason.
 //!
 //! It handles `CONNECT host:port` (HTTPS and anything tunneled) and plain
 //! `http://` requests. When the app itself runs behind a proxy, it goes
@@ -209,7 +209,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
     };
     let _ = client.set_read_timeout(None);
     let Some(req) = parse_head(&head) else {
-        refuse(&mut client, 400, "Loadout egress proxy: bad request");
+        refuse(&mut client, 400, "Nyx Agent egress proxy: bad request");
         return;
     };
     let pass = match guard(&req.host, &req.guard_url()) {
@@ -218,7 +218,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
             refuse(
                 &mut client,
                 403,
-                &format!("Loadout egress guard refused {}: {reason}", req.host),
+                &format!("Nyx Agent egress guard refused {}: {reason}", req.host),
             );
             return;
         }
@@ -235,7 +235,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
         refuse(
             &mut client,
             502,
-            &format!("Loadout egress proxy: could not reach {}", req.host),
+            &format!("Nyx Agent egress proxy: could not reach {}", req.host),
         );
         return;
     };
@@ -257,7 +257,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
         refuse(
             &mut client,
             502,
-            &format!("Loadout egress proxy: {} not reached: {why}", req.host),
+            &format!("Nyx Agent egress proxy: {} not reached: {why}", req.host),
         );
         return;
     }
@@ -369,6 +369,9 @@ fn parse_head(head: &str) -> Option<Request> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
+    if headers.iter().any(|h| h.contains(['\r', '\n'])) {
+        return None;
+    }
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&target, None)?;
         return Some(Request {
@@ -382,7 +385,14 @@ fn parse_head(head: &str) -> Option<Request> {
             headers,
         });
     }
-    let rest = target.strip_prefix("http://")?;
+    let rest = if target
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        &target[7..]
+    } else {
+        return None;
+    };
     let (authority, path) = match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
@@ -392,7 +402,7 @@ fn parse_head(head: &str) -> Option<Request> {
     } else {
         path
     };
-    if authority.contains('@') || authority.contains('\\') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
     let (host, port) = split_host_port(authority, Some(80))?;
@@ -625,11 +635,16 @@ mod tests {
         assert_eq!((r.host.as_str(), r.port), ("::1", 8443));
         assert_eq!(r.guard_url(), "https://[::1]:8443");
 
+        let r = parse_head("GET HTTP://Example.com/ok HTTP/1.1\r\nHost: example.com\r\n").unwrap();
+        assert_eq!(r.host.as_str(), "example.com");
+
         for bad in [
             "GET /local HTTP/1.1\r\n",
             "GET https://example.com/ HTTP/1.1\r\n",
+            "GET http:///empty HTTP/1.1\r\n",
             "GET http://user@evil.com/ HTTP/1.1\r\n",
             "GET http://evil.com\\@127.0.0.1/ HTTP/1.1\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\nX-Injected: 1\r\n",
             "CONNECT example.com HTTP/1.1\r\n",
             "CONNECT example.com:0 HTTP/1.1\r\n",
             "CONNECT ex ample.com:443 HTTP/1.1\r\n",

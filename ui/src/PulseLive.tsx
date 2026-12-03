@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   pulseLiveAllow,
   pulseLiveClose,
@@ -9,6 +9,7 @@ import {
   type LiveView,
 } from "./api";
 import { useModalFocus } from "./ui";
+import "./Workboard.css";
 
 export const START_FIX = "Start fix";
 export const STOP_FIX = "Stop fix";
@@ -62,14 +63,19 @@ export function LiveWindow({
     onClose();
   }, [onClose]);
 
+  const dismissOnEscape = useEffectEvent(() => {
+    void dismiss();
+  });
   useEffect(() => {
     close.current?.focus();
+  }, []);
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") void dismiss();
+      if (e.key === "Escape") dismissOnEscape();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dismiss]);
+  }, []);
 
   async function run(act: () => Promise<LiveView>) {
     setBusy(true);
@@ -157,17 +163,17 @@ export function LiveWindow({
             </button>
           )}
           {view.primary && view.primary === UNDO_FIX && (
-            <button type="button" disabled={busy} onClick={() => void run(() => pulseLiveUndo())}>
+            <button type="button" className="wb-primary-btn" disabled={busy} onClick={() => void run(() => pulseLiveUndo())}>
               {UNDO_FIX}
             </button>
           )}
           {(view.phase === "ready" || awaiting) && (
-            <button type="button" disabled={busy} onClick={() => void run(() => pulseLiveAllow())}>
+            <button type="button" className="wb-primary-btn" disabled={busy} onClick={() => void run(() => pulseLiveAllow())}>
               {primaryLabel}
             </button>
           )}
           {(view.phase === "done" || view.phase === "stopped") && !view.primary && (
-            <button type="button" onClick={() => void dismiss()}>
+            <button type="button" className="wb-primary-btn" onClick={() => void dismiss()}>
               Done
             </button>
           )}

@@ -38,37 +38,43 @@ pub fn parse_options(help: &str) -> BTreeSet<String> {
     out
 }
 
-type HelpCache = Mutex<BTreeMap<PathBuf, Arc<str>>>;
+type HelpCache = Mutex<BTreeMap<(PathBuf, u64, std::time::SystemTime), Arc<str>>>;
 
 fn help_cache() -> &'static HelpCache {
     static C: std::sync::OnceLock<HelpCache> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-/// `binary --help`, stdout and stderr, read once per binary (empty when it
-/// won't run).
+fn binary_stamp(binary: &Path) -> Option<(PathBuf, u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(binary).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((binary.to_path_buf(), meta.len(), modified))
+}
+
+/// `binary --help`, stdout and stderr, read once per binary version (empty
+/// when it won't run, without poisoning the cache).
 pub fn help_text(binary: &Path) -> Arc<str> {
-    if let Some(t) = help_cache()
-        .lock()
-        .ok()
-        .and_then(|c| c.get(binary).cloned())
-    {
-        return t;
+    let key = binary_stamp(binary);
+    if let Some(ref k) = key {
+        if let Some(t) = help_cache().lock().ok().and_then(|c| c.get(k).cloned()) {
+            return t;
+        }
     }
     let mut cmd = Command::new(binary);
     cmd.arg("--help").stdin(Stdio::null());
     grokhub_core::proc_util::hide_windows_console(&mut cmd);
-    let text: Arc<str> = cmd
-        .output()
-        .map(|o| {
-            let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
-            t.push_str(&String::from_utf8_lossy(&o.stderr));
-            t
-        })
-        .unwrap_or_default()
-        .into();
-    if let Ok(mut c) = help_cache().lock() {
-        c.insert(binary.to_path_buf(), text.clone());
+    let Ok(o) = cmd.output() else {
+        return Arc::from("");
+    };
+    let mut raw = String::from_utf8_lossy(&o.stdout).into_owned();
+    raw.push_str(&String::from_utf8_lossy(&o.stderr));
+    let text: Arc<str> = raw.into();
+    if let Some(k) = key {
+        if o.status.success() && !text.trim().is_empty() {
+            if let Ok(mut c) = help_cache().lock() {
+                c.insert(k, text.clone());
+            }
+        }
     }
     text
 }

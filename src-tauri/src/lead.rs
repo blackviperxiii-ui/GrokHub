@@ -1,7 +1,6 @@
 //! A Code tab session's lead files, kept in the session's own folder
 //! (`<config>/sessions/<id>/`, removed with the session): the mark of a
-//! session the agent window started, its plan as last shown or edited, and
-//! the mark of its first approved plan.
+//! session the agent window started, and a plan an earlier version saved.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +8,6 @@ use crate::agent::SessionMode;
 
 const LEAD: &str = "lead";
 const PLAN: &str = "plan.md";
-const APPROVED: &str = "plan.approved";
 
 /// The id as a file name, or `None` for one that could leave the folder.
 fn safe(conversation_id: &str) -> Option<&str> {
@@ -79,6 +77,9 @@ pub fn closed(config_dir: &Path, conversation_id: &str) {
     }
 }
 
+/// No turn writes a plan now; only tests write one, and a session saved
+/// before keeps its file.
+#[cfg(test)]
 pub fn save_plan(config_dir: &Path, conversation_id: &str, text: &str) -> std::io::Result<()> {
     write(config_dir, conversation_id, PLAN, text)
 }
@@ -88,47 +89,14 @@ pub fn read_plan(config_dir: &Path, conversation_id: &str) -> Option<String> {
     std::fs::read_to_string(folder(config_dir, conversation_id)?.join(PLAN)).ok()
 }
 
-/// Remembers that the session's first plan was approved.
-pub fn approve(config_dir: &Path, conversation_id: &str) -> std::io::Result<()> {
-    write(config_dir, conversation_id, APPROVED, "")
-}
-
-pub fn approved(config_dir: &Path, conversation_id: &str) -> bool {
-    has(config_dir, conversation_id, APPROVED)
-}
-
-/// The mode of a lead session's message. Until its first plan is approved
-/// every message plans, whatever the page asked for (an explicit `/chat` or
-/// `/queue` too); a side answer stays a side answer.
-pub fn first_mode(asked: Option<SessionMode>, lead: bool, approved: bool) -> Option<SessionMode> {
-    if lead && !approved && asked != Some(SessionMode::Btw) {
-        Some(SessionMode::Plan)
+/// The mode of a session's message, first or later. A lead never plans on
+/// its own: it runs what the page asked for, else Chat, and works its task
+/// list at once. Any other session leaves the pick to the turn reader.
+pub fn first_mode(asked: Option<SessionMode>, lead: bool) -> Option<SessionMode> {
+    if lead {
+        Some(asked.unwrap_or(SessionMode::Chat))
     } else {
         asked
-    }
-}
-
-/// Which of a turn's plan events are the lead's own. A helper's plan reaches
-/// the same stream, so the draft counts only while the session itself is in
-/// plan mode, and the edited text only as the first event after its approval.
-#[derive(Default)]
-pub struct PlanWatch {
-    drafted: bool,
-}
-
-impl PlanWatch {
-    /// Reads one event of the turn: `plan` is its text when it is a plan
-    /// event, and `planning` is whether the session is in plan mode now.
-    /// Returns the text to save.
-    pub fn keep<'a>(&mut self, plan: Option<&'a str>, planning: bool) -> Option<&'a str> {
-        if planning {
-            self.drafted |= plan.is_some();
-            return plan;
-        }
-        // Plan mode just went off: the edited text, if any, comes first.
-        let edited = plan.filter(|_| self.drafted);
-        self.drafted = false;
-        edited
     }
 }
 
@@ -180,12 +148,22 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_is_remembered() {
+    fn a_session_folder_keeps_no_approval_mark() {
         let cfg = temp_dir("approved");
-        assert!(!approved(&cfg, "s1"));
-        approve(&cfg, "s1").expect("approve");
-        assert!(approved(&cfg, "s1"));
-        assert!(!approved(&cfg, "s2"));
+        shown(&cfg, "s1");
+        save_plan(&cfg, "s1", "1. Draft").expect("save");
+        let mut names: Vec<String> = std::fs::read_dir(cfg.join("sessions").join("s1"))
+            .expect("folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["lead", "plan.md"]);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -223,40 +201,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
+    /// AC-1: a Code tab (lead) session's first message runs as Chat, not
+    /// read-only, and `cargo test` runs on it with the default settings.
     #[test]
-    fn a_lead_plans_until_its_first_approval() {
-        use SessionMode::{Btw, Chat, Plan};
-        assert_eq!(first_mode(None, true, false), Some(Plan));
-        // An explicit /chat or /queue choice plans too.
-        assert_eq!(first_mode(Some(Chat), true, false), Some(Plan));
-        assert_eq!(first_mode(Some(Btw), true, false), Some(Btw));
-        assert_eq!(first_mode(None, true, true), None);
-        assert_eq!(first_mode(Some(Chat), true, true), Some(Chat));
-        assert_eq!(first_mode(Some(Chat), false, false), Some(Chat));
-        assert_eq!(first_mode(None, false, false), None);
+    fn a_leads_first_message_runs_as_chat() {
+        use SessionMode::{Btw, Chat};
+        assert_eq!(first_mode(None, true), Some(Chat));
+        assert_eq!(first_mode(Some(Chat), true), Some(Chat));
+        assert_eq!(first_mode(Some(Btw), true), Some(Btw));
+        // A page that still asks for `plan` gets Chat.
+        let plan: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
+        assert_eq!(first_mode(Some(plan), true), Some(Chat));
+        assert_eq!(first_mode(Some(Chat), false), Some(Chat));
+        assert_eq!(first_mode(None, false), None);
+
+        // The gate it runs under: the agent crate's
+        // `a_code_tab_first_turn_runs_cargo_test` runs `cargo test` on it.
+        let settings = crate::settings::ShellSettings::default();
+        let mode = first_mode(None, true).expect("a lead's mode");
+        assert_eq!(
+            crate::agent::shell_gate(settings.approvals.mode(), false, mode),
+            grokhub_agent::Gate {
+                mode: grokhub_agent::PermMode::Always,
+                readonly_session: false,
+                attended: true,
+                desktop: false,
+            }
+        );
+    }
+
+    /// No plan event is the lead's to keep: a lead's turn, in Chat or in a
+    /// side answer, is offered no plan tool, and todo_write carries its steps.
+    #[test]
+    fn only_the_leads_own_plan_events_are_kept() {
+        for mode in [SessionMode::Chat, SessionMode::Btw] {
+            let gate = crate::agent::shell_gate(grokhub_agent::PermMode::Always, false, mode);
+            let tools = grokhub_agent::schemas_for(&gate);
+            let names: Vec<&str> = tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+                .collect();
+            assert!(names.contains(&"todo_write"), "{mode:?}: {names:?}");
+            assert!(!names.contains(&"exit_plan_mode"), "{mode:?}: {names:?}");
+            assert!(!names.contains(&"enter_plan_mode"), "{mode:?}: {names:?}");
+        }
     }
 
     #[test]
-    fn only_the_leads_own_plan_events_are_kept() {
-        let mut watch = PlanWatch::default();
-        // The draft, shown while the session plans.
-        assert_eq!(watch.keep(None, true), None);
-        assert_eq!(watch.keep(Some("1. Draft"), true), Some("1. Draft"));
-        assert_eq!(watch.keep(None, true), None);
-        // Approved with edits: the edited text is the next event.
-        assert_eq!(watch.keep(Some("1. Edited"), false), Some("1. Edited"));
-        // A helper's plan later in the turn is not the lead's.
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
-
-        // Approved as shown: the next event is something else, and a
-        // helper's plan after it is dropped.
-        let mut watch = PlanWatch::default();
-        assert_eq!(watch.keep(Some("1. Draft"), true), Some("1. Draft"));
-        assert_eq!(watch.keep(None, false), None);
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
-
-        // A turn that never planned keeps nothing.
-        let mut watch = PlanWatch::default();
-        assert_eq!(watch.keep(Some("helper plan"), false), None);
+    fn no_permission_card_or_plan_approval_is_left_in_the_app() {
+        // The shell and its UI have no card that waits for a person's yes.
+        let modes = include_str!("../../ui/src/Modes.tsx");
+        let chat = include_str!("../../ui/src/Chat.tsx");
+        let api = include_str!("../../ui/src/api.ts");
+        let approvals = include_str!("../../ui/src/approvals.ts");
+        let shell = include_str!("lib.rs");
+        let remote = include_str!("remote.rs");
+        for (file, text, gone) in [
+            ("Modes.tsx", modes, "Approve plan"),
+            ("Modes.tsx", modes, "Keep planning"),
+            ("Chat.tsx", chat, "PermissionCard"),
+            ("Chat.tsx", chat, "Stop asking me"),
+            ("Chat.tsx", chat, "answerPermission"),
+            ("api.ts", api, "answer_permission"),
+            ("api.ts", api, r#"export type Approvals = "ask""#),
+            ("approvals.ts", approvals, "Ask me first"),
+            ("lib.rs", shell, "fn answer_permission"),
+            ("remote.rs", remote, "\"answer_permission\""),
+        ] {
+            assert!(!text.contains(gone), "{file} still has {gone:?}");
+        }
+        assert!(api.contains(r#"export type Approvals = "auto" | "always";"#));
     }
 }

@@ -117,22 +117,26 @@ pub fn read(text: &str) -> Option<Heard> {
         .next()
         .unwrap_or("")
         .trim();
-    let target = ["the ", "all ", "every ", "my ", "any "]
-        .iter()
-        .find_map(|p| target.strip_prefix(p))
-        .unwrap_or(target)
-        .trim();
     let kind = if EVERY_TASK.contains(&target) {
         None
     } else {
-        Some(
-            KIND_WORDS
-                .iter()
-                .find(|(w, _)| *w == target)?
-                .1
-                .id()
-                .to_string(),
-        )
+        let target = ["the ", "all ", "every ", "my ", "any "]
+            .iter()
+            .find_map(|p| target.strip_prefix(p))
+            .unwrap_or(target)
+            .trim();
+        if EVERY_TASK.contains(&target) {
+            None
+        } else {
+            Some(
+                KIND_WORDS
+                    .iter()
+                    .find(|(w, _)| *w == target)?
+                    .1
+                    .id()
+                    .to_string(),
+            )
+        }
     };
     let effort_of = |s: &str| {
         let s = s.strip_suffix(" effort").unwrap_or(s).trim();
@@ -348,5 +352,24 @@ mod tests {
         assert_eq!(hear(&dir, "c1", "back to auto"), Ok(true));
         assert_eq!(super::asks(&dir, "c1"), Vec::new());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_task_phrases_with_prefixes_parse_as_chat_wide_steer() {
+        for phrase in [
+            "use Opus for every task",
+            "use Opus for all tasks",
+            "use Opus for the rest of this chat",
+        ] {
+            assert_eq!(
+                read(phrase),
+                Some(Heard::Set(TaskAsk {
+                    kind: None,
+                    model: Some("opus".into()),
+                    effort: None,
+                })),
+                "{phrase}"
+            );
+        }
     }
 }

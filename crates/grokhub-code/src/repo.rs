@@ -2,12 +2,16 @@
 //! files, one file's diff) and the app's built-in skills. Nothing here writes
 //! to the repo or edits a skill.
 //!
+//! The one write is [`crate::range`]'s turn mark: loose objects for a tree of
+//! the working files, through a scratch index. No ref, index or file changes.
+//!
 //! git runs without a shell, with external diff tools, text conversion and
 //! fsmonitor hooks off, so a repo's own config can't start other programs.
 
 use grokhub_agent::perm::ConfigGuard;
 use grokhub_agent::{plugins, SkillSource};
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
@@ -51,6 +55,15 @@ pub struct Diff {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    git_env(dir, args, &[])
+}
+
+/// [`git`] with extra environment, such as a scratch `GIT_INDEX_FILE`.
+pub(crate) fn git_env(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+) -> Result<(i32, String), String> {
     let mut c = Command::new("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
@@ -60,7 +73,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().copied());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -179,7 +193,7 @@ fn parse_head(head: &str, st: &mut Status) {
     }
 }
 
-fn status_word(x: char, y: char) -> &'static str {
+pub(crate) fn status_word(x: char, y: char) -> &'static str {
     match (x, y) {
         ('?', '?') => "untracked",
         ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => "conflict",
@@ -223,6 +237,11 @@ pub fn diff(dir: &Path, rel: &str) -> Result<Diff, String> {
     } else if code != 0 {
         return Err("git couldn't show this file's changes.".into());
     }
+    Ok(capped(rel, text))
+}
+
+/// `text` as `rel`'s diff, cut at [`DIFF_CAP`] on a char boundary.
+pub(crate) fn capped(rel: &str, mut text: String) -> Diff {
     let cut = text.len() > DIFF_CAP;
     if cut {
         let mut end = DIFF_CAP;
@@ -231,11 +250,11 @@ pub fn diff(dir: &Path, rel: &str) -> Result<Diff, String> {
         }
         text.truncate(end);
     }
-    Ok(Diff {
+    Diff {
         path: rel.to_string(),
         text,
         cut,
-    })
+    }
 }
 
 /// A file git doesn't track yet, as an all-added diff body. Only a plain

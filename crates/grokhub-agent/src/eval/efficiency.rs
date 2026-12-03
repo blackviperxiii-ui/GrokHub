@@ -460,7 +460,7 @@ fn kanban(name: &'static str, board: Board, session: &'static str) -> Scenario {
         name,
         prompts: KANBAN_PROMPTS.to_vec(),
         script: vec![
-            text_turn("Back on it: the DPI patch is next."),
+            text_turn("The tray icon card is paused at the DPI patch."),
             text_turn("D:/Loadout/saves."),
         ],
         finish: "Anything else?",

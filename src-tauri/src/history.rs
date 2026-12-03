@@ -342,7 +342,8 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
                 grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
         }
         if let Some(ref msg_id) = line.id {
-            if let Some(list) = reactions.remove(msg_id) {
+            if let Some(mut list) = reactions.remove(msg_id) {
+                list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
                 line.reactions = list;
             }
             if line.reply_to.is_none() {
@@ -362,7 +363,11 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
 
 /// Toggle an emoji reaction on `message_id` inside a saved shell chat.
 /// Adds or updates the reaction entry, or removes it when toggled again;
-/// assistant messages carry producing `model` and `route` when known.
+/// assistant messages carry producing `model` and `route` when known, and the
+/// learner's task type and arm when it saw the turn. Every entry carries the
+/// emoji's rating, and the message's vote nudges the router's score for that
+/// arm. A reaction on an answer also teaches tone from the answer's shape
+/// tags. Nothing here leaves the machine.
 pub fn toggle_reaction(
     config_dir: &Path,
     id: &str,
@@ -370,38 +375,102 @@ pub fn toggle_reaction(
     emoji: &str,
 ) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
     let id = shell_id(id)?;
+    if emoji == grokhub_core::chat_meta::REPLY_SIGNAL {
+        return Err(NOT_A_REACTION.into());
+    }
     let _config = ConfigGuard::set(config_dir);
     let info = grokhub_agent::load_session(id)?;
-    let existing = grokhub_agent::active_reactions(&info);
-    let already = existing
+    let already = grokhub_agent::active_reactions(&info)
         .get(message_id)
         .is_some_and(|list| list.iter().any(|entry| entry.emoji == emoji));
-    let routes = grokhub_agent::turn_routes(&info);
-    let (model, route) = if let Some((m, r)) = routes.get(message_id) {
-        (Some(m.clone()), Some(r.clone()))
-    } else {
-        let is_assistant = lines(&info)
-            .into_iter()
-            .any(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant);
-        if is_assistant && !info.model.is_empty() {
-            (Some(info.model.clone()), None)
-        } else {
-            (None, None)
-        }
-    };
-    grokhub_agent::append_reaction(
-        id,
-        message_id,
-        emoji,
-        already,
-        grokhub_core::now_ms(),
-        model.as_deref(),
-        route.as_deref(),
-    )?;
-    let updated = grokhub_agent::load_session(id)?;
-    Ok(grokhub_agent::active_reactions(&updated)
+    let rating = grokhub_core::chat_meta::sentiment_of(emoji).1;
+    let answer = answer_text(&info, message_id);
+    let entry = signal_entry(&info, message_id, emoji, rating, answer.is_some());
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone =
+        grokhub_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
+    let updated = grokhub_agent::route::reactions::record(config_dir, &info, entry, already)?;
+    grokhub_core::learn::hub::note_all(tone);
+    let mut list = grokhub_agent::active_reactions(&updated)
         .remove(message_id)
-        .unwrap_or_default())
+        .unwrap_or_default();
+    list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+    Ok(list)
+}
+
+const NOT_A_REACTION: &str = "That isn't a reaction.";
+
+/// A quoted reply to an answer: its words' praise or correction is that
+/// answer's vote at half an emoji's weight, and teaches tone the same way.
+/// Other replies, and a chat with no file yet, record nothing. Nothing here
+/// leaves the machine.
+pub fn note_quoted_reply(
+    config_dir: &Path,
+    id: &str,
+    reply: &grokhub_core::chat_meta::ReplyRef,
+    words: &str,
+) {
+    if reply.role != "assistant" {
+        return;
+    }
+    let Some((_, rating)) = grokhub_core::chat_meta::reply_sentiment(words) else {
+        return;
+    };
+    let Ok(id) = shell_id(id) else {
+        return;
+    };
+    let _config = ConfigGuard::set(config_dir);
+    let Ok(info) = grokhub_agent::load_session(id) else {
+        return;
+    };
+    let answer = answer_text(&info, &reply.id);
+    let entry = signal_entry(
+        &info,
+        &reply.id,
+        grokhub_core::chat_meta::REPLY_SIGNAL,
+        rating,
+        answer.is_some(),
+    );
+    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tone = grokhub_agent::route::reactions::tone_signals(&info, &entry, false, tags.as_deref());
+    if grokhub_agent::route::reactions::record(config_dir, &info, entry, false).is_ok() {
+        grokhub_core::learn::hub::note_all(tone);
+    }
+}
+
+/// `message_id`'s text when it is an answer in chat `info`.
+fn answer_text(info: &grokhub_agent::SessionInfo, message_id: &str) -> Option<String> {
+    lines(info)
+        .into_iter()
+        .find(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant)
+        .map(|l| l.text)
+}
+
+/// A signal on `message_id` now: the producing model, route, task type and
+/// arm when its turn saved them, else the chat's model for an answer.
+fn signal_entry(
+    info: &grokhub_agent::SessionInfo,
+    message_id: &str,
+    emoji: &str,
+    rating: i8,
+    is_answer: bool,
+) -> grokhub_core::chat_meta::ReactionEntry {
+    let origin = grokhub_agent::turn_routes(info).remove(message_id);
+    let model = match &origin {
+        Some(o) => Some(o.model.clone()),
+        None => (is_answer && !info.model.is_empty()).then(|| info.model.clone()),
+    };
+    grokhub_core::chat_meta::ReactionEntry {
+        message_id: message_id.to_string(),
+        emoji: emoji.to_string(),
+        ts_ms: grokhub_core::now_ms(),
+        model,
+        route: origin.as_ref().map(|o| o.route.clone()),
+        rating: Some(rating),
+        kind: origin.as_ref().and_then(|o| o.kind.clone()),
+        arm: origin.and_then(|o| o.arm),
+        burst: None,
+    }
 }
 
 /// Renames a saved chat. A chat with no file yet can't be renamed.
@@ -1049,7 +1118,7 @@ mod tests {
             client: model,
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.to_path_buf(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
@@ -1214,9 +1283,9 @@ mod tests {
             client: Arc::clone(&model) as Arc<dyn ModelClient + Send + Sync>,
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.clone(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
-            session: SessionMode::Plan,
+            session: SessionMode::Chat,
             voice: String::new(),
             voice_session: None,
             suggestions: true,
@@ -1267,7 +1336,7 @@ mod tests {
                 .map(|c| (c.label.as_str(), c.view, c.mode.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("Explain step two", None, "plan"),
+                ("Explain step two", None, "chat"),
                 ("See automations", Some("automations"), ""),
             ]
         );
@@ -1283,7 +1352,7 @@ mod tests {
             ))
         );
         let saved = crate::chips::follow_ups(&config, id, 1).expect("saved");
-        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "plan"));
+        assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "chat"));
         assert_eq!(crate::chips::follow_ups(&config, id, 2), None);
     }
 
@@ -2256,7 +2325,7 @@ mod tests {
         );
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium")
+            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
                 .expect("turn route");
         }
         let quoted = grokhub_core::chat_meta::format_reply_context(
@@ -2298,6 +2367,7 @@ mod tests {
         assert_eq!(agent_pills.len(), 1);
         assert_eq!(agent_pills[0].message_id, "m-1");
         assert_eq!(agent_pills[0].emoji, "👍");
+        assert_eq!(agent_pills[0].rating, Some(1));
         assert_eq!(agent_pills[0].model.as_deref(), Some("grok-4.20"));
         assert_eq!(agent_pills[0].route.as_deref(), Some("xai/medium"));
 
@@ -2338,7 +2408,7 @@ mod tests {
         turn(id, &config, &workspace, Model::new("second answer", false), "second ask");
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium").expect("route");
+            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None).expect("route");
         }
         toggle_reaction(&config, id, "m-1", "👍").expect("react first answer");
         toggle_reaction(&config, id, "m-3", "❤️").expect("react second answer");

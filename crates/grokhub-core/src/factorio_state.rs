@@ -1,4 +1,4 @@
-//! What the Loadout Factorio mod wrote (`factorio_mod`), read back from
+//! What the Nyx Agent Factorio mod wrote (`factorio_mod`), read back from
 //! `script-output/loadout/state.json` in Factorio's user folder. The file is
 //! data: it is size-capped, parsed as JSON and never run. A broken, partly
 //! written or too-big file reads as nothing.

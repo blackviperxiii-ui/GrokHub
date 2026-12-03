@@ -9,8 +9,7 @@
       "logo": "GH",
       "transport": "http",
       "url": "https://api.githubcopilot.com/mcp/",
-      "auth": "key",
-      "key_hint": "Create a fine-grained personal access token at github.com/settings/personal-access-tokens.",
+      "auth": "oauth",
       "registry_id": "io.github.github/github-mcp-server",
       "source": "https://github.com/github/github-mcp-server",
       "capabilities": [

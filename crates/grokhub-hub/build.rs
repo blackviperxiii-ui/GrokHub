@@ -3,8 +3,8 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "Loadout");
-    res.set("FileDescription", "Loadout Hub");
+    res.set("ProductName", "Nyx Agent");
+    res.set("FileDescription", "Nyx Agent Hub");
     res.compile()
         .expect("embed Windows version resources into grokhub-hub.exe");
 }

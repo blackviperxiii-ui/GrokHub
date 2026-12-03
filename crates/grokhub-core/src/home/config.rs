@@ -101,7 +101,7 @@ impl Default for HomeLayout {
 impl HomeLayout {
     pub fn preset(kind: HomePreset) -> Self {
         match kind {
-            // Deck slide 09: Objectives (+ streak) | PC Loadout | Up Next covers.
+            // Deck slide 09: Objectives (+ streak) | PC Rig | Up Next covers.
             HomePreset::MissionControl => Self {
                 version: HOME_LAYOUT_VERSION,
                 preset: kind.id().into(),

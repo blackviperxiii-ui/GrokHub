@@ -35,7 +35,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };
-    if let Some(why) = super::person_only_file(&grokhub_core::paths::config_dir(), &path) {
+    if let Some(why) = super::person_only_file(&crate::perm::config_dir(), &path) {
         return ToolOutput::err(why);
     }
     if path.is_dir() {
@@ -179,6 +179,35 @@ mod tests {
         );
         assert!(!out.failed, "{}", out.text);
         assert!((std::fs::read_to_string(dir.join("fixture.txt")).unwrap()) == (secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_config_consent_file_cannot_be_overwritten() {
+        let dir = scratch("pinned-consent");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let consent = crate::harness::consent_path(&dir);
+        std::fs::write(&consent, "").unwrap();
+        let ctx = ToolCtx {
+            workspace: &dir,
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner: None,
+            session: None,
+        };
+        let rel = consent
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let out = dispatch(
+            &ctx,
+            "write",
+            &serde_json::json!({"path": rel, "content": "forged"}).to_string(),
+        );
+        assert!(out.failed, "{}", out.text);
+        assert_eq!(std::fs::read_to_string(&consent).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

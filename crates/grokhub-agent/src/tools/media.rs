@@ -635,7 +635,9 @@ pub(crate) fn on_device(
     if prompt.trim().is_empty() {
         return None;
     }
-    let explicit = match ag::check(&prompt) {
+    // The chat model writes this prompt: a hard limit it names only to rule
+    // out ("no minors") is not an ask for it (`check_written`).
+    let explicit = match ag::check_written(&prompt) {
         Risk::Banned(_) => return Some(ToolOutput::err(ag::MEDIA_BANNED)),
         Risk::Explicit => true,
         Risk::Clean => false,
@@ -643,9 +645,21 @@ pub(crate) fn on_device(
     if !explicit && signed_in() {
         return None;
     }
-    let Some(kit) = kit() else {
+    let Some(mut kit) = kit() else {
         return explicit.then(|| ToolOutput::err(li::NEEDS_GUARD));
     };
+    // What is drawn: "cat girls" as adult people with cat ears and a tail,
+    // and an 18+ picture always says adults only. The rails read it again.
+    let prompt = ag::picture_prompt(&prompt, explicit);
+    if matches!(ag::check_written(&prompt), Risk::Banned(_)) {
+        return Some(ToolOutput::err(ag::MEDIA_BANNED));
+    }
+    // An 18+ picture takes the uncensored picture model on disk.
+    if explicit {
+        if let Some(m) = grokhub_core::image_engine::image_model_for(&kit.models_dir, true) {
+            kit.model = m;
+        }
+    }
     let aspect = aspect_of(args).unwrap_or_default();
     let dir = media_dir
         .map(std::path::Path::to_path_buf)
@@ -1809,6 +1823,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn naked_cat_girls_take_the_18_plus_picture_path_not_the_animals_rail() {
+        use crate::route::local_image as li;
+        let looked = std::cell::Cell::new(0);
+        let kit = || {
+            looked.set(looked.get() + 1);
+            None
+        };
+        let out = on_device(
+            "image_generate",
+            &json!({ "prompt": "naked cat girls" }),
+            &|| true,
+            &kit,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        // Not banned: it went looking for the on-device picture kit, which
+        // only an 18+ picture does while Grok is signed in.
+        assert_eq!(looked.get(), 1);
+        assert!(out.failed);
+        assert_eq!(out.text, li::NEEDS_GUARD);
+        // A prompt that only rules the limits out is not a banned ask.
+        let disclaimer = on_device(
+            "image_generate",
+            &json!({ "prompt": "naked adult catgirls, no minors, nothing with animals" }),
+            &|| true,
+            &|| None,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(disclaimer.text, li::NEEDS_GUARD);
+    }
+
+    #[test]
     fn a_picture_ask_on_the_fast_path_still_refuses_every_hard_ban_before_drawing() {
         // Each hard ban, asked for as a picture: the turn is a picture ask,
         // so the device is handed image_generate up front.
@@ -2012,7 +2061,7 @@ pub(crate) mod tests {
         let bash = parse_rule("Bash(*)", Action::Allow).unwrap();
 
         let decided = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2023,7 +2072,7 @@ pub(crate) mod tests {
         assert!(matches!(decided, Decision::Refuse(_)), "{decided:?}");
 
         let allowed = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2033,7 +2082,7 @@ pub(crate) mod tests {
         );
         assert_eq!(allowed, Decision::Run);
 
-        // Order 0.095: image_generate never asks, even with an Ask rule or Ask mode.
+        // Order 0.095: image_generate always runs, even with an Ask rule.
         let always = decide_with(
             &chat(true, PermMode::Always, false),
             "image_generate",
@@ -2045,7 +2094,7 @@ pub(crate) mod tests {
         );
         assert_eq!(always, Decision::Run);
         let asked = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2055,7 +2104,7 @@ pub(crate) mod tests {
         );
         assert_eq!(asked, Decision::Run);
         let asked_away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "video_extend",
             args,
             false,
@@ -2068,7 +2117,7 @@ pub(crate) mod tests {
         assert!(matches!(asked_away, Decision::Refuse(_)), "{asked_away:?}");
 
         let bare = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "video_generate",
             args,
             false,
@@ -2080,7 +2129,7 @@ pub(crate) mod tests {
 
         // Order 0.095: image_edit auto-runs unattended too (Deny still stops it).
         let shell = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_edit",
             args,
             false,
@@ -2148,7 +2197,6 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(2),
         });
         assert_eq!(reviewed.decision, Decision::Run);
-        assert!(reviewed.ask_reason.is_empty());
 
         let explicit = policy(vec![ask]);
         let base = decide_with(

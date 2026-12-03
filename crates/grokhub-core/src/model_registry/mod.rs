@@ -279,6 +279,7 @@ impl Registry {
         // source that failed or stayed silent keeps its models, so one
         // source's bad day can't wipe another's list.
         let answered: Vec<SourceKind> = ordered.iter().filter_map(|l| l.kind).collect();
+        let mut answered_providers: Vec<String> = Vec::new();
         let mut merged: BTreeMap<String, (ModelMeta, Vec<SourceKind>)> = BTreeMap::new();
         let mut tier = None;
         for listing in ordered {
@@ -287,6 +288,15 @@ impl Registry {
             }
             if listing.gb_version.is_some() {
                 self.gb_version.clone_from(&listing.gb_version);
+            }
+            if listing.kind.is_some_and(SourceKind::is_new_provider) {
+                for meta in &listing.models {
+                    if let Some((provider, _)) = discover::split_provider_model(&meta.id) {
+                        if !answered_providers.iter().any(|p| p == provider) {
+                            answered_providers.push(provider.to_string());
+                        }
+                    }
+                }
             }
             for meta in &listing.models {
                 let entry = merged
@@ -393,17 +403,23 @@ impl Registry {
             .flat_map(|(meta, _)| meta.aliases.iter().map(String::as_str))
             .filter(|a| !merged.contains_key(*a))
             .collect();
+        let source_answered = |id: &str, rec: &ModelRecord| -> bool {
+            if !rec.sources.is_empty() && rec.sources.iter().any(|k| !answered.contains(k)) {
+                return false;
+            }
+            if !rec.sources.is_empty() && rec.sources.iter().all(|k| k.is_new_provider()) {
+                if let Some((provider, _)) = discover::split_provider_model(id) {
+                    return answered_providers.iter().any(|p| p == provider);
+                }
+            }
+            true
+        };
         let stale: Vec<String> = self
             .models
             .keys()
             .filter(|id| aliased.contains(&id.as_str()))
             // A model whose own source stayed silent keeps its record.
-            .filter(|id| {
-                self.models[*id]
-                    .sources
-                    .iter()
-                    .all(|k| answered.contains(k))
-            })
+            .filter(|id| source_answered(id, &self.models[*id]))
             .cloned()
             .collect();
         for id in stale {
@@ -415,7 +431,7 @@ impl Registry {
             if merged.contains_key(id) {
                 continue;
             }
-            if !rec.sources.is_empty() && rec.sources.iter().any(|k| !answered.contains(k)) {
+            if !source_answered(id, rec) {
                 // One of its sources never answered: its list stands.
                 continue;
             }
@@ -1257,5 +1273,24 @@ mod tests {
             id: "grok-4.7-0709".into()
         }));
         assert!(!reg.models.contains_key("grok-4.7-0709"));
+    }
+
+    #[test]
+    fn failing_provider_models_stay_alive_when_same_kind_sibling_answers() {
+        let mut reg = Registry::default();
+        let or = |models| Listing::new(SourceKind::OpenAiCompatible, models);
+        reg.apply_refresh(
+            &[
+                or(vec![meta("openrouter/vendor/a")]),
+                or(vec![meta("deepseek/deepseek-chat")]),
+            ],
+            &[],
+            1_000,
+        );
+        // Only openrouter answered this time; deepseek failed and stayed silent.
+        reg.apply_refresh(&[or(vec![meta("openrouter/vendor/a")])], &[], 2_000);
+        let ds = reg.get("deepseek/deepseek-chat").unwrap();
+        assert_eq!(ds.state, ModelState::Live);
+        assert_eq!(ds.absent_since_ms, 0);
     }
 }

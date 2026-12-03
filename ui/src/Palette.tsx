@@ -209,6 +209,7 @@ const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
   appearance: ["theme", "dark mode", "light mode", "colors", "text size", "reduce motion"],
   account: ["api key"],
   aiModels: ["provider"],
+  errorReports: ["errors", "crash", "self heal", "heal", "bug report"],
 };
 
 /** The rows for `query`, in order: suggestions (while nothing is typed),
@@ -410,7 +411,11 @@ export function Palette({
             </li>
           ))}
         </ul>
-        {none && <p className="palette-none">No page matches “{query.trim()}”.</p>}
+        {none && (
+          <p className="palette-none">
+            No page matches “{query.trim()}”. Try a page name, a setting, or a /command.
+          </p>
+        )}
         <button type="button" className="quiet" onClick={onClose}>
           Close
         </button>

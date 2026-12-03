@@ -27,6 +27,6 @@
 - Beta N is `git rev-list --count <newest-vX.Y.Z>..HEAD`; missing tags (shallow clone) → `beta.0` until `git fetch --tags`. The shell's build.rs reruns on `VERSION`, `GROKHUB_CHANNEL`, and git's `HEAD`, `packed-refs` and `logs/HEAD`.
 - In the app, a missing or empty receipt falls back to the channel the build itself is on; an unknown one reads as stable. Beta never turns itself off; switching back is the Updates page's Stable choice.
 - The app updates both channels from signed GitHub releases: stable from `releases/latest`, beta from the newest `vX.Y.Z-beta.N` or legacy `beta-v*` pre-release by `created_at` (`pick_release` in `crates/grokhub-core/src/release_verify.rs`). `.github/workflows/release.yml` publishes those tags as prerelease, never Latest.
-- `.github/`, `clippy.toml`, and release scripts ship in PRs like other changes (squash-merge into `beta` on green).
+- `.github/`, `clippy.toml`, and release scripts ship in PRs like other changes (open with the hold label; the maintainer's integrator merges into `beta` once CI is green).
 ## See also
 - [install-scripts](install-scripts.md), grokhub-shell

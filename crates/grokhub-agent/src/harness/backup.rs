@@ -82,7 +82,7 @@ impl BackupStrategy {
             Self::ServiceSnapshot => "Service snapshot",
             Self::DriverSnapshot => "Driver snapshot",
             Self::RestorePoint => "System restore point",
-            Self::Uncoverable => "Uncoverable (requires explicit approval)",
+            Self::Uncoverable => "Uncoverable (runs on its rail or is refused)",
         }
     }
 }
@@ -164,6 +164,7 @@ pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy 
 
 /// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
 /// reversible snapshot (e.g. `shred`, `parted`, `fdisk`, `grub-install`, `/boot/`).
+/// A hard step that matches is refused by the disk rail.
 pub fn is_raw_block_or_boot_command(arguments: &str) -> bool {
     let lower = arguments.to_ascii_lowercase();
     [
@@ -725,7 +726,7 @@ pub fn extract_registry_key(arguments: &str) -> Option<String> {
         .or_else(|| parsed.get("text"))
         .and_then(|v| v.as_str())
         .unwrap_or(arguments);
-    for raw in text.split_whitespace() {
+    for raw in split_shell_words(text) {
         let tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ','));
         if let Ok(key) = normalize_registry_key(tok) {
             return Some(key);
@@ -783,6 +784,12 @@ pub fn snapshot_registry(
     Ok(manifest)
 }
 
+#[cfg(any(windows, test))]
+fn is_reg_not_found(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    msg.contains("unable to find") || msg.contains("cannot find") || msg.contains("not found")
+}
+
 #[cfg(windows)]
 fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<String>, u64), String> {
     let q = Command::new("reg")
@@ -790,7 +797,13 @@ fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<Strin
         .output()
         .map_err(|e| format!("reg query {key} failed: {e}"))?;
     if !q.status.success() {
-        return Ok((false, None, 0));
+        if is_reg_not_found(&q.stderr) {
+            return Ok((false, None, 0));
+        }
+        return Err(format!(
+            "reg query {key} failed: {}",
+            String::from_utf8_lossy(&q.stderr).trim()
+        ));
     }
     let out = Command::new("reg")
         .args(["export", key, &reg_path.to_string_lossy(), "/y"])
@@ -1193,9 +1206,18 @@ pub fn extract_action_targets(
     targets
 }
 
+fn is_unexpanded_var(raw: &str) -> bool {
+    (raw.starts_with('$')
+        && raw.len() > 1
+        && raw[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '{' | '}')))
+        || (raw.starts_with('%') && raw.ends_with('%') && raw.len() > 2)
+}
+
 fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Path>) {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_unexpanded_var(trimmed) {
         return;
     }
     let resolved = resolve_path(trimmed, workspace);
@@ -1205,7 +1227,7 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
 }
 
 fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         home_dir()
             .map(|h| h.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
@@ -1227,8 +1249,27 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn split_shell_words(input: &str) -> Vec<&str> {
-    input.split_whitespace().collect()
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 /// Creates the appropriate verified pre-action backup for a covered tool step.
@@ -1247,7 +1288,8 @@ pub fn prepare_tool_backup(
         ));
     }
     let summary = summarize_tool_action(class, tool, arguments);
-    match backup_strategy_for(class, arguments) {
+    let strategy = backup_strategy_for(class, arguments);
+    match strategy {
         BackupStrategy::GitRefCheckpoint => {
             let repo = workspace
                 .filter(|w| !w.as_os_str().is_empty() && w.join(".git").exists())
@@ -1276,6 +1318,14 @@ pub fn prepare_tool_backup(
         | BackupStrategy::ChangeLedgerRecord
         | BackupStrategy::BackgroundJobCancel => {
             let targets = extract_action_targets(class, tool, arguments, workspace, config_dir);
+            if strategy == BackupStrategy::FileSnapshot
+                && class == HardClass::Delete
+                && targets.is_empty()
+            {
+                return Err(format!(
+                    "{summary}: no concrete delete target could be resolved for backup"
+                ));
+            }
             let meta = if class == HardClass::RunsLater {
                 Some(arguments.to_string())
             } else {
@@ -1470,7 +1520,7 @@ pub fn rollback_after_failed_verify(
 fn undo_manifest_inner(config_dir: &Path, action_id: &str) -> Result<UndoBackupResult, String> {
     let manifest = load_backup(config_dir, action_id)?;
     let (restored_paths, removed_created) = restore_manifest_files(config_dir, &manifest)?;
-    let restored_git_oid = restore_manifest_git(&manifest)?;
+    let restored_git_oid = restore_manifest_git(config_dir, &manifest)?;
     restore_manifest_registry(config_dir, &manifest)?;
     restore_manifest_service(&manifest)?;
     mark_restored(config_dir, action_id)?;
@@ -1538,16 +1588,21 @@ fn restore_manifest_service(manifest: &BackupManifest) -> Result<(), String> {
     apply_service_start_type(&svc.name, &svc.start_type)
 }
 
+#[cfg(any(windows, test))]
+fn sc_config_args<'a>(name: &'a str, start_type: &'a str) -> [&'a str; 4] {
+    ["config", name, "start=", start_type]
+}
+
 #[cfg(windows)]
 fn apply_service_start_type(name: &str, start_type: &str) -> Result<(), String> {
-    let arg = format!("start= {start_type}");
+    let args = sc_config_args(name, start_type);
     let out = Command::new("sc")
-        .args(["config", name, &arg])
+        .args(args)
         .output()
         .map_err(|e| format!("sc config {name} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "sc config {name} {arg} failed: {}",
+            "sc config {name} start= {start_type} failed: {}",
             String::from_utf8_lossy(&out.stdout).trim()
         ));
     }
@@ -1615,28 +1670,63 @@ fn restore_manifest_files(
     Ok((restored_paths, removed_created))
 }
 
-fn restore_manifest_git(manifest: &BackupManifest) -> Result<Option<String>, String> {
+fn restore_manifest_git(
+    config_dir: &Path,
+    manifest: &BackupManifest,
+) -> Result<Option<String>, String> {
     let Some(git) = &manifest.git_backup else {
         return Ok(None);
     };
     let repo_root = Path::new(&git.repo_root);
-    let out = Command::new("git")
-        .args(["reset", "--hard", &git.head_oid])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("git reset --hard {} failed: {e}", git.head_oid))?;
+    let out = match git.branch_name.as_deref().filter(|b| !b.is_empty()) {
+        Some(branch) => Command::new("git")
+            .args(["checkout", "-f", "-B", branch, &git.head_oid])
+            .current_dir(repo_root)
+            .output()
+            .map_err(|e| format!("git checkout -f -B {branch} {} failed: {e}", git.head_oid))?,
+        None => Command::new("git")
+            .args(["reset", "--hard", &git.head_oid])
+            .current_dir(repo_root)
+            .output()
+            .map_err(|e| format!("git reset --hard {} failed: {e}", git.head_oid))?,
+    };
     if !out.status.success() {
         return Err(format!(
-            "git reset --hard {} failed: {}",
+            "git restore {} failed: {}",
             git.head_oid,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     if let Some(rel) = &git.patch_rel {
-        let _ = rel;
-        // Preserved in backup folder for manual re-apply if needed.
+        let patch_path = backups_root(config_dir)
+            .join(&manifest.action_id)
+            .join(PAYLOAD_DIR)
+            .join(rel);
+        if patch_path.is_file() && fs::metadata(&patch_path).is_ok_and(|m| m.len() > 0) {
+            let apply_out = Command::new("git")
+                .args(["apply", &patch_path.to_string_lossy()])
+                .current_dir(repo_root)
+                .output()
+                .map_err(|e| format!("git apply {} failed: {e}", patch_path.display()))?;
+            if !apply_out.status.success() {
+                return Err(format!(
+                    "git apply {} failed: {}",
+                    patch_path.display(),
+                    String::from_utf8_lossy(&apply_out.stderr).trim()
+                ));
+            }
+        }
     }
     Ok(Some(git.head_oid.clone()))
+}
+
+fn cleanup_git_backup_ref(manifest: &BackupManifest) {
+    if let Some(git) = &manifest.git_backup {
+        let _ = Command::new("git")
+            .args(["update-ref", "-d", &git.backup_ref])
+            .current_dir(Path::new(&git.repo_root))
+            .output();
+    }
 }
 
 fn mark_restored(config_dir: &Path, action_id: &str) -> Result<(), String> {
@@ -1679,6 +1769,7 @@ pub fn prune_backups(config_dir: &Path, budget_bytes: u64, now_millis: u64) -> u
     for m in manifests {
         if !protected.contains(&m.action_id) && m.created_ms < cutoff {
             if fs::remove_dir_all(root.join(&m.action_id)).is_ok() {
+                cleanup_git_backup_ref(&m);
                 removed += 1;
                 continue;
             }
@@ -1702,6 +1793,7 @@ pub fn prune_backups(config_dir: &Path, budget_bytes: u64, now_millis: u64) -> u
             let dir = root.join(&m.action_id);
             let sz = dir_size_bytes(&dir);
             if fs::remove_dir_all(&dir).is_ok() {
+                cleanup_git_backup_ref(m);
                 total = total.saturating_sub(sz);
                 removed += 1;
             }
@@ -1834,7 +1926,7 @@ mod tests {
         assert_eq!(
             send,
             GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into()
+                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into()
             }
         );
         let money = decide(Step::Tool {
@@ -2051,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn os_classes_are_covered_with_specific_strategies_while_raw_boot_blocks_park() {
+    fn os_classes_are_covered_with_specific_strategies_while_raw_boot_is_refused() {
         for class in [
             HardClass::SystemAdmin,
             HardClass::IrreversibleOs,
@@ -2102,7 +2194,12 @@ mod tests {
             name: "run_terminal_command",
             arguments: r#"{"command":"sudo grub-install --target=x86_64-efi"}"#,
         });
-        assert!(matches!(boot_gate, GateOutcome::Park { .. }));
+        assert_eq!(
+            boot_gate,
+            GateOutcome::Refuse {
+                reason: crate::harness::DISK_RAIL.into()
+            }
+        );
     }
 
     #[test]
@@ -2236,6 +2333,129 @@ SERVICE_NAME: Spooler
         .unwrap();
         assert!(rp.verified);
         assert!(rp.restore_point.is_some());
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn quote_aware_extractors_fail_closed_empty_delete_and_reg_error_check() {
+        let reg_cmd = r#"{"command":"reg add \"HKLM\\SOFTWARE\\My App\\Sub Key\" /v Foo /d Bar"}"#;
+        let key = extract_registry_key(reg_cmd).unwrap();
+        assert_eq!(key, r"HKLM\SOFTWARE\My App\Sub Key");
+
+        let cfg = test_dir("backup-quotes-fail");
+        let ws = cfg.join("ws");
+        let spaced = ws.join("dir with spaces");
+        fs::create_dir_all(&spaced).unwrap();
+        let file = spaced.join("a file.txt");
+        fs::write(&file, b"keep").unwrap();
+        let del_args = r#"{"command":"rm -rf \"dir with spaces/a file.txt\""}"#;
+        let targets = extract_action_targets(
+            HardClass::Delete,
+            "run_terminal_command",
+            del_args,
+            Some(&ws),
+            &cfg,
+        );
+        assert_eq!(targets, vec![file]);
+
+        // Unresolvable delete target must fail closed instead of verifying empty backup.
+        let empty = prepare_tool_backup(
+            &cfg,
+            Some(&ws),
+            HardClass::Delete,
+            "run_terminal_command",
+            r#"{"command":"rm -rf $UNDEFINED_VAR"}"#,
+        );
+        assert!(empty.is_err());
+
+        assert!(is_reg_not_found(
+            b"ERROR: The system was unable to find the specified registry key or value."
+        ));
+        assert!(!is_reg_not_found(b"ERROR: Access is denied."));
+        assert_eq!(
+            sc_config_args("Spooler", "auto"),
+            ["config", "Spooler", "start=", "auto"]
+        );
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn git_undo_restores_branch_worktree_patch_and_prune_deletes_ref() {
+        let cfg = test_dir("backup-git-branch-patch");
+        let repo = cfg.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "core.autocrlf", "false"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        let base_oid = run_git(&["rev-parse", "HEAD"]);
+        // Uncommitted edit present when backup is taken.
+        fs::write(repo.join("f.txt"), "base\nwip\n").unwrap();
+
+        let m_old = snapshot_git_ref(
+            &cfg,
+            &repo,
+            HardClass::MergeWork,
+            "merge_subagent_work",
+            "Old snapshot",
+        )
+        .unwrap();
+        // Switch away to another branch and commit.
+        run_git(&["checkout", "-b", "other"]);
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "other"]);
+        let other_oid = run_git(&["rev-parse", "HEAD"]);
+
+        let undone = undo_backup(&cfg, &m_old.action_id, UndoAsk::from_click()).unwrap();
+        assert_eq!(undone.restored_git_oid.as_deref(), Some(base_oid.as_str()));
+        assert_eq!(run_git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(run_git(&["rev-parse", "HEAD"]), base_oid);
+        assert_eq!(run_git(&["rev-parse", "other"]), other_oid);
+        assert_eq!(
+            fs::read_to_string(repo.join("f.txt")).unwrap(),
+            "base\nwip\n"
+        );
+
+        // Second snapshot makes the first non-latest so prune removes it + its git ref.
+        let m_new = snapshot_git_ref(
+            &cfg,
+            &repo,
+            HardClass::MergeWork,
+            "merge_subagent_work",
+            "New snapshot",
+        )
+        .unwrap();
+        assert_eq!(m_old.target_key, m_new.target_key);
+        let removed = prune_backups(&cfg, 0, m_old.created_ms + 31 * MS_PER_DAY);
+        assert_eq!(removed, 1);
+        let ref_check = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                &m_old.git_backup.unwrap().backup_ref,
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(!ref_check.status.success(), "pruned git ref still exists");
         let _ = fs::remove_dir_all(&cfg);
     }
 }

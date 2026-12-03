@@ -155,6 +155,8 @@ async function readFrames(body: ReadableStream<Uint8Array>, now: Link) {
     }
   } catch {
     // Aborted or dropped.
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -171,11 +173,12 @@ function saw(now: Link, frame: string) {
  * False means the wait ran out while still paired: the events never came.
  */
 function caughtUp(now: Link, seq: number): Promise<boolean> {
-  if (now.seen >= seq) return Promise.resolve(true);
+  if (now.seen >= seq || now.stream.signal.aborted) return Promise.resolve(true);
   return new Promise((done) => {
     const finish = () => {
       clearTimeout(timer);
       now.waiting.delete(check);
+      now.stream.signal.removeEventListener("abort", finish);
       done(now.seen >= seq || now.stream.signal.aborted);
     };
     const check = () => {
@@ -183,6 +186,7 @@ function caughtUp(now: Link, seq: number): Promise<boolean> {
     };
     const timer = setTimeout(finish, CATCH_UP_MS);
     now.waiting.add(check);
+    now.stream.signal.addEventListener("abort", finish, { once: true });
   });
 }
 

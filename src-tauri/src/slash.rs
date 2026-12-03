@@ -47,7 +47,7 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/new", "New chat", "/new"),
     row("/clear", "Clear this chat", "/clear"),
     row("/chat", "Just answer the next message", "/chat"),
-    row("/plan", "Plan the next message first", "/plan"),
+    row("/plan", "Answer the next message like any other", "/plan"),
     row("/btw", "Ask on the side while a reply runs", "/btw"),
     row("/remember", "Save a memory note…", "/remember "),
     ShellCmd {
@@ -276,7 +276,6 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         desktop_only: true,
         ..row("/bg", "Run a task in the background, or list them…", "/bg ")
     },
-    row("/queue", "Send after the live reply ends…", "/queue "),
     row("/loop", "Schedule a repeating job…", "/loop "),
     row("/board", "Open Workboards", "/board"),
     ShellCmd {
@@ -296,7 +295,7 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/hooks", "Open Connectors", "/hooks"),
     row("/workflow", "Workflows", "/workflow"),
     row("/worktree", "Worktrees", "/worktree"),
-    row("/view-plan", "Show the plan from Plan mode", "/view-plan"),
+    row("/view-plan", "Show a saved plan", "/view-plan"),
     row(
         "/always-approve",
         "Where approvals are set",
@@ -336,6 +335,10 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
             "Reflect this chat into memory",
             "/learn reflect",
         )
+    },
+    ShellCmd {
+        desktop_only: true,
+        ..row("/reflect", "Reflect this chat into memory", "/reflect")
     },
     ShellCmd {
         desktop_only: true,
@@ -413,7 +416,8 @@ pub enum Effect {
     NewChat,
     /// `/scratch`: start a chat that reads and writes no memory.
     NewScratch,
-    /// `/chat`, `/plan`, `/btw`. Text after the command is sent in that mode.
+    /// `/chat` and `/plan` send as Chat, `/btw` as a side ask. Text after the
+    /// command is sent in that mode. No mode plans and waits.
     Mode {
         mode: &'static str,
         text: Option<String>,
@@ -442,11 +446,11 @@ pub enum Effect {
     Confirm { prompt: String, yes: String },
     /// `/delete yes` removed this chat.
     Deleted { id: String, title: String },
-    /// `/queue <message>`: held until the live reply ends, or sent at once.
-    Queue { text: String },
+    /// `/deep-research <topic>`: the line goes to the agent as a turn of its own.
+    Turn { text: String },
     /// `/palette`: open the command palette.
     Palette,
-    /// `/view-plan`: show the latest plan from Plan mode.
+    /// `/view-plan`: show the plan an earlier version saved for this chat.
     ViewPlan,
     /// `/loop <words>`: save the words as an automation, then show the page.
     Loop { seed: String },
@@ -777,7 +781,8 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         "/new" | "/clear" => Effect::NewChat,
         "/scratch" => Effect::NewScratch,
         "/chat" => Effect::Mode { mode: "chat", text },
-        "/plan" => Effect::Mode { mode: "plan", text },
+        // `/plan` is answered like any message: no mode plans and waits.
+        "/plan" => Effect::Mode { mode: "chat", text },
         "/btw" => Effect::Mode { mode: "btw", text },
         "/settings" => Effect::Open { view: "settings" },
         "/memory" => Effect::Open { view: "memory" },
@@ -938,16 +943,12 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
         }
         // A normal turn: the engine reads the line and works to its research
         // recipe, and the chat shows the line as typed.
-        "/deep-research" => fx(Effect::Queue {
+        "/deep-research" => fx(Effect::Turn {
             text: format!("{word} {rest}"),
         }),
         "/send" if rest.is_empty() => Some(Err("Type the task after /send.".into())),
         "/send" => mine(Op::Send(rest.to_string())),
         "/bg" => mine(Op::Bg(rest.to_string())),
-        "/queue" if rest.is_empty() => Some(Err("Type the message after /queue.".into())),
-        "/queue" => fx(Effect::Queue {
-            text: rest.to_string(),
-        }),
         "/loop" if rest.is_empty() => open("automations"),
         "/loop" => fx(Effect::Loop {
             seed: rest.to_string(),
@@ -991,6 +992,8 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
             mine(Op::Learn)
         }
         "/learn" => mine(Op::LearnSkill(rest.to_string())),
+        "/reflect" if rest.is_empty() || rest.eq_ignore_ascii_case("now") => mine(Op::Learn),
+        "/reflect" => Some(Err("Type /reflect on its own.".into())),
         "/plugins" => fx(Effect::OpenSection { section: "labs" }),
         "/download" if rest.is_empty() => fx(Effect::OpenSection { section: "localAi" }),
         "/download" => Some(download_model(rest).map(Action::Effect)),
@@ -1164,8 +1167,15 @@ mod tests {
         assert_eq!(
             parse("/plan", false),
             Ok(Action::Effect(Effect::Mode {
-                mode: "plan",
+                mode: "chat",
                 text: None
+            }))
+        );
+        assert_eq!(
+            parse("/plan the backup drive", false),
+            Ok(Action::Effect(Effect::Mode {
+                mode: "chat",
+                text: Some("the backup drive".into())
             }))
         );
         assert_eq!(
@@ -1265,7 +1275,7 @@ mod tests {
         assert_eq!(cmds(&hit), vec!["/history"]);
         assert_eq!(hit[0].disabled, None);
         let help = help();
-        assert!(help.contains("/plan — Plan the next message first"));
+        assert!(help.contains("/plan — Answer the next message like any other"));
         assert!(help.contains("/remember — Save a memory note"));
         assert!(help.contains("/history — Open History"));
         assert!(help.contains("/deep-research — Research a question with cited sources"));
@@ -1327,13 +1337,13 @@ mod tests {
     fn deep_research_sends_the_line_as_typed() {
         assert_eq!(
             parse("/deep-research  why is the sky blue ", false),
-            Ok(Action::Effect(Effect::Queue {
+            Ok(Action::Effect(Effect::Turn {
                 text: "/deep-research why is the sky blue".into()
             }))
         );
         assert_eq!(
             parse("/Deep-Research cats", true),
-            Ok(Action::Effect(Effect::Queue {
+            Ok(Action::Effect(Effect::Turn {
                 text: "/deep-research cats".into()
             }))
         );
@@ -1716,6 +1726,16 @@ mod tests {
             ]
         );
         assert_eq!(parse("/learn reflect", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(parse("/reflect", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(parse("/reflect now", false), Ok(Action::Op(Op::Learn)));
+        assert_eq!(
+            parse("/reflect extra", false),
+            Err("Type /reflect on its own.".into())
+        );
+        assert_eq!(
+            parse("/reflect", true),
+            Err("/reflect works on your computer.".into())
+        );
         assert_eq!(
             parse("/learn", true),
             Err("/learn works on your computer.".into())
@@ -1746,16 +1766,6 @@ mod tests {
         assert_eq!(
             parse("/bg", true),
             Err("/bg works on your computer.".into())
-        );
-        assert_eq!(
-            parse("/queue", false),
-            Err("Type the message after /queue.".into())
-        );
-        assert_eq!(
-            parse("/queue then run the tests", true),
-            Ok(Action::Effect(Effect::Queue {
-                text: "then run the tests".into()
-            }))
         );
         assert_eq!(
             parse("/loop every day at 9 summarize my inbox", false),
@@ -1832,13 +1842,7 @@ mod tests {
     }
 
     #[test]
-    fn the_browser_schedules_and_queues_and_is_refused_the_desktop_only_commands() {
-        assert_eq!(
-            parse("/queue then run the tests", true),
-            Ok(Action::Effect(Effect::Queue {
-                text: "then run the tests".into()
-            }))
-        );
+    fn the_browser_schedules_and_is_refused_the_desktop_only_commands() {
         assert_eq!(
             parse("/loop every day at 9 summarize my inbox", true),
             Ok(Action::Effect(Effect::Loop {
@@ -2008,7 +2012,6 @@ mod tests {
         for cmd in [
             "/send",
             "/bg",
-            "/queue",
             "/loop",
             "/board",
             "/goal",
@@ -2124,6 +2127,11 @@ mod tests {
             .find(|h| h.cmd == "/learn reflect")
             .expect("/learn reflect is listed");
         assert_eq!(reflect.disabled, None);
+        let direct_reflect = hits("/reflect", false)
+            .into_iter()
+            .find(|h| h.cmd == "/reflect")
+            .expect("/reflect is listed");
+        assert_eq!(direct_reflect.disabled, None);
         let help = help();
         assert!(help.contains("/imagine — Make an image in chat"));
         assert!(help.contains("/journal — Open the decision journal"));

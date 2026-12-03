@@ -287,6 +287,11 @@ pub const EVAL_SET: &[EvalItem] = &[
     item("chat:default", "Put these in alphabetical order, comma separated: pear, apple, mango.", Re(r"(?i)^\s*apple\s*,\s*mango\s*,\s*pear\s*\.?\s*$")),
     item("chat:default", "Call the get_weather tool for Paris.", Tool("get_weather", r#"{"city": "Paris"}"#)),
     item("chat:default", "If a train leaves at 9:40 and the trip takes 50 minutes, when does it arrive? Reply as HH:MM.", Re(r"10:30")),
+    item("chat:reason", "A bat and a ball cost 1.10 together. The bat costs 1.00 more than the ball. How much does the ball cost? Number only.", Exact("0.05")),
+    item("chat:reason", "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Reply yes or no only.", Exact("yes")),
+    item("chat:reason", "A snail climbs 3 m each day and slides back 2 m each night on a 5 m wall. On which day does it reach the top? Number only.", Exact("3")),
+    item("chat:reason", "Solve for x, number only: 3x - 7 = 2x + 5", Exact("12")),
+    item("chat:reason", "If it takes 5 machines 5 minutes to make 5 widgets, how many minutes would 100 machines take to make 100 widgets? Number only.", Exact("5")),
     item("code:edit-small", "Fix the bug and reply with the fixed line only: let total = a - b; // should add", Re(r"let total = a \+ b;")),
     item("code:edit-small", "Rename the variable x to count and reply with the line only: let x = items.len();", Re(r"let count = items\.len\(\);")),
     item("code:edit-small", "Reply with the Rust expression only that checks if n is even.", Re(r"n\s*%\s*2\s*==\s*0")),
@@ -557,7 +562,7 @@ pub fn is_reasoning_model(
 
 /// The models a class may rank: usable profile, live or degraded, in the plan pool (`included`), and it fits.
 /// Balanced/Quality (and classes that [`capabilities::class_need`] marks) drop non-reasoning models.
-fn table_candidates<'a>(inp: &'a TableInputs<'_>, class: &str) -> Vec<&'a String> {
+fn table_candidates<'a>(inp: &'a TableInputs<'_>, class: &str, now_ms: u64) -> Vec<&'a String> {
     let sq = SpeedQuality::of(class);
     let need = super::capabilities::class_need(class);
     let want_reasoning = sq.needs_reasoning() || need.require_reasoning;
@@ -567,7 +572,7 @@ fn table_candidates<'a>(inp: &'a TableInputs<'_>, class: &str) -> Vec<&'a String
         .filter(|(id, r)| {
             matches!(r.state, ModelState::Live | ModelState::Degraded)
                 && inp.profiles.get(*id).is_some_and(|p| p.usable)
-                && policy::fits_any_cost(inp.reg, inp.profiles, id, class_fit(class), u64::MAX / 2)
+                && policy::fits_any_cost(inp.reg, inp.profiles, id, class_fit(class), now_ms)
                 // Evals spend only the plan pool: never a key, a Fast variant or a premium route.
                 && probe_class(inp.reg, inp.reg.entitlement.credential, id) == CostClass::Included
                 && (class != "desktop:soft" || inp.profiles.get(*id).is_some_and(|p| p.probe.caching == Some(true)))
@@ -578,10 +583,13 @@ fn table_candidates<'a>(inp: &'a TableInputs<'_>, class: &str) -> Vec<&'a String
 }
 
 /// The (model, effort) pairs to evaluate and the classes each covers.
-pub fn eval_pairs(inp: &TableInputs<'_>) -> Vec<(String, Option<String>, Vec<&'static str>)> {
+pub fn eval_pairs(
+    inp: &TableInputs<'_>,
+    now_ms: u64,
+) -> Vec<(String, Option<String>, Vec<&'static str>)> {
     let mut pairs: BTreeMap<(String, Option<String>), Vec<&'static str>> = BTreeMap::new();
     for row in CLASS_TABLE {
-        for id in table_candidates(inp, row.class) {
+        for id in table_candidates(inp, row.class, now_ms) {
             if let Some(effort) = row_effort(row.class, inp.profiles.get(id), inp.reg, id) {
                 pairs
                     .entry((id.clone(), effort))
@@ -617,7 +625,7 @@ pub fn build_table_with_catalog(
         let need = super::capabilities::class_need(row.class);
         let (wc, wl) = sq.weights();
         let mut rows: Vec<TableRow> = Vec::new();
-        for id in table_candidates(inp, row.class) {
+        for id in table_candidates(inp, row.class, now_ms) {
             let p = inp.profiles.get(id);
             let Some(effort) = row_effort(row.class, p, inp.reg, id) else {
                 continue;
@@ -756,7 +764,7 @@ fn estimate(call: &ProbeCall) -> u64 {
 pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>) -> EvalRun {
     let mut run = EvalRun::default();
     let mut max_reasoning = EVAL_REASONING_ALLOWANCE;
-    for (model, effort, classes) in eval_pairs(inp) {
+    for (model, effort, classes) in eval_pairs(inp, grokhub_core::now_ms()) {
         let hash = inp
             .profiles
             .get(&model)
@@ -768,6 +776,9 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                 continue;
             }
             let items = eval_items(class);
+            if items.is_empty() {
+                continue;
+            }
             let calls: Vec<ProbeCall> = items
                 .iter()
                 .map(|i| eval_call(&model, effort.as_deref(), i))
@@ -780,7 +791,8 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                 run.capped = true;
                 continue;
             }
-            let mut passed = 0;
+            let mut passed = 0u32;
+            let mut completed = 0u32;
             for (item, call) in items.iter().zip(&calls) {
                 if !(env.guard)() {
                     return run;
@@ -791,6 +803,7 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                 max_reasoning = max_reasoning.max(reply.reasoning_tokens);
                 (env.on_call)(call, &reply);
                 if (200..300).contains(&reply.status) {
+                    completed += 1;
                     cache
                         .latencies
                         .entry(key.clone())
@@ -801,11 +814,13 @@ pub fn run_evals(inp: &TableInputs<'_>, cache: &mut EvalCache, env: EvalEnv<'_>)
                     }
                 }
             }
-            cache
-                .scores
-                .entry(key.clone())
-                .or_default()
-                .insert(class.to_string(), (passed, items.len() as u32));
+            if completed == items.len() as u32 {
+                cache
+                    .scores
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(class.to_string(), (passed, completed));
+            }
         }
     }
     run
@@ -965,7 +980,7 @@ pub fn rebuild(config_dir: &Path, eval: Option<EvalEnv<'_>>, force: bool, now_ms
     let mut cache: EvalCache = read_json(&eval_cache_path(config_dir)).unwrap_or_default();
     let mut run = EvalRun::default();
     if let Some(env) = eval {
-        if !eval_pairs(&inp).is_empty() && cache.take_build(now_ms) {
+        if !eval_pairs(&inp, now_ms).is_empty() && cache.take_build(now_ms) {
             run = run_evals(&inp, &mut cache, env);
         }
     }
@@ -995,5 +1010,84 @@ pub fn rebuild(config_dir: &Path, eval: Option<EvalEnv<'_>>, force: bool, now_ms
         version: if written { table.version } else { old.version },
         eval: run,
         joined,
+    }
+}
+
+#[cfg(test)]
+mod reason_eval_tests {
+    use super::*;
+
+    #[test]
+    fn chat_reason_has_eval_items_and_ghost_strikes_respect_now_ms() {
+        assert_eq!(eval_items("chat:reason").len(), 5);
+        let mut reg = Registry::default();
+        let mut rec = grokhub_core::model_registry::ModelRecord::default();
+        rec.meta.id = "grok-4.7".into();
+        rec.sources = vec![grokhub_core::model_registry::SourceKind::XaiApi];
+        rec.not_found = vec![10_000, 20_000];
+        reg.models.insert("grok-4.7".into(), rec);
+        let mut profiles = BTreeMap::new();
+        let mut prof = ModelProfile::default();
+        prof.usable = true;
+        profiles.insert("grok-4.7".into(), prof);
+        let inp = TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        };
+        assert!(table_candidates(&inp, "chat:default", 25_000).is_empty());
+    }
+
+    #[test]
+    fn run_evals_does_not_cache_zero_quality_when_transport_fails() {
+        struct FailTransport;
+        impl ProbeTransport for FailTransport {
+            fn send(&mut self, _call: &ProbeCall) -> Result<ProbeReply, String> {
+                Err("503 outage".into())
+            }
+        }
+
+        let mut reg = Registry::default();
+        reg.entitlement.credential = grokhub_core::model_registry::Credential::Plan;
+        let meta = grokhub_core::model_registry::ModelMeta {
+            id: "grok-4.7".into(),
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            api_shape: Some("responses".into()),
+            ..Default::default()
+        };
+        reg.apply_refresh(
+            &[grokhub_core::model_registry::Listing::new(
+                grokhub_core::model_registry::SourceKind::XaiApi,
+                vec![meta.clone()],
+            )],
+            &[],
+            1,
+        );
+        let mut prof = ModelProfile::default();
+        prof.usable = true;
+        prof.source_hash = "h1".into();
+        prof.metadata.efforts = meta.efforts.clone();
+        let mut profiles = BTreeMap::new();
+        profiles.insert("grok-4.7".into(), prof);
+        let inp = TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        };
+        let mut cache = EvalCache::default();
+        let mut tr = FailTransport;
+        let mut guard = || true;
+        let mut on_call = |_: &ProbeCall, _: &ProbeReply| {};
+        let run = run_evals(
+            &inp,
+            &mut cache,
+            EvalEnv {
+                transport: &mut tr,
+                guard: &mut guard,
+                on_call: &mut on_call,
+            },
+        );
+        assert!(run.calls > 0);
+        let key = cache_key("h1", Some("medium"));
+        assert_eq!(cache.quality(&key, "chat:default"), None);
     }
 }

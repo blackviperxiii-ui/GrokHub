@@ -46,7 +46,7 @@ fn the_manifest_comes_only_from_this_repos_releases() {
         manifest_url(&release(
             "https://example.org/blackviperxiii-ui/GrokHub/releases/download/v3.5.0-beta.48/latest.json"
         )),
-        Err("the update manifest isn't from Loadout's GitHub releases".to_string())
+        Err("the update manifest isn't from Nyx Agent's GitHub releases".to_string())
     );
     let mut none = release(good);
     none.assets.clear();

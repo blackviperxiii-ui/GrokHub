@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  queuedItems,
-  queuePlace,
-  queueSpot,
   CHAT_TITLE,
   DONE_TTL_MS,
   chatActivity,
@@ -98,22 +95,22 @@ describe("chatActivity", () => {
     expect(fold([{ kind: "done", stop: "halted" }], running)).toMatchObject({ status: "done", detail: "Halted" });
   });
 
-  it("a permission ask or a plan waits on the user", () => {
+  it("a permission ask or the agent's question waits on the user", () => {
     expect(
       fold([{ kind: "permission", id: "p1", title: "Run npm test", action: "run", reason: "" }]),
     ).toMatchObject({ status: "waiting", detail: "Needs your OK: Run npm test" });
     const plan: ChatEvent = {
       kind: "elicit",
       id: "e1",
-      server: "Plan",
-      message: "Step 1",
+      server: "Question",
+      message: "Which branch?",
       mode: "form",
       url: "",
       fieldName: null,
       fieldTitle: "",
       secret: false,
     };
-    expect(fold([plan])).toMatchObject({ status: "waiting", detail: "Plan ready for your OK" });
+    expect(fold([plan])).toMatchObject({ status: "waiting", detail: "Asks: Which branch?" });
   });
 
   it("a Deny from a notification puts the waiting turn back to running", () => {
@@ -192,7 +189,7 @@ describe("routines and the dock list", () => {
     expect(pruneActivity(fresh, now)).toBe(fresh);
   });
 
-  it("a queue reads as x of y running", () => {
+  it("the summary counts each status and the list puts running first", () => {
     const item = (key: string, status: ActivityItem["status"]): ActivityItem => ({
       key,
       kind: "chat",
@@ -202,37 +199,15 @@ describe("routines and the dock list", () => {
       steps: 0,
       at: 1,
     });
-    expect(dockSummary([item("a", "running"), item("q1", "queued")])).toBe("1 of 2 running");
-    expect(dockSummary([item("q1", "queued"), item("q2", "queued")])).toBe("2 queued");
-    expect(
-      dockSummary([item("w", "waiting"), item("a", "running"), item("q1", "queued"), item("q2", "queued"), item("d", "done")]),
-    ).toBe("1 waiting · 1 of 3 running · 1 done");
+    expect(dockSummary([item("w", "waiting"), item("a", "running"), item("b", "running"), item("d", "done")])).toBe(
+      "1 waiting · 2 running · 1 done",
+    );
     expect(dockSummary([item("a", "running")])).toBe("1 running");
     expect(dockSummary([])).toBe("");
-    // Queued sits after running and before results in the list.
-    expect(dockItems([item("d", "done"), item("q", "queued"), item("a", "running")], 1).map((i) => i.key)).toEqual([
+    expect(dockItems([item("d", "done"), item("f", "failed"), item("a", "running")], 1).map((i) => i.key)).toEqual([
       "a",
-      "q",
+      "f",
       "d",
-    ]);
-  });
-
-  it("queued rows keep their order and say where they stand", () => {
-    const rows = queuedItems("shell-c1", ["then deploy\nwith care", "  ", "x".repeat(60)]);
-    expect(rows.map((r) => r.detail)).toEqual(["Next up", "2nd in line", "3rd in line"]);
-    expect(rows[0].title).toBe("then deploy");
-    expect(rows[2].title).toBe(`${"x".repeat(47)}…`);
-    expect(dockItems([...rows].reverse(), 1).map((r) => r.key)).toEqual(rows.map((r) => r.key));
-    expect(queueSpot(rows[2].key)).toEqual({ conversationId: "shell-c1", index: 2 });
-    expect(queueSpot("chat:shell-c1")).toBeNull();
-    expect([10, 11, 12, 13, 21, 22, 23].map((n) => queuePlace(n - 1))).toEqual([
-      "10th in line",
-      "11th in line",
-      "12th in line",
-      "13th in line",
-      "21st in line",
-      "22nd in line",
-      "23rd in line",
     ]);
   });
 });

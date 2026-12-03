@@ -188,6 +188,162 @@ pub fn hold_during(text: &str, live: impl FnOnce() -> Option<LiveMatch>) -> Opti
     live().map(|m| refusal(&m))
 }
 
+/// One structured behavioral coaching note extracted from a non-noise
+/// contextual AMR card (`learned`, `continue_learning`, `why_saved`, `category`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoachingNote {
+    pub category: String,
+    pub learned: String,
+    pub continue_learning: String,
+    pub why_saved: String,
+}
+
+/// Compact behavioral coaching brief surfacing active `continue_learning` loops
+/// and verified execution habits for the agent harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoachingBrief {
+    pub notes: Vec<CoachingNote>,
+    pub active_loops: Vec<String>,
+}
+
+impl CoachingBrief {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.active_loops.is_empty()
+    }
+
+    /// Render plain-text coaching guidance prioritizing active `continue_learning`
+    /// loops so execution habits refine across turns instead of repeating mistakes.
+    pub fn render(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("Behavioral coaching from contextual memory:\n");
+        if !self.active_loops.is_empty() {
+            out.push_str("Continue learning (refine across turns):\n");
+            for line in &self.active_loops {
+                if crate::is_plain_text(line) {
+                    out.push_str(&format!("- {line}\n"));
+                }
+            }
+        }
+        let learned_lines: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|n| !n.learned.is_empty())
+            .map(|n| {
+                if n.why_saved.is_empty() {
+                    format!("[{}] {}", n.category, n.learned)
+                } else {
+                    format!("[{}] {} ({})", n.category, n.learned, n.why_saved)
+                }
+            })
+            .filter(|line| crate::is_plain_text(line))
+            .collect();
+        if !learned_lines.is_empty() {
+            out.push_str("Learned execution habits:\n");
+            for line in learned_lines {
+                out.push_str(&format!("- {line}\n"));
+            }
+        }
+        out.trim_end().to_string()
+    }
+}
+
+fn coaching_brief_from_habits(
+    habits: Vec<crate::learn::habit::ContextHabit>,
+    max_notes: usize,
+) -> CoachingBrief {
+    if max_notes == 0 || habits.is_empty() {
+        return CoachingBrief::default();
+    }
+    let mut notes = Vec::new();
+    let mut active_loops = Vec::new();
+    for h in habits.into_iter().take(max_notes) {
+        if let Some(loop_line) = h.loop_line() {
+            active_loops.push(loop_line);
+        }
+        let learned = h.habit_text().to_string();
+        if !learned.is_empty() || !h.continue_learning.is_empty() {
+            notes.push(CoachingNote {
+                category: h.category,
+                learned,
+                continue_learning: h.continue_learning,
+                why_saved: h.why_saved,
+            });
+        }
+    }
+    CoachingBrief {
+        notes,
+        active_loops,
+    }
+}
+
+/// Build a behavioral coaching brief from eligible contextual AMR nodes,
+/// excluding `is_raw_chat_noise_node`, stale cards, and non-durable fragments.
+pub fn coaching_brief(nodes: &[crate::amr::Node], now_ms: u64, max_notes: usize) -> CoachingBrief {
+    let habits = crate::learn::habit::extract_context_habits(nodes, now_ms);
+    coaching_brief_from_habits(habits, max_notes)
+}
+
+/// Build a turn-relevant coaching brief, matching `user_ask` keywords while
+/// always prioritizing active `continue_learning` loops.
+pub fn relevant_coaching_brief(
+    nodes: &[crate::amr::Node],
+    user_ask: &str,
+    now_ms: u64,
+    max_notes: usize,
+) -> CoachingBrief {
+    if max_notes == 0 {
+        return CoachingBrief::default();
+    }
+    let mut habits = crate::learn::habit::extract_context_habits(nodes, now_ms);
+    if habits.is_empty() {
+        return CoachingBrief::default();
+    }
+    let ask_words: std::collections::HashSet<String> = words(user_ask)
+        .into_iter()
+        .filter(|w| w.len() >= 3)
+        .collect();
+    if !ask_words.is_empty() {
+        let overlap = |h: &crate::learn::habit::ContextHabit| -> usize {
+            let combined = format!(
+                "{} {} {} {}",
+                h.category,
+                h.habit_text(),
+                h.continue_learning,
+                h.why_saved
+            );
+            words(&combined)
+                .into_iter()
+                .filter(|w| ask_words.contains(w))
+                .count()
+        };
+        habits.sort_by(|a, b| {
+            b.has_active_loop()
+                .cmp(&a.has_active_loop())
+                .then_with(|| overlap(b).cmp(&overlap(a)))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| b.evidence.cmp(&a.evidence))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+    }
+    coaching_brief_from_habits(habits, max_notes)
+}
+
+/// Convenience wrapper reading live nodes directly from an [`crate::amr::AmrStore`].
+pub fn coaching_brief_from_store(
+    store: &crate::amr::AmrStore,
+    user_ask: Option<&str>,
+    now_ms: u64,
+    max_notes: usize,
+) -> CoachingBrief {
+    let (nodes, _) = store.recallable();
+    match user_ask {
+        Some(ask) => relevant_coaching_brief(&nodes, ask, now_ms, max_notes),
+        None => coaching_brief(&nodes, now_ms, max_notes),
+    }
+}
+
 #[cfg(test)]
 #[path = "live_coaching_tests.rs"]
 mod tests;

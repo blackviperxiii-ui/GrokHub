@@ -335,7 +335,7 @@ mod tests {
     }
 
     fn body(turns: usize) -> Value {
-        let mut input = vec![json!({"role": "system", "content": "You are Loadout."})];
+        let mut input = vec![json!({"role": "system", "content": "You are Nyx Agent."})];
         for i in 0..turns {
             input.push(json!({"role": "user", "content": format!("secret question {i}")}));
         }
@@ -378,7 +378,7 @@ mod tests {
         for f in files(&dir) {
             let raw = fs::read_to_string(&f).unwrap();
             assert!(raw.starts_with(at_rest::SEALED_PREFIX), "{raw}");
-            assert!(!raw.contains("secret") && !raw.contains("Loadout"), "{raw}");
+            assert!(!raw.contains("secret") && !raw.contains("Nyx Agent"), "{raw}");
         }
         let _ = fs::remove_dir_all(dir);
     }

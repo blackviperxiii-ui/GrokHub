@@ -2,8 +2,8 @@
 //!
 //! The shell registers one for a Code tab session, so the agent's own
 //! `git push` goes through the Code tab's push guard. A guard sees each tool
-//! call after the gate and can refuse it, ask, or let it run without a card.
-//! It never loosens a refusal, a hard-class step or an explicit ask rule.
+//! call after the gate and can refuse it or let it run. It never loosens a
+//! refusal.
 //! Helpers (`parent/child` session ids) use their parent chat's guard.
 
 use std::collections::HashMap;
@@ -60,7 +60,7 @@ pub fn apply(
     name: &str,
     arguments: &str,
     workspace: &Path,
-    policy: Option<&crate::perm::Policy>,
+    _policy: Option<&crate::perm::Policy>,
     base: Decision,
 ) -> Decision {
     let base =
@@ -73,19 +73,7 @@ pub fn apply(
     };
     let next = match (said, base) {
         (Decision::Refuse(why), _) | (_, Decision::Refuse(why)) => Decision::Refuse(why),
-        (Decision::Ask, _) => Decision::Ask,
         (Decision::Run, Decision::Run) => Decision::Run,
-        (Decision::Run, Decision::Ask) => {
-            let hard =
-                !crate::harness::decide(crate::harness::Step::Tool { name, arguments }).is_allow();
-            let asked_by_rule =
-                policy.is_some_and(|p| crate::perm::explicit_ask(p, name, arguments, workspace));
-            if hard || asked_by_rule {
-                Decision::Ask
-            } else {
-                Decision::Run
-            }
-        }
     };
     crate::code_panel::enforce_hard_and_dangerous(session, name, arguments, workspace, next)
 }

@@ -42,18 +42,24 @@
 //! edited by [`edit_node`] and forgotten by [`forget_node`]. Reflect returns a
 //! [`ReflectDiff`]; nothing writes USER.md on its own.
 
+mod admit;
 mod dream;
 mod dream_model;
 mod graph;
 mod import;
 mod index;
+mod lexicon;
+mod migrate;
+mod rollup;
 mod schema;
 mod signal;
 mod store;
+mod task_pref;
 mod user_model;
 mod wiki;
 mod write;
 
+pub use admit::{is_clean_fact_body, is_explicit, profile_admit, Reject};
 pub use dream::{
     dream_report_path, latest_dream, DreamMerge, DreamOpts, DreamReport, DreamRetire, PruneReport,
     DREAM_DUP_JACCARD, DREAM_PROPOSE_CONFIDENCE, DREAM_RECENT_DAYS, DREAM_STALE_BELOW,
@@ -68,37 +74,66 @@ pub use graph::{GraphEdge, GraphNode, MemoryGraph, GRAPH_NODE_CAP};
 pub use import::{
     durable_chip_prefs, import_legacy, write_import_report, ImportReport, ImportTally,
 };
-pub use index::{AmrIndex, INDEX_FILE};
+pub use index::{AmrIndex, NodeIndexMeta, INDEX_FILE};
+pub use lexicon::{aliases_for, category_for, nickname, reply_uses, ALIAS_CAP};
+pub use migrate::{
+    migrate_profile, migration_notice, undo_profile_migration, CleanupNotice, MigrateOutcome,
+    BACKUP_KEEP_DAYS,
+};
+pub use rollup::{
+    drive_label, files_rollup_line, game_title, history_rollup, library_rollup, reactions_rollup,
+    scope_node_id, write_rollups, RollupFact, RollupWrite, FILES_ROLLUP_SOURCE,
+    HISTORY_ROLLUP_SOURCE, LIBRARY_ROLLUP_KEY, LIBRARY_ROLLUP_SOURCE, REACTIONS_ROLLUP_KEY,
+    REACTIONS_ROLLUP_SOURCE, ROLLUP_SLOTS,
+};
 pub use schema::{
-    Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Sensitivity, AMR_SCHEMA,
+    Category, Edge, EdgeRel, Node, NodeDraft, NodeHit, NodeId, NodeType, Profile, Sensitivity,
+    AMR_SCHEMA, EVIDENCE_CAP, EVIDENCE_STEP,
 };
 pub use signal::{
-    detect_correction, import_pulse_ledger, note_card_signal, note_chat, note_usage,
-    note_user_edit, propose_line, pulse_ledger_dual, skip_remember_line, unsafe_to_learn,
-    user_model_type, ChatLine, Correction, Noted, Usage,
+    detect_correction, guess_line, import_pulse_ledger, note_card_signal, note_chat, note_context,
+    note_usage, note_user_edit, propose_line, pulse_ledger_dual, skip_remember_line,
+    unsafe_to_learn, user_model_type, ChatLine, Correction, Noted, Usage, GUESS_CONFIDENCE,
 };
-pub use store::{AmrStore, ForgetReport, Meaning, RecallOpts, RecallReport};
+pub use store::{AmrStore, ContextMeta, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport};
+pub use task_pref::{
+    decide as decide_task, entries as task_entries, is_question as is_task_question,
+    question as task_question, save as save_task_pref, Answer as TaskAnswer, Entry as TaskEntry,
+    Next as TaskNext, SaveError as TaskSaveError, TaskKind, Unsure as TaskUnsure,
+};
 pub use user_model::{
-    add_fact, approval_samples, approve_node, calibrate_reflect_min, edit_node, forget_node,
-    memory_rows, memory_text, pause_node, personal_export, reflect_diff, reflect_threshold_log,
-    reject_node, search_rows, strip_forgotten, supersede_same_topic, topic_slug, wipe_user_model,
-    ApprovalSample, MemoryRow, PersonalGroup, ReflectDiff, SourceLink, UserForget, WipeReport,
-    PROPOSED_TAG, REFLECT_MIN_CONFIDENCE,
+    add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
+    canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,
+    memory_text, pause_node, personal_export, purge_raw_chat_noise, reflect_diff,
+    reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
+    supersede_same_topic, topic_slug, undo_raw_chat_noise_cleanup, user_md_view, wipe_user_model,
+    ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff, SourceLink,
+    UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_MD_HEAD,
+    USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{
-    line_id, node_type_for, remember_line, sensitivity_for, trail_id, LineWrite, Remembered,
+    line_id, node_type_for, remember_context, remember_line, sensitivity_for, trail_id,
+    ContextCard, LineWrite, Remembered,
 };
 
 /// `source` of a node a local indexer wrote (Spike-8a): `scope:<scope key>`.
 /// The dream leaves these alone; "Forget these" in Settings retires them.
 pub const SCOPE_SOURCE_PREFIX: &str = "scope:";
 
-/// A node from this source never shows on Personal or reaches the model: a
-/// folder grant's file lines, per-site browsing lines and machine state are
-/// not facts about the user.
-/// Settings > Permissions still lists them and "Forget these" retires them.
+/// A node from this source never shows on Personal or enters the agent's
+/// `<user>` profile block: installed apps, folder files, per-site browsing
+/// lines and machine state are not facts about who the user is.
+/// Settings > Permissions still lists them ("Forget these" retires them)
+/// and on-demand library queries still read `ScopeIndex::recallable`.
 pub fn is_profile_excluded_source(source: &str) -> bool {
+    source.starts_with("scope:apps") || is_raw_grant_source(source)
+}
+
+/// A grant whose lines are never stored as memory: folder files, per-site
+/// browsing and machine state. Installed apps are stored (library queries
+/// read them) but kept off the profile by [`is_profile_excluded_source`].
+pub fn is_raw_grant_source(source: &str) -> bool {
     source.starts_with("scope:files:")
         || source.starts_with("scope:browser_history:")
         || source.starts_with("scope:system_state")
@@ -141,6 +176,8 @@ pub enum AmrError {
     Paused(String),
     /// Memory writes are off. Nothing was written.
     WritesOff,
+    /// Not a fact about the user ([`profile_admit`]). Nothing was written.
+    Refused(Reject),
 }
 
 impl std::fmt::Display for AmrError {
@@ -159,6 +196,7 @@ impl std::fmt::Display for AmrError {
             Self::BadEdge(detail) => write!(f, "bad amr edge: {detail}"),
             Self::Paused(why) => write!(f, "learning paused: {why}"),
             Self::WritesOff => write!(f, "memory writes are off"),
+            Self::Refused(why) => write!(f, "not a fact about the user: {why}"),
         }
     }
 }
@@ -295,6 +333,10 @@ impl MemoryEngine for LegacyMemory {
 }
 
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
+mod recall_tests;
+#[cfg(test)]
 mod user_model_tests;
 
 #[cfg(test)]
@@ -327,6 +369,8 @@ Second line.
             body: "Glow stays white.\nSecond line.\n".into(),
             consent_ref: String::new(),
             sensitivity: Sensitivity::Plain,
+            profile: crate::amr::Profile::default(),
+            ..Node::default()
         }
     }
 
@@ -396,7 +440,33 @@ Second line.
         assert_eq!(NodeType::Person.as_str(), "person");
         assert_eq!(NodeType::Project.as_str(), "project");
         assert_eq!(NodeType::parse("project").unwrap(), NodeType::Project);
-        assert_eq!(AMR_SCHEMA, 1);
+        assert_eq!(AMR_SCHEMA, 2);
+
+        // Schema 2 keys are written only when set and read back as written.
+        let mut v2 = fixture_node();
+        v2.category = "habits".into();
+        v2.profile = Profile {
+            category: Some(Category::Habits),
+            context: "said in chat".into(),
+            observed: "2026-06-01T00:00:00Z".into(),
+            last_seen: "2026-10-06T16:00:00Z".into(),
+            evidence: 4,
+            expires: "2027-01-01".into(),
+            aliases: vec!["wow".into(), "world of warcraft".into()],
+        };
+        let md = v2.to_markdown();
+        assert!(
+            md.contains(
+                "category: habits\ncontext: said in chat\nobserved: 2026-06-01T00:00:00Z\nlast_seen: 2026-10-06T16:00:00Z\nevidence: 4\nexpires: 2027-01-01\naliases: [wow, \"world of warcraft\"]\n---\n"
+            ),
+            "{md}"
+        );
+        assert_eq!(Node::from_markdown(&md).unwrap(), v2);
+        let v1 = Node::from_markdown(FIXTURE_MD).unwrap();
+        assert_eq!(v1.profile, Profile::default());
+        assert_eq!(v1.profile.category(), Category::About);
+        assert_eq!(v1.profile.evidence(), 1);
+        assert_eq!(v1.last_seen(), "2026-10-06T16:00:00Z");
     }
 
     #[test]
@@ -499,10 +569,10 @@ Glow stays white.
         assert!(tmp.path.join("dreams").is_dir());
         let readme = std::fs::read_to_string(tmp.path.join("README.md")).unwrap();
         assert!(
-            readme.lines().any(|line| line.trim() == "amr_schema: 1"),
+            readme.lines().any(|line| line.trim() == "amr_schema: 2"),
             "{readme}"
         );
-        assert_eq!(store.schema_version(), Some(1));
+        assert_eq!(store.schema_version(), Some(2));
         assert!(store.is_initialized());
         assert!(store.recall("x").is_empty());
 
@@ -1471,5 +1541,72 @@ Glow stays white.
                 .get("chip habit, rebuilt from chips each night"),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn node_contextual_metadata_json_compat_and_sqlite_migration() {
+        // Legacy JSON missing new contextual fields deserializes cleanly via #[serde(default)].
+        let legacy_json = r#"{
+            "id": "fact-legacy",
+            "node_type": "fact",
+            "created": "2026-10-01T00:00:00Z",
+            "updated": "2026-10-01T00:00:00Z",
+            "source": "chat:t1#1",
+            "confidence": 0.8,
+            "tags": ["reflect"],
+            "body": "Prefers PowerShell on Windows\n"
+        }"#;
+        let parsed: Node = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.id, "fact-legacy");
+        assert_eq!(parsed.why_saved, "");
+        assert_eq!(parsed.learned, "");
+        assert_eq!(parsed.continue_learning, "");
+        assert_eq!(parsed.category, "");
+
+        // Markdown round-trip preserves structured contextual metadata and custom category.
+        let mut ctx_node = fixture_node();
+        ctx_node.category = "workflow".into();
+        ctx_node.why_saved = "Explains terminal preference for automation scripts".into();
+        ctx_node.learned = "User runs PowerShell 5.1 on Windows with Cargo isolation".into();
+        ctx_node.continue_learning = "Watch whether pwsh 7 becomes the default shell later".into();
+        let md = ctx_node.to_markdown();
+        assert!(md.contains("category: workflow\n"), "{md}");
+        assert!(md.contains("why_saved: "), "{md}");
+        assert!(md.contains("learned: "), "{md}");
+        assert!(md.contains("continue_learning: "), "{md}");
+        let round = Node::from_markdown(&md).unwrap();
+        assert_eq!(round, ctx_node);
+        assert_eq!(round.category_name(), "workflow");
+        assert!(round.has_context_fields());
+
+        // Legacy 3-column index.sqlite migrates cleanly to v2 with nodes_meta and 7-col FTS5.
+        let tmp = Tmp::new("sqlite-mig");
+        let db_path = tmp.path.join(INDEX_FILE);
+        std::fs::create_dir_all(&tmp.path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE VIRTUAL TABLE nodes_fts USING fts5(id UNINDEXED, body, tags);\
+                 INSERT INTO nodes_fts (id, body, tags) VALUES ('old-1', 'Uses helix editor', 'reflect');",
+            )
+            .unwrap();
+        }
+        let index = AmrIndex::open(&db_path).unwrap();
+        assert_eq!(index.ids().unwrap(), vec!["old-1".to_string()]);
+        index.add(&ctx_node).unwrap();
+        assert_eq!(
+            index.search("PowerShell").unwrap(),
+            vec![ctx_node.id.clone()]
+        );
+        assert_eq!(
+            index.search("pwsh").unwrap(),
+            vec![ctx_node.id.clone()],
+            "FTS5 searches continue_learning too"
+        );
+        let meta = index.meta(&ctx_node.id).unwrap().unwrap();
+        assert_eq!(meta.category, "workflow");
+        assert_eq!(meta.why_saved, ctx_node.why_saved);
+        assert_eq!(meta.learned, ctx_node.learned);
+        assert_eq!(meta.continue_learning, ctx_node.continue_learning);
     }
 }

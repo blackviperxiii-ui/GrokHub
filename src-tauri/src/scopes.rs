@@ -1,4 +1,4 @@
-//! Settings → Permissions, "What Loadout can read": one row per learning
+//! Settings → Permissions, "What Nyx Agent can read": one row per learning
 //! scope, every one off until the user allows it. The same consent ledger,
 //! words and checks as the cabin's `scope_ui.rs`, so a scope allowed in one
 //! app shows in the other.
@@ -255,7 +255,7 @@ pub fn view(config_dir: &Path, now: u64) -> ScopesView {
                         title: scope_label(&g.source),
                         hint: format!("On since {since}. {rest}"),
                         detail,
-                        learned: learned(&g.source, index.for_scope(&g.source)),
+                        learned: learned(&g.source, &index.for_grant(&g.source)),
                     }
                 })
                 .collect();
@@ -354,7 +354,8 @@ pub fn revoke(config_dir: &Path, id: &str) -> String {
     }
 }
 
-/// "Forget these" on one granted row: every fact it taught is tombstoned.
+/// "Forget these" on one granted row: every fact it taught is tombstoned,
+/// its summary facts (`scope-summary:` rollups) included.
 /// The grant stays; only Revoke stops the reading.
 pub fn forget(config_dir: &Path, id: &str) -> String {
     let ledger = ConsentLedger::load(config_dir);
@@ -369,7 +370,7 @@ pub fn forget(config_dir: &Path, id: &str) -> String {
         return "That grant is already gone.".into();
     };
     let ids: Vec<String> = ScopeIndex::load(config_dir)
-        .for_scope(&source)
+        .for_grant(&source)
         .iter()
         .map(|f| f.id.clone())
         .collect();

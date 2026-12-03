@@ -2,7 +2,7 @@
 //! GetPublishedFileDetails`), search and browse only with the user's own
 //! Steam Web API key (`IPublishedFileService/QueryFiles`). Without a key the
 //! page offers the Workshop itself in Steam. Steam downloads what the user
-//! subscribes to; Loadout only reads what Steam installed.
+//! subscribes to; Nyx Agent only reads what Steam installed.
 
 use serde_json::Value;
 

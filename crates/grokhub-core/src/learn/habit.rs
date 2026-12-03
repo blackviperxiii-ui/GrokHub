@@ -14,10 +14,15 @@
 //! Ids only: the skill's name, the part of the day and the setting. Never
 //! what was asked.
 
+use sha2::{Digest, Sha256};
+
 use super::belief::Beliefs;
 use super::decide::{Area, Proposal};
 use super::ladder::{step, Step, Undo};
 use super::signal::{Kind, Signal, Subject};
+use crate::amr::{
+    is_profile_excluded_source, is_raw_chat_noise_node, Category, Node, NodeType, PROPOSED_TAG,
+};
 use crate::chips::{ChipKind, QuickChip};
 use crate::skill::SkillMd;
 
@@ -268,4 +273,307 @@ pub fn chip(habit: &Habit, skills: &[SkillMd], score: f32) -> Option<QuickChip> 
         hint: format!("You often run this {}", when(habit.part, habit.gaming)),
         primary: false,
     })
+}
+
+/// Raw QA / shell / tool-steering markers that must never enter contextual habits,
+/// coaching briefs, or Pulse topics even when phrased as an ongoing action.
+const RAW_CHAT_COMMAND_MARKERS: &[&str] = &[
+    "qa check",
+    "smoke check",
+    "sanity check",
+    "reply with just",
+    "reply only with",
+    "respond with just",
+    "respond with only",
+    "answer with just",
+    "answer only with",
+    "run the shell command",
+    "run shell command",
+    "execute the command",
+    "execute command",
+    "don't just plan",
+    "dont just plan",
+    "do not just plan",
+    "summarize when done",
+    "actually investigate",
+    "drive the desktop now",
+    "look_at_screen",
+    "run_command",
+    "computer-use",
+    "computer use tool",
+    "read the card",
+    "work that card",
+    "working that card",
+    "continue working",
+    "you stopped again",
+    "keep going",
+    "(previous ask:",
+];
+
+/// Sanitize a contextual memory field (`body`, `learned`, `why_saved`, or
+/// `continue_learning`), rejecting secrets, raw chat chitchat, ephemeral
+/// questions, redirects, and QA/shell command prompts.
+pub fn sanitize_context_field(raw: &str, allow_action_verb: bool) -> Option<String> {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || !crate::is_plain_text(&clean) {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if clean.starts_with("New direction:")
+        || lower.contains("(previous ask:")
+        || crate::learning::is_greeting_chitchat(&clean)
+        || crate::learning::is_ephemeral_question(&clean)
+        || RAW_CHAT_COMMAND_MARKERS.iter().any(|m| lower.contains(m))
+    {
+        return None;
+    }
+    if !allow_action_verb && !crate::learning::is_durable_fact(&clean) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// True when an AMR node is a non-noise, non-stale, non-excluded user-model
+/// insight safe to feed into behavioral habits, coaching, and Pulse.
+pub fn is_eligible_context_node(node: &Node, now_ms: u64) -> bool {
+    if !node.node_type.is_user_model()
+        || is_profile_excluded_source(&node.source)
+        || is_raw_chat_noise_node(node)
+        || node.is_stale(now_ms)
+        || node.tags.iter().any(|t| t == PROPOSED_TAG)
+    {
+        return false;
+    }
+    let body_trimmed = node.body.trim();
+    if !body_trimmed.is_empty() && sanitize_context_field(body_trimmed, false).is_none() {
+        return false;
+    }
+    let has_body = sanitize_context_field(body_trimmed, false).is_some();
+    let has_learned = sanitize_context_field(&node.learned, false).is_some();
+    has_body || has_learned
+}
+
+/// A structured behavioral habit and/or active learning loop extracted from a
+/// synthesized AMR contextual card (`learned`, `continue_learning`, `why_saved`,
+/// `category`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextHabit {
+    pub node_id: String,
+    pub category: String,
+    pub summary: String,
+    pub why_saved: String,
+    pub learned: String,
+    pub continue_learning: String,
+    pub confidence: f32,
+    pub evidence: u32,
+    pub updated: String,
+}
+
+fn safe_subject_slug(category: &str, key_material: &str) -> String {
+    let cat: String = category
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cat = cat.trim_matches('-');
+    let cat = if cat.is_empty() { "about" } else { cat };
+    let cat_short: String = cat.chars().take(16).collect();
+    let digest = Sha256::digest(key_material.as_bytes());
+    let hex_part = &hex::encode(digest)[..16];
+    format!("{cat_short}/{hex_part}")
+}
+
+impl ContextHabit {
+    /// True when the card carries an active `continue_learning` improvement loop.
+    pub fn has_active_loop(&self) -> bool {
+        !self.continue_learning.is_empty()
+    }
+
+    /// Stable, plain-word-free belief subject (`context:<cat>/<hash>`) for this habit.
+    pub fn subject(&self) -> Option<Subject> {
+        let material = format!("{}:{}:{}", self.category, self.node_id, self.habit_text());
+        Subject::new("context", &safe_subject_slug(&self.category, &material))
+    }
+
+    /// Stable, plain-word-free belief subject (`loop:<cat>/<hash>`) for the
+    /// active `continue_learning` thread when present.
+    pub fn loop_subject(&self) -> Option<Subject> {
+        self.has_active_loop().then(|| {
+            let material = format!(
+                "{}:{}:{}",
+                self.category, self.node_id, self.continue_learning
+            );
+            Subject::new("loop", &safe_subject_slug(&self.category, &material))
+        })?
+    }
+
+    /// The core synthesized lesson (`learned` if set, otherwise `summary`).
+    pub fn habit_text(&self) -> &str {
+        if !self.learned.is_empty() {
+            &self.learned
+        } else {
+            &self.summary
+        }
+    }
+
+    /// Single-line behavioral habit description with category tag.
+    pub fn habit_line(&self) -> String {
+        let core = self.habit_text();
+        if self.why_saved.is_empty() {
+            format!("[{}] {}", self.category, core)
+        } else {
+            format!("[{}] {} (why: {})", self.category, core, self.why_saved)
+        }
+    }
+
+    /// Single-line active `continue_learning` directive with category tag.
+    pub fn loop_line(&self) -> Option<String> {
+        self.has_active_loop()
+            .then(|| format!("[{}] {}", self.category, self.continue_learning))
+    }
+}
+
+/// Extract structured contextual habits and active learning loops from `nodes`,
+/// filtering out raw chat noise, stale cards, and non-durable fragments.
+pub fn extract_context_habits(nodes: &[Node], now_ms: u64) -> Vec<ContextHabit> {
+    let mut out: Vec<ContextHabit> = nodes
+        .iter()
+        .filter(|n| is_eligible_context_node(n, now_ms))
+        .filter(|n| {
+            n.has_context_fields()
+                || n.node_type == NodeType::Routine
+                || matches!(n.category(), Category::Habits | Category::HowToHelp)
+        })
+        .filter_map(|n| {
+            let summary = sanitize_context_field(&n.body, false).unwrap_or_default();
+            let learned = sanitize_context_field(&n.learned, false).unwrap_or_default();
+            let why_saved = sanitize_context_field(&n.why_saved, false).unwrap_or_default();
+            let continue_learning =
+                sanitize_context_field(&n.continue_learning, true).unwrap_or_default();
+            if summary.is_empty() && learned.is_empty() && continue_learning.is_empty() {
+                return None;
+            }
+            let category = n.category_name().trim().to_ascii_lowercase();
+            let category = if category.is_empty() {
+                n.category().as_str().to_string()
+            } else {
+                category
+            };
+            Some(ContextHabit {
+                node_id: n.id.clone(),
+                category,
+                summary,
+                why_saved,
+                learned,
+                continue_learning,
+                confidence: n.confidence,
+                evidence: n.profile.evidence(),
+                updated: n.updated.clone(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.has_active_loop()
+            .cmp(&a.has_active_loop())
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| b.evidence.cmp(&a.evidence))
+            .then_with(|| b.updated.cmp(&a.updated))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    out
+}
+
+/// Convert eligible contextual cards into hashed-id learning [`Signal`]s so
+/// `Beliefs` tracks verified contextual habits and active improvement loops
+/// without ever storing raw user text in signal subjects.
+pub fn context_habit_signals(nodes: &[Node], now_ms: u64) -> Vec<Signal> {
+    let mut out = Vec::new();
+    for h in extract_context_habits(nodes, now_ms) {
+        let kind = if h.confidence >= 0.7 {
+            Kind::Succeeded
+        } else {
+            Kind::Used
+        };
+        if let Some(sub) = h.subject() {
+            out.push(Signal::new(now_ms, kind, sub));
+        }
+        if let Some(loop_sub) = h.loop_subject() {
+            out.push(Signal::new(now_ms, Kind::Used, loop_sub));
+        }
+    }
+    out
+}
+
+/// Active `continue_learning` loops extracted from eligible contextual cards,
+/// prioritized by confidence, evidence, and recency.
+pub fn active_learning_loops(nodes: &[Node], now_ms: u64, limit: usize) -> Vec<ContextHabit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    extract_context_habits(nodes, now_ms)
+        .into_iter()
+        .filter(ContextHabit::has_active_loop)
+        .take(limit)
+        .collect()
+}
+
+/// Render a bounded behavioral brief from contextual cards, prioritizing active
+/// `continue_learning` loops first so execution habits refine across turns,
+/// followed by verified `learned` habits.
+pub fn behavioral_brief(nodes: &[Node], now_ms: u64, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let habits = extract_context_habits(nodes, now_ms);
+    if habits.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut push_line = |line: &str| {
+        let line = line.trim();
+        if line.is_empty() || !crate::is_plain_text(line) {
+            return false;
+        }
+        let needed = line.len() + usize::from(!out.is_empty());
+        if out.len() + needed > max_chars {
+            return false;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        true
+    };
+
+    let loops: Vec<&ContextHabit> = habits.iter().filter(|h| h.has_active_loop()).collect();
+    if !loops.is_empty() {
+        let _ = push_line("Active continue-learning loops:");
+        for h in loops.iter().take(4) {
+            if let Some(line) = h.loop_line() {
+                if !push_line(&format!("- {line}")) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let learned: Vec<&ContextHabit> = habits
+        .iter()
+        .filter(|h| !h.habit_text().is_empty())
+        .collect();
+    if !learned.is_empty() {
+        let _ = push_line("Learned habits:");
+        for h in learned.iter().take(4) {
+            if !push_line(&format!("- {}", h.habit_line())) {
+                break;
+            }
+        }
+    }
+    out
 }

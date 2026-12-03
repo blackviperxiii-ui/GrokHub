@@ -45,6 +45,12 @@ impl Sampler {
         let want = g::target(s, &self.rules);
         if let Some(level) = self.gov.observe_want(want, now_ms) {
             local_gov::apply(level, want.map_or("normal use", |w| w.reason));
+        } else if let Some(w) = want {
+            if w.level == self.gov.level && w.reason != local_gov::reason() {
+                local_gov::apply(self.gov.level, w.reason);
+            }
+        } else if self.gov.level == Level::Normal && local_gov::reason() != "normal use" {
+            local_gov::apply(Level::Normal, "normal use");
         }
         want
     }

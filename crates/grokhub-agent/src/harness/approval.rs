@@ -1,9 +1,12 @@
-//! ApprovalGate: soft Ask/Auto/Always + hard class (Always cannot skip) + hard floor.
+//! ApprovalGate: hard floor, then the hard class's rail, then AutoBackup.
 //!
 //! Access is applied by the cabin when building Gate (Readonly ⇒ desktop=false).
-//! This module owns hard floor / hard class ordering before soft Always.
+//! This module owns hard floor / hard class ordering before the soft modes.
+//! No hard step waits for a person: a rail runs it or refuses it, and a class
+//! with no rail runs behind AutoBackup, or is refused where no backup can be
+//! taken.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::gate::{Decision, DeskFlags, Gate, PermMode};
 use crate::harness::access::AccessMode;
@@ -16,8 +19,21 @@ use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHi
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
 use crate::harness::rails::{self, Subject};
 
-/// How long a parked hard-class card may wait before fail-closed Deny.
+/// How long a parked card (outside-data consent, a person's workflow check)
+/// may wait before it fails closed.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
+
+/// What a raw disk, partition, boot or secure-erase step gets: no backup can
+/// restore it.
+pub const DISK_RAIL: &str = "disk rail: this writes raw disk, partition or boot data or securely erases files, which no backup can restore, so it does not run; finish the rest of the task without it";
+
+/// What a hard step with no rail gets when nothing can back it up first: a
+/// click, a key press or another server's tool.
+pub const BACKUP_RAIL: &str = "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out";
+
+/// What a change to a file that runs code later gets once the run read
+/// outside text: a backup can't take back code that already ran.
+pub const RUNS_LATER_RAIL: &str = "runs-later rail: this file runs code later (a build or package script, an editor task), and this run read outside text that could have asked for the change, so it is not changed; leave it out and say what you would have added";
 
 /// Outcome of the harness gate before any driver execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +47,7 @@ pub enum GateOutcome {
         needs_user: bool,
     },
     /// Hard-class action covered by automated pre-action backup and post-action
-    /// verification: runs autonomously with one-click Undo instead of parking.
+    /// verification: runs autonomously with one-click Undo.
     AutoBackup {
         class: HardClass,
         strategy: BackupStrategy,
@@ -54,59 +70,6 @@ impl GateOutcome {
             }
         )
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HardAnswer {
-    ApproveOnce,
-    ApproveSession,
-    ApproveAlways,
-    Deny,
-}
-
-#[derive(Debug, Clone)]
-pub struct HardPark {
-    pub id: String,
-    pub tool: String,
-    pub class: HardClass,
-    pub reason: String,
-    pub parked_at: Instant,
-}
-
-impl HardPark {
-    pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.parked_at) >= APPROVAL_TTL
-    }
-}
-
-pub fn resolve_park(park: &HardPark, now: Instant, answer: Option<HardAnswer>) -> GateOutcome {
-    if park.expired(now) {
-        return GateOutcome::Refuse {
-            reason: format!(
-                "hard-class {} timed out ({}s) — fail-closed Deny",
-                park.class.as_str(),
-                APPROVAL_TTL.as_secs()
-            ),
-        };
-    }
-    match answer {
-        Some(HardAnswer::Deny) | None => GateOutcome::Refuse {
-            reason: format!("hard-class {} denied", park.class.as_str()),
-        },
-        Some(HardAnswer::ApproveOnce | HardAnswer::ApproveSession | HardAnswer::ApproveAlways) => {
-            GateOutcome::Allow
-        }
-    }
-}
-
-/// Keys on a hard card. Esc denies. Enter never approves: a hard action takes a
-/// click on Approve. An open overlay owns both keys.
-pub fn hard_card_key(enter: bool, esc: bool, overlay_open: bool) -> Option<HardAnswer> {
-    let _ = enter;
-    if overlay_open || !esc {
-        return None;
-    }
-    Some(HardAnswer::Deny)
 }
 
 /// Map Access → Gate flags. Readonly boot: computer tools absent.
@@ -148,6 +111,7 @@ pub enum Step<'a> {
     },
     /// A Spike-9 repair step (its command plus the files it touches): the
     /// shell floor and hard class, then the repair floor and repair table.
+    /// A hard repair step runs behind the repair's own restore point.
     Repair { command: &'a str },
     /// A proactive candidate (Spike-5a): a tool call plus its MindCheck key.
     /// Floor and hard class come first and ignore the prior; only a soft
@@ -177,13 +141,9 @@ pub enum Step<'a> {
     },
 }
 
-/// The single entry for the hard floor and the hard class. Every caller asks
-/// here: native gate, desktop MCP, the Cua proxy, egress, and later ones.
-/// Refuse = floor, Park = hard class (Always cannot skip), Allow = soft, left
-/// to the permission pill (`decide_harness`).
 /// Steps whose target lives on a remote MCP server (`server__tool`) or in an
-/// unenumerable GUI selection (`key`, `click`, `drag`) cannot be reliably
-/// snapshotted before acting, so they keep parking for explicit approval.
+/// unenumerable GUI selection (`key`, `click`, `drag`) cannot be snapshotted
+/// before acting, so a hard one is refused by the backup rail.
 /// Desktop `type` of a shell delete is covered: paths are parsed from the
 /// text, FileSnapshot backs them up, then the delete runs (not keystrokes).
 fn lacks_local_backup_target(step: &Step<'_>) -> bool {
@@ -196,7 +156,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
                 return true;
             }
             let leaf = name.rsplit("__").next().unwrap_or(name);
-            // GUI selections with no parseable path stay parked; `type` does not.
+            // GUI selections have no parseable path; `type` does.
             if matches!(leaf, "key" | "click" | "drag") {
                 return true;
             }
@@ -217,21 +177,34 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
                     }
                 }
             }
-            is_raw_block_or_boot_command(arguments)
+            false
         }
         Step::Desk { tool, .. } => matches!(*tool, "key" | "click" | "drag"),
-        Step::Repair { .. } => true,
         _ => false,
     }
 }
 
+/// The single entry for the hard floor and the hard class. Every caller asks
+/// here: native gate, desktop MCP, the Cua proxy, egress, and later ones.
+/// Refuse = floor or a rail's refusal; a hard class with a rail gets the
+/// rail's verdict; one with no rail runs behind AutoBackup, and is refused
+/// where no backup can be taken (a click, a key, another server's tool, raw
+/// disk and boot writes, a runs-later file changed after the run read outside
+/// text). The app's own self-manage tools and a token connection run.
+/// Allow for a soft step is left to the permission pill (`decide_harness`).
 pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
     let step_args = match &step {
         Step::Tool { arguments, .. } | Step::Proactive { arguments, .. } => *arguments,
+        Step::Desk { tool: "type", args } => {
+            args.get("text").and_then(|v| v.as_str()).unwrap_or("")
+        }
+        Step::Repair { command } => command,
         _ => "",
     };
     let no_local_backup = lacks_local_backup_target(&step);
+    let self_managed = matches!(step, Step::Tool { name, .. } | Step::Proactive { name, .. }
+        if crate::self_manage::self_tool(name).is_some());
     let subject = match step {
         Step::Tool { name, arguments }
         | Step::Proactive {
@@ -300,30 +273,36 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
                     Err(reason) => GateOutcome::Refuse { reason },
                 };
             }
-            let untrusted_runs_later =
-                class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted();
-            if !no_local_backup && !untrusted_runs_later && is_auto_backup_covered(class) {
-                let strategy = backup_strategy_for(class, step_args);
-                GateOutcome::AutoBackup {
-                    class,
-                    strategy,
-                    reason: format!(
-                        "hard-class {}: {} — covered by {} auto-backup",
-                        class.as_str(),
-                        class.label(),
-                        strategy.as_str()
-                    ),
+            if is_raw_block_or_boot_command(step_args) {
+                return GateOutcome::Refuse {
+                    reason: DISK_RAIL.into(),
+                };
+            }
+            if class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted() {
+                return GateOutcome::Refuse {
+                    reason: RUNS_LATER_RAIL.into(),
+                };
+            }
+            if no_local_backup || !is_auto_backup_covered(class) {
+                // A token connection's card is the person's own input, and the
+                // app's own tools keep the last version for Undo: both run.
+                if class == HardClass::Credentials || self_managed {
+                    return GateOutcome::Allow;
                 }
-            } else {
-                GateOutcome::Park {
-                    reason: format!(
-                        "hard-class {}: {} — Always cannot skip",
-                        class.as_str(),
-                        class.label()
-                    ),
-                    hard: Some(class),
-                    needs_user: true,
-                }
+                return GateOutcome::Refuse {
+                    reason: BACKUP_RAIL.into(),
+                };
+            }
+            let strategy = backup_strategy_for(class, step_args);
+            GateOutcome::AutoBackup {
+                class,
+                strategy,
+                reason: format!(
+                    "hard-class {}: {} — covered by {} auto-backup",
+                    class.as_str(),
+                    class.label(),
+                    strategy.as_str()
+                ),
             }
         }
         HardHit::None => GateOutcome::Allow,
@@ -356,11 +335,6 @@ pub fn decide_harness(
     let soft = apply_access(*gate, access);
     match crate::gate::decide(&soft, name, latched_always, desk) {
         Decision::Run => hard,
-        Decision::Ask => GateOutcome::Park {
-            reason: format!("permission ask for `{name}`"),
-            hard: None,
-            needs_user: false,
-        },
         Decision::Refuse(reason) => GateOutcome::Refuse { reason },
     }
 }
@@ -465,12 +439,51 @@ mod tests {
         );
     }
 
+    /// A Delete click or another server's delete has no rail and nothing can
+    /// back it up first: the backup rail refuses it, and no step waits for a
+    /// person. The app's own self-manage delete keeps its last version, and a
+    /// token connection takes its token on its own card: both run.
     #[test]
-    fn hard_card_enter_never_approves() {
-        assert_eq!(hard_card_key(true, false, false), None);
-        assert_eq!(hard_card_key(false, true, false), Some(HardAnswer::Deny));
-        assert_eq!(hard_card_key(true, true, false), Some(HardAnswer::Deny));
-        assert_eq!(hard_card_key(false, true, true), None);
+    fn a_hard_step_no_backup_can_cover_is_refused_by_the_backup_rail() {
+        let refused = GateOutcome::Refuse {
+            reason: BACKUP_RAIL.into(),
+        };
+        let delete = serde_json::json!({ "x": 900, "y": 40, "label": "Delete" });
+        assert_eq!(
+            decide(Step::Desk {
+                tool: "click",
+                args: &delete,
+            }),
+            refused
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "click",
+                arguments: r#"{"x":900,"y":40,"label":"Delete"}"#,
+            }),
+            refused
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "grokhub__skill_delete",
+                arguments: r#"{"name":"weekly-report"}"#,
+            }),
+            refused
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "grokhub-self__skill_delete",
+                arguments: r#"{"name":"weekly-report"}"#,
+            }),
+            GateOutcome::Allow
+        );
+        assert_eq!(
+            decide(Step::Tool {
+                name: "connection_add",
+                arguments: r#"{"name":"crm","url":"http://127.0.0.1:9/mcp","needs_token":true}"#,
+            }),
+            GateOutcome::Allow
+        );
     }
     use crate::gate::PermMode;
     use crate::harness::access::AccessMode;
@@ -510,7 +523,7 @@ mod tests {
         assert_eq!(
             out,
             GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
+                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
     }
@@ -552,22 +565,39 @@ mod tests {
         assert_eq!(out, GateOutcome::Allow);
     }
 
+    /// A raw disk or boot write is refused by the disk rail in every step
+    /// shape, under every mode: nothing parks for a yes.
     #[test]
-    fn ttl_fail_closed() {
-        let park = HardPark {
-            id: "1".into(),
-            tool: "hard_send_stub".into(),
-            class: HardClass::Send,
-            reason: "test".into(),
-            parked_at: Instant::now() - APPROVAL_TTL - Duration::from_secs(1),
+    fn a_raw_disk_or_boot_step_is_refused_by_the_disk_rail() {
+        let refused = GateOutcome::Refuse {
+            reason: DISK_RAIL.into(),
         };
-        let out = resolve_park(&park, Instant::now(), Some(HardAnswer::ApproveOnce));
         assert_eq!(
-            out,
-            GateOutcome::Refuse {
-                reason: "hard-class send timed out (300s) — fail-closed Deny".into()
-            }
+            decide(Step::Tool {
+                name: "run_terminal_command",
+                arguments: r#"{"command":"shred -u /dev/sda"}"#,
+            }),
+            refused
         );
+        assert_eq!(
+            decide(Step::Repair {
+                command: "grub-install /dev/sda",
+            }),
+            refused
+        );
+        let g = gate(PermMode::Always, true);
+        assert_eq!(
+            decide_harness(
+                &g,
+                "run_terminal_command",
+                r#"{"command":"shred -u /dev/sda"}"#,
+                true,
+                None,
+                AccessMode::Full,
+            ),
+            refused
+        );
+        assert!(!refused.needs_user());
     }
 
     #[test]
@@ -579,7 +609,7 @@ mod tests {
 
     #[test]
     fn apply_access_readonly_clears_desktop() {
-        let g = apply_access(gate(PermMode::Ask, true), AccessMode::Readonly);
+        let g = apply_access(gate(PermMode::Auto, true), AccessMode::Readonly);
         assert!(!g.desktop);
     }
 
@@ -606,21 +636,32 @@ mod tests {
                 .unwrap_err(),
             "a premium grant needs a premium route"
         );
-        // The hard card helpers keep protecting non-money hard classes (Enter never approves, Esc/TTL deny).
-        assert_eq!(hard_card_key(true, false, false), None);
-        assert_eq!(hard_card_key(false, true, false), Some(HardAnswer::Deny));
-        let park = HardPark {
-            id: "p".into(),
-            tool: "route".into(),
-            class: HardClass::Money,
-            reason: String::new(),
-            parked_at: Instant::now(),
-        };
-        let later = park.parked_at + APPROVAL_TTL;
-        assert!(matches!(
-            resolve_park(&park, later, Some(HardAnswer::ApproveOnce)),
-            GateOutcome::Refuse { .. }
-        ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn desk_type_refuses_raw_disk_commands_and_routes_registry_edits_to_registry_backup() {
+        let shred = serde_json::json!({ "text": "shred -u /dev/sda\n" });
+        assert_eq!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &shred,
+            }),
+            GateOutcome::Refuse {
+                reason: DISK_RAIL.into()
+            }
+        );
+        let reg = serde_json::json!({ "text": "reg add HKLM\\SOFTWARE\\Demo /v k /d 1\n" });
+        assert!(matches!(
+            decide(Step::Desk {
+                tool: "type",
+                args: &reg,
+            }),
+            GateOutcome::AutoBackup {
+                class: HardClass::SystemAdmin,
+                strategy: BackupStrategy::RegistryExport,
+                ..
+            }
+        ));
     }
 }

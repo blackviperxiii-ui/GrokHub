@@ -2,6 +2,7 @@
 // and Objectives without pulling the Home page into their chunk.
 import { COMPANION_NAME } from "./brand";
 import type { WeekView, Xp } from "./api";
+import { CountText } from "./features/count/CountText";
 
 export const NO_STEPS = `Nothing on the list yet. Ask ${COMPANION_NAME} to plan something.`;
 
@@ -20,7 +21,10 @@ export function XpBar({ xp, full }: { xp: Xp; full?: boolean }) {
           Lvl {xp.level} · {xp.title}
         </span>
         <span className="xp-amount">
-          {full ? `${grouped(xp.xp)} / ${grouped(xp.nextLevelXp)} XP` : `${grouped(xp.xp)} XP`}
+          <CountText
+            value={xp.xp}
+            format={(n) => (full ? `${grouped(n)} / ${grouped(xp.nextLevelXp)} XP` : `${grouped(n)} XP`)}
+          />
         </span>
       </div>
       <div

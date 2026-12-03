@@ -252,6 +252,7 @@ pub struct StallTracker {
     rounds_without_todo_progress: u32,
     ladder_rung: u8,
     pending_hint: Option<String>,
+    last_cause: String,
 }
 
 impl StallTracker {
@@ -270,6 +271,7 @@ impl StallTracker {
     fn advance(&mut self, cause: &str, min_rung: u8) -> RecoveryStep {
         let next = self.ladder_rung.saturating_add(1).max(min_rung).min(5);
         self.ladder_rung = next;
+        self.last_cause = cause.to_string();
         let step = match next {
             1 => RecoveryStep::RetryWithHint(format!(
                 "Stall recovery (1/5 retry with hint): {cause}. Adjust parameters or arguments instead of repeating the same call."
@@ -293,6 +295,32 @@ impl StallTracker {
         step
     }
 
+    /// Step 4 found a stronger route: the rest of the turn runs on `model`.
+    pub fn escalated_to(&mut self, model: &str) -> RecoveryStep {
+        let step = RecoveryStep::EscalateOnline(format!(
+            "Stall recovery (4/5 escalate): {}. Switched to the stronger route `{model}` for the rest of this turn.",
+            self.last_cause
+        ));
+        self.pending_hint = Some(step.message().to_string());
+        step
+    }
+
+    /// Step 4 found nothing stronger than `current`, so it goes straight to step 5.
+    pub fn no_stronger_route(&mut self, current: &str) -> RecoveryStep {
+        self.ladder_rung = 5;
+        self.pending_hint = None;
+        RecoveryStep::Blocked(format!(
+            "Blocked after stall recovery: {}. No stronger route than `{current}` is available here, so step 4 was skipped. Tell the user exactly what is blocked and what is needed to continue.",
+            self.last_cause
+        ))
+    }
+
+    /// Move up one rung for a stall the run loop saw outside the tracker, such
+    /// as the Code tab's failure streak or idle clock.
+    pub fn note_external(&mut self, cause: &str) -> RecoveryStep {
+        self.advance(cause, 1)
+    }
+
     /// Observe a single completed/failed call.
     pub fn note_call(
         &mut self,
@@ -301,7 +329,7 @@ impl StallTracker {
         did: Did,
         output: &ToolOutput,
     ) -> Option<RecoveryStep> {
-        if did == Did::Waited {
+        if did == Did::Waited || (tool == TASK_READ && still_running(args, &output.text)) {
             return None;
         }
         let timed_out = output.failed && {
@@ -369,6 +397,9 @@ impl StallTracker {
             self.ladder_rung = 0;
             self.pending_hint = None;
             return None;
+        }
+        if completed_todos < self.last_todo_completed {
+            self.last_todo_completed = completed_todos;
         }
         if open_todos == 0 {
             self.rounds_without_todo_progress = 0;
@@ -773,5 +804,64 @@ mod tests {
         ));
         assert!(tracker.note_round_todos(1, 1).is_none());
         assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn still_running_task_polls_stay_with_idle_stall_guard() {
+        let mut tracker = StallTracker::default();
+        let running = ToolOutput::ok("status: running");
+        let bare = r#"{"task_id":"b1"}"#;
+        let quick = r#"{"task_id":"b1","timeout_ms":1}"#;
+        for _ in 0..10 {
+            assert!(tracker
+                .note_call(TASK_READ, bare, Did::Looked, &running)
+                .is_none());
+            assert!(tracker
+                .note_call(TASK_READ, quick, Did::Looked, &running)
+                .is_none());
+        }
+        assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn todo_reset_lowers_high_water_mark_so_new_completions_reset_stalls() {
+        let mut tracker = StallTracker::default();
+        assert!(tracker.note_round_todos(0, 3).is_none());
+        // Todo list replaced with a smaller set having 0 completed.
+        assert!(tracker.note_round_todos(2, 0).is_none());
+        // Completing 1 todo in the fresh list still counts as progress.
+        assert!(tracker.note_round_todos(1, 1).is_none());
+        for _ in 0..(NO_TODO_PROGRESS_ROUNDS - 1) {
+            assert!(tracker.note_round_todos(1, 1).is_none());
+        }
+        assert!(matches!(
+            tracker.note_round_todos(1, 1),
+            Some(RecoveryStep::RetryWithHint(_))
+        ));
+    }
+
+    #[test]
+    fn external_stalls_climb_the_ladder_and_hint_before_blocking() {
+        let mut tracker = StallTracker::default();
+        let first = tracker.note_external("no progress for 15 min at read_file");
+        assert_eq!(
+            first,
+            RecoveryStep::RetryWithHint(
+                "Stall recovery (1/5 retry with hint): no progress for 15 min at read_file. Adjust parameters or arguments instead of repeating the same call.".into()
+            )
+        );
+        assert_eq!(tracker.rung(), 1);
+        assert_eq!(
+            tracker.take_pending_hint().as_deref(),
+            Some(first.message())
+        );
+        for expected in 2..=4u8 {
+            tracker.note_external("again");
+            assert_eq!(tracker.rung(), expected);
+        }
+        assert!(matches!(
+            tracker.note_external("again"),
+            RecoveryStep::Blocked(msg) if msg.starts_with("Blocked after 5 recovery attempts: again.")
+        ));
     }
 }

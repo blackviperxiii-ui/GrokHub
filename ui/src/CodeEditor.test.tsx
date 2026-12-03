@@ -640,4 +640,10 @@ describe("Code tab → Editor", () => {
     expect(parentOf("src/a/b.rs")).toBe("src/a");
     expect(parentOf("src")).toBe("");
   });
+
+  it("shows an empty folder note when listing has no entries", async () => {
+    api.codeFilesList.mockResolvedValue({ path: "", entries: [], more: false });
+    render(<CodeEditor />);
+    expect(await screen.findByText("No files in this folder.")).toBeInTheDocument();
+  });
 });

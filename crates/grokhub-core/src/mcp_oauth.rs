@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(
             registration_request("http://127.0.0.1:5000/callback"),
             json!({
-                "client_name": "Loadout",
+                "client_name": "Nyx Agent",
                 "redirect_uris": ["http://127.0.0.1:5000/callback"],
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],

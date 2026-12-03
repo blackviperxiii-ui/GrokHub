@@ -938,7 +938,7 @@ mod tests {
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: "Hugging Face now lists a different file for Test Model than the one Loadout pinned, so it wasn't downloaded.".into()
+                why: "Hugging Face now lists a different file for Test Model than the one Nyx Agent pinned, so it wasn't downloaded.".into()
             }
         );
         assert!(srv.opens.lock().unwrap().is_empty());
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(
             remove(&dir, b),
             Err(format!(
-                "{} is the model Loadout runs. Switch to another one first.",
+                "{} is the model Nyx Agent runs. Switch to another one first.",
                 b.name
             ))
         );
@@ -1460,7 +1460,7 @@ mod tests {
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: "Hugging Face now lists a different file for Microsoft Phi-4-mini 3.8B than the one Loadout pinned, so it wasn't downloaded.".into(),
+                why: "Hugging Face now lists a different file for Microsoft Phi-4-mini 3.8B than the one Nyx Agent pinned, so it wasn't downloaded.".into(),
             }
         );
         assert_eq!(*srv.opens.lock().unwrap(), 0);

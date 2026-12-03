@@ -2,21 +2,19 @@
 //!
 //! [`super::ask`] says what kind of work a turn is so the router can pick a
 //! model. This module says what the app should *do* with the message, so
-//! nobody ever has to pick a Chat, Plan or side-question mode:
+//! nobody ever has to pick a mode or approve a plan:
 //!
-//! - nothing running: answer it ([`TurnRoute::Chat`]), or, for a big
-//!   multi-step job on the computer, plan first ([`TurnRoute::Plan`]);
+//! - nothing running: answer it ([`TurnRoute::Chat`]), big jobs included;
 //! - a reply running: answer a side question beside the work without
 //!   touching it ([`TurnRoute::Side`]), fold a correction into the work at
-//!   its next step ([`TurnRoute::Steer`]), stop it ([`TurnRoute::Stop`]), or
-//!   line a new job up for after ([`TurnRoute::Queue`]).
+//!   its next step ([`TurnRoute::Steer`]), or stop it ([`TurnRoute::Stop`]).
+//!   Nothing typed mid-turn waits behind the reply: a new job steers in too.
 //!
 //! Pure rules, microseconds, no tokens, no I/O ([`read_turn`]). Misroutes
 //! cost differently, so the bars differ: a real job sent to the side is lost
 //! (side runs can't write), so the side needs the surest read; a question
-//! that lands in the queue costs one tap (Steer now) or a short wait; a chat
-//! turn that should have planned still plans, because the model can enter
-//! plan mode itself. When unsure: chat when idle, queue when running.
+//! steered into the work still gets answered there.
+//! When unsure: chat when idle, steer when running.
 //!
 //! [`read_turn_learned`] adds this computer's corrections ([`note_correction`]):
 //! a small store keyed by a hash of the message's *shape* (its first words,
@@ -28,7 +26,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::ask::{self, AskContext, AskKind};
+use super::ask;
 
 /// What to do with a typed message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -36,35 +34,27 @@ use super::ask::{self, AskContext, AskKind};
 pub enum TurnRoute {
     /// Answer it as an ordinary turn.
     Chat,
-    /// A big multi-step job: plan first, then work once the plan is approved.
-    Plan,
     /// A reply is running: answer this beside it, read-only, without touching it.
     Side,
     /// A reply is running: fold this into the work at its next step.
     Steer,
-    /// A reply is running: send this after it ends.
-    Queue,
     /// A reply is running: stop it.
     Stop,
 }
 
 impl TurnRoute {
-    pub const ALL: [TurnRoute; 6] = [
+    pub const ALL: [TurnRoute; 4] = [
         TurnRoute::Chat,
-        TurnRoute::Plan,
         TurnRoute::Side,
         TurnRoute::Steer,
-        TurnRoute::Queue,
         TurnRoute::Stop,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             TurnRoute::Chat => "chat",
-            TurnRoute::Plan => "plan",
             TurnRoute::Side => "side",
             TurnRoute::Steer => "steer",
-            TurnRoute::Queue => "queue",
             TurnRoute::Stop => "stop",
         }
     }
@@ -77,8 +67,8 @@ impl TurnRoute {
     /// nothing runs (`false`).
     pub fn fits(self, running: bool) -> bool {
         match self {
-            TurnRoute::Chat | TurnRoute::Plan => !running,
-            TurnRoute::Side | TurnRoute::Steer | TurnRoute::Queue | TurnRoute::Stop => running,
+            TurnRoute::Chat => !running,
+            TurnRoute::Side | TurnRoute::Steer | TurnRoute::Stop => running,
         }
     }
 
@@ -87,10 +77,8 @@ impl TurnRoute {
     pub fn ack(self) -> &'static str {
         match self {
             TurnRoute::Chat => "",
-            TurnRoute::Plan => "Making a plan first",
             TurnRoute::Side => "Answering on the side",
             TurnRoute::Steer => "Got it, I'll fold that in after this step",
-            TurnRoute::Queue => "Queued for after this reply",
             TurnRoute::Stop => "Stopped",
         }
     }
@@ -101,11 +89,9 @@ impl TurnRoute {
 pub struct TurnCx {
     /// A reply is running in this chat.
     pub running: bool,
-    /// The kind of the chat's previous turn, for short follow-ups.
-    pub prior: Option<AskKind>,
     /// The running reply is casual talk ([`casual_turn`]), not work. Every
-    /// message typed during it then waits as its own turn with its own reply:
-    /// nothing is answered only off to the side, steered in or folded.
+    /// message typed during it then steers into that reply, so the talk keeps
+    /// one reply: nothing is answered off to the side.
     pub casual: bool,
 }
 
@@ -117,14 +103,12 @@ pub struct TurnRead {
     pub confidence: f64,
     /// The words to send: `text` with a typed override (`/btw`, `/plan`) taken off.
     pub text: String,
-    /// Rule ids for the route record (`turn:side:btw`, `turn:plan:steps`).
+    /// Rule ids for the route record (`turn:side:btw`, `turn:steer:lead`).
     pub rules: Vec<String>,
 }
 
-/// A side question needs at least this sure a read; below it the message queues.
+/// A side question needs at least this sure a read; below it the message steers in.
 pub const SIDE_BAR: f64 = 0.6;
-/// Plan score needed to plan first instead of answering.
-pub const PLAN_BAR: f64 = 2.5;
 /// Longest message read as a side question (a long message is work).
 pub const SIDE_MAX_CHARS: usize = 240;
 
@@ -289,44 +273,6 @@ const SCOPE_WORDS: &[&str] = &[
     "database",
 ];
 
-/// Verbs that make a new thing, and the things they make.
-const MAKE_VERBS: &[&str] = &[
-    "build", "create", "make", "scaffold", "develop", "code", "design",
-];
-const ARTIFACTS: &[&str] = &[
-    "website",
-    "site",
-    "app",
-    "application",
-    "bot",
-    "system",
-    "tool",
-    "game",
-    "server",
-    "dashboard",
-    "extension",
-    "plugin",
-    "api",
-    "service",
-    "program",
-    "launcher",
-    "mod",
-];
-
-const SEQUENCERS: &[&str] = &[
-    "then",
-    "after that",
-    "afterwards",
-    "and finally",
-    "finally",
-    "first",
-    "second",
-    "next",
-    "step",
-    "steps",
-    "phase",
-];
-
 /// Leads that correct or redirect the running work.
 const STEER_LEADS: &[&str] = &[
     "actually",
@@ -385,8 +331,9 @@ const STEER_INNER: &[&str] = &[
     "the other one",
 ];
 
-/// Leads that line new work up for after the running reply.
-const QUEUE_LEADS: &[&str] = &[
+/// Leads that add work for the running reply to do once its current step is
+/// done: the reply takes it on, nothing waits for a new turn.
+const FOLLOW_ON_LEADS: &[&str] = &[
     "after that",
     "after this",
     "when you're done",
@@ -401,30 +348,6 @@ const QUEUE_LEADS: &[&str] = &[
     "afterwards",
 ];
 
-const NO_PLAN: &[&str] = &[
-    "just answer",
-    "just tell me",
-    "quick answer",
-    "short answer",
-    "don't plan",
-    "dont plan",
-    "no plan",
-    "without a plan",
-    "just do it",
-];
-
-const PLAN_LEADS: &[&str] = &[
-    "plan:",
-    "make a plan",
-    "plan out",
-    "plan how",
-    "plan this",
-    "plan it",
-    "plan first",
-    "write a plan",
-    "come up with a plan",
-];
-
 #[derive(Debug, Default)]
 struct Shape {
     lower: String,
@@ -435,12 +358,6 @@ struct Shape {
     imperative: bool,
     work_verbs: usize,
     scope: usize,
-    list_items: usize,
-    sequencers: usize,
-    /// Commas and "and"s: how many parts the ask has.
-    parts: usize,
-    /// "build … a website", "create a bot".
-    makes_thing: bool,
 }
 
 fn words_of(lower: &str) -> Vec<String> {
@@ -497,29 +414,8 @@ fn shape(text: &str) -> Shape {
         .iter()
         .filter(|w| SCOPE_WORDS.contains(&w.as_str()))
         .count();
-    let list_items = trimmed
-        .lines()
-        .map(str::trim_start)
-        .filter(|l| {
-            l.starts_with("- ")
-                || l.starts_with("* ")
-                || l.starts_with("• ")
-                || l.split_once(['.', ')']).is_some_and(|(n, _)| {
-                    !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit())
-                })
-        })
-        .count();
-    let sequencers = SEQUENCERS
-        .iter()
-        .filter(|s| contains_phrase(&lower, &words, s))
-        .count();
-    let parts = lower.matches(',').count() + words.iter().filter(|w| *w == "and").count();
-    let makes_thing = words.iter().any(|w| MAKE_VERBS.contains(&w.as_str()))
-        && words.iter().any(|w| ARTIFACTS.contains(&w.as_str()));
     Shape {
         chars: trimmed.chars().count(),
-        parts,
-        makes_thing,
         lower,
         words,
         question,
@@ -527,8 +423,6 @@ fn shape(text: &str) -> Shape {
         imperative,
         work_verbs: seen.len(),
         scope,
-        list_items,
-        sequencers,
     }
 }
 
@@ -568,34 +462,54 @@ pub fn read_turn(text: &str, cx: &TurnCx) -> TurnRead {
                     return done(TurnRoute::Side, 1.0, rest, "turn:side:typed", rules);
                 }
                 "side" => return done(TurnRoute::Chat, 1.0, rest, "turn:chat:typed-side", rules),
-                // A typed `/plan` while a reply runs waits its turn with the
-                // command kept, so it still plans when it is sent.
+                // A typed `/plan` is an ordinary ask now: it steers into a
+                // running reply and is answered when nothing runs.
                 _ if cx.running => {
-                    return done(TurnRoute::Queue, 1.0, words, "turn:queue:typed-plan", rules);
+                    return done(TurnRoute::Steer, 1.0, rest, "turn:steer:typed-plan", rules);
                 }
-                _ => return done(TurnRoute::Plan, 1.0, rest, "turn:plan:typed", rules),
+                _ => return done(TurnRoute::Chat, 1.0, rest, "turn:chat:typed-plan", rules),
             }
         }
     }
-    let s = shape(own);
     if cx.running {
-        one_reply_each(read_running(&s, own, &mut words, &mut rules), cx)
+        one_reply_each(read_running(&shape(own), own, &mut words, &mut rules), cx)
     } else {
-        read_idle(&s, own, cx, words, rules)
+        done(TurnRoute::Chat, 0.9, words, "turn:chat", rules)
     }
 }
 
-/// A casual chat answers every message in the chat, once and in order: a
-/// side question, a steer or a new ask typed while a reply runs waits as its
-/// own turn. Stop still stops. A typed `/btw` keeps the side card it asked for.
+/// A casual chat keeps one reply: a side question or a new ask typed while
+/// it runs steers into that reply instead of opening a side card. Stop still
+/// stops. A typed `/btw` keeps the side card it asked for.
 fn one_reply_each(mut read: TurnRead, cx: &TurnCx) -> TurnRead {
-    let keep = matches!(read.route, TurnRoute::Stop | TurnRoute::Queue)
+    let keep = matches!(read.route, TurnRoute::Stop | TurnRoute::Steer)
         || read.rules.first().is_some_and(|r| r.ends_with(":typed"));
     if cx.running && cx.casual && !keep {
-        read.route = TurnRoute::Queue;
-        read.rules.insert(0, "turn:queue:casual".into());
+        read.route = TurnRoute::Steer;
+        read.rules.insert(0, "turn:steer:casual".into());
     }
     read
+}
+
+/// Small talk, a feeling, or hanging out: no next-step chips. A question or a
+/// task still can.
+pub fn small_talk_turn(ask: &str) -> bool {
+    use crate::brain::{BriefInput, Intent};
+    let own = ask::own_words(ask).trim();
+    if own.is_empty() {
+        return false;
+    }
+    let low = own.to_ascii_lowercase();
+    if low.contains("been sick") || low.contains("what's up") || low.contains("whats up") {
+        return true;
+    }
+    match crate::brain::rules(&BriefInput {
+        text: own,
+        ..Default::default()
+    }) {
+        Some(brief) => brief.intent == Intent::Chat,
+        None => false,
+    }
 }
 
 /// The running turn's ask is casual talk, not work: small talk, a feeling, a
@@ -636,7 +550,7 @@ fn done(
     }
 }
 
-fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String>) -> TurnRead {
+fn read_running(s: &Shape, _own: &str, words: &mut String, rules: &mut Vec<String>) -> TurnRead {
     let lower = s.lower.as_str();
     let text = std::mem::take(words);
     let rules = std::mem::take(rules);
@@ -647,21 +561,21 @@ fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String
     // A side lead ("btw", "quick question") names a side question, unless
     // what follows is a work request ("btw can you refactor the app").
     if let Some(lead) = starts_with_any(lower, SIDE_LEADS) {
-        let rest = shape(own.trim_start()[lead.len()..].trim_start_matches([',', ':', ' ', '-']));
+        let rest = shape(lower[lead.len()..].trim_start_matches([',', ':', ' ', '-']));
         let work = (rest.request || rest.imperative) && rest.work_verbs > 0;
         if !work && s.chars <= SIDE_MAX_CHARS * 2 {
             return done(TurnRoute::Side, 0.9, text, "turn:side:lead", rules);
         }
         return done(
-            TurnRoute::Queue,
+            TurnRoute::Steer,
             0.6,
             text,
-            "turn:queue:side-lead-work",
+            "turn:steer:side-lead-work",
             rules,
         );
     }
-    if let Some(_lead) = starts_with_any(lower, QUEUE_LEADS) {
-        return done(TurnRoute::Queue, 0.85, text, "turn:queue:lead", rules);
+    if starts_with_any(lower, FOLLOW_ON_LEADS).is_some() {
+        return done(TurnRoute::Steer, 0.85, text, "turn:steer:follow-on", rules);
     }
     let steer_lead = starts_with_any(lower, STEER_LEADS).is_some();
     let steer_inner = STEER_INNER.iter().any(|p| lower.contains(p));
@@ -689,81 +603,7 @@ fn read_running(s: &Shape, own: &str, words: &mut String, rules: &mut Vec<String
     {
         return done(TurnRoute::Side, 0.6, text, "turn:side:tell", rules);
     }
-    done(TurnRoute::Queue, 0.5, text, "turn:queue", rules)
-}
-
-fn read_idle(s: &Shape, own: &str, cx: &TurnCx, text: String, rules: Vec<String>) -> TurnRead {
-    let lower = s.lower.as_str();
-    if NO_PLAN.iter().any(|p| lower.contains(p)) {
-        return done(TurnRoute::Chat, 0.9, text, "turn:chat:no-plan", rules);
-    }
-    if starts_with_any(lower, PLAN_LEADS).is_some() {
-        return done(TurnRoute::Plan, 0.9, text, "turn:plan:lead", rules);
-    }
-    let asked = ask::read(
-        own,
-        &AskContext {
-            prior: cx.prior,
-            ..AskContext::default()
-        },
-    );
-    let wants_work = s.request || s.imperative;
-    let mut score = 0.0;
-    let mut why = Vec::new();
-    if matches!(asked.kind, AskKind::CodeMulti | AskKind::Design) && wants_work {
-        score += 2.0;
-        why.push("kind");
-    }
-    if asked.kind == AskKind::Plan && wants_work && s.work_verbs > 0 {
-        score += 1.0;
-        why.push("plan-kind");
-    }
-    if s.work_verbs >= 2 && wants_work {
-        score += 1.5;
-        why.push("verbs");
-    }
-    if s.list_items >= 3 && s.work_verbs > 0 {
-        score += 1.5;
-        why.push("list");
-    }
-    if s.sequencers >= 1 && s.work_verbs >= 1 && wants_work {
-        score += 1.0;
-        why.push("steps");
-    }
-    if s.scope >= 1 && s.work_verbs >= 1 && wants_work {
-        score += 1.0;
-        why.push("scope");
-    }
-    if s.makes_thing && wants_work {
-        score += 1.5;
-        why.push("build");
-    }
-    if s.parts >= 2 && s.work_verbs >= 1 && wants_work {
-        score += 1.0;
-        why.push("parts");
-    }
-    if s.chars > 300 && s.work_verbs > 0 {
-        score += 0.5;
-        why.push("long");
-    }
-    if s.question && !s.request {
-        score -= 2.0;
-    }
-    if s.chars < 40 {
-        score -= 1.0;
-    }
-    if score >= PLAN_BAR && wants_work {
-        let rule = format!("turn:plan:{}", why.join("+"));
-        return done(TurnRoute::Plan, (score / 5.0).min(1.0), text, &rule, rules);
-    }
-    let c = if score <= 0.0 { 0.9 } else { 1.0 - score / 5.0 };
-    done(
-        TurnRoute::Chat,
-        c.clamp(0.3, 0.95),
-        text,
-        "turn:chat",
-        rules,
-    )
+    done(TurnRoute::Steer, 0.5, text, "turn:steer", rules)
 }
 
 // ------------------------------------------------------------ learned nudges
@@ -871,7 +711,7 @@ pub fn read_turn_learned(config_dir: &Path, text: &str, cx: &TurnCx) -> TurnRead
 }
 
 /// The user showed `text` belonged on `to` (tapped Tell the main task, Steer
-/// now, said "no, just answer" after a plan…). Remembered by shape only.
+/// now…). Remembered by shape only.
 pub fn note_correction(config_dir: &Path, text: &str, running: bool, to: TurnRoute) {
     if text.trim().is_empty() || !to.fits(running) {
         return;
@@ -899,11 +739,9 @@ pub fn note_correction(config_dir: &Path, text: &str, running: bool, to: TurnRou
     let _ = grokhub_core::model_registry::store::write_json(&nudge_path(config_dir), &snapshot);
 }
 
-/// "no, just answer" / "make a plan first" right after a routed turn: the
-/// route the user is correcting the previous turn to, if any.
-pub fn correction_of_previous(text: &str) -> Option<TurnRoute> {
-    let b = bare(&text.to_lowercase());
-    let to_chat = [
+/// "no, just answer" right after a turn: the user wants an answer, not a plan.
+pub fn says_just_answer(text: &str) -> bool {
+    const JUST_ANSWER: [&str; 9] = [
         "no just answer",
         "just answer",
         "just answer me",
@@ -914,68 +752,7 @@ pub fn correction_of_previous(text: &str) -> Option<TurnRoute> {
         "just do it",
         "no just do it",
     ];
-    let to_plan = [
-        "make a plan first",
-        "plan first",
-        "plan it first",
-        "make a plan",
-        "can you plan it first",
-    ];
-    if to_chat.contains(&b.as_str()) {
-        Some(TurnRoute::Chat)
-    } else if to_plan.contains(&b.as_str()) {
-        Some(TurnRoute::Plan)
-    } else {
-        None
-    }
-}
-
-/// A reply right after a plan that says go: the plan runs instead of being
-/// planned again. "Go ahead, but skip step 3" still says go; "yes but change
-/// step 2" asks for a change and keeps planning.
-pub fn approves_plan(text: &str) -> bool {
-    let b = bare(&text.to_lowercase());
-    const EXACT: [&str; 25] = [
-        "yes",
-        "go ahead",
-        "yes go",
-        "yes do it",
-        "yep",
-        "yeah",
-        "y",
-        "ok",
-        "okay",
-        "go",
-        "do it",
-        "approved",
-        "approve",
-        "lgtm",
-        "looks good",
-        "sounds good",
-        "ship it",
-        "let's go",
-        "lets go",
-        "let's do it",
-        "lets do it",
-        "go for it",
-        "send it",
-        "yes please",
-        "make it so",
-    ];
-    if EXACT.contains(&b.as_str()) {
-        return true;
-    }
-    [
-        "go ahead",
-        "yes go",
-        "yes do it",
-        "do it but",
-        "do it and",
-        "approved",
-        "lgtm",
-    ]
-    .iter()
-    .any(|p| b.starts_with(&format!("{p} ")))
+    JUST_ANSWER.contains(&bare(&text.to_lowercase()).as_str())
 }
 
 /// How much of the main task's ask a side answer is shown.
@@ -1119,6 +896,9 @@ const CALL_ACTION_VERBS: &[&str] = &[
 ];
 
 fn has_standalone_word(haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(idx) = haystack[start..].find(phrase) {
         let abs = start + idx;
@@ -1136,7 +916,8 @@ fn has_standalone_word(haystack: &str, phrase: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
