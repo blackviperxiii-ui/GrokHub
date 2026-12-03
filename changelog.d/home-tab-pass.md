@@ -1,0 +1,4 @@
+- Fix: a tile's Set up now says what it did ("Frame Rate is set up and counting frames.") in Home's status line, and Copy setup says whether the steps reached the clipboard. Before, both finished silently.
+- Fix: reading Home again (Try again, Set up, Turn on, a saved layout) keeps each tile on screen until its new read lands. Before, every slow tile flashed "Loading…" on each re-read.
+- Fix: Edit Home no longer saves a layout with no Big tile. Moving the Big tile's module to another slot shows "Pick a big tile" and holds Save until one is picked.
+- Fix: a tile's progress bar has an accessible name, its caption.

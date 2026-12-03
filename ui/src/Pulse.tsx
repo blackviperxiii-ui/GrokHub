@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -48,6 +48,8 @@ export const PAGE_SIZE = 10;
 /** A dwell counts after the row stays this visible for this long, straight. */
 export const DWELL_MS = 8000;
 export const DWELL_RATIO = 0.6;
+/** After the first look fails, how soon Pulse tries again. */
+export const LOAD_RETRY_MS = 5000;
 /** After a save, how often and how many times to look for the new post. */
 const POLL_MS = 4000;
 const POLL_TRIES = 8;
@@ -206,16 +208,51 @@ export function Pulse({
   const closed = useRef(false);
   /** A tap in flight: a background look must not overwrite its page. */
   const acting = useRef(false);
+  /** The first look failed and no page has loaded since. */
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retries, setRetries] = useState(0);
+  const failedLoad = useRef(false);
+
+  /** A look that found the page: the first-look error, if any, goes with it. */
+  const landed = useCallback(
+    (next: PulsePage) => {
+      setPage(next);
+      if (failedLoad.current) {
+        failedLoad.current = false;
+        setLoadFailed(false);
+        clear();
+      }
+    },
+    [clear],
+  );
 
   useEffect(() => {
     closed.current = false;
-    getPulse().then(setPage, fail);
+    getPulse().then(landed, (err) => {
+      fail(err);
+      failedLoad.current = true;
+      setLoadFailed(true);
+    });
     const timers = polls.current;
     return () => {
       closed.current = true;
       timers.forEach(clearTimeout);
     };
-  }, [fail]);
+  }, [fail, landed]);
+
+  // A first look that failed tries again by itself.
+  useEffect(() => {
+    if (!loadFailed) return;
+    const retry = setTimeout(() => {
+      getPulse().then(
+        (next) => {
+          if (!closed.current) landed(next);
+        },
+        () => setRetries((n) => n + 1),
+      );
+    }, LOAD_RETRY_MS);
+    return () => clearTimeout(retry);
+  }, [loadFailed, retries, landed]);
 
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
@@ -223,13 +260,13 @@ export function Pulse({
       if (acting.current || document.visibilityState === "hidden") return;
       getPulse().then(
         (next) => {
-          if (!acting.current) setPage(next);
+          if (!acting.current) landed(next);
         },
         () => {},
       );
     }, REFRESH_MS);
     return () => clearInterval(every);
-  }, []);
+  }, [landed]);
 
   const total = page?.feed.length ?? 0;
   const today = page?.today ?? 0;
@@ -440,7 +477,7 @@ export function Pulse({
       {tab === "saved" && <SavedPage onError={fail} />}
       {tab === "feed" && (
         <ul className="rows feed" aria-busy={page === null} ref={feedList}>
-          {page === null && !note && <SkeletonRows />}
+          {page === null && (!note || loadFailed) && <SkeletonRows />}
           {page?.feed.slice(0, shown).map((post, i) => (
             <Fragment key={post.id}>
               <FeedCard
