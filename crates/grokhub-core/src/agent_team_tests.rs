@@ -32,9 +32,9 @@ fn household() -> TeamFile {
 
 #[test]
 fn each_kind_starts_with_its_own_access() {
-    assert_eq!(Profile::new(Kind::Role, "a", "A").access, Access::Ask);
-    assert_eq!(Profile::new(Kind::Family, "a", "A").access, Access::Ask);
-    assert_eq!(Profile::new(Kind::Staff, "a", "A").access, Access::Ask);
+    assert_eq!(Profile::new(Kind::Role, "a", "A").access, Access::Auto);
+    assert_eq!(Profile::new(Kind::Family, "a", "A").access, Access::Auto);
+    assert_eq!(Profile::new(Kind::Staff, "a", "A").access, Access::Auto);
     assert_eq!(
         Profile::new(Kind::Customer, "a", "A").access,
         Access::ReadOnly
@@ -47,7 +47,6 @@ fn a_turn_never_runs_wider_than_its_caller_or_a_customer_past_read_only() {
     let mut auto = Profile::new(Kind::Staff, "s", "S");
     auto.access = Access::Auto;
     assert_eq!(auto.access_under(Access::Auto), Access::Auto);
-    assert_eq!(auto.access_under(Access::Ask), Access::Ask);
     assert_eq!(auto.access_under(Access::ReadOnly), Access::ReadOnly);
 
     // A hand-edited customer file still runs read only, and without the desktop.
@@ -473,4 +472,15 @@ fn put_team_puts_its_lead_on_it_and_remove_team_frees_the_members() {
         assert_eq!(file.agent(id).unwrap().team, "", "{id}");
     }
     file.check().unwrap();
+}
+
+#[test]
+fn an_older_files_ask_access_reads_as_auto() {
+    let read: Access = serde_json::from_str("\"ask\"").unwrap();
+    assert_eq!(read, Access::Auto);
+    assert_eq!(serde_json::to_string(&Access::Auto).unwrap(), "\"auto\"");
+    assert_eq!(
+        serde_json::from_str::<Access>("\"read_only\"").unwrap(),
+        Access::ReadOnly
+    );
 }

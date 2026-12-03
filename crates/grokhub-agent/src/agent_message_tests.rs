@@ -129,10 +129,10 @@ fn a_message_the_team_doesnt_allow_is_refused_with_why() {
 #[test]
 fn an_agents_gate_is_never_wider_than_its_callers() {
     let mut planner = Profile::new(Kind::Role, "planner", "Planner");
-    // Its kind's default is Ask, whatever the caller allows.
+    // Its kind's default is Auto with no desktop, whatever the caller allows.
     assert_eq!(
         agent_gate(&gate(PermMode::Always, false, true), &planner),
-        gate(PermMode::Ask, false, false)
+        gate(PermMode::Auto, false, false)
     );
     planner.access = Access::Auto;
     planner.desktop = true;
@@ -142,19 +142,19 @@ fn an_agents_gate_is_never_wider_than_its_callers() {
         gate(PermMode::Auto, false, true)
     );
     assert_eq!(
-        agent_gate(&gate(PermMode::Ask, false, false), &planner),
-        gate(PermMode::Ask, false, false)
+        agent_gate(&gate(PermMode::Auto, false, false), &planner),
+        gate(PermMode::Auto, false, false)
     );
     assert_eq!(
         agent_gate(&gate(PermMode::Auto, true, true), &planner),
-        gate(PermMode::Ask, true, true)
+        gate(PermMode::Auto, true, true)
     );
     let mut desk = Profile::new(Kind::Customer, "front-desk", "Front desk");
     desk.access = Access::Auto;
     desk.desktop = true;
     assert_eq!(
         agent_gate(&gate(PermMode::Always, false, true), &desk),
-        gate(PermMode::Ask, true, false)
+        gate(PermMode::Auto, true, false)
     );
 }
 
@@ -192,7 +192,7 @@ fn an_agent_gets_its_own_folders_and_system_text_with_only_the_message() {
     assert_eq!(brief.home, config.join("agents").join("researcher"));
     assert_eq!(brief.workspace, brief.home.join("work"));
     assert!(brief.workspace.is_dir());
-    assert_eq!(brief.gate, gate(PermMode::Ask, false, false));
+    assert_eq!(brief.gate, gate(PermMode::Auto, false, false));
     assert!(
         brief.system.ends_with(
             "You are Researcher, one of the person's agents (role agent). You work with your own chats, memory and connections. A message from the person or another agent follows; do what it asks within your permissions and answer with what the sender needs.\n<about_you>\nFinds sources and says how sure it is.\nCites every claim.\n</about_you>"

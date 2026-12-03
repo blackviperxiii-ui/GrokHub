@@ -232,10 +232,10 @@ pub(crate) fn brief(
 
 /// The access a caller's gate stands for.
 fn caller_access(gate: &Gate) -> Access {
-    match (gate.readonly_session, gate.mode) {
-        (true, _) => Access::ReadOnly,
-        (false, PermMode::Ask) => Access::Ask,
-        (false, PermMode::Auto | PermMode::Always) => Access::Auto,
+    if gate.readonly_session {
+        Access::ReadOnly
+    } else {
+        Access::Auto
     }
 }
 
@@ -244,10 +244,7 @@ fn caller_access(gate: &Gate) -> Access {
 fn agent_gate(caller: &Gate, profile: &Profile) -> Gate {
     let access = profile.access_under(caller_access(caller));
     Gate {
-        mode: match access {
-            Access::Auto => PermMode::Auto,
-            Access::Ask | Access::ReadOnly => PermMode::Ask,
-        },
+        mode: PermMode::Auto,
         readonly_session: access == Access::ReadOnly,
         attended: caller.attended,
         desktop: profile.desktop_under(caller.desktop),
