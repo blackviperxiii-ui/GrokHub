@@ -43,18 +43,21 @@ pub struct SkillInstallPreview {
     pub skills: Vec<String>,
 }
 
-/// True when `url` is a Nyx Agent skill-install deep link.
+/// True when `url` is a Nyx Agent skill-install deep link (`nyx://` or legacy `loadout://`).
 pub fn is_skill_install_url(url: &str) -> bool {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
-    lower.starts_with("loadout://skill/install") || lower.starts_with("loadout:skill/install")
+    lower.starts_with("nyx://skill/install")
+        || lower.starts_with("nyx:skill/install")
+        || lower.starts_with("loadout://skill/install")
+        || lower.starts_with("loadout:skill/install")
 }
 
-/// Pull `identifier` from `loadout://skill/install?identifier=…`.
+/// Pull `identifier` from `nyx://skill/install?identifier=…` or legacy `loadout://skill/install?identifier=…`.
 pub fn parse_skill_install_url(url: &str) -> Result<String, String> {
     let raw = url.trim();
     if !is_skill_install_url(raw) {
-        return Err("Not a loadout://skill/install link".into());
+        return Err("Not a nyx://skill/install or loadout://skill/install link".into());
     }
     let rest = raw
         .split_once("://")
@@ -314,12 +317,25 @@ mod tests {
             "library/weekly-meal-plan"
         );
         assert_eq!(
+            parse_skill_install_url("nyx://skill/install?identifier=library/weekly-meal-plan")
+                .unwrap(),
+            "library/weekly-meal-plan"
+        );
+        assert_eq!(
+            parse_skill_install_url("nyx:skill/install?identifier=library%2Fweekly-meal-plan")
+                .unwrap(),
+            "library/weekly-meal-plan"
+        );
+        assert_eq!(
             parse_skill_install_url("loadout://skill/install?identifier=clawhub/good-skill&x=1")
                 .unwrap(),
             "clawhub/good-skill"
         );
         assert!(is_skill_install_url(
             "loadout://skill/install?identifier=bundle/backend-dev"
+        ));
+        assert!(is_skill_install_url(
+            "nyx://skill/install?identifier=bundle/backend-dev"
         ));
         assert!(!is_skill_install_url("https://example.com"));
     }
