@@ -78,12 +78,19 @@ function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
       <span className="local-model-name">{row.name}</span>
       {row.abliterated && <span className="badge warn">Safety training removed</span>}
       {row.thirdParty && !row.abliterated && <span className="badge">Third-party</span>}
+      {row.blocked && <span className="badge warn">Blocked</span>}
       <span className="local-model-meta">
         {row.source} · {row.size} · {row.path}
       </span>
-      <button type="button" className="quiet add-file" onClick={onAdd}>
-        Add
-      </button>
+      {row.blocked ? (
+        <span className="local-model-blocked" role="alert">
+          {row.blocked}
+        </span>
+      ) : (
+        <button type="button" className="quiet add-file" onClick={onAdd}>
+          Add
+        </button>
+      )}
     </li>
   );
 }
@@ -236,6 +243,10 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   const removePath = (path: string) => set({ ownFiles: config.ownFiles.filter((f) => f !== path) });
 
   function addFile(row: LocalFileRow) {
+    if (row.blocked) {
+      fail(row.blocked);
+      return;
+    }
     if (row.needsNotice && !config.noticeSeen.includes(row.path)) {
       setNotice(row);
       return;

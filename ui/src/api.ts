@@ -3269,6 +3269,7 @@ export interface LocalFileRow {
   thirdParty: boolean;
   abliterated: boolean;
   needsNotice: boolean;
+  blocked?: string | null;
 }
 
 /** `state_word` and the not-set-up line in `local_ai.rs`. */

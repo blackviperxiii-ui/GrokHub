@@ -80,6 +80,18 @@ impl RouterPreset {
             None => (None, None, None, None, None),
         };
 
+        let mut extra = Vec::new();
+        if let Some(row) = super::local_autoconfig::catalog_model_for(chat_model)
+            && let Some(file) = row.template_file
+            && let Ok(path) = grokhub_core::local_setup::resolve_vetted_template(
+                file,
+                row.template_sha256,
+                &grokhub_core::paths::config_dir(),
+            )
+        {
+            extra.push(("chat-template-file".to_string(), path.display().to_string()));
+        }
+
         let mut models = vec![PresetModel {
             id: SLOT_CHAT.into(),
             model: chat_model.to_path_buf(),
@@ -90,7 +102,7 @@ impl RouterPreset {
             n_gpu_layers,
             ctx_size,
             embeddings: false,
-            extra: Vec::new(),
+            extra,
         }];
 
         if let Some(dir) = models_dir

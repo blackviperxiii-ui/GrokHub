@@ -233,6 +233,10 @@ pub struct LocalModel {
     pub skills: crate::local_skills::Skills,
     /// What the catalog knows of it before it runs here.
     pub profile: LocalProfile,
+    /// Optional vetted chat template file under `data/templates/`.
+    pub template_file: Option<&'static str>,
+    /// Expected lowercase hex SHA-256 of `template_file`.
+    pub template_sha256: Option<&'static str>,
 }
 
 /// A chat model's built-in profile, derived by `.github/scripts/local_profiles.py`
@@ -338,6 +342,10 @@ struct CatalogRow {
     parts: Vec<PartRow>,
     #[serde(default)]
     skills: crate::local_skills::Skills,
+    #[serde(default)]
+    template_file: Option<String>,
+    #[serde(default)]
+    template_sha256: Option<String>,
 }
 
 /// `[[model.parts]]`: one of `sha256` (LFS) or `git_oid` (a small git file).
@@ -361,6 +369,54 @@ struct AbliterationRow {
 }
 
 const CATALOG_TOML: &str = include_str!("../data/local_catalog.toml");
+
+const VETTED_TEMPLATES: &[(&str, &str)] = &[(
+    "chatml.jinja",
+    include_str!("../data/templates/chatml.jinja"),
+)];
+
+/// Embedded vetted template text for `file` under `data/templates/`.
+pub fn vetted_template(file: &str) -> Option<&'static str> {
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
+        return None;
+    }
+    VETTED_TEMPLATES
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|(_, body)| *body)
+}
+
+/// Verify a pinned template's name, SHA-256, and safety scan, materialize it
+/// under `{config_dir}/templates/{file}`, and return that path.
+pub fn resolve_vetted_template(
+    file: &str,
+    expected_sha256: Option<&str>,
+    config_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let body = vetted_template(file).ok_or_else(|| format!("unknown vetted template: {file}"))?;
+    let want = expected_sha256
+        .ok_or_else(|| format!("pinned template {file} is missing template_sha256"))?;
+    let got = crate::model_download::sha256_hex(body.as_bytes());
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(format!(
+            "vetted template {file} checksum mismatch: expected {want}, got {got}"
+        ));
+    }
+    if let crate::gguf_scan::Scan::Hostile(why) = crate::gguf_scan::scan_template(body) {
+        return Err(format!("vetted template {file} failed safety scan: {why}"));
+    }
+    let dir = config_dir.join("templates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("template dir {}: {e}", dir.display()))?;
+    let path = dir.join(file);
+    let up_to_date = std::fs::read(&path)
+        .map(|existing| existing == body.as_bytes())
+        .unwrap_or(false);
+    if !up_to_date {
+        std::fs::write(&path, body.as_bytes())
+            .map_err(|e| format!("write template {}: {e}", path.display()))?;
+    }
+    Ok(path)
+}
 
 fn offered_default() -> bool {
     true
@@ -400,6 +456,21 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
         })
         .collect::<Option<Vec<_>>>()?
         .leak();
+    let (template_file, template_sha256) = match (r.template_file, r.template_sha256) {
+        (None, None) => (None, None),
+        (Some(file), Some(hash)) => {
+            let body = vetted_template(&file)?;
+            let got = crate::model_download::sha256_hex(body.as_bytes());
+            if !got.eq_ignore_ascii_case(&hash) {
+                return None;
+            }
+            if crate::gguf_scan::scan_template(body) != crate::gguf_scan::Scan::Clean {
+                return None;
+            }
+            (Some(leak(file)), Some(leak(hash)))
+        }
+        _ => return None,
+    };
     Some((
         LocalModel {
             id: leak(r.id),
@@ -439,6 +510,8 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             },
             parts,
             skills: r.skills,
+            template_file,
+            template_sha256,
         },
         job,
     ))
