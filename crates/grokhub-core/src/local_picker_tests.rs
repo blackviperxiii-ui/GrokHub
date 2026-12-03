@@ -788,6 +788,44 @@ fn slow_prefill_caps_bucket_at_ok_and_adds_long_document_note() {
 }
 
 #[test]
+fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
+    // 12 GB VRAM + 32 GB RAM -> capacity() == 43_008 MiB (42 GB).
+    // gpt-oss-120b (mem_mb = 65_536) is WontFit with the literal "64 GB" reason.
+    let mut pc_32 = gpu(&[12_288], 32_768);
+    pc_32.llama_build = Some(12_233);
+    let picks_32 = score(&pc_32, local_models(), &BenchCache::new());
+    let gpt_32 = picks_32
+        .iter()
+        .find(|p| p.model.id == "gpt-oss-120b-heretic-v2-mxfp4")
+        .expect("gpt-oss-120b present");
+    assert_eq!(gpt_32.bucket, H);
+    assert_eq!(gpt_32.reason, "Needs 64 GB of memory; this PC has 42 GB.");
+
+    // AtomicChat AD-3.86bpw-IQ4_XS has 50,825 MiB of in-memory weight shards
+    // (mem_mb = 52_224 with KV/compute) while isolating the 30.5 GiB N-gram
+    // table on disk; on 12 GB VRAM + 48 GB RAM (58 GB usable) it fits (!WontFit)
+    // while gpt-oss-120b still shows WontFit with "64 GB".
+    let mut pc_48 = gpu(&[12_288], 49_152);
+    pc_48.llama_build = Some(12_233);
+    let picks_48 = score(&pc_48, local_models(), &BenchCache::new());
+    let flash_48 = picks_48
+        .iter()
+        .find(|p| p.model.id == "qwen3.8-flash-next-abliterated-iq4_xs")
+        .expect("qwen3.8-flash-next present");
+    assert_ne!(
+        flash_48.bucket, H,
+        "Flash-Next should not be WontFit on 12 GB VRAM + 48 GB RAM: {:?}",
+        flash_48
+    );
+    let gpt_48 = picks_48
+        .iter()
+        .find(|p| p.model.id == "gpt-oss-120b-heretic-v2-mxfp4")
+        .expect("gpt-oss-120b present");
+    assert_eq!(gpt_48.bucket, H);
+    assert_eq!(gpt_48.reason, "Needs 64 GB of memory; this PC has 58 GB.");
+}
+
+#[test]
 fn legacy_bench_json_loads_without_deleting_legacy_files() {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-bench-legacy-{}",

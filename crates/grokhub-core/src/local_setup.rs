@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_25_uncensored_chat_models() {
         let all = local_models();
-        assert_eq!(all.len(), 47, "catalog parsed");
+        assert_eq!(all.len(), 49, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
@@ -1584,25 +1584,31 @@ bytes = 9
 
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
-        let (v_base, mut combined) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        let (v_big, big) = parse_catalog(include_str!("../data/test_catalog/big_catalog.toml"))
-            .expect("test big_catalog.toml loads");
-        assert_eq!(v_base, 8);
-        assert_eq!(v_big, 9);
-        assert_eq!(big.len(), 2);
-        combined.extend(big);
-
+        let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
+        assert_eq!(v_base, 9);
         assert!(
-            standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
+            standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 2);
-        for m in big_models_in(&combined) {
+        assert_eq!(big_models_in(&catalog).count(), 2);
+        for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
             assert_eq!(m.kind.tab(), ModelTab::Chat);
             assert!(!counts_toward_cap(m));
         }
+
+        let (v_big, big) = parse_catalog(include_str!("../data/test_catalog/big_catalog.toml"))
+            .expect("test big_catalog.toml loads");
+        assert_eq!(v_big, 9);
+        assert_eq!(big.len(), 2);
+        let mut combined = catalog;
+        combined.extend(big);
+        assert!(
+            standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
+            "standard chat models stay within the 26-model cap"
+        );
+        assert_eq!(big_models_in(&combined).count(), 4);
     }
 
     #[test]
@@ -1738,5 +1744,68 @@ place = "disk"
         let m = &rows[0];
         assert!(m.fit);
         assert_eq!(m.disk_shard().map(|s| s.file), Some("m-ple.gguf"));
+    }
+
+    #[test]
+    fn s6_big_catalog_rows_pin_shards_build_and_trusted_uploaders() {
+        // AC-1: Qwen3.8-Flash-Next abliterated row pins min_llama_build = 12_233,
+        // exact 3-shard AtomicChat split, and exactly one `place = "disk"` shard.
+        let flash = model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
+            .expect("qwen3.8-flash-next row present");
+        assert_eq!(flash.kind, ModelKind::Big);
+        assert_eq!(flash.min_llama_build, Some(12_233));
+        assert_eq!(flash.shards.len(), 3);
+        assert_eq!(
+            flash
+                .shards
+                .iter()
+                .filter(|s| s.place == ShardPlace::Disk)
+                .count(),
+            1
+        );
+        assert_eq!(
+            flash.disk_shard().map(|s| s.file),
+            Some("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf")
+        );
+        assert_eq!(flash.evidence, Evidence::Published);
+        assert_eq!(flash.license, "Qwen Community License 1.0");
+        assert_eq!(
+            flash.license_url,
+            Some("https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE")
+        );
+
+        // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
+        assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
+        assert_eq!(big_models().count(), 2);
+        for big in big_models() {
+            assert!(big.optional, "{} must stay optional", big.id);
+            let owner = big.repo.split('/').next().unwrap_or("");
+            assert!(
+                TRUSTED_UPLOADERS
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(owner)),
+                "{} owner {owner} not in TRUSTED_UPLOADERS",
+                big.id
+            );
+            if let Some(up) = big.uploader {
+                assert!(
+                    TRUSTED_UPLOADERS.iter().any(|u| u.eq_ignore_ascii_case(up)),
+                    "{} uploader {up} not in TRUSTED_UPLOADERS",
+                    big.id
+                );
+            }
+        }
+
+        // AC-3: gpt-oss-120b heretic v2 carries published evidence, Apache-2.0, and ~64 GB mem_mb.
+        let gpt = model_by_id("gpt-oss-120b-heretic-v2-mxfp4")
+            .expect("gpt-oss-120b heretic v2 row present");
+        assert_eq!(gpt.kind, ModelKind::Big);
+        assert_eq!(gpt.evidence, Evidence::Published);
+        assert_eq!(gpt.mem_mb, Some(65_536));
+        assert_eq!(gpt.license, "Apache-2.0");
+        assert_eq!(
+            gpt.license_url,
+            Some("https://www.apache.org/licenses/LICENSE-2.0")
+        );
     }
 }
