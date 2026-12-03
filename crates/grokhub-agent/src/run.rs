@@ -191,6 +191,31 @@ fn offers_spawn(tools: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Stall step 4 really switches route (Order 0.1292): a stronger model takes
+/// the rest of the turn, or the ladder goes straight to step 5 when none exists.
+fn escalate_on_stall(
+    tracker: &mut crate::stall::StallTracker,
+    step: crate::stall::RecoveryStep,
+    input: &LoopIn<'_>,
+    step_model: &mut Option<String>,
+) -> crate::stall::RecoveryStep {
+    if !matches!(step, crate::stall::RecoveryStep::EscalateOnline(_)) {
+        return step;
+    }
+    let current = step_model.as_deref().unwrap_or(input.model).to_string();
+    match crate::route::escalate::stronger_route(input.conversation_id, &current) {
+        Some(model) => {
+            if input.depth == 0 {
+                crate::route::escalate::hold(input.conversation_id, &model);
+            }
+            let step = tracker.escalated_to(&model);
+            *step_model = Some(model);
+            step
+        }
+        None => tracker.no_stronger_route(&current),
+    }
+}
+
 fn stop_with_note(history: &mut Vec<InputItem>, on_event: &mut dyn FnMut(LoopEvent), note: String) {
     on_event(LoopEvent::Text(format!("\n\n{note}")));
     history.push(InputItem::Message {
@@ -777,6 +802,8 @@ pub(crate) fn run_loop_from(
     }
     // Failover PR 7: a new run starts with a clean hand-off chain.
     crate::route::handoff::begin(input.conversation_id);
+    let _stall_route =
+        (input.depth == 0).then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
     // Deleting a message from the chat waits until this reply is done.
     let _replying =
         (input.depth == 0).then(|| crate::session::mark_replying(input.conversation_id));
@@ -972,6 +999,8 @@ fn run_turn(
     // getting anywhere is caught by the stall check instead.
     let mut stall = crate::stall::Stall::default();
     let mut stall_tracker = crate::stall::StallTracker::default();
+    // Order 0.1292: stall step 4 moves the rest of the turn to this model.
+    let mut step_model: Option<String> = None;
     let code_panel_cfg = crate::code_panel::session_settings(input.conversation_id);
     let code_panel_nonstop = code_panel_cfg
         .as_ref()
@@ -1291,10 +1320,11 @@ fn run_turn(
         // action or the Brief is a task. A missing Brief keeps today's list.
         let chat_only = turn_is_chat_only(input.conversation_id, user_text);
         let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
+        let model_now = step_model.as_deref().unwrap_or(input.model).to_string();
         // Order 27: local coding turns get the lean code-tool set (and lean
         // prompt). Hangout chat-only still wins with an empty list.
         let lean_coding = !chat_only
-            && tools::coding::wants(input.conversation_id, input.model, turn_brief.as_ref());
+            && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
         if chat_only {
             crate::prompt::apply_no_tool_prompt(&mut wire);
         } else if lean_coding {
@@ -1302,8 +1332,7 @@ fn run_turn(
                 &mut wire,
                 &mut nested_agents,
                 input.workspace,
-                input.conversation_id,
-                input.model,
+                &model_now,
                 user_text,
                 input.context_length,
             );
@@ -1328,7 +1357,7 @@ fn run_turn(
                 (None, Some(set)) => tools::schemas_for_job(&gate, &set),
                 (None, None) if lean_coding => crate::slim_profile::coding_tools(
                     &gate,
-                    &(input.conversation_id, input.model, user_text),
+                    &(input.conversation_id, model_now.as_str(), user_text),
                 ),
                 (None, None) => tools::schemas_for(&gate),
             };
@@ -1366,7 +1395,7 @@ fn run_turn(
         };
         let mut req = ResponsesRequest {
             text_format: None,
-            model: input.model.to_string(),
+            model: model_now.clone(),
             effort: input.effort.map(str::to_string),
             input: wire,
             conversation_id: input.conversation_id.to_string(),
@@ -2863,10 +2892,14 @@ fn run_turn(
                 did_for_nonstop = did;
                 note_repeat(&mut repeats, input.workspace, call, &output, did);
                 stall.note(did, &output);
-                if let Some(crate::stall::RecoveryStep::Blocked(msg)) =
+                if let Some(step) =
                     stall_tracker.note_call(&call.name, &call.arguments, did, &output)
                 {
-                    stall_blocked = Some(msg);
+                    if let crate::stall::RecoveryStep::Blocked(msg) =
+                        escalate_on_stall(&mut stall_tracker, step, input, &mut step_model)
+                    {
+                        stall_blocked = Some(msg);
+                    }
                 }
             }
             crate::post_check::note_ran(ran, call, &output);
@@ -2959,8 +2992,9 @@ fn run_turn(
             // A call that already moved the ladder is not counted twice.
             if let Some(trip) = nonstop_trip {
                 if stall_tracker.rung() == rung_before_call {
+                    let step = stall_tracker.note_external(&trip.cause());
                     if let crate::stall::RecoveryStep::Blocked(msg) =
-                        stall_tracker.note_external(&trip.cause())
+                        escalate_on_stall(&mut stall_tracker, step, input, &mut step_model)
                     {
                         stall_blocked = Some(msg);
                     }
@@ -3075,7 +3109,7 @@ fn run_turn(
             .filter(|t| t.status == "completed")
             .count();
         if let Some(recovery) = stall_tracker.note_round_todos(open_todos, completed_todos) {
-            match recovery {
+            match escalate_on_stall(&mut stall_tracker, recovery, input, &mut step_model) {
                 crate::stall::RecoveryStep::Blocked(msg) => {
                     stop_with_note(history, on_event, msg);
                     return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
@@ -17058,5 +17092,166 @@ linter (or run the changed file) before you finish: a re-read or git status does
             .iter()
             .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Never called: the step-4 tests drive the ladder without a model turn.
+    struct NoTurns;
+
+    impl ModelClient for NoTurns {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            unreachable!("stall step 4 makes no model call")
+        }
+    }
+
+    /// Climbs a Code-tab turn on `model` to stall step 4, `Local only` as given.
+    /// Returns the step-4 result, the model the rest of the turn runs on, the
+    /// model the router is held to inside the turn, and the hold after it ends.
+    fn climb_to_step_four(
+        tag: &str,
+        model: &str,
+        local_only: bool,
+        reg: grokhub_core::model_registry::Registry,
+    ) -> (
+        crate::stall::RecoveryStep,
+        u8,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let _scope = crate::code_panel::TestSessionScope::enter();
+        let _reg = crate::route::escalate::RegistryForTests::set(reg);
+        let ws = workspace(tag);
+        let cfg = std::env::temp_dir().join(format!("gh-loop-cfg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let store = format!(
+            r#"{{"entries":[{{"projectKey":{},"localOnlyNonstop":false,"codeLocalOnly":{local_only},"backupBeforeRisky":false,"maxRepeatedFailures":9,"stallTimeoutMins":30,"backupRetentionWarn":20}}]}}"#,
+            serde_json::to_string(&crate::code_panel::project_key(&ws)).unwrap()
+        );
+        std::fs::write(cfg.join(crate::code_panel::SETTINGS_FILE), store).unwrap();
+        std::fs::write(
+            cfg.join(crate::code_panel::APP_LOCAL_ONLY_FILE),
+            r#"{"localOnly":false,"origin":"default","previous":false,"migrated":true}"#,
+        )
+        .unwrap();
+        let conv = format!("stall-escalate-{tag}-{}", std::process::id());
+        let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+        crate::code_panel::bind_session(&conv, &cfg, Some(&ws));
+        assert_eq!(crate::code_panel::session_local_only(&conv), local_only);
+        let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+        let input = LoopIn {
+            client: &NoTurns,
+            workspace: &ws,
+            model,
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: &conv,
+            max_turns: 12,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let cause = "tool `read_file` failed twice with the same error";
+        let mut tracker = crate::stall::StallTracker::default();
+        let mut step_model = None;
+        let held_in_turn;
+        let step = {
+            let _turn = crate::route::escalate::TurnScope::begin(&conv);
+            let mut last = None;
+            for _ in 0..4 {
+                let step = tracker.note_external(cause);
+                last = Some(escalate_on_stall(
+                    &mut tracker,
+                    step,
+                    &input,
+                    &mut step_model,
+                ));
+            }
+            held_in_turn = crate::route::escalate::held(&conv);
+            last.unwrap()
+        };
+        let held_after = crate::route::escalate::held(&conv);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cfg);
+        (step, tracker.rung(), step_model, held_in_turn, held_after)
+    }
+
+    #[test]
+    fn stall_step_four_moves_the_rest_of_the_turn_to_a_stronger_route() {
+        use grokhub_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let (step, rung, step_model, held, after) =
+            climb_to_step_four("esc-online", "local:small", false, reg);
+        assert_eq!(
+            step,
+            crate::stall::RecoveryStep::EscalateOnline(
+                "Stall recovery (4/5 escalate): tool `read_file` failed twice with the same error. Switched to the stronger route `grok-4` for the rest of this turn.".into()
+            )
+        );
+        assert_eq!(rung, 4);
+        assert_eq!(step_model.as_deref(), Some("grok-4"));
+        assert_eq!(held.as_deref(), Some("grok-4"));
+        assert_eq!(after, None);
+    }
+
+    #[test]
+    fn local_only_stall_step_four_moves_to_the_larger_local_model_only() {
+        use grokhub_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let (step, rung, step_model, held, _) =
+            climb_to_step_four("esc-local", "qwen2.5-coder-7b", true, reg);
+        assert_eq!(
+            step,
+            crate::stall::RecoveryStep::EscalateOnline(
+                "Stall recovery (4/5 escalate): tool `read_file` failed twice with the same error. Switched to the stronger route `qwen3-coder-30b-a3b` for the rest of this turn.".into()
+            )
+        );
+        assert_eq!(rung, 4);
+        assert_eq!(step_model.as_deref(), Some("qwen3-coder-30b-a3b"));
+        assert_eq!(held.as_deref(), Some("qwen3-coder-30b-a3b"));
+    }
+
+    #[test]
+    fn local_only_stall_with_one_local_model_skips_step_four_and_blocks() {
+        use grokhub_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let (step, rung, step_model, held, _) =
+            climb_to_step_four("esc-one", "qwen3-coder-30b-a3b", true, reg);
+        assert_eq!(
+            step,
+            crate::stall::RecoveryStep::Blocked(
+                "Blocked after stall recovery: tool `read_file` failed twice with the same error. No stronger route than `qwen3-coder-30b-a3b` is available here, so step 4 was skipped. Tell the user exactly what is blocked and what is needed to continue.".into()
+            )
+        );
+        assert_eq!(rung, 5);
+        assert_eq!(step_model, None);
+        assert_eq!(held, None);
     }
 }

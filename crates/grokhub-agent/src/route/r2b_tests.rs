@@ -530,3 +530,29 @@ fn the_route_record_after_a_prefix_break_says_where_and_why() {
         .contains("prefix_break"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn stall_step_four_hold_steers_the_rest_of_the_turn_and_ends_with_it() {
+    let dir = crate::harness::test_dir("r2b-stall-hold");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &fleet(Credential::ApiKey)).unwrap();
+    spend::set_spend(SpendSettings::default());
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: "grok-4.3",
+        episode: "ep-stall",
+        session: "s-stall",
+        text: "fix it",
+        needs_tools: true,
+        ..RouteCall::default()
+    };
+    assert_eq!(live::decide(&dir, &call, NOW).route.model, "grok-4.3");
+    {
+        let _turn = super::escalate::TurnScope::begin("s-stall");
+        super::escalate::hold("s-stall", "grok-4.5");
+        assert_eq!(live::decide(&dir, &call, NOW + 1).route.model, "grok-4.5");
+    }
+    assert_eq!(super::escalate::held("s-stall"), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
