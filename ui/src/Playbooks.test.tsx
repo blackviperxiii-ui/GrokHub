@@ -50,6 +50,9 @@ describe("Playbooks", () => {
     api.getPlaybooks.mockResolvedValue(page([FILES], ["bad.toml: missing `id`"]));
     render(<Playbooks />);
     expect(await screen.findByText(PLAYBOOKS_NOTE)).toBeVisible();
+    expect(PLAYBOOKS_NOTE).toBe(
+      "How the agent works through a task: look first, then safe steps, then risky ones, with a backup, a check and a way back. Risky steps run on their rails or are refused with the reason; nothing waits for your OK.",
+    );
     await screen.findByRole("list", { name: "All playbooks" });
     expect(card("Files").getByText("Built in")).toBeVisible();
     expect(card("Files").getByText("Fits task · files · 6 steps, up to Risky, asks first")).toBeVisible();

@@ -20,7 +20,7 @@ import {
 export const WAITING_NOTE = "This step waits for your OK, even in Always.";
 export const ARM_LABEL = "Supervised desktop session";
 export const ARM_NOTE =
-  "Messages run as one watched session: you see each step, and risky steps wait for your OK.";
+  "Messages run as one watched session: you see each step, and risky steps run on their rails or are refused.";
 export const CUA_NOTE = "Using the Cua driver";
 /** What the chat sends to go on after an Allow (the shell's `RESUME_TEXT`):
  * the session keeps its goal and runs the allowed step now. */

@@ -12,7 +12,7 @@ import { StatusLine, useNote } from "./ui";
 import "./Workboard.css";
 
 export const PLAYBOOKS_NOTE =
-  "How the agent works through a task: look first, then safe steps, then risky ones, with a backup, a check and a way back. Risky steps still ask you first; a playbook never changes an approval.";
+  "How the agent works through a task: look first, then safe steps, then risky ones, with a backup, a check and a way back. Risky steps run on their rails or are refused with the reason; nothing waits for your OK.";
 export const EDITOR_NOTE =
   `Saved as playbooks/<id>.toml in ${PRODUCT_NAME}'s settings folder. Steps go look-only, then safe, then risky. A step that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and commands ${PRODUCT_NAME} never runs are refused.`;
 

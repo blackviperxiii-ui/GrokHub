@@ -284,8 +284,8 @@ export function Automations({
   return (
     <PageShell className="automations" aria-label="Automations">
       <PageHead title="Automations">
-        {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run follows your
-        Approvals setting, and anything that would need your OK is skipped.
+        {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run never waits for
+        your OK: risky steps run on their rails or are refused with the reason.
       </PageHead>
       <div className="auto-composer">
         <form className="add" onSubmit={add}>

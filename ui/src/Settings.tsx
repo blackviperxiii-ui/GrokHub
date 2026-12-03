@@ -423,7 +423,7 @@ export function Settings({
             checked={loaded.notifications}
             onChange={(on) => void flip(() => setNotifications(on))}
           >
-            Notify me when the agent needs an OK or finishes while {PRODUCT_NAME} is in the background
+            Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
         )}
       </div>

@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Settings as Shape } from "./api";
+import settingsSource from "./Settings.tsx?raw";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -357,7 +358,7 @@ describe("Settings", () => {
     render(<Settings caps={BASICS} />);
 
     const hotkey = await screen.findByLabelText(/from anywhere with Ctrl\+Shift\+Space/);
-    const notify = screen.getByLabelText(/Notify me when the agent needs an OK/);
+    const notify = screen.getByLabelText(/Notify me when the agent finishes or is blocked/);
     expect(hotkey).not.toBeChecked();
     expect(notify).toBeChecked();
 
@@ -379,11 +380,16 @@ describe("Settings", () => {
     expect(hotkey).not.toBeChecked();
   });
 
+  it("names no OK the agent waits for in its notify label or anywhere else on the page", () => {
+    expect(settingsSource).toContain("Notify me when the agent finishes or is blocked while");
+    expect(settingsSource).not.toContain("needs an OK");
+  });
+
   it("hides each switch its capability leaves off", async () => {
     render(<Settings caps={{ ...BASICS, summonHotkey: false }} />);
     expect(await screen.findByLabelText("Start Nyx Agent when you sign in")).toBeInTheDocument();
     expect(screen.queryByLabelText(/from anywhere with/)).toBeNull();
-    expect(screen.getByLabelText(/Notify me when the agent needs an OK/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Notify me when the agent finishes or is blocked/)).toBeInTheDocument();
   });
 
   it("shows a keychain error instead of hanging", async () => {
