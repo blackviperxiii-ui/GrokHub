@@ -127,7 +127,7 @@ impl Drop for CodingOnlyGuard {
 }
 
 /// True when this catalog row may run under the given `coding_only` flag.
-fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
+pub(super) fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
     !only_coding || local_setup::use_case(m.id) == local_setup::UseCase::Coding
 }
 

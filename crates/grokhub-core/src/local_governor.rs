@@ -287,6 +287,16 @@ impl Governor {
         self.observe(want.map(|w| w.level), now_ms)
     }
 
+    /// Move to `level` now, past the streak and the reload cooldown. For a
+    /// change the caller already decided (the guarded reload beside a game).
+    pub fn force(&mut self, level: Level, now_ms: u64) {
+        if self.level != level {
+            self.level = level;
+            self.changed_ms = Some(now_ms);
+        }
+        self.streak = None;
+    }
+
     /// Feed one sample's target; returns the new level when it changes.
     pub fn observe(&mut self, want: Option<Level>, now_ms: u64) -> Option<Level> {
         let Some(t) = want else {
