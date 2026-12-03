@@ -279,16 +279,21 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
   const [yes, setYes] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function check() {
-    setError(null);
-    setYes(false);
-    try {
-      setPreview(await previewWorkflowImport(text));
-    } catch (err) {
-      setPreview(null);
-      setError(String(err));
-    }
-  }
+  // The file is checked as soon as it is pasted or opened, so its commands show without a button.
+  useEffect(() => {
+    if (!text.trim()) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      previewWorkflowImport(text).then(
+        (next) => live && setPreview(next),
+        (err) => live && setError(String(err)),
+      );
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [text]);
 
   async function bring() {
     if (!preview) return;
@@ -318,6 +323,7 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
           setText(e.target.value);
           setPreview(null);
           setYes(false);
+          setError(null);
         }}
       />
       <input
@@ -331,14 +337,10 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
             setText(t);
             setPreview(null);
             setYes(false);
+            setError(null);
           });
         }}
       />
-      <div className="card-buttons">
-        <button type="button" className="quiet" disabled={!text.trim() || props.busy} onClick={() => void check()}>
-          Check file
-        </button>
-      </div>
       {preview && (
         <div aria-label="What it runs">
           <p className="card-detail-line">

@@ -16,11 +16,13 @@
 ## What breaks it
 - Using AMR `NodeType::Decision`, `updates.json` Ideas, or `workboard.json` as the primary list store.
 - Sending the mission's first message for the user: "To mission" only drafts it in the composer. The chat opens with a mission note (a slash result), so New chat and fresh-home never reuse it as an empty chat.
+- Letting the shell lean or decide on an option id the question does not hold, add an option to a closed question, or repeat an option label: `src-tauri/src/journal.rs` refuses each and writes nothing.
 - Linking one chat to two decisions: a second "To mission" on a linked decision goes back to its chat.
 ## What depends on it
 - `/journal` slash, `Nav::Journal`, Workboards via `promote_to_board` / `file_idea_todo`, the mission header (`MissionSeed::journal_question`), and the systems brief's decisions section (`open_questions`).
 ## Non-obvious
 - Removals append audit lines on `history` so options and evidence can leave without erasing the record.
+- Reopen takes a Deferred or Abandoned question back to Open (the undo for Abandon); a Decided one stays decided.
 - Due nudges only paint on the Journal page; dismiss sets `nudge_dismissed` and never auto-decides.
 ## See also
 - app-config, app-module, [amr](amr.md)

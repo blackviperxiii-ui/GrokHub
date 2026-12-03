@@ -26,6 +26,7 @@ import {
 } from "./ModsInstall";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
+import "./features/mods/Mods.css";
 
 export type ModsTab = ModList | "newFinds" | "installed";
 
@@ -41,6 +42,7 @@ const TABS: ModsTab[] = ["popular", "trending", "newFinds", "updated", "installe
 export const SUBTITLE = "Safe, sanctioned mods for the games on this PC.";
 export const NO_GAMES = "No moddable games found";
 export const NOTHING = "Nothing here yet.";
+export const RAIL_FAILED = "Couldn't read the games on this PC.";
 /** How long typing must pause before a search goes out. */
 export const QUERY_WAIT_MS = 400;
 
@@ -183,13 +185,22 @@ export function Mods() {
   const [pageNo, setPageNo] = useState(0);
   const [got, setGot] = useState<{ key: string; page: ModPage } | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [railError, setRailError] = useState<string | null>(null);
   const [showCant, setShowCant] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // The mod whose drawer is open; a For you card opens its own mod even
+  // when the list on screen doesn't hold it.
+  const [opened, setOpened] = useState<ModRow | null>(null);
   const install = useInstall();
   const ask = useRef(0);
 
   function loadRail() {
-    modsGames().then(setView, (err) => setNote(String(err)));
+    modsGames().then(
+      (v) => {
+        setView(v);
+        setRailError(null);
+      },
+      (err) => setRailError(String(err)),
+    );
   }
   function loadForYou() {
     modsForYou().then(setForYou, () => setForYou([]));
@@ -240,7 +251,7 @@ export function Mods() {
   }, [gameId, src, tab, asked, pageNo, key]);
 
   function pick(id: string) {
-    setOpenId(null);
+    setOpened(null);
     setPickedId(id);
     setSourceId(null);
     setPageNo(0);
@@ -253,6 +264,7 @@ export function Mods() {
     setQuery("");
     setAsked("");
     setPageNo(0);
+    setOpened(s.mod);
   }
 
   async function notForMe(s: ModSuggestion) {
@@ -267,7 +279,6 @@ export function Mods() {
     loadForYou();
   }
 
-  const opened = page?.mods.find((m) => m.id === openId) ?? null;
   const subtitle = [SUBTITLE, view?.status].filter(Boolean).join(" ");
 
   return (
@@ -279,7 +290,23 @@ export function Mods() {
         </p>
       )}
       <RequestedCard install={install} offline={view?.offline ?? false} />
-      {view === null && !note && <p className="empty">Loading your games…</p>}
+      {railError && (
+        <p className="note" role="status">
+          {RAIL_FAILED} {railError}{" "}
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setRailError(null);
+              loadRail();
+              loadForYou();
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      )}
+      {view === null && !railError && <p className="empty">Loading your games…</p>}
       {view && view.games.length === 0 && view.cant.length === 0 && <p className="empty">{NO_GAMES}</p>}
       {view && (view.games.length > 0 || view.cant.length > 0) && (
         <div className="mods-body">
@@ -355,6 +382,7 @@ export function Mods() {
                           onClick={() => {
                             setSourceId(s.id);
                             setPageNo(0);
+                            setOpened(null);
                           }}
                         >
                           {s.label}
@@ -374,11 +402,11 @@ export function Mods() {
                   <InstalledTab game={game} install={install} />
                 ) : (
                   <div
-                    className="mods-browse"
-                    // The cabin's drawer: 340 wide beside the list, 16 apart.
-                    style={
-                      opened ? { display: "grid", gridTemplateColumns: "minmax(240px, 1fr) 340px", gap: 16, alignItems: "start" } : undefined
-                    }
+                    className={opened ? "mods-browse has-drawer" : "mods-browse"}
+                    // Escape closes the drawer from the list or from inside it.
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && opened) setOpened(null);
+                    }}
                   >
                     <div>
                     {page === null && <p className="empty">Looking…</p>}
@@ -387,7 +415,7 @@ export function Mods() {
                     {page && page.mods.length > 0 && (
                       <ul className="mods-list" aria-label="Mods">
                         {page.mods.map((m) => (
-                          <Row key={m.id} mod={m} open={m.id === openId} onView={() => setOpenId(m.id)} />
+                          <Row key={m.id} mod={m} open={m.id === opened?.id} onView={() => setOpened(m)} />
                         ))}
                       </ul>
                     )}
@@ -413,7 +441,7 @@ export function Mods() {
                         mod={opened}
                         offline={view.offline}
                         install={install}
-                        onClose={() => setOpenId(null)}
+                        onClose={() => setOpened(null)}
                       />
                     )}
                   </div>

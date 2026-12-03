@@ -762,9 +762,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     shown.length === 0 && (page !== null || bnet.length > 0)
       ? tab === "onObjective" && !objective.trim()
         ? NO_OBJECTIVE
-        : tab === "onObjective"
-          ? NO_MATCH
-          : NO_MATCH
+        : NO_MATCH
       : null;
 
   return (
@@ -827,7 +825,10 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                       t.kind === "steam" ? covers[coverKey(t.game.appId, "tall")] : undefined
                     }
                     picked={samePick(picked ?? pickOf(tile), pickOf(t))}
-                    onPick={() => setPicked(pickOf(t))}
+                    onPick={() => {
+                      setNote(null);
+                      setPicked(pickOf(t));
+                    }}
                     onWant={() => {
                       if (t.kind === "steam") wantSteam(t.game.appId, "tall");
                     }}

@@ -18,7 +18,7 @@ const DROP_SOURCES = [
 ] as const;
 
 export const SOURCES_NOTE =
-  "What Pulse writes on its own: the morning brief, the Sunday recaps, the overnight daily drop, release news for games you own, hobby tips, and offers to automate things you ask for again and again.";
+  "What Pulse writes on its own: the morning brief, the Sunday recaps, the overnight daily drop, release news for games you own, and offers to automate things you ask for again and again.";
 
 /** Settings → Pulse: the digest and offer sources, cabin defaults. */
 export function PulseSources() {
@@ -114,31 +114,6 @@ export function PulseSources() {
             }
           >
             Automate offers — ask to automate repeated requests
-          </Toggle>
-        </li>
-        <li aria-label="Hobby tips">
-          <Toggle
-            checked={view.hobbyPaths.tips}
-            disabled={busy}
-            onChange={(tips) =>
-              void save({ ...view, hobbyPaths: { ...view.hobbyPaths, tips } })
-            }
-          >
-            Hobby tips — Know me learning paths
-          </Toggle>
-        </li>
-        <li aria-label="Hobby projects">
-          <Toggle
-            checked={view.hobbyPaths.projects}
-            disabled={busy}
-            onChange={(projects) =>
-              void save({
-                ...view,
-                hobbyPaths: { ...view.hobbyPaths, projects },
-              })
-            }
-          >
-            Hobby project ideas
           </Toggle>
         </li>
       </ul>

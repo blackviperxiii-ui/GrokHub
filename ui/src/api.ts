@@ -3223,7 +3223,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
-  | { act: "bump" | "done" | "drop" | "track" | "notNow"; id: string };
+  | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {
   board: GoalBoard;
@@ -4435,9 +4435,15 @@ export interface DailyDropSettings {
   rss: boolean;
 }
 
+/** Kept as stored; no Settings control reads or changes it. */
 export interface HobbyPathSettings {
-  tips: boolean;
-  projects: boolean;
+  printing3d?: boolean;
+  modeling3d?: boolean;
+  rust?: boolean;
+  gameModding?: boolean;
+  digitalArt?: boolean;
+  cad?: boolean;
+  dailyMax?: number;
 }
 
 export interface PulseSourcesView {

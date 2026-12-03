@@ -1,10 +1,18 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { getGoals, goalAct, type FollowUp, type GoalAct, type GoalBoard, type GoalCard, type YourWeek } from "./api";
+import { StatusLine, useNote } from "./ui";
 
 export const ADD_HINT = "What do you want to do?";
 export const TODAY_EMPTY = "Nothing for today yet. Add a goal below and it shows up here.";
 export const MINE_EMPTY = 'No goals yet. Type one above, like "99 Fishing in OSRS" or "finish Elden Ring".';
 export const SHELF_EMPTY = "Goals you finish land here.";
+export const GOAL_MAX = 120;
+export const TRY_AGAIN = "Try again";
+
+/** The line after a Drop; its Undo puts the goal back with its progress. */
+export function droppedLine(title: string): string {
+  return `Dropped ${title}.`;
+}
 
 function Bar({ frac, label }: { frac: number; label: string }) {
   const pct = Math.round(Math.min(1, Math.max(0, frac)) * 100);
@@ -123,23 +131,31 @@ export function YourWeekRow({ week, busy, onTrack }: { week: YourWeek; busy: boo
 export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (text: string) => void }) {
   const [board, setBoard] = useState<GoalBoard | null>(null);
   const [draft, setDraft] = useState("");
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail, clear } = useNote();
+  const [dropped, setDropped] = useState<GoalCard | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    getGoals().then(setBoard, (err) => setNote(String(err)));
-  }, []);
+  function load() {
+    clear();
+    getGoals().then(setBoard, fail);
+  }
 
-  async function press(acts: GoalAct[]) {
+  useEffect(() => {
+    getGoals().then(setBoard, fail);
+  }, [fail]);
+
+  async function press(acts: GoalAct[], dropping?: GoalCard) {
     setBusy(true);
     try {
       const saved = await goalAct(acts);
       setBoard(saved.board);
-      setNote(saved.note ?? null);
+      if (saved.note) fail(saved.note);
+      else ok(null);
+      setDropped(dropping && !saved.note ? dropping : null);
       if (!saved.note && acts.some((a) => a.act === "add")) setDraft("");
       onChange?.();
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -152,15 +168,20 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
 
   if (board === null) {
     return note ? (
-      <p className="note" role="status">
-        {note}
-      </p>
+      <section className="card objectives-card" aria-label="Goals">
+        <StatusLine note={note} className="note" />
+        <div className="card-buttons">
+          <button type="button" className="quiet" onClick={load}>
+            {TRY_AGAIN}
+          </button>
+        </div>
+      </section>
     ) : null;
   }
 
   return (
     <>
-      <div className="card objectives-card" aria-label="Today">
+      <section className="card objectives-card" aria-label="Today">
         <span className="xp-level">Today</span>
         {board.week && <YourWeekRow week={board.week} busy={busy} onTrack={(id) => void press([{ act: "track", id }])} />}
         {board.followUp && <FollowUpRow followUp={board.followUp} onAsk={onAsk} />}
@@ -174,9 +195,9 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
             </div>
           ))
         )}
-      </div>
+      </section>
 
-      <div className="card objectives-card" aria-label="My goals">
+      <section className="card objectives-card" aria-label="My goals">
         <span className="xp-level">My goals</span>
         <form className="goal-add" onSubmit={add}>
           <input
@@ -184,16 +205,23 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
             value={draft}
             placeholder={ADD_HINT}
             aria-label="New goal"
-            maxLength={200}
-            onChange={(e) => setDraft(e.target.value)}
+            maxLength={GOAL_MAX}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (note?.error) clear();
+            }}
           />
           <button type="submit" disabled={busy}>
             Add
           </button>
         </form>
-        {note && (
+        <StatusLine note={note} className="note" />
+        {dropped && (
           <p className="note" role="status">
-            {note}
+            {droppedLine(dropped.title)}{" "}
+            <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "restore", id: dropped.id }])}>
+              Undo
+            </button>
           </p>
         )}
         {board.mine.length === 0 ? (
@@ -205,14 +233,32 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
                 <Summary goal={g} />
                 <div className="card-buttons">
                   {g.plusOne && (
-                    <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "bump", id: g.id }])}>
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy}
+                      aria-label={`+1 on ${g.title}`}
+                      onClick={() => void press([{ act: "bump", id: g.id }])}
+                    >
                       +1
                     </button>
                   )}
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "done", id: g.id }])}>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    aria-label={`Done: ${g.title}`}
+                    onClick={() => void press([{ act: "done", id: g.id }])}
+                  >
                     Done
                   </button>
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "drop", id: g.id }])}>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    aria-label={`Drop: ${g.title}`}
+                    onClick={() => void press([{ act: "drop", id: g.id }], g)}
+                  >
                     Drop
                   </button>
                 </div>
@@ -226,10 +272,21 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
               <li key={g.id} className="goal-row">
                 <span>Track goal: {g.title}?</span>
                 <div className="card-buttons">
-                  <button type="button" disabled={busy} onClick={() => void press([{ act: "track", id: g.id }])}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    aria-label={`Track: ${g.title}`}
+                    onClick={() => void press([{ act: "track", id: g.id }])}
+                  >
                     Track
                   </button>
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "notNow", id: g.id }])}>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    aria-label={`Not now: ${g.title}`}
+                    onClick={() => void press([{ act: "notNow", id: g.id }])}
+                  >
                     Not now
                   </button>
                 </div>
@@ -237,9 +294,9 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
             ))}
           </ul>
         )}
-      </div>
+      </section>
 
-      <div className="card objectives-card" aria-label="This season">
+      <section className="card objectives-card" aria-label="This season">
         <div className="xp-line">
           <span className="xp-level">This season</span>
           <span className="xp-amount">{board.season.label}</span>
@@ -268,7 +325,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
             ))}
           </ul>
         )}
-      </div>
+      </section>
     </>
   );
 }

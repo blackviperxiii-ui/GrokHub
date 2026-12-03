@@ -1,0 +1,5 @@
+- Fix: Personal shows "Try again" when it can't load, and "The memory files couldn't load." with Try again when only the SOUL/USER/MEMORY files fail. Before, a failed load left the error text with no way back but leaving the tab, and a failed files load said "Loading memory files…" forever.
+- Fix: a fact's Edit, Don't use, Use it, Forget and the Learn from chats switch stay off while a change is in flight, so a second click can't send Forget twice.
+- Fix: an old guess's badge says "Guess" instead of "Needs approval"; nothing on Personal waits for an approval.
+- Personal: editing a fact focuses its text, Enter saves, Escape cancels, and Save stays off until the text changes.
+- Tests: the Personal edit, pause and forget test waits for each change to land before the next click, which removes its occasional failure.

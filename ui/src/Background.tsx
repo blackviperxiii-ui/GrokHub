@@ -21,9 +21,7 @@ export function Background() {
     <div className="background" aria-label="Background">
       <p className="note">{page.runner}</p>
       <p>{page.nextDue ? `Next due: ${page.nextDue}` : "No automation is on, so nothing is due."}</p>
-      <p className="note">
-        {page.quiet} · {page.budget}
-      </p>
+      <p className="note">{page.quiet}</p>
       {page.rows.length > 0 && (
         <ul className="background-rows" aria-label="Automations">
           {page.rows.map((row) => (

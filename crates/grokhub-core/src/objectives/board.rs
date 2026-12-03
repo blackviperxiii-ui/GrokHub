@@ -21,6 +21,7 @@ pub enum GoalAct {
     Bump { id: String },
     Done { id: String },
     Drop { id: String },
+    Restore { id: String },
     Track { id: String },
     NotNow { id: String },
 }
@@ -49,6 +50,9 @@ pub fn apply(
             }
             GoalAct::Drop { id } => {
                 o.drop_goal(id, now);
+            }
+            GoalAct::Restore { id } => {
+                o.restore(id, now);
             }
             GoalAct::Track { id } => {
                 o.track(id, now);
@@ -264,6 +268,49 @@ mod tests {
         assert_eq!(b.season.label, "Oct to Dec 2026");
         assert_eq!(b.season.trophies[0].done_on.as_deref(), Some("Nov 2"));
         assert_eq!(b.season.trophies[0].detail, "99 / 99 · Done");
+    }
+
+    #[test]
+    fn restore_undoes_a_drop_and_keeps_the_progress() {
+        let mut o = Objectives::default();
+        add(&mut o, "99 fishing in osrs", NOW);
+        let id = o.goals[0].id.clone();
+        for _ in 0..30 {
+            apply(&mut o, &[GoalAct::Bump { id: id.clone() }], &[], NOW + 1);
+        }
+        apply(&mut o, &[GoalAct::Drop { id: id.clone() }], &[], NOW + 2);
+        assert!(board(&o, NOW + 3, 0).mine.is_empty());
+        apply(&mut o, &[GoalAct::Restore { id: id.clone() }], &[], NOW + 4);
+        let b = board(&o, NOW + 5, 0);
+        assert_eq!(b.mine.len(), 1);
+        assert_eq!(b.mine[0].detail, "30 / 99 · 69 levels to 99");
+        // Only a dropped goal can be restored: a done one stays on the shelf.
+        apply(&mut o, &[GoalAct::Done { id: id.clone() }], &[], NOW + 6);
+        apply(&mut o, &[GoalAct::Restore { id }], &[], NOW + 7);
+        let b = board(&o, NOW + 8, 0);
+        assert!(b.mine.is_empty());
+        assert_eq!(b.season.done, 1);
+        let a: GoalAct = serde_json::from_str(r#"{"act":"restore","id":"g1"}"#).unwrap();
+        assert_eq!(a, GoalAct::Restore { id: "g1".into() });
+    }
+
+    #[test]
+    fn a_restored_goal_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("board-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::super::change(&dir, |o| add(o, "finish hades", NOW)).unwrap();
+        let id = super::super::load(&dir).goals[0].id.clone();
+        let act = |a: GoalAct, at: u64| {
+            super::super::change(&dir, |o| apply(o, &[a], &[], at)).unwrap();
+        };
+        act(GoalAct::Drop { id: id.clone() }, NOW + 1);
+        assert!(board(&super::super::load(&dir), NOW + 2, 0).mine.is_empty());
+        act(GoalAct::Restore { id }, NOW + 3);
+        let mine = board(&super::super::load(&dir), NOW + 4, 0).mine;
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].title, "Finish hades");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

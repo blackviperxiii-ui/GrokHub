@@ -72,7 +72,7 @@ pub enum Act {
     },
     Defer,
     Abandon,
-    /// Back to Open from Deferred.
+    /// Back to Open from Deferred or Abandoned.
     Reopen,
     Decide {
         option_id: Option<String>,
@@ -182,20 +182,41 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
         .find(|e| e.id == id)
         .ok_or("That question is gone. The page now shows what is left.")?;
     let active = entry.status.is_active();
+    let reopenable = matches!(
+        entry.status,
+        JournalStatus::Deferred | JournalStatus::Abandoned
+    );
+    let has_option = |option_id: &str| entry.options.iter().any(|o| o.id == option_id);
     let changed = match act {
-        Act::AddOption { label } => {
+        Act::AddOption { label } if active => {
+            let label = label.trim();
             if entry.options.len() >= 5 {
                 return Err("A question can have five options at most.".into());
             }
-            grokhub_core::add_option(&mut entries, id, &label).is_some()
+            if entry
+                .options
+                .iter()
+                .any(|o| o.label.trim().eq_ignore_ascii_case(label))
+            {
+                return Err("That option is already there.".into());
+            }
+            grokhub_core::add_option(&mut entries, id, label).is_some()
         }
-        Act::Lean { option_id } => grokhub_core::set_leaning(&mut entries, id, &option_id, ""),
+        Act::Lean { option_id } if active => {
+            if !has_option(&option_id) {
+                return Err("That option is gone. The page now shows what is left.".into());
+            }
+            grokhub_core::set_leaning(&mut entries, id, &option_id, "")
+        }
         Act::Defer if active => grokhub_core::defer_entry(&mut entries, id),
         Act::Abandon if active => grokhub_core::abandon_entry(&mut entries, id),
-        Act::Reopen if entry.status == JournalStatus::Deferred => {
+        Act::Reopen if reopenable => {
             grokhub_core::set_status(&mut entries, id, JournalStatus::Open)
         }
         Act::Decide { option_id } if active => {
+            if option_id.as_deref().is_some_and(|o| !has_option(o)) {
+                return Err("That option is gone. The page now shows what is left.".into());
+            }
             grokhub_core::decide_entry(&mut entries, id, option_id.as_deref(), "")
         }
         _ => false,
@@ -353,6 +374,129 @@ mod tests {
             act(&config, "nope", Act::Defer).unwrap_err(),
             "That question is gone. The page now shows what is left."
         );
+    }
+
+    #[test]
+    fn an_abandoned_question_can_be_reopened_but_a_decided_one_cannot() {
+        let config = dir("undo");
+        let id = add(&config, "Keep Imagine?").unwrap().active[0].id.clone();
+        act(&config, &id, Act::Abandon).unwrap();
+        let page = act(&config, &id, Act::Reopen).unwrap();
+        assert_eq!(page.active[0].status, "Open");
+        assert!(page.history.is_empty());
+
+        let option = page.active[0].options[0].id.clone();
+        act(
+            &config,
+            &id,
+            Act::Decide {
+                option_id: Some(option),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            act(&config, &id, Act::Reopen).unwrap_err(),
+            "Nothing changed."
+        );
+        assert_eq!(on_disk(&config)[0].status, JournalStatus::Decided);
+    }
+
+    #[test]
+    fn a_closed_question_takes_no_new_options_or_leaning() {
+        let config = dir("closed");
+        let id = add(&config, "Keep Imagine?").unwrap().active[0].id.clone();
+        let option = load(&config).unwrap().active[0].options[0].id.clone();
+        act(&config, &id, Act::Abandon).unwrap();
+        assert_eq!(
+            act(
+                &config,
+                &id,
+                Act::AddOption {
+                    label: "Later".into()
+                }
+            )
+            .unwrap_err(),
+            "Nothing changed."
+        );
+        assert_eq!(
+            act(&config, &id, Act::Lean { option_id: option }).unwrap_err(),
+            "Nothing changed."
+        );
+        let saved = on_disk(&config);
+        assert_eq!(saved[0].options.len(), 2);
+        assert!(saved[0].leaning.is_none());
+    }
+
+    #[test]
+    fn leaning_or_deciding_on_a_missing_option_is_refused_and_changes_nothing() {
+        let config = dir("ghost");
+        let id = add(&config, "Keep Imagine?").unwrap().active[0].id.clone();
+        let gone = "That option is gone. The page now shows what is left.";
+        assert_eq!(
+            act(
+                &config,
+                &id,
+                Act::Lean {
+                    option_id: "opt-nope".into()
+                }
+            )
+            .unwrap_err(),
+            gone
+        );
+        assert_eq!(
+            act(
+                &config,
+                &id,
+                Act::Decide {
+                    option_id: Some("opt-nope".into())
+                }
+            )
+            .unwrap_err(),
+            gone
+        );
+        let saved = on_disk(&config);
+        assert_eq!(saved[0].status, JournalStatus::Open);
+        assert!(saved[0].leaning.is_none());
+        assert!(saved[0].outcome.is_none());
+    }
+
+    #[test]
+    fn a_duplicate_option_label_is_refused_whatever_its_case() {
+        let config = dir("dupe");
+        let id = add(&config, "Pick a color").unwrap().active[0].id.clone();
+        assert_eq!(
+            act(
+                &config,
+                &id,
+                Act::AddOption {
+                    label: " do NOTHING ".into()
+                }
+            )
+            .unwrap_err(),
+            "That option is already there."
+        );
+        let page = act(
+            &config,
+            &id,
+            Act::AddOption {
+                label: " Blue ".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(page.active[0].options.len(), 3);
+        assert_eq!(page.active[0].options[2].label, "Blue");
+        assert_eq!(
+            act(
+                &config,
+                &id,
+                Act::AddOption {
+                    label: "blue".into()
+                }
+            )
+            .unwrap_err(),
+            "That option is already there."
+        );
+        assert_eq!(on_disk(&config)[0].options.len(), 3);
     }
 
     #[test]

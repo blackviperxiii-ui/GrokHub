@@ -132,6 +132,19 @@ describe("Objectives", () => {
     expect(onHome).toHaveBeenCalled();
   });
 
+  it("when the checklist can't load the goals still show and Try again reloads it", async () => {
+    api.getMission.mockRejectedValueOnce("Couldn't read the checklist");
+    api.getMission.mockResolvedValueOnce({ mission: mission(), xp: XP });
+    view();
+    expect(await screen.findByText("Couldn't read the checklist")).toBeInTheDocument();
+    expect(screen.queryByText("Loading objectives…")).toBeNull();
+    expect(await screen.findByRole("textbox", { name: "New goal" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Tag it")).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't read the checklist")).toBeNull();
+    expect(api.getMission).toHaveBeenCalledTimes(2);
+  });
+
   it("writes the day as the cabin's caption", () => {
     expect(dayCaption(new Date(2026, 9, 28))).toBe("WEDNESDAY · OCT 28");
   });

@@ -74,7 +74,7 @@ describe("SteamPulseSources", () => {
       base({ wishlistOn: true, hasId: true, wishNote: "Checking your wishlist…" }),
     );
     render(<SteamPulseSources />);
-    const row = await screen.findByRole("group", { name: "Wishlist alerts" });
+    const row = await screen.findByRole("group", { name: "Steam account" });
     expect(within(row).getByText(STEAM_ID_SAVED)).toBeVisible();
     expect(screen.queryByDisplayValue(/7656/)).toBeNull();
     await userEvent.click(within(row).getByRole("button", { name: "Check now" }));
@@ -92,5 +92,30 @@ describe("SteamPulseSources", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(api.saveSteamId).toHaveBeenCalledWith("76561197960278073", false);
     expect(await screen.findByText(STEAM_ID_SAVED)).toBeVisible();
+  });
+
+  it("shows one SteamID row and one Check now when both sources are on", async () => {
+    const both = base({ wishlistOn: true, achievementsOn: true, hasId: true });
+    api.getSteamPulse.mockResolvedValue(both);
+    api.steamCheckNow.mockResolvedValue(both);
+    render(<SteamPulseSources />);
+    await screen.findByRole("group", { name: "Steam account" });
+    expect(screen.getAllByText(STEAM_ID_SAVED)).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Forget" })).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Check now" }));
+    expect(api.steamCheckNow.mock.calls).toEqual([["deals"], ["achievements"]]);
+  });
+
+  it("asks for the SteamID once when both sources are on", async () => {
+    api.getSteamPulse.mockResolvedValue(base({ wishlistOn: true, achievementsOn: true }));
+    render(<SteamPulseSources />);
+    expect(await screen.findAllByLabelText("SteamID64 or profiles link")).toHaveLength(1);
+  });
+
+  it("shows no SteamID row while both sources are off", async () => {
+    api.getSteamPulse.mockResolvedValue(base());
+    render(<SteamPulseSources />);
+    await screen.findByRole("switch", { name: WISHLIST_LABEL });
+    expect(screen.queryByRole("group", { name: "Steam account" })).toBeNull();
   });
 });

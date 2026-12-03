@@ -1,0 +1,19 @@
+/* The open mod's drawer beside the list: up to 340 wide, 16 apart. It
+ * shrinks before the page scrolls sideways, and on a phone it stacks above
+ * the list so the mod the user opened is what they see. */
+.mods-browse.has-drawer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+  gap: 16px;
+  align-items: start;
+}
+
+@container page (max-width: 720px) {
+  .mods.page-shell .mods-browse.has-drawer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mods.page-shell .mods-browse.has-drawer > .mods-drawer {
+    order: -1;
+  }
+}
