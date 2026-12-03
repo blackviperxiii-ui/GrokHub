@@ -1236,6 +1236,29 @@ describe("App", () => {
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
   });
 
+  it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    api.getWorkboard.mockResolvedValueOnce({
+      columns: [],
+      archived: [],
+      stamp: 1,
+      swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 },
+    } as never);
+    render(<App />);
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    expect(within(toasts).getByRole("status")).toHaveTextContent("Archived 2 finished cards");
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.workboardSweepUndo).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Put the archived cards back in Todo.")).toBeInTheDocument();
+    const after = screen.getByRole("list", { name: "Recent notifications" });
+    expect(within(after).getAllByRole("status")).toHaveLength(1);
+    expect(within(after).queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(menu).toHaveTextContent("Archived 2 finished cards");
+    expect(within(menu).queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
   it("a running reply shows in Activity as running, with no queued rows", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     chatHandlers.length = 0;
