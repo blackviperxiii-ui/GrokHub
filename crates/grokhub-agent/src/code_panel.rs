@@ -768,11 +768,13 @@ pub fn retention_warning_for(count: usize, limit: usize) -> Option<String> {
     }
 }
 
-// ---- AC-7: Hard-class and dangerous commands still ask ----
+// ---- AC-7: Hard-class and dangerous commands never run on nonstop ----
+
+/// Why nonstop refuses a hard-class or dangerous step.
+pub const NONSTOP_RAIL: &str = "nonstop rail: a hard-class or risky shell step (a delete, a force push, an unreadable or dangerous command) does not run while nonstop is on; do the rest without it, or turn nonstop off and run it with someone here";
 
 /// True when `name`/`arguments` is hard-class or a dangerous/unsplittable
-/// shell command that must still prompt even when nonstop and Allow always
-/// are enabled (AC-7).
+/// shell command that nonstop never runs, Allow always or not (AC-7).
 pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bool {
     let hard = grokhub_core::host_safety::in_workspace(workspace, || {
         !crate::harness::decide(crate::harness::Step::Tool { name, arguments }).is_allow()
@@ -792,8 +794,8 @@ pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bo
 }
 
 /// Enforcement hook called from [`crate::code_guard::apply`]: when nonstop is
-/// on for `session`, hard-class and dangerous commands always ask (never
-/// downgraded to `Run` by Allow always or nonstop).
+/// on for `session`, hard-class and dangerous commands are refused (never
+/// run by Allow always or nonstop).
 pub fn enforce_hard_and_dangerous(
     session: &str,
     name: &str,
@@ -811,7 +813,7 @@ pub fn enforce_hard_and_dangerous(
         return base;
     }
     if is_hard_or_dangerous(name, arguments, workspace) {
-        Decision::Ask
+        Decision::Refuse(NONSTOP_RAIL.into())
     } else {
         base
     }

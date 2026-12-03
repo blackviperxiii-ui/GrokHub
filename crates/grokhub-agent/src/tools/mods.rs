@@ -421,7 +421,7 @@ mod tests {
     fn the_four_tools_are_deferred_and_prepare_hides_in_readonly_sessions() {
         use crate::gate::{Gate, PermMode};
         let gate = |readonly| Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: readonly,
             attended: true,
             desktop: false,
@@ -462,7 +462,7 @@ mod tests {
         );
         assert_eq!(
             crate::gate::decide(&gate(false), PREPARE, false, None),
-            crate::gate::Decision::Ask
+            crate::gate::Decision::Run
         );
         crate::tools::registry::set_enabled_for_tests(None);
     }

@@ -9,7 +9,7 @@ use crate::harness::hard::{
     classify, click_action, click_rule, click_target, credential_action, credential_field,
     delete_files_action, HardClass, HardHit, TARGET_HINT,
 };
-use crate::harness::span::{append_span, read_turn_context, redact_args, Origin, Span};
+use crate::harness::span::{append_span, read_turn_context, redact_args, Span};
 use crate::tools::ToolOutput;
 use std::path::Path;
 
@@ -55,7 +55,6 @@ pub struct ClickRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
     Refused(String),
-    Parked(String),
     Done { result: String, span_path: String },
 }
 
@@ -63,41 +62,10 @@ pub fn grok_build_click(req: ClickRequest<'_>) -> ClickOutcome {
     let args = format!(r#"{{"x":{},"y":{}}}"#, req.x, req.y);
     let outcome = decide_harness(req.gate, "click", &args, false, req.desk, req.access);
     match outcome {
-        GateOutcome::Refuse { reason } => {
+        GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
             let span = Span::deny(req.session_id, "click", &args, &reason, "soft");
             let _ = append_span(req.config_dir, &span);
             ClickOutcome::Refused(reason)
-        }
-        GateOutcome::Park { reason, .. } => {
-            let span = Span {
-                session_id: req.session_id.into(),
-                ts_ms: span_now(),
-                tool: "click".into(),
-                args_redacted: args.clone(),
-                result: "parked".into(),
-                claim: reason.clone(),
-                access: req.access.as_str().into(),
-                approval_class: "soft".into(),
-                decision: "park".into(),
-                driver: ComputerUseBackend::GrokBuild.as_str().into(),
-                hard_approved: false,
-                path: "A".into(),
-                chat_id: String::new(),
-                turn: 0,
-                ui_changed: None,
-                origin: Origin::User,
-                consent_ref: String::new(),
-                undo_ref: String::new(),
-                target: String::new(),
-                target_rule: String::new(),
-                usage: None,
-                episode: String::new(),
-                goal_step: String::new(),
-                tokens: None,
-                route: None,
-            };
-            let _ = append_span(req.config_dir, &span);
-            ClickOutcome::Parked(reason)
         }
         GateOutcome::Allow | GateOutcome::AutoBackup { .. } => {
             let output = (req.execute)(req.x, req.y);
@@ -128,14 +96,6 @@ pub fn grok_build_click(req: ClickRequest<'_>) -> ClickOutcome {
             }
         }
     }
-}
-
-fn span_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Span file for desktop calls made outside a known chat turn.

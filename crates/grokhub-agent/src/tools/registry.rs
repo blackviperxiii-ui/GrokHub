@@ -1030,7 +1030,7 @@ mod tests {
         let cases = [
             (
                 "chat",
-                profile(PermMode::Ask, false, true),
+                profile(PermMode::Auto, false, true),
                 full.clone(),
                 13_941,
             ),
@@ -1040,7 +1040,7 @@ mod tests {
                 full.clone(),
                 13_941,
             ),
-            ("plan/ask", profile(PermMode::Ask, true, true), full, 9_200),
+            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_200),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
@@ -1119,7 +1119,7 @@ mod tests {
 
     #[test]
     fn a_batched_tool_search_searches_its_own_chats_index() {
-        let gate = profile(PermMode::Ask, true, true);
+        let gate = profile(PermMode::Auto, true, true);
         begin_turn("conv-plan-batched");
         let index = index_of(&stable_schemas(&gate, ON));
         // The batch runs tool_search on a worker thread bound to the chat.
@@ -1142,13 +1142,13 @@ mod tests {
 
     #[test]
     fn plan_mode_does_not_offer_a_loaded_work_write_tool() {
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         begin_turn("conv-plan-work");
         let _ = schemas_for_settings(&plan, ON);
         assert!(!run_load_tool_schema(&json!({"name": "work_add"})).failed);
         assert!(!run_load_tool_schema(&json!({"name": "work_list"})).failed);
         assert_eq!(names(&volatile_schemas(&plan, ON)), ["work_list"]);
-        let chat = profile(PermMode::Ask, false, true);
+        let chat = profile(PermMode::Auto, false, true);
         assert_eq!(
             names(&volatile_schemas(&chat, ON)),
             ["work_add", "work_list"]
@@ -1158,7 +1158,7 @@ mod tests {
     #[test]
     fn eager_set_is_the_general_coding_tools() {
         let chat_tools = eager_payload(
-            &profile(PermMode::Ask, false, true),
+            &profile(PermMode::Auto, false, true),
             &super::super::set::ToolSet::FULL,
         );
         assert_eq!(
@@ -1191,7 +1191,7 @@ mod tests {
             ]
         );
         let plan_tools = eager_payload(
-            &profile(PermMode::Ask, true, true),
+            &profile(PermMode::Auto, true, true),
             &super::super::set::ToolSet::FULL,
         );
         assert!(!names(&plan_tools).contains(&"write"));
@@ -1349,7 +1349,7 @@ mod tests {
             "Search Notion pages and databases",
             true,
         )]);
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         begin_turn("conv-ro-mcp");
         let stable = stable_schemas(&plan, ON);
         let stable_names = names(&stable);
@@ -1471,14 +1471,14 @@ mod tests {
             true,
         )]);
         let gates = [
-            ("chat", profile(PermMode::Ask, false, true), ToolSet::FULL),
+            ("chat", profile(PermMode::Auto, false, true), ToolSet::FULL),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 ToolSet::FULL,
             ),
-            ("plan", profile(PermMode::Ask, true, true), ToolSet::FULL),
-            ("ask", profile(PermMode::Ask, true, false), ToolSet::FULL),
+            ("plan", profile(PermMode::Auto, true, true), ToolSet::FULL),
+            ("ask", profile(PermMode::Auto, true, false), ToolSet::FULL),
             (
                 "coding+mcp",
                 profile(PermMode::Always, false, true),
@@ -1530,7 +1530,7 @@ mod tests {
             ("notion", "update_page", "Update a Notion page", false),
             ("jira", "get_issue", "Fetch a Jira issue", true),
         ]);
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         let sid = "conv-intent-ro-mcp";
         begin_turn(sid);
         ensure_intent_tools(

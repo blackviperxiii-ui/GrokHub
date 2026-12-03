@@ -28,6 +28,8 @@ use grokhub_core::wire::PermissionMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunGate {
     pub mode: PermMode,
+    /// Read-only: `/bg`, `/send` and `/consult`, and a run resumed from one.
+    pub readonly: bool,
     pub desktop: bool,
     /// Whose words the run goes on: a browser's run gets no desktop, and
     /// what it starts and writes is a browser's too.
@@ -35,9 +37,10 @@ pub struct RunGate {
 }
 
 impl RunGate {
-    /// `/bg`, `/send` and `/consult`: Ask, read-only, no desktop.
+    /// `/bg`, `/send` and `/consult`: read-only, no desktop.
     pub const BACKGROUND: Self = Self {
-        mode: PermMode::Ask,
+        mode: PermMode::Auto,
+        readonly: true,
         desktop: false,
         origin: RunOrigin::Window,
     };
@@ -47,6 +50,7 @@ impl RunGate {
     pub fn scheduled(mode: PermMode, desktop_control: bool, game: Option<&str>) -> Self {
         Self {
             mode,
+            readonly: false,
             desktop: desktop_control && game.is_none(),
             origin: RunOrigin::Window,
         }
@@ -64,16 +68,19 @@ impl RunGate {
     pub fn gate(self) -> Gate {
         Gate {
             mode: self.mode,
-            readonly_session: self.mode == PermMode::Ask,
+            readonly_session: self.readonly,
             attended: false,
             desktop: self.desktop && grokhub_agent::web_origin::desktop_allowed(self.origin),
         }
     }
 
-    /// The mode the run's card records.
+    /// The mode the run's card records. A read-only run records `Ask`, the
+    /// stored name it has always had, so a resumed one stays read-only.
     pub fn wire(self) -> PermissionMode {
+        if self.readonly {
+            return PermissionMode::Ask;
+        }
         match self.mode {
-            PermMode::Ask => PermissionMode::Ask,
             PermMode::Auto => PermissionMode::Auto,
             PermMode::Always => PermissionMode::AlwaysApprove,
         }
@@ -83,10 +90,10 @@ impl RunGate {
     pub fn in_mode(self, mode: PermissionMode) -> Self {
         Self {
             mode: match mode {
-                PermissionMode::Ask => PermMode::Ask,
-                PermissionMode::Auto => PermMode::Auto,
+                PermissionMode::Ask | PermissionMode::Auto => PermMode::Auto,
                 PermissionMode::AlwaysApprove => PermMode::Always,
             },
+            readonly: mode == PermissionMode::Ask,
             ..self
         }
     }

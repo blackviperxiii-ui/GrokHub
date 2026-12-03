@@ -898,9 +898,8 @@ mod tests {
             requests: Mutex::new(Vec::new()),
         });
         let fired = tick(&dir, &at(FRI_8AM + HOUR), PID, &mut |job, _| {
-            // Approvals on Ask: a scheduled run stays read-only.
-            let ask =
-                crate::unattended::RunGate::scheduled(grokhub_agent::PermMode::Ask, false, None);
+            // A read-only run (as a resumed `ask` card is) writes nothing.
+            let ask = crate::unattended::RunGate::BACKGROUND;
             automations::execute(
                 &dir,
                 job,

@@ -1343,7 +1343,7 @@ mod tests {
 
         let both = policy(vec![allow.clone(), deny.clone()]);
         let decided = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1356,7 +1356,7 @@ mod tests {
             "{decided:?}"
         );
 
-        // Always Allow runs past an ask rule (only hard classes stop it); Supervised asks.
+        // Always Allow and attended Auto run past an ask rule (only hard classes stop it).
         let always = decide_with(
             &chat(true, PermMode::Always, false),
             "web_fetch",
@@ -1368,7 +1368,7 @@ mod tests {
         );
         assert_eq!(always, Decision::Run);
         let asked = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1376,9 +1376,9 @@ mod tests {
             ws,
             Some(&policy(vec![ask.clone()])),
         );
-        assert_eq!(asked, Decision::Ask);
+        assert_eq!(asked, Decision::Run);
         let asked_away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1389,7 +1389,7 @@ mod tests {
         assert!(matches!(asked_away, Decision::Refuse(_)), "{asked_away:?}");
 
         let allowed = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1400,7 +1400,7 @@ mod tests {
         assert_eq!(allowed, Decision::Run);
 
         let open = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1408,9 +1408,9 @@ mod tests {
             ws,
             Some(&policy(Vec::new())),
         );
-        assert_eq!(open, Decision::Ask);
+        assert_eq!(open, Decision::Run);
         let away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1484,7 +1484,7 @@ mod tests {
             "{plan_names:?}"
         );
         assert!(!plan_names.iter().any(|n| n == "image_generate"));
-        let live = names(chat(true, PermMode::Ask, false));
+        let live = names(chat(true, PermMode::Auto, false));
         for name in [
             "web_fetch",
             "image_generate",

@@ -145,7 +145,7 @@ fn a_dry_run_fills_and_gates_every_step_and_runs_none() {
         report.lines,
         [
             format!(
-                "df: run_terminal_command {} (asks you first)",
+                "df: run_terminal_command {} (runs if allowed)",
                 json!({ "command": format!("df -P {q} > {q}/x") })
             ),
             "use: checks df.stdout; on a miss goes to done".to_string(),
@@ -312,7 +312,7 @@ fn a_script_step_reaches_the_sandbox_with_its_args() {
     let runner = Runner {
         spec: &s,
         gate: Gate {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: false,
             attended: false,
             desktop: false,

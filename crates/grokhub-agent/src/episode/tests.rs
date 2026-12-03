@@ -2468,7 +2468,7 @@ fn a_hard_click_is_refused_with_no_card_and_its_span_keeps_only_the_redacted_arg
 }
 
 #[test]
-fn a_soft_ask_for_typing_says_how_much_goes_into_which_window() {
+fn a_soft_typing_step_runs_with_nobody_asked() {
     let mut r = rig(
         "ask-text",
         Box::new(|n| {
@@ -2480,17 +2480,15 @@ fn a_soft_ask_for_typing_says_how_much_goes_into_which_window() {
         }),
     );
     r.desk.hints = true;
-    r.mode = PermMode::Ask;
+    r.mode = PermMode::Auto;
     let mut ep = r.episode("Say hello in the terminal");
     r.run(&mut ep, &mut EpisodeView::default());
+    assert_eq!(*r.asks.lock().unwrap(), Vec::<(String, String)>::new());
     assert_eq!(
-        *r.asks.lock().unwrap(),
-        vec![(
-            "type".to_string(),
-            "type 11 chars into Terminal and press Enter".to_string()
-        )]
+        r.desk.count("type"),
+        1,
+        "a soft step runs with nobody asked"
     );
-    assert_eq!(r.desk.count("type"), 0, "nobody answered: it did not run");
 }
 
 /// Pause is not Stop: the loop returns before the next step, and the

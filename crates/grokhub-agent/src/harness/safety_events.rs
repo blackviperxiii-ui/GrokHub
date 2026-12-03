@@ -74,7 +74,6 @@ pub struct SafetyEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Run,
-    Ask,
     Refuse,
 }
 
@@ -82,21 +81,20 @@ impl Kind {
     pub fn of(d: &crate::gate::Decision) -> Self {
         match d {
             crate::gate::Decision::Run => Self::Run,
-            crate::gate::Decision::Ask => Self::Ask,
             crate::gate::Decision::Refuse(_) => Self::Refuse,
         }
     }
 }
 
 /// Who is behind the final decision: the last stage that changed it (hook,
-/// then judge), else the gate's rules. A gate ask for a call that wants out
-/// of the sandbox is the sandbox's.
+/// then judge), else the gate's rules. A gate refusal for a call that wants
+/// out of the sandbox is the sandbox's.
 pub fn decided_by(base: Kind, reviewed: Kind, last: Kind, outside_sandbox: bool) -> DecidedBy {
     if last != reviewed {
         DecidedBy::Hook
     } else if reviewed != base {
         DecidedBy::Judge
-    } else if outside_sandbox && last == Kind::Ask {
+    } else if outside_sandbox && last == Kind::Refuse {
         DecidedBy::Sandbox
     } else {
         DecidedBy::Rule
@@ -164,15 +162,15 @@ mod tests {
         use Kind::*;
         // A deny rule, untouched by judge and hook.
         assert_eq!(decided_by(Refuse, Refuse, Refuse, false), DecidedBy::Rule);
-        // The judge turned an ask into a refusal.
-        assert_eq!(decided_by(Ask, Refuse, Refuse, false), DecidedBy::Judge);
+        // The judge turned a run into a refusal.
+        assert_eq!(decided_by(Run, Refuse, Refuse, false), DecidedBy::Judge);
         // A hook denied what the judge let run.
-        assert_eq!(decided_by(Ask, Run, Refuse, false), DecidedBy::Hook);
-        // A hook turned a run into an ask.
-        assert_eq!(decided_by(Run, Run, Ask, true), DecidedBy::Hook);
-        // The gate asked because the call wants out of the sandbox.
-        assert_eq!(decided_by(Ask, Ask, Ask, true), DecidedBy::Sandbox);
-        assert_eq!(decided_by(Ask, Ask, Ask, false), DecidedBy::Rule);
+        assert_eq!(decided_by(Refuse, Run, Refuse, false), DecidedBy::Hook);
+        // A hook refused a call that wants out of the sandbox.
+        assert_eq!(decided_by(Run, Run, Refuse, true), DecidedBy::Hook);
+        // The gate refused because the call wants out of the sandbox.
+        assert_eq!(decided_by(Refuse, Refuse, Refuse, true), DecidedBy::Sandbox);
+        assert_eq!(decided_by(Run, Run, Run, true), DecidedBy::Rule);
         assert!(wants_outside_sandbox(
             r#"{"command":"ls","outside_sandbox":true}"#
         ));

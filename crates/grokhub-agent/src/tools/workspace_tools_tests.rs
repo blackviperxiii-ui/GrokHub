@@ -137,7 +137,7 @@ fn a_demoted_tool_sits_in_the_index_and_loads_alone() {
     start(&dir, session, &workspace);
     super::super::registry::begin_turn(session);
     let gate = Gate {
-        mode: PermMode::Ask,
+        mode: PermMode::Auto,
         readonly_session: false,
         attended: true,
         desktop: false,

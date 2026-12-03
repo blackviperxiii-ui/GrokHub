@@ -2082,7 +2082,7 @@ mod tests {
     }
 
     fn start(client: Arc<OneTool>, workspace: &std::path::Path, config: &std::path::Path) -> Run {
-        start_in(PermMode::Ask, client, workspace, config)
+        start_in(PermMode::Auto, client, workspace, config)
     }
 
     fn start_in(
@@ -2266,7 +2266,7 @@ mod tests {
             client,
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.to_path_buf(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
@@ -2302,26 +2302,35 @@ mod tests {
     }
 
     #[test]
-    fn a_write_the_gate_would_ask_about_is_refused_with_no_card() {
+    fn a_soft_write_runs_with_no_card() {
         let (workspace, config) = (temp_dir("deny-ws"), temp_dir("deny-cfg"));
         let client = OneTool::new(
             "write",
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
-        // Ask mode: the gate asks, and with no card the write is refused.
+        // Attended Auto: the write runs, and nothing waited on a card.
         let run = start(Arc::clone(&client), &workspace, &config);
 
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
-        assert!(!workspace.join("note.txt").exists());
-        // The refusal went straight back to the model: nothing waited.
+        // The write's output went straight back to the model: two requests.
         assert_eq!(client.calls(), 2);
         assert_eq!(
-            client.tool_output().as_deref(),
-            Some(
-                "Tool `write` was not executed: it needs a person's yes, and nobody is \
-                 asked here. Do the work another way, or say what is left."
-            )
+            std::fs::read_to_string(workspace.join("note.txt")).expect("written"),
+            "hi"
+        );
+        assert_eq!(
+            client
+                .requests
+                .lock()
+                .expect("requests")
+                .get(1)
+                .and_then(|r| r.input.last())
+                .cloned(),
+            Some(InputItem::FunctionCallOutput {
+                call_id: "call-1".into(),
+                output: "wrote 2 bytes to note.txt".into(),
+            })
         );
         let events = run.events.lock().expect("events");
         assert!(events.contains(&UiEvent::Text {
@@ -2431,7 +2440,7 @@ mod tests {
             serde_json::json!({"plan": "1. Read main.rs\n2. Fix the typo"}),
         );
         let run = start_full(
-            PermMode::Ask,
+            PermMode::Auto,
             false,
             SessionMode::Chat,
             Arc::clone(&client),
@@ -2469,7 +2478,7 @@ mod tests {
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
         let run = start_as(
             Who { id, lead: true },
-            PermMode::Ask,
+            PermMode::Auto,
             false,
             SessionMode::Chat,
             Arc::clone(&client),
@@ -2518,7 +2527,7 @@ mod tests {
         let mode: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
         let run = start_as(
             Who { id, lead: false },
-            PermMode::Ask,
+            PermMode::Auto,
             false,
             mode,
             Arc::clone(&client),
@@ -2587,7 +2596,7 @@ mod tests {
         let client = OneTool::new("read", serde_json::json!({"path": "missing.txt"}));
         let run = start_as(
             Who { id, lead: true },
-            PermMode::Ask,
+            PermMode::Auto,
             false,
             SessionMode::Btw,
             Arc::clone(&client),
@@ -2679,7 +2688,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_command_the_gate_would_ask_about_runs_nothing_and_waits_for_no_one() {
+    fn a_soft_shell_command_runs_and_waits_for_no_one() {
         let (workspace, config) = (temp_dir("stop-ws"), temp_dir("stop-cfg"));
         let client = OneTool::new(
             "run_terminal_command",
@@ -2689,13 +2698,9 @@ mod tests {
 
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
-        assert!(!workspace.join("ran.txt").exists());
         assert_eq!(
-            client.tool_output().as_deref(),
-            Some(
-                "Tool `run_terminal_command` was not executed: it needs a person's yes, and nobody is \
-                 asked here. Do the work another way, or say what is left."
-            )
+            std::fs::read_to_string(workspace.join("ran.txt")).expect("ran"),
+            "ran\n"
         );
     }
 
@@ -3187,11 +3192,11 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_asks_and_follows_the_desktop_switch() {
+    fn the_gate_follows_the_desktop_switch() {
         assert_eq!(
-            shell_gate(PermMode::Ask, false, SessionMode::Chat),
+            shell_gate(PermMode::Auto, false, SessionMode::Chat),
             Gate {
-                mode: PermMode::Ask,
+                mode: PermMode::Auto,
                 readonly_session: false,
                 attended: true,
                 desktop: false,
@@ -3292,7 +3297,7 @@ mod tests {
             client: Arc::clone(&client) as Arc<dyn ModelClient + Send + Sync>,
             auth_kind: AuthKind::ApiKey,
             workspace,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: crate::personality::voice(&config, &settings),
@@ -3383,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_risky_desktop_step_waits_for_an_ok_even_in_always() {
+    fn a_risky_desktop_step_is_refused_on_its_rail_even_in_always() {
         // Send on desktop is refused directly by send rail without running.
         let (send_ws, send_cfg) = (temp_dir("desk-send-ws"), temp_dir("desk-send-cfg"));
         let send_cmd = "sendmail user@example.com < report.txt";
@@ -3409,8 +3414,8 @@ mod tests {
             send_client.tool_output()
         );
 
-        // An uncovered irreversible OS step needs a person's yes even under
-        // Always: with no card it is refused at once and never runs.
+        // An irreversible disk step no backup can restore meets the disk rail
+        // even under Always: it is refused at once and never runs.
         let (workspace, config) = (temp_dir("desk-park-ws"), temp_dir("desk-park-cfg"));
         let cmd = "parted /dev/sdb mklabel gpt";
         let client = OneTool::new("type", serde_json::json!({"text": cmd}));
@@ -3427,10 +3432,7 @@ mod tests {
         assert!(!desk_ran(&format!("type {cmd}")));
         assert_eq!(
             client.tool_output().as_deref(),
-            Some(
-                "Tool `type` was not executed: it needs a person's yes, and nobody is \
-                 asked here. Do the work another way, or say what is left."
-            )
+            Some(grokhub_agent::harness::DISK_RAIL)
         );
     }
 
@@ -3471,29 +3473,19 @@ mod tests {
 
     #[test]
     fn a_delete_never_waits_and_always_backs_it_up() {
-        // Under Ask mode the gate would ask about a delete: with no card it is
-        // refused at once and the file stays.
+        // Attended Auto runs a delete with no card, behind AutoBackup.
         let (workspace, config) = (temp_dir("ask-rm-ws"), temp_dir("ask-rm-cfg"));
         std::fs::write(workspace.join("notes.txt"), "keep me").expect("seed");
         let client = OneTool::new(
             "run_terminal_command",
             serde_json::json!({"command": "rm notes.txt"}),
         );
-        let run = start_in(PermMode::Ask, Arc::clone(&client), &workspace, &config);
+        let run = start_in(PermMode::Auto, Arc::clone(&client), &workspace, &config);
 
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some(
-                "Tool `run_terminal_command` was not executed: it needs a person's yes, and nobody is \
-                 asked here. Do the work another way, or say what is left."
-            )
-        );
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("notes.txt")).expect("kept"),
-            "keep me"
-        );
+        assert!(!workspace.join("notes.txt").exists());
+        assert_eq!(grokhub_agent::harness::list_backups(&config).len(), 1);
 
         // Under Always mode, Delete runs autonomously behind AutoBackup and Undo restores it.
         let (ws2, cfg2) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
@@ -3527,28 +3519,22 @@ mod tests {
 
     #[cfg(desktop)]
     #[test]
-    fn a_desktop_step_the_gate_would_ask_about_never_waits_for_halt() {
+    fn a_desktop_step_runs_with_no_card_and_never_waits_for_halt() {
         let (workspace, config) = (temp_dir("halt-ws"), temp_dir("halt-cfg"));
         let client = OneTool::new("type", serde_json::json!({"text": "halt me"}));
         let run = start_desk(
-            PermMode::Ask,
+            PermMode::Auto,
             true,
             Arc::clone(&client),
             &workspace,
             &config,
         );
 
-        // Nothing waits, so the turn ends on its own and the step never ran.
+        // Nothing waits: the step runs with no card and the turn ends.
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
-        assert!(!desk_ran("type halt me"));
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some(
-                "Tool `type` was not executed: it needs a person's yes, and nobody is \
-                 asked here. Do the work another way, or say what is left."
-            )
-        );
+        assert!(desk_ran("type halt me"));
+        assert_eq!(client.tool_output().as_deref(), Some("typed"));
         // Halt still stamps the desktop; an idle chat is not counted as stopped.
         assert_eq!(halt(&config, [&run.session]), Vec::<String>::new());
         assert!(config.join("desktop-halt.stamp").is_file());
@@ -3612,7 +3598,7 @@ mod tests {
             client: Arc::clone(&client) as Arc<dyn ModelClient + Send + Sync>,
             auth_kind: AuthKind::ApiKey,
             workspace,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
@@ -3686,7 +3672,7 @@ mod tests {
             client: Arc::clone(client) as Arc<dyn ModelClient + Send + Sync>,
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.to_path_buf(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
@@ -3911,7 +3897,7 @@ mod tests {
             client: Arc::clone(client) as Arc<dyn ModelClient + Send + Sync>,
             auth_kind: AuthKind::ApiKey,
             workspace,
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session,
             voice: String::new(),
@@ -4843,7 +4829,7 @@ mod tests {
             client: Arc::clone(&client),
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.clone(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
@@ -4855,7 +4841,7 @@ mod tests {
             client: Arc::clone(&client),
             auth_kind: AuthKind::ApiKey,
             workspace: workspace.clone(),
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
             voice: String::new(),
