@@ -2067,7 +2067,7 @@ export function Chat({
    * as the next message instead. */
   async function steerIn(text: string) {
     const here = conversationId;
-    const took = busyHere ? await steerChat(here, text).catch(() => false) : false;
+    const took = busyHere ? await Promise.resolve(steerChat(here, text)).catch(() => false) : false;
     if (took) {
       if (openNow.current === here) setItems((now) => [...now, { kind: "user", text, steered: true }]);
       return;

@@ -94,12 +94,24 @@ describe("Settings → Code → Secrets", () => {
     expect(screen.getByLabelText("Value")).toHaveValue("");
   });
 
-  it("moves focus to Cancel when the delete card appears", async () => {
+  it("moves focus to Cancel when the delete card appears and dismisses on Escape", async () => {
     api.codeSecretList.mockResolvedValue({ names: ["DEPLOY_TOKEN"] });
     render(<CodeSecrets />);
     await userEvent.click(await screen.findByRole("button", { name: "Delete DEPLOY_TOKEN" }));
     expect(screen.getByRole("group", { name: "Delete DEPLOY_TOKEN?" })).toBeInTheDocument();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("group", { name: "Delete DEPLOY_TOKEN?" })).toBeNull();
     expect(api.codeSecretDelete).not.toHaveBeenCalled();
+  });
+
+  it("offers Try again when initial secret list load fails and recovers on retry", async () => {
+    api.codeSecretList
+      .mockRejectedValueOnce("Keychain is locked.")
+      .mockResolvedValueOnce({ names: ["DEPLOY_TOKEN"] });
+    render(<CodeSecrets />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Keychain is locked.");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("DEPLOY_TOKEN")).toBeInTheDocument();
   });
 });

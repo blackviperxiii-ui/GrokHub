@@ -336,4 +336,13 @@ describe("Code tab → Push and PR", () => {
     const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
     expect(document.activeElement).toBe(within(card).getByRole("button", { name: "Cancel" }));
   });
+
+  it("creates a new branch when Enter is pressed in the New branch field", async () => {
+    api.codeNewBranch.mockResolvedValue("code/enter-branch");
+    render(<CodeShip />);
+    const input = await screen.findByLabelText("New branch");
+    await userEvent.type(input, "code/enter-branch{Enter}");
+    expect(api.codeNewBranch).toHaveBeenCalledWith("code/enter-branch");
+    expect(await screen.findByRole("status")).toHaveTextContent("On code/enter-branch now.");
+  });
 });

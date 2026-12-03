@@ -1,0 +1,1 @@
+- Code tab: submit `New branch` on Enter in `CodeShip`, clear stale revert confirmation cards on branch refresh and show loading state in `CodeRevert`, and add `Try again` retry on keychain load failure plus `Escape` dismiss on delete confirmation in `CodeSecrets`.

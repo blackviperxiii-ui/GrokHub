@@ -192,7 +192,6 @@ import {
   isScratchChat,
   itemsFrom,
   MISSION_BUSY,
-  SLASH_WAITS,
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
@@ -295,6 +294,7 @@ describe("Chat", () => {
     }
     // The real call always answers with a promise; the page handles its refusal.
     api.closeChat.mockResolvedValue();
+    api.steerChat.mockReset().mockResolvedValue(false);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
@@ -1029,7 +1029,7 @@ describe("Chat", () => {
     expect(screen.getByText("Used 2 tools")).toBeVisible();
   });
 
-  it("a permission card between calls stays visible outside the tools group", async () => {
+  it("a permission event is ignored under zero-approvals, while a question card stays visible outside the tools group", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("ask first");
@@ -1042,9 +1042,13 @@ describe("Chat", () => {
       reason: "list files",
     });
     emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
-    expect(screen.getAllByText(/^Used 1 tool$/)).toHaveLength(2);
-    expect(screen.getByText("Run shell")).toBeVisible();
-    expect(screen.getByText("ls")).toBeVisible();
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(screen.queryByText("Run shell")).toBeNull();
+    emit(id, question("q1", "Which branch?", ["beta", "main"]));
+    emit(id, { kind: "tool", id: "t3", title: "edit_file", status: "done", detail: "" });
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(screen.getByText("Which branch?")).toBeVisible();
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
@@ -1901,20 +1905,20 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("go");
 
-    emit(id, { kind: "permission", id: "own", title: "write", action: "a.txt", reason: "" });
+    emit(id, question("own", "Overwrite a.txt?", ["Yes", "No"]));
     act(() =>
       api.handler?.({
         conversationId: id,
-        event: { kind: "permission", id: "h", title: "delete", action: "b.txt", reason: "" },
+        event: question("h", "Helper asks: keep b.txt?", ["Keep", "Drop"]),
         helper: true,
       }),
     );
     act(() => finish());
 
-    const own = screen.getByRole("group", { name: "Approve write" });
-    await waitFor(() => expect(own).toHaveTextContent("Not run: the turn ended"));
-    const helper = screen.getByRole("group", { name: "Approve delete" });
-    expect(within(helper).getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    const cards = screen.getAllByRole("group", { name: "Nyx Agent asks" });
+    expect(cards).toHaveLength(2);
+    await waitFor(() => expect(cards[0]).toHaveTextContent("Not answered: the turn ended."));
+    expect(within(cards[1]).getByRole("button", { name: "Keep" })).toBeInTheDocument();
   });
 
   it("shows the error and links to Settings", async () => {
@@ -2463,6 +2467,7 @@ describe("Chat history", () => {
   beforeEach(() => {
     for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
     api.closeChat.mockResolvedValue();
+    api.steerChat.mockReset().mockResolvedValue(false);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.handler = null;
