@@ -1,4 +1,4 @@
-//! Mod support: which games Loadout may mod ([`allowlist`]), how each
+//! Mod support: which games Nyx Agent may mod ([`allowlist`]), how each
 //! sanctioned source names them ([`ids`]), and read-only adapters for Nexus
 //! Mods, Steam Workshop, CurseForge, Thunderstore and Modrinth behind one
 //! trait ([`source::ModSource`]), with a cache and per-source rate limits

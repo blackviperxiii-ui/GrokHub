@@ -1,5 +1,5 @@
 //! The built-in model profiles: what the router knows about every cloud
-//! model Loadout reaches before it has measured anything — capability
+//! model Nyx Agent reaches before it has measured anything — capability
 //! priors, roles, intelligence tier, prices, window, modalities and tool
 //! support. The rows live in `data/model_profiles.toml`, ship with the
 //! app, and are kept current by `.github/scripts/model_profiles.py`

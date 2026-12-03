@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(pick_input(&[], ""), Ok(None));
         assert!(pick_input(&[], "yeti")
             .unwrap_err()
-            .starts_with("Loadout couldn't list your inputs"));
+            .starts_with("Nyx Agent couldn't list your inputs"));
     }
 
     #[test]
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!(fine.summary, "No problems found.");
         assert!(fine
             .text
-            .contains("Input: the default input (Loadout couldn't list devices here)\n"));
+            .contains("Input: the default input (Nyx Agent couldn't list devices here)\n"));
         assert!(fine.text.contains("\nNo problems found.\n"));
         assert!(!fine.text.contains("Outputs:"));
     }

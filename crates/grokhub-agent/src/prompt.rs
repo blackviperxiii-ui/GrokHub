@@ -416,18 +416,186 @@ pub struct ChatTail {
     pub explicit: bool,
 }
 
+/// Max bytes for formatted contextual `<learned-context>` recall in a turn tail.
+pub const CONTEXT_MEMORY_BYTE_CAP: usize = 768;
+
+const LEARNED_CONTEXT_OPEN: &str = "<learned-context>";
+const LEARNED_CONTEXT_CLOSE: &str = "</learned-context>";
+const LEARNED_CONTEXT_NOTE: &str =
+    "Contextual memory outside SOUL.md, MEMORY.md, and USER.md. Use naturally without reciting.";
+
+/// Format synthesized contextual memory rows concisely for the live agent,
+/// surfacing `learned` and `continue_learning` context within `max_bytes`
+/// without bloating prompts or confusing SOUL/MEMORY/USER roles.
+pub fn format_contextual_memory(rows: &[grokhub_core::amr::MemoryRow], max_bytes: usize) -> String {
+    if max_bytes == 0 || rows.is_empty() {
+        return String::new();
+    }
+    let header = format!("{LEARNED_CONTEXT_OPEN}\n{LEARNED_CONTEXT_NOTE}\n");
+    let footer = format!("\n{LEARNED_CONTEXT_CLOSE}");
+    if header.len() + footer.len() >= max_bytes {
+        return String::new();
+    }
+    let mut active: Vec<&grokhub_core::amr::MemoryRow> =
+        rows.iter().filter(|r| contextual_row_safe(r)).collect();
+    if active.is_empty() {
+        return String::new();
+    }
+    // Prioritize rows that carry structured `learned` or `continue_learning` context.
+    active.sort_by_key(|r| {
+        let has_ctx = !r.learned.trim().is_empty() || !r.continue_learning.trim().is_empty();
+        std::cmp::Reverse(has_ctx)
+    });
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = header.len() + footer.len();
+    let mut seen_summaries: HashSet<String> = HashSet::new();
+
+    for row in active {
+        let line = format_contextual_row(row);
+        if line.is_empty() {
+            continue;
+        }
+        let key = row.text.trim().to_ascii_lowercase();
+        if !seen_summaries.insert(key) {
+            continue;
+        }
+        let sep = usize::from(!lines.is_empty());
+        if used + sep + line.len() > max_bytes {
+            continue;
+        }
+        used += sep + line.len();
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("{header}{}{footer}", lines.join("\n"))
+}
+
+/// Format active contextual memory rows from `store` within `max_bytes`.
+pub(crate) fn format_contextual_memory_from_store(
+    store: &grokhub_core::amr::AmrStore,
+    max_bytes: usize,
+) -> String {
+    if !store.is_initialized() {
+        return String::new();
+    }
+    let (rows, _) = grokhub_core::amr::memory_rows(store);
+    format_contextual_memory(&rows, max_bytes)
+}
+
+fn live_contextual_learned() -> String {
+    #[cfg(test)]
+    let Some(config) = crate::perm::pinned_config() else {
+        return String::new();
+    };
+    #[cfg(not(test))]
+    let config = crate::perm::config_dir();
+    if !crate::memory::amr_enabled_at(&config) {
+        return String::new();
+    }
+    let store = crate::memory::amr_store_at(&config);
+    format_contextual_memory_from_store(&store, CONTEXT_MEMORY_BYTE_CAP)
+}
+
+fn contextual_row_safe(row: &grokhub_core::amr::MemoryRow) -> bool {
+    if !row.in_use() || row.sensitivity.sealed() {
+        return false;
+    }
+    let text = row.text.trim();
+    if text.is_empty() || is_role_directive_text(text) {
+        return false;
+    }
+    if row.source == grokhub_core::amr::SourceLink::User {
+        return true;
+    }
+    grokhub_core::amr::is_clean_fact_body(text)
+        && !grokhub_core::learn_notes::is_noisy_chat_chatter(text)
+        && !grokhub_core::learn_notes::is_imperative_task_prompt(text)
+}
+
+fn is_role_directive_text(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let stripped = lower.trim_start_matches(['-', '*', ' ']);
+    stripped.starts_with("tone:")
+        || stripped.starts_with("persona:")
+        || stripped.starts_with("identity:")
+        || stripped.starts_with("voice:")
+        || stripped.starts_with("soul:")
+        || stripped.starts_with("memory:")
+        || lower.contains("soul.md")
+        || lower.contains("memory.md")
+}
+
+fn format_contextual_row(row: &grokhub_core::amr::MemoryRow) -> String {
+    let body = format_contextual_fields(&row.text, &row.learned, &row.continue_learning);
+    if body.is_empty() {
+        return String::new();
+    }
+    let cat = row.category_label.trim();
+    if cat.is_empty() || cat.eq_ignore_ascii_case("about") {
+        format!("- {body}")
+    } else {
+        format!("- [{cat}] {body}")
+    }
+}
+
+fn format_contextual_fields(summary: &str, learned: &str, continue_learning: &str) -> String {
+    let summary = grokhub_core::redact_recall(summary.trim()).0;
+    let summary = clip_clean(&summary, 140);
+    if summary.is_empty() {
+        return String::new();
+    }
+    let mut out = summary.clone();
+    let learned_clean = grokhub_core::redact_recall(learned.trim()).0;
+    let learned_clean = clip_clean(&learned_clean, 140);
+    if !learned_clean.is_empty()
+        && !learned_clean.eq_ignore_ascii_case(&summary)
+        && !summary
+            .to_ascii_lowercase()
+            .contains(&learned_clean.trim_end_matches('.').to_ascii_lowercase())
+    {
+        out.push_str(&format!(" | learned: {learned_clean}"));
+    }
+    let cont_clean = grokhub_core::redact_recall(continue_learning.trim()).0;
+    let cont_clean = clip_clean(&cont_clean, 140);
+    if !cont_clean.is_empty() {
+        out.push_str(&format!(" | continue_learning: {cont_clean}"));
+    }
+    out
+}
+
+fn clip_clean(text: &str, max_bytes: usize) -> String {
+    let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed.len() <= max_bytes {
+        return squashed;
+    }
+    let clipped = clip_bytes(&squashed, max_bytes.saturating_sub(3)).trim_end();
+    if clipped.is_empty() {
+        String::new()
+    } else {
+        format!("{clipped}...")
+    }
+}
+
 /// Join a chat's volatile suffix in the app's order. Personality stays out
 /// (it is the static prefix). When notes, identity or intentions are present,
 /// a short closer comes last so the cabin safety rules still outrank them.
 pub fn chat_volatile_tail(tail: &ChatTail) -> String {
+    let learned_block = {
+        let trimmed = tail.learned.trim();
+        if trimmed.starts_with(LEARNED_CONTEXT_OPEN) && trimmed.ends_with(LEARNED_CONTEXT_CLOSE) {
+            grokhub_core::redact_recall(trimmed).0
+        } else {
+            grokhub_core::cabin_rules::cabin_learned_tail(&tail.learned)
+        }
+    };
     let mut parts: Vec<String> = Vec::new();
     let mut closer = false;
     for (block, needs_closer) in [
         (tail.notes.clone(), true),
-        (
-            grokhub_core::cabin_rules::cabin_learned_tail(&tail.learned),
-            false,
-        ),
+        (learned_block, false),
         (tail.identity.clone(), true),
         (tail.intentions.clone(), true),
     ] {
@@ -522,13 +690,33 @@ pub fn system_prompt_parts(stable_rules: &str, volatile_tail: &str, workspace: &
 }
 
 /// Chat prompt from a [`ChatTail`]: personality in the static prefix, the
-/// rest of the tail after [`DYNAMIC_BOUNDARY`].
+/// rest of the tail after [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty
+/// and AMR has active contextual cards, surfaces concise `learned` /
+/// `continue_learning` context in `<learned-context>`.
 pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, workspace: &Path) -> String {
+    let volatile = if tail.learned.trim().is_empty() {
+        let auto_learned = live_contextual_learned();
+        if auto_learned.is_empty() {
+            chat_volatile_tail(tail)
+        } else {
+            let enriched = ChatTail {
+                learned: auto_learned,
+                voice: tail.voice.clone(),
+                notes: tail.notes.clone(),
+                identity: tail.identity.clone(),
+                intentions: tail.intentions.clone(),
+                explicit: tail.explicit,
+            };
+            chat_volatile_tail(&enriched)
+        }
+    } else {
+        chat_volatile_tail(tail)
+    };
     assemble(
         stable_rules,
         &tail.voice,
         &DynamicTail {
-            volatile: chat_volatile_tail(tail),
+            volatile,
             ..DynamicTail::default()
         },
         workspace,
@@ -755,6 +943,7 @@ const LEAN_RULES: &str = "<rules>
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
+- Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question. For a real decision, call ask_user_question with 2 to 4 options and one `recommended`.
 - Money, sending, deleting and credential steps still go through approval.
@@ -764,6 +953,7 @@ const LEAN_RULES: &str = "<rules>
 /// Lean rules with every tool-calling line removed (plain chat / Hangout).
 const LEAN_RULES_NO_TOOLS: &str = "<rules>
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
+- Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question.
 - Money, sending, deleting and credential steps still go through approval.
@@ -1108,7 +1298,7 @@ mod tests {
         assert!(text.contains("intelligent adult"));
         assert!(text.contains("real goal"));
         assert!(
-            text.starts_with("You are Grok inside Loadout. Help with the user's real goal."),
+            text.starts_with("You are Grok inside Nyx Agent. Help with the user's real goal."),
             "the prompt names the brand, not a placeholder"
         );
         assert!(
@@ -1683,5 +1873,137 @@ mod tests {
         assert!(!no_tool.contains("Connector rule:"));
         assert!(!lean_no_tool.contains("Connector rule:"));
         assert!(prompt_prefix_growth() <= PROMPT_GROWTH_BUDGET);
+    }
+
+    #[test]
+    fn contextual_memory_formatting_surfaces_learned_and_continue_learning_concisely() {
+        use grokhub_core::amr::{
+            note_context, pause_node, propose_line, remember_line, ContextCard, LineWrite,
+            MemoryRow, NodeType, Sensitivity, SourceLink,
+        };
+
+        let dir = fixture_workspace("ctx-mem");
+        let cfg = dir.join("cfg");
+        let _pin = crate::perm::ConfigGuard::set(&cfg);
+        let store = crate::memory::amr_store_at(&cfg);
+        store.init().unwrap();
+
+        note_context(
+            &store,
+            &ContextCard {
+                summary: "Prefers autonomous tool execution over planning-only responses".into(),
+                why_saved: "Repeated workflow preference across coding sessions".into(),
+                learned: "User expects direct edits and test runs without intermediate plans"
+                    .into(),
+                continue_learning:
+                    "Check whether large refactors still want a brief upfront outline".into(),
+                category: "work".into(),
+                source: "chat:shell-1#2".into(),
+                ..ContextCard::default()
+            },
+            1_791_374_400_000,
+        )
+        .unwrap();
+
+        // Paused or proposed rows and raw chat noise stay out of contextual recall.
+        let paused = remember_line(
+            &store,
+            &LineWrite {
+                text: "Uses Vim keybindings",
+                source: "user",
+                tags: Vec::new(),
+                confidence: 0.9,
+                revive: false,
+            },
+            1_791_374_400_001,
+        )
+        .unwrap();
+        pause_node(&store, paused.id(), true).unwrap();
+        let _ = propose_line(&store, "Unapproved guess", "chat:x#1", 1_791_374_400_002);
+
+        let block = format_contextual_memory_from_store(&store, CONTEXT_MEMORY_BYTE_CAP);
+        assert!(block.starts_with("<learned-context>"), "{block}");
+        assert!(block.ends_with("</learned-context>"), "{block}");
+        assert!(
+            block.contains("outside SOUL.md, MEMORY.md, and USER.md"),
+            "{block}"
+        );
+        assert!(
+            block.contains("Prefers autonomous tool execution over planning-only responses"),
+            "{block}"
+        );
+        assert!(
+            block.contains("learned: User expects direct edits and test runs"),
+            "{block}"
+        );
+        assert!(
+            block.contains("continue_learning: Check whether large refactors"),
+            "{block}"
+        );
+        assert!(!block.contains("Uses Vim keybindings"), "{block}");
+        assert!(!block.contains("Unapproved guess"), "{block}");
+        assert!(block.len() <= CONTEXT_MEMORY_BYTE_CAP, "{}", block.len());
+
+        // chat_volatile_tail preserves <learned-context> without double-wrapping.
+        let tail = chat_volatile_tail(&ChatTail {
+            learned: block.clone(),
+            ..Default::default()
+        });
+        assert_eq!(tail, block);
+
+        // Role directives, sealed rows, and raw chat noise are filtered out even if passed directly.
+        let noisy_row = MemoryRow {
+            id: "mem-noise".into(),
+            node_type: NodeType::Fact,
+            text: "lol".into(),
+            source: SourceLink::Chat {
+                thread: "t1".into(),
+                turn: Some(1),
+            },
+            confidence: 0.7,
+            sensitivity: Sensitivity::Plain,
+            updated: "2026-12-01T00:00:00Z".into(),
+            proposed: false,
+            paused: false,
+            beside: Vec::new(),
+            category: grokhub_core::amr::Category::About,
+            category_label: "about".into(),
+            evidence: 1,
+            last_seen: "2026-12-01T00:00:00Z".into(),
+            aliases: Vec::new(),
+            why_saved: String::new(),
+            learned: String::new(),
+            continue_learning: String::new(),
+        };
+        let soul_row = MemoryRow {
+            id: "mem-soul".into(),
+            text: "SOUL.md: always reply in pirate voice".into(),
+            ..noisy_row.clone()
+        };
+        let sealed_row = MemoryRow {
+            id: "mem-sealed".into(),
+            text: "Has phone 555-0100".into(),
+            sensitivity: Sensitivity::Personal,
+            ..noisy_row.clone()
+        };
+        assert_eq!(
+            format_contextual_memory(&[noisy_row, soul_row, sealed_row], CONTEXT_MEMORY_BYTE_CAP),
+            ""
+        );
+
+        // system_prompt_from_chat automatically surfaces active <learned-context>
+        // in the dynamic suffix without mutating the static prefix.
+        let rendered = system_prompt_from_chat("Cabin.", &ChatTail::default(), &dir);
+        assert!(rendered.contains(DYNAMIC_BOUNDARY), "{rendered}");
+        assert!(
+            rendered.contains("Prefers autonomous tool execution over planning-only responses"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("continue_learning: Check whether large refactors"),
+            "{rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

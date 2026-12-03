@@ -608,7 +608,7 @@ fn the_tap_refuses_input_once_the_switch_is_off() {
         let out = desk.call(tool, &serde_json::json!({}));
         assert!(out.failed, "{tool}");
         assert_eq!(
-            out.text, "Desktop control is off. Turn on Settings → Let Loadout control the desktop.",
+            out.text, "Desktop control is off. Turn on Settings → Let Nyx Agent control the desktop.",
             "{tool}"
         );
     }

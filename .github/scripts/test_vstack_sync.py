@@ -245,7 +245,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn('pubconstBUILTIN_ALWAYS_ON:&[&str]=&["qa"];', flat)
         credits = first[assets + "CREDITS.md"].decode()
         self.assertIn(f"release\n[`v2.0.0`](https://example.invalid/vstack/releases/tag/v2.0.0) (commit `{self.commit}`)", credits)
-        self.assertIn("Skills shipped here (read-only built-ins inside Loadout / GrokHub):\n\n- elevate\n- qa\n- tdd\n", credits)
+        self.assertIn("Skills shipped here (read-only built-ins inside Nyx Agent / GrokHub):\n\n- elevate\n- qa\n- tdd\n", credits)
         self.assertIn("Left out:\n\n- setup: installs into an agent\n", credits)
         self.assertIn("from `v1.0.0` to `v2.0.0`", note)
         self.assertIn("- New upstream, now bundled: elevate.\n", note)

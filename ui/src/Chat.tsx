@@ -1,15 +1,17 @@
 import {
-  Fragment,
   memo,
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   addAutomation,
   answerElicit,
@@ -118,6 +120,15 @@ import { Episode } from "./Episode";
 import { ScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
 import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
+import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import {
+  hiddenRows,
+  loadActivityDensity,
+  saveActivityDensity,
+  showsThinking,
+  THINKING_LABEL,
+  type ActivityDensity,
+} from "./features/activity-density/density";
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
@@ -1431,11 +1442,269 @@ function atLogEnd(log: HTMLElement): boolean {
 
 /** Snap the conversation log and end marker to the real bottom edge. */
 export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | null): void {
-  if (log) {
+  if (log && (log.scrollHeight > 0 || log.clientHeight > 0)) {
     log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
   }
   endEl?.scrollIntoView?.({ block: "end" });
 }
+
+type VirtualLogRow =
+  | {
+      type: "tools";
+      key: string;
+      start: number;
+      end: number;
+      tools: ToolRow[];
+      afterThought: boolean;
+    }
+  | {
+      type: "savedTools";
+      key: string;
+      index: number;
+      text: string;
+      afterThought: boolean;
+    }
+  | {
+      type: "single";
+      key: string;
+      index: number;
+      item: Item;
+      afterThought: boolean;
+    };
+
+function buildVirtualRows(
+  items: readonly Item[],
+  rowMsgIds: readonly (string | undefined)[],
+  hidden: ReadonlySet<number>,
+  showThinking: boolean,
+  embedded: boolean,
+): {
+  rows: VirtualLogRow[];
+  itemToRow: Map<number, number>;
+  msgIdToRow: Map<string, number>;
+} {
+  const rows: VirtualLogRow[] = [];
+  const itemToRow = new Map<number, number>();
+  const msgIdToRow = new Map<string, number>();
+  let prevWasThought = false;
+  for (const row of groupToolRows(items)) {
+    if (row.type === "tools") {
+      const tools: ToolRow[] = [];
+      let firstId: string | undefined;
+      for (let i = row.start; i <= row.end; i++) {
+        const item = items[i];
+        if (item.kind !== "tool") continue;
+        if (firstId === undefined) firstId = item.id;
+        if (!hidden.has(i)) tools.push(item);
+      }
+      if (tools.length === 0) continue;
+      const rowIndex = rows.length;
+      rows.push({
+        type: "tools",
+        key: `tools-${firstId ?? row.start}`,
+        start: row.start,
+        end: row.end,
+        tools,
+        afterThought: false,
+      });
+      for (let i = row.start; i <= row.end; i++) {
+        if (!hidden.has(i)) itemToRow.set(i, rowIndex);
+      }
+      prevWasThought = false;
+      continue;
+    }
+    const i = row.index;
+    const item = items[i];
+    if (hidden.has(i) || (item.kind === "thought" && !showThinking && !embedded)) {
+      continue;
+    }
+    const rowIndex = rows.length;
+    itemToRow.set(i, rowIndex);
+    const msgId = rowMsgIds[i];
+    if (msgId) msgIdToRow.set(msgId, rowIndex);
+    if (item.kind === "tools") {
+      rows.push({
+        type: "savedTools",
+        key: `saved-${i}-${item.text}`,
+        index: i,
+        text: item.text,
+        afterThought: false,
+      });
+      prevWasThought = false;
+    } else {
+      rows.push({
+        type: "single",
+        key: `row-${i}`,
+        index: i,
+        item,
+        afterThought: prevWasThought && item.kind === "thought",
+      });
+      prevWasThought = item.kind === "thought";
+    }
+  }
+  return { rows, itemToRow, msgIdToRow };
+}
+
+function estimateVirtualRowHeight(
+  row: VirtualLogRow | undefined,
+  toolFolds: Readonly<Record<string, Fold>>,
+  thoughtsFolded: boolean,
+): number {
+  if (!row) return 60;
+  if (row.type === "tools") {
+    return toolsFoldOf(toolFolds[row.key]) === "minimized"
+      ? 38
+      : Math.max(92, row.tools.length * 46 + 24);
+  }
+  if (row.type === "savedTools") {
+    return toolsFoldOf(toolFolds[row.key]) === "minimized" ? 38 : 96;
+  }
+  const item = row.item;
+  if (item.kind === "thought") {
+    if (foldOf(item.fold, thoughtsFolded) === "minimized") return 38;
+    const approxLines = Math.max(1, Math.ceil((item.text.length || 40) / 70));
+    return Math.min(260, approxLines * 20 + 46);
+  }
+  if (item.kind === "user" || item.kind === "assistant") {
+    const lineBreaks = item.text ? item.text.split("\n").length - 1 : 0;
+    const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
+    return Math.min(480, Math.max(54, approxLines * 22 + 34));
+  }
+  if (item.kind === "halted" || item.kind === "modelLine" || item.kind === "slash") return 48;
+  return 112;
+}
+
+type VirtualRowHandlers = {
+  foldThought: (index: number, fold: Fold) => void;
+  foldTools: (key: string, fold: Fold) => void;
+  openMenu: (index: number, x: number, y: number) => void;
+  startReply: (ref: ReplyRef) => void;
+  jumpReply: (id: string) => void;
+  toggleReaction: (msgId: string, emoji: string) => void;
+  answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
+  settleConfirm: (item: Item, yes: boolean) => void;
+  applyFix: (text: string) => void;
+  panelAction: (panelId: string, action: string) => void;
+  dismissPanel: (index: number) => void;
+  chipPick: (key: string) => void;
+  answerHeavySkill: (
+    item: Extract<Item, { kind: "heavySkillConfirm" }>,
+    choice: HeavySkillConfirmChoice,
+  ) => void;
+};
+
+const MemoToolsGroupRow = memo(
+  function MemoToolsGroupRow({
+    rowKey,
+    start,
+    end,
+    tools,
+    fold,
+    onFoldTools,
+  }: {
+    rowKey: string;
+    start: number;
+    end: number;
+    tools: ToolRow[];
+    fold: Fold;
+    onFoldTools: (key: string, fold: Fold) => void;
+  }) {
+    return (
+      <>
+        {Array.from({ length: end - start + 1 }, (_, k) => (
+          <span key={start + k} hidden data-row={start + k} />
+        ))}
+        <ToolsUsedCard
+          tools={tools}
+          fold={fold}
+          onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
+        />
+      </>
+    );
+  },
+  (prev, next) =>
+    prev.rowKey === next.rowKey &&
+    prev.start === next.start &&
+    prev.end === next.end &&
+    prev.fold === next.fold &&
+    prev.onFoldTools === next.onFoldTools &&
+    prev.tools.length === next.tools.length &&
+    prev.tools.every((tool, i) => tool === next.tools[i]),
+);
+
+const MemoSavedToolsRow = memo(function MemoSavedToolsRow({
+  rowKey,
+  index,
+  text,
+  fold,
+  onFoldTools,
+}: {
+  rowKey: string;
+  index: number;
+  text: string;
+  fold: Fold;
+  onFoldTools: (key: string, fold: Fold) => void;
+}) {
+  return (
+    <>
+      <span hidden data-row={index} />
+      <ToolsUsedCard
+        tools={toolsFromNames(text)}
+        fold={fold}
+        onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
+      />
+    </>
+  );
+});
+
+const MemoLogItemRow = memo(function MemoLogItemRow({
+  index,
+  item,
+  msgId,
+  highlighted,
+  busy,
+  thoughtsFolded,
+  canAct,
+  nyxUrl,
+  handlers,
+}: {
+  index: number;
+  item: Item;
+  msgId?: string;
+  highlighted: boolean;
+  busy: boolean;
+  thoughtsFolded: boolean;
+  canAct: boolean;
+  nyxUrl?: string;
+  handlers: VirtualRowHandlers;
+}) {
+  return (
+    <>
+      {/* Find's marker for row i (display: none takes no gap). */}
+      <span hidden data-row={index} />
+      <LogItem
+        item={item}
+        msgId={msgId}
+        highlighted={highlighted}
+        busy={busy}
+        thoughtsFolded={thoughtsFolded}
+        onFold={(fold) => handlers.foldThought(index, fold)}
+        onMenu={canAct ? (x, y) => handlers.openMenu(index, x, y) : undefined}
+        onReply={canAct ? handlers.startReply : undefined}
+        onJumpReply={handlers.jumpReply}
+        onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        nyxUrl={nyxUrl}
+        onAnswerCard={handlers.answerCard}
+        onConfirm={handlers.settleConfirm}
+        onFix={handlers.applyFix}
+        onPanelAction={handlers.panelAction}
+        onPanelDismiss={() => handlers.dismissPanel(index)}
+        onChipPick={handlers.chipPick}
+        onAnswerHeavySkill={handlers.answerHeavySkill}
+      />
+    </>
+  );
+});
 
 /** `prefill`: text another page put in the box (Pulse's Run, Journal's To
  * mission). A new `n` replaces the draft; nothing is sent until the person
@@ -1526,6 +1795,7 @@ export function Chat({
   /** Fold for each "Used N tools" group, keyed by the first tool id (or a
    * saved summary key). Default collapsed; a hand choice wins until remount. */
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
+  const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
   /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
   const [hangoutMode, setHangout] = useState<HangoutMode>("type");
@@ -1747,15 +2017,16 @@ export function Chat({
     composerRef.current?.focus();
   }
 
+  const virtualRevealRef = useRef<{
+    jumpToMessage: (targetId: string) => void;
+    jumpToItem: (index: number) => void;
+  }>({
+    jumpToMessage: () => {},
+    jumpToItem: () => {},
+  });
+
   function jumpToMessage(targetId: string) {
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
-    const el = logRef.current?.querySelector(`[data-msg-id="${escaped}"]`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    virtualRevealRef.current.jumpToMessage(targetId);
     setHighlightedMsgId(targetId);
   }
 
@@ -2167,9 +2438,97 @@ export function Chat({
   // on, so rows that stream in, load above or go away don't move it; a new
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
+  const hidden = hiddenRows(items, density);
+  // Code's agent window (embedded) starts thoughts collapsed so a finished
+  // run shows the Thought row, not thought text as a chat message.
+  const thoughtsFolded = startsCollapsed(
+    Boolean(settings?.alwaysCollapseThoughts) || embedded,
+    foldedChat === conversationId,
+  );
+  const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
+  const showThinking = settings?.showThinking !== false;
+  const {
+    rows: virtualRows,
+    itemToRow,
+    msgIdToRow,
+  } = useMemo(
+    () => buildVirtualRows(items, rowMsgIds, hidden, showThinking, embedded),
+    [items, rowMsgIds, hidden, showThinking, embedded],
+  );
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
-  const hits = find ? findRows(items.map(itemText), find.query) : [];
+  const virtualizer = useVirtualizer({
+    count: virtualRows.length,
+    useFlushSync: false,
+    getScrollElement: () => logRef.current,
+    getItemKey: (rowIndex) => virtualRows[rowIndex]?.key ?? rowIndex,
+    estimateSize: (rowIndex) =>
+      estimateVirtualRowHeight(virtualRows[rowIndex], toolFolds, thoughtsFolded),
+    overscan: 4,
+    initialRect: { width: 800, height: 600 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      const readRect = () => {
+        const rect = el.getBoundingClientRect();
+        const width = Math.round(rect.width || el.clientWidth);
+        const height = Math.round(rect.height || el.clientHeight);
+        if (width === 0 && height === 0) {
+          return instance.options.initialRect ?? { width: 800, height: 600 };
+        }
+        return {
+          width: width || 800,
+          height: height || 600,
+        };
+      };
+      cb(readRect());
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(() => cb(readRect()));
+      observer.observe(el);
+      return () => observer.disconnect();
+    },
+    scrollToFn: (offset, { behavior }, instance) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      if (behavior === "smooth" && typeof el.scrollTo === "function") {
+        el.scrollTo({ top: offset, behavior });
+        return;
+      }
+      el.scrollTop = offset;
+      const inJsdom =
+        typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent ?? "");
+      if (
+        (inJsdom || (el.scrollHeight === 0 && el.clientHeight === 0)) &&
+        typeof Event !== "undefined"
+      ) {
+        el.dispatchEvent(new Event("scroll"));
+      }
+    },
+    measureElement: (el) => {
+      const rectHeight = el.getBoundingClientRect().height;
+      if (rectHeight > 0) return rectHeight;
+      const offsetHeight = (el as HTMLElement).offsetHeight;
+      if (offsetHeight > 0) return offsetHeight;
+      return Number((el as HTMLElement).dataset.estSize) || 60;
+    },
+  });
+  const virtualItems = virtualizer.getVirtualItems();
+  const virtualTotalSize = virtualizer.getTotalSize();
+
+  function scrollToItemIndex(
+    itemIndex: number,
+    align: "start" | "center" | "end" = "center",
+  ): boolean {
+    const rowIndex = itemToRow.get(itemIndex);
+    if (rowIndex === undefined || virtualRows.length === 0) return false;
+    virtualizer.scrollToIndex(rowIndex, { align });
+    return true;
+  }
+
+  const pendingSeekRef = useRef<number | null>(null);
+  const pendingMsgJumpRef = useRef<string | null>(null);
+  const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
+  const hits = find ? findRows(visibleText(items), find.query) : [];
   // A folded or opened thought is a new object with the same words.
   const isAt = (item: Item) =>
     item === find?.at || (item.kind === "thought" && find?.at?.kind === "thought" && item.text === find.at.text);
@@ -2179,7 +2538,7 @@ export function Chat({
   const seek = find?.seek ?? 0;
 
   function findQuery(query: string) {
-    const rows = findRows(items.map(itemText), query);
+    const rows = findRows(visibleText(items), query);
     setFind({ query, at: items[rows[rows.length - 1]] ?? null, seek: seek + 1 });
   }
 
@@ -2223,15 +2582,88 @@ export function Chat({
     if (!log) return;
     for (const el of log.querySelectorAll("[data-find]")) el.removeAttribute("data-find");
     if (!hitRows) return;
-    for (const i of hitRows.split(",").map(Number)) findRow(log, i)?.setAttribute("data-find", i === current ? "current" : "hit");
-  }, [hitRows, current, items]);
+    for (const i of hitRows.split(",").map(Number)) {
+      findRow(log, i)?.setAttribute("data-find", i === current ? "current" : "hit");
+    }
+    if (pendingSeekRef.current === current && current >= 0) {
+      const el = findRow(log, current);
+      if (el) {
+        pendingSeekRef.current = null;
+        el.scrollIntoView?.({ block: "center" });
+        logAtEnd.current = atLogEnd(log);
+      }
+    }
+  }, [hitRows, current, items, virtualItems]);
   const centreMatch = useEffectEvent(() => {
     const log = logRef.current;
-    if (log) findRow(log, current)?.scrollIntoView?.({ block: "center" });
+    if (!log || current < 0) return;
+    pendingSeekRef.current = current;
+    scrollToItemIndex(current, "center");
+    const el = findRow(log, current);
+    if (el) {
+      pendingSeekRef.current = null;
+      el.setAttribute("data-find", "current");
+      el.scrollIntoView?.({ block: "center" });
+    }
+    logAtEnd.current = atLogEnd(log);
   });
   useEffect(() => {
     if (seek > 0) centreMatch();
   }, [seek]);
+
+  const jumpRevealAction = useEffectEvent((targetId: string) => {
+    const log = logRef.current;
+    if (!log) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el) {
+      pendingMsgJumpRef.current = null;
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      logAtEnd.current = atLogEnd(log);
+      return;
+    }
+    pendingMsgJumpRef.current = targetId;
+    const rowIndex = msgIdToRow.get(targetId);
+    if (rowIndex !== undefined && virtualRows.length > 0) {
+      virtualizer.scrollToIndex(rowIndex, { align: "center" });
+      logAtEnd.current = atLogEnd(log);
+    }
+  });
+  const jumpItemRevealAction = useEffectEvent((itemIndex: number) => {
+    const log = logRef.current;
+    if (!log) return;
+    scrollToItemIndex(itemIndex, "center");
+    findRow(log, itemIndex)?.scrollIntoView?.({ block: "center" });
+    logAtEnd.current = atLogEnd(log);
+  });
+  useLayoutEffect(() => {
+    virtualRevealRef.current = {
+      jumpToMessage: jumpRevealAction,
+      jumpToItem: jumpItemRevealAction,
+    };
+  });
+  useEffect(() => {
+    const targetId = pendingMsgJumpRef.current;
+    const log = logRef.current;
+    if (!targetId || !log) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/"/g, '\\"');
+    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
+    if (el) {
+      pendingMsgJumpRef.current = null;
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      logAtEnd.current = atLogEnd(log);
+    }
+  }, [virtualItems]);
 
   // The log follows new rows and late layout changes to the real bottom edge
   // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
@@ -2243,6 +2675,9 @@ export function Chat({
   const skipNextResize = useRef(false);
   function runSnap() {
     snapping.current = true;
+    if (virtualRows.length > 0) {
+      virtualizer.scrollToEnd();
+    }
     scrollLogToBottom(logRef.current, endRef.current);
     if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
     snapping.current = false;
@@ -3098,12 +3533,6 @@ export function Chat({
     }
   }
 
-  // Code's agent window (embedded) starts thoughts collapsed so a finished
-  // run shows the Thought row, not thought text as a chat message.
-  const thoughtsFolded = startsCollapsed(
-    Boolean(settings?.alwaysCollapseThoughts) || embedded,
-    foldedChat === conversationId,
-  );
   /** Collapse folds every thought in this chat and keeps new ones folded;
    * Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
@@ -3116,6 +3545,10 @@ export function Chat({
   }
   function foldTools(key: string, fold: Fold) {
     setToolFolds((now) => ({ ...now, [key]: fold }));
+  }
+  function pickDensity(mode: ActivityDensity) {
+    setDensity(mode);
+    saveActivityDensity(mode);
   }
 
   // The "…" bubble shows only while nothing else in the log is moving.
@@ -3139,7 +3572,138 @@ export function Chat({
     return () => window.clearTimeout(timer);
   }, [nextUp]);
 
-  const rowMsgIds = computeRowMsgIds(items);
+  const rawRowHandlersRef = useRef<VirtualRowHandlers>({
+    foldThought,
+    foldTools,
+    openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
+    startReply,
+    jumpReply: jumpToMessage,
+    toggleReaction: (msgId, emoji) => {
+      void handleToggleReaction(msgId, emoji);
+    },
+    answerCard,
+    settleConfirm,
+    applyFix: (text) => {
+      boxUntyped.current = [text];
+      setDraft(text);
+    },
+    panelAction,
+    dismissPanel: dismissPanel,
+    chipPick: (key) => {
+      void Promise.resolve()
+        .then(() => replyPick(key))
+        .catch(() => {});
+    },
+    answerHeavySkill: (it, choice) => {
+      void answerHeavySkill(it, choice);
+    },
+  });
+  useLayoutEffect(() => {
+    rawRowHandlersRef.current = {
+      foldThought,
+      foldTools,
+      openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
+      startReply,
+      jumpReply: jumpToMessage,
+      toggleReaction: (msgId, emoji) => {
+        void handleToggleReaction(msgId, emoji);
+      },
+      answerCard,
+      settleConfirm,
+      applyFix: (text) => {
+        // A model wrote the fix's prompt: in the box, it isn't typed.
+        boxUntyped.current = [text];
+        setDraft(text);
+      },
+      panelAction,
+      dismissPanel: dismissPanel,
+      chipPick: (key) => {
+        void Promise.resolve()
+          .then(() => replyPick(key))
+          .catch(() => {});
+      },
+      answerHeavySkill: (it, choice) => {
+        void answerHeavySkill(it, choice);
+      },
+    };
+  });
+  const stableFoldTools = useCallback((key: string, fold: Fold) => {
+    rawRowHandlersRef.current.foldTools(key, fold);
+  }, []);
+  const stableFoldThought = useCallback((index: number, fold: Fold) => {
+    rawRowHandlersRef.current.foldThought(index, fold);
+  }, []);
+  const stableOpenMenu = useCallback((index: number, x: number, y: number) => {
+    rawRowHandlersRef.current.openMenu(index, x, y);
+  }, []);
+  const stableStartReply = useCallback((ref: ReplyRef) => {
+    rawRowHandlersRef.current.startReply(ref);
+  }, []);
+  const stableJumpReply = useCallback((id: string) => {
+    rawRowHandlersRef.current.jumpReply(id);
+  }, []);
+  const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
+    rawRowHandlersRef.current.toggleReaction(msgId, emoji);
+  }, []);
+  const stableAnswerCard = useCallback(
+    (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
+      rawRowHandlersRef.current.answerCard(item, action, value, field);
+    },
+    [],
+  );
+  const stableSettleConfirm = useCallback((item: Item, yes: boolean) => {
+    rawRowHandlersRef.current.settleConfirm(item, yes);
+  }, []);
+  const stableApplyFix = useCallback((text: string) => {
+    rawRowHandlersRef.current.applyFix(text);
+  }, []);
+  const stablePanelAction = useCallback((panelId: string, action: string) => {
+    rawRowHandlersRef.current.panelAction(panelId, action);
+  }, []);
+  const stableDismissPanel = useCallback((index: number) => {
+    rawRowHandlersRef.current.dismissPanel(index);
+  }, []);
+  const stableChipPick = useCallback((key: string) => {
+    rawRowHandlersRef.current.chipPick(key);
+  }, []);
+  const stableAnswerHeavySkill = useCallback(
+    (it: Extract<Item, { kind: "heavySkillConfirm" }>, choice: HeavySkillConfirmChoice) => {
+      rawRowHandlersRef.current.answerHeavySkill(it, choice);
+    },
+    [],
+  );
+  const rowHandlers = useMemo<VirtualRowHandlers>(
+    () => ({
+      foldThought: stableFoldThought,
+      foldTools: stableFoldTools,
+      openMenu: stableOpenMenu,
+      startReply: stableStartReply,
+      jumpReply: stableJumpReply,
+      toggleReaction: stableToggleReaction,
+      answerCard: stableAnswerCard,
+      settleConfirm: stableSettleConfirm,
+      applyFix: stableApplyFix,
+      panelAction: stablePanelAction,
+      dismissPanel: stableDismissPanel,
+      chipPick: stableChipPick,
+      answerHeavySkill: stableAnswerHeavySkill,
+    }),
+    [
+      stableFoldThought,
+      stableFoldTools,
+      stableOpenMenu,
+      stableStartReply,
+      stableJumpReply,
+      stableToggleReaction,
+      stableAnswerCard,
+      stableSettleConfirm,
+      stableApplyFix,
+      stablePanelAction,
+      stableDismissPanel,
+      stableChipPick,
+      stableAnswerHeavySkill,
+    ],
+  );
 
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
@@ -3172,6 +3736,7 @@ export function Chat({
           <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
         </>
       )}
+      {!embedded && <ActivityDensityPicker mode={density} onMode={pickDensity} />}
       <Inbox
         onOpenChat={openChat}
       />
@@ -3238,87 +3803,66 @@ export function Chat({
             Show earlier messages ({earlier})
           </button>
         )}
-        {groupToolRows(items).map((row) => {
-          if (row.type === "tools") {
-            const tools: ToolRow[] = [];
-            for (let i = row.start; i <= row.end; i++) {
-              const item = items[i];
-              if (item.kind === "tool") tools.push(item);
-            }
-            const key = tools[0]?.id ?? `tools-${row.start}`;
-            return (
-              <Fragment key={`tools-${key}`}>
-                {Array.from({ length: row.end - row.start + 1 }, (_, k) => (
-                  <span key={row.start + k} hidden data-row={row.start + k} />
-                ))}
-                <ToolsUsedCard
-                  tools={tools}
-                  fold={toolsFoldOf(toolFolds[key])}
-                  onFold={(fold) => foldTools(key, fold)}
-                />
-              </Fragment>
-            );
-          }
-          const i = row.index;
-          const item = items[i];
-          if (item.kind === "thought" && settings?.showThinking === false && !embedded) {
-            return (
-              <Fragment key={i}>
-                <span hidden data-row={i} />
-              </Fragment>
-            );
-          }
-          if (item.kind === "tools") {
-            const key = `saved-${i}-${item.text}`;
-            return (
-              <Fragment key={i}>
-                <span hidden data-row={i} />
-                <ToolsUsedCard
-                  tools={toolsFromNames(item.text)}
-                  fold={toolsFoldOf(toolFolds[key])}
-                  onFold={(fold) => foldTools(key, fold)}
-                />
-              </Fragment>
-            );
-          }
-          return (
-            <Fragment key={i}>
-              {/* Find's marker for row i (display: none takes no gap). */}
-              <span hidden data-row={i} />
-              <LogItem
-                item={item}
-                msgId={rowMsgIds[i]}
-                highlighted={Boolean(rowMsgIds[i] && rowMsgIds[i] === highlightedMsgId)}
-                busy={busy}
-                thoughtsFolded={thoughtsFolded}
-                onFold={(fold) => foldThought(i, fold)}
-                onMenu={remote ? undefined : (x, y) => setMsgMenu({ i, at: { x, y } })}
-                onReply={remote ? undefined : startReply}
-                onJumpReply={jumpToMessage}
-                onToggleReaction={remote ? undefined : handleToggleReaction}
-                nyxUrl={nyx?.url}
-                onAnswerCard={answerCard}
-                onConfirm={settleConfirm}
-                onFix={(text) => {
-                  // A model wrote the fix's prompt: in the box, it isn't typed.
-                  boxUntyped.current = [text];
-                  setDraft(text);
-                }}
-                onPanelAction={panelAction}
-                onPanelDismiss={() => dismissPanel(i)}
-                onChipPick={(key) => {
-                  void Promise.resolve()
-                    .then(() => replyPick(key))
-                    .catch(() => {});
-                }}
-                onAnswerHeavySkill={(it, choice) => {
-                  void answerHeavySkill(it, choice);
-                }}
-              />
-            </Fragment>
-          );
-        })}
-        {busy && waiting && (
+        {virtualRows.length > 0 && (
+          <div className="log-virtual-list" style={{ height: `${virtualTotalSize}px` }}>
+            {virtualItems.map((virtualRow) => {
+              const row = virtualRows[virtualRow.index];
+              if (!row) return null;
+              const lastRow = virtualRow.index === virtualRows.length - 1;
+              return (
+                <div
+                  key={row.key}
+                  ref={virtualizer.measureElement}
+                  data-index={virtualRow.index}
+                  data-est-size={virtualRow.size}
+                  data-after-thought={row.afterThought ? "true" : undefined}
+                  data-last={lastRow ? "true" : undefined}
+                  className="log-virtual-row"
+                  style={{ transform: `translateY(${virtualRow.start}px)` }}
+                >
+                  {row.type === "tools" ? (
+                    <MemoToolsGroupRow
+                      rowKey={row.key}
+                      start={row.start}
+                      end={row.end}
+                      tools={row.tools}
+                      fold={toolsFoldOf(toolFolds[row.key])}
+                      onFoldTools={stableFoldTools}
+                    />
+                  ) : row.type === "savedTools" ? (
+                    <MemoSavedToolsRow
+                      rowKey={row.key}
+                      index={row.index}
+                      text={row.text}
+                      fold={toolsFoldOf(toolFolds[row.key])}
+                      onFoldTools={stableFoldTools}
+                    />
+                  ) : (
+                    <MemoLogItemRow
+                      index={row.index}
+                      item={row.item}
+                      msgId={rowMsgIds[row.index]}
+                      highlighted={Boolean(
+                        rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
+                      )}
+                      busy={busy}
+                      thoughtsFolded={thoughtsFolded}
+                      canAct={!remote}
+                      nyxUrl={nyx?.url}
+                      handlers={rowHandlers}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {busy && waiting && showsThinking(density, busy) && (
+          <p className="activity-thinking" role="status">
+            {THINKING_LABEL}
+          </p>
+        )}
+        {busy && waiting && !showsThinking(density, busy) && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
           </div>
@@ -3560,8 +4104,7 @@ export function Chat({
             <NeedsYouCard
               notices={needsYou}
               onJump={(index) => {
-                const target = logRef.current ? findRow(logRef.current, index) : null;
-                target?.scrollIntoView?.({ block: "center" });
+                virtualRevealRef.current.jumpToItem(index);
               }}
             />
           )}

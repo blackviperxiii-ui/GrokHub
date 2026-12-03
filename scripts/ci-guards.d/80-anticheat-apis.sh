@@ -1,6 +1,6 @@
 # Sourced by scripts/ci-guards.sh from the repo root. Set fail=1 to fail CI.
 # --- 8. No anti-cheat red flags in our own code --------------------------------
-# Loadout never reads another process's memory, lists its modules, injects into
+# Nyx Agent never reads another process's memory, lists its modules, injects into
 # it, or hooks the keyboard or mouse globally: anti-cheats flag all of these.
 # A hit fails unless the line, or the line right above it, carries
 # `ci-guard: allow-anticheat-api <reason>`.

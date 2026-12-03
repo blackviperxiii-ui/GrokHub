@@ -92,8 +92,6 @@ fn defaults_are_off_and_saved_independently_per_project() {
     // The nonstop toggle is off by default for every project.
     let def_a = load_settings(&cfg, &proj_a);
     assert!(!def_a.local_only_nonstop);
-    assert_eq!(def_a.max_repeated_failures, 3);
-    assert_eq!(def_a.stall_timeout_mins, 15);
     assert_eq!(def_a.backup_retention_warn, 20);
 
     // Turning nonstop on for project A leaves project B untouched.
@@ -103,8 +101,6 @@ fn defaults_are_off_and_saved_independently_per_project() {
         PanelSettings {
             local_only_nonstop: true,
             code_local_only: true,
-            max_repeated_failures: 4,
-            stall_timeout_mins: 10,
             backup_retention_warn: 5,
         },
     )
@@ -152,8 +148,6 @@ fn write_scope_files(cfg: &Path, proj: &Path, origin: &str, app_on: bool, previo
             "localOnlyNonstop": false,
             "codeLocalOnly": false,
             "backupBeforeRisky": false,
-            "maxRepeatedFailures": 3,
-            "stallTimeoutMins": 15,
             "backupRetentionWarn": 20
         }]
     });
@@ -375,87 +369,68 @@ fn ac3_checkpoint_commits_on_work_branch_and_never_commits_on_main() {
 }
 
 #[test]
-fn ac4_nonstop_guard_stops_on_repeated_failures_stall_timer_and_repetition_cut() {
-    let settings = PanelSettings {
-        local_only_nonstop: true,
-        max_repeated_failures: 3,
-        stall_timeout_mins: 15,
-        ..PanelSettings::default()
-    };
+fn ac4_nonstop_guard_trips_the_ladder_and_only_a_repetition_cut_stops() {
+    let step = "run_terminal_command\ncargo test";
+    let label = "run_terminal_command cargo test";
+    let err = "error[E0308]: mismatched types";
 
-    // 1. Stops after 3 repeated failures of the same step with why + where card.
-    let mut guard = NonstopGuard::new(&settings, 10_000);
+    // 1. The 3rd failure of the same step trips; the first two do not.
+    let mut guard = NonstopGuard::new(10_000);
     assert_eq!(
-        guard.note_call(
-            "run_terminal_command\ncargo test",
-            "run_terminal_command cargo test",
-            Did::Nothing,
-            true,
-            "error[E0308]: mismatched types",
-            11_000
-        ),
+        guard.note_call(step, label, Did::Nothing, true, err, 11_000),
         None
     );
     assert_eq!(
-        guard.note_call(
-            "run_terminal_command\ncargo test",
-            "run_terminal_command cargo test",
-            Did::Nothing,
-            true,
-            "error[E0308]: mismatched types",
-            12_000
-        ),
+        guard.note_call(step, label, Did::Nothing, true, err, 12_000),
         None
     );
-    let stop = guard
-        .note_call(
-            "run_terminal_command\ncargo test",
-            "run_terminal_command cargo test",
-            Did::Nothing,
-            true,
-            "error[E0308]: mismatched types",
-            13_000,
-        )
-        .expect("3rd failure must stop");
+    let trip = guard
+        .note_call(step, label, Did::Nothing, true, err, 13_000)
+        .expect("3rd failure must trip");
     assert_eq!(
-        stop,
-        NonstopStopReason::RepeatedFailure {
-            step: "run_terminal_command cargo test".into(),
+        trip,
+        NonstopTrip::RepeatedFailure {
+            step: label.into(),
             count: 3,
-            limit: 3,
-            last_error: "error[E0308]: mismatched types".into(),
+            last_error: err.into(),
         }
     );
-    let card = stop.status_card_body();
-    assert!(card.contains("3 repeated failures"));
-    assert!(card.contains("Where: run_terminal_command cargo test"));
-    assert!(card.contains("mismatched types"));
-
-    // 2. Stops after 15 minutes with no progress.
-    let timer_guard = NonstopGuard::new(&settings, 1_000_000);
     assert_eq!(
-        timer_guard.check_clock("task-2: fix parser", 1_000_000 + 14 * 60_000),
+        trip.cause(),
+        "`run_terminal_command cargo test` failed 3 times in a row (last error: error[E0308]: mismatched types)"
+    );
+    // The trip resets its streak: the next one needs three more failures.
+    assert_eq!(
+        guard.note_call(step, label, Did::Nothing, true, err, 14_000),
         None
     );
-    let stall_stop = timer_guard
-        .check_clock("task-2: fix parser", 1_000_000 + 15 * 60_000)
-        .expect("15 min without progress must stop");
-    assert_eq!(
-        stall_stop,
-        NonstopStopReason::NoProgress {
-            elapsed_mins: 15,
-            limit_mins: 15,
-            where_at: "task-2: fix parser".into(),
-        }
-    );
-    assert!(stall_stop
-        .status_card_body()
-        .contains("15 minutes with no progress"));
-    assert!(stall_stop
-        .status_card_body()
-        .contains("Where: task-2: fix parser"));
 
-    // 3. Stops on a repetition-guard cut.
+    // 2. 15 minutes without progress trips once, then the window restarts.
+    let mut timer_guard = NonstopGuard::new(1_000_000);
+    assert_eq!(timer_guard.check_clock(1_000_000 + 14 * 60_000), None);
+    assert_eq!(
+        timer_guard.check_clock(1_000_000 + 15 * 60_000),
+        Some(NonstopTrip::NoProgress {
+            elapsed_mins: 15,
+            where_at: "initial step".into(),
+        })
+    );
+    assert_eq!(timer_guard.check_clock(1_000_000 + 16 * 60_000), None);
+    let idle = NonstopTrip::NoProgress {
+        elapsed_mins: 15,
+        where_at: "task-2: fix parser".into(),
+    };
+    assert_eq!(idle.cause(), "no progress for 15 min at task-2: fix parser");
+
+    // 3. A real change resets the idle clock.
+    let mut working = NonstopGuard::new(0);
+    assert_eq!(
+        working.note_call("edit", "edit a.rs", Did::Changed, false, "", 14 * 60_000),
+        None
+    );
+    assert_eq!(working.check_clock(28 * 60_000), None);
+
+    // 4. A repetition-guard cut still stops the run.
     let cut_reply = format!("done done done{REPEAT_NOTE}");
     let rep_stop = timer_guard
         .check_repetition_cut(&cut_reply, "task-3: write tests")
@@ -470,6 +445,35 @@ fn ac4_nonstop_guard_stops_on_repeated_failures_stall_timer_and_repetition_cut()
     assert!(rep_stop
         .status_card_body()
         .contains("Where: task-3: write tests"));
+}
+
+#[test]
+fn a_settings_file_with_the_removed_limits_loads_and_drops_them() {
+    let root = scratch_dir("removed-limits");
+    let cfg = root.join("config");
+    let proj = root.join("proj");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let store = serde_json::json!({
+        "entries": [{
+            "projectKey": project_key(&proj),
+            "localOnlyNonstop": true,
+            "codeLocalOnly": false,
+            "backupBeforeRisky": false,
+            "maxRepeatedFailures": 1,
+            "stallTimeoutMins": 1,
+            "backupRetentionWarn": 7
+        }]
+    });
+    fs::write(cfg.join(SETTINGS_FILE), store.to_string()).unwrap();
+    let loaded = load_settings(&cfg, &proj);
+    assert!(loaded.local_only_nonstop);
+    assert_eq!(loaded.backup_retention_warn, 7);
+    let saved = save_settings(&cfg, &proj, loaded).unwrap();
+    let text = fs::read_to_string(cfg.join(SETTINGS_FILE)).unwrap();
+    assert!(!text.contains("maxRepeatedFailures"), "{text}");
+    assert!(!text.contains("stallTimeoutMins"), "{text}");
+    assert_eq!(saved.backup_retention_warn, 7);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-# Loadout workflow: install a game mod and prove the game still starts.
+# Nyx Agent workflow: install a game mod and prove the game still starts.
 #
 # A step is Done only when its check passes; the result is kept as proof.
 # A failed check sends the step back with the reason, and after `retry.max`

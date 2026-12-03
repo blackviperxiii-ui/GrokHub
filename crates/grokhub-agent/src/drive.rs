@@ -694,7 +694,7 @@ mod tests {
         }
         assert_eq!(
             drive.check(&now, 1),
-            Verdict::Blocked("Not done: \"check ports\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.".into())
+            Verdict::Blocked("Not done: \"check ports\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.".into())
         );
     }
 
@@ -754,7 +754,7 @@ mod tests {
         assert!(matches!(&verdicts[2], Verdict::Push(n) if n.starts_with("You stopped again")));
         assert_eq!(
             verdicts[3],
-            Verdict::Blocked("Not done: \"check pulse\", \"check diagnose\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.".into())
+            Verdict::Blocked("Not done: \"check pulse\", \"check diagnose\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.".into())
         );
         // Finishing one item while adding another is progress, not churn.
         let mut drive = Drive::new(&[]);

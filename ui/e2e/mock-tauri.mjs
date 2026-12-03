@@ -194,7 +194,7 @@ const HOME = {
       slot: "medium-1",
       size: "medium",
       module: "pc_loadout",
-      name: "PC Loadout",
+      name: "PC Rig",
       purpose: "",
       refreshSecs: null,
       tile: {
@@ -289,7 +289,7 @@ const EMPTY_PRIVACY = {
 };
 
 const EMPTY_BACKGROUND = {
-  runner: "Loadout runs automations on their schedule while it is open or in the tray.",
+  runner: "Nyx Agent runs automations on their schedule while it is open or in the tray.",
   nextDue: null,
   quiet: "No quiet hours",
   budget: "Daily token budget: Off",
@@ -1080,8 +1080,6 @@ export function initScript(theme = "ops-dark") {
             settings: args?.settings ?? {
               localOnlyNonstop: false,
               codeLocalOnly: false,
-              maxRepeatedFailures: 3,
-              stallTimeoutMins: 15,
               backupRetentionWarn: 20,
             },
             backups: [],

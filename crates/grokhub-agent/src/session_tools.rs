@@ -190,6 +190,20 @@ pub(crate) fn set_todos_in_cache(session: &str, rows: Vec<TodoItem>) {
         .insert(session.to_string(), rows);
 }
 
+/// Remove cached todos and the sidecar file when a session is deleted.
+pub fn forget_session(session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    todo_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session);
+    if let Some(path) = todos_sidecar_path(session) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn todos_sidecar_path(session: &str) -> Option<std::path::PathBuf> {
     let file = crate::session::session_file(session).ok()?;
     Some(file.with_extension("todos.json"))

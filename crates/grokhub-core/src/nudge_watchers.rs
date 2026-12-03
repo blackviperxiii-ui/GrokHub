@@ -437,7 +437,7 @@ pub fn detect_gpu_driver(snap: &WatcherSnapshot) -> Option<WatcherResult> {
         dedupe_key: key,
         title: format!("GPU driver {} is available", g.offered.trim()),
         body: format!(
-            "{} is on {}. Open the vendor download page when you are ready — Loadout will not install it.",
+            "{} is on {}. Open the vendor download page when you are ready — Nyx Agent will not install it.",
             g.gpu_name.trim(),
             g.installed.trim()
         ),

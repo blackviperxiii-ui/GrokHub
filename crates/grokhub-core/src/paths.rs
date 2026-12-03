@@ -143,7 +143,7 @@ pub fn cabin_session_cwd(
     canonical_session_cwd(&picked, windows)
 }
 
-/// Resolve a Chat/Hangout workspace and ensure the per-user default Loadout
+/// Resolve a Chat/Hangout workspace and ensure the per-user default Nyx Agent
 /// workspace folder (`<home>/GrokHub-Work`) exists on disk when missing.
 ///
 /// A custom folder the user picked that was later deleted or moved is NOT

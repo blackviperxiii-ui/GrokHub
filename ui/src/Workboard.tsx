@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type DragEvent,
   type FormEvent,
 } from "react";
 import {
@@ -37,18 +36,32 @@ import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
+import {
+  BoardCardPreview,
+  BoardDndProvider,
+  BoardLaneSection,
+  useBoardCard,
+  type ActiveDrag,
+} from "./features/workboard-drag/BoardDnd";
+import {
+  KEYBOARD_HELP,
+  cardIdOf,
+  cardKey,
+  laneKey,
+  laneOf,
+  type DragTarget,
+} from "./features/workboard-drag/dragTargets";
 import "./Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
 export const BOARD_EMPTY = "No cards yet. A chat run files one here, or add your own.";
 export const BOARD_HELP =
-  "Drag a card to move it, or drop it on a card to put it above that one. Work puts the card in the chat box for you to send. Agent runs change the board too, and this page shows their changes within a few seconds.";
+  `Drag a card to move it, or drop it on a card to put it above that one. ${KEYBOARD_HELP} Work puts the card in the chat box for you to send. Agent runs change the board too, and this page shows their changes within a few seconds.`;
 /** How often the page checks whether the cabin saved the board. */
 export const STAMP_EVERY_MS = 3000;
 /** Longest "Left off" text on a compact card, like the cabin's meta line. */
 const LEFT_OFF_MAX = 60;
-const DRAG_TYPE = "application/x-workboard-card";
 
 const STEP_MARK: Record<BoardCard["steps"][number]["status"], string> = {
   done: "✓",
@@ -132,7 +145,8 @@ export function Workboard({
   const [query, setQuery] = useState("");
   /** A bulk delete waiting for its confirm: days, 0 for all. */
   const [bulk, setBulk] = useState<number | null>(null);
-  const [dragging, setDragging] = useState<{ id: string; lane: BoardLane } | null>(null);
+  const [dragging, setDragging] = useState<ActiveDrag | null>(null);
+  const [dragOver, setDragOver] = useState<DragTarget | null>(null);
   const [open, setOpen] = useState<string | null>(null);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
@@ -271,28 +285,33 @@ export function Workboard({
     }
   }
 
-  /** A drop on a card: into its column, just above it. */
-  function dropOn(event: DragEvent, lane: BoardLane, before: string) {
-    event.preventDefault();
-    event.stopPropagation();
-    const from = dragging;
-    setDragging(null);
-    if (!from || from.id === before || busy) return;
-    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === from.id);
-    if (card) void act(card, { kind: "place", to: lane, before });
-  }
-
-  function drop(event: DragEvent, lane: BoardLane) {
-    event.preventDefault();
-    const from = dragging;
-    setDragging(null);
-    if (!from || from.lane === lane || busy) return;
-    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === from.id);
-    if (card) void act(card, { kind: "move", to: lane });
+  /** A drop: onto a card puts the dragged card just above it, onto a lane at its end. */
+  function dropCard(id: string, what: BoardAct) {
+    if (busy) return;
+    const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === id);
+    if (card) void act(card, what);
   }
 
   const total = page ? page.columns.reduce((n, c) => n + c.cards.length, 0) : 0;
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
+  const shown = page
+    ? page.columns.filter((col) => col.lane !== "followUp" || col.cards.length > 0 || dragging)
+    : [];
+  // Keyboard drag walks these in reading order. Follow up's own cards are not
+  // drop spots, so only its lane is.
+  const dropOrder = shown.flatMap((col) => [
+    ...(col.lane === "followUp" ? [] : col.cards.map((c) => cardKey(c.id))),
+    laneKey(col.lane),
+  ]);
+  function describeSpot(key: string): string {
+    const id = cardIdOf(key);
+    if (id !== null) {
+      const hit = page?.columns.flatMap((c) => c.cards).find((c) => c.id === id);
+      return hit ? hit.title : "a card";
+    }
+    const lane = laneOf(key);
+    return page?.columns.find((c) => c.lane === lane)?.label ?? "a lane";
+  }
 
   return (
     <PageShell className="workboard" aria-label="Workboard">
@@ -372,20 +391,29 @@ export function Workboard({
         </div>
       )}
       {page && total > 0 && (
+        <BoardDndProvider
+          active={dragging}
+          over={dragOver}
+          onActiveChange={setDragging}
+          onOverChange={setDragOver}
+          order={dropOrder}
+          describe={describeSpot}
+          onDrop={dropCard}
+          preview={(id) => {
+            const lifted = page.columns.find((c) => c.cards.some((c2) => c2.id === id));
+            const card = lifted?.cards.find((c) => c.id === id);
+            return card && lifted ? (
+              <BoardCardPreview title={card.title} owner={card.owner} laneLabel={lifted.label} />
+            ) : null;
+          }}
+        >
         <div className="board-columns">
-          {page.columns
-            // Follow up shows while it has cards, or as a drop target.
-            .filter((col) => col.lane !== "followUp" || col.cards.length > 0 || dragging)
-            .map((col) => (
-              <section
+          {shown.map((col) => (
+              <BoardLaneSection
                 key={col.lane}
+                lane={col.lane}
+                label={col.label}
                 className={col.lane === "followUp" ? "board-column follow-up" : "board-column"}
-                aria-label={col.label}
-                data-drop={dragging && dragging.lane !== col.lane ? "yes" : undefined}
-                onDragOver={(e) => {
-                  if (dragging && dragging.lane !== col.lane) e.preventDefault();
-                }}
-                onDrop={(e) => drop(e, col.lane)}
               >
                 <div className="wb-col-head">
                   <h2>
@@ -416,13 +444,6 @@ export function Workboard({
                       onAct={(what, done) => act(card, what, done)}
                       onWork={() => void work(card)}
                       onResume={() => void resume(card)}
-                      onDragStart={() => setDragging({ id: card.id, lane: col.lane })}
-                      onDragEnd={() => setDragging(null)}
-                      onDropHere={
-                        dragging && dragging.id !== card.id && col.lane !== "followUp"
-                          ? (e) => dropOn(e, col.lane, card.id)
-                          : undefined
-                      }
                       onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name))}
                       onRecur={(choice) =>
                         void run(
@@ -436,9 +457,10 @@ export function Workboard({
                     />
                   ))}
                 </ul>
-              </section>
+              </BoardLaneSection>
             ))}
         </div>
+        </BoardDndProvider>
       )}
       {page && page.archived.length > 0 && (
         <div className="board-archived">
@@ -874,9 +896,6 @@ function BoardCardRow({
   onAct,
   onWork,
   onResume,
-  onDragStart,
-  onDragEnd,
-  onDropHere,
   onPlaybook,
   onRecur,
   onNow,
@@ -896,10 +915,6 @@ function BoardCardRow({
   onAct: OnAct;
   onWork: () => void;
   onResume: () => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
-  /** Set while another card is dragged over this one's column. */
-  onDropHere?: (event: DragEvent) => void;
   onPlaybook: (id: string, name: string) => void;
   onRecur: (choice: number) => void;
   onNow: () => void;
@@ -911,6 +926,11 @@ function BoardCardRow({
   const [editPick, setEditPick] = useState<WorkflowPick>(null);
   const [checking, setChecking] = useState<number | null>(null);
   const [done, total] = card.progress;
+  const canDrag = editing === null && notes === null;
+  const { attach, attachHandle, rowProps, handleProps, dragging, dropAbove } = useBoardCard(
+    { id: card.id, lane },
+    { draggable: !busy && canDrag, droppable: lane !== "followUp" },
+  );
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
@@ -942,21 +962,25 @@ function BoardCardRow({
 
   return (
     <li
+      ref={attach}
       className={card.fresh ? "card board-card fresh" : "card board-card"}
       aria-label={card.title}
-      draggable={!busy && editing === null && notes === null}
-      onDragStart={(e) => {
-        e.dataTransfer?.setData(DRAG_TYPE, card.id);
-        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-        onDragStart();
-      }}
-      onDragEnd={onDragEnd}
-      data-drop-above={onDropHere ? "yes" : undefined}
-      onDragOver={(e) => {
-        if (onDropHere) e.preventDefault();
-      }}
-      onDrop={onDropHere}
+      data-dragging={dragging ? "yes" : undefined}
+      data-drop-above={dropAbove ? "yes" : undefined}
+      {...rowProps}
     >
+      {canDrag && (
+        <button
+          type="button"
+          ref={attachHandle}
+          className="card-grip"
+          aria-label="Drag card"
+          disabled={busy}
+          {...handleProps}
+        >
+          <span aria-hidden="true">⠿</span>
+        </button>
+      )}
       {editing ? (
         <form className="board-edit" onSubmit={(e) => void saveEdit(e)}>
           <input

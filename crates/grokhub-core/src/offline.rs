@@ -326,7 +326,7 @@ pub fn is_refusal(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    const MSG: &str = "Offline only is on, so Loadout can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
+    const MSG: &str = "Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

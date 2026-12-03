@@ -597,7 +597,7 @@ fn probe_drives() -> Vec<grokhub_core::disk::DiskUse> {
     system_state::local_drives(&system_state::OsProbe, &PlatformDirs::from_env())
 }
 
-/// The PC Loadout tile on its own, for Chat's side column as well as Home.
+/// The PC Rig tile on its own, for Chat's side column as well as Home.
 /// Never runs OS probes inline: reads snapshots warmed in the background and
 /// returns `TileState::Warming` until the first machine snapshot lands.
 pub fn pc_tile(_config_dir: &Path) -> TileView {
@@ -617,7 +617,7 @@ pub fn pc_tile(_config_dir: &Path) -> TileView {
     with_updated(pc_view(&m, &extras), at_ms)
 }
 
-/// Temperatures and what starts with the PC, for PC Loadout.
+/// Temperatures and what starts with the PC, for PC Rig.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PcExtras {
     pub cpu_c: Option<i32>,
@@ -695,7 +695,7 @@ pub fn pc_view(m: &local_ai::Machine, extras: &PcExtras) -> TileView {
         .on_tap(TileAction::details("pc_loadout"))
 }
 
-/// PC Loadout → Details: the launch hardware read as rows, with free RAM,
+/// PC Rig → Details: the launch hardware read as rows, with free RAM,
 /// power and (on Linux) heat read again now, since those go stale. None
 /// until the launch read lands. Never runs the slow full read.
 #[cfg(desktop)]

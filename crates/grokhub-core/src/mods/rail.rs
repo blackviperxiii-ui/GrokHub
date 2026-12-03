@@ -1,4 +1,4 @@
-//! The Mods rail: the games on this PC that Loadout may mod (the Library's
+//! The Mods rail: the games on this PC that Nyx Agent may mod (the Library's
 //! Steam games, Battle.net installs and Minecraft, joined with the
 //! [`allowlist`]), most recently played first, and the rest under "Can't mod"
 //! with their reason. Both shells build their Mods page from this one rail.
@@ -14,7 +14,7 @@ use super::{suggest, ModSummary, Page, Source};
 use crate::battlenet::BnetGame;
 use crate::steam::SteamGame;
 
-/// A game Loadout may mod, as this PC has it.
+/// A game Nyx Agent may mod, as this PC has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModGame {
     pub entry: &'static Entry,
@@ -24,7 +24,7 @@ pub struct ModGame {
     pub installs: Vec<PathBuf>,
 }
 
-/// A game Loadout won't mod, and why.
+/// A game Nyx Agent won't mod, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CantMod {
     pub key: String,
@@ -149,7 +149,7 @@ pub struct Installed {
     pub link: Option<String>,
 }
 
-/// What a game has installed that Loadout didn't put there, read-only:
+/// What a game has installed that Nyx Agent didn't put there, read-only:
 /// Steam Workshop items and WoW addons.
 pub fn installed_mods(game: &ModGame, steam_root: Option<&Path>) -> Vec<Installed> {
     let mut out = Vec::new();
@@ -198,7 +198,7 @@ pub fn pool_source(game: &ModGame) -> Option<Source> {
     game.entry.sources.first().copied()
 }
 
-/// The rail's games as For you weighs them. `added` is when Loadout first
+/// The rail's games as For you weighs them. `added` is when Nyx Agent first
 /// saw a game, 0 when unknown.
 pub fn plays(rail: &Rail, added: impl Fn(&str) -> u64) -> Vec<suggest::Play> {
     rail.games
@@ -212,7 +212,7 @@ pub fn plays(rail: &Rail, added: impl Fn(&str) -> u64) -> Vec<suggest::Play> {
         .collect()
 }
 
-/// What this PC has for a game: Loadout's installs, Workshop items and WoW
+/// What this PC has for a game: Nyx Agent's installs, Workshop items and WoW
 /// addons, and the categories of the pool's mods it already has.
 pub fn have(
     game: &ModGame,

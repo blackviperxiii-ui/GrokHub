@@ -174,7 +174,7 @@ describe("Mods", () => {
 
   it("says when a list is empty and when New finds has nothing yet", async () => {
     const user = userEvent.setup();
-    api.modsNewFinds.mockResolvedValue(page([], { note: "No new finds yet. Loadout checks for new mods every day and lists them here." }));
+    api.modsNewFinds.mockResolvedValue(page([], { note: "No new finds yet. Nyx Agent checks for new mods every day and lists them here." }));
     render(<Mods />);
     await screen.findByRole("list", { name: "Mods" });
     await user.click(screen.getByRole("button", { name: "New finds" }));

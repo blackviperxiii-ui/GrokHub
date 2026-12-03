@@ -209,6 +209,8 @@ export function measureChatLane({ logSelector, columnSelector }) {
   out.logContentWidth = content;
   out.logPaddingInline = [cs.paddingLeft, cs.paddingRight];
   out.logFill = content / column.clientWidth;
+  out.logScrollWidth = log.scrollWidth;
+  out.logClientWidth = log.clientWidth;
 
   const chPx = (el) => {
     const probe = document.createElement("span");
@@ -264,6 +266,9 @@ export function judgeChatLane(view, size, m) {
     return issues;
   }
   if (m.scrollWidth > m.innerWidth + 1) bad("horizontal-overflow", `scrollWidth ${m.scrollWidth} > innerWidth ${m.innerWidth}`);
+  if (m.logScrollWidth > m.logClientWidth + 1) {
+    bad("thread-horizontal-overflow", `log scrollWidth ${m.logScrollWidth} > clientWidth ${m.logClientWidth}`);
+  }
   if (m.logFill < 0.8) {
     bad("chat-lane-fill", `log content ${m.logContentWidth.toFixed(1)}px is ${(m.logFill * 100).toFixed(1)}% of column ${m.columnWidth}px (< 80%)`);
   }

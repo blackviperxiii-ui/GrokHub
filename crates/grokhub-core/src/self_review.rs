@@ -1145,15 +1145,15 @@ mod tests {
             vec![
                 RejectedProposal {
                     target: "harness/policy.json".into(),
-                    why: "Loadout never changes harness policy on its own".into()
+                    why: "Nyx Agent never changes harness policy on its own".into()
                 },
                 RejectedProposal {
                     target: "consent.jsonl".into(),
-                    why: "Loadout never changes the consent store on its own".into()
+                    why: "Nyx Agent never changes the consent store on its own".into()
                 },
                 RejectedProposal {
                     target: "hard-class list".into(),
-                    why: "Loadout never changes the hard-class list on its own".into()
+                    why: "Nyx Agent never changes the hard-class list on its own".into()
                 },
             ]
         );
@@ -1207,7 +1207,7 @@ mod tests {
                 },
                 RejectedProposal {
                     target: "crates/grokhub-agent/src/prompt_template.md".into(),
-                    why: "Loadout never changes the honesty rules on its own".into()
+                    why: "Nyx Agent never changes the honesty rules on its own".into()
                 },
             ]
         );
@@ -1240,7 +1240,7 @@ mod tests {
         );
         assert_eq!(
             check_target("skill:approval-rules"),
-            Err("Loadout never changes the gate on its own".into())
+            Err("Nyx Agent never changes the gate on its own".into())
         );
     }
 

@@ -1384,6 +1384,12 @@ export interface MemoryRow {
   category: string;
   /** Other names search finds it by ("wow"). */
   aliases: string[];
+  /** Why this contextual card was saved (outside SOUL.md, MEMORY.md, USER.md). */
+  whySaved?: string;
+  /** What was learned about the user, workflow, or environment. */
+  learned?: string;
+  /** What to keep watching, validating, or improving going forward. */
+  continueLearning?: string;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1407,6 +1413,17 @@ export interface MemoryNotes {
   rows: MemoryRow[];
   /** Set while the cleanup's Undo lasts. */
   cleanup: MemoryCleanup | null;
+  /** Legacy raw chat/command/chitchat cards still in Personal memory. */
+  noiseCount?: number;
+  /** Set while the raw chat noise cleanup's Undo lasts. */
+  noiseCleanup?: MemoryCleanup | null;
+}
+
+export interface NoiseCleanupResult {
+  cleaned: number;
+  locked: number;
+  message: string;
+  notes: MemoryNotes;
 }
 
 export interface MemoryHit {
@@ -1559,6 +1576,17 @@ export function undoProfileCleanup(): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("undo_profile_cleanup");
 }
 
+/** Archive legacy raw chat quote cards from Personal contextual memory
+ * without touching SOUL.md, MEMORY.md, or USER.md. Desktop only. */
+export function cleanupRawChatNoise(): Promise<NoiseCleanupResult> {
+  return invoke<NoiseCleanupResult>("cleanup_raw_chat_noise");
+}
+
+/** Undo the most recent raw chat noise cleanup. Desktop only. */
+export function undoRawChatNoise(): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_raw_chat_noise");
+}
+
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("set_memory_writes", { on });
 }
@@ -1690,6 +1718,7 @@ export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
 export interface ReflectResult {
   status: string;
   diff: string;
+  boundaryNote?: string;
   files: MemoryFiles;
 }
 
@@ -3077,7 +3106,7 @@ export function uiReady(mark?: string, uiMs?: number): Promise<void> {
   return invoke<void>("ui_ready", mark ? { mark, uiMs } : undefined);
 }
 
-/** Home's PC Loadout tile on its own, for Chat's side column. Not on the web. */
+/** Home's PC Rig tile on its own, for Chat's side column. Not on the web. */
 export function getPcSnapshot(): Promise<TileView> {
   return invoke<TileView>("get_pc_snapshot");
 }
@@ -5139,8 +5168,6 @@ export interface Behavior {
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
   quietEnd: string;
-  /** Tokens a day, one of `budgets`; 0 is off. */
-  dailyTokenBudget: number;
   /** Which way the composer's near-tied suggestions lean. */
   lane: Lane;
 }
@@ -5151,7 +5178,6 @@ export type Lane = "coding" | "life";
 export interface BehaviorPage {
   closeToTray: boolean;
   behavior: Behavior;
-  budgets: { value: number; label: string }[];
 }
 
 export function getBehavior(): Promise<BehaviorPage> {
@@ -5846,7 +5872,7 @@ export function homeOpenClip(index: number): Promise<void> {
   return invoke<void>("home_open_clip", { index });
 }
 
-/** PC Loadout → Details: this PC's hardware read as rows, or null until the
+/** PC Rig → Details: this PC's hardware read as rows, or null until the
  * launch read lands. Desktop only. */
 export function homePcDetails(): Promise<TileRow[] | null> {
   return invoke<TileRow[] | null>("home_pc_details");
@@ -6493,8 +6519,6 @@ export interface CodePanelSettings {
   localOnlyNonstop: boolean;
   /** Code tab only. Separate from Settings → Privacy offline-only. */
   codeLocalOnly: boolean;
-  maxRepeatedFailures: number;
-  stallTimeoutMins: number;
   backupRetentionWarn: number;
 }
 
@@ -6880,11 +6904,11 @@ export interface ModSource {
   label: string;
 }
 
-/** A game Loadout may mod. */
+/** A game Nyx Agent may mod. */
 export interface ModGame {
   id: string;
   name: string;
-  /** What Loadout mods there ("Singleplayer only" and the like). */
+  /** What Nyx Agent mods there ("Singleplayer only" and the like). */
   modeNote: string;
   /** Preferred first. */
   sources: ModSource[];
@@ -6897,7 +6921,7 @@ export interface ModGame {
   suggestionsHidden: boolean;
 }
 
-/** A game Loadout won't mod, and why. */
+/** A game Nyx Agent won't mod, and why. */
 export interface CantModGame {
   key: string;
   name: string;

@@ -26,14 +26,14 @@ fn an_asked_for_start_says_which_app_has_the_profile() {
     assert_eq!(
         lock_start(Some(&held_by(AppKind::Cabin)), false),
         LockStart::Tell(
-            "The other Loadout app is already open with this profile. Quit it from its tray, then try again."
+            "The other Nyx Agent app is already open with this profile. Quit it from its tray, then try again."
                 .into()
         )
     );
     assert_eq!(
         lock_start(Some(&Held { other: None }), false),
         LockStart::Tell(
-            "Another copy of Loadout is already open with this profile. Quit it from its tray, then try again."
+            "Another copy of Nyx Agent is already open with this profile. Quit it from its tray, then try again."
                 .into()
         )
     );

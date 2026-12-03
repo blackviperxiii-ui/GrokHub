@@ -1827,15 +1827,15 @@ mod tests {
         );
         assert_eq!(
             check_cua_version("cua-driver 0.33.4"),
-            Err("Cua Driver 0.33.4 is installed, but Loadout only runs the pinned 0.34.0 (cua-driver-rs-v0.34.0). Install that release.".into())
+            Err("Cua Driver 0.33.4 is installed, but Nyx Agent only runs the pinned 0.34.0 (cua-driver-rs-v0.34.0). Install that release.".into())
         );
         assert_eq!(
             check_cua_version("cua-driver 0.34.0 +perception (AGPL-3.0-only)"),
-            Err("This Cua Driver build includes the AGPL perception extension. Loadout only runs the MIT Driver.".into())
+            Err("This Cua Driver build includes the AGPL perception extension. Nyx Agent only runs the MIT Driver.".into())
         );
         assert_eq!(
             check_cua_version("hello"),
-            Err("Loadout could not read the Cua Driver version, so it did not start it.".into())
+            Err("Nyx Agent could not read the Cua Driver version, so it did not start it.".into())
         );
         assert_eq!(
             cua_platform("linux", "x86_64").map(|a| (a.asset, a.sha256)),
@@ -1853,11 +1853,11 @@ mod tests {
             && a.asset.starts_with("cua-driver-rs-0.34.0-")));
         assert_eq!(
             cua_platform("windows", "x86_64"),
-            Err("Cua Driver stays off on Windows in this Loadout build: the pinned Driver can't match a Windows app to its manifest, so it would refuse every step. Loadout's own desktop tools still work.".into())
+            Err("Cua Driver stays off on Windows in this Nyx Agent build: the pinned Driver can't match a Windows app to its manifest, so it would refuse every step. Nyx Agent's own desktop tools still work.".into())
         );
         assert_eq!(
             cua_platform("freebsd", "x86_64"),
-            Err("Cua Driver runs on Linux and macOS in this Loadout build, not on this computer (freebsd x86_64)".into())
+            Err("Cua Driver runs on Linux and macOS in this Nyx Agent build, not on this computer (freebsd x86_64)".into())
         );
         assert_eq!(
             find_cua_driver(

@@ -7,7 +7,7 @@ export const PC_SHEET_READING = "Reading this PC…";
 /** How often the sheet looks again while the launch hardware read is still running. */
 const REREAD_MS = 5_000;
 
-/** Home's PC Loadout → Details: everything this PC's hardware read found,
+/** Home's PC Rig → Details: everything this PC's hardware read found,
  * one label and value per line. GPU names and drivers come from the OS, so
  * they show as plain text. */
 export function PcSheet({ onClose }: { onClose: () => void }) {

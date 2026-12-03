@@ -158,6 +158,90 @@ function inCard(name: string) {
   return within(screen.getByRole("listitem", { name }));
 }
 
+/** The page's own note line. A drag adds a screen-reader live region that also has role status. */
+function statusNote() {
+  const note = screen.getAllByRole("status").find((el) => el.tagName === "P");
+  if (!note) throw new Error("no status note on the page");
+  return note;
+}
+
+function findStatusNote() {
+  return waitFor(statusNote);
+}
+
+/** Lane names, top to bottom, and the titles of the cards in one lane. */
+function laneTitles(name: string): string[] {
+  return within(column(name))
+    .queryAllByRole("listitem")
+    .map((li) => li.getAttribute("aria-label") ?? "");
+}
+
+/** jsdom has no layout, so lay the board out by hand: lanes side by side,
+ * cards stacked inside them. */
+function layoutBoard() {
+  return vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      let box = { left: 0, top: 0, width: 0, height: 0 };
+      const lane = this.closest("section.board-column");
+      if (lane) {
+        const across = Array.from(lane.parentElement?.children ?? []).indexOf(lane);
+        if (this === lane) box = { left: across * 300, top: 0, width: 280, height: 900 };
+        else if (this.matches("li.board-card")) {
+          const down = Array.from(this.parentElement?.children ?? []).indexOf(this);
+          box = { left: across * 300 + 10, top: 60 + down * 120, width: 260, height: 100 };
+        }
+      }
+      return {
+        ...box,
+        x: box.left,
+        y: box.top,
+        right: box.left + box.width,
+        bottom: box.top + box.height,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+}
+
+function centerOf(el: Element) {
+  const box = el.getBoundingClientRect();
+  return { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+}
+
+/** Drag a card with the mouse and let go at `to`, found once the drag is live. */
+async function mouseDrag(source: HTMLElement, to: () => { clientX: number; clientY: number }) {
+  const from = centerOf(source);
+  fireEvent.mouseDown(source, { button: 0, ...from });
+  fireEvent.mouseMove(document, { clientX: from.clientX + 10, clientY: from.clientY + 10 });
+  await screen.findByRole("region", { name: "Follow up" });
+  fireEvent.mouseMove(document, to());
+  fireEvent.mouseUp(document, to());
+  await settleClick();
+}
+
+/** After a mouse drag the sensor swallows clicks for 50 ms; wait that out so
+ * the next test's first click lands. */
+function settleClick() {
+  return act(() => new Promise<void>((done) => setTimeout(done, 60)));
+}
+
+/** What the backend does with a place or move, enough to see where a card lands. */
+function applyAct(page: BoardPage, id: string, what: BoardAct): BoardPage {
+  if (what.kind !== "place" && what.kind !== "move") return page;
+  const moved = page.columns.flatMap((c) => c.cards).find((c) => c.id === id);
+  if (!moved) return page;
+  return {
+    ...page,
+    columns: page.columns.map((col) => {
+      const rest = col.cards.filter((c) => c.id !== id);
+      if (col.lane !== what.to) return { ...col, cards: rest };
+      const at = what.kind === "place" && what.before ? rest.findIndex((c) => c.id === what.before) : -1;
+      rest.splice(at < 0 ? rest.length : at, 0, moved);
+      return { ...col, cards: rest };
+    }),
+  };
+}
+
 describe("Workboard", () => {
   beforeEach(() => {
     for (const fn of Object.values(api))
@@ -166,6 +250,7 @@ describe("Workboard", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("defaults to Cards and can open the Sessions tab without losing Cards", async () => {
@@ -205,48 +290,237 @@ describe("Workboard", () => {
       within(column("Todo")).getByText("Write release notes"),
     ).toBeVisible();
     expect(screen.getByLabelText("Card title")).toHaveValue("");
-    expect(screen.getByRole("status")).toHaveTextContent("Added to Todo.");
+    expect(statusNote()).toHaveTextContent("Added to Todo.");
   });
 
-  it("drags a card to Doing and calls move", async () => {
-    api.getWorkboard.mockResolvedValue(TODO);
-    api.workboardAct.mockResolvedValue(MOVED);
-    render(<Workboard onWork={() => {}} />);
-    const item = await screen.findByRole("listitem", {
-      name: "Write release notes",
+  it("drags a card from Todo onto a Doing card by pointer and lands above it", async () => {
+    const review = card({ id: "w-4", title: "Review the patch" });
+    const start = board({
+      todo: [card()],
+      doing: [card({ id: "w-2", title: "Fix the build" }), review],
     });
-    expect(item).toHaveAttribute("draggable", "true");
+    api.getWorkboard.mockResolvedValue(start);
+    api.workboardAct.mockImplementation(async (id, what) => applyAct(start, id, what));
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    const item = await screen.findByRole("listitem", { name: "Write release notes" });
     // Follow up is empty, so it shows only while a card is dragged.
     expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
 
-    const setData = vi.fn();
-    fireEvent.dragStart(item, { dataTransfer: { setData, effectAllowed: "" } });
-    expect(setData).toHaveBeenCalledWith("application/x-workboard-card", "w-1");
-    expect(column("Follow up")).toBeVisible();
-    fireEvent.dragOver(column("Doing"));
-    fireEvent.drop(column("Doing"));
+    await mouseDrag(item, () =>
+      centerOf(screen.getByRole("listitem", { name: "Review the patch" })),
+    );
 
+    expect(api.workboardAct).toHaveBeenCalledTimes(1);
     expect(api.workboardAct).toHaveBeenCalledWith("w-1", {
-      kind: "move",
+      kind: "place",
       to: "doing",
+      before: "w-4",
     });
-    expect(
-      await within(column("Doing")).findByText("Write release notes"),
-    ).toBeVisible();
-    expect(
-      within(column("Todo")).queryByText("Write release notes"),
-    ).toBeNull();
+    await waitFor(() =>
+      expect(laneTitles("Doing")).toEqual(["Fix the build", "Write release notes", "Review the patch"]),
+    );
+    expect(laneTitles("Todo")).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
   });
 
-  it("a drop on the card's own column does nothing", async () => {
+  it("drops a card on an empty stretch of another lane at its end", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
+    api.workboardAct.mockImplementation(async (id, what) => applyAct(TODO, id, what));
+    layoutBoard();
     render(<Workboard onWork={() => {}} />);
-    const item = await screen.findByRole("listitem", {
-      name: "Write release notes",
+    const item = await screen.findByRole("listitem", { name: "Write release notes" });
+
+    await mouseDrag(item, () => {
+      const lane = centerOf(column("Doing"));
+      return { clientX: lane.clientX, clientY: 800 };
     });
-    fireEvent.dragStart(item);
-    fireEvent.drop(column("Todo"));
+
+    expect(api.workboardAct).toHaveBeenCalledTimes(1);
+    expect(api.workboardAct).toHaveBeenCalledWith("w-1", { kind: "move", to: "doing" });
+    await waitFor(() => expect(laneTitles("Doing")).toEqual(["Fix the build", "Write release notes"]));
+  });
+
+  it("shows the placeholder, the drop line and the lane highlight in the deck's own marks while dragging", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    const item = await screen.findByRole("listitem", { name: "Write release notes" });
+    const target = screen.getByRole("listitem", { name: "Fix the build" });
+    expect(item).not.toHaveAttribute("data-dragging");
+
+    const from = centerOf(item);
+    fireEvent.mouseDown(item, { button: 0, ...from });
+    fireEvent.mouseMove(document, { clientX: from.clientX + 10, clientY: from.clientY + 10 });
+    await screen.findByRole("region", { name: "Follow up" });
+    fireEvent.mouseMove(document, centerOf(target));
+
+    await waitFor(() => expect(target).toHaveAttribute("data-drop-above", "yes"));
+    expect(item).toHaveAttribute("data-dragging", "yes");
+    expect(column("Doing")).toHaveAttribute("data-over", "yes");
+    expect(column("Doing")).toHaveAttribute("data-drop", "yes");
+    expect(column("Todo")).not.toHaveAttribute("data-drop");
+    expect(document.querySelector(".board-card-preview")).toHaveTextContent(
+      "Write release notes",
+    );
+
+    fireEvent.mouseUp(document, centerOf(target));
+    await settleClick();
+    await waitFor(() => expect(item).not.toHaveAttribute("data-dragging"));
+    expect(target).not.toHaveAttribute("data-drop-above");
+  });
+
+  it("a drop on the card's own lane does nothing", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    const item = await screen.findByRole("listitem", { name: "Write release notes" });
+    await mouseDrag(item, () => {
+      const lane = centerOf(column("Todo"));
+      return { clientX: lane.clientX, clientY: 800 };
+    });
     expect(api.workboardAct).not.toHaveBeenCalled();
+    expect(laneTitles("Todo")).toEqual(["Write release notes"]);
+  });
+
+  it("does not start a drag from a press in a text field", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    await screen.findByRole("listitem", { name: "Write release notes" });
+    await userEvent.click(inCard("Write release notes").getByRole("button", { name: "Edit" }));
+    const item = screen.getByRole("listitem", { name: "Write release notes" });
+    const field = within(item).getByRole("textbox", { name: "Title" });
+    const from = centerOf(item);
+    fireEvent.mouseDown(field, { button: 0, ...from });
+    fireEvent.mouseMove(document, { clientX: from.clientX + 20, clientY: from.clientY + 20 });
+    expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
+    expect(item).not.toHaveAttribute("data-dragging");
+  });
+
+  it("moves a card to Doing from the keyboard: Space, arrow keys, Space", async () => {
+    const review = card({ id: "w-4", title: "Review the patch" });
+    const start = board({
+      todo: [card()],
+      doing: [card({ id: "w-2", title: "Fix the build" }), review],
+    });
+    api.getWorkboard.mockResolvedValue(start);
+    api.workboardAct.mockImplementation(async (id, what) => applyAct(start, id, what));
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    expect(await screen.findByText(/focus its Drag card button and press Space/)).toBeVisible();
+    const grip = inCard("Write release notes").getByRole("button", { name: "Drag card" });
+    expect(grip).toHaveAttribute("aria-roledescription", "draggable");
+    grip.focus();
+
+    await userEvent.keyboard(" ");
+    expect(await screen.findByRole("region", { name: "Follow up" })).toBeVisible();
+    expect(screen.getByRole("listitem", { name: "Write release notes" })).toHaveAttribute(
+      "data-dragging",
+      "yes",
+    );
+    // Spots in order: Todo's end, then each Doing card, then Doing's end.
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+    const above = screen.getByRole("listitem", { name: "Fix the build" });
+    await waitFor(() => expect(above).toHaveAttribute("data-drop-above", "yes"));
+    expect(column("Doing")).toHaveAttribute("data-over", "yes");
+    await userEvent.keyboard("{ArrowDown}");
+    await waitFor(() =>
+      expect(screen.getByRole("listitem", { name: "Review the patch" })).toHaveAttribute(
+        "data-drop-above",
+        "yes",
+      ),
+    );
+    await userEvent.keyboard(" ");
+
+    expect(api.workboardAct).toHaveBeenCalledTimes(1);
+    expect(api.workboardAct).toHaveBeenCalledWith("w-1", {
+      kind: "place",
+      to: "doing",
+      before: "w-4",
+    });
+    await waitFor(() =>
+      expect(laneTitles("Doing")).toEqual(["Fix the build", "Write release notes", "Review the patch"]),
+    );
+    expect(laneTitles("Todo")).toEqual([]);
+  });
+
+  it("Escape cancels a keyboard move and the card stays", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+    const grip = (await screen.findAllByRole("button", { name: "Drag card" }))[0];
+    grip.focus();
+    await userEvent.keyboard(" {ArrowDown}{ArrowDown}{Escape}");
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull());
+    expect(api.workboardAct).not.toHaveBeenCalled();
+    expect(laneTitles("Todo")).toEqual(["Write release notes"]);
+  });
+
+  it("the drag preview lifts under normal motion and stays flat under either reduce-motion setting", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    api.workboardAct.mockImplementation(async (id, what) => applyAct(TODO, id, what));
+    layoutBoard();
+    const preview = async () => {
+      const grip = (await screen.findAllByRole("button", { name: "Drag card" }))[0];
+      grip.focus();
+      await userEvent.keyboard(" ");
+      const el = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>(".board-card-preview");
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      return { el, grip };
+    };
+
+    document.documentElement.dataset.reduceMotion = "false";
+    const normal = render(<Workboard onWork={() => {}} />);
+    const lifted = await preview();
+    expect(lifted.el.dataset.motion).toBe("lift");
+    expect(lifted.el.style.transform).toBe("scale(1.02)");
+    await userEvent.keyboard("{Escape}");
+    normal.unmount();
+
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      render(<Workboard onWork={() => {}} />);
+      const flat = await preview();
+      expect(flat.el.dataset.motion).toBe("still");
+      expect(flat.el.style.transform).toBe("");
+      await userEvent.keyboard("{ArrowDown}{ArrowDown} ");
+      expect(api.workboardAct).toHaveBeenCalledWith("w-1", { kind: "place", to: "doing", before: "w-2" });
+      await waitFor(() => expect(laneTitles("Doing")).toEqual(["Write release notes", "Fix the build"]));
+      expect(document.querySelector(".board-card-preview")).toBeNull();
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
+  });
+
+  it("honors the OS reduce-motion setting too", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    layoutBoard();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    try {
+      render(<Workboard onWork={() => {}} />);
+      const grip = (await screen.findAllByRole("button", { name: "Drag card" }))[0];
+      grip.focus();
+      await userEvent.keyboard(" ");
+      const el = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>(".board-card-preview");
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      expect(el.dataset.motion).toBe("still");
+      expect(el.style.transform).toBe("");
+      await userEvent.keyboard("{Escape}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("moves a card from the keyboard with the Move menu", async () => {
@@ -362,7 +636,7 @@ describe("Workboard", () => {
     expect(
       screen.queryByRole("listitem", { name: "Write release notes" }),
     ).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(statusNote()).toHaveTextContent(
       "Deleted Write release notes.",
     );
   });
@@ -511,7 +785,7 @@ describe("Workboard", () => {
     expect(
       within(column("Todo")).getByText("Write release notes"),
     ).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(statusNote()).toHaveTextContent(
       "Deleted 2 archived cards.",
     );
   });
@@ -543,7 +817,7 @@ describe("Workboard", () => {
     await userEvent.click(
       inCard("Write release notes").getByRole("button", { name: "Archive" }),
     );
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await findStatusNote()).toHaveTextContent(
       "That card is gone. The page now shows what is left.",
     );
     expect(
@@ -556,7 +830,7 @@ describe("Workboard", () => {
       "workboard.json: expected value at line 1 column 3",
     );
     render(<Workboard onWork={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await findStatusNote()).toHaveTextContent(
       "workboard.json: expected value",
     );
     expect(screen.queryByText(BOARD_EMPTY)).toBeNull();
@@ -922,24 +1196,24 @@ describe("Workboard", () => {
     expect(api.workboardAct).toHaveBeenCalledWith("w-1", { kind: "unblock" });
   });
 
-  it("a drop on a card puts the dragged card above it", async () => {
+  it("a drop on a card in the same lane puts the dragged card above it", async () => {
     const other = card({ id: "w-3", title: "Ship it" });
-    api.getWorkboard.mockResolvedValue(board({ todo: [card(), other] }));
-    api.workboardAct.mockResolvedValue(board({ todo: [other, card()] }));
+    const start = board({ todo: [card(), other] });
+    api.getWorkboard.mockResolvedValue(start);
+    api.workboardAct.mockImplementation(async (id, what) => applyAct(start, id, what));
+    layoutBoard();
     render(<Workboard onWork={() => {}} />);
     const ship = await screen.findByRole("listitem", { name: "Ship it" });
-    fireEvent.dragStart(ship);
-    const target = screen.getByRole("listitem", {
-      name: "Write release notes",
-    });
-    fireEvent.dragOver(target);
-    fireEvent.drop(target);
+    await mouseDrag(ship, () =>
+      centerOf(screen.getByRole("listitem", { name: "Write release notes" })),
+    );
     expect(api.workboardAct).toHaveBeenCalledTimes(1);
     expect(api.workboardAct).toHaveBeenCalledWith("w-3", {
       kind: "place",
       to: "todo",
       before: "w-1",
     });
+    await waitFor(() => expect(laneTitles("Todo")).toEqual(["Ship it", "Write release notes"]));
   });
 
   it("starts a playbook on the card and makes it recurring", async () => {

@@ -1,4 +1,4 @@
-# Loadout
+# Nyx Agent
 
 [![CI](https://github.com/blackviperxiii-ui/GrokHub/actions/workflows/ci.yml/badge.svg)](https://github.com/blackviperxiii-ui/GrokHub/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/blackviperxiii-ui/GrokHub)](https://github.com/blackviperxiii-ui/GrokHub/releases/latest)
@@ -6,7 +6,7 @@
 
 Local-first Grok desktop assistant for Windows and Linux with permission-gated tools and on-device memory.
 
-Loadout (formerly GrokHub) is built with Tauri. It runs on your computer from the system tray so Grok can help with coding, research, files, terminal commands, and desktop apps without giving up local control or privacy. Chats, memory, and credentials stay on your machine, and high-impact actions always wait at an approval gate for your confirmation.
+Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your computer from the system tray so Grok can help with coding, research, files, terminal commands, and desktop apps without giving up local control or privacy. Chats, memory, and credentials stay on your machine, and high-impact actions always wait at an approval gate for your confirmation.
 
 ## Table of Contents
 
@@ -27,7 +27,7 @@ Loadout (formerly GrokHub) is built with Tauri. It runs on your computer from th
 
 ## Features
 
-- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Loadout's Rust engine ([`crates/grokhub-agent`](crates/grokhub-agent) and [`crates/grokhub-code`](crates/grokhub-code)).
+- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/grokhub-agent`](crates/grokhub-agent) and [`crates/grokhub-code`](crates/grokhub-code)).
 - **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`), OS-level command sandboxing, and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
@@ -100,7 +100,7 @@ ui/node_modules/.bin/tauri build -- --locked
 
 ### First Launch
 
-Launch `grokhub-shell` (or open **Loadout** from your system launcher) and connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Loadout running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
+Launch `grokhub-shell` (or open **Nyx Agent** from your system launcher) and connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Nyx Agent running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
 
 ### CLI and Launch Modes
 
@@ -138,7 +138,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 ## Configuration
 
 - **Config directory:** `~/.config/GrokHub` on Linux (override with `GROKHUB_CONFIG`), holding `shell.json`, `app.json`, `automations.json`, `loops.json`, `objectives.json`, `memory/MEMORY.md`, and `amr/`.
-- **Credentials:** stored in the OS keychain (`GrokHub` service) and `secrets.json` (`0600` permissions on Unix, user-only DACL on Windows). Loadout never reads, copies, or modifies `~/.grok/auth.json`.
+- **Credentials:** stored in the OS keychain (`GrokHub` service) and `secrets.json` (`0600` permissions on Unix, user-only DACL on Windows). Nyx Agent never reads, copies, or modifies `~/.grok/auth.json`.
 - **Feature switches:** optional `<name>.toml` files in the config directory (such as `shell_sandbox.toml`, `compaction.toml`, and `history_trim.toml`); malformed keys fall back to defaults and surface in `--doctor`.
 
 ## Architecture

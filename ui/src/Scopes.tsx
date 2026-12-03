@@ -31,7 +31,7 @@ function pointer(e: MouseEvent) {
   return e.detail > 0;
 }
 
-/** Settings → Permissions, "What Loadout can read": one row per learning
+/** Settings → Permissions, "What Nyx Agent can read": one row per learning
  * scope, every one off until allowed here. The same ledger as the cabin. */
 export function Scopes() {
   const [view, setView] = useState<ScopesView | null>(null);

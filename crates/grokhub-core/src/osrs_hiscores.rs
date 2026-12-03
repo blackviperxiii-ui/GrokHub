@@ -1,7 +1,7 @@
 //! Old School RuneScape through Jagex's official hiscores
 //! (`secure.runescape.com/m=hiscore_oldschool*/index_lite.json`), read by
 //! the player's display name. No key, no sign-in, no client: Jagex allows
-//! only approved third-party clients and plugins, so Loadout ships none and
+//! only approved third-party clients and plugins, so Nyx Agent ships none and
 //! reads only these public pages.
 //!
 //! This module is pure: parsing, the gains between two reads and the

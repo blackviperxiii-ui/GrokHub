@@ -51,7 +51,7 @@ fn steam(app_id: u32, name: &str, days_ago: u64, hours: u64) -> SteamGame {
     }
 }
 
-/// A Library with two moddable games, one never played, and one Loadout
+/// A Library with two moddable games, one never played, and one Nyx Agent
 /// hasn't checked.
 fn library() -> Rail {
     rail::mod_rail(
@@ -97,7 +97,7 @@ fn the_rail_puts_the_last_played_first_and_the_rest_under_cant_mod() {
     );
     assert_eq!(
         view.status,
-        "Loadout looks up mods for your games on its own."
+        "Nyx Agent looks up mods for your games on its own."
     );
 }
 

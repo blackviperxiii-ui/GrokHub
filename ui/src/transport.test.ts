@@ -103,7 +103,7 @@ describe("transport (web app)", () => {
     stop();
   });
 
-  it("says when the code is wrong, the address isn't Loadout, or it can't be reached", async () => {
+  it("says when the code is wrong, the address isn't Nyx Agent, or it can't be reached", async () => {
     desktop({});
     await expect(pair("wrong-code", BASE)).rejects.toThrow(CODE_REFUSED);
     expect(paired()).toBe(false);
@@ -118,7 +118,7 @@ describe("transport (web app)", () => {
       }),
     );
     await expect(pair(CODE, BASE)).rejects.toThrow(UNREACHABLE);
-    await expect(pair("  ", BASE)).rejects.toThrow("Enter the pairing code Loadout shows.");
+    await expect(pair("  ", BASE)).rejects.toThrow("Enter the pairing code Nyx Agent shows.");
   });
 
   it("passes on why the desktop turned the stream away", async () => {

@@ -17,7 +17,7 @@ const PAGE: UpdatesPage = {
   headline: "3 waiting",
   driver: "GPU driver 560.35",
   groups: [
-    { kind: "loadout", title: "Loadout", line: "3.6.0 is ready (you have 3.5.0)", items: [], offer: { offer: "updateThisApp", label: "Update", held: null } },
+    { kind: "loadout", title: "Nyx Agent", line: "3.6.0 is ready (you have 3.5.0)", items: [], offer: { offer: "updateThisApp", label: "Update", held: null } },
     {
       kind: "steam",
       title: "Steam games",
@@ -64,7 +64,7 @@ describe("Updates & Drivers", () => {
 
   it("updates the app itself through its own signed updater", async () => {
     render(<UpdatesDrivers />);
-    const own = await screen.findByRole("generic", { name: "Loadout" });
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
     await userEvent.click(within(own).getByRole("button", { name: "Update" }));
     expect(api.installShellUpdate).toHaveBeenCalledTimes(1);
     expect(api.runUpdateOffer).not.toHaveBeenCalled();

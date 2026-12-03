@@ -175,11 +175,11 @@ mod tests {
         ]);
         assert_eq!(
             fact("firefox.desktop", "Firefox", &launches).line,
-            "Installed app: Firefox · opened 3 times from Loadout"
+            "Installed app: Firefox · opened 3 times from Nyx Agent"
         );
         assert_eq!(
             fact("gimp.desktop", "GIMP", &launches).line,
-            "Installed app: GIMP · opened once from Loadout"
+            "Installed app: GIMP · opened once from Nyx Agent"
         );
         assert_eq!(
             fact("vlc.desktop", "VLC", &launches).line,

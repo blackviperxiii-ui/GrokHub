@@ -96,7 +96,7 @@ static RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     crate::brand::filled("You suggest ideas for one person's Pulse in {product}, a desktop assistant on their own computer. \
 {product} can run commands and edit files, search the web, schedule automations, keep notes and drafts, and make images.
 
-Write at most 4 ideas, personal first: each one must come from their games, PC, goals, topics, recent chats or feed posts below. \
+Write at most 4 ideas, personal first: each one must come from their games, PC, goals, topics, learned context, continue-learning goals, recent chats or feed posts below. \
 Most of them play games on this PC: ideas about their own games, their PC's health, their mods and builds, and deals on what they want come first. \
 Read-only for games: never suggest touching a running game, its memory or its anti-cheat. \
 No generic tips. If nothing fits, return [].
@@ -122,6 +122,10 @@ pub struct IdeaInput<'a> {
     pub pc: &'a [String],
     /// The interest topics section (`InterestProfile::prompt_section`).
     pub topics: &'a str,
+    /// Synthesized `learned` / `why_saved` lines from contextual AMR cards.
+    pub memory_context: &'a [String],
+    /// Active `continue_learning` goals so Pulse helps push learning threads forward.
+    pub continue_learning: &'a [String],
     pub chats: &'a [String],
     pub posts: &'a [String],
     pub more_like: &'a [String],
@@ -129,11 +133,17 @@ pub struct IdeaInput<'a> {
     pub existing: &'a [String],
 }
 
-fn push_list(out: &mut String, head: &str, items: &[String], max: usize) {
+fn push_list_filtered(
+    out: &mut String,
+    head: &str,
+    items: &[String],
+    max: usize,
+    filter: impl Fn(&str) -> bool,
+) {
     let picked: Vec<&str> = items
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && is_plain_text(s))
+        .filter(|s| !s.is_empty() && is_plain_text(s) && filter(s))
         .take(max)
         .collect();
     if picked.is_empty() {
@@ -144,6 +154,10 @@ fn push_list(out: &mut String, head: &str, items: &[String], max: usize) {
         let line: String = item.chars().take(200).collect();
         out.push_str(&format!("- {line}\n"));
     }
+}
+
+fn push_list(out: &mut String, head: &str, items: &[String], max: usize) {
+    push_list_filtered(out, head, items, max, |_| true);
 }
 
 /// The system rules and the person's context, or None when there is
@@ -157,7 +171,27 @@ pub fn idea_messages(input: &IdeaInput) -> Option<Vec<(String, String)>> {
     if !topics.is_empty() && is_plain_text(topics) {
         user.push_str(&format!("\n{topics}\n"));
     }
-    push_list(&mut user, "What they said in chat lately", input.chats, 10);
+    push_list_filtered(
+        &mut user,
+        "What I've learned from context",
+        input.memory_context,
+        8,
+        |s| crate::pulse::clean_pulse_text(s, false).is_some(),
+    );
+    push_list_filtered(
+        &mut user,
+        "Continue learning goals",
+        input.continue_learning,
+        6,
+        |s| crate::pulse::clean_pulse_text(s, true).is_some(),
+    );
+    push_list_filtered(
+        &mut user,
+        "What they said in chat lately",
+        input.chats,
+        10,
+        |s| crate::pulse::clean_pulse_text(s, false).is_some(),
+    );
     push_list(&mut user, "Recent feed posts", input.posts, 10);
     if user.trim().is_empty() {
         return None;
@@ -489,5 +523,46 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn noisy_raw_chats_are_dropped_while_contextual_memory_and_continue_learning_drive_ideas() {
+        // Pure raw chat noise produces no call at all.
+        assert_eq!(
+            idea_messages(&IdeaInput {
+                chats: &[
+                    "QA check: reply with just the word ok.".to_string(),
+                    "Run the shell command ls -la".to_string(),
+                    "lol".to_string(),
+                    "what editor do I prefer?".to_string(),
+                ],
+                ..Default::default()
+            }),
+            None
+        );
+
+        let msgs = idea_messages(&IdeaInput {
+            memory_context: &[
+                "[work] Prefers cargo check before full workspace builds".to_string(),
+                "QA check: reply with just ok".to_string(),
+            ],
+            continue_learning: &[
+                "Verify whether clippy catches warnings earlier".to_string(),
+                "Run the shell command dir".to_string(),
+            ],
+            chats: &[
+                "lol".to_string(),
+                "I'm migrating my workspace to Rust 1.99".to_string(),
+            ],
+            ..Default::default()
+        })
+        .expect("clean contextual signals produce prompt");
+        let user_msg = &msgs[1].1;
+        assert!(user_msg.contains("What I've learned from context:\n- [work] Prefers cargo check"));
+        assert!(user_msg.contains("Continue learning goals:\n- Verify whether clippy catches"));
+        assert!(user_msg.contains("I'm migrating my workspace to Rust 1.99"));
+        assert!(!user_msg.contains("QA check"));
+        assert!(!user_msg.contains("shell command"));
+        assert!(!user_msg.contains("\n- lol\n"));
     }
 }

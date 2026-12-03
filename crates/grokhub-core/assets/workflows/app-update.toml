@@ -1,4 +1,4 @@
-# Loadout workflow: update an app and prove it still opens.
+# Nyx Agent workflow: update an app and prove it still opens.
 #
 # A step is Done only when its check passes; the result is kept as proof.
 # The update itself is risky, so it asks you first every time. A gate can

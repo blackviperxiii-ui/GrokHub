@@ -304,7 +304,7 @@ mod tests {
     fn a_playbook_can_never_mark_a_hard_class_or_floor_action_safe() {
         assert_eq!(
             parse(&with_step("risky", "mkfs.ext4 /dev/sdb1")).unwrap_err(),
-            "step \"Do it\" runs a command Loadout never runs (hard floor: mkfs)"
+            "step \"Do it\" runs a command Nyx Agent never runs (hard floor: mkfs)"
         );
         assert_eq!(
             parse(&with_step("safe", "rm -rf ~/Downloads/old")).unwrap_err(),
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(
             problems,
             vec![
-                "bad.toml: step \"Do it\" runs a command Loadout never runs (hard floor: mkfs)"
+                "bad.toml: step \"Do it\" runs a command Nyx Agent never runs (hard floor: mkfs)"
                     .to_string(),
                 "other.toml: its id is `mine`; name the file mine.toml".to_string(),
             ]
@@ -755,17 +755,17 @@ mod tests {
             pick_id("tune Cyberpunk 2077 graphics for this PC").as_deref(),
             Some("game-tuning")
         );
-        // Cabin app name "Loadout" and bare Steam repairs must not steal specialists.
+        // Cabin app name "Nyx Agent" and bare Steam repairs must not steal specialists.
         assert_ne!(
-            pick_id("open Loadout settings").as_deref(),
+            pick_id("open Nyx Agent settings").as_deref(),
             Some("build-loadout")
         );
         assert_ne!(
-            pick_id("Loadout won't start").as_deref(),
+            pick_id("Nyx Agent won't start").as_deref(),
             Some("build-loadout")
         );
         let loadout_wont = crate::brain::rules(&crate::brain::BriefInput {
-            text: "Loadout won't start",
+            text: "Nyx Agent won't start",
             ..Default::default()
         })
         .unwrap();
@@ -980,7 +980,7 @@ mod tests {
         );
         assert_eq!(
             parse(&mkfs).unwrap_err(),
-            "step \"On Arch: install pending updates\" runs a command Loadout never runs (hard floor: mkfs)"
+            "step \"On Arch: install pending updates\" runs a command Nyx Agent never runs (hard floor: mkfs)"
         );
         let wrong = linux.replacen("probe = \"memory\"", "probe = \"volumes\"", 1);
         assert_eq!(

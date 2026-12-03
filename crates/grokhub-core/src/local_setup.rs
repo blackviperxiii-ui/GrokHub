@@ -1157,7 +1157,7 @@ bytes = 9
         );
         assert_eq!(
             suggestion_line_for(&hw("", 0, 32_768, 225_280), CpuSimd::NoAvx),
-            "This CPU has no AVX, so no on-device model can run here. Loadout uses the cloud; you can skip this."
+            "This CPU has no AVX, so no on-device model can run here. Nyx Agent uses the cloud; you can skip this."
         );
     }
 

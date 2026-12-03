@@ -9,7 +9,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 - Assigned: who owns the card. Coders: Nyx, Cursor, Antigravity.
 - Order: pickup order (number). Lowest Ready Order goes first. Blank = not queued.
 - Priority: High, Medium, Low, Eh... Whenever.
-- Project: Loadout work is Project = Loadout.
+- Project: Nyx Agent work is Project = Nyx Agent.
 - Result: short outcome or current state with links and any assumptions.
 - Picked up: date you started. Done at: date the work landed.
 - Archive now / Archive section: archive controls. Leave them alone.
@@ -35,7 +35,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 - Delete or archive cards, or change the board's schema or options.
 - Change Order or Priority on any card.
 
-## Repo rules (blackviperxiii-ui/GrokHub, app "Loadout")
+## Repo rules (blackviperxiii-ui/GrokHub, app "Nyx Agent")
 - PRs target beta only. Never main or genesis.
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
 - No force-pushes.

@@ -2,7 +2,7 @@
 //! it is, whether it matches the hash its source published, and, for a zip,
 //! every entry checked and unpacked into a staging folder.
 //!
-//! Loadout never runs anything from a mod. An archive with an installer
+//! Nyx Agent never runs anything from a mod. An archive with an installer
 //! (FOMOD, an exe, a script) is handed to the user's mod manager instead.
 
 use std::fs::File;
@@ -59,7 +59,7 @@ pub enum ArchiveError {
     /// An entry that would land outside the staging folder, or a link.
     Unsafe(String),
     TooBig(String),
-    /// Needs a mod manager: an installer, a script, or a format Loadout
+    /// Needs a mod manager: an installer, a script, or a format Nyx Agent
     /// doesn't unpack.
     NeedsManager(String),
     Bad(String),
@@ -68,7 +68,7 @@ pub enum ArchiveError {
 impl ArchiveError {
     pub fn line(&self) -> String {
         match self {
-            ArchiveError::Unsafe(why) => format!("Loadout won't unpack this archive: {why}."),
+            ArchiveError::Unsafe(why) => format!("Nyx Agent won't unpack this archive: {why}."),
             ArchiveError::TooBig(why) => format!("This archive is too big to unpack: {why}."),
             ArchiveError::NeedsManager(why) => {
                 format!("{why} Install it with your mod manager instead.")
@@ -78,7 +78,7 @@ impl ArchiveError {
     }
 }
 
-/// File types a mod manager or the user runs; Loadout never places them.
+/// File types a mod manager or the user runs; Nyx Agent never places them.
 const RUNS: &[&str] = &["exe", "msi", "bat", "cmd", "com", "ps1", "vbs", "scr", "sh"];
 
 fn runs(path: &Path) -> bool {
@@ -163,7 +163,7 @@ fn hex_of(path: &Path, mut h: impl FnMut(&[u8])) -> std::io::Result<()> {
 }
 
 /// Check a download against the hash its source published. `Ok(true)`
-/// when it matched, `Ok(false)` when the source gave no hash Loadout can
+/// when it matched, `Ok(false)` when the source gave no hash Nyx Agent can
 /// check (none, or MD5 only), `Err` when it doesn't match.
 pub fn verify(path: &Path, hash: Option<&FileHash>) -> Result<bool, String> {
     let read = |e: std::io::Error| format!("Couldn't read the download: {e}");
@@ -267,7 +267,7 @@ pub fn unpack_zip(
     Ok(files)
 }
 
-/// Stage a download Loadout places as it is (a Minecraft `.jar`).
+/// Stage a download Nyx Agent places as it is (a Minecraft `.jar`).
 pub fn stage_plain(file: &Path, name: &str, into: &Path) -> Result<Vec<PathBuf>, ArchiveError> {
     let rel = safe_rel(name)
         .filter(|r| r.components().count() == 1)
@@ -291,13 +291,13 @@ pub fn stage(file: &Path, name: &str, into: &Path) -> Result<Vec<PathBuf>, Archi
         _ if jar => stage_plain(file, name, into),
         Kind::Zip => unpack_zip(file, into, &LIMITS),
         Kind::SevenZip => Err(ArchiveError::NeedsManager(
-            "Loadout doesn't unpack 7z archives yet.".into(),
+            "Nyx Agent doesn't unpack 7z archives yet.".into(),
         )),
         Kind::Rar => Err(ArchiveError::NeedsManager(
-            "Loadout doesn't unpack rar archives.".into(),
+            "Nyx Agent doesn't unpack rar archives.".into(),
         )),
         Kind::Plain => Err(ArchiveError::NeedsManager(
-            "This download isn't an archive Loadout knows how to place.".into(),
+            "This download isn't an archive Nyx Agent knows how to place.".into(),
         )),
     }
 }

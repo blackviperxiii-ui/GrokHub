@@ -96,7 +96,7 @@ function panel(conversationId: string, over: Partial<EpisodePanel> & { resume?: 
     episodeId: "ep-1",
     header: "Desktop session · 1 step · 0 min",
     steps: [{ n: 1, tool: "click", decision: "park", result: "", goalStep: "Reply to the thread" }],
-    parks: [{ id: "epk-ep-1-1", tool: "click", action: "Loadout wants to click Send in Mail", class: "send" }],
+    parks: [{ id: "epk-ep-1-1", tool: "click", action: "Nyx Agent wants to click Send in Mail", class: "send" }],
     frame: null,
     state: "running",
     ended: null,

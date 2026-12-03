@@ -980,7 +980,7 @@ fn clicks_that_change_nothing_replan_twice_then_the_third_ends_with_a_named_note
     let told: Vec<usize> = nows(&r.model)
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.contains(&format!("Loadout's check: {REPLAN_NOTE}")))
+        .filter(|(_, t)| t.contains(&format!("Nyx Agent's check: {REPLAN_NOTE}")))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(
@@ -1838,7 +1838,7 @@ fn a_reject_with_no_finding_replans_with_the_reason_and_later_verifies() {
     let next = r.model.worker_calls.lock().unwrap()[2].clone();
     assert!(
         first_text(&next, 2).contains(&format!(
-            "Loadout's check: {REPLAN_NOTE} The independent check said: notes.txt is not saved"
+            "Nyx Agent's check: {REPLAN_NOTE} The independent check said: notes.txt is not saved"
         )),
         "{}",
         first_text(&next, 2)
@@ -2028,7 +2028,7 @@ fn a_save_button_that_does_nothing_replans_on_the_third_click_and_steps_up_for_t
     let told: Vec<usize> = nows(&r.model)
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.contains(&format!("Loadout's check: {REPLAN_NOTE}")))
+        .filter(|(_, t)| t.contains(&format!("Nyx Agent's check: {REPLAN_NOTE}")))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(
@@ -2098,7 +2098,7 @@ fn an_identical_failing_click_replans_on_the_second_try() {
         )]
     );
     assert!(first_text(&r.model.worker_calls.lock().unwrap()[2], 2)
-        .contains(&format!("Loadout's check: {REPLAN_NOTE}")));
+        .contains(&format!("Nyx Agent's check: {REPLAN_NOTE}")));
 }
 
 #[test]
