@@ -7,23 +7,10 @@
 //! again every time the app starts, and a catalog that doesn't parse whole,
 //! or isn't newer than the built-in one, is ignored.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::local_setup::LocalModel;
 use crate::release_verify::{self as rv, Release, ReleaseAsset};
-
-/// Plain user-facing note attached when a dropped catalog row's files are moved
-/// to quarantine.
-pub const REVOKED_NOTE: &str = "Removed from the catalog; moved to quarantine.";
-
-/// One dropped catalog row whose files on disk were moved to quarantine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevokedRow {
-    pub id: String,
-    pub files: Vec<PathBuf>,
-    pub note: &'static str,
-}
 
 /// The catalog's name in a release and on disk.
 pub const FILE: &str = "local_catalog.toml";
@@ -75,6 +62,29 @@ fn catalog_version(text: &str) -> Option<u32> {
         seen.push((key, v));
     }
     v
+}
+
+/// The models of the saved catalog that applies, parsed once per text (the
+/// strings live for the run). This is the catalog the next start uses.
+pub fn saved_models(config_dir: &Path) -> Option<&'static [LocalModel]> {
+    use std::hash::{Hash, Hasher};
+    static PARSED: std::sync::Mutex<Vec<(u64, &'static [LocalModel])>> =
+        std::sync::Mutex::new(Vec::new());
+    let text = saved(config_dir)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = h.finish();
+    let mut parsed = PARSED.lock().ok()?;
+    if let Some(&(_, rows)) = parsed.iter().find(|(k, _)| *k == key) {
+        return Some(rows);
+    }
+    let rows: &'static [LocalModel] = Box::leak(
+        crate::local_setup::parse_catalog(&text)?
+            .1
+            .into_boxed_slice(),
+    );
+    parsed.push((key, rows));
+    Some(rows)
 }
 
 fn read(dir: &Path) -> Option<(String, String, String)> {
@@ -131,7 +141,9 @@ pub fn assets(rel: &Release) -> Option<[&ReleaseAsset; 3]> {
 
 /// Save a downloaded catalog when it verifies and is newer than what this
 /// app uses now (`current`). `Ok(Some(v))` once saved; it is used from the
-/// next start. Files are written whole beside their final names first.
+/// next start. Files are written whole beside their final names first. Rows
+/// the catalog changed or dropped are listed for
+/// [`crate::model_lifecycle::run`] to replace or clean up.
 pub fn adopt(
     config_dir: &Path,
     pubkey: &str,
@@ -141,53 +153,9 @@ pub fn adopt(
     sums: &str,
     sig: &str,
 ) -> Result<Option<u32>, String> {
-    let default_models = config_dir.join("models");
-    let models_dir = default_models.is_dir().then_some(default_models.as_path());
-    adopt_with_models(
-        config_dir, models_dir, pubkey, current, channel, text, sums, sig,
-    )
-    .map(|(v, _)| v)
-}
-
-/// Like [`adopt`], also moving files on disk for any row id dropped since the
-/// previously active catalog into `{models_dir}/quarantine/<id>/`.
-#[allow(clippy::too_many_arguments)]
-pub fn adopt_and_revoke(
-    config_dir: &Path,
-    models_dir: &Path,
-    pubkey: &str,
-    current: u32,
-    channel: &str,
-    text: &str,
-    sums: &str,
-    sig: &str,
-) -> Result<(Option<u32>, Vec<RevokedRow>), String> {
-    adopt_with_models(
-        config_dir,
-        Some(models_dir),
-        pubkey,
-        current,
-        channel,
-        text,
-        sums,
-        sig,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn adopt_with_models(
-    config_dir: &Path,
-    models_dir: Option<&Path>,
-    pubkey: &str,
-    current: u32,
-    channel: &str,
-    text: &str,
-    sums: &str,
-    sig: &str,
-) -> Result<(Option<u32>, Vec<RevokedRow>), String> {
     let v = check(pubkey, text, sums, sig)?;
     if v <= current {
-        return Ok((None, Vec::new()));
+        return Ok(None);
     }
     let old_models = previous_models(config_dir);
     let new_models = crate::local_setup::parse_catalog(text)
@@ -207,11 +175,11 @@ fn adopt_with_models(
         // A disk or file-lock failure, not a bad catalog: look again next time.
         let _ = std::fs::remove_file(dir.join(STAMP));
     })?;
-    let revoked = match models_dir {
-        Some(mdir) => revoke_dropped(&old_models, &new_models, mdir)?,
-        None => Vec::new(),
-    };
-    Ok((Some(v), revoked))
+    crate::model_lifecycle::record(
+        config_dir,
+        crate::model_lifecycle::retire(&old_models, &new_models),
+    );
+    Ok(Some(v))
 }
 
 fn previous_models(config_dir: &Path) -> Vec<LocalModel> {
@@ -220,103 +188,6 @@ fn previous_models(config_dir: &Path) -> Vec<LocalModel> {
         .and_then(|t| crate::local_setup::parse_catalog(&t))
         .map(|(_, m)| m)
         .unwrap_or_else(crate::local_setup::bundled_models)
-}
-
-fn safe_quarantine_id(id: &str) -> String {
-    let cleaned: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
-        "revoked-model".into()
-    } else {
-        cleaned
-    }
-}
-
-fn model_rel_files(m: &LocalModel) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = if m.shards.is_empty() {
-        vec![m.file]
-    } else {
-        m.shards.iter().map(|s| s.file).collect()
-    };
-    out.extend(m.parts.iter().map(|p| p.file));
-    out
-}
-
-fn move_to_quarantine(src: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("quarantine dir: {e}"))?;
-    }
-    if src == dest {
-        return Ok(());
-    }
-    if std::fs::rename(src, dest).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(src, dest).map_err(|e| format!("quarantine copy {}: {e}", dest.display()))?;
-    std::fs::remove_file(src).map_err(|e| format!("quarantine remove {}: {e}", src.display()))?;
-    Ok(())
-}
-
-/// Move any files on disk belonging to rows present in `old` and missing from
-/// `new` into `{models_dir}/quarantine/<id>/`. Files still referenced by a
-/// row in `new` are untouched; nothing is ever deleted without being moved.
-pub fn revoke_dropped(
-    old: &[LocalModel],
-    new: &[LocalModel],
-    models_dir: &Path,
-) -> Result<Vec<RevokedRow>, String> {
-    let new_ids: HashSet<&str> = new.iter().map(|m| m.id).collect();
-    let keep_files: HashSet<(PathBuf, String)> = new
-        .iter()
-        .flat_map(|m| {
-            let dir = crate::model_download::kind_dir(models_dir, m.kind);
-            model_rel_files(m)
-                .into_iter()
-                .map(move |f| (dir.clone(), f.to_string()))
-        })
-        .collect();
-    let mut revoked = Vec::new();
-    for m in old {
-        if new_ids.contains(m.id) {
-            continue;
-        }
-        let src_dir = crate::model_download::kind_dir(models_dir, m.kind);
-        let q_dir = models_dir.join("quarantine").join(safe_quarantine_id(m.id));
-        let mut moved = Vec::new();
-        for rel in model_rel_files(m) {
-            if !crate::local_setup::valid_rel_file(rel) {
-                continue;
-            }
-            if keep_files.contains(&(src_dir.clone(), rel.to_string())) {
-                continue;
-            }
-            for candidate in [rel.to_string(), format!("{rel}.part")] {
-                let src = src_dir.join(&candidate);
-                if !src.is_file() {
-                    continue;
-                }
-                let dest = q_dir.join(&candidate);
-                move_to_quarantine(&src, &dest)?;
-                moved.push(dest);
-            }
-        }
-        if !moved.is_empty() {
-            revoked.push(RevokedRow {
-                id: m.id.to_string(),
-                files: moved,
-                note: REVOKED_NOTE,
-            });
-        }
-    }
-    Ok(revoked)
 }
 
 /// Write every file beside its final name, then rename them all, so a full
@@ -351,35 +222,9 @@ pub fn refresh(
     channel: &str,
     get: Get,
 ) -> Result<Option<u32>, String> {
-    let default_models = config_dir.join("models");
-    let models_dir = default_models.is_dir().then_some(default_models.as_path());
-    refresh_with_models(pubkey, rel, config_dir, models_dir, channel, get).map(|(v, _)| v)
-}
-
-/// Like [`refresh`], also quarantining files on disk for any dropped row id
-/// under `{models_dir}/quarantine/<id>/`.
-pub fn refresh_and_revoke(
-    pubkey: &str,
-    rel: &Release,
-    config_dir: &Path,
-    models_dir: &Path,
-    channel: &str,
-    get: Get,
-) -> Result<(Option<u32>, Vec<RevokedRow>), String> {
-    refresh_with_models(pubkey, rel, config_dir, Some(models_dir), channel, get)
-}
-
-fn refresh_with_models(
-    pubkey: &str,
-    rel: &Release,
-    config_dir: &Path,
-    models_dir: Option<&Path>,
-    channel: &str,
-    get: Get,
-) -> Result<(Option<u32>, Vec<RevokedRow>), String> {
     // Releases made before the catalog shipped have none: nothing to do.
     let Some([cat, sums, sig]) = assets(rel) else {
-        return Ok((None, Vec::new()));
+        return Ok(None);
     };
     let mut text = |asset: &ReleaseAsset, cap: u64| -> Result<String, String> {
         String::from_utf8(get(&asset.url, cap)?).map_err(|_| format!("{} isn't text", asset.name))
@@ -387,9 +232,8 @@ fn refresh_with_models(
     let sums = text(sums, TEXT_CAP)?;
     let sig = text(sig, TEXT_CAP)?;
     let cat = text(cat, MAX_BYTES)?;
-    adopt_with_models(
+    adopt(
         config_dir,
-        models_dir,
         pubkey,
         current_version(config_dir),
         channel,
