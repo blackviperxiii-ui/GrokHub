@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentProfile, AgentTask, AgentTeam, PairedComputer, TeamPage } from "./teamApi";
@@ -22,11 +22,13 @@ import {
   GONE_COMPUTER,
   idFor,
   KEPT_FOLDER,
+  LEADS_TEAM,
   NO_COMPUTERS,
   SHARE_LEGEND,
   SHARE_PAUSED,
   Team,
   TASKS_EMPTY,
+  TEAM_RULE,
 } from "./Team";
 
 function agent(over: Partial<AgentProfile> = {}): AgentProfile {
@@ -34,7 +36,7 @@ function agent(over: Partial<AgentProfile> = {}): AgentProfile {
     id: "writer",
     name: "Writer",
     kind: "role",
-    access: "ask",
+    access: "auto",
     about: "Drafts posts.\nShort ones.",
     desktop: false,
     share: false,
@@ -88,7 +90,7 @@ describe("sharing an agent with paired computers", () => {
     await userEvent.click(form.getByRole("button", { name: "Save" }));
     expect(api.saveAgent).toHaveBeenCalledWith(shared, false);
     expect(
-      (await card("Writer")).getByText("Role · Ask first · Desk · shared with 1 computer"),
+      (await card("Writer")).getByText("Role · Auto · Desk · shared with 1 computer"),
     ).toBeInTheDocument();
   });
 
@@ -98,7 +100,7 @@ describe("sharing an agent with paired computers", () => {
     api.pairedComputers.mockResolvedValue([LAPTOP, TABLET]);
     api.saveAgent.mockResolvedValue(PAGE);
     render(<Team />);
-    expect((await card("Writer")).getByText("Role · Ask first · shared with 2 computers")).toBeInTheDocument();
+    expect((await card("Writer")).getByText("Role · Auto · shared with 2 computers")).toBeInTheDocument();
     const form = await editWriter();
     await userEvent.click(await form.findByLabelText(LAPTOP_ROW));
     await userEvent.click(form.getByLabelText(TABLET_ROW));
@@ -146,7 +148,7 @@ describe("sharing an agent with paired computers", () => {
     api.pairedComputers.mockResolvedValue([LAPTOP, TABLET]);
     api.saveAgent.mockResolvedValue(PAGE);
     render(<Team />);
-    expect((await card("Writer")).getByText("Role · Ask first · sharing paused")).toBeInTheDocument();
+    expect((await card("Writer")).getByText("Role · Auto · sharing paused")).toBeInTheDocument();
     const form = await editWriter();
     expect(await form.findByText(SHARE_PAUSED)).toBeInTheDocument();
     expect(form.getByLabelText(LAPTOP_ROW)).not.toBeChecked();
@@ -189,7 +191,7 @@ describe("Team", () => {
   it("shows each agent's kind, access, team and who it talks to", async () => {
     render(<Team />);
     const writer = await card("Writer");
-    expect(writer.getByText("Role · Ask first · Desk")).toBeInTheDocument();
+    expect(writer.getByText("Role · Auto · Desk")).toBeInTheDocument();
     expect(writer.getByText("Drafts posts.")).toBeInTheDocument();
     expect(writer.getByText("Talks to Planner")).toBeInTheDocument();
     expect((await card("Desk")).getByText("Led by Planner · 2 on it")).toBeInTheDocument();
@@ -212,7 +214,7 @@ describe("Team", () => {
         id: "house-researcher",
         name: "House researcher",
         kind: "role",
-        access: "ask",
+        access: "auto",
         about: "Finds sources.",
         desktop: false,
         share: false,
@@ -424,5 +426,95 @@ describe("Team", () => {
     within(teamForm).getByLabelText("Name").focus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("form", { name: "New team" })).toBeNull();
+  });
+});
+
+describe("Team page fixes", () => {
+  it("offers only Read only and Auto, and never Ask first", async () => {
+    render(<Team />);
+    await userEvent.click(await screen.findByRole("button", { name: "New role" }));
+    const access = within(screen.getByRole("form", { name: "New role" })).getByLabelText("Access");
+    expect(access).toHaveValue("auto");
+    expect(within(access).getAllByRole("option").map((o) => o.textContent)).toEqual(["Read only", "Auto"]);
+  });
+
+  it("puts the cursor in the name field when a form opens", async () => {
+    render(<Team />);
+    await userEvent.click(await screen.findByRole("button", { name: "New staff" }));
+    expect(within(screen.getByRole("form", { name: "New staff" })).getByLabelText("Name")).toHaveFocus();
+    await userEvent.click((await card("Desk")).getByRole("button", { name: "Edit" }));
+    expect(within(screen.getByRole("form", { name: "Edit Desk" })).getByLabelText("Name")).toHaveFocus();
+  });
+
+  it("says who on a team may message whom", async () => {
+    render(<Team />);
+    expect(await screen.findByText(TEAM_RULE)).toHaveTextContent(
+      "The lead and each member on a team may message each other. Members reach one another only through Talks to.",
+    );
+  });
+
+  it("keeps the team of an agent that leads one, with the way to change it", async () => {
+    render(<Team />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Edit" }));
+    const team = within(screen.getByRole("form", { name: "Edit Planner" })).getByLabelText("Team");
+    expect(team).toBeDisabled();
+    expect(team).toHaveValue("desk");
+    expect(team).toHaveAttribute("title", LEADS_TEAM);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.click((await card("Writer")).getByRole("button", { name: "Edit" }));
+    expect(within(screen.getByRole("form", { name: "Edit Writer" })).getByLabelText("Team")).toBeEnabled();
+  });
+
+  it("tells the person that removing a lead removes its team", async () => {
+    render(<Team />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Remove" }));
+    const ask = within(screen.getByRole("group", { name: "Remove Planner?" }));
+    expect(ask.getByText(`${KEPT_FOLDER} It leads Desk, which goes with it.`, { exact: false })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    await userEvent.click((await card("Writer")).getByRole("button", { name: "Remove" }));
+    const plain = within(screen.getByRole("group", { name: "Remove Writer?" }));
+    expect(plain.queryByText(/which goes with it/)).toBeNull();
+  });
+
+  it("shows why the page didn't load and loads it again on Try again", async () => {
+    api.getTeam.mockRejectedValueOnce("agent-team.json doesn't read as an agent team: expected value");
+    render(<Team />);
+    expect(await screen.findByText("agent-team.json doesn't read as an agent team: expected value")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await card("Writer")).toBeTruthy();
+    expect(api.getTeam).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/doesn't read as an agent team/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});
+
+describe("the task log when a read fails", () => {
+  it("keeps the messages it already showed", async () => {
+    const asked: AgentTask = {
+      id: "task-1",
+      from: "person",
+      to: "writer",
+      state: "TASK_STATE_COMPLETED",
+      asked: "Which router has the best range?",
+      reply: "The mesh one.",
+      started_ms: 1,
+      ended_ms: 2,
+    };
+    api.getAgentTasks.mockResolvedValueOnce([asked]).mockRejectedValue("the log is busy");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
+    try {
+      render(<Team />);
+      expect(await screen.findByText("Which router has the best range?")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(api.getAgentTasks).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("the log is busy")).toBeInTheDocument();
+      expect(screen.getByText("Which router has the best range?")).toBeInTheDocument();
+      expect(screen.queryByText(TASKS_EMPTY)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

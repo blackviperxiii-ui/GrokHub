@@ -35,7 +35,6 @@ export const KINDS: { kind: AgentKind; label: string; hint: string }[] = [
 
 export const ACCESS_LABELS: Record<AgentAccess, string> = {
   read_only: "Read only",
-  ask: "Ask first",
   auto: "Auto",
 };
 
@@ -51,6 +50,10 @@ export const STATE_LABELS: Record<AgentTaskState, string> = {
 };
 
 export const TEAM_LEDE = "Agents you set up, and what they were asked.";
+export const TEAM_RULE =
+  "The lead and each member on a team may message each other. Members reach one another only through Talks to.";
+export const LEADS_TEAM = "It leads this team. Edit the team to hand the lead to someone else.";
+export const LOAD_FAILED_RETRY = "Try again";
 export const AGENTS_EMPTY = "No agents yet. Make one from a kind above.";
 export const TASKS_EMPTY =
   "No messages yet. When you or one of your agents asks an agent something, it shows here.";
@@ -103,12 +106,18 @@ export function idFor(name: string, taken: string[]): string {
   return id;
 }
 
+/** What removing the agent does besides keeping its folder. */
+function removeDetail(a: AgentProfile, page: TeamPage): string {
+  const led = page.teams.find((t) => t.lead === a.id);
+  return led ? `${KEPT_FOLDER} It leads ${led.name}, which goes with it.` : KEPT_FOLDER;
+}
+
 function newProfile(kind: AgentKind): AgentProfile {
   return {
     id: "",
     name: "",
     kind,
-    access: kind === "customer" ? "read_only" : "ask",
+    access: kind === "customer" ? "read_only" : "auto",
     about: "",
     desktop: false,
     share: false,
@@ -157,8 +166,10 @@ export function Team({ shown = true }: { shown?: boolean }) {
   const [team, setTeam] = useState<TeamDraft | null>(null);
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [busy, setBusy] = useState(false);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const tasksSeq = useRef(0);
+
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -173,7 +184,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
     return () => {
       live = false;
     };
-  }, [fail]);
+  }, [attempt, fail]);
 
   useEffect(() => {
     if (!shown) return;
@@ -184,7 +195,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
         (now) => live && seq === tasksSeq.current && setTasks(now),
         (err: unknown) => {
           if (!live || seq !== tasksSeq.current) return;
-          setTasks([]);
+          setTasks((kept) => kept ?? []);
           fail(err);
         },
       );
@@ -256,6 +267,20 @@ export function Team({ shown = true }: { shown?: boolean }) {
         </p>
       )}
       {page === null && !note && <SkeletonCard text="Loading your agents…" />}
+      {page === null && note?.error && (
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              clear();
+              setAttempt((n) => n + 1);
+            }}
+          >
+            {LOAD_FAILED_RETRY}
+          </button>
+        </div>
+      )}
       {page && (
         <>
           <section className="team-section" aria-label="Agents">
@@ -325,7 +350,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                       {confirm !== "log" && confirm?.kind === "agent" && confirm.id === a.id ? (
                         <ConfirmRow
                           question={`Remove ${a.name}?`}
-                          detail={KEPT_FOLDER}
+                          detail={removeDetail(a, page)}
                           action="Remove"
                           busy={busy}
                           onConfirm={() =>
@@ -367,9 +392,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 {page.teams.length} {page.teams.length === 1 ? "team" : "teams"}
               </span>
             </div>
-            <p className="team-about">
-              On a team, the lead and each member may message each other.
-            </p>
+            <p className="team-about">{TEAM_RULE}</p>
             {!team?.add && (
               <div className="card-buttons">
                 <button
@@ -560,11 +583,15 @@ function AgentForm({
   const set = (patch: Partial<AgentProfile>) => setP((now) => ({ ...now, ...patch }));
   const customer = p.kind === "customer";
   const others = page.agents.filter((a) => a.id !== p.id);
+  const leads = page.teams.some((t) => t.lead === p.id);
+  const nameRef = useRef<HTMLInputElement>(null);
   const talks = p.talks_to ?? [];
   const label = kindLabel(p.kind);
   const picked = sharedWith(p);
   // A computer unpaired since keeps its tick until the person clears it.
   const gone = computers ? picked.filter((id) => !computers.some((c) => c.id === id)) : [];
+
+  useEffect(() => nameRef.current?.focus(), []);
 
   useEffect(() => {
     let live = true;
@@ -613,7 +640,12 @@ function AgentForm({
       <div className="card-status">{label}</div>
       <label>
         Name
-        <input value={p.name} maxLength={60} onChange={(e) => set({ name: e.target.value })} />
+        <input
+          ref={nameRef}
+          value={p.name}
+          maxLength={60}
+          onChange={(e) => set({ name: e.target.value })}
+        />
       </label>
       <label>
         How it works and what it knows
@@ -695,7 +727,12 @@ function AgentForm({
       {page.teams.length > 0 && (
         <label>
           Team
-          <select value={p.team ?? ""} onChange={(e) => set({ team: e.target.value })}>
+          <select
+            value={p.team ?? ""}
+            disabled={leads}
+            title={leads ? LEADS_TEAM : undefined}
+            onChange={(e) => set({ team: e.target.value })}
+          >
             <option value="">No team</option>
             {page.teams.map((t) => (
               <option key={t.id} value={t.id}>
@@ -744,6 +781,8 @@ function TeamForm({
   onCancel: () => void;
 }) {
   const [t, setT] = useState(draft.team);
+  const nameRef = useRef<HTMLInputElement>(null);
+  useEffect(() => nameRef.current?.focus(), []);
   // An agent leads one team at most.
   const leads = page.agents.filter(
     (a) => !page.teams.some((other) => other.lead === a.id && other.id !== draft.team.id),
@@ -770,6 +809,7 @@ function TeamForm({
       <label>
         Name
         <input
+          ref={nameRef}
           value={t.name}
           maxLength={60}
           onChange={(e) => setT((now) => ({ ...now, name: e.target.value }))}
