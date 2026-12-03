@@ -4359,11 +4359,6 @@ textarea.code {
   color: var(--amber);
 }
 
-/* A card dragged over another lands just above it. */
-.board-card[data-drop-above="yes"]:hover {
-  box-shadow: 0 -3px 0 var(--accent);
-}
-
 .work-triage,
 .board-block,
 .board-steps-edit {
@@ -7030,10 +7025,6 @@ button.primary:not(.quick-chip) {
 
 .board-column .card.board-card {
   border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
-}
-
-.card.board-card[draggable="true"] {
-  cursor: grab;
 }
 
 .card.board-card.fresh {
