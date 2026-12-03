@@ -206,10 +206,16 @@ export function railSections(caps: Capabilities, opts: RailNavOpts = { pinned: [
  * finds Appearance instead of only offering to ask. Shell-only: the cabin's
  * table in paletteSynonyms.json stays as the cabin had it. */
 const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
+  general: ["autostart", "start at login", "summon", "notifications", "desktop control", "halt"],
   appearance: ["theme", "dark mode", "light mode", "colors", "text size", "reduce motion"],
-  account: ["api key"],
+  account: ["api key", "grok", "profile"],
+  defaults: ["workspace", "work folder", "approvals", "thinking", "thoughts"],
+  behavior: ["tray", "dock", "quiet hours", "autocomplete", "suggestions", "memory retention", "archive"],
+  personality: ["voice", "tone", "adults", "18+", "heat"],
   aiModels: ["provider"],
+  webAccess: ["remote", "phone", "browser", "pair"],
   errorReports: ["errors", "crash", "self heal", "heal", "bug report"],
+  about: ["version", "updates", "changelog"],
 };
 
 /** The rows for `query`, in order: suggestions (while nothing is typed),

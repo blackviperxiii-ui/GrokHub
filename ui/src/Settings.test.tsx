@@ -25,6 +25,7 @@ const api = vi.hoisted(() => ({
   setAutostart: vi.fn<(on: boolean) => Promise<boolean>>(),
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
 }));
 
@@ -662,5 +663,64 @@ describe("Settings", () => {
     expect(await screen.findByText("disk full")).toBeVisible();
     expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(screen.getByRole("button", { name: "System" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows Back and Try again when initial settings load fails, and recovers on retry", async () => {
+    const onClose = vi.fn();
+    api.getSettings.mockRejectedValueOnce("settings file unreadable").mockResolvedValueOnce(shape({}));
+    render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
+
+    expect(await screen.findByText("settings file unreadable")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Back to Chat" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
+    expect(screen.queryByText("settings file unreadable")).toBeNull();
+  });
+
+  it("submits the API key when Enter is pressed in the input", async () => {
+    api.setApiKey.mockResolvedValue(shape({ hasApiKey: true }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+
+    const input = await screen.findByLabelText("API key");
+    await userEvent.type(input, "sk-enterkey1234567890{Enter}");
+
+    expect(api.setApiKey).toHaveBeenCalledWith("sk-enterkey1234567890");
+    expect(await screen.findByText("A key is saved.")).toBeInTheDocument();
+  });
+
+  it("falls back to General when goTo targets a section unavailable on this device", async () => {
+    render(<Settings caps={PHONE} goTo={{ section: "autoSetup", n: 1 }} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "General" })).toBeInTheDocument();
+    expect(screen.getByText(GENERAL_EMPTY)).toBeInTheDocument();
+  });
+
+  it("RemoteSettings shows desktop version and renders a Back button when onClose is provided", async () => {
+    const onClose = vi.fn();
+    api.getSettings.mockResolvedValue(shape({ version: "3.10.0" }));
+    render(<Settings caps={WEB} onClose={onClose} backTo="Chat" />);
+
+    expect(await screen.findByText("3.10.0")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Back to Chat" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces errors when toggling the Grok CLI proxy fails", async () => {
+    api.getSettings.mockResolvedValue(
+      shape({
+        signedIn: { name: "User", email: "user@example.com" },
+        grokCliProxy: true,
+      }),
+    );
+    api.setGrokCliProxy.mockRejectedValue("proxy toggle failed");
+    render(<Settings caps={{ ...DESKTOP, grokSignIn: true }} />);
+    await openSection("Account");
+
+    const proxyCheckbox = await screen.findByRole("checkbox", { name: /CLI proxy/i });
+    await userEvent.click(proxyCheckbox);
+    expect(api.setGrokCliProxy).toHaveBeenCalledWith(false);
+    expect(await screen.findByText("proxy toggle failed")).toBeVisible();
   });
 });
