@@ -891,4 +891,29 @@ describe("LocalAi", () => {
     );
     expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-12b-it-abliterated-q4_k");
   });
+
+  it("shows a blocked GGUF error without an Add button", async () => {
+    const blocked: LocalFileRow = {
+      path: "/models/quarantine/evil.gguf",
+      name: "evil.gguf",
+      size: "4.6 GB",
+      source: "Nyx Agent models",
+      thirdParty: true,
+      abliterated: false,
+      needsNotice: true,
+      blocked: "Blocked: 16 bytes sit after the last tensor.",
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["8 GB GPU"],
+      picker: {
+        ...PROFILES["8 GB GPU"].picker,
+        onThisPc: [blocked],
+      },
+    });
+    render(<LocalAi />);
+    await openAdvanced();
+    const row = await screen.findByRole("listitem", { name: "evil.gguf" });
+    expect(row).toHaveTextContent("Blocked: 16 bytes sit after the last tensor.");
+    expect(within(row).queryByRole("button", { name: "Add" })).toBeNull();
+  });
 });

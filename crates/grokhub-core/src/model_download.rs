@@ -526,7 +526,15 @@ pub fn download(
                 v => v,
             })
         };
-        match fetch_file(&fin, it, m.name, fetch, ctl, &mut sub) {
+        match fetch_file(
+            &fin,
+            quarantine_root_for(dir),
+            it,
+            m.name,
+            fetch,
+            ctl,
+            &mut sub,
+        ) {
             Ok(n) => {
                 if i == 0 {
                     main_bytes = n;
@@ -554,10 +562,20 @@ pub fn download(
     Outcome::Done(rec)
 }
 
+fn quarantine_root_for(dir: &Path) -> &Path {
+    let sub = dir.file_name().and_then(|n| n.to_str());
+    if matches!(sub, Some("drafters" | "image" | "voice")) {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    }
+}
+
 /// One file: resume its `.part`, check it, rename it into place. Ok is its
 /// size; Err is how it stopped (a pause carries this file's bytes).
 fn fetch_file(
     fin: &Path,
+    quarantine_root: &Path,
     it: &Item,
     name: &str,
     fetch: &dyn Fetch,
@@ -642,6 +660,19 @@ fn fetch_file(
             });
         }
     }
+    if fin
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        && let Err(why) = crate::gguf_scan::scan_file(&part)
+    {
+        let fname = fin.file_name().and_then(|n| n.to_str()).unwrap_or(it.file);
+        let _ = crate::gguf_scan::quarantine_named(&part, quarantine_root, fname);
+        return Err(Outcome::Failed {
+            step: Step::Verify,
+            why,
+        });
+    }
     if let Err(e) = fs::rename(&part, fin) {
         return failed(format!("Couldn't finish {}: {e}", fin.display()));
     }
@@ -725,7 +756,19 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Mutex;
 
-    const BODY: &[u8] = b"pretend this is a gguf file with a few bytes in it";
+    #[rustfmt::skip]
+    const BODY: &[u8] = &[
+        b'G', b'G', b'U', b'F',
+        3, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        20, 0, 0, 0, 0, 0, 0, 0,
+        b'g', b'e', b'n', b'e', b'r', b'a', b'l', b'.',
+        b'a', b'r', b'c', b'h', b'i', b't', b'e', b'c', b't', b'u', b'r', b'e',
+        8, 0, 0, 0,
+        5, 0, 0, 0, 0, 0, 0, 0,
+        b'l', b'l', b'a', b'm', b'a',
+    ];
 
     fn model() -> LocalModel {
         LocalModel {
@@ -759,6 +802,8 @@ mod tests {
             parts: &[],
             skills: Default::default(),
             profile: Default::default(),
+            template_file: None,
+            template_sha256: None,
         }
     }
 
@@ -857,15 +902,15 @@ mod tests {
             seen.first(),
             Some(&Progress::Bytes {
                 done: 0,
-                total: Some(50)
+                total: Some(BODY.len() as u64)
             })
         );
         assert_eq!(
             &seen[seen.len() - 2..],
             &[
                 Progress::Bytes {
-                    done: 50,
-                    total: Some(50)
+                    done: BODY.len() as u64,
+                    total: Some(BODY.len() as u64)
                 },
                 Progress::Verifying
             ]
@@ -894,7 +939,7 @@ mod tests {
         // A restart: a fresh call picks up at byte 20.
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
         assert!(
-            matches!(out, Outcome::Done(ref r) if r.bytes == 50),
+            matches!(out, Outcome::Done(ref r) if r.bytes == BODY.len() as u64),
             "{out:?}"
         );
         assert_eq!(*srv.opens.lock().unwrap(), vec![0, 20]);
@@ -1465,6 +1510,51 @@ mod tests {
         );
         assert_eq!(*srv.opens.lock().unwrap(), 0);
         assert!(partial_bytes(&dir, &phi).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hostile_gguf_is_quarantined_and_never_installed() {
+        let mut hostile = BODY.to_vec();
+        hostile.extend_from_slice(&[0xAA; 16]);
+        let hostile: &'static [u8] = hostile.leak();
+        let m = LocalModel {
+            sha256: sha(hostile).leak(),
+            ..model()
+        };
+        struct HostileServer(&'static [u8]);
+        impl Fetch for HostileServer {
+            fn open(&self, url: &str, from: u64) -> Result<Opened, String> {
+                assert!(url.ends_with("/test.gguf"), "{url}");
+                Ok((
+                    Box::new(Cursor::new(&self.0[from as usize..])),
+                    from,
+                    Some(self.0.len() as u64),
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(sha(self.0))
+            }
+        }
+        let dir = tmp("hostile-gguf");
+        let out = download(
+            &dir,
+            &m,
+            &HostileServer(hostile),
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Verify,
+                why: "Blocked: 16 bytes sit after the last tensor.".into(),
+            }
+        );
+        assert!(!dir.join("test.gguf").exists());
+        assert!(!part_path(&dir, &m).exists());
+        assert!(dir.join("quarantine/test.gguf").exists());
+        assert!(installed(&dir).is_none());
         let _ = fs::remove_dir_all(dir);
     }
 }

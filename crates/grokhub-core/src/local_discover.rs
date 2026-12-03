@@ -21,6 +21,8 @@ pub struct FoundModel {
     pub source: Source,
     /// Ollama names each blob by its SHA-256.
     pub sha256: Option<String>,
+    /// Why the GGUF safety scanner blocked this file, if any.
+    pub blocked: Option<String>,
 }
 
 /// Folders deeper than this under a root are not walked.
@@ -64,6 +66,9 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         };
         let path = e.path();
         if kind.is_dir() && depth < MAX_DEPTH {
+            if e.file_name() == "quarantine" {
+                continue;
+            }
             walk(&path, depth + 1, out);
         } else if kind.is_file() && is_model_gguf(&path) {
             out.push(path);
@@ -78,12 +83,14 @@ fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|| path.display().to_string());
+    let blocked = crate::gguf_scan::scan_file(&path).err();
     Some(FoundModel {
         name,
         path,
         bytes,
         source,
         sha256: None,
+        blocked,
     })
 }
 
@@ -138,12 +145,14 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
             } else {
                 format!("{ns}/{name}:{tag}")
             };
+            let blocked = crate::gguf_scan::scan_file(&path).err();
             Some(FoundModel {
                 name,
                 path,
                 bytes,
                 source: Source::Ollama,
                 sha256: Some(hex),
+                blocked,
             })
         })
         .collect()
@@ -189,12 +198,30 @@ mod tests {
         fs::write(path, body).unwrap();
     }
 
+    fn tiny_gguf(arch: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        v.extend_from_slice(b"general.architecture");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        v.extend_from_slice(arch.as_bytes());
+        v
+    }
+
     #[test]
     fn lm_studio_ollama_and_user_folders_are_listed_in_place() {
         let home = tmp("home");
+        let g1 = tiny_gguf("gemma4");
+        let g2 = tiny_gguf("llama");
+        let g3 = tiny_gguf("ollama");
+        let g4 = tiny_gguf("picked");
         put(
             &home.join(".lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"),
-            b"gguf-1",
+            &g1,
         );
         put(
             &home.join(".lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/mmproj-gemma-4-E4B-it-BF16.gguf"),
@@ -203,12 +230,12 @@ mod tests {
         put(&home.join(".lmstudio/models/notes.txt"), b"x");
         put(
             &home.join(".cache/lm-studio/models/meta-models/Muse-Glimmer-30B-GGUF/m.gguf"),
-            b"gguf-22",
+            &g2,
         );
         let hex = "a".repeat(64);
         put(
             &home.join(format!(".ollama/models/blobs/sha256-{hex}")),
-            b"blob-333",
+            &g3,
         );
         let manifest = format!(
             r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.template","digest":"sha256:{t}"}},
@@ -233,29 +260,31 @@ mod tests {
             .as_bytes(),
         );
         let mine = tmp("mine");
-        put(&mine.join("Picked.GGUF"), b"gguf-4444");
+        put(&mine.join("Picked.GGUF"), &g4);
 
         let got = discover(&home, None, std::slice::from_ref(&mine));
-        let rows: Vec<(&str, u64, Source)> = got
+        let rows: Vec<(&str, u64, Source, bool)> = got
             .iter()
-            .map(|m| (m.name.as_str(), m.bytes, m.source))
+            .map(|m| (m.name.as_str(), m.bytes, m.source, m.blocked.is_none()))
             .collect();
         assert_eq!(
             rows,
             [
                 (
                     "lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf",
-                    6,
-                    Source::LmStudio
+                    g1.len() as u64,
+                    Source::LmStudio,
+                    true
                 ),
                 (
                     "meta-models/Muse-Glimmer-30B-GGUF/m.gguf",
-                    7,
-                    Source::LmStudio
+                    g2.len() as u64,
+                    Source::LmStudio,
+                    true
                 ),
-                ("gemma4:e4b", 8, Source::Ollama),
-                ("someone/tiny:latest", 8, Source::Ollama),
-                ("Picked.GGUF", 9, Source::Folder),
+                ("gemma4:e4b", g3.len() as u64, Source::Ollama, true),
+                ("someone/tiny:latest", g3.len() as u64, Source::Ollama, true),
+                ("Picked.GGUF", g4.len() as u64, Source::Folder, true),
             ]
         );
         assert_eq!(got[2].sha256.as_deref(), Some(hex.as_str()));
@@ -321,5 +350,25 @@ mod tests {
         assert_eq!(got[0].name, "qwen:7b");
         assert_eq!(got[0].sha256.as_deref(), Some(lower_hex.as_str()));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hostile_gguf_is_marked_blocked_and_quarantine_dir_is_skipped() {
+        let dir = tmp("blocked");
+        let mut hostile = tiny_gguf("llama");
+        hostile.extend_from_slice(&[0xEF; 12]);
+        put(&dir.join("evil.gguf"), &hostile);
+        put(
+            &dir.join("quarantine/already-quarantined.gguf"),
+            &tiny_gguf("llama"),
+        );
+        let found = scan_folders(std::slice::from_ref(&dir), Source::Folder);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "evil.gguf");
+        assert_eq!(
+            found[0].blocked.as_deref(),
+            Some("Blocked: 12 bytes sit after the last tensor.")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

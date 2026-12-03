@@ -120,6 +120,89 @@ fn known_pattern(arch: &str) -> Option<u32> {
 
 const MAX_STRING: u64 = 1 << 20;
 const MAX_KV: u64 = 1 << 16;
+const MAX_TENSORS: u64 = 1 << 16;
+const MAX_ARRAY: u64 = 1 << 20;
+const MAX_DIMS: u32 = 8;
+
+/// Header + tensor layout needed by the GGUF safety scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufScanInfo {
+    pub meta: GgufMeta,
+    pub chat_templates: Vec<String>,
+    pub data_end: u64,
+    pub alignment: u64,
+    pub tensor_count: u64,
+}
+
+struct CountRead<'a, R: ?Sized> {
+    inner: &'a mut R,
+    read: u64,
+}
+
+impl<R: Read + ?Sized> Read for CountRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// `(blck_size, type_size)` for GGUF `ggml_type` 0..=43 (with removed slots rejected).
+pub fn ggml_type_layout(t: u32) -> Result<(u64, u64), String> {
+    match t {
+        0 => Ok((1, 4)),   // F32
+        1 => Ok((1, 2)),   // F16
+        2 => Ok((32, 18)), // Q4_0
+        3 => Ok((32, 20)), // Q4_1
+        4 | 5 => Err(format!("removed ggml_type {t}")),
+        6 => Ok((32, 22)),    // Q5_0
+        7 => Ok((32, 24)),    // Q5_1
+        8 => Ok((32, 34)),    // Q8_0
+        9 => Ok((32, 36)),    // Q8_1
+        10 => Ok((256, 84)),  // Q2_K
+        11 => Ok((256, 110)), // Q3_K
+        12 => Ok((256, 144)), // Q4_K
+        13 => Ok((256, 176)), // Q5_K
+        14 => Ok((256, 210)), // Q6_K
+        15 => Ok((256, 292)), // Q8_K
+        16 => Ok((256, 66)),  // IQ2_XXS
+        17 => Ok((256, 74)),  // IQ2_XS
+        18 => Ok((256, 98)),  // IQ3_XXS
+        19 => Ok((256, 50)),  // IQ1_S
+        20 => Ok((32, 18)),   // IQ4_NL
+        21 => Ok((256, 110)), // IQ3_S
+        22 => Ok((256, 82)),  // IQ2_S
+        23 => Ok((256, 136)), // IQ4_XS
+        24 => Ok((1, 1)),     // I8
+        25 => Ok((1, 2)),     // I16
+        26 => Ok((1, 4)),     // I32
+        27 => Ok((1, 8)),     // I64
+        28 => Ok((1, 8)),     // F64
+        29 => Ok((256, 56)),  // IQ1_M
+        30 => Ok((1, 2)),     // BF16
+        31..=33 => Err(format!("removed ggml_type {t}")),
+        34 => Ok((256, 54)), // TQ1_0
+        35 => Ok((256, 66)), // TQ2_0
+        36..=38 => Err(format!("removed ggml_type {t}")),
+        39 => Ok((32, 17)),  // MXFP4
+        40 => Ok((64, 36)),  // NVFP4
+        41 => Ok((128, 18)), // Q1_0
+        42 => Ok((64, 18)),  // Q2_0
+        43 => Ok((1, 1)),    // F8_E4M3
+        _ => Err(format!("unknown ggml_type {t}")),
+    }
+}
+
+fn align_up(offset: u64, alignment: u64) -> Result<u64, String> {
+    if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 20) {
+        return Err(format!("invalid GGUF alignment {alignment}"));
+    }
+    let mask = alignment - 1;
+    offset
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| "GGUF data offset overflows".to_string())
+}
 
 fn u32_le(r: &mut impl Read) -> Result<u32, String> {
     let mut b = [0u8; 4];
@@ -157,6 +240,7 @@ enum Value {
     Int(u64),
     Ints(Vec<u64>),
     Text(String),
+    Texts(Vec<String>),
     Other,
 }
 
@@ -191,18 +275,23 @@ fn item_of(t: u32, r: &mut impl Read) -> Result<u64, String> {
 }
 
 /// `tokens` hashes each item of a string array instead of skipping it;
-/// `keep` returns every item of a number array.
+/// `keep` returns every item of a number array; `keep_texts` returns every
+/// item of a string array.
 fn value(
     t: u32,
     r: &mut impl Read,
     tokens: Option<&mut Sha256>,
     keep: bool,
+    keep_texts: bool,
 ) -> Result<Value, String> {
     match t {
         8 => Ok(Value::Text(string(r)?)),
         9 => {
             let item = u32_le(r)?;
             let len = u64_le(r)?;
+            if len > MAX_ARRAY {
+                return Err(format!("GGUF array lists {len} items"));
+            }
             if item == 8 {
                 match tokens {
                     Some(h) => {
@@ -212,9 +301,19 @@ fn value(
                             h.update(s.as_bytes());
                         }
                     }
+                    None if keep_texts && len <= MAX_KV => {
+                        let mut all = Vec::with_capacity(len as usize);
+                        for _ in 0..len {
+                            all.push(string(r)?);
+                        }
+                        return Ok(Value::Texts(all));
+                    }
                     None => {
                         for _ in 0..len {
                             let n = u64_le(r)?;
+                            if n > MAX_STRING {
+                                return Err(format!("GGUF string of {n} bytes"));
+                            }
                             skip(r, n)?;
                         }
                     }
@@ -243,19 +342,26 @@ fn value(
     }
 }
 
-/// The header of a GGUF v2/v3 stream.
-pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String> {
+fn parse_inner(
+    r: &mut impl Read,
+    file_bytes: u64,
+    read_tensors: bool,
+) -> Result<GgufScanInfo, String> {
+    let mut r = CountRead { inner: r, read: 0 };
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(|e| e.to_string())?;
     if &magic != b"GGUF" {
         return Err("not a GGUF file".into());
     }
-    let version = u32_le(r)?;
+    let version = u32_le(&mut r)?;
     if !(2..=3).contains(&version) {
         return Err(format!("GGUF version {version} is not supported"));
     }
-    let _tensors = u64_le(r)?;
-    let kv = u64_le(r)?;
+    let tensors = u64_le(&mut r)?;
+    if tensors > MAX_TENSORS {
+        return Err(format!("GGUF header lists {tensors} tensors"));
+    }
+    let kv = u64_le(&mut r)?;
     if kv > MAX_KV {
         return Err(format!("GGUF header lists {kv} keys"));
     }
@@ -265,15 +371,20 @@ pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String
     let mut arch = String::new();
     let mut vocab_model = String::new();
     let mut vocab: Option<Sha256> = None;
+    let mut chat_templates = Vec::new();
     for _ in 0..kv {
-        let key = string(r)?;
-        let t = u32_le(r)?;
+        let key = string(&mut r)?;
+        let t = u32_le(&mut r)?;
         let sink = (key == "tokenizer.ggml.tokens").then(|| vocab.insert(Sha256::new()));
         let is_pattern = key.ends_with(".attention.sliding_window_pattern");
         let is_heads = key.ends_with(".attention.head_count_kv");
-        match value(t, r, sink, is_pattern || is_heads)? {
+        let is_chat_template =
+            key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
+        match value(t, &mut r, sink, is_pattern || is_heads, is_chat_template)? {
             Value::Text(s) if key == "general.architecture" => arch = s,
             Value::Text(s) if key == "tokenizer.ggml.model" => vocab_model = s,
+            Value::Text(s) if is_chat_template => chat_templates.push(s),
+            Value::Texts(all) if is_chat_template => chat_templates.extend(all),
             Value::Int(v) => ints.push((key, v)),
             Value::Ints(all) => {
                 ints.push((key, all.iter().copied().max().unwrap_or(0)));
@@ -296,9 +407,57 @@ pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String
             .find(|(k, _)| *k == key)
             .map_or(0, |(_, v)| u32::try_from(*v).unwrap_or(u32::MAX))
     };
-    if arch.is_empty() {
+    let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
+    if arch.is_empty() && !(read_tensors && is_split_continuation) {
         return Err("GGUF header has no general.architecture".into());
     }
+    let alignment = ints
+        .iter()
+        .find(|(k, _)| k == "general.alignment")
+        .map_or(32, |(_, v)| *v);
+    if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 20) {
+        return Err(format!("invalid GGUF alignment {alignment}"));
+    }
+
+    let mut data_end = r.read;
+    if read_tensors && tensors > 0 {
+        let mut max_tensor_end: u64 = 0;
+        for _ in 0..tensors {
+            let _name = string(&mut r)?;
+            let n_dims = u32_le(&mut r)?;
+            if n_dims == 0 || n_dims > MAX_DIMS {
+                return Err(format!("invalid GGUF tensor dims {n_dims}"));
+            }
+            let mut n_elems: u64 = 1;
+            for _ in 0..n_dims {
+                let d = u64_le(&mut r)?;
+                n_elems = n_elems
+                    .checked_mul(d)
+                    .ok_or_else(|| "GGUF tensor element count overflows".to_string())?;
+            }
+            let ggml_t = u32_le(&mut r)?;
+            let (blck_size, type_size) = ggml_type_layout(ggml_t)?;
+            let offset = u64_le(&mut r)?;
+            if !n_elems.is_multiple_of(blck_size) {
+                return Err(format!(
+                    "GGUF tensor element count {n_elems} is not a multiple of block size {blck_size}"
+                ));
+            }
+            let blocks = n_elems / blck_size;
+            let tensor_bytes = blocks
+                .checked_mul(type_size)
+                .ok_or_else(|| "GGUF tensor byte size overflows".to_string())?;
+            let end = offset
+                .checked_add(tensor_bytes)
+                .ok_or_else(|| "GGUF tensor offset overflows".to_string())?;
+            max_tensor_end = max_tensor_end.max(end);
+        }
+        let data_offset = align_up(r.read, alignment)?;
+        data_end = data_offset
+            .checked_add(max_tensor_end)
+            .ok_or_else(|| "GGUF data end overflows".to_string())?;
+    }
+
     let block_count = get("block_count");
     let sliding_window = get("attention.sliding_window");
     let swa_pattern = match pattern {
@@ -313,7 +472,7 @@ pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String
     } else {
         Vec::new()
     };
-    Ok(GgufMeta {
+    let meta = GgufMeta {
         block_count,
         context_length: get("context_length"),
         embedding_length: get("embedding_length"),
@@ -334,13 +493,36 @@ pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String
         key_length_swa: get("attention.key_length_swa"),
         value_length_swa: get("attention.value_length_swa"),
         arch,
+    };
+    Ok(GgufScanInfo {
+        meta,
+        chat_templates,
+        data_end,
+        alignment,
+        tensor_count: tensors,
     })
+}
+
+/// The header of a GGUF v2/v3 stream.
+pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String> {
+    parse_inner(r, file_bytes, false).map(|info| info.meta)
+}
+
+/// Header + chat templates + tensor table layout of a GGUF v2/v3 stream.
+pub fn parse_scan_info(r: &mut impl Read, file_bytes: u64) -> Result<GgufScanInfo, String> {
+    parse_inner(r, file_bytes, true)
 }
 
 pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
     parse_meta(&mut BufReader::new(f), bytes)
+}
+
+pub fn read_scan_info(path: &Path) -> Result<GgufScanInfo, String> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    parse_scan_info(&mut BufReader::new(f), bytes)
 }
 
 #[cfg(test)]
@@ -629,5 +811,62 @@ mod tests {
         assert_eq!(read_meta(&path).unwrap().block_count, 16);
         assert!(read_meta(&dir.join("missing.gguf")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_info_tracks_tensor_table_end_and_rejects_absurd_tensor_count() {
+        // AC-5: 10^9 tensors rejected cleanly with Err and no OOM.
+        let mut huge = b"GGUF".to_vec();
+        huge.extend(3u32.to_le_bytes());
+        huge.extend(1_000_000_000u64.to_le_bytes());
+        huge.extend(0u64.to_le_bytes());
+        assert_eq!(
+            parse_meta(&mut huge.as_slice(), 0),
+            Err("GGUF header lists 1000000000 tensors".into())
+        );
+        assert_eq!(
+            parse_scan_info(&mut huge.as_slice(), 0),
+            Err("GGUF header lists 1000000000 tensors".into())
+        );
+
+        // A valid 1-tensor Q4_K GGUF with 32-byte alignment.
+        let h = Header::new()
+            .text("general.architecture", "llama")
+            .text("tokenizer.chat_template", "{{ messages }}");
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(1u64.to_le_bytes()); // 1 tensor
+        raw.extend(h.1.to_le_bytes());
+        raw.extend(&h.0);
+        let tname = "blk.0.attn_q.weight";
+        raw.extend((tname.len() as u64).to_le_bytes());
+        raw.extend(tname.as_bytes());
+        raw.extend(2u32.to_le_bytes()); // n_dims = 2
+        raw.extend(256u64.to_le_bytes());
+        raw.extend(2u64.to_le_bytes()); // 512 elems -> 2 Q4_K blocks -> 288 bytes
+        raw.extend(12u32.to_le_bytes()); // Q4_K
+        raw.extend(0u64.to_le_bytes()); // offset 0
+        let padded_header = raw.len().div_ceil(32) * 32;
+        raw.resize(padded_header + 288, 0);
+        let info = parse_scan_info(&mut raw.as_slice(), raw.len() as u64).unwrap();
+        assert_eq!(info.data_end, raw.len() as u64);
+        assert_eq!(info.chat_templates, vec!["{{ messages }}"]);
+        assert_eq!(info.tensor_count, 1);
+
+        // Continuation split shard without general.architecture is accepted by parse_scan_info.
+        let split = Header::new().u32("split.no", 1).u32("split.count", 2);
+        let split_info =
+            parse_scan_info(&mut split.bytes().as_slice(), split.bytes().len() as u64).unwrap();
+        assert_eq!(split_info.data_end, split.bytes().len() as u64);
+
+        // Every ggml_type 0..=43 is classified explicitly.
+        assert_eq!(ggml_type_layout(0), Ok((1, 4)));
+        assert_eq!(ggml_type_layout(12), Ok((256, 144)));
+        assert_eq!(ggml_type_layout(39), Ok((32, 17)));
+        assert_eq!(ggml_type_layout(40), Ok((64, 36)));
+        assert_eq!(ggml_type_layout(43), Ok((1, 1)));
+        assert!(ggml_type_layout(4).is_err());
+        assert!(ggml_type_layout(31).is_err());
+        assert!(ggml_type_layout(44).is_err());
     }
 }

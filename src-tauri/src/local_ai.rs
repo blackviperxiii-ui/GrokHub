@@ -412,6 +412,8 @@ pub struct FileRow {
     pub abliterated: bool,
     /// Picking it shows the notice first: a third-party file not yet seen.
     pub needs_notice: bool,
+    /// Why the GGUF safety scanner blocked this file, if any.
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -462,7 +464,14 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         source,
         third_party,
         abliterated,
+        blocked: None,
     }
+}
+
+fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
+    let mut r = file_row(&f.path, f.bytes, source_name(f.source), seen);
+    r.blocked = f.blocked.clone();
+    r
 }
 
 /// The models folder keeps its `GrokHub` name on disk; it shows by the brand.
@@ -499,7 +508,7 @@ pub fn picker(
     }
     let on_this_pc = found
         .iter()
-        .map(|f| file_row(&f.path, f.bytes, source_name(f.source), &config.notice_seen))
+        .map(|f| file_row_from(f, &config.notice_seen))
         .collect();
     let selected = models
         .iter()
@@ -764,12 +773,59 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
         .into_iter()
         .flatten()
         .collect();
-    local_discover::discover(&home, ollama.as_deref(), &dirs)
+    let mut out: Vec<FoundModel> = local_discover::discover(&home, ollama.as_deref(), &dirs)
         .into_iter()
         // Drafters and vision projectors pair with a model; they aren't one
         // to chat with, and loading one as the model stops the engine.
         .filter(|f| !local_sidecar::helper_gguf(&f.path))
-        .collect()
+        .collect();
+    for f in &mut out {
+        if f.blocked.is_some()
+            && let Some(root) = dirs.iter().find(|d| f.path.starts_with(d))
+            && let Ok(q) = grokhub_core::gguf_scan::quarantine(&f.path, root)
+        {
+            f.path = q;
+        }
+    }
+    for root in &dirs {
+        let qdir = root.join("quarantine");
+        let Ok(entries) = std::fs::read_dir(&qdir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            if !p.is_file()
+                || !p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            {
+                continue;
+            }
+            if out.iter().any(|f| f.path == p) {
+                continue;
+            }
+            let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let why = grokhub_core::gguf_scan::scan_file(&p)
+                .err()
+                .unwrap_or_else(|| "Blocked: quarantined model file.".into());
+            out.push(FoundModel {
+                name,
+                path: p,
+                bytes,
+                source: Source::Folder,
+                sha256: None,
+                blocked: Some(why),
+            });
+        }
+    }
+    out
 }
 
 pub fn max_threads() -> u32 {
@@ -855,6 +911,12 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
     let meta = std::fs::metadata(&path).map_err(|_| format!("{} isn't there.", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file.", path.display()));
+    }
+    if let Err(why) = grokhub_core::gguf_scan::scan_file(&path) {
+        if let Some(root) = models_dir().filter(|d| path.starts_with(d)) {
+            let _ = grokhub_core::gguf_scan::quarantine(&path, &root);
+        }
+        return Err(why);
     }
     Ok(file_row(&path, meta.len(), "Model file", seen))
 }
