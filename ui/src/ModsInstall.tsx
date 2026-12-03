@@ -36,6 +36,18 @@ import { useModalFocus } from "./ui";
 export const NO_INSTALLED = `No mods found for this game yet. Mods ${PRODUCT_NAME} installs will list here too.`;
 export const ON_SHEET = "Waiting for you on the sheet.";
 
+/** The drawer's line when the source lists no file for the mod. */
+export function noFiles(sourceLabel: string): string {
+  return `${sourceLabel} lists no files for this mod.`;
+}
+
+/** "by farmer on Nexus Mods", or "on Nexus Mods" when the source names no
+ * author. */
+export function byline(author: string, sourceLabel: string): string {
+  const who = author.trim();
+  return who ? `by ${who} on ${sourceLabel}` : `on ${sourceLabel}`;
+}
+
 /** Where the one install at a time stands. */
 export type Step =
   | { kind: "working"; text: string }
@@ -407,9 +419,7 @@ export function ModDrawerPanel({
           Close
         </button>
       </div>
-      <p className="card-status">
-        by {mod.author} on {sourceLabel}
-      </p>
+      <p className="card-status">{byline(mod.author, sourceLabel)}</p>
       {mod.pageUrl && (
         <button
           type="button"
@@ -436,12 +446,15 @@ export function ModDrawerPanel({
               </button>
             </p>
           )}
+          {drawer?.blocked && <p className="note">{drawer.blocked}</p>}
+          {drawer && drawer.files.length === 0 && !drawer.note && (
+            <p className="empty">{noFiles(sourceLabel)}</p>
+          )}
           {drawer && drawer.files.length > 0 && (
             <section aria-label="Files">
               <p className="card-status">
                 <strong>FILES</strong>
               </p>
-              {drawer.blocked && <p className="note">{drawer.blocked}</p>}
               <ul className="mods-list">
                 {drawer.files.map((f) => (
                   <li key={f.id}>
@@ -494,24 +507,38 @@ export function InstalledTab({
   game: ModGame;
   install: Install;
 }) {
-  const [got, setGot] = useState<{ key: string; view: ModInstalled } | null>(
-    null,
-  );
+  // A failed read belongs to the game and moment it was for, so another
+  // game, a finished install or Retry reads again.
+  const [got, setGot] = useState<
+    { key: string; view: ModInstalled } | { key: string; note: string } | null
+  >(null);
   const [ask, setAsk] = useState(0);
-  const [note, setNote] = useState<string | null>(null);
   const key = `${game.id}|${install.generation}|${ask}`;
   useEffect(() => {
     let live = true;
     modsInstalled(game.id).then(
       (view) => live && setGot({ key, view }),
-      (err) => live && setNote(String(err)),
+      (err) => live && setGot({ key, note: String(err) }),
     );
     return () => {
       live = false;
     };
   }, [game.id, key]);
-  const view = got?.key === key ? got.view : null;
-  if (note) return <p className="note">{note}</p>;
+  const now = got?.key === key ? got : null;
+  if (now && "note" in now)
+    return (
+      <p className="note" role="status">
+        {now.note}{" "}
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => setAsk((n) => n + 1)}
+        >
+          Retry
+        </button>
+      </p>
+    );
+  const view = now?.view ?? null;
   if (!view) return <p className="empty">Looking…</p>;
   const count = view.ours.length + view.others.length;
   return (
