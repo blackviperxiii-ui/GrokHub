@@ -80,7 +80,7 @@ describe("Settings → Code", () => {
     api.saveCodeShip.mockImplementation((ship: typeof SHIP) => Promise.resolve(ship));
   });
 
-  it("shows the remembered command and forgets it when the toggle is turned off", async () => {
+  it("shows the remembered command and hides the forget toggle once turned off", async () => {
     api.codeTestRemembered.mockResolvedValue({ command: "cargo test" });
     api.codeTestForget.mockResolvedValue({ command: null });
     render(<CodeSettings />);
@@ -90,19 +90,14 @@ describe("Settings → Code", () => {
     await userEvent.click(toggle);
     expect(api.codeTestForget).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(CODE_SETTINGS_NONE)).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Remember this project's test command" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
+    expect(screen.queryByRole("switch", { name: "Remember this project's test command" })).toBeNull();
   });
 
-  it("leaves the forget toggle off and disabled when nothing is remembered", async () => {
+  it("omits the forget toggle when nothing is remembered", async () => {
     api.codeTestRemembered.mockResolvedValue({ command: null });
     render(<CodeSettings />);
     expect(await screen.findByText(CODE_SETTINGS_NONE)).toBeInTheDocument();
-    const toggle = screen.getByRole("switch", { name: "Remember this project's test command" });
-    expect(toggle).toHaveAttribute("aria-checked", "false");
-    expect(toggle).toBeDisabled();
+    expect(screen.queryByRole("switch", { name: "Remember this project's test command" })).toBeNull();
   });
 
   it("saves the push mode, PR base and protected branches", async () => {
@@ -199,27 +194,28 @@ describe("Settings → Code", () => {
     render(<CodeSettings />);
     const base = await screen.findByRole("textbox", { name: "PR base" });
     await userEvent.clear(base);
-    await userEvent.type(base, "main");
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await userEvent.type(base, "main{Enter}");
     expect(await screen.findByText("The PR base can't be main: main is never pushed to.")).toBeInTheDocument();
   });
-  it("deploy is off by default, and turning it on saves the typed command", async () => {
+
+  it("hides deploy command controls while deploy is off, then shows and saves them on Enter when turned on", async () => {
     api.codeTestRemembered.mockResolvedValue({ command: null });
-    api.codeDeploySave.mockResolvedValue({ deployEnabled: true, command: "npm run deploy" });
+    api.codeDeploySave.mockResolvedValue({ deployEnabled: true, command: "" });
     render(<CodeSettings />);
     const toggle = await screen.findByRole("switch", { name: "Let the Code tab deploy this project" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
-    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null });
-    await userEvent.type(screen.getByRole("textbox", { name: "Deploy command" }), "npm run deploy");
+    expect(screen.queryByRole("textbox", { name: "Deploy command" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save deploy command" })).toBeNull();
+    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "", blocked: null });
     await userEvent.click(toggle);
+    expect(api.codeDeploySave).toHaveBeenLastCalledWith(true, "");
+    const cmd = await screen.findByRole("textbox", { name: "Deploy command" });
+    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null });
+    await userEvent.type(cmd, "npm run deploy{Enter}");
     expect(api.codeDeploySave).toHaveBeenLastCalledWith(true, "npm run deploy");
-    expect(await screen.findByRole("switch", { name: "Let the Code tab deploy this project" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
   });
 
-  it("shows the remembered deploy command and forgets it when the toggle is turned off", async () => {
+  it("shows the remembered deploy command and hides the toggle when turned off", async () => {
     api.codeTestRemembered.mockResolvedValue({ command: null });
     const on = { ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null };
     api.codeDeployPlan.mockResolvedValue({ ...on, remembered: "npm run deploy" });
@@ -229,6 +225,7 @@ describe("Settings → Code", () => {
     await userEvent.click(screen.getByRole("switch", { name: "Remember this project's deploy command" }));
     expect(api.codeDeployForget).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(DEPLOY_SETTINGS_NONE)).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Remember this project's deploy command" })).toBeNull();
   });
 
   it("shows vstack version/commit, last sync state, and runs manual Sync now", async () => {

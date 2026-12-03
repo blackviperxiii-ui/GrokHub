@@ -241,7 +241,27 @@ export function AutoSetupPage() {
 
   useEffect(() => run({ act: "view" }), []);
 
-  if (!reply) return <p className="note">{note ?? "Loading…"}</p>;
+  if (!reply) {
+    return (
+      <div className="auto-setup" role="group" aria-label="Auto setup">
+        <p className="note">{note ?? "Loading…"}</p>
+        {note && (
+          <div className="card-buttons">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setNote(null);
+                run({ act: "view" });
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="auto-setup" role="group" aria-label="Auto setup">
       <p className="note">{PAGE_NOTE}</p>

@@ -163,4 +163,14 @@ describe("Settings pages", () => {
       value: { t: "bool", v: false },
     });
   });
+
+  it("recovers from an initial load failure on AutoSetupPage with Try again", async () => {
+    mock.autoSetup.mockRejectedValueOnce("settings unavailable");
+    mock.autoSetup.mockResolvedValueOnce(BASE);
+    render(<AutoSetupPage />);
+    expect(await screen.findByText("settings unavailable")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Nothing set yet.")).toBeVisible();
+    expect(mock.autoSetup).toHaveBeenCalledTimes(2);
+  });
 });
