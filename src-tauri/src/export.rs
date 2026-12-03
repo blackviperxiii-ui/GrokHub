@@ -333,7 +333,10 @@ mod tests {
         } else {
             assert_eq!(no_chooser(plain), Ok(()));
         }
-        assert_eq!(no_chooser(std::path::Path::new("/home/user/Exports/chat.txt")), Ok(()));
+        assert_eq!(
+            no_chooser(std::path::Path::new("/home/user/Exports/chat.txt")),
+            Ok(())
+        );
     }
 
     #[test]

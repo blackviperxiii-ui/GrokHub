@@ -865,12 +865,22 @@ mod tests {
     fn a_plain_file_named_as_the_command_is_refused_before_cmd_starts() {
         let work = temp_dir("plain-file-work");
         std::fs::write(work.join("check_test"), b"").unwrap();
-        let refused = exec(&work, "check_test", Kind::Test, &[], None, &mut |_: &str| {});
+        let refused = exec(
+            &work,
+            "check_test",
+            Kind::Test,
+            &[],
+            None,
+            &mut |_: &str| {},
+        );
         assert_eq!(
             refused.err().as_deref(),
             Some("'check_test' is a file with no program to open it; read it with Get-Content or delete it instead.")
         );
-        assert!(work.join("check_test").is_file(), "the file is left to read or delete");
+        assert!(
+            work.join("check_test").is_file(),
+            "the file is left to read or delete"
+        );
     }
 
     #[test]

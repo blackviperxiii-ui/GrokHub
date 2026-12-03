@@ -61,7 +61,11 @@ pub fn first_word(command: &str) -> Option<String> {
 
 fn words(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = command.trim_start().trim_start_matches('@').chars().peekable();
+    let mut chars = command
+        .trim_start()
+        .trim_start_matches('@')
+        .chars()
+        .peekable();
     loop {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
@@ -99,7 +103,11 @@ fn words(command: &str) -> Vec<String> {
 /// a file in the folder to the OS opener: its first word (or the file after
 /// `start` / `explorer`) names a file there that [`open_refusal`] refuses.
 /// A bare name with a runnable sibling (`tool` next to `tool.exe`) runs that.
-pub fn cmd_refusal(command: &str, cwd: &Path, has_program: &dyn Fn(&str) -> bool) -> Option<String> {
+pub fn cmd_refusal(
+    command: &str,
+    cwd: &Path,
+    has_program: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let all = words(command);
     let mut rest = all.iter().map(String::as_str);
     let first = rest.next()?;
@@ -147,7 +155,9 @@ pub fn app_name_refusal(id: &str, dir: &Path) -> Option<String> {
     }
     match extension_of(id) {
         Some(ext) if ALWAYS_RUNNABLE.contains(&ext.as_str()) => None,
-        _ => Some(format!("No installed app named {id}; {id} is a file here, not an app.")),
+        _ => Some(format!(
+            "No installed app named {id}; {id} is a file here, not an app."
+        )),
     }
 }
 
@@ -224,7 +234,9 @@ mod registry {
         }
         key_exists(
             HKEY_CURRENT_USER,
-            &format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"),
+            &format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"
+            ),
         )
     }
 }
@@ -256,7 +268,10 @@ mod tests {
         assert_eq!(extension_of("check_test"), None);
         assert_eq!(extension_of("notes."), None);
         assert_eq!(extension_of("Tool.EXE"), Some("exe".to_string()));
-        assert_eq!(extension_of(r"C:\Users\user\ws\run.bat"), Some("bat".to_string()));
+        assert_eq!(
+            extension_of(r"C:\Users\user\ws\run.bat"),
+            Some("bat".to_string())
+        );
         assert_eq!(extension_of("/home/user/ws.d/check_test"), None);
         assert_eq!(extension_of(".gitignore"), Some("gitignore".to_string()));
     }
@@ -271,7 +286,14 @@ mod tests {
             open_refusal(r"C:\Users\user\AppData\Local\Temp\ws\check_test", &knows_txt).as_deref(),
             Some("'check_test' is a file with no program to open it; read it with Get-Content or delete it instead.")
         );
-        for name in ["tool.exe", "run.bat", "build.cmd", "setup.ps1", "edit.com", "notes.txt"] {
+        for name in [
+            "tool.exe",
+            "run.bat",
+            "build.cmd",
+            "setup.ps1",
+            "edit.com",
+            "notes.txt",
+        ] {
             assert_eq!(open_refusal(name, &knows_txt), None, "{name}");
         }
     }
@@ -288,8 +310,14 @@ mod tests {
     #[test]
     fn the_first_word_of_a_cmd_line_is_found() {
         assert_eq!(first_word("check_test"), Some("check_test".to_string()));
-        assert_eq!(first_word("  @check_test --x"), Some("check_test".to_string()));
-        assert_eq!(first_word("\"my tool.exe\" -v"), Some("my tool.exe".to_string()));
+        assert_eq!(
+            first_word("  @check_test --x"),
+            Some("check_test".to_string())
+        );
+        assert_eq!(
+            first_word("\"my tool.exe\" -v"),
+            Some("my tool.exe".to_string())
+        );
         assert_eq!(first_word("cargo test&&echo ok"), Some("cargo".to_string()));
         assert_eq!(first_word("   "), None);
     }
@@ -313,7 +341,16 @@ mod tests {
             Some("'dump.zzq' is a file with no program to open it; read it with Get-Content or delete it instead.")
         );
         // Programs, PATH commands and files with a program run as before.
-        for ok in ["cargo test", "notepad notes.txt", "notes.txt", "tool --help", "start notepad", "type check_test", "del check_test", ""] {
+        for ok in [
+            "cargo test",
+            "notepad notes.txt",
+            "notes.txt",
+            "tool --help",
+            "start notepad",
+            "type check_test",
+            "del check_test",
+            "",
+        ] {
             assert_eq!(cmd_refusal(ok, &dir, &knows_txt), None, "{ok}");
         }
         let _ = std::fs::remove_dir_all(dir);
