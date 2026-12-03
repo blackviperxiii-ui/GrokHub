@@ -1,15 +1,15 @@
-//! Cabin appearance: Loadout dark themes, classic Dark/Light, or System.
+//! Cabin appearance: Nyx Agent dark themes, classic Dark/Light, or System.
 
 /// Settings → Appearance choices. New installs default to [`ThemeChoice::OpsDark`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeChoice {
-    /// Loadout primary dark (`#0B0B0D` base). Default for new installs.
+    /// Nyx Agent primary dark (`#0B0B0D` base). Default for new installs.
     OpsDark,
-    /// Loadout OLED variant (`#000000` base).
+    /// Nyx Agent OLED variant (`#000000` base).
     OledBlack,
-    /// Loadout softer charcoal variant (`#17181B` base).
+    /// Nyx Agent softer charcoal variant (`#17181B` base).
     SoftCharcoal,
-    /// Classic dark (true black canvas) inside the Loadout frame. Kept for existing users.
+    /// Classic dark (true black canvas) inside the Nyx Agent frame. Kept for existing users.
     Dark,
     Light,
     System,
@@ -37,7 +37,7 @@ pub fn appearance_choices() -> &'static [ThemeChoice] {
 }
 
 pub fn appearance_hint() -> &'static str {
-    "Ops Dark is Loadout's default. OLED Black and Soft Charcoal are alternatives. Dark and Light keep the classic colours inside the Loadout frame; System follows your desktop."
+    "Ops Dark is Nyx Agent's default. OLED Black and Soft Charcoal are alternatives. Dark and Light keep the classic colours inside the Nyx Agent frame; System follows your desktop."
 }
 
 pub fn theme_id(choice: ThemeChoice) -> &'static str {
@@ -91,7 +91,7 @@ pub fn resolve_dark(choice: ThemeChoice, os_dark: bool) -> bool {
 
 /// Dark token set for a choice, or `None` when light paint should run.
 /// System + dark desktop keeps the classic Grok dark set so existing System
-/// users do not jump to Loadout chrome.
+/// users do not jump to Nyx Agent chrome.
 pub fn resolve_palette(choice: ThemeChoice, os_dark: bool) -> Option<DarkPalette> {
     match choice {
         ThemeChoice::Light => None,
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(theme_label(ThemeChoice::Dark), "Dark");
         assert_eq!(theme_label(ThemeChoice::Light), "Light");
         assert_eq!(theme_label(ThemeChoice::System), "System");
-        assert!(appearance_hint().contains("Ops Dark is Loadout's default"));
+        assert!(appearance_hint().contains("Ops Dark is Nyx Agent's default"));
         assert!(!appearance_hint().contains("cabin"));
         assert!(appearance_hint().contains("System follows your desktop"));
     }

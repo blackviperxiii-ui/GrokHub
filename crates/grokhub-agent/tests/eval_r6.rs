@@ -49,7 +49,17 @@ fn r6_technique_matrix_matches_golden_and_measures_requests() {
     assert_eq!(base.output_tokens, 160);
     assert_eq!(base.reasoning_tokens, 25);
     // 22 tasks: 2 model calls for the multi-read task, 6 for the follow-up task.
-    assert_eq!(base.model_calls, 53);
+    // The ask-deny task's write now runs unattended under Auto (nothing asks),
+    // so the auto-review judge reads it first: one more call (3 in all), and
+    // the judge fails closed on the scripted reply, so the write is refused.
+    assert_eq!(base.model_calls, 54);
+    let ask_deny = baseline
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "006_ask_deny_write")
+        .expect("ask-deny task");
+    assert_eq!(ask_deny.requests.model_calls, 3);
+    assert_eq!(ask_deny.tool_calls, 1);
     assert_eq!(base.tool_calls, 17);
     // Input is measured from the requests: every call re-sends the system prompt
     // and tools, so input dwarfs the old scripted 738 tokens.

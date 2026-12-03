@@ -423,7 +423,7 @@ mod tests {
         let off = TileView::off("internet_log", "x");
         assert_eq!(off.state, TileState::Off);
         assert_eq!(off.buttons[0].label, "Turn on");
-        assert!(TileView::unsupported("Open Loadout on the PC")
+        assert!(TileView::unsupported("Open Nyx Agent on the PC")
             .buttons
             .is_empty());
     }

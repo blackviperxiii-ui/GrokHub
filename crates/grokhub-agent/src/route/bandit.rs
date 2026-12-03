@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use super::guard::{self, ClassStats};
 use super::ladder::{self, rung, turn_hash, Band, Move};
 use super::policy::{self, Fit};
+use super::reactions::{self, ReactScore};
 use super::table::{self as rtable, RoutingTable};
 use super::{attention, local, providers, Route, RouteInput, Router};
 
@@ -214,6 +215,10 @@ pub struct State {
     pub cache_hit_pct: Option<f64>,
     #[serde(default)]
     pub contexts: BTreeMap<String, Ctx>,
+    /// 0.123: what reactions said of each arm per task type,
+    /// `{kind}|{model@effort}` ([`reactions`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, ReactScore>,
 }
 
 impl State {
@@ -302,6 +307,13 @@ fn thompson(cands: &[usize], post: &[(f64, f64)], rng: &mut Rng) -> usize {
 
 /// Pick an arm for `turn` from what `ctx` learned. Pure over `rng`.
 pub fn choose(turn: &Turn, ctx: &Ctx, rng: &mut Rng) -> Choice {
+    choose_with(turn, ctx, &BTreeMap::new(), rng)
+}
+
+/// [`choose`] with `bias` (arm id → score, [`reactions::bias`]) added to
+/// each eligible arm's posterior mean before the draws, so the logged
+/// propensity is the one the pick had. Bias never makes an arm eligible.
+pub fn choose_with(turn: &Turn, ctx: &Ctx, bias: &BTreeMap<String, f64>, rng: &mut Rng) -> Choice {
     let base = &turn.arms[turn.base];
     let stats = |i: usize| {
         ctx.arms
@@ -329,7 +341,11 @@ pub fn choose(turn: &Turn, ctx: &Ctx, rng: &mut Rng) -> Choice {
     };
     let post: Vec<(f64, f64)> = exploit
         .iter()
-        .map(|&i| posterior(stats(i), prior(&turn.arms[i], base)))
+        .map(|&i| {
+            let (mean, sd) = posterior(stats(i), prior(&turn.arms[i], base));
+            let nudge = bias.get(&turn.arms[i].id()).copied().unwrap_or(0.0);
+            (mean + nudge, sd)
+        })
         .collect();
     let roll = rng.f64();
     let mut mc = Rng::new(rng.next_u64());
@@ -566,8 +582,11 @@ pub fn read_log(config_dir: &Path) -> Vec<Line> {
         .collect()
 }
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 /// Keep the newest [`LOG_CAP`] lines.
 pub fn trim_log(config_dir: &Path) {
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lines = read_log(config_dir);
     if lines.len() <= LOG_CAP {
         return;
@@ -818,6 +837,8 @@ fn live_on() -> bool {
 #[derive(Debug, Clone, Default)]
 struct Pending {
     turn: u64,
+    /// When the turn's first call was steered (ms).
+    at: u64,
     ctx: String,
     arm: String,
     base: String,
@@ -891,7 +912,10 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
     let Some(line) = prev.and_then(|p| settle(&p, redo, now_ms)) else {
         return;
     };
-    let _ = append_line(&log_path(config_dir), &line);
+    {
+        let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = append_line(&log_path(config_dir), &line);
+    }
     if !line.hold {
         with_state(config_dir, |s| {
             s.learn(&line.ctx, &line.arm, line.r);
@@ -936,6 +960,7 @@ pub fn steer(
     let model = route.base.clone().unwrap_or_else(|| route.model.clone());
     let mut wait = Pending {
         turn: s.turn,
+        at: now_ms,
         ctx: s.ctx.clone(),
         arm: arm_id(&model, route.effort.as_deref()),
         p: 1.0,
@@ -948,10 +973,11 @@ pub fn steer(
         put(s.key, wait);
         return route;
     };
-    let (ctx, hit) = with_state(s.config_dir, |st| {
+    let (ctx, hit, bias) = with_state(s.config_dir, |st| {
         (
             st.contexts.get(&s.ctx).cloned().unwrap_or_default(),
             st.cache_hit_pct,
+            reactions::bias(&st.reactions, &s.ctx, now_ms),
         )
     });
     let hit = hit.map_or(policy::predicted_tokens(input.lane()).2, |h| {
@@ -967,7 +993,7 @@ pub fn steer(
         return route;
     }
     let mut rng = Rng::new(turn_hash(&format!("{}\u{1f}{}", s.key, s.turn)));
-    let c = choose(&turn, &ctx, &mut rng);
+    let c = choose_with(&turn, &ctx, &bias, &mut rng);
     let arm = &turn.arms[c.arm];
     let mut route = route;
     if c.arm != turn.base {
@@ -993,11 +1019,18 @@ pub fn steer(
     route
 }
 
+fn evict_oldest_if_full(map: &mut BTreeMap<String, Pending>, key: &str) {
+    if map.len() >= PENDING_CAP
+        && !map.contains_key(key)
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+}
+
 fn put(key: &str, p: Pending) {
     pending(|map| {
-        if map.len() >= PENDING_CAP && !map.contains_key(key) {
-            map.clear();
-        }
+        evict_oldest_if_full(map, key);
         map.insert(key.to_string(), p);
     });
 }
@@ -1023,6 +1056,25 @@ pub fn note_copy(key: &str) {
     });
 }
 
+/// 0.123: a message's vote moved from `old` to `new` (a reaction added,
+/// changed or taken back): its arm's score for its task type moves by the
+/// difference. Local file only.
+pub fn note_reaction(
+    config_dir: &Path,
+    old: Option<&grokhub_core::chat_meta::ReactionRow>,
+    new: Option<&grokhub_core::chat_meta::ReactionRow>,
+    now_ms: u64,
+) {
+    if !live_on() || old == new {
+        return;
+    }
+    with_state(config_dir, |s| {
+        if reactions::apply(&mut s.reactions, old, new, now_ms) {
+            save_state(config_dir, s);
+        }
+    });
+}
+
 /// C11: shadow candidate `cand` would have picked `arm` on `key`'s turn.
 pub fn note_shadow(key: &str, turn: u64, cand: &str, arm: String) {
     pending(|map| {
@@ -1030,6 +1082,17 @@ pub fn note_shadow(key: &str, turn: u64, cand: &str, arm: String) {
             p.shadow.insert(cand.to_string(), arm);
         }
     });
+}
+
+/// The task type and `model@effort` arm of `key`'s turn the learner saw at or
+/// after `since_ms`: `None` for a turn it never saw or skipped, so an older
+/// turn's arm never stands in for this one.
+pub fn pending_arm(key: &str, since_ms: u64) -> Option<(String, String)> {
+    pending(|map| {
+        let p = map.get(key).filter(|p| !p.skip && p.at >= since_ms)?;
+        let kind = p.ctx.split('|').nth(1).filter(|k| !k.is_empty())?;
+        Some((kind.to_string(), p.arm.clone()))
+    })
 }
 
 /// `key`'s turn `turn` is not the learner's: nothing about it is logged or

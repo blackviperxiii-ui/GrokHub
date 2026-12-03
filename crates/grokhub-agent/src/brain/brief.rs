@@ -882,7 +882,7 @@ fn carries_on(t: &str, input: &BriefInput<'_>) -> bool {
         "keep at it",
     ];
     let Some(lead) = LEADS.iter().find(|l| t.starts_with(**l)) else {
-        return false;
+        return stalled_nudge(t);
     };
     let rest = t[lead.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
     rest.is_empty()
@@ -895,10 +895,67 @@ fn carries_on(t: &str, input: &BriefInput<'_>) -> bool {
         .is_none()
 }
 
+/// Phrases a person says to an agent that stopped before it was done.
+const STALLED_NUDGES: &[&str] = &[
+    "keep going",
+    "continue",
+    "dont stop",
+    "don't stop",
+    "you stopped",
+    "until done",
+    "until it's done",
+    "until its done",
+];
+
+/// "you stopped again keep going", "dont stop until done": a short line that
+/// holds a stalled-agent nudge anywhere in it. A question, a line that opens
+/// with a task verb ("fix the stop button label") and a long line are asks.
+fn stalled_nudge(t: &str) -> bool {
+    let plain = t.replace('\u{2019}', "'");
+    let spoken: String = plain
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let ws: Vec<&str> = spoken.split_whitespace().collect();
+    let Some(first) = ws.first() else {
+        return false;
+    };
+    if ws.len() > 8
+        || plain.contains('?')
+        || QUESTION_WORDS.contains(first)
+        || TASK_VERBS.contains(first)
+    {
+        return false;
+    }
+    let padded = format!(" {} ", ws.join(" "));
+    STALLED_NUDGES
+        .iter()
+        .any(|n| padded.contains(&format!(" {n} ")))
+}
+
 /// "continue", "keep going, act now": the person asks to go on with the open
 /// work (not just "ok"), so a checklist left open stays the run's to finish.
 pub fn is_go_on(text: &str) -> bool {
     carries_on(&text.trim().to_lowercase(), &BriefInput::default())
+}
+
+/// The earlier real ask a go-on line carries on ("you stopped again keep
+/// going" after "you have a card in the notion command center"), or `None`
+/// when the line is a new ask, there is no earlier ask, or the run is background.
+pub fn carried_ask<'a>(input: &BriefInput<'a>) -> Option<&'a str> {
+    if input.background || input.recent.is_empty() {
+        return None;
+    }
+    if !carries_on(&input.text.trim().to_lowercase(), input) {
+        return None;
+    }
+    last_real_ask(input)
 }
 
 /// A line that only says go on: a bare follow-up, a go-ahead or a nudge.
@@ -1826,16 +1883,16 @@ mod tests {
                 "library",
                 "calm",
             ),
-            // Cabin app name "Loadout" must not steal the PC/parts playbook.
+            // Cabin app name "Nyx Agent" must not steal the PC/parts playbook.
             (
-                "open Loadout settings",
+                "open Nyx Agent settings",
                 Intent::Task,
                 Care::Careful,
                 "general",
                 "calm",
             ),
             (
-                "Loadout won't start",
+                "Nyx Agent won't start",
                 Intent::Repair,
                 Care::Critical,
                 "general",
@@ -1988,6 +2045,73 @@ mod tests {
         .unwrap();
         assert_eq!((b.intent, b.domain.as_str()), (Intent::Repair, "general"));
         assert!(!is_follow_up(wifi));
+    }
+
+    #[test]
+    fn a_stalled_agent_nudge_carries_the_earlier_ask() {
+        let ask = "rename the photos in my Downloads folder by date".to_string();
+        let recent = [ask.clone()];
+        let asked = rules(&BriefInput {
+            text: &ask,
+            ..Default::default()
+        })
+        .unwrap();
+        for text in [
+            "you stopped again keep going",
+            "You stopped again, keep going!",
+            "dont stop until done",
+            "don't stop until it's done",
+            "you stopped",
+        ] {
+            assert!(is_follow_up(text), "{text}");
+            assert!(is_go_on(text), "{text}");
+            let b = rules(&BriefInput {
+                text,
+                recent: &recent,
+                ..Default::default()
+            })
+            .unwrap_or_else(|| panic!("{text}: no brief"));
+            assert_eq!(short(&b).0, short(&asked).0, "{text}");
+            assert_eq!(short(&b).2, short(&asked).2, "{text}");
+            assert_eq!(
+                carried_ask(&BriefInput {
+                    text,
+                    recent: &recent,
+                    ..Default::default()
+                }),
+                Some(ask.as_str()),
+                "{text}"
+            );
+        }
+        // Nothing earlier, a background run, or a new ask carries nothing.
+        assert_eq!(carried_ask(&input("you stopped again keep going")), None);
+        assert_eq!(
+            carried_ask(&BriefInput {
+                text: "keep going",
+                recent: &recent,
+                background: true,
+                ..Default::default()
+            }),
+            None
+        );
+        for text in [
+            "why did you stop?",
+            "fix the stop button label",
+            "stop",
+            "what does keep going mean in this file?",
+            "rename my photos and keep going through the whole drive until done with the backup too",
+        ] {
+            assert!(!is_go_on(text), "{text}");
+            assert_eq!(
+                carried_ask(&BriefInput {
+                    text,
+                    recent: &recent,
+                    ..Default::default()
+                }),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[test]

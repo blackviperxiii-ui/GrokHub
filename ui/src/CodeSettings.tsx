@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { CodeSecrets } from "./CodeSecrets";
 import { Toggle } from "./Toggle";
+import "./Code.css";
 
 export const CODE_SETTINGS_NOTE =
   "The first test run in a project asks and shows the exact command. After that, the same command runs without asking until you change it or turn this off.";

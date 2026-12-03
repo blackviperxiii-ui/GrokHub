@@ -18,16 +18,17 @@ use crate::redact::is_plain_text;
 
 /// The rule added to the chat's cached system prompt while the trailer is on.
 pub const CHIP_TRAILER_RULE: &str = "\
-End every reply with a hidden block the app turns into tap buttons:
+Chips are optional. Only when a concrete next step is obvious, end with a <chips> \
+block of 1 to 3 lines; otherwise write nothing (no block, no tags). Never in small \
+talk, feelings or hanging out.
 <chips>
 kind|target|label
 </chips>
-Give 0 to 3 lines, none when no next step is obvious. kind is ask (target is \
-the whole next message the person would send) or open (target is one of: \
-settings, imagine, history, workboard, pulse, skills, automations). label is \
-2 to 5 plain words. Each line is a different next step. Never restate your \
-reply, name only things already in this chat, never offer to send, delete, \
-pay or buy, and write nothing after the block.";
+kind is ask (target is the whole next message the person would send) or open (target \
+is one of: settings, imagine, history, workboard, pulse, skills, automations). label \
+is 2 to 5 plain words. Each line is a different next step. Never restate your reply, \
+name only things already in this chat, never offer to send, delete, pay or buy, and \
+write nothing after the block.";
 
 const OPEN: &str = "<chips>";
 const CLOSE: &str = "</chips>";
@@ -134,7 +135,17 @@ pub fn split_chip_trailer(text: &str) -> (String, String) {
     let mut shown = filter.feed(text);
     let (tail, block) = filter.finish();
     shown.push_str(&tail);
+    // An empty `<chips></chips>` is not part of the reply. Trim only then, so a
+    // real block can still leave the newline that sat in front of it.
+    if text.contains(OPEN) && block.lines().all(|line| line.trim().is_empty()) {
+        shown = shown.trim_end().to_string();
+    }
     (shown, block)
+}
+
+/// The trailer filter kept a `<chips>` block and it had no lines.
+pub fn chip_block_empty(block: &str) -> bool {
+    !block.is_empty() && block.lines().all(|line| line.trim().is_empty())
 }
 
 /// The block's lines as chips. Each is checked like any chip copy, a page must
@@ -457,6 +468,19 @@ mod tests {
         };
         assert!(!review_chip_trailer(&mut mem, 100));
         assert!(chip_trailer_on(&mem, 100));
+    }
+
+    #[test]
+    fn an_empty_chips_block_leaves_same_here_and_the_rule_is_one_sentence() {
+        let (shown, block) = split_chip_trailer("Same here.\n<chips>\n</chips>");
+        assert_eq!(shown, "Same here.");
+        assert!(chip_block_empty(&block));
+        assert_eq!(parse_chip_trailer(&block).len(), 0);
+        assert_eq!(
+            CHIP_TRAILER_RULE.matches("otherwise write nothing").count(),
+            1
+        );
+        assert!(!CHIP_TRAILER_RULE.contains("End every reply with a hidden block"));
     }
 
     #[test]

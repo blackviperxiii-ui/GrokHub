@@ -976,7 +976,7 @@ mod tests {
         assert!(!md.contains("## Projects touched"), "{md}");
         assert!(!md.contains("## Prints made"), "{md}");
         assert!(!md.contains("## Disk freed"), "{md}");
-        assert!(md.contains("## Top Loadout tasks"), "{md}");
+        assert!(md.contains("## Top Nyx Agent tasks"), "{md}");
     }
 
     #[test]

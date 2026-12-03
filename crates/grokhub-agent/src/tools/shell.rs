@@ -28,7 +28,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine (prompts for confirmation when required)."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, a hard step: backed up first, or refused with the reason when it can't be."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -1468,6 +1468,47 @@ pub(crate) fn plain_dir(path: &str) -> String {
     }
 }
 
+/// Opens every agent and hook script: UTF-8 in and out, so text that
+/// isn't ASCII survives the pipes (Windows PowerShell 5.1 otherwise uses
+/// the console's OEM code page and the output decodes as `?`), and no
+/// progress records, which reach a piped stderr as CLIXML noise. Plain
+/// .NET calls, so no module loads for it. On a line of its own, so an
+/// error shows the command's whole line and the right column. Each
+/// switch is tried on its own, so one that fails leaves the others.
+#[cfg(any(windows, test))]
+const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
+
+/// Closes every agent and hook script so the process exit code is the exit
+/// code of the last command the agent wrote, as in bash. Windows PowerShell
+/// 5.1 otherwise ends a `-EncodedCommand` run with 1 whenever `$?` is false,
+/// and wraps each stderr line of `native 2>&1` (cargo's progress, say) as an
+/// error record that turns `$?` false although the program exited 0.
+///
+/// - `$?` true: the last statement worked, so 0. A `$LASTEXITCODE` left by an
+///   earlier program never leaks into a later cmdlet.
+/// - `$?` false and the last program's code is not 0: that code.
+/// - `$?` false, a program ran and exited 0, and the newest error record is
+///   absent or came from a program's stderr: 0. Only stderr text failed `$?`.
+/// - Anything else (a failed cmdlet, `Write-Error`, no program run): 1.
+///
+/// An `exit N` in the command ends the process before this runs.
+#[cfg(any(windows, test))]
+const PS_EXIT_EPILOGUE: &str = "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\nif ($GrokHubOk) { exit 0 }\nif ($GrokHubCode -is [int] -and $GrokHubCode -ne 0) { exit $GrokHubCode }\nif ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\nexit 1\n";
+
+/// `command` followed by the exit-code epilogue, on a line of its own so a
+/// trailing `#` comment cannot swallow it.
+#[cfg(any(windows, test))]
+fn with_exit_epilogue(command: &str) -> String {
+    format!("{command}\n{PS_EXIT_EPILOGUE}")
+}
+
+/// The whole script PowerShell runs for `command`: the prelude, the command,
+/// then the epilogue.
+#[cfg(any(windows, test))]
+fn ps_script(command: &str) -> String {
+    format!("{PS_PRELUDE}{}", with_exit_epilogue(command))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1726,6 +1767,96 @@ mod tests {
             started.elapsed()
         );
         assert!(out.text.starts_with("killed"), "{}", out.text);
+    }
+
+    #[test]
+    fn the_powershell_script_for_cargo_test_is_the_prelude_the_command_and_the_exit_epilogue() {
+        let expected = concat!(
+            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n",
+            "cargo test\n",
+            "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\n",
+            "if ($GrokHubOk) { exit 0 }\n",
+            "if ($GrokHubCode -is [int] -and $GrokHubCode -ne 0) { exit $GrokHubCode }\n",
+            "if ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\n",
+            "exit 1\n",
+        );
+        assert_eq!(super::ps_script("cargo test"), expected);
+    }
+
+    #[test]
+    fn a_command_ending_in_a_comment_keeps_the_epilogue_on_its_own_line() {
+        let script = super::with_exit_epilogue("cargo test # all of it");
+        assert_eq!(
+            script.lines().next(),
+            Some("cargo test # all of it"),
+            "{script}"
+        );
+        assert_eq!(
+            script.lines().nth(1),
+            Some("$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }"),
+            "{script}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bash_command_that_exits_4_still_reports_4() {
+        let dir = scratch("bash-exit-4");
+        let out = run(&dir, &json!({"command": "bash -c \"exit 4\""}), &|| false);
+        assert!(out.failed, "{}", out.text);
+        assert!(out.text.starts_with("exit 4"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first line of a shell result, `exit N`, for a command run through
+    /// the real tool on Windows PowerShell.
+    #[cfg(windows)]
+    fn windows_exit_line(tag: &str, command: &str) -> String {
+        let dir = scratch(tag);
+        let out = run(&dir, &json!({"command": command}), &|| false);
+        let _ = std::fs::remove_dir_all(dir);
+        out.text.lines().next().unwrap_or_default().to_string()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_exit_codes_are_those_of_the_last_command() {
+        for (command, line) in [
+            (r#"cmd /c "exit 0""#, "exit 0"),
+            (r#"cmd /c "echo err 1>&2 & exit 0""#, "exit 0"),
+            (r#"cmd /c "echo err 1>&2 & exit 0" 2>&1"#, "exit 0"),
+            (
+                r#"cmd /c "echo err 1>&2 & exit 0" 2>&1 | Select-Object -Last 1"#,
+                "exit 0",
+            ),
+            (r#"cmd /c "exit 3""#, "exit 3"),
+            (r#"cmd /c "exit 3"; Get-Date"#, "exit 0"),
+            ("Write-Error boom", "exit 1"),
+            ("exit 7", "exit 7"),
+        ] {
+            assert_eq!(windows_exit_line("exit-codes", command), line, "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tool_result_shows_exit_3_for_a_failing_command_and_exit_0_for_a_passing_one() {
+        let dir = scratch("exit-result");
+        let bad = run(&dir, &json!({"command": r#"cmd /c "exit 3""#}), &|| false);
+        assert!(bad.failed, "{}", bad.text);
+        assert!(bad.text.starts_with("exit 3"), "{}", bad.text);
+        let good = run(&dir, &json!({"command": r#"cmd /c "exit 0""#}), &|| false);
+        assert!(!good.failed, "{}", good.text);
+        assert!(good.text.starts_with("exit 0"), "{}", good.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_command_keeps_the_exit_code() {
+        let filler = "a".repeat(14_000);
+        let command = format!("$x = '{filler}'; cmd /c \"exit 5\"");
+        assert_eq!(windows_exit_line("exit-long", &command), "exit 5");
     }
 
     /// Where the process container can't start PowerShell, the first try falls
@@ -2276,6 +2407,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use super::{ps_script, with_exit_epilogue, PS_PRELUDE};
     use base64::Engine;
     use windows_sys::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -2368,6 +2500,15 @@ mod win {
         }
         wide.push(0);
         wide
+    }
+
+    fn env_block_ptr(env_block: &[u16], flags: &mut u32) -> *const core::ffi::c_void {
+        if env_block.len() <= 2 {
+            ptr::null()
+        } else {
+            *flags |= CREATE_UNICODE_ENVIRONMENT;
+            env_block.as_ptr().cast()
+        }
     }
 
     #[cfg(test)]
@@ -2541,10 +2682,13 @@ mod win {
         let exe = powershell_exe();
         let line = format!(
             "\"{exe}\" -NoProfile -NonInteractive -EncodedCommand {}",
-            encode_ps(command)
+            encode_ps(&with_exit_epilogue(command))
         );
         let dir = super::plain_dir(&cwd.display().to_string());
-        let env = crate::sandbox::windows::proxy_env(plan);
+        let env: Vec<(String, String)> = crate::package_age::env()
+            .into_iter()
+            .chain(crate::sandbox::windows::proxy_env(plan))
+            .collect();
         let mut proc = crate::sandbox::mxc::spawn(plan, &dir, line, &env)?;
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
@@ -2712,12 +2856,7 @@ mod win {
                 let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
                 let env_block = env_wide(env);
                 let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
-                let env_ptr: *const core::ffi::c_void = if env.is_empty() {
-                    ptr::null()
-                } else {
-                    flags |= CREATE_UNICODE_ENVIRONMENT;
-                    env_block.as_ptr().cast()
-                };
+                let env_ptr = env_block_ptr(&env_block, &mut flags);
                 let created = create_process(
                     token,
                     &app,
@@ -2931,14 +3070,6 @@ mod win {
         format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
     }
 
-    /// Opens every agent and hook script: UTF-8 in and out, so text that
-    /// isn't ASCII survives the pipes (Windows PowerShell 5.1 otherwise uses
-    /// the console's OEM code page and the output decodes as `?`), and no
-    /// progress records, which reach a piped stderr as CLIXML noise. Plain
-    /// .NET calls, so no module loads for it. On a line of its own, so an
-    /// error shows the command's whole line and the right column. Each
-    /// switch is tried on its own, so one that fails leaves the others.
-    pub(super) const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
     /// CreateProcess takes 32,767 UTF-16 units for the whole command line.
     pub(super) const CMDLINE_MAX: usize = 32_000;
 
@@ -2954,10 +3085,10 @@ mod win {
         let line = |script: &str| {
             format!(
                 "\"{exe}\" -NoProfile -NonInteractive -EncodedCommand {}",
-                encode_ps(&format!("{PS_PRELUDE}{script}"))
+                encode_ps(script)
             )
         };
-        let direct = line(command);
+        let direct = line(&ps_script(command));
         if direct.len() <= CMDLINE_MAX {
             return Ok(direct);
         }
@@ -2972,11 +3103,11 @@ mod win {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&path, command.as_bytes())
+        std::fs::write(&path, with_exit_epilogue(command).as_bytes())
             .map_err(|err| format!("could not stage a long command: {err}"))?;
         let quoted = path.display().to_string().replace('\'', "''");
         Ok(line(&format!(
-            "$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
+            "{PS_PRELUDE}$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
         )))
     }
 
@@ -3137,12 +3268,7 @@ mod win {
             si.hStdError = guard.stderr_write;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
-            let env_ptr: *const core::ffi::c_void = if env.is_empty() {
-                ptr::null()
-            } else {
-                flags |= CREATE_UNICODE_ENVIRONMENT;
-                env_block.as_ptr().cast()
-            };
+            let env_ptr = env_block_ptr(&env_block, &mut flags);
             let created = create_process(
                 token,
                 &app,
@@ -3300,5 +3426,19 @@ mod win {
         }
         assert!(!process_alive(pid), "child {pid} still alive");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn env_block_ptr_enables_unicode_env_when_extra_is_empty() {
+        let block = super::win::env_wide(&[]);
+        assert!(
+            block.len() > 2,
+            "package_age env entries should populate env_wide"
+        );
+        let mut flags = 0u32;
+        let ptr = super::win::env_block_ptr(&block, &mut flags);
+        assert!(!ptr.is_null());
+        assert_ne!(flags, 0);
     }
 }

@@ -1,5 +1,5 @@
-//! Code tab Settings panel commands: per-project toggles (`localOnlyNonstop`
-//! and `backupBeforeRisky`), backup listing with retention warning, and
+//! Code tab Settings panel commands: per-project settings (`localOnlyNonstop`
+//! and the stop limits), backup listing with retention warning, and
 //! one-click backup restore.
 
 use crate::{off_main, workspace, ShellState};

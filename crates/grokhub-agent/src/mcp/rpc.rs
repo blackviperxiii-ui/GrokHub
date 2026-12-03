@@ -357,8 +357,7 @@ fn parse_hints(item: &Value) -> ToolHints {
     ToolHints {
         // Older servers put `readOnlyHint` on the tool itself.
         read_only: hint("readOnlyHint")
-            .or_else(|| item.get("readOnlyHint").and_then(Value::as_bool))
-            .unwrap_or(false),
+            .or_else(|| item.get("readOnlyHint").and_then(Value::as_bool)),
         destructive: hint("destructiveHint"),
         idempotent: hint("idempotentHint"),
         open_world: hint("openWorldHint"),
@@ -423,12 +422,11 @@ pub(crate) struct RawTool {
     pub ui: Option<super::apps::UiMeta>,
 }
 
-/// A tool's `annotations` hints. The server sets them, so they can only make
-/// the gate stricter: `readOnlyHint` never skips a card, `destructiveHint:
-/// true` keeps the card even under Always.
+/// A tool's `annotations` hints, as the server set them. `None` means the
+/// server did not say.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolHints {
-    pub read_only: bool,
+    pub read_only: Option<bool>,
     pub destructive: Option<bool>,
     pub idempotent: Option<bool>,
     pub open_world: Option<bool>,
@@ -440,6 +438,40 @@ impl ToolHints {
     pub fn is_destructive(&self) -> bool {
         self.destructive == Some(true)
     }
+
+    /// The server said `readOnlyHint: true`.
+    pub fn says_read_only(&self) -> bool {
+        self.read_only == Some(true)
+    }
+
+    /// The tool only reads, so it runs in every phase. The server's
+    /// `readOnlyHint` decides, never over `destructiveHint: true`. A server
+    /// that sent no `readOnlyHint` leaves it to the tool's own name: a read
+    /// verb first, after the server's own prefix. Anything else is a write.
+    pub fn reads_only(&self, server: &str, raw: &str) -> bool {
+        if self.is_destructive() {
+            return false;
+        }
+        self.read_only.unwrap_or_else(|| read_verb(server, raw))
+    }
+}
+
+const READ_VERBS: [&str; 10] = [
+    "search", "fetch", "get", "list", "read", "query", "find", "describe", "view", "retrieve",
+];
+
+/// `notion-get-enabled-skills` on server `notion` and `get_me` start with a
+/// read verb; `notion-update-page` and `delete_file` do not.
+fn read_verb(server: &str, raw: &str) -> bool {
+    let name = raw.to_ascii_lowercase();
+    let mut words = name.split(['-', '_']);
+    let first = words.next().unwrap_or_default();
+    let verb = if first == server.to_ascii_lowercase() {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    READ_VERBS.contains(&verb)
 }
 
 /// A tool icon from `tools/list`: `src` is an `https:` URL or a `data:image/` URI.
@@ -542,6 +574,29 @@ pub(crate) fn complete(server: &str, result: Value) -> Result<Value, String> {
             "MCP server `{server}` sent a result of type {}",
             one_line(other, 40)
         )),
+    }
+}
+
+/// How long a `tasks/cancel` sent on a stop waits for the server's answer.
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn never() -> bool {
+    false
+}
+
+/// The wait and stop one request of a tool call's exchange gets. A stop
+/// sends `tasks/cancel` for every open task ([`super::tasks`]), so that
+/// request must reach the server: the stop does not cut it off (on stdio it
+/// would kill the server first), and a short wait bounds it instead.
+pub(crate) fn wait_of<'a>(
+    method: &str,
+    timeout: std::time::Duration,
+    stop: &'a dyn Fn() -> bool,
+) -> (std::time::Duration, &'a dyn Fn() -> bool) {
+    if method == "tasks/cancel" {
+        (timeout.min(CANCEL_WAIT), &never)
+    } else {
+        (timeout, stop)
     }
 }
 
@@ -947,7 +1002,7 @@ mod tests {
         assert_eq!(
             weather.hints,
             ToolHints {
-                read_only: false,
+                read_only: Some(false),
                 destructive: Some(true),
                 idempotent: Some(true),
                 open_world: Some(false),
@@ -976,7 +1031,7 @@ mod tests {
         assert_eq!(
             old.hints,
             ToolHints {
-                read_only: true,
+                read_only: Some(true),
                 ..ToolHints::default()
             }
         );

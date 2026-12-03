@@ -173,13 +173,15 @@ pub fn result_for(dir: &Path, file: &str) -> Option<Outcome> {
         .filter(|o| o.prompt_set == PROMPT_SET)
 }
 
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Keep `o` for the model in `file`.
 pub fn save(dir: &Path, file: &str, o: Outcome) -> std::io::Result<()> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(dir);
     all.insert(file.to_string(), o);
-    std::fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(&all).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join(RESULTS_FILE), json)
+    crate::pulse_writer::write_atomic(&dir.join(RESULTS_FILE), &json).map_err(std::io::Error::other)
 }
 
 /// The model in `file` still needs the check: a chat model with no result

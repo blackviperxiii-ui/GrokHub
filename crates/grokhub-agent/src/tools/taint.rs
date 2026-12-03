@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use super::fence;
 
@@ -84,6 +86,9 @@ pub(crate) fn spooled(path: &str) -> bool {
 }
 
 fn update(workspace: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
+    static TAINT_LOCK: Mutex<()> = Mutex::new(());
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let _guard = TAINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut marks = load(workspace);
     let before = marks.clone();
     change(&mut marks);
@@ -101,9 +106,10 @@ fn update(workspace: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
         let _ = std::fs::create_dir_all(parent);
     }
     let body: String = marks.iter().map(|line| format!("{line}\n")).collect();
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -140,6 +146,33 @@ mod tests {
             is_tainted(&ws, &spooled),
             "spooled outputs are outside text"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn concurrent_updates_preserve_all_taint_marks() {
+        let ws = crate::harness::test_dir("taint-concurrent");
+        let files: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let p = ws.join(format!("f{i}.txt"));
+                std::fs::write(&p, "x").unwrap();
+                p
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for f in &files {
+                let ws = &ws;
+                scope.spawn(move || {
+                    fence::reset_run_nonce_for_tests();
+                    let _ = fence::fence("web_fetch", "outside");
+                    after_write(ws, f, true);
+                    fence::reset_run_nonce_for_tests();
+                });
+            }
+        });
+        for f in &files {
+            assert!(is_tainted(&ws, f), "lost mark for {}", f.display());
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

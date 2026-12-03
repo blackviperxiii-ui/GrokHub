@@ -4,10 +4,9 @@
 //! One episode is one trace: every span of a desktop task started while
 //! desktop control is on carries the same `episode` id, across turns, Steers
 //! and pauses. The kernel loop is observe → propose tool → gate → execute (or
-//! park) → observe → claim. It stops only when the worker returns no tools
+//! refuse) → observe → claim. It stops only when the worker returns no tools
 //! and VerifyGate passes; `GOAL_COMPLETE` counts only after `VERIFY_OK`.
-//! Halt, Stop, or [`EPISODE_IDLE`] without a step also end it; an open park
-//! keeps it from ending idle. An unanswered hard step parks only itself.
+//! Halt, Stop, or [`EPISODE_IDLE`] without a step also end it.
 //!
 //! There is no step or wall-time cap. A loop (an identical call failing
 //! twice, the same call changing nothing three times, the same failure three
@@ -21,7 +20,8 @@
 //! re-plan is counted ([`Episode::note_replan`]): the [`REPLAN_END`]th in a
 //! row with no step that moved, and no Steer, ends the episode with a named
 //! note instead. Every step goes through `harness::decide`; the episode adds
-//! no executor and no bypass. Hard class always parks.
+//! no executor and no bypass. A hard step runs on its rail, behind
+//! AutoBackup, or is refused; none waits for a person.
 
 mod kernel;
 pub mod lessons;
@@ -36,9 +36,8 @@ use std::time::Duration;
 use crate::harness::{Ladder, Origin, Span};
 
 pub use kernel::{
-    fan_out, run_episode, step_span, EpisodeOut, EpisodeStop, FileParks, KernelIn, Parks,
-    CHECKER_ERROR, DEAD_WORKER, EPISODE_RULES, FANOUT_CAPPED, STILL_WAITING, VERIFY_REJECT,
-    WAITING_ON_YOU,
+    fan_out, run_episode, step_span, EpisodeOut, EpisodeStop, KernelIn, CHECKER_ERROR, DEAD_WORKER,
+    EPISODE_RULES, FANOUT_CAPPED, VERIFY_REJECT,
 };
 pub use verify::{
     parse_verdict, verify_call, verify_call_at, verify_gate, Observation, Verdict,
@@ -70,9 +69,6 @@ pub const EPISODE_IDLE: Duration = Duration::from_secs(10 * 60);
 pub const FANOUT_CAP: usize = 20;
 /// Span tool for episode markers (`begin`, `end`, `fold`).
 pub const EPISODE_TOOL: &str = "episode";
-/// Park ids the episode kernel posts. The cabin card answers them; the
-/// kernel writes their spans.
-pub const PARK_PREFIX: &str = "epk-";
 /// How much of a goal or goal step a span keeps.
 pub const GOAL_CAP: usize = 200;
 /// How much of a goal or Steer the worker and the checker see. A 400-char
@@ -120,25 +116,6 @@ impl EpisodeEnd {
             Self::Unconfirmed => "unconfirmed",
         }
     }
-}
-
-/// One hard step waiting on the user's card. The raw args stay in memory to
-/// run the step once on Approve; spans and the park file get redacted args.
-/// Past the approval TTL it stays parked (`waiting`): not run, but a late
-/// Approve still runs it once.
-#[derive(Debug, Clone)]
-pub struct OpenPark {
-    pub id: String,
-    pub step: u32,
-    pub tool: String,
-    pub args: String,
-    pub args_redacted: String,
-    /// What the card names (redacted).
-    pub action: String,
-    pub class: crate::harness::HardClass,
-    pub parked_ms: u64,
-    pub goal_step: String,
-    pub waiting: bool,
 }
 
 /// The fixed shape every step records: goal step, tool, decision,
@@ -205,7 +182,6 @@ pub struct Episode {
     /// Steps in a row that moved nothing (see [`Episode::note_progress`]).
     pub stall: u32,
     pub ended: Option<EpisodeEnd>,
-    pub parks: Vec<OpenPark>,
     pub ladder: Ladder,
     /// A ladder repair prompt for the next step.
     pub note: Option<String>,
@@ -229,8 +205,8 @@ pub struct Episode {
     pub(crate) replan_unheard: bool,
     /// The `episode_id`s of the past lessons this episode started with.
     pub used_lessons: Vec<String>,
-    /// The latest batch's non-desktop results (or a park settle's). A
-    /// desktop or look-only step, a park or a deny leaves them as they are.
+    /// The latest batch's non-desktop results. A desktop or look-only step
+    /// or a deny leaves them as they are.
     pub(crate) outputs: Vec<StepOutput>,
     /// Compact recap of recent chat turns (user + assistant replies + goal) so
     /// a resumed or newly armed episode retains chat context.
@@ -255,7 +231,6 @@ impl Episode {
             steps: 0,
             stall: 0,
             ended: None,
-            parks: Vec::new(),
             ladder: Ladder::new(),
             note: None,
             turn: 0,
@@ -273,18 +248,10 @@ impl Episode {
     }
 
     /// Count one recorded step toward a stall. A step moved when the screen
-    /// changed, or when there was no screen reading and it didn't fail. A
-    /// park is neutral. True when [`STALL_REPLAN`] steps in a row moved
-    /// nothing; the count then starts over.
-    pub fn note_progress(
-        &mut self,
-        decision: &str,
-        ui_changed: Option<bool>,
-        failed: bool,
-    ) -> bool {
-        if decision == "park" {
-            return false;
-        }
+    /// changed, or when there was no screen reading and it didn't fail.
+    /// True when [`STALL_REPLAN`] steps in a row moved nothing; the count
+    /// then starts over.
+    pub fn note_progress(&mut self, ui_changed: Option<bool>, failed: bool) -> bool {
         let moved = match ui_changed {
             Some(changed) => changed,
             None => !failed,
@@ -345,7 +312,7 @@ impl Episode {
             && now_ms.saturating_sub(self.last_ms) >= EPISODE_IDLE.as_millis() as u64
     }
 
-    /// A Steer or a new message: same episode, same parks, new goal step.
+    /// A Steer or a new message: same episode, new goal step.
     /// It also starts the re-plan count over.
     pub fn steer(&mut self, note: &str, held: &[String]) {
         let note = cap_text(note, held);

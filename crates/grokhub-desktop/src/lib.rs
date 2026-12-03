@@ -297,6 +297,67 @@ pub fn resolve_bin(name: &str) -> Option<std::path::PathBuf> {
     )
 }
 
+#[cfg(unix)]
+pub(crate) enum RunBinErr {
+    Spawn(String),
+    Timeout,
+}
+
+#[cfg(unix)]
+pub(crate) fn run_bin_raw(
+    bin: &str,
+    args: &[String],
+    ms: u64,
+) -> Result<std::process::Output, RunBinErr> {
+    let program = resolve_bin(bin).unwrap_or_else(|| std::path::PathBuf::from(bin));
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| RunBinErr::Spawn(format!("{bin}: {err}")))?;
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(RunBinErr::Timeout);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(RunBinErr::Spawn(format!("{bin}: {err}")));
+            }
+        }
+    }?;
+    let stdout = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Move files to the trash (Linux) or the Recycle Bin (Windows). Refuses
 /// on Windows when a path's Recycle Bin is missing or turned off, where it
 /// would delete for good.
@@ -1191,7 +1252,7 @@ mod tests {
     fn desktop_entry_allows_kwin_screenshot2() {
         let text = include_str!("../../../packaging/grokhub-shell.desktop");
         assert!(text.lines().any(|line| line == "Version=1.5"));
-        assert!(text.lines().any(|line| line == "Name=Loadout"));
+        assert!(text.lines().any(|line| line == "Name=Nyx Agent"));
         assert!(text.lines().any(|line| line == "Exec=grokhub-shell %u"));
         assert!(text
             .lines()

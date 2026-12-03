@@ -408,8 +408,9 @@ struct Pending {
     turn: u64,
     v: Vec<f32>,
     read: AskRead,
-    /// The rung of the turn's first routed call, then its latest.
+    /// The rung of the turn's first routed call, its highest, and its latest.
     start: Option<usize>,
+    peak: usize,
     last: usize,
     ok: bool,
     cancelled: bool,
@@ -430,7 +431,7 @@ fn settled(p: &Pending, redo: bool, now_ms: u64) -> Option<Entry> {
     if p.cancelled || !p.ok {
         return None;
     }
-    let ok = !redo && !(p.trouble && p.last <= start);
+    let ok = !redo && !(p.trouble && p.peak <= start);
     Some(Entry {
         v: p.v.clone(),
         kind: p.read.kind,
@@ -494,6 +495,7 @@ pub fn blend_turn(
                 v,
                 read: read.clone(),
                 start: None,
+                peak: 0,
                 last: 0,
                 ok: false,
                 cancelled: false,
@@ -509,6 +511,7 @@ pub fn note_rung(key: &str, turn: u64, rung: usize) {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = pending.get_mut(key).filter(|p| p.turn == turn) {
         p.start.get_or_insert(rung);
+        p.peak = p.peak.max(rung);
         p.last = rung;
     }
 }
@@ -519,25 +522,27 @@ pub fn note_start(key: &str, turn: u64, rung: usize) {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = pending.get_mut(key).filter(|p| p.turn == turn) {
         p.start = Some(rung);
+        p.peak = p.peak.max(rung);
         p.last = rung;
     }
 }
 
-/// C10: a step of `key`'s waiting turn hit trouble.
-pub fn note_trouble(key: &str) {
+/// C10: a step of `key`'s waiting turn `turn` hit trouble.
+pub fn note_trouble(key: &str, turn: u64) {
     if let Some(p) = PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(key)
+        .filter(|p| p.turn == turn)
     {
         p.trouble = true;
     }
 }
 
-/// How the latest call of `key`'s turn ended.
-pub fn note_done(key: &str, ok: bool, cancelled: bool) {
+/// How the latest call of `key`'s turn `turn` ended.
+pub fn note_done(key: &str, turn: u64, ok: bool, cancelled: bool) {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = pending.get_mut(key) {
+    if let Some(p) = pending.get_mut(key).filter(|p| p.turn == turn) {
         p.ok = ok;
         p.cancelled |= cancelled;
     }

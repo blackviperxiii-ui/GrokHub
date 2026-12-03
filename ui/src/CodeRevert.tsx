@@ -65,13 +65,11 @@ export function CodeRevert({ onReverted, refreshKey = 0 }: { onReverted?: () => 
       <p className="note">{REVERT_RULES}</p>
       {commits && commits.length === 0 && <p className="empty">{REVERT_EMPTY}</p>}
       {commits && commits.length > 0 && (
-        <ul className="rows" style={{ paddingLeft: 0, listStyle: "none" }} aria-label="Commits on this branch">
+        <ul className="rows code-commit-list" aria-label="Commits on this branch">
           {commits.map((c) => (
-            <li key={c.sha} style={{ display: "flex", alignItems: "center", gap: "0.75rem", padding: "0.25rem 0" }}>
+            <li key={c.sha} className="code-commit-row">
               <code>{c.short}</code>
-              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {c.subject}
-              </span>
+              <span className="code-commit-subject">{c.subject}</span>
               {c.merge ? (
                 <span className="note">{REVERT_MERGE}</span>
               ) : (

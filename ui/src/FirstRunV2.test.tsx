@@ -69,10 +69,12 @@ describe("FirstRunV2", () => {
   it("opens on Connect apps and does not offer a Simple or Advanced layout", async () => {
     render(<FirstRunV2 after onAsk={() => {}} />);
     expect(await screen.findByRole("dialog", { name: "Connect apps" })).toBeInTheDocument();
-    expect(TITLE).toContain("Loadout");
+    expect(TITLE).toContain("Nyx Agent");
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Layout" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next" })).toHaveClass("cta");
+    expect(screen.getByRole("button", { name: "Skip setup" })).not.toHaveClass("cta");
   });
 
   it("sandbox step never offers a turn-off control", async () => {

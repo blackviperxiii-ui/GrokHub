@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(split_reply_to("C0GEN:abc"), None);
         assert_eq!(split_reply_to("c0gen"), None);
 
-        let m = manifest("Loadout");
+        let m = manifest("Nyx Agent");
         assert_eq!(m["settings"]["socket_mode_enabled"], json!(true));
         assert_eq!(
             m["oauth_config"]["scopes"]["bot"],

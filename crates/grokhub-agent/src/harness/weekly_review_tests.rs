@@ -439,7 +439,7 @@ fn pass_cards_keep_order_drop_a_missing_skill_and_end_with_ideas() {
     );
     let note = snippet_card(&pass.kept[1]);
     assert_eq!(note.md, "Answer in two lines.");
-    assert!(note.details.starts_with("4 of 9 chats ran long.\n\nApply adds this note to the instructions of every chat; the safety and approval rules still win:\n\n“Answer in two lines.”\n\nOne chat in five tries it first; "));
+    assert!(note.details.starts_with("4 of 9 chats ran long.\n\nApply adds this note to the instructions of every chat; the safety rules still win:\n\n“Answer in two lines.”\n\nOne chat in five tries it first; "));
 }
 
 #[test]

@@ -6,9 +6,10 @@ use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// How a session runs: Chat works, Ask only reads. No mode plans and waits;
+/// a saved or sent `plan` reads as Chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
-    Plan,
     Ask,
     Chat,
 }
@@ -16,7 +17,6 @@ pub enum SessionMode {
 impl SessionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            SessionMode::Plan => "plan",
             SessionMode::Ask => "ask",
             SessionMode::Chat => "chat",
         }
@@ -25,7 +25,6 @@ impl SessionMode {
     /// Grok Build ACP still names the default session `code`.
     pub fn acp_id(&self) -> &'static str {
         match self {
-            SessionMode::Plan => "plan",
             SessionMode::Ask => "ask",
             SessionMode::Chat => "code",
         }
@@ -33,17 +32,16 @@ impl SessionMode {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "plan" => Some(SessionMode::Plan),
             "ask" => Some(SessionMode::Ask),
-            "chat" | "code" | "normal" | "build" => Some(SessionMode::Chat),
+            // An old saved session or an older page may still say `plan`.
+            "chat" | "code" | "normal" | "build" | "plan" => Some(SessionMode::Chat),
             _ => None,
         }
     }
 
     pub fn cycle(self) -> Self {
         match self {
-            SessionMode::Chat => SessionMode::Plan,
-            SessionMode::Plan => SessionMode::Ask,
+            SessionMode::Chat => SessionMode::Ask,
             SessionMode::Ask => SessionMode::Chat,
         }
     }
@@ -191,6 +189,9 @@ pub enum AcpEvent {
     },
     Thought(String),
     Text(String),
+    /// The current attempt's streamed text is dropped. The host cuts the
+    /// reply back to its length before that attempt.
+    DraftDropped,
     Tool(ToolCard),
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
@@ -2282,12 +2283,15 @@ mod tests {
 
     #[test]
     fn mode_cycle() {
-        assert_eq!(SessionMode::Chat.cycle(), SessionMode::Plan);
+        assert_eq!(SessionMode::Chat.cycle(), SessionMode::Ask);
+        assert_eq!(SessionMode::Ask.cycle(), SessionMode::Chat);
         assert_eq!(SessionMode::parse("chat"), Some(SessionMode::Chat));
         assert_eq!(SessionMode::parse("code"), Some(SessionMode::Chat));
         assert_eq!(SessionMode::Chat.as_str(), "chat");
         assert_eq!(SessionMode::Chat.acp_id(), "code");
-        assert_eq!(SessionMode::parse("PLAN"), Some(SessionMode::Plan));
+        assert_eq!(SessionMode::parse("PLAN"), Some(SessionMode::Chat));
+        assert_eq!(SessionMode::parse("plan"), Some(SessionMode::Chat));
+        assert_eq!(SessionMode::parse("ask"), Some(SessionMode::Ask));
         let load = session_load_params(
             "/home/j/GrokHub-Work",
             "sess-1",
@@ -2464,7 +2468,7 @@ mod tests {
 
     #[test]
     fn an_offline_only_refusal_is_final_and_keeps_its_words() {
-        let msg = "Offline only is on, so Loadout can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
+        let msg = "Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
         let no_local = format!("Offline, local model unavailable: runtime missing. {msg}");
         assert_eq!(classify_stream_error(&no_local), StreamErrorKind::Fatal);
         assert_eq!(rewrite_truncation_error(&no_local), no_local);

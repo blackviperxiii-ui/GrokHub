@@ -461,6 +461,7 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
     tools.push(crate::subagent::spawn_schema());
     if gate.readonly_session {
         tools.extend(web_lookup_defs().map(|def| (def.schema)()));
+        tools.push(super::board_cards::schema());
         return tools;
     }
     tools.extend(crate::agent_message::schema());
@@ -470,12 +471,14 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
         }
     }
     tools.extend(crate::self_manage::native_schemas());
+    tools.push(super::board_cards::schema());
     let native = if gate.desktop {
         desktop::schemas().len()
     } else {
         0
     };
-    tools.extend(crate::mcp::schema_tools(native));
+    let loaded = loaded_names(&current_session().unwrap_or_default());
+    tools.extend(crate::mcp::schema_tools(native, &loaded));
     tools
 }
 
@@ -955,7 +958,7 @@ mod tests {
         let index = index_of(&stable);
         assert!(!index.contains("skill_list —"), "{index}");
         assert!(
-            index.contains("automation_create — Create a Loadout automation"),
+            index.contains("automation_create — Create a Nyx Agent automation"),
             "{index}"
         );
         let out = run_load_tool_schema(&json!({"name": "skill_list"}));
@@ -1017,7 +1020,9 @@ mod tests {
     /// added deferred `lsp` (+89 bytes -> 12_880 / 8_530). Order 0.00094
     /// adds eager read-only `connection_reload` (+322 bytes -> chat/agent
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
-    /// To raise a budget, rerun this test and name the delta in the PR.
+    /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
+    /// chat/agent 13_941). To raise a budget, rerun this test and name the
+    /// delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -1025,17 +1030,17 @@ mod tests {
         let cases = [
             (
                 "chat",
-                profile(PermMode::Ask, false, true),
+                profile(PermMode::Auto, false, true),
                 full.clone(),
-                13_350,
+                13_941,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                13_350,
+                13_941,
             ),
-            ("plan/ask", profile(PermMode::Ask, true, true), full, 9_200),
+            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_200),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
@@ -1114,7 +1119,7 @@ mod tests {
 
     #[test]
     fn a_batched_tool_search_searches_its_own_chats_index() {
-        let gate = profile(PermMode::Ask, true, true);
+        let gate = profile(PermMode::Auto, true, true);
         begin_turn("conv-plan-batched");
         let index = index_of(&stable_schemas(&gate, ON));
         // The batch runs tool_search on a worker thread bound to the chat.
@@ -1137,13 +1142,13 @@ mod tests {
 
     #[test]
     fn plan_mode_does_not_offer_a_loaded_work_write_tool() {
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         begin_turn("conv-plan-work");
         let _ = schemas_for_settings(&plan, ON);
         assert!(!run_load_tool_schema(&json!({"name": "work_add"})).failed);
         assert!(!run_load_tool_schema(&json!({"name": "work_list"})).failed);
         assert_eq!(names(&volatile_schemas(&plan, ON)), ["work_list"]);
-        let chat = profile(PermMode::Ask, false, true);
+        let chat = profile(PermMode::Auto, false, true);
         assert_eq!(
             names(&volatile_schemas(&chat, ON)),
             ["work_add", "work_list"]
@@ -1153,7 +1158,7 @@ mod tests {
     #[test]
     fn eager_set_is_the_general_coding_tools() {
         let chat_tools = eager_payload(
-            &profile(PermMode::Ask, false, true),
+            &profile(PermMode::Auto, false, true),
             &super::super::set::ToolSet::FULL,
         );
         assert_eq!(
@@ -1171,11 +1176,10 @@ mod tests {
                 "run_terminal_command",
                 "web_search",
                 "look_at_screen",
+                "board_cards",
                 "todo_write",
                 "ask_user_question",
                 "report_findings",
-                "enter_plan_mode",
-                "exit_plan_mode",
                 "spawn_subagent",
                 "skill_list",
                 "connection_list",
@@ -1187,11 +1191,26 @@ mod tests {
             ]
         );
         let plan_tools = eager_payload(
-            &profile(PermMode::Ask, true, true),
+            &profile(PermMode::Auto, true, true),
             &super::super::set::ToolSet::FULL,
         );
         assert!(!names(&plan_tools).contains(&"write"));
         assert!(!names(&plan_tools).contains(&"run_terminal_command"));
+    }
+
+    /// A new case ends the turn on a question, so the tool is only offered
+    /// where someone is in the chat to answer it.
+    #[test]
+    fn preference_is_offered_only_to_attended_chats() {
+        let line = "preference — Check how the user wants a kind of task handled";
+        let attended = index_of(&stable_schemas(&chat(false, false), ON));
+        assert!(attended.lines().any(|l| l == line), "{attended}");
+        let away = Gate {
+            attended: false,
+            ..chat(false, false)
+        };
+        let unattended = index_of(&stable_schemas(&away, ON));
+        assert!(!unattended.contains("preference"), "{unattended}");
     }
 
     #[test]
@@ -1211,7 +1230,7 @@ mod tests {
         assert_eq!(lines, sorted);
         assert_eq!(
             lines.first(),
-            Some(&"automation_create — Create a Loadout automation")
+            Some(&"automation_create — Create a Nyx Agent automation")
         );
         assert!(lines.contains(&"scheduler_list — List scheduled automations [cron]"));
         assert!(lines.contains(&"screenshot — Capture the desktop screen [desktop]"));
@@ -1345,7 +1364,7 @@ mod tests {
             "Search Notion pages and databases",
             true,
         )]);
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         begin_turn("conv-ro-mcp");
         let stable = stable_schemas(&plan, ON);
         let stable_names = names(&stable);
@@ -1467,14 +1486,14 @@ mod tests {
             true,
         )]);
         let gates = [
-            ("chat", profile(PermMode::Ask, false, true), ToolSet::FULL),
+            ("chat", profile(PermMode::Auto, false, true), ToolSet::FULL),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 ToolSet::FULL,
             ),
-            ("plan", profile(PermMode::Ask, true, true), ToolSet::FULL),
-            ("ask", profile(PermMode::Ask, true, false), ToolSet::FULL),
+            ("plan", profile(PermMode::Auto, true, true), ToolSet::FULL),
+            ("ask", profile(PermMode::Auto, true, false), ToolSet::FULL),
             (
                 "coding+mcp",
                 profile(PermMode::Always, false, true),
@@ -1526,7 +1545,7 @@ mod tests {
             ("notion", "update_page", "Update a Notion page", false),
             ("jira", "get_issue", "Fetch a Jira issue", true),
         ]);
-        let plan = profile(PermMode::Ask, true, true);
+        let plan = profile(PermMode::Auto, true, true);
         let sid = "conv-intent-ro-mcp";
         begin_turn(sid);
         ensure_intent_tools(
@@ -1540,6 +1559,155 @@ mod tests {
         assert!(offered.contains(&"notion__search"), "{offered:?}");
         assert!(!offered.contains(&"notion__update_page"), "{offered:?}");
         assert!(!offered.contains(&"jira__get_issue"), "{offered:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const NOTION_TOOLS: [&str; 10] = [
+        "notion-search",
+        "notion-fetch",
+        "notion-create-pages",
+        "notion-update-page",
+        "notion-query-data-sources",
+        "notion-get-comments",
+        "notion-create-comment",
+        "notion-move-pages",
+        "notion-duplicate-page",
+        "notion-get-users",
+    ];
+
+    /// `notion` tools plus `bulk` filler up to `total` MCP tools.
+    fn mcp_rows(total: usize) -> Vec<(&'static str, String)> {
+        let mut rows: Vec<(&'static str, String)> = NOTION_TOOLS
+            .iter()
+            .take(total)
+            .map(|t| ("notion", t.to_string()))
+            .collect();
+        for n in rows.len()..total {
+            rows.push(("bulk", format!("t{n:02}")));
+        }
+        rows
+    }
+
+    /// The list one deferred-off turn sends, built the way `run_turn` builds it:
+    /// intent preload, the full schema list, then the 40-tool ranker.
+    fn offered_with_deferred_off(sid: &str, ask: &str) -> Vec<String> {
+        let gate = chat(false, false);
+        begin_turn(sid);
+        ensure_intent_tools(sid, ask, None, gate.readonly_session);
+        let raw = schemas_for_settings(&gate, OFF);
+        let offered = if raw.len() > super::super::rank::TOOL_CAP {
+            let connected = crate::mcp::connected_service_names();
+            let intent = crate::route::read_intent(
+                ask,
+                &crate::route::IntentCtx {
+                    connected_services: &connected,
+                    board_connector: None,
+                },
+            );
+            super::super::rank::rank_and_cap(
+                raw,
+                &super::super::rank::RankCtx {
+                    intent_connector: intent.named_connector(),
+                    ..Default::default()
+                },
+            )
+            .kept
+        } else {
+            raw
+        };
+        names(&offered).into_iter().map(str::to_string).collect()
+    }
+
+    fn with_mcp_tools<T>(total: usize, run: impl FnOnce() -> T) -> T {
+        let rows = mcp_rows(total);
+        let leaked: Vec<(&str, &str, &str, bool)> = rows
+            .iter()
+            .map(|(server, tool)| (*server, tool.as_str(), "An MCP tool", true))
+            .collect();
+        let _mcp = crate::mcp::install_test_tools(&leaked);
+        run()
+    }
+
+    #[test]
+    fn deferred_off_named_connector_tools_survive_mcp_deferral() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac1");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(60, || {
+            offered_with_deferred_off(
+                "conv-0-1291-ac1",
+                "use the notion connection to get my card",
+            )
+        });
+        assert!(
+            offered.len() <= 40,
+            "{} offered: {offered:?}",
+            offered.len()
+        );
+        for tool in NOTION_TOOLS {
+            let name = format!("notion__{tool}");
+            assert!(offered.contains(&name), "{name} missing: {offered:?}");
+        }
+        assert!(offered.iter().any(|n| n == "search_tool"), "{offered:?}");
+        assert!(offered.iter().any(|n| n == "use_tool"), "{offered:?}");
+        assert!(
+            !offered.iter().any(|n| n.starts_with("bulk__")),
+            "{offered:?}"
+        );
+        // Small-model examples name only tools this turn offers.
+        let named: Vec<&str> = crate::slim_profile::SMALL_TOOL_EXAMPLES
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert_eq!(
+            named,
+            ["notion__notion-search", "read_file", "search_replace"]
+        );
+        for name in named {
+            assert!(
+                offered.iter().any(|n| n == name),
+                "{name} not offered: {offered:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_off_unrelated_ask_offers_no_connector_tools() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac2");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(60, || {
+            offered_with_deferred_off("conv-0-1291-ac2", "fix the typo in README")
+        });
+        assert!(
+            offered.len() <= 40,
+            "{} offered: {offered:?}",
+            offered.len()
+        );
+        assert!(
+            !offered.iter().any(|n| n.starts_with("notion__")),
+            "{offered:?}"
+        );
+        assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
+        assert!(offered.iter().any(|n| n == "search_tool"), "{offered:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_off_twenty_mcp_tools_are_all_offered() {
+        let dir = crate::harness::test_dir("registry-0-1291-ac3");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let offered = with_mcp_tools(20, || {
+            offered_with_deferred_off("conv-0-1291-ac3", "fix the typo in README")
+        });
+        let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
+        assert_eq!(mcp.len(), 20, "{offered:?}");
+        assert!(
+            !offered
+                .iter()
+                .any(|n| n == "search_tool" || n == "use_tool"),
+            "{offered:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

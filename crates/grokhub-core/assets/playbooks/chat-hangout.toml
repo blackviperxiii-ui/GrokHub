@@ -1,11 +1,11 @@
-# Loadout playbook: hanging out. Small talk, banter and flirting, not work.
+# Nyx Agent playbook: hanging out. Small talk, banter and flirting, not work.
 #
 # Copy this file to `playbooks/` in the settings folder (Settings → Playbooks →
 # Duplicate does it for you) to change it. A file there with the same id
 # replaces the shipped one; Reset puts the shipped one back.
 #
-# Every step here only talks. A playbook can never make Loadout skip an
-# approval.
+# Every step here only talks. A playbook can never get a step past the
+# gate.
 
 id = "chat-hangout"
 name = "Hanging out"

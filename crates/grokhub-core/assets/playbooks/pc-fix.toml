@@ -1,4 +1,4 @@
-# Loadout playbook: fix a computer. One family for Linux (Arch, Debian or
+# Nyx Agent playbook: fix a computer. One family for Linux (Arch, Debian or
 # Ubuntu, Fedora; KDE Plasma or any desktop), Windows and macOS. A step with
 # `os` runs only there; the turn's prompt keeps only this computer's steps.
 #
@@ -7,8 +7,8 @@
 # replaces the shipped one; Reset puts the shipped one back.
 #
 # Look steps name repair probes (fixed, read-only checks with no shell) or
-# read-only commands. Safe steps can be undone. Risky steps ask you first,
-# every time.
+# read-only commands. Safe steps can be undone. A risky hard-class step runs on
+# its rail or is refused with the reason.
 
 id = "pc-fix"
 name = "Fix this PC"
@@ -19,7 +19,7 @@ backup = "Take a restore point first (snapper or Timeshift on Linux, System Rest
 verify = "Run the same check again after each fix and compare. Say a fix is approved only after the user said yes, and done only after the check passed. After a restart you started, wait for the computer to come back, check what you fixed again, and say what you saw."
 rollback = "Put the .bak copies back and restart what was restarted; for a package or system change, go back to the restore point taken first."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]

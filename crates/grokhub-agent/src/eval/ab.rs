@@ -448,6 +448,9 @@ fn run_one_task(
     let shared: Arc<dyn ModelClient + Send + Sync> = client.clone();
     let session = format!("eval-ab-{}-{}", task.id, arm_label(arm));
     drop_session_file(&session);
+    // Every arm and rerun reuses this id; the Auto judge keeps a chat's asks
+    // in memory, so start clean or a later arm's judge sees earlier arms' asks.
+    crate::auto_review::forget_asks(&session);
     let start = Instant::now();
     let prompts = std::iter::once(&task.prompt).chain(&task.followups);
     let mut done = None;
@@ -480,6 +483,7 @@ fn run_one_task(
     let done = done.expect("a task has at least one prompt");
     let wall_ms = start.elapsed().as_millis();
     crate::tasks::forget_session(&session);
+    crate::auto_review::forget_asks(&session);
     drop_session_file(&session);
     let (success, detail) = evaluate_checks(&task.checks, &done, &dir);
     let tool_calls = client.tool_calls();
@@ -525,8 +529,8 @@ fn arm_label(arm: ArmKind) -> &'static str {
 fn perm_mode(raw: &str) -> Result<PermMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "always" => Ok(PermMode::Always),
-        "ask" => Ok(PermMode::Ask),
-        "auto" => Ok(PermMode::Auto),
+        // Nothing asks any more: an older arm's "ask" runs as Auto.
+        "ask" | "auto" => Ok(PermMode::Auto),
         other => Err(format!("unknown perm mode: {other}")),
     }
 }

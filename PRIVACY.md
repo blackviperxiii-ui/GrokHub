@@ -1,6 +1,6 @@
 # Privacy
 
-Loadout sends data only to the AI services and accounts the user configures, and only when the user asks. It collects no telemetry and transfers no information to the maintainer or other networked systems.
+Nyx Agent sends data only to the AI services and accounts the user configures, and only when the user asks. It collects no telemetry and transfers no information to the maintainer or other networked systems.
 
 Your chats, memory, and keys stay on your computer.
 
@@ -16,6 +16,6 @@ When Use Local AI on this computer is on (Settings → Local AI):
 
 ## Updates
 
-- Every few hours Loadout asks GitHub for this project's release list to see if a newer version is out. The request carries no account, chat or key.
+- Every few hours Nyx Agent asks GitHub for this project's release list to see if a newer version is out. The request carries no account, chat or key.
 - An update installs only when you press Install, and only if its signature matches the project's key.
 - Offline-only mode skips the check entirely.

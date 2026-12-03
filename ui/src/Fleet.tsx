@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fleetMachines,
   fleetUsage,
@@ -13,6 +13,7 @@ import { ago } from "./Devices";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
+import "./Fleet.css";
 
 /** Machines re-read this often while the page shows, so a computer that went to sleep dims. */
 export const MACHINES_MS = 60_000;
@@ -76,14 +77,42 @@ export function usedOf(left: number | null, limit: number | null): number | null
   return Math.min(1, Math.max(0, 1 - left / limit));
 }
 
-function Machines({ machines, now }: { machines: FleetMachine[] | null; now: number }) {
-  if (machines === null) return <p className="empty">Checking…</p>;
+function CardSkeleton() {
+  return (
+    <div className="fleet-skel-stack" aria-hidden="true">
+      <div className="fleet-skel" />
+      <div className="fleet-skel fleet-skel--short" />
+    </div>
+  );
+}
+
+function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; failed: boolean; now: number }) {
+  if (machines === null) {
+    if (failed) return <p className="empty">Couldn’t load machines.</p>;
+    return (
+      <div className="fleet-skel-grid" aria-busy="true">
+        <div className="card device">
+          <div className="card-status">Checking…</div>
+          <CardSkeleton />
+        </div>
+      </div>
+    );
+  }
   return (
     <>
       <ul className="rows" aria-label="Machines">
         {machines.map((m) => (
-          <li key={m.id} className={`card device fleet-machine${m.online ? "" : " fleet-machine--asleep"}`}>
-            <div className="card-title">{m.name}</div>
+          <li
+            key={m.id}
+            className={`card device fleet-machine${m.online ? "" : " fleet-machine--asleep"}${m.thisComputer ? " fleet-machine--this" : ""}`}
+          >
+            <div className="fleet-card-head">
+              <div className="card-title">{m.name}</div>
+              <span className={`fleet-pill${m.online ? " fleet-pill--live" : ""}`}>
+                <span className="fleet-dot" aria-hidden="true" />
+                {m.online ? "Online" : "Asleep"}
+              </span>
+            </div>
             <div className="card-status">{seenLine(m, now)}</div>
             <div className="card-detail-line">{machineLine(m)}</div>
           </li>
@@ -94,15 +123,28 @@ function Machines({ machines, now }: { machines: FleetMachine[] | null; now: num
   );
 }
 
-function Claude({ usage, now }: { usage: FleetUsage | null; now: number }) {
+function Claude({ usage, failed, now }: { usage: FleetUsage | null; failed: boolean; now: number }) {
   const claude = usage?.claude ?? null;
+  const pillClass = claude ? " fleet-pill--live" : "";
+  const pillLabel = usage === null ? (failed ? "Offline" : "Checking") : claude ? "Active" : "Inactive";
   return (
-    <div className="card device" aria-label="Claude">
-      <div className="card-title">Claude</div>
-      {usage === null && <div className="card-status">Checking…</div>}
+    <div className="card device" aria-label="Claude" aria-busy={usage === null && !failed}>
+      <div className="fleet-card-head">
+        <div className="card-title">Claude</div>
+        <span className={`fleet-pill${pillClass}`}>
+          <span className="fleet-dot" aria-hidden="true" />
+          {pillLabel}
+        </span>
+      </div>
+      {usage === null && (
+        <>
+          <div className="card-status">{failed ? "Unavailable" : "Checking…"}</div>
+          {!failed && <CardSkeleton />}
+        </>
+      )}
       {usage !== null && !claude && <div className="card-status">{NO_CLAUDE}</div>}
       {claude && (
-        <>
+        <div className="fleet-metrics">
           <div className="card-status">
             {`5-hour window: ${tokensLine(claude.window)}`}
             {claude.windowResetsAtMs !== null && `, ${resetsIn(claude.windowResetsAtMs, now)}`}
@@ -110,23 +152,37 @@ function Claude({ usage, now }: { usage: FleetUsage | null; now: number }) {
           {claude.windowRolling && <div className="card-detail-line">{ROLLING_NOTE}</div>}
           <div className="card-detail-line">{`Last 7 days: ${tokensLine(claude.week)}`}</div>
           {claude.lastAtMs !== null && <div className="card-detail-line">{`Last used ${ago(claude.lastAtMs, now)}`}</div>}
-        </>
+        </div>
       )}
     </div>
   );
 }
 
-function Grok({ usage, now }: { usage: FleetUsage | null; now: number }) {
+function Grok({ usage, failed, now }: { usage: FleetUsage | null; failed: boolean; now: number }) {
   const grok = usage?.grok ?? null;
   const requests = grok ? usedOf(grok.requestsLeft, grok.requestsLimit) : null;
   const pool = grok ? usedOf(grok.tokensLeft, grok.tokensLimit) : null;
+  const hot = (requests ?? 0) >= 0.85 || (pool ?? 0) >= 0.85;
+  const pillClass = grok ? (hot ? " fleet-pill--warn" : " fleet-pill--live") : "";
+  const pillLabel = usage === null ? (failed ? "Offline" : "Checking") : grok ? (hot ? "High usage" : "Active") : "Idle";
   return (
-    <div className="card device" aria-label="Grok">
-      <div className="card-title">Grok</div>
-      {usage === null && <div className="card-status">Checking…</div>}
+    <div className="card device" aria-label="Grok" aria-busy={usage === null && !failed}>
+      <div className="fleet-card-head">
+        <div className="card-title">Grok</div>
+        <span className={`fleet-pill${pillClass}`}>
+          <span className="fleet-dot" aria-hidden="true" />
+          {pillLabel}
+        </span>
+      </div>
+      {usage === null && (
+        <>
+          <div className="card-status">{failed ? "Unavailable" : "Checking…"}</div>
+          {!failed && <CardSkeleton />}
+        </>
+      )}
       {usage !== null && !grok && <div className="card-status">{NO_GROK}</div>}
       {grok && (
-        <>
+        <div className="fleet-metrics">
           <div className="card-status">
             {grok.resetsAtMs !== null ? resetsIn(grok.resetsAtMs, now) : `As of ${ago(grok.seenMs, now)}`}
           </div>
@@ -143,7 +199,7 @@ function Grok({ usage, now }: { usage: FleetUsage | null; now: number }) {
               </div>
             </UsageMeter>
           )}
-        </>
+        </div>
       )}
     </div>
   );
@@ -182,6 +238,7 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   const [periodPct, setPeriodPct] = useState("");
   const [periodDay, setPeriodDay] = useState("");
   const [bad, setBad] = useState(false);
+  const editBtn = useRef<HTMLButtonElement>(null);
 
   function edit() {
     setWindowPct(row.windowPct === null ? "" : String(row.windowPct));
@@ -189,6 +246,12 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
     setPeriodDay(dayValue(row.periodResetsAtMs));
     setBad(false);
     setEditing(true);
+  }
+
+  function cancel() {
+    setEditing(false);
+    setBad(false);
+    window.requestAnimationFrame(() => editBtn.current?.focus());
   }
 
   async function save() {
@@ -206,51 +269,71 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   const filled = row.updatedAt > 0;
   return (
     <div className="card device" aria-label={name}>
-      <div className="card-title">{name}</div>
+      <div className="fleet-card-head">
+        <div className="card-title">{name}</div>
+        <span className={`fleet-pill${filled ? " fleet-pill--live" : " fleet-pill--warn"}`}>
+          <span className="fleet-dot" aria-hidden="true" />
+          {filled ? "Manual" : "Unfilled"}
+        </span>
+      </div>
       <div className="card-status">{filled ? `You filled this in ${ago(row.updatedAt, now)}.` : "Not filled in yet."}</div>
-      {!editing && row.windowPct !== null && (
-        <UsageMeter frac={row.windowPct / 100} label={`${name} short window used`}>
-          <div className="card-detail-line">{`Short window: ${row.windowPct}% used`}</div>
-        </UsageMeter>
-      )}
-      {!editing && row.periodPct !== null && (
-        <UsageMeter frac={row.periodPct / 100} label={`${name} period used`}>
-          <div className="card-detail-line">
-            {`This period: ${row.periodPct}% used`}
-            {row.periodResetsAtMs !== null && `, ${resetsIn(row.periodResetsAtMs, now)}`}
-          </div>
-        </UsageMeter>
+      {!editing && (row.windowPct !== null || row.periodPct !== null) && (
+        <div className="fleet-metrics">
+          {row.windowPct !== null && (
+            <UsageMeter frac={row.windowPct / 100} label={`${name} short window used`}>
+              <div className="card-detail-line">{`Short window: ${row.windowPct}% used`}</div>
+            </UsageMeter>
+          )}
+          {row.periodPct !== null && (
+            <UsageMeter frac={row.periodPct / 100} label={`${name} period used`}>
+              <div className="card-detail-line">
+                {`This period: ${row.periodPct}% used`}
+                {row.periodResetsAtMs !== null && `, ${resetsIn(row.periodResetsAtMs, now)}`}
+              </div>
+            </UsageMeter>
+          )}
+        </div>
       )}
       {editing && (
-        <>
-          <label>
-            Short window % used
-            <input inputMode="numeric" value={windowPct} onChange={(e) => setWindowPct(e.target.value)} />
-          </label>
-          <label>
-            This period % used
-            <input inputMode="numeric" value={periodPct} onChange={(e) => setPeriodPct(e.target.value)} />
-          </label>
+        <div
+          className="fleet-edit-form"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              cancel();
+            }
+          }}
+        >
+          <div className="fleet-edit-grid">
+            <label>
+              Short window % used
+              <input inputMode="numeric" value={windowPct} onChange={(e) => setWindowPct(e.target.value)} />
+            </label>
+            <label>
+              This period % used
+              <input inputMode="numeric" value={periodPct} onChange={(e) => setPeriodPct(e.target.value)} />
+            </label>
+          </div>
           <label>
             Period resets on
             <input type="date" value={periodDay} onChange={(e) => setPeriodDay(e.target.value)} />
           </label>
           {bad && <p className="status status--error">{PCT_ONLY}</p>}
-        </>
+        </div>
       )}
       <div className="card-detail-line">{ROW_FROM[row.id]}</div>
       <div className="card-buttons">
         {editing ? (
           <>
-            <button type="button" onClick={() => void save()}>
+            <button type="button" className="primary" onClick={() => void save()}>
               Save
             </button>
-            <button type="button" className="quiet" onClick={() => setEditing(false)}>
+            <button type="button" className="quiet" onClick={cancel}>
               Cancel
             </button>
           </>
         ) : (
-          <button type="button" className="quiet" onClick={edit}>
+          <button ref={editBtn} type="button" className="quiet" onClick={edit}>
             {filled ? "Update" : "Fill in"}
           </button>
         )}
@@ -264,27 +347,47 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [machines, setMachines] = useState<FleetMachine[] | null>(null);
   const [usage, setUsage] = useState<FleetUsage | null>(null);
   const [rows, setRows] = useState<FleetRow[] | null>(null);
+  const [machinesFailed, setMachinesFailed] = useState(false);
+  const [usageFailed, setUsageFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const { note, fail, clear } = useNote();
+  const machinesSeq = useRef(0);
+  const usageSeq = useRef(0);
 
-  const readMachines = useCallback(
-    () =>
-      fleetMachines().then((next) => {
+  const readMachines = useCallback(() => {
+    const seq = ++machinesSeq.current;
+    return fleetMachines().then(
+      (next) => {
+        if (seq !== machinesSeq.current) return;
         setMachines(next);
+        setMachinesFailed(false);
         setNow(Date.now());
-      }, fail),
-    [fail],
-  );
-  const readUsage = useCallback(
-    () =>
-      Promise.all([fleetUsage(), getFleetRows()]).then(([nextUsage, nextRows]) => {
+      },
+      (err) => {
+        if (seq !== machinesSeq.current) return;
+        setMachinesFailed(true);
+        fail(err);
+      },
+    );
+  }, [fail]);
+  const readUsage = useCallback(() => {
+    const seq = ++usageSeq.current;
+    return Promise.all([fleetUsage(), getFleetRows()]).then(
+      ([nextUsage, nextRows]) => {
+        if (seq !== usageSeq.current) return;
         setUsage(nextUsage);
         setRows(nextRows);
+        setUsageFailed(false);
         setNow(Date.now());
-      }, fail),
-    [fail],
-  );
+      },
+      (err) => {
+        if (seq !== usageSeq.current) return;
+        setUsageFailed(true);
+        fail(err);
+      },
+    );
+  }, [fail]);
 
   useEffect(() => {
     if (!shown) return;
@@ -293,6 +396,8 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     const machinesTimer = window.setInterval(() => void readMachines(), MACHINES_MS);
     const usageTimer = window.setInterval(() => void readUsage(), USAGE_MS);
     return () => {
+      machinesSeq.current += 1;
+      usageSeq.current += 1;
       window.clearInterval(machinesTimer);
       window.clearInterval(usageTimer);
     };
@@ -310,7 +415,9 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
 
   async function save(row: FleetRow): Promise<boolean> {
     try {
-      setRows(await setFleetRow(row));
+      const next = await setFleetRow(row);
+      usageSeq.current += 1;
+      setRows(next);
       setNow(Date.now());
       clear();
       return true;
@@ -320,21 +427,40 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     }
   }
 
+  const onlineCount = machines?.filter((m) => m.online).length ?? 0;
+  const planCount = 2 + (rows?.length ?? 0);
+
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
-      <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
-      <div className="card-buttons">
-        <button type="button" disabled={busy} onClick={() => void refresh()}>
+      <div className="fleet-top">
+        <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
+        <button type="button" className="cta fleet-refresh" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
       <StatusLine note={note} />
-      <h2>Machines</h2>
-      <Machines machines={machines} now={now} />
-      <h2>Coding plans</h2>
-      <Claude usage={usage} now={now} />
-      <Grok usage={usage} now={now} />
-      {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
+      <section className="fleet-section" aria-labelledby="fleet-machines-head">
+        <div className="fleet-section-head">
+          <h2 id="fleet-machines-head">Machines</h2>
+          {machines !== null && (
+            <span className="fleet-section-meta">
+              {onlineCount} of {machines.length} online
+            </span>
+          )}
+        </div>
+        <Machines machines={machines} failed={machinesFailed} now={now} />
+      </section>
+      <section className="fleet-section" aria-labelledby="fleet-plans-head">
+        <div className="fleet-section-head">
+          <h2 id="fleet-plans-head">Coding plans</h2>
+          <span className="fleet-section-meta">{planCount} plans</span>
+        </div>
+        <div className="fleet-plans">
+          <Claude usage={usage} failed={usageFailed} now={now} />
+          <Grok usage={usage} failed={usageFailed} now={now} />
+          {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
+        </div>
+      </section>
     </PageShell>
   );
 }

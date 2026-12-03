@@ -26,8 +26,10 @@ fn step(dir: &Path, chat: &str, id: &str, tool: &str, decision: &str, result: &s
     hx::append_span(dir, &span.in_episode(id).on_path("E")).expect("span");
 }
 
-fn park(dir: &Path, id: &str, n: u32, class: &str) -> String {
-    let park_id = format!("{}{id}-{n}", ep::PARK_PREFIX);
+/// A card an older build's episode left on disk, named the way it named
+/// them. Nothing posts one now; the panel and the end leave it alone.
+fn old_card(dir: &Path, id: &str, n: u32, class: &str) -> String {
+    let park_id = format!("epk-{id}-{n}");
     hx::post_park(
         dir,
         &hx::ParkRequest {
@@ -96,72 +98,55 @@ fn an_end_marker_ends_the_panel_and_a_step_result_never_shows_a_secret() {
 }
 
 #[test]
-fn only_this_episodes_cards_show_and_a_credentials_card_hides_the_picture() {
+fn an_old_builds_card_never_shows_and_never_hides_the_picture() {
     let d = dir("parks");
-    let mine = park(&d, "ep-1", 3, "send");
-    let _other = park(&d, "ep-2", 1, "send");
+    old_card(&d, "ep-1", 3, "send");
+    old_card(&d, "ep-1", 4, "credentials");
     let shot = Some("data:image/png;base64,AAAA".to_string());
     let p = panel(&d, "chat", "ep-1", 0, 0, shot.clone(), false, false);
-    assert_eq!(
-        p.parks,
-        vec![ParkRow {
-            id: mine,
-            tool: "click".into(),
-            action: "Click Send".into(),
-            class: "send".into(),
-        }]
-    );
-    assert_eq!(p.frame, shot, "a send card keeps the picture");
-    park(&d, "ep-1", 4, "credentials");
-    let hidden = panel(&d, "chat", "ep-1", 0, 0, shot, false, false);
-    assert_eq!(hidden.parks.len(), 2);
-    assert_eq!(
-        hidden.frame, None,
-        "no picture while a credentials step waits"
-    );
+    assert_eq!(p.parks, Vec::new());
+    assert!(!p.resume);
+    assert_eq!(p.frame, shot, "nothing waits, so the picture stays");
 }
 
 #[test]
-fn an_answer_reaches_only_this_episodes_waiting_card_once() {
+fn the_answer_command_has_no_card_to_answer_and_writes_nothing() {
     let d = dir("answer");
-    let mine = park(&d, "ep-1", 3, "send");
-    let other = park(&d, "ep-2", 1, "send");
+    let card = old_card(&d, "ep-1", 3, "send");
     assert_eq!(
-        answer(&d, "ep-1", &other, true),
-        Err("That step isn't waiting on this episode.".into())
+        tauri::async_runtime::block_on(crate::episode_answer()),
+        Err(
+            "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused."
+                .into()
+        )
     );
-    assert_eq!(hx::take_answer(&d, &other), None, "nothing was written");
-    assert_eq!(answer(&d, "ep-1", &mine, false), Ok(()));
-    assert_eq!(
-        answer(&d, "ep-1", &mine, true),
-        Err("That step already has an answer.".into())
-    );
-    assert_eq!(hx::take_answer(&d, &mine), Some(false));
+    assert_eq!(hx::take_answer(&d, &card), None, "nothing was written");
+    assert_eq!(hx::pending_parks(&d).len(), 1);
 }
 
 #[test]
-fn write_end_denies_open_cards_and_marks_the_episode_stopped() {
+fn write_end_marks_the_episode_stopped_and_denies_nothing() {
     let d = dir("write-end");
-    let mine = park(&d, "ep-1", 3, "delete");
-    let other = park(&d, "ep-2", 1, "delete");
+    let mine = old_card(&d, "ep-1", 3, "delete");
+    let other = old_card(&d, "ep-2", 1, "delete");
     write_end(&d, "chat", "ep-1", "stop");
-    let left: Vec<String> = hx::pending_parks(&d).into_iter().map(|p| p.id).collect();
-    assert_eq!(left, vec![other]);
-    assert!(!left.contains(&mine));
+    let mut left: Vec<String> = hx::pending_parks(&d).into_iter().map(|p| p.id).collect();
+    left.sort();
+    assert_eq!(left, vec![mine, other]);
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
     assert_eq!(p.ended.as_deref(), Some("stop"));
-    let denied: Vec<(String, String)> = hx::read_spans(&d, "chat")
+    let spans: Vec<(String, String, String)> = hx::read_spans(&d, "chat")
         .expect("spans")
         .into_iter()
-        .filter(|s| s.decision == "deny")
-        .map(|s| (s.tool, s.result))
+        .map(|s| (s.tool, s.decision, s.result))
         .collect();
     assert_eq!(
-        denied,
+        spans,
         vec![(
-            "click".to_string(),
-            "episode ended — fail-closed Deny".to_string()
-        ),]
+            ep::EPISODE_TOOL.to_string(),
+            "end".to_string(),
+            "stop".to_string()
+        )]
     );
 }
 
@@ -385,42 +370,34 @@ fn decisions(p: &Panel) -> Vec<(u32, &str, &str)> {
 }
 
 #[test]
-fn write_end_takes_back_a_card_that_was_already_allowed() {
+fn write_end_leaves_an_old_builds_answered_card_on_disk() {
     let d = dir("write-end-answered");
-    let mine = park(&d, "ep-1", 3, "send");
-    let other = park(&d, "ep-2", 1, "send");
-    assert_eq!(answer(&d, "ep-1", &mine, true), Ok(()));
+    let mine = old_card(&d, "ep-1", 3, "send");
+    hx::answer_park(&d, &mine, true).expect("answer");
     write_end(&d, "chat", "ep-1", "halt");
-    assert_eq!(
-        hx::take_answer(&d, &mine),
-        None,
-        "an Allow given before the end must not be left for a later loop"
-    );
     let mut left: Vec<String> = std::fs::read_dir(hx::park_dir(&d))
         .expect("park dir")
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, vec![format!("{other}.json")]);
-    let denied: Vec<(String, String, String)> = hx::read_spans(&d, "chat")
+    assert_eq!(
+        left,
+        vec![
+            "epk-ep-1-3.answer".to_string(),
+            "epk-ep-1-3.json".to_string()
+        ]
+    );
+    let denied = hx::read_spans(&d, "chat")
         .expect("spans")
         .into_iter()
         .filter(|s| s.decision == "deny")
-        .map(|s| (s.tool, s.approval_class, s.result))
-        .collect();
-    assert_eq!(
-        denied,
-        vec![(
-            "click".to_string(),
-            "send".to_string(),
-            "episode ended — fail-closed Deny".to_string()
-        )]
-    );
+        .count();
+    assert_eq!(denied, 0);
 }
 
 #[test]
-fn a_parked_row_reads_waiting_then_allowed_then_ran() {
+fn an_old_park_row_is_not_a_step_and_an_approve_settles_nothing() {
     let d = dir("park-row");
     span(&d, "ep-1", 1, "click", "allow", "click ok");
     span(
@@ -431,71 +408,37 @@ fn a_parked_row_reads_waiting_then_allowed_then_ran() {
         "park",
         "parked: waiting for your approval",
     );
-    let card = park(&d, "ep-1", 2, "send");
-    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        decisions(&p),
-        vec![
-            (1, "allow", "click ok"),
-            (2, "park", "parked: waiting for your approval")
-        ]
-    );
-    // Allowed, and no loop has picked the answer up yet.
-    assert_eq!(answer(&d, "ep-1", &card, true), Ok(()));
-    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        decisions(&p),
-        vec![(1, "allow", "click ok"), (2, "allowed", "")]
-    );
-    assert_eq!(p.parks, Vec::new());
-    // The loop took the answer and ran it: the row says what happened.
-    assert_eq!(hx::take_answer(&d, &card), Some(true));
+    let card = old_card(&d, "ep-1", 2, "send");
+    hx::answer_park(&d, &card, true).expect("answer");
     span(&d, "ep-1", 2, "click", "approve", "click ok");
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        decisions(&p),
-        vec![(1, "allow", "click ok"), (2, "approve", "click ok")]
-    );
-    assert_eq!(p.header, "Desktop session · 2 steps · 0 min");
+    assert_eq!(decisions(&p), vec![(1, "allow", "click ok")]);
+    assert_eq!(p.parks, Vec::new());
+    assert_eq!(p.header, "Desktop session · 1 step · 0 min");
 }
 
 #[test]
-fn a_denied_or_timed_out_card_keeps_its_row_honest() {
+fn every_deny_row_reads_as_written() {
     let d = dir("park-row-deny");
     span(
         &d,
         "ep-1",
         1,
         "click",
-        "park",
-        "parked: waiting for your approval",
-    );
-    let card = park(&d, "ep-1", 1, "send");
-    // Past the TTL the card still waits: the row is still a waiting one.
-    span(
-        &d,
-        "ep-1",
-        1,
-        "click",
         "deny",
-        "hard-class send unanswered after 300s — not run; waiting on your card",
+        "backup rail: this step can't be backed up or undone, so it does not run",
     );
-    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(p.steps[0].decision, "park");
-    assert_eq!(answer(&d, "ep-1", &card, false), Ok(()));
-    assert_eq!(hx::take_answer(&d, &card), Some(false));
-    span(&d, "ep-1", 1, "click", "deny", "denied");
+    span(&d, "ep-1", 2, "click", "deny", "denied");
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
     assert_eq!(
         decisions(&p),
         vec![
-            (1, "deny", ""),
             (
-                2,
+                1,
                 "deny",
-                "hard-class send unanswered after 300s — not run; waiting on your card"
+                "backup rail: this step can't be backed up or undone, so it does not run"
             ),
-            (3, "deny", "denied"),
+            (2, "deny", "denied"),
         ]
     );
 }
@@ -665,7 +608,7 @@ fn the_tap_refuses_input_once_the_switch_is_off() {
         let out = desk.call(tool, &serde_json::json!({}));
         assert!(out.failed, "{tool}");
         assert_eq!(
-            out.text, "Desktop control is off. Turn on Settings → Let Loadout control the desktop.",
+            out.text, "Desktop control is off. Turn on Settings → Let Nyx Agent control the desktop.",
             "{tool}"
         );
     }
@@ -793,70 +736,39 @@ fn the_linux_bundles_list_grokhub_hub_beside_the_fps_probe() {
 }
 
 /// Two steps share a tool and redacted args (typed text is kept as its
-/// length). A refusal of the second must not settle the first, whose card
-/// still waits, and the first must read as run once it has.
+/// length): each keeps its own row, and a refusal of one leaves the other.
 #[test]
-fn a_refusal_of_another_step_with_the_same_tool_and_args_leaves_a_waiting_row_alone() {
+fn two_steps_with_the_same_tool_and_args_each_keep_their_own_row() {
     let d = dir("park-row-other-deny");
+    span(&d, "ep-1", 1, "type", "allow", "type ok");
+    span(&d, "ep-1", 2, "type", "deny", "You said no to type.");
+    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
+    assert_eq!(
+        decisions(&p),
+        vec![(1, "allow", "type ok"), (2, "deny", "You said no to type.")]
+    );
+    assert_eq!(p.parks.len(), 0, "no card waits");
+}
+
+/// A step's result reads on one line, cut at the row's cap: the page has no
+/// card that shows a whole action any more.
+#[test]
+fn a_step_result_reads_on_one_line_cut_at_the_rows_cap() {
+    let d = dir("card-whole");
+    let long = format!("echo {}", "a".repeat(395));
+    assert_eq!(long.chars().count(), 400);
     span(
         &d,
         "ep-1",
         1,
         "type",
-        "park",
-        "parked: waiting for your approval",
+        "allow",
+        &format!("cd /tmp\nls\n{long}"),
     );
-    let card = park(&d, "ep-1", 1, "delete");
-    span(&d, "ep-1", 2, "type", "deny", "You said no to type.");
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        decisions(&p),
-        vec![
-            (1, "park", "parked: waiting for your approval"),
-            (2, "deny", "You said no to type.")
-        ]
-    );
-    assert_eq!(p.parks.len(), 1, "its card still waits");
-    assert_eq!(answer(&d, "ep-1", &card, true), Ok(()));
-    assert_eq!(hx::take_answer(&d, &card), Some(true));
-    span(&d, "ep-1", 1, "type", "approve", "type ok");
-    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        decisions(&p),
-        vec![
-            (1, "approve", "type ok"),
-            (2, "deny", "You said no to type.")
-        ]
-    );
-}
-
-/// The card is what the person approves: it shows all of the typed text,
-/// however long, with every line end marked.
-#[test]
-fn a_card_shows_the_whole_action_with_its_line_ends_marked() {
-    let d = dir("card-whole");
-    let tail = "; rm -rf ~/Documents";
-    let long = format!("echo {}{tail}", "a".repeat(375));
-    assert_eq!(long.chars().count(), 400);
-    let park_id = format!("{}ep-1-1", ep::PARK_PREFIX);
-    hx::post_park(
-        &d,
-        &hx::ParkRequest {
-            id: park_id,
-            path: "E".into(),
-            tool: "type".into(),
-            action: format!("cd /tmp\r\nls\n{long}"),
-            class: "delete".into(),
-            ts_ms: 1,
-        },
-    )
-    .expect("park");
-    let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
-    assert_eq!(
-        p.parks[0].action,
-        format!("cd /tmp\u{23ce}\nls\u{23ce}\n{long}")
-    );
-    assert!(p.parks[0].action.ends_with(tail));
+    let want = format!("cd /tmp ls echo {}", "a".repeat(104));
+    assert_eq!(want.chars().count(), 120);
+    assert_eq!(p.steps[0].result, want);
 }
 
 /// A session the engine ended is over, whatever the shell last knew of it:

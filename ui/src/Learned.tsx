@@ -1,5 +1,24 @@
 import { useEffect, useState } from "react";
-import { getLearned, learnedAct, learnedSay, type LearnedAct, type LearnedLine, type LearnedRow, type LearnedStage, type LearnedTrust, type LearnedView, type TrustDial, type TrustGoal, type TrustRow } from "./api";
+import {
+  editMemoryRow,
+  forgetMemoryRow,
+  getLearned,
+  getMemory,
+  learnedAct,
+  learnedSay,
+  pauseMemoryRow,
+  type LearnedAct,
+  type LearnedLine,
+  type LearnedRow,
+  type LearnedStage,
+  type LearnedTrust,
+  type LearnedView,
+  type MemoryNotes,
+  type MemoryRow,
+  type TrustDial,
+  type TrustGoal,
+  type TrustRow,
+} from "./api";
 import { PRODUCT_NAME } from "./brand";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
@@ -169,11 +188,20 @@ function proof(row: LearnedRow) {
   return `${seen} · ${row.sure}% sure · ${STAGE[row.stage]}`;
 }
 
+function contextualLoops(notes: MemoryNotes): MemoryRow[] {
+  return notes.rows.filter(
+    (r) => !r.proposed && Boolean(r.learned?.trim() || r.continueLearning?.trim()),
+  );
+}
+
 /** Settings → Privacy & data: every belief the learning engine holds, with
  * its evidence, and the buttons that overrule it. The cabin's `/learned`
  * prints the same lines. */
 export function Learned() {
   const [view, setView] = useState<LearnedView | null>(null);
+  const [loops, setLoops] = useState<MemoryRow[]>([]);
+  const [loopEditId, setLoopEditId] = useState<string | null>(null);
+  const [loopDraft, setLoopDraft] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -182,7 +210,27 @@ export function Learned() {
 
   useEffect(() => {
     getLearned().then(setView, (err) => setNote(String(err)));
+    if (typeof getMemory === "function") {
+      getMemory().then(
+        (notes) => setLoops(contextualLoops(notes)),
+        () => {},
+      );
+    }
   }, []);
+
+  async function runLoop(work: Promise<MemoryNotes>, done: string) {
+    setBusy(true);
+    try {
+      const next = await work;
+      setLoops(contextualLoops(next));
+      setLoopEditId(null);
+      setNote(done);
+    } catch (err) {
+      setNote(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function run(act: LearnedAct, done: string) {
     setBusy(true);
@@ -263,6 +311,116 @@ export function Learned() {
         <p className="note">
           Plus counts for {view.singleChips === 1 ? "1 single quick chip" : `${view.singleChips} single quick chips`}, which rank the chip rows.
         </p>
+      )}
+      {loops.length > 0 && (
+        <section aria-label="Active learning loops">
+          <h3>Active learning loops</h3>
+          <p className="note">
+            Contextual takeaways and ongoing follow-ups from your Personal cards. Pause, reword, or forget a loop to steer what {PRODUCT_NAME} keeps learning.
+          </p>
+          <ul className="rows" aria-label="Contextual learning loops">
+            {loops.map((loop) => (
+              <li
+                key={loop.id}
+                className={loop.paused ? "card muted" : "card"}
+                aria-label={loop.text}
+              >
+                {loopEditId === loop.id ? (
+                  <input
+                    aria-label={`Steer ${loop.text}`}
+                    value={loopDraft}
+                    onChange={(e) => setLoopDraft(e.target.value)}
+                  />
+                ) : (
+                  <div className="card-title">{loop.text}</div>
+                )}
+                <div className="card-status">
+                  {loop.group} · {loop.category}
+                  {loop.paused ? " · Paused" : " · Active"}
+                </div>
+                {loop.learned && (
+                  <div className="card-status">
+                    <strong>Learned:</strong> {loop.learned}
+                  </div>
+                )}
+                {loop.continueLearning && (
+                  <div className="card-status">
+                    <strong>Continue learning:</strong> {loop.continueLearning}
+                  </div>
+                )}
+                <div className="card-buttons">
+                  {loopEditId === loop.id ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy || !loopDraft.trim()}
+                        onClick={() =>
+                          void runLoop(
+                            editMemoryRow(loop.id, loopDraft.trim()),
+                            `Updated ${loopDraft.trim()}.`,
+                          )
+                        }
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => setLoopEditId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {!loop.paused && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={busy}
+                          aria-label={`Edit loop ${loop.text}`}
+                          onClick={() => {
+                            setLoopEditId(loop.id);
+                            setLoopDraft(loop.text);
+                          }}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        aria-label={`${loop.paused ? "Resume" : "Pause"} loop ${loop.text}`}
+                        onClick={() =>
+                          void runLoop(
+                            pauseMemoryRow(loop.id, !loop.paused),
+                            loop.paused
+                              ? `Resumed learning loop: ${loop.text}.`
+                              : `Paused learning loop: ${loop.text}.`,
+                          )
+                        }
+                      >
+                        {loop.paused ? "Resume loop" : "Pause loop"}
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        aria-label={`Forget loop ${loop.text}`}
+                        onClick={() =>
+                          void runLoop(forgetMemoryRow(loop.id), `Forgot ${loop.text}.`)
+                        }
+                      >
+                        Forget
+                      </button>
+                    </>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {view && <Trust trust={view.trust} busy={busy} run={run} />}
       {view && (

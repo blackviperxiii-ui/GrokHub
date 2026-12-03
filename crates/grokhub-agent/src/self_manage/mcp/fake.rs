@@ -1,36 +1,18 @@
-//! The park handoff and elicit card answered in memory, for tests in this
-//! crate and in the apps that drive [`super::SelfServer`].
+//! The elicit card answered in memory, for tests in this crate and in the
+//! apps that drive [`super::SelfServer`].
 
 use serde_json::{json, Value};
 
 use super::{SelfIo, SelfServer};
-use crate::harness as hx;
 
-/// The park handoff and elicit card, answered by the test.
+/// The elicit card, answered by the test.
+#[derive(Default)]
 pub struct FakeIo {
-    pub approve: bool,
-    pub parks: Vec<hx::ParkRequest>,
     pub secret: Option<String>,
     pub elicits: Vec<Value>,
 }
 
-impl FakeIo {
-    pub fn answering(approve: bool) -> Self {
-        Self {
-            approve,
-            parks: Vec::new(),
-            secret: None,
-            elicits: Vec::new(),
-        }
-    }
-}
-
 impl SelfIo for FakeIo {
-    fn park(&mut self, req: &hx::ParkRequest) -> bool {
-        self.parks.push(req.clone());
-        self.approve
-    }
-
     fn elicit(&mut self, params: Value) -> Option<Value> {
         let var = params
             .pointer("/requestedSchema/required/0")

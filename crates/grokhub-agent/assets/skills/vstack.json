@@ -1,5 +1,5 @@
 {
-  "about": "vstack skills bundled as Loadout built-ins. .github/scripts/vstack_sync.py reads this list and keeps the folders, CREDITS.md and src/builtin_skills.rs in step with it. always_on skills ride in full in every Code tab session; the rest load with the skill tool. A sync bundles a new upstream skill that is in neither list, and its PR then waits for a person.",
+  "about": "vstack skills bundled as Nyx Agent built-ins. .github/scripts/vstack_sync.py reads this list and keeps the folders, CREDITS.md and src/builtin_skills.rs in step with it. always_on skills ride in full in every Code tab session; the rest load with the skill tool. A sync bundles a new upstream skill that is in neither list, and its PR then waits for a person.",
   "repo": "https://github.com/blackviperxiii-ui/vstack",
   "tag": "v1.8.1",
   "commit": "8ec6c01297dfdc0cc85695ca905739bdc54a9736",

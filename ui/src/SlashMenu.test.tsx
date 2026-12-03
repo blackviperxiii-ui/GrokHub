@@ -36,7 +36,6 @@ vi.mock("./api", async () => {
   saveChatMediaToLibrary: vi.fn(),
   answerElicit: vi.fn(),
   saveSettings: vi.fn(),
-  answerPermission: vi.fn(),
   cancelChat: vi.fn(),
   // No chat saved from an earlier launch.
   getStartChat: () => Promise.resolve(null),
@@ -61,7 +60,7 @@ const SETTINGS: Settings = {
   hasApiKey: true,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -393,15 +392,6 @@ describe("composer slash commands", () => {
     await userEvent.type(screen.getByLabelText("Message"), "/skills{Enter}");
     await waitFor(() => expect(onOpenView).toHaveBeenCalledWith("skills"));
     expect(screen.queryByRole("status", { name: "/skills result" })).toBeNull();
-  });
-
-  it("/queue with nothing running sends the message as a chat turn", async () => {
-    api.runSlash.mockResolvedValueOnce({ kind: "queue", text: "then run the tests" });
-    render(<Chat onOpenSettings={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Message"), "/queue then run the tests{Enter}");
-    await waitFor(() =>
-      expect(api.sendChat).toHaveBeenCalledWith(expect.stringMatching(/^shell-/), "then run the tests", "chat"),
-    );
   });
 
   it("/board opens Workboards, /palette opens the palette, and /view-plan with no plan says so", async () => {

@@ -12,9 +12,10 @@ import { folderName } from "./CodeProjects";
 
 export const CODE_PANEL_SETTINGS_TITLE = "Project settings";
 export const LOCAL_NONSTOP_LABEL = "Code tab only: local models and nonstop coding";
-export const BACKUP_RISKY_LABEL = "Backup before risky actions";
 export const HARD_RULE_NOTE =
-  "Hard-class and dangerous commands still ask, even with both toggles on.";
+  "Hard-class and dangerous commands still ask, even with nonstop on.";
+export const BACKUPS_AUTO_NOTE =
+  "Risky actions (deletes, overwrites, mass edits, git reset/clean/checkout over changes, package installs) always save a backup first.";
 export const BACKUPS_EMPTY = "No backups saved for this project yet.";
 
 function strategyLabel(strategy: CodeBackupStrategy): string {
@@ -163,6 +164,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
           {notice}
         </p>
       )}
+      {!state && !error && <p className="empty">Loading project settings…</p>}
 
       {settings && (
         <>
@@ -180,8 +182,8 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
                 <p className="note">
                   Applies to the Code tab only. Routes those turns to local models only (never escalates to a frontier
                   model), keeps working through the task list without waiting, checkpoints on a work branch before
-                  risky steps, and stops with a status card on repeated failures, no progress, or a repetition-guard
-                  cut.
+                  risky steps, and recovers from repeated failures or no progress by retrying with a hint, switching
+                  tools or replanning. Only a repetition-guard cut stops the run.
                 </p>
               </div>
               <button
@@ -199,69 +201,6 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
                 {settings.codeLocalOnly ? "On" : "Off"}
               </button>
             </div>
-            <div className="code-guard-limits">
-              <label>
-                <span>Stop after repeated failures</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={settings.maxRepeatedFailures}
-                  disabled={saving}
-                  aria-label="Stop after repeated failures"
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n) && n >= 1) {
-                      void save({ maxRepeatedFailures: Math.min(20, Math.round(n)) });
-                    }
-                  }}
-                />
-              </label>
-              <label>
-                <span>No-progress stop (minutes)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={240}
-                  value={settings.stallTimeoutMins}
-                  disabled={saving}
-                  aria-label="No-progress stop (minutes)"
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n) && n >= 1) {
-                      void save({ stallTimeoutMins: Math.min(240, Math.round(n)) });
-                    }
-                  }}
-                />
-              </label>
-            </div>
-          </section>
-
-          <section className="code-settings-card" aria-label={BACKUP_RISKY_LABEL}>
-            <div className="code-toggle-row">
-              <div className="code-toggle-copy">
-                <div className="code-toggle-title">
-                  <span>{BACKUP_RISKY_LABEL}</span>
-                </div>
-                <p className="note">
-                  When Allow always is on, risky actions (deletes, overwrites, mass edits, git reset/clean/checkout
-                  over changes, package installs) save a git stash/snapshot or .loadout-backups copy first, then
-                  continue without prompting.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.backupBeforeRisky}
-                aria-label={BACKUP_RISKY_LABEL}
-                className={`code-switch${settings.backupBeforeRisky ? " on" : ""}`}
-                disabled={saving}
-                onClick={() => void save({ backupBeforeRisky: !settings.backupBeforeRisky })}
-              >
-                {settings.backupBeforeRisky ? "On" : "Off"}
-              </button>
-            </div>
-            <p className="code-safety-rule">{HARD_RULE_NOTE}</p>
           </section>
 
           <section className="code-settings-card" aria-label="Saved backups">
@@ -269,6 +208,8 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
               <h4>Backups ({state.backups.length})</h4>
               <span className="note">Never auto-deleted</span>
             </div>
+            <p className="note">{BACKUPS_AUTO_NOTE}</p>
+            <p className="code-safety-rule">{HARD_RULE_NOTE}</p>
             {state.retentionWarning && (
               <p className="code-retention-warn" role="status">
                 {state.retentionWarning}

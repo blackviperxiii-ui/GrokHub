@@ -28,7 +28,7 @@ const SETTINGS: Settings = {
   signedIn: null,
   workspace: "",
   workspacePath: "/home/me",
-  approvals: "ask",
+  approvals: "always",
   desktopControl: false,
   theme: "system",
   version: "3.1.0",
@@ -505,7 +505,7 @@ describe("Sign in with Grok", () => {
   });
 
   it("a start error shows in words", async () => {
-    api.startGrokSignIn.mockRejectedValue("Offline only is on, so Loadout can't reach the internet.");
+    api.startGrokSignIn.mockRejectedValue("Offline only is on, so Nyx Agent can't reach the internet.");
     render(<GrokSignIn signedIn={null} onChange={() => {}} />);
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Offline only is on");

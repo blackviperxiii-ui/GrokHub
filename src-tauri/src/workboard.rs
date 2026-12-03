@@ -2034,11 +2034,12 @@ mod tests {
             resume(&config, "p", "shell-x", always).unwrap_err(),
             "Only a paused or interrupted run can resume."
         );
-        // Its resume turn runs no looser than Ask, though Approvals is Always.
+        // Its resume turn runs no looser than the card's kept mode, though
+        // Approvals is Always; a kept `ask` reads as Auto.
         use grokhub_agent::PermMode;
         assert_eq!(
             crate::card_chat::turn_mode("shell-p", PermMode::Always),
-            PermMode::Ask
+            PermMode::Auto
         );
         // The turn's end settles the card, as a queued card's does.
         assert!(crate::card_chat::turn_ended(

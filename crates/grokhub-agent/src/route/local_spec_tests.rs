@@ -794,3 +794,44 @@ fn a_game_runs_the_pair_on_the_cpu_and_keeps_its_own_speed_test() {
         "a lost test turns it off and the model runs alone"
     );
 }
+
+#[test]
+fn fits_counts_vision_projector_vram_on_gpu() {
+    let p = machine(vec![nvidia(12_288, 12_000)], 32_768, 24_000);
+    let meta = gemma_12b(None);
+    let drafter = GgufMeta {
+        block_count: 1,
+        file_mb: 822,
+        ..gemma_12b(None)
+    };
+    let mut args = autoconfig(
+        &p,
+        &meta,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        Some(&drafter),
+    );
+    assert_eq!(
+        fits(&p, &meta, &args, GovState::Normal, &drafter),
+        Some(true)
+    );
+    args.projector = Some(Box::new(crate::route::local_autoconfig::ProjectorArgs {
+        file: std::path::PathBuf::from("mmproj.gguf"),
+        mb: 3_000,
+        off_gpu_flag: true,
+    }));
+    assert_eq!(fits(&p, &meta, &args, GovState::Normal, &drafter), None);
+}
+
+#[test]
+fn forget_on_drop_clears_running_status_on_early_exit() {
+    let rig = Rig::new("forget-drop", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let p = rig.plan(GovState::Normal);
+    {
+        let _guard = ForgetOnDrop;
+        launched(&p, &rig.dir);
+        assert!(draft_status().is_some());
+    }
+    assert_eq!(draft_status(), None);
+}

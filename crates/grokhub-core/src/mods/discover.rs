@@ -1,4 +1,4 @@
-//! Mod discovery: Loadout keeps looking for mods on its own, so the Mods
+//! Mod discovery: Nyx Agent keeps looking for mods on its own, so the Mods
 //! page always has something new to show. Three kinds of lookup, all over
 //! the sanctioned sources the allowlist names for a game and nothing else:
 //!
@@ -41,7 +41,7 @@ pub const MAX_REQUESTS: usize = 8;
 const MAX_SOURCES: usize = 2;
 /// Mods kept per game.
 pub const MAX_FINDS: usize = 200;
-/// A find counts as new this long after Loadout first saw it.
+/// A find counts as new this long after Nyx Agent first saw it.
 pub const NEW_SECS: u64 = 14 * DAY;
 /// Summaries are cut to this many characters on disk.
 const SUMMARY_CHARS: usize = 160;
@@ -63,12 +63,12 @@ pub struct Group {
     pub jobs: Vec<(Source, Query)>,
 }
 
-/// One mod Loadout found for a game.
+/// One mod Nyx Agent found for a game.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Find {
     pub source: SourceId,
     pub m: ModSummary,
-    /// Unix seconds Loadout first saw it.
+    /// Unix seconds Nyx Agent first saw it.
     pub first_seen: u64,
     /// Unix seconds a sweep last returned it.
     pub last_seen: u64,
@@ -90,7 +90,7 @@ impl Find {
 /// What discovery remembers between runs. Times are Unix seconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
-    /// Game id → when Loadout first saw it on this PC.
+    /// Game id → when Nyx Agent first saw it on this PC.
     #[serde(default)]
     pub seen: BTreeMap<String, u64>,
     /// Game id → when its top mods were last fetched.
@@ -333,7 +333,7 @@ pub struct Report {
     pub found: usize,
     /// Games whose first lookup finished.
     pub new_games: Vec<String>,
-    /// Set when a source asked Loadout to slow down or couldn't be reached;
+    /// Set when a source asked Nyx Agent to slow down or couldn't be reached;
     /// the rest waits for the next sweep.
     pub stopped: Option<String>,
 }
@@ -378,7 +378,7 @@ pub fn sweep(client: &ModClient, store: &mut Store, games: &[GameRef], now_ms: u
 }
 
 /// Whether a sweep is due: not run for [`SWEEP_EVERY_SECS`], or a moddable
-/// game has shown up that Loadout hasn't looked at yet (then at most once a
+/// game has shown up that Nyx Agent hasn't looked at yet (then at most once a
 /// [`NEW_GAME_GAP_SECS`], so a backlog of new games drains gently).
 pub fn sweep_due(store: &Store, games: &[GameRef], now: u64) -> bool {
     let since = now.saturating_sub(store.last_sweep);
@@ -431,7 +431,7 @@ pub fn status_line(store: Option<&Store>, offline: bool, running: bool, now: u64
 fn summary_line(games: usize, fresh: usize) -> String {
     let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
     match (games, fresh) {
-        (0, _) => "Loadout looks up mods for your games on its own.".into(),
+        (0, _) => "Nyx Agent looks up mods for your games on its own.".into(),
         (g, 0) => format!("Watching {g} {} for new mods.", plural(g, "game", "games")),
         (g, f) => format!(
             "{f} new {} across {g} {} in the last two weeks.",
@@ -449,7 +449,7 @@ mod status_tests {
     fn the_status_line_reads_plainly() {
         assert_eq!(
             summary_line(0, 0),
-            "Loadout looks up mods for your games on its own."
+            "Nyx Agent looks up mods for your games on its own."
         );
         assert_eq!(summary_line(1, 0), "Watching 1 game for new mods.");
         assert_eq!(

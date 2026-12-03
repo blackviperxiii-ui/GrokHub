@@ -1,4 +1,4 @@
-# Loadout playbook: check up and tune up a computer that isn't broken. For
+# Nyx Agent playbook: check up and tune up a computer that isn't broken. For
 # "check this PC", "it's slow", "free up storage". One family for Linux,
 # Windows and macOS; the turn's prompt keeps only this computer's steps.
 #
@@ -7,7 +7,8 @@
 # replaces the shipped one; Reset puts the shipped one back.
 #
 # The look steps are fixed, read-only repair probes. Nothing changes until the
-# user picks a suggestion, and risky steps ask first, every time.
+# user picks a suggestion, and a risky hard-class step runs on its rail or is
+# refused with the reason.
 
 id = "pc-tuneup"
 name = "Check up this PC"

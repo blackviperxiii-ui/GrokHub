@@ -276,7 +276,7 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
     assert!(!flat.keep);
     assert_eq!(
         verdict_line("Gemma 4 E2B", &flat),
-        "Gemma 4 E2B made replies 1.1× as fast with 75% of its guesses kept, so Loadout left it off."
+        "Gemma 4 E2B made replies 1.1× as fast with 75% of its guesses kept, so Nyx Agent left it off."
     );
     // Faster, but under 40% accepted.
     let wild = judge(
@@ -572,4 +572,30 @@ fn the_unattended_speed_test_waits_for_a_quiet_machine() {
         assert!(!auto_test_due(&busy, 0, 100), "{busy:?}");
     }
     assert!(!auto_test_due(&quiet, 101, 100), "not before next_at");
+}
+
+#[test]
+fn concurrent_verdict_saves_keep_all_entries() {
+    let dir = std::env::temp_dir().join(format!("grokhub-draft-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let v = Verdict {
+                    keep: i % 2 == 0,
+                    acceptance: 0.6,
+                    gain: 1.3,
+                    retest_at: None,
+                };
+                save_verdict(&d, &format!("dev|m{i}|d{i}"), v).unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let all = load_verdicts(&dir);
+    assert_eq!(all.len(), 8);
+    let _ = std::fs::remove_dir_all(&dir);
 }

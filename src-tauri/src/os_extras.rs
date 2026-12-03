@@ -355,7 +355,7 @@ pub fn plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args([AUTOSTART_ARG])
-                .app_name(grokhub_core::brand::product_name())
+                .app_name(grokhub_core::brand::AUTOSTART_NAME)
                 .build(),
         )
 }
@@ -402,17 +402,9 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
         return;
     };
     let state = app.state::<ShellState>();
+    // No step waits on a person's yes now: the click only clears the ask.
     let answered = state.notified.answer_notification(id, |ask| {
-        let session = state
-            .chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&ask.conversation_id)
-            .cloned();
         crate::helper_asks::answered(&ask.conversation_id, &ask.call_id);
-        if let Some(session) = session {
-            session.answer(&ask.call_id, answer);
-        }
     });
     if let Some(ask) = answered {
         let _ = app.emit(

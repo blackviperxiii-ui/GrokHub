@@ -66,9 +66,7 @@ fn ask_words(ui: &UiEvent) -> Option<(String, bool)> {
         UiEvent::Elicit {
             server, message, ..
         } => Some((
-            if server == "Plan" {
-                "A plan is ready for your OK".to_string()
-            } else if server == "Question" {
+            if server == "Question" {
                 message
                     .lines()
                     .find(|line| !line.trim().is_empty())
@@ -260,7 +258,6 @@ mod tests {
             title: "run_command".into(),
             action: "cargo test".into(),
             reason: "check the fix".into(),
-            asks_every_time: false,
             hard: false,
         }
     }
@@ -292,7 +289,6 @@ mod tests {
                 title: "run_terminal_command".into(),
                 action: "rm -rf ~/old".into(),
                 reason: String::new(),
-                asks_every_time: false,
                 hard: true,
             },
         );

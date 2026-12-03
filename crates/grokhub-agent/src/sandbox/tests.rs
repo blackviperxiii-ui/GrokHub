@@ -1053,7 +1053,7 @@ fn with_the_sandbox_off_quoted_and_globbed_key_paths_are_refused() {
         desktop: false,
     };
     let ask = crate::gate::Gate {
-        mode: crate::gate::PermMode::Ask,
+        mode: crate::gate::PermMode::Auto,
         ..always
     };
     let policy = crate::perm::Policy::empty();

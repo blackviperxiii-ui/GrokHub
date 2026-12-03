@@ -60,6 +60,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "get_command_or_subagent_output",
     "repo_map",
     "todo_write",
+    "board_cards",
     "tool_search",
     "load_tool_schema",
     "search_tool",
@@ -111,7 +112,11 @@ fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
 /// 3. Card connector tools
 /// 4. Session-kind preferred tools
 /// 5. Recently used tools in this session
-/// 6. Remaining candidates
+/// 6. Other MCP (`server__tool`) tools
+/// 7. Remaining candidates
+///
+/// A parked MCP tool stays reachable: when no discovery tool is kept,
+/// `search_tool` and `use_tool` join the list past the cap, like core tools.
 pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
     let mut seen = BTreeSet::new();
     let mut unique = Vec::with_capacity(candidates.len());
@@ -129,6 +134,7 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
     let mut tier_card = Vec::new();
     let mut tier_session = Vec::new();
     let mut tier_recent = Vec::new();
+    let mut tier_mcp = Vec::new();
     let mut tier_rest = Vec::new();
 
     for tool in unique {
@@ -149,6 +155,8 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
             tier_session.push(tool);
         } else if ctx.recent_tools.iter().any(|r| r == name) {
             tier_recent.push(tool);
+        } else if name.contains("__") {
+            tier_mcp.push(tool);
         } else {
             tier_rest.push(tool);
         }
@@ -160,6 +168,7 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
         .chain(tier_card)
         .chain(tier_session)
         .chain(tier_recent)
+        .chain(tier_mcp)
         .chain(tier_rest)
         .collect();
 
@@ -173,6 +182,13 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
         } else {
             parked.push(name);
         }
+    }
+
+    let discoverable = kept
+        .iter()
+        .any(|t| matches!(tool_name(t), Some("search_tool" | "tool_search")));
+    if !discoverable && parked.iter().any(|name| name.contains("__")) {
+        kept.extend(crate::mcp::discovery_schemas());
     }
 
     RankResult { kept, parked }
@@ -269,5 +285,34 @@ mod tests {
                 "misc__z"
             ]
         );
+    }
+
+    #[test]
+    fn mcp_tools_outrank_generic_natives_and_parked_ones_stay_reachable() {
+        let mut candidates = vec![schema("read_file")];
+        for i in 0..30 {
+            candidates.push(schema(&format!("native_{i:02}")));
+        }
+        for i in 0..30 {
+            candidates.push(schema(&format!("box__t{i:02}")));
+        }
+        let res = rank_and_cap(candidates, &RankCtx::default());
+        let names: Vec<&str> = res.kept.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), 40);
+        assert_eq!(&names[..2], ["read_file", "box__t00"]);
+        assert_eq!(names[30], "box__t29");
+        assert!(!names.contains(&"search_tool"));
+        assert_eq!(res.parked.len(), 21);
+        assert!(res.parked.iter().all(|n| n.starts_with("native_")));
+
+        let mut over = vec![schema("read_file")];
+        for i in 0..45 {
+            over.push(schema(&format!("box__t{i:02}")));
+        }
+        let res = rank_and_cap(over, &RankCtx::default());
+        let names: Vec<&str> = res.kept.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), 42);
+        assert_eq!(&names[40..], ["search_tool", "use_tool"]);
+        assert_eq!(res.parked.len(), 6);
     }
 }

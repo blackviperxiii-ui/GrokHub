@@ -84,7 +84,6 @@ export function clipUrls(path: string | null | undefined): NyxClip | null {
 export function activityOf(items: Item[], busy: boolean): string {
   if (!busy) return "hanging-out";
   const last = items[items.length - 1];
-  if (last?.kind === "permission" && last.answer === null) return "working";
   if (last?.kind === "tool") return `tool:${last.title}`;
   return "thinking";
 }

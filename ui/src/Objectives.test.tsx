@@ -103,7 +103,7 @@ describe("Objectives", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Accept as done" }));
     expect(api.setMissionDone).toHaveBeenCalledWith(true, "shell-m");
     expect(await screen.findByText("2 / 2")).toBeInTheDocument();
-    expect(screen.getByText("160 / 200 XP")).toBeInTheDocument();
+    expect(await screen.findByText("160 / 200 XP")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Accepted.");
     expect(screen.queryByRole("button", { name: "Accept as done" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));

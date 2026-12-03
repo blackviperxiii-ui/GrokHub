@@ -287,7 +287,8 @@ pub fn read_profile(config_dir: &Path, id: &str) -> Option<ModelProfile> {
 /// Every current profile, by model id.
 pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(profiles_dir(config_dir)) else {
+    let dir = profiles_dir(config_dir);
+    let Ok(rd) = fs::read_dir(&dir) else {
         return out;
     };
     for entry in rd.flatten() {
@@ -295,7 +296,10 @@ pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
         };
-        if version_of(stem).is_some() {
+        if let Some((base, v)) = stem.rsplit_once(".v")
+            && v.parse::<u32>().is_ok()
+            && dir.join(format!("{base}.json")).is_file()
+        {
             continue;
         }
         if let Some(p) = read_json::<ModelProfile>(&entry.path()) {
@@ -303,11 +307,6 @@ pub fn read_profiles(config_dir: &Path) -> BTreeMap<String, ModelProfile> {
         }
     }
     out
-}
-
-fn version_of(stem: &str) -> Option<u32> {
-    let (_, v) = stem.rsplit_once(".v")?;
-    v.parse().ok()
 }
 
 /// Write `profile` as the model's current file. Same `source_hash` as the
@@ -591,5 +590,23 @@ mod tests {
             &probe_prof.metadata,
             &probe_prof.probe
         ));
+    }
+
+    #[test]
+    fn read_profiles_loads_models_ending_with_dot_v_digits() {
+        let dir = std::env::temp_dir().join(format!("gh-prof-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut prof = ModelProfile::build(
+            &ModelMeta {
+                id: "openrouter/vendor/model.v2".into(),
+                ..ModelMeta::default()
+            },
+            ProbeResult::status("ok"),
+            10,
+        );
+        assert!(write_profile(&dir, &mut prof).unwrap());
+        let loaded = read_profiles(&dir);
+        assert!(loaded.contains_key("openrouter/vendor/model.v2"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

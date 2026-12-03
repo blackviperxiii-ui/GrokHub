@@ -292,3 +292,17 @@ fn curl_trusts_the_bundle_and_its_token_is_put_back() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn chunk_copy_len_rejects_overflow() {
+    assert_eq!(chunk_copy_len(0).unwrap(), 2);
+    assert_eq!(chunk_copy_len(10).unwrap(), 12);
+    assert_eq!(
+        chunk_copy_len(u64::MAX - 1).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        chunk_copy_len(u64::MAX).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}

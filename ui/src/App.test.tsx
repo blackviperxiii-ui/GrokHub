@@ -89,11 +89,7 @@ vi.mock("./Chat", () => ({
     deleted,
     clear,
     onSignIn,
-    onQueue,
-    queueAct,
   }: {
-    onQueue?: (conversationId: string, texts: string[]) => void;
-    queueAct?: { op: string; index: number; n: number };
     prefill?: { text: string; n: number; conversationId?: string; send?: boolean };
     open?: { id: string; n: number };
     deleted?: { id: string; ids?: string[]; n: number };
@@ -107,14 +103,6 @@ vi.mock("./Chat", () => ({
       {deleted && <p>Deleted {deleted.id}</p>}
       {deleted && <p>Every deleted chat: {(deleted.ids ?? []).join(", ")}</p>}
       {clear && <p>Cleared {clear.n}</p>}
-      {queueAct && (
-        <p>
-          Act {queueAct.op} {queueAct.index}
-        </p>
-      )}
-      <button type="button" onClick={() => onQueue?.("shell-c1", ["then deploy", "and tell me"])}>
-        Line up two
-      </button>
       <button type="button" onClick={onSignIn}>
         Sign in
       </button>
@@ -506,7 +494,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     const { container } = render(<App />);
     const bar = container.querySelector(".topbar");
-    expect(bar?.querySelector(".brand-mark")).toHaveTextContent("Loadout");
+    expect(bar?.querySelector(".brand-mark")).toHaveTextContent("Nyx Agent");
     expect(bar?.querySelector(".brand-mark img")).toHaveAttribute("alt", "");
     await screen.findByRole("button", { name: "Pulse" });
     const nav = screen.getByRole("navigation", { name: "Views" });
@@ -791,13 +779,13 @@ describe("App", () => {
     localStorage.removeItem("shell.railPrefs");
   });
 
-  it("the Command button opens it too, and Ask Loadout fills the chat box", async () => {
+  it("the Command button opens it too, and Ask Nyx Agent fills the chat box", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     await userEvent.click(screen.getByRole("button", { name: "Command" }));
     await userEvent.keyboard("tidy the board");
-    await userEvent.click(screen.getByRole("option", { name: "Ask Loadout: tidy the board" }));
+    await userEvent.click(screen.getByRole("option", { name: "Ask Nyx Agent: tidy the board" }));
     expect(screen.getByText("Chat page: tidy the board in this chat")).toBeVisible();
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
@@ -922,7 +910,7 @@ describe("App", () => {
     // The theme, Halt's desktop-control check, then the palette's sign-in check.
     await waitFor(() => expect(api.getSettings).toHaveBeenCalledTimes(3));
     await userEvent.keyboard("sign");
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Loadout: sign"]);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Nyx Agent: sign"]);
     api.getSettings.mockReset();
     api.getSettings.mockImplementation(() => Promise.resolve({ theme: "light", desktopControl: false }));
   });
@@ -936,7 +924,7 @@ describe("App", () => {
     // The theme, Halt's desktop-control check, then the palette's sign-in check.
     await waitFor(() => expect(api.getSettings).toHaveBeenCalledTimes(3));
     await userEvent.keyboard("sign");
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Loadout: sign"]);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Nyx Agent: sign"]);
     api.getSettings.mockReset();
     api.getSettings.mockImplementation(() => Promise.resolve({ theme: "light", desktopControl: false }));
   });
@@ -1248,7 +1236,30 @@ describe("App", () => {
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
   });
 
-  it("lists messages queued behind a reply in Activity, reading 1 of 3 running, with Steer now and Remove", async () => {
+  it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    api.getWorkboard.mockResolvedValueOnce({
+      columns: [],
+      archived: [],
+      stamp: 1,
+      swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 },
+    } as never);
+    render(<App />);
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    expect(within(toasts).getByRole("status")).toHaveTextContent("Archived 2 finished cards");
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.workboardSweepUndo).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Put the archived cards back in Todo.")).toBeInTheDocument();
+    const after = screen.getByRole("list", { name: "Recent notifications" });
+    expect(within(after).getAllByRole("status")).toHaveLength(1);
+    expect(within(after).queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(menu).toHaveTextContent("Archived 2 finished cards");
+    expect(within(menu).queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("a running reply shows in Activity as running, with no queued rows", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     chatHandlers.length = 0;
     render(<App />);
@@ -1256,20 +1267,11 @@ describe("App", () => {
     act(() => {
       for (const h of chatHandlers) h({ conversationId: "shell-c1", event: { kind: "tool", title: "Reading notes.md", status: "in_progress" } });
     });
-    await userEvent.click(screen.getByRole("button", { name: "Line up two" }));
     const dock = screen.getByRole("complementary", { name: "Activity" });
-    const toggle = within(dock).getByRole("button", { name: "Activity, 1 of 3 running" });
-    expect(toggle).toHaveTextContent("1 of 3 running");
+    const toggle = within(dock).getByRole("button", { name: "Activity, 1 running" });
     await userEvent.click(toggle);
-    const next = within(dock).getByRole("listitem", { name: "then deploy" });
-    expect(next).toHaveTextContent("Next up");
-    expect(within(dock).getByRole("listitem", { name: "and tell me" })).toHaveTextContent("2nd in line");
-    await userEvent.click(within(next).getByRole("button", { name: "Steer now" }));
-    expect(screen.getByText("Act steer 0")).toBeVisible();
-    await userEvent.click(
-      within(within(dock).getByRole("listitem", { name: "and tell me" })).getByRole("button", { name: "Remove" }),
-    );
-    expect(screen.getByText("Act remove 1")).toBeVisible();
+    expect(within(dock).getAllByRole("listitem")).toHaveLength(1);
+    expect(dock).not.toHaveTextContent(/queued|Next up|in line/i);
   });
 
   it("catches a render throw in a tab and recovers on Try again without unmounting the shell", async () => {

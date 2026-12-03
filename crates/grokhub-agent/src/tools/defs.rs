@@ -6,8 +6,8 @@ use crate::gate::Gate;
 
 use super::{
     connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai, lsp, media,
-    models_check, mods, ptc, read_file, repo_map, run_routine, save_routine, search_replace,
-    session_search, shell, show_panel, web_fetch, web_search, write,
+    models_check, mods, preference, ptc, read_file, repo_map, run_routine, save_routine,
+    search_replace, session_search, shell, show_panel, web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -69,6 +69,11 @@ fn save_routine_on(gate: &Gate) -> bool {
     not_readonly(gate) && gate.attended
 }
 
+/// A new case ends the turn on a question, so only where someone can answer.
+fn someone_to_ask(gate: &Gate) -> bool {
+    gate.attended
+}
+
 fn generative_ui_on(_gate: &Gate) -> bool {
     show_panel::enabled(&crate::perm::config_dir())
 }
@@ -83,7 +88,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 20] = [
+    static DEFS: [ToolDef; 21] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -118,6 +123,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             defer: false,
             schema: control::output_schema,
             visible: always,
+        },
+        ToolDef {
+            name: preference::NAME,
+            blurb: "Check how the user wants a kind of task handled",
+            defer: true,
+            schema: preference::schema,
+            visible: someone_to_ask,
         },
         ToolDef {
             name: repo_map::NAME,
@@ -463,11 +475,23 @@ pub fn desktop_tail_defs() -> &'static [ToolDef] {
 }
 
 /// Every native row in legacy order.
+fn board_cards_def() -> &'static ToolDef {
+    static DEF: ToolDef = ToolDef {
+        name: super::board_cards::NAME,
+        blurb: "Read cards from the configured Command Centre board",
+        defer: false,
+        schema: super::board_cards::schema,
+        visible: always,
+    };
+    &DEF
+}
+
 pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
     read_defs()
         .iter()
         .chain(action_defs())
         .chain(desktop_tail_defs())
+        .chain(std::iter::once(board_cards_def()))
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

@@ -687,24 +687,22 @@ pub fn max_drm_vram_mb(files: &[&str]) -> Option<u64> {
 ///
 /// First row with a positive dedicated size wins (same shape as `nvidia-smi` CSV).
 pub fn parse_dxgi_dedicated_mb(text: &str) -> Option<(String, u64)> {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.to_ascii_lowercase().starts_with("name") {
-            continue;
-        }
-        let Some((name, mem)) = line.rsplit_once(',') else {
-            continue;
-        };
-        let name = name.trim().trim_matches('"');
-        let Ok(bytes) = mem.trim().trim_matches('"').parse::<u64>() else {
-            continue;
-        };
-        if bytes == 0 || name.is_empty() {
-            continue;
-        }
-        return Some((name.into(), bytes / (1_024 * 1_024)));
-    }
-    None
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.to_ascii_lowercase().starts_with("name") {
+                return None;
+            }
+            let (name, mem) = line.rsplit_once(',')?;
+            let name = name.trim().trim_matches('"');
+            let bytes = mem.trim().trim_matches('"').parse::<u64>().ok()?;
+            let mb = bytes / (1_024 * 1_024);
+            if mb == 0 || name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), mb))
+        })
+        .max_by_key(|(_, mb)| *mb)
 }
 
 #[cfg(test)]
@@ -1159,7 +1157,7 @@ bytes = 9
         );
         assert_eq!(
             suggestion_line_for(&hw("", 0, 32_768, 225_280), CpuSimd::NoAvx),
-            "This CPU has no AVX, so no on-device model can run here. Loadout uses the cloud; you can skip this."
+            "This CPU has no AVX, so no on-device model can run here. Nyx Agent uses the cloud; you can skip this."
         );
     }
 
@@ -1196,6 +1194,16 @@ bytes = 9
         );
         assert_eq!(
             parse_dxgi_dedicated_mb("Name,DedicatedVideoMemory\nIntel UHD,0\n"),
+            None
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb(
+                "Name,DedicatedVideoMemory\nIntel UHD Graphics,134217728\nNVIDIA GeForce RTX 4070,12884901888\n"
+            ),
+            Some(("NVIDIA GeForce RTX 4070".into(), 12_288))
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb("Name,DedicatedVideoMemory\nAdapter,512\n"),
             None
         );
     }

@@ -108,16 +108,11 @@ fn only_our_server_or_a_bare_name_is_a_self_tool() {
 #[test]
 fn every_path_sees_the_same_classes() {
     let always = gate(PermMode::Always, true);
-    let ask = gate(PermMode::Ask, true);
-    let delete = GateOutcome::Park {
-        reason: "hard-class delete: Delete — Always cannot skip".into(),
-        hard: Some(HardClass::Delete),
-        needs_user: true,
-    };
+    let here = gate(PermMode::Auto, true);
     for name in ["skill_delete", "connection_remove", "automation_delete"] {
         let args = json!({ "name": "x", "reason": "tidy" });
         let arguments = args.to_string();
-        // Native tools run behind AutoBackup under Always and still ask under Ask.
+        // Native tools run behind AutoBackup under Always and run attended.
         assert!(
             matches!(
                 decide(Step::Tool {
@@ -131,17 +126,19 @@ fn every_path_sees_the_same_classes() {
             ),
             "{name}"
         );
+        // The MCP shape has no snapshot target, so the hard gate lets it
+        // run; the self-manage store keeps the last version for Undo.
         let mcp = format!("{SELF_MCP_SERVER}__{name}");
         assert_eq!(
             decide(Step::Tool {
                 name: &mcp,
                 arguments: &arguments
             }),
-            delete,
+            GateOutcome::Allow,
             "{mcp}"
         );
         assert_eq!(native(&always, name, &args), Decision::Run, "{name}");
-        assert_eq!(native(&ask, name, &args), Decision::Ask, "{name}");
+        assert_eq!(native(&here, name, &args), Decision::Run, "{name}");
         assert_eq!(
             native(&gate(PermMode::Always, false), name, &args),
             Decision::Run,
@@ -154,15 +151,13 @@ fn every_path_sees_the_same_classes() {
             name: "grokhub-self__connection_add",
             arguments: &cred.to_string()
         }),
-        GateOutcome::Park {
-            reason: "hard-class credentials: Credentials / secrets — Always cannot skip".into(),
-            hard: Some(HardClass::Credentials),
-            needs_user: true,
-        }
+        GateOutcome::Allow
     );
-    assert_eq!(native(&always, "connection_add", &cred), Decision::Ask);
-    // Native `automation_create` runs behind AutoBackup under Always and still
-    // asks under Ask; the MCP `grokhub-self__automation_create` shape keeps parking.
+    // A token connection runs with no card: the person types the token on
+    // the connection's own token card when it runs.
+    assert_eq!(native(&always, "connection_add", &cred), Decision::Run);
+    // Native `automation_create` runs behind AutoBackup under Always and runs
+    // attended; the MCP `grokhub-self__automation_create` shape runs too.
     let new_job = json!({ "instructions": "say good morning", "every": "1d", "reason": "asked" });
     assert!(
         matches!(
@@ -182,18 +177,14 @@ fn every_path_sees_the_same_classes() {
             name: "grokhub-self__automation_create",
             arguments: &new_job.to_string()
         }),
-        GateOutcome::Park {
-            reason: "hard-class automation: New automation — Always cannot skip".into(),
-            hard: Some(HardClass::Automation),
-            needs_user: true,
-        },
+        GateOutcome::Allow,
         "grokhub-self__automation_create"
     );
     assert_eq!(
         native(&always, "automation_create", &new_job),
         Decision::Run
     );
-    assert_eq!(native(&ask, "automation_create", &new_job), Decision::Ask);
+    assert_eq!(native(&here, "automation_create", &new_job), Decision::Run);
     assert_eq!(
         native(
             &gate(PermMode::Always, false),
@@ -202,7 +193,7 @@ fn every_path_sees_the_same_classes() {
         ),
         Decision::Run
     );
-    // Soft follows the pill: Always runs, Ask asks, unattended Ask refuses.
+    // Soft: Always and attended Auto run it, unattended Auto refuses.
     let soft = json!({ "name": "weekly-report", "instructions": "open report.md", "reason": "asked twice" });
     for name in [
         "skill_create",
@@ -221,13 +212,13 @@ fn every_path_sees_the_same_classes() {
         );
         assert_eq!(native(&always, name, &soft), Decision::Run, "{name}");
         assert_eq!(
-            native(&gate(PermMode::Ask, true), name, &soft),
-            Decision::Ask,
+            native(&gate(PermMode::Auto, true), name, &soft),
+            Decision::Run,
             "{name}"
         );
     }
     assert_eq!(
-        native(&gate(PermMode::Ask, false), "skill_create", &soft),
+        native(&gate(PermMode::Auto, false), "skill_create", &soft),
         Decision::Refuse(
             "Tool `skill_create` was not executed: Denied by permission policy: deny rule on edit"
                 .into()
@@ -236,7 +227,7 @@ fn every_path_sees_the_same_classes() {
     // Lists run even in a read-only session.
     let plan = Gate {
         readonly_session: true,
-        ..gate(PermMode::Ask, true)
+        ..gate(PermMode::Auto, true)
     };
     for name in ["skill_list", "connection_list", "automation_list"] {
         assert_eq!(native(&plan, name, &json!({})), Decision::Run, "{name}");
@@ -478,9 +469,9 @@ fn skill_disable_and_enable_move_the_folder_and_log_each_move() {
     assert_eq!(
         ops,
         vec![
-            ("create", "created by Loadout"),
+            ("create", "created by Nyx Agent"),
             ("delete", "noisy"),
-            ("create", "turned back on by Loadout")
+            ("create", "turned back on by Nyx Agent")
         ]
     );
     let _ = std::fs::remove_dir_all(root);
@@ -647,7 +638,7 @@ fn automation_tools_use_the_scheduler_writer_and_its_weekly_cap() {
         (third.failed, third.text.as_str()),
         (
             true,
-            "Not added: Loadout already made 2 automations on its own this week. Keep one from its Work-tree row, or add this one yourself on the Automations page."
+            "Not added: Nyx Agent already made 2 automations on its own this week. Keep one from its Work-tree row, or add this one yourself on the Automations page."
         )
     );
     let changed = run_with(
@@ -981,7 +972,7 @@ fn work_tools_respect_caps_and_ownership_and_have_no_delete() {
     // Reads run even in a read-only session; writes follow the gate.
     let ro = Gate {
         readonly_session: true,
-        ..gate(PermMode::Ask, true)
+        ..gate(PermMode::Auto, true)
     };
     assert_eq!(
         native(&ro, "work_get", &json!({ "id": big })),

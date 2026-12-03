@@ -11,24 +11,23 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "shell.json";
 
 /// How chat handles tools that change things, as the cabin's permission mode.
+/// No value asks: nothing waits on a person, and a hard step runs on its rail
+/// or is refused.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Approvals {
-    /// A short judge call approves routine steps and asks about the rest.
+    /// Runs soft steps; a judge reviews them on an unattended run.
     Auto,
-    /// Writes and commands run without a card. Hard-class steps still ask.
-    Always,
-    /// Every write and command waits for Allow or Deny. A value this build
-    /// does not know reads as Ask, the safe default (serde wants it last).
+    /// Writes and commands run. A value this build does not know, such as
+    /// the old "ask", reads as Always (serde wants it last).
     #[default]
     #[serde(other)]
-    Ask,
+    Always,
 }
 
 impl Approvals {
     pub fn mode(self) -> grokhub_agent::PermMode {
         match self {
-            Self::Ask => grokhub_agent::PermMode::Ask,
             Self::Auto => grokhub_agent::PermMode::Auto,
             Self::Always => grokhub_agent::PermMode::Always,
         }
@@ -62,6 +61,10 @@ pub struct ShellSettings {
     /// chat. Off until the person turns it on. Same camelCase key as the
     /// cabin (`alwaysCollapseThoughts`).
     pub always_collapse_thoughts: bool,
+    /// Settings → Defaults → Show thinking. Off until the person turns it on,
+    /// so a Hangout reply does not open a Thought process card. A Code
+    /// session still shows its thoughts.
+    pub show_thinking: bool,
     /// Settings → Let Grok control the desktop. Off until the person turns it on.
     pub desktop_control: bool,
     /// Settings → Bot Desktop: the desktop tools work on a private screen
@@ -257,8 +260,6 @@ pub struct Behavior {
     /// Quiet hours for automations, as `HH:MM`. Both empty is none.
     pub quiet_start: String,
     pub quiet_end: String,
-    /// Tokens a day, one of [`grokhub_core::TOKEN_BUDGETS`]. 0 is off.
-    pub daily_token_budget: u64,
     /// Which way the composer's suggestions lean when two are close.
     #[serde(default)]
     pub lane: Lane,
@@ -296,7 +297,6 @@ impl Default for Behavior {
             suggestions: true,
             quiet_start: String::new(),
             quiet_end: String::new(),
-            daily_token_budget: 0,
             lane: Lane::Coding,
         }
     }
@@ -304,13 +304,11 @@ impl Default for Behavior {
 
 impl Behavior {
     /// The same choices with quiet hours written as `HH:MM`, or why not.
-    /// Legacy daily token budget caps are always cleared so no internal limit blocks work.
     pub fn checked(self) -> Result<Self, String> {
         let (quiet_start, quiet_end) = quiet_hours(&self.quiet_start, &self.quiet_end)?;
         Ok(Self {
             quiet_start,
             quiet_end,
-            daily_token_budget: 0,
             ..self
         })
     }
@@ -357,7 +355,6 @@ fn lenient_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<Behavior, D::Erro
             .unwrap_or(true),
         quiet_start,
         quiet_end,
-        daily_token_budget: 0,
         lane: Lane::read(text("lane")),
     })
 }
@@ -367,8 +364,9 @@ impl Default for ShellSettings {
         Self {
             close_to_tray: true,
             workspace: String::new(),
-            approvals: Approvals::Ask,
+            approvals: Approvals::Always,
             always_collapse_thoughts: false,
+            show_thinking: false,
             desktop_control: false,
             bot_desktop: false,
             personality: String::new(),
@@ -442,35 +440,18 @@ pub fn dial_heat(heat: Heat) -> Heat {
     }
 }
 
-/// One row of the daily token budget list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BudgetChoice {
-    pub value: u64,
-    /// "Off" or "1.0M tokens a day".
-    pub label: String,
-}
-
 /// Settings → Behavior as the page shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BehaviorView {
     pub close_to_tray: bool,
     pub behavior: Behavior,
-    pub budgets: Vec<BudgetChoice>,
 }
 
 pub fn behavior_view(settings: &ShellSettings) -> BehaviorView {
     BehaviorView {
         close_to_tray: settings.close_to_tray,
         behavior: settings.behavior.clone(),
-        budgets: grokhub_core::TOKEN_BUDGETS
-            .iter()
-            .map(|&value| BudgetChoice {
-                value,
-                label: grokhub_core::token_budget_label(value),
-            })
-            .collect(),
     }
 }
 
@@ -538,8 +519,9 @@ mod tests {
             ShellSettings {
                 close_to_tray: true,
                 workspace: String::new(),
-                approvals: Approvals::Ask,
+                approvals: Approvals::Always,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: "nyx".into(),
@@ -608,6 +590,7 @@ mod tests {
             workspace: "/work/notes".into(),
             approvals: Approvals::Always,
             always_collapse_thoughts: true,
+            show_thinking: true,
             desktop_control: true,
             bot_desktop: true,
             personality: "pirate".into(),
@@ -625,7 +608,6 @@ mod tests {
                 suggestions: false,
                 quiet_start: "22:00".into(),
                 quiet_end: "07:00".into(),
-                daily_token_budget: 0,
                 lane: Lane::Life,
             },
             summon_hotkey: true,
@@ -668,6 +650,7 @@ mod tests {
         assert!(raw.contains("\"workspace\": \"/work/notes\""), "{raw}");
         assert!(raw.contains("\"approvals\": \"always\""), "{raw}");
         assert!(raw.contains("\"alwaysCollapseThoughts\": true"), "{raw}");
+        assert!(raw.contains("\"showThinking\": true"), "{raw}");
         assert!(raw.contains("\"desktopControl\": true"), "{raw}");
         assert!(raw.contains("\"personality\": \"pirate\""), "{raw}");
         assert!(raw.contains("\"explicitPersonalities\": true"), "{raw}");
@@ -703,6 +686,9 @@ mod tests {
         assert!(!load(&dir).always_collapse_thoughts);
         std::fs::write(path(&dir), r#"{"alwaysCollapseThoughts":true}"#).expect("write");
         assert!(load(&dir).always_collapse_thoughts);
+        assert!(!load(&dir).show_thinking);
+        std::fs::write(path(&dir), r#"{"showThinking":true}"#).expect("write");
+        assert!(load(&dir).show_thinking);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -718,8 +704,9 @@ mod tests {
             ShellSettings {
                 close_to_tray: false,
                 workspace: String::new(),
-                approvals: Approvals::Ask,
+                approvals: Approvals::Always,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: String::new(),
@@ -769,6 +756,7 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Auto,
                 always_collapse_thoughts: false,
+                show_thinking: false,
                 desktop_control: false,
                 bot_desktop: false,
                 personality: "pirate".into(),
@@ -809,14 +797,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC-3: no saved value asks. The old "ask" (and any unknown value)
+    /// loads cleanly as Always, and the Code tab runs `cargo test` on it.
     #[test]
-    fn an_unknown_approvals_value_reads_as_ask() {
+    fn an_old_ask_or_unknown_approvals_value_reads_as_always() {
         let dir = temp_dir("approvals");
         std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(ShellSettings::default().approvals, Approvals::Always);
+        std::fs::write(path(&dir), r#"{"closeToTray":false,"approvals":"ask"}"#).expect("write");
+        let loaded = load(&dir);
+        assert_eq!(loaded.approvals, Approvals::Always);
+        assert!(!loaded.close_to_tray);
+        assert_eq!(loaded.approvals.mode(), grokhub_agent::PermMode::Always);
         std::fs::write(path(&dir), r#"{"model":"grok-5","approvals":"yolo"}"#).expect("write");
-        assert_eq!(load(&dir).approvals, Approvals::Ask);
+        assert_eq!(load(&dir).approvals, Approvals::Always);
         std::fs::write(path(&dir), r#"{"approvals":"auto"}"#).expect("write");
         assert_eq!(load(&dir).approvals, Approvals::Auto);
+        // The Code tab's gate on the loaded setting: the agent crate's
+        // `a_code_tab_first_turn_runs_cargo_test` runs `cargo test` on it.
+        assert_eq!(
+            crate::agent::shell_gate(
+                loaded.approvals.mode(),
+                false,
+                crate::agent::SessionMode::Chat
+            ),
+            grokhub_agent::Gate {
+                mode: grokhub_agent::PermMode::Always,
+                readonly_session: false,
+                attended: true,
+                desktop: false,
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -848,7 +859,6 @@ mod tests {
                 suggestions: true,
                 quiet_start: String::new(),
                 quiet_end: String::new(),
-                daily_token_budget: 0,
                 lane: Lane::Coding,
             }
         );
@@ -868,7 +878,6 @@ mod tests {
                 suggestions: false,
                 quiet_start: "23:00".into(),
                 quiet_end: "06:30".into(),
-                daily_token_budget: 0,
                 lane: Lane::Life,
             }
         );
@@ -897,12 +906,30 @@ mod tests {
         let picked = Behavior {
             quiet_start: "9:00".into(),
             quiet_end: "17:00".into(),
-            daily_token_budget: 500_000,
             ..Behavior::default()
         };
         let checked = picked.checked().unwrap();
         assert_eq!(checked.quiet_start, "09:00");
-        assert_eq!(checked.daily_token_budget, 0);
+    }
+
+    #[test]
+    fn an_old_shell_json_with_a_token_cap_loads_cleanly() {
+        let dir = temp_dir("old-budget");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{"closeToTray":false,"behavior":{"autocomplete":true,"quietStart":"22:00","quietEnd":"07:00","dailyTokenBudget":500000,"pauseOverBudget":true}}"#,
+        )
+        .expect("write");
+        let loaded = load(&dir);
+        assert!(!loaded.close_to_tray);
+        assert!(loaded.behavior.autocomplete);
+        assert_eq!(loaded.behavior.quiet_start, "22:00");
+        assert_eq!(loaded.behavior.quiet_end, "07:00");
+        let view = serde_json::to_value(behavior_view(&loaded)).expect("view");
+        assert!(view["behavior"].get("dailyTokenBudget").is_none());
+        assert!(view.get("budgets").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

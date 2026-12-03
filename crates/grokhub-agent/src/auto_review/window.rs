@@ -77,6 +77,15 @@ pub fn note_ask(conversation_id: &str, text: &str) {
     }
 }
 
+/// Drop what a chat asked, so a chat id used again starts with no asks
+/// (an offline replay that reruns the same task under the same id).
+pub(crate) fn forget_asks(conversation_id: &str) {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(id, _)| id != conversation_id);
+}
+
 fn asks_of(conversation_id: &str) -> Option<(String, Vec<String>)> {
     let list = registry().lock().unwrap_or_else(|e| e.into_inner());
     list.iter()

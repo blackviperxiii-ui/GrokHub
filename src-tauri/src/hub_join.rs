@@ -9,7 +9,7 @@
 //! - Only the machine card is sent: CPU, memory, app version. No chats,
 //!   memory or files.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -89,21 +89,42 @@ pub fn lan_address(raw: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("Type the address the other computer shows under Sharing.".into());
     }
-    let (host, port) = match text.rsplit_once(':') {
-        Some((host, port)) => (
-            host,
-            port.parse::<u16>()
-                .map_err(|_| "That port isn't a number.".to_string())?,
-        ),
-        None => (text, grokhub_core::DEFAULT_PORT),
+    let addr = if let Ok(addr) = text.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err("That port isn't a number.".into());
+        }
+        addr
+    } else if let Ok(ip) = text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(text)
+        .parse::<IpAddr>()
+    {
+        SocketAddr::new(ip, grokhub_core::DEFAULT_PORT)
+    } else {
+        let (host, port_str) = if let Some(rest) = text.strip_prefix('[') {
+            rest.split_once("]:").ok_or_else(|| {
+                "Type the number address the other computer shows, like 192.168.1.20.".to_string()
+            })?
+        } else {
+            text.rsplit_once(':').ok_or_else(|| {
+                "Type the number address the other computer shows, like 192.168.1.20.".to_string()
+            })?
+        };
+        let ip: IpAddr = host.parse().map_err(|_| {
+            "Type the number address the other computer shows, like 192.168.1.20.".to_string()
+        })?;
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| "That port isn't a number.".to_string())?;
+        SocketAddr::new(ip, port)
     };
-    let ip: IpAddr = host.parse().map_err(|_| {
-        "Type the number address the other computer shows, like 192.168.1.20.".to_string()
-    })?;
-    if !crate::pc_files::is_lan(&ip) {
+    if !crate::pc_files::is_lan(&addr.ip()) {
         return Err("Only a computer on this network can be joined.".into());
     }
-    Ok(format!("{ip}:{port}"))
+    Ok(addr.to_string())
 }
 
 fn path(config_dir: &Path) -> PathBuf {
@@ -376,6 +397,19 @@ mod tests {
         assert_eq!(
             lan_address("192.168.1.20:port"),
             Err("That port isn't a number.".into())
+        );
+        assert_eq!(
+            lan_address("192.168.1.20:0"),
+            Err("That port isn't a number.".into())
+        );
+        assert_eq!(lan_address("[::1]:18766"), Ok("[::1]:18766".into()));
+        assert_eq!(
+            lan_address("::1"),
+            Ok(format!("[::1]:{}", grokhub_core::DEFAULT_PORT))
+        );
+        assert_eq!(
+            lan_address("[fd00::1]:18766"),
+            Err("Only a computer on this network can be joined.".into())
         );
     }
 

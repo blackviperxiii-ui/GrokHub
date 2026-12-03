@@ -33,7 +33,7 @@ pub const BLOCKLIST_CAP: u64 = 16 * 1024 * 1024;
 pub const REFRESH_DAYS: u64 = 30;
 const CACHE: &str = "driver_blocklist.json";
 
-/// Low-level input drivers Loadout never installs: (word in the package or
+/// Low-level input drivers Nyx Agent never installs: (word in the package or
 /// installer name, the name people know).
 pub const INPUT_DRIVERS: &[(&str, &str)] = &[("interception", "Interception")];
 
@@ -215,7 +215,7 @@ pub fn input_driver_install(cmd: &str) -> Option<String> {
     INPUT_DRIVERS.iter().find_map(|(word, name)| {
         names.iter().any(|n| n.contains(word)).then(|| {
             format!(
-                "hard floor: low-level input driver ({name}). Anti-cheats refuse to start games while one is loaded, so Loadout never installs one."
+                "hard floor: low-level input driver ({name}). Anti-cheats refuse to start games while one is loaded, so Nyx Agent never installs one."
             )
         })
     })
@@ -229,7 +229,7 @@ pub fn proposed_tool(cmd: &str) -> Option<&'static DriverTool> {
         .find(|t| names.iter().any(|n| t.words.iter().any(|w| n.contains(w))))
 }
 
-/// Microsoft's blocklist, as Loadout keeps it: the driver file names only.
+/// Microsoft's blocklist, as Nyx Agent keeps it: the driver file names only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocklist {
     /// When it was fetched (Unix seconds).

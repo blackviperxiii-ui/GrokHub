@@ -1,6 +1,6 @@
 //! The folders and files a sandboxed command never gets to read: keys,
 //! cloud and registry credentials, browser profiles, the sign-in folder and
-//! Loadout's config folder. Linux covers them with an empty folder or
+//! Nyx Agent's config folder. Linux covers them with an empty folder or
 //! `/dev/null` in the command's own mount namespace ([`super::netns`]);
 //! macOS denies them in the command's Seatbelt profile ([`super::seatbelt`]);
 //! Windows keeps them out of the command's process container ([`super::mxc`]).

@@ -151,7 +151,7 @@ mod tests {
                     ),
                     line(RecapStatus::NotDone, "Soul file, no write access"),
                 ],
-                needs_you: vec!["Local AI still shows loaded, restart Loadout".into()],
+                needs_you: vec!["Local AI still shows loaded, restart Nyx Agent".into()],
                 undo: vec!["Settings, Labs, Backups (chips.json.bak)".into()],
             }
         );

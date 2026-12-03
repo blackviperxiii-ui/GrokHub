@@ -90,7 +90,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
     // System & Performance
     entry!(
         "pc_loadout",
-        "PC Loadout",
+        "PC Rig",
         SystemPerformance,
         Partial,
         "Health at a glance: score, temps, storage, RAM, startup apps",

@@ -969,7 +969,10 @@ pub(super) mod tests {
         );
         c.source = "scope:system_state".into();
         for d in [&a, &b, &c] {
-            store.remember(d).unwrap();
+            // An older build wrote these; the gate refuses them now.
+            store
+                .remember_unchecked(d, &crate::amr::Profile::default())
+                .unwrap();
         }
         let report = store.dream_once(NOW, &DreamOpts::default()).unwrap();
         assert_eq!(report.looked_at, 0);
@@ -1423,6 +1426,8 @@ pub(super) mod tests {
             body: "dock key sk-abcdefghijklmnopqrstuv\n".into(),
             consent_ref: String::new(),
             sensitivity: Sensitivity::Plain,
+            profile: crate::amr::Profile::default(),
+            ..crate::amr::Node::default()
         };
         fs::write(tmp.0.join("nodes/raw-key.md"), raw.to_markdown()).unwrap();
         let pref = NodeDraft {

@@ -29,7 +29,7 @@ describe("FirstRun", () => {
   it("welcomes with a big text button and two ways to start", async () => {
     const act = vi.fn();
     render(<FirstRun reply={{ ...BASE, textSize: 115 }} act={act} />);
-    expect(screen.getByRole("dialog", { name: "Welcome to Loadout" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Welcome to Nyx Agent" })).toBeInTheDocument();
     expect(screen.getByText("Text size: 115%")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Make things bigger" }));
     expect(act).toHaveBeenLastCalledWith({ act: "bigger" });
@@ -120,7 +120,7 @@ describe("Settings pages", () => {
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "undo", key: "textSize" });
     await userEvent.click(screen.getByRole("button", { name: "Hand back Theme" }));
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "handBack", key: "theme" });
-    expect(await screen.findByText("Theme is Loadout's to tune again.")).toBeInTheDocument();
+    expect(await screen.findByText("Theme is Nyx Agent's to tune again.")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Forget what you learned" }));
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "forget" });
   });

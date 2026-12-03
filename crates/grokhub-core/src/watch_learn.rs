@@ -27,7 +27,7 @@ static SYSTEM_PROMPT: std::sync::LazyLock<&'static str> = std::sync::LazyLock::n
     ))
 });
 
-/// One watched step with the approval class SC1 would assign on replay.
+/// One watched step with the hard class SC1 would assign on replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchedStep {
     pub description: String,
@@ -58,7 +58,7 @@ pub fn steps_messages(note: &str, secs: u64, stills: usize) -> Vec<(String, Stri
 
 /// Parse a model reply into ordered watched steps. Tolerates numbered (`1.` /
 /// `2)`), bulleted (`-` / `*` / `•`), bold headers, and blank lines. Caps at
-/// [`MAX_STEPS`] and [`MAX_STEP_CHARS`] each. Approval comes from
+/// [`MAX_STEPS`] and [`MAX_STEP_CHARS`] each. The hard class comes from
 /// [`classify_step`] and is never downgraded. Bare prose without a list marker
 /// is ignored (garbage replies yield no steps).
 pub fn parse_steps(raw: &str) -> Vec<WatchedStep> {
@@ -104,8 +104,8 @@ pub fn parse_steps(raw: &str) -> Vec<WatchedStep> {
 
 /// Build an unsaved [`SkillMd`] from a note and watched steps. Returns `None`
 /// for zero steps, an empty skill name, unsafe text, or junk skills. Hard
-/// approval steps stay in the draft; [`SkillMd::pitfalls`] lists them so replay
-/// keeps asking.
+/// steps stay in the draft; [`SkillMd::pitfalls`] lists them so replay keeps
+/// them on their rail.
 pub fn skill_draft(note: &str, steps: &[WatchedStep]) -> Option<SkillMd> {
     if steps.is_empty() {
         return None;
@@ -178,7 +178,7 @@ fn pitfalls_for(steps: &[WatchedStep]) -> String {
         .filter_map(|(i, s)| {
             s.approval.hard_class().map(|c| {
                 format!(
-                    "Step {} ({}) asks for approval on replay ({}).",
+                    "Step {} ({}) is a hard step on replay ({}): it runs on its rail or is refused.",
                     i + 1,
                     s.description,
                     c.as_str()
@@ -187,7 +187,7 @@ fn pitfalls_for(steps: &[WatchedStep]) -> String {
         })
         .collect();
     if hard.is_empty() {
-        "No hard approval steps; soft path still goes through the existing gates on replay.".into()
+        "No hard steps; the rest still meets the gate on replay.".into()
     } else {
         hard.join("\n")
     }
@@ -396,12 +396,10 @@ mod tests {
         assert_eq!(draft.slash, "/open-settings-display");
         assert!(draft.instructions.contains("1. Open Settings"));
         assert!(draft.instructions.contains("2. Delete the old profile"));
+        assert!(draft.pitfalls.contains("is a hard step on replay (delete)"));
         assert!(draft
             .pitfalls
-            .contains("asks for approval on replay (delete)"));
-        assert!(draft
-            .pitfalls
-            .contains("asks for approval on replay (credentials)"));
+            .contains("is a hard step on replay (credentials)"));
         assert!(draft.verify.contains("Enter your password"));
 
         let rendered = render_skill_md(&draft);

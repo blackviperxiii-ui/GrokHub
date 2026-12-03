@@ -1,8 +1,8 @@
-# Loadout workflow: update an app and prove it still opens.
+# Nyx Agent workflow: update an app and prove it still opens.
 #
 # A step is Done only when its check passes; the result is kept as proof.
-# The update itself is risky, so it asks you first every time. A gate can
-# never skip an approval.
+# The update itself is risky: it runs on its rail or is refused with the
+# reason. A check can never get a step past the gate.
 
 id = "app-update"
 name = "App update"

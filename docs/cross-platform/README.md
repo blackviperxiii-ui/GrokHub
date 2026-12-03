@@ -2,20 +2,21 @@
 
 Goal: GrokHub on Windows, macOS, Linux, iOS, Android and the web. The Rust
 crates (`grokhub-core`, `grokhub-agent`, `grokhub-hub`) stay and sit behind
-Tauri commands. Loadout is built with Tauri; the egui cabin is retired.
+Tauri commands. Nyx Agent is built with Tauri; the egui cabin is retired.
 
 Phase 0 started from `beta` @ `f0a5c7a` (2026-10-23).
 
 ## Decisions
 
-- **Tauri is the shipping shell.** Loadout is built with Tauri. Electron stays
+- **Tauri is the shipping shell.** Nyx Agent is built with Tauri. Electron stays
   out. Older "No Electron. No Tauri." notes applied only to the retired egui
   cabin.
 - **Repo rules win** over any planning notes where they differ. Since #832
   (2026-10-24; confirmed 2026-10-25) those rules are:
-  - Every PR targets `beta`. The agent squash-merges it once CI is green,
-    with no review hold; only promoting `beta` → `main` (and tags/releases)
-    needs the maintainer's approval.
+  - Every PR targets `beta`. Open it with the hold label
+    and stop; the maintainer's integrator verifies and squash-merges it. Only
+    promoting `beta` → `main` (and tags/releases) needs the maintainer's
+    approval.
   - `.github/`, `clippy.toml` and release-script changes ship in the PR like
     any other change.
 - **Web backend (2026-10-25):** the web app is a remote for GrokHub
@@ -601,7 +602,7 @@ reached that id. So a turn's text is on screen before `send_chat` returns,
 even if the stream dropped during the turn.
 
 The desktop answers only the web app's commands: chat (`send_chat`,
-`answer_permission`, `cancel_chat`, `close_chat`), `get_settings`,
+`cancel_chat`, `close_chat`), `get_settings`,
 automations, memory, connectors and Pulse (`get_pulse`, `pulse_act`,
 `pulse_discuss`, `pulse_why`, `get_feed_prompt`, `save_feed_prompt`,
 `pulse_image`) and Nyx's picture (`nyx_look`, gated by the desktop's

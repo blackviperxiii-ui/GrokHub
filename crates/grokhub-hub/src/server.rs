@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
-const PAIR_MAX_BODY: usize = 4 * 1024;
+pub(crate) const PAIR_MAX_BODY: usize = 4 * 1024;
 const FLEET_MAX_BODY: usize = 16 * 1024;
 const INHABIT_MAX_BODY: usize = 256 * 1024;
 const FRAME_MAX_BODY: usize = 2 * 1024 * 1024;
@@ -496,7 +496,7 @@ pub(crate) fn read_json(req: &mut Request) -> Result<Value, &'static str> {
 
 /// The body as JSON, capped at `max_body` bytes. An empty body reads as `{}`;
 /// anything else that isn't JSON is a 400.
-fn read_json_capped(req: &mut Request, max_body: usize) -> Result<Value, &'static str> {
+pub(crate) fn read_json_capped(req: &mut Request, max_body: usize) -> Result<Value, &'static str> {
     let mut buf = Vec::new();
     if req
         .as_reader()
@@ -1043,7 +1043,7 @@ mod tests {
             assert_eq!((status, token), (403, None), "{name}");
         }
         let (_, reply) = pair_reply(&state, port, "d-phone", "Pixel phone");
-        assert_eq!(reply["error"], "Phones can't pair with a Loadout hub.");
+        assert_eq!(reply["error"], "Phones can't pair with a Nyx Agent hub.");
         assert!(
             state.lock().unwrap().peers.is_empty(),
             "no phone may be registered"

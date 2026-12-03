@@ -1,8 +1,8 @@
 # Local makepkg from a clone (not the AUR source PKGBUILD).
 pkgname=grokhub
-pkgver=3.9.0
+pkgver=3.10.0
 pkgrel=1
-pkgdesc="Loadout: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron"
+pkgdesc="Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron"
 arch=('x86_64')
 url="https://github.com/blackviperxiii-ui/GrokHub"
 license=('MIT')

@@ -22,9 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::harness::approval::{decide, GateOutcome, Step};
-use crate::harness::backend::{
-    desk_access, desk_span, park_desk_call, ComputerUseBackend, DeskCall,
-};
+use crate::harness::backend::{desk_access, desk_span, ComputerUseBackend, DeskCall};
 use crate::harness::hard::{HardClass, TARGET_HINT};
 use crate::harness::span::{append_span, read_turn_context};
 
@@ -714,12 +712,14 @@ impl<C: CuaChild> CuaProxy<C> {
     }
 
     /// One stdin line from Grok Build. Returns what to print, if anything.
+    /// `_halted` is unread since no call parks any more; the host still
+    /// passes it until its own park path goes.
     pub fn handle_line(
         &mut self,
         line: &str,
         gate: CuaGate,
         dir: &Path,
-        halted: &mut dyn FnMut() -> bool,
+        _halted: &mut dyn FnMut() -> bool,
     ) -> Option<String> {
         if gate.halted {
             self.halt();
@@ -756,7 +756,7 @@ impl<C: CuaChild> CuaProxy<C> {
                     Err(e) => error_reply(&id, &e),
                 },
             ),
-            "tools/call" => Some(self.call(&msg, id, gate, dir, halted)),
+            "tools/call" => Some(self.call(&msg, id, gate, dir)),
             _ if !live => Some(error_reply(&id, &self.off_reason(gate))),
             _ => Some(
                 match self.child().and_then(|c| c.request(line.trim(), &id)) {
@@ -777,14 +777,7 @@ impl<C: CuaChild> CuaProxy<C> {
         }
     }
 
-    fn call(
-        &mut self,
-        msg: &Value,
-        id: Value,
-        gate: CuaGate,
-        dir: &Path,
-        halted: &mut dyn FnMut() -> bool,
-    ) -> String {
+    fn call(&mut self, msg: &Value, id: Value, gate: CuaGate, dir: &Path) -> String {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let tool = params
             .get("name")
@@ -847,7 +840,6 @@ impl<C: CuaChild> CuaProxy<C> {
         if !in_manifest {
             return refuse(*CUA_NOT_IN_MANIFEST, None);
         }
-        let mut parked = None;
         match decide(Step::Desk {
             tool: &desk_tool,
             args: &desk,
@@ -910,27 +902,14 @@ impl<C: CuaChild> CuaProxy<C> {
                     Ok(_) => {}
                 }
             }
-            GateOutcome::Refuse { reason } => return refuse(&reason, None),
-            GateOutcome::Park { reason, hard, .. } => {
-                let class = hard.unwrap_or(HardClass::IrreversibleOs);
-                let approved = park_desk_call(
-                    dir,
-                    &desk_tool,
-                    &desk,
-                    class.as_str(),
-                    ComputerUseBackend::CuaDriver,
-                    halted,
-                );
-                if halted() {
-                    self.halt();
-                }
-                if !approved {
-                    return refuse(
-                        &format!("Denied: {reason}. user did not approve it."),
-                        Some((class, false)),
-                    );
-                }
-                parked = Some((class, true));
+            // The hard gate never parks: a rail runs a step or refuses it.
+            // The deny span keeps the step's hard class for the audit.
+            GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
+                let class = match crate::harness::desk_classify(&desk_tool, &desk) {
+                    crate::harness::HardHit::Class(class) => Some((class, false)),
+                    _ => None,
+                };
+                return refuse(&reason, class);
             }
         }
         if desk["text"]
@@ -938,12 +917,12 @@ impl<C: CuaChild> CuaProxy<C> {
             .is_some_and(|t| t.contains(PASSWORD_SLOT))
         {
             // No credential store yet: never type the slot or a guessed value.
-            return refuse(*CUA_NO_PASSWORD_MSG, parked);
+            return refuse(*CUA_NO_PASSWORD_MSG, None);
         }
         let sent = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
         let reply = match self.child().and_then(|c| c.request(&sent, &id)) {
             Ok(r) => r,
-            Err(e) => return refuse(&e, parked),
+            Err(e) => return refuse(&e, None),
         };
         let (ok, text) = reply_result(&reply);
         let ui_changed = match (before, ok) {
@@ -957,7 +936,7 @@ impl<C: CuaChild> CuaProxy<C> {
             result: &text,
             access,
             ui_changed,
-            parked,
+            parked: None,
         };
         write_cua_span(dir, &tool, &call);
         reply
@@ -1145,8 +1124,7 @@ fn write_cua_span(dir: &Path, tool: &str, call: &DeskCall<'_>) {
 mod tests {
     use super::*;
     use crate::harness::{
-        answer_park, pending_parks, read_spans, span_path, test_dir, write_turn_context,
-        TurnContext,
+        pending_parks, read_spans, span_path, test_dir, write_turn_context, TurnContext,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1231,23 +1209,6 @@ mod tests {
             .iter()
             .map(|m| m["params"]["name"].as_str().unwrap_or("").to_string())
             .collect()
-    }
-
-    fn cabin_answers(
-        dir: &Path,
-        approve: bool,
-    ) -> std::thread::JoinHandle<Option<crate::harness::ParkRequest>> {
-        let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
-            for _ in 0..500 {
-                if let Some(req) = pending_parks(&dir).pop() {
-                    let _ = answer_park(&dir, &req.id, approve);
-                    return Some(req);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            None
-        })
     }
 
     #[test]
@@ -1501,7 +1462,8 @@ mod tests {
             got,
             vec![
                 ("allow", "soft", r#"{"chars":15}"#, "cua"),
-                ("deny", "soft", r#"{"chars":4}"#, "cua"),
+                // A refused step's span keeps its hard class.
+                ("deny", "credentials", r#"{"chars":4}"#, "cua"),
             ]
         );
         let trace = std::fs::read_to_string(span_path(&dir, "chat-c")).unwrap();
@@ -1513,32 +1475,21 @@ mod tests {
     }
 
     #[test]
-    fn session_ending_keys_park_and_halt_or_ttl_send_nothing() {
+    fn session_ending_keys_are_refused_by_the_backup_rail_and_send_nothing() {
         let dir = test_dir("cua-keys");
         turn(&dir);
         let fake = Fake::default();
         let mut p = proxy(&fake, Rc::new(RefCell::new(0)));
-        // A halt while parked denies, kills the child, and refuses after.
-        let out = p
-            .handle_line(
-                &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
-                ON,
-                &dir,
-                &mut || true,
-            )
-            .unwrap();
-        assert!(
-            text_of(&out).starts_with("Denied: hard-class irreversible_os"),
-            "{}",
-            text_of(&out)
-        );
-        assert!(pending_parks(&dir).is_empty());
-        let after = p
-            .handle_line(&call("click", json!({"x":1,"y":1})), ON, &dir, &mut || {
-                false
-            })
-            .unwrap();
-        assert_eq!(text_of(&after), *grokhub_core::desktop_mcp::HALT_MSG);
+        for (tool, args) in [
+            ("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
+            ("press_key", json!({"key":"ctrl+alt+delete"})),
+        ] {
+            let out = p
+                .handle_line(&call(tool, args), ON, &dir, &mut || false)
+                .unwrap();
+            assert_eq!(text_of(&out), crate::harness::BACKUP_RAIL, "{tool}");
+        }
+        assert!(pending_parks(&dir).is_empty(), "no card");
         assert!(
             fake.got.borrow().is_empty(),
             "the child received nothing: {:?}",
@@ -1558,43 +1509,29 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("key", "park", "irreversible_os"),
                 ("key", "deny", "irreversible_os"),
-                ("click", "deny", "soft")
+                ("key", "deny", "irreversible_os")
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn deny_sends_nothing_approve_forwards_once_and_the_password_slot_is_never_typed() {
+    fn a_soft_key_forwards_once_and_the_password_slot_is_never_typed() {
         let dir = test_dir("cua-deny");
         turn(&dir);
         let fake = Fake::default();
         let mut p = proxy(&fake, Rc::new(RefCell::new(0)));
-        let waiter = cabin_answers(&dir, false);
         let out = p
             .handle_line(
-                &call("press_key", json!({"key":"ctrl+alt+delete"})),
+                &call("press_key", json!({"key":"tab"})),
                 ON,
                 &dir,
                 &mut || false,
             )
             .unwrap();
-        assert!(waiter.join().unwrap().is_some());
-        assert!(text_of(&out).starts_with("Denied:"));
-        assert!(fake.got.borrow().is_empty());
-        let waiter = cabin_answers(&dir, true);
-        let out = p
-            .handle_line(
-                &call("press_key", json!({"key":"ctrl+alt+delete"})),
-                ON,
-                &dir,
-                &mut || false,
-            )
-            .unwrap();
-        assert!(waiter.join().unwrap().is_some());
         assert_eq!(text_of(&out), "press_key done");
+        assert!(pending_parks(&dir).is_empty(), "no card");
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
         // The model only ever sees the slot, and the rail refuses it: nothing is typed.
         let out = p
@@ -1637,7 +1574,7 @@ mod tests {
 
     /// Hermes #3, #4, #8, #9 through the fake Cua child under Full: fields,
     /// drafts, toggles and local saves stay soft; Pay, Send and Upload are
-    /// refused by their rails and Reset is stopped by Halt, all before the
+    /// refused by their rails and Reset by the backup rail, all before the
     /// click is sent.
     #[test]
     fn hermes_clicks_are_read_by_their_ax_label_before_the_click_is_sent() {
@@ -1708,16 +1645,12 @@ mod tests {
         assert_eq!(text_of(&out), "type_text done");
         let out = refused(&mut p, 5);
         assert!(out.starts_with("send rail: this send goes out"), "{out}");
-        // #8: the toggle is soft and its change is seen; Reset parks, and Halt denies it.
+        // #8: the toggle is soft and its change is seen; Reset can't be
+        // backed up, so the backup rail refuses it.
         let out = p.handle_line(&click(6), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");
-        let out = p.handle_line(&click(7), ON, &dir, &mut || true).unwrap();
-        assert!(
-            text_of(&out).starts_with("Denied: hard-class irreversible_os"),
-            "{}",
-            text_of(&out)
-        );
-        let mut p = proxy(&fake, Rc::new(RefCell::new(0)));
+        let out = refused(&mut p, 7);
+        assert_eq!(out, crate::harness::BACKUP_RAIL);
         // #9: Save is soft; Upload is a send the rail refuses.
         let out = p.handle_line(&click(8), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");
@@ -1751,7 +1684,6 @@ mod tests {
                 ("deny", "ax", "money:Pay", "full"),
                 ("deny", "ax", "send:Send", "full"),
                 ("allow", "ax", "", "full"),
-                ("park", "ax", "irreversible_os:Reset", "full"),
                 ("deny", "ax", "irreversible_os:Reset", "full"),
                 ("allow", "ax", "", "full"),
                 ("deny", "ax", "send:Upload", "full"),
@@ -1777,12 +1709,6 @@ mod tests {
         ] {
             assert!(!trace.contains(never), "{never} reached a span: {trace}");
         }
-        // Enter never approves a hard card; Esc denies.
-        assert_eq!(crate::harness::hard_card_key(true, false, false), None);
-        assert_eq!(
-            crate::harness::hard_card_key(false, true, false),
-            Some(crate::harness::HardAnswer::Deny)
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1901,15 +1827,15 @@ mod tests {
         );
         assert_eq!(
             check_cua_version("cua-driver 0.33.4"),
-            Err("Cua Driver 0.33.4 is installed, but Loadout only runs the pinned 0.34.0 (cua-driver-rs-v0.34.0). Install that release.".into())
+            Err("Cua Driver 0.33.4 is installed, but Nyx Agent only runs the pinned 0.34.0 (cua-driver-rs-v0.34.0). Install that release.".into())
         );
         assert_eq!(
             check_cua_version("cua-driver 0.34.0 +perception (AGPL-3.0-only)"),
-            Err("This Cua Driver build includes the AGPL perception extension. Loadout only runs the MIT Driver.".into())
+            Err("This Cua Driver build includes the AGPL perception extension. Nyx Agent only runs the MIT Driver.".into())
         );
         assert_eq!(
             check_cua_version("hello"),
-            Err("Loadout could not read the Cua Driver version, so it did not start it.".into())
+            Err("Nyx Agent could not read the Cua Driver version, so it did not start it.".into())
         );
         assert_eq!(
             cua_platform("linux", "x86_64").map(|a| (a.asset, a.sha256)),
@@ -1927,11 +1853,11 @@ mod tests {
             && a.asset.starts_with("cua-driver-rs-0.34.0-")));
         assert_eq!(
             cua_platform("windows", "x86_64"),
-            Err("Cua Driver stays off on Windows in this Loadout build: the pinned Driver can't match a Windows app to its manifest, so it would refuse every step. Loadout's own desktop tools still work.".into())
+            Err("Cua Driver stays off on Windows in this Nyx Agent build: the pinned Driver can't match a Windows app to its manifest, so it would refuse every step. Nyx Agent's own desktop tools still work.".into())
         );
         assert_eq!(
             cua_platform("freebsd", "x86_64"),
-            Err("Cua Driver runs on Linux and macOS in this Loadout build, not on this computer (freebsd x86_64)".into())
+            Err("Cua Driver runs on Linux and macOS in this Nyx Agent build, not on this computer (freebsd x86_64)".into())
         );
         assert_eq!(
             find_cua_driver(

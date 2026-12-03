@@ -132,25 +132,73 @@ pub struct HybridRunOutcome {
     pub todos: Vec<TodoItem>,
 }
 
-fn norm_rel(raw: &str, workspace: &Path) -> String {
+fn is_windows_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn strip_workspace_prefix<'a>(s: &'a str, ws_trimmed: &str) -> Option<&'a str> {
+    if ws_trimmed.is_empty() || s.len() < ws_trimmed.len() || !s.is_char_boundary(ws_trimmed.len())
+    {
+        return None;
+    }
+    let head = &s[..ws_trimmed.len()];
+    let matched = if cfg!(windows) || is_windows_drive_abs(ws_trimmed) {
+        head.eq_ignore_ascii_case(ws_trimmed)
+    } else {
+        head == ws_trimmed
+    };
+    if !matched {
+        return None;
+    }
+    let rest = &s[ws_trimmed.len()..];
+    (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+}
+
+fn norm_rel(raw: &str, workspace: &Path) -> Option<String> {
     let ws_norm = workspace.to_string_lossy().replace('\\', "/");
+    let ws_trimmed = ws_norm.trim_end_matches('/');
     let mut s = raw.trim().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix(&ws_norm) {
-        s = stripped.trim_start_matches('/').to_string();
-    }
-    while let Some(stripped) = s.strip_prefix("./") {
+    if ws_norm == "/" {
+        if let Some(stripped) = s.strip_prefix('/') {
+            s = stripped.trim_start_matches('/').to_string();
+        } else if is_windows_drive_abs(&s) {
+            return None;
+        }
+    } else if let Some(stripped) = strip_workspace_prefix(&s, ws_trimmed) {
         s = stripped.to_string();
+    } else if s.starts_with('/') || is_windows_drive_abs(&s) {
+        return None;
     }
-    s
+    let trailing_slash = s.ends_with('/') && s.len() > 1;
+    let mut parts = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined = parts.join("/");
+    if trailing_slash && !joined.is_empty() {
+        joined.push('/');
+    }
+    Some(joined)
 }
 
 fn path_in_scope(candidate: &str, allowed_targets: &[String], workspace: &Path) -> bool {
     if allowed_targets.is_empty() {
         return true;
     }
-    let rel = norm_rel(candidate, workspace);
+    let Some(rel) = norm_rel(candidate, workspace) else {
+        return false;
+    };
     allowed_targets.iter().any(|t| {
-        let pat = norm_rel(t, workspace);
+        let Some(pat) = norm_rel(t, workspace) else {
+            return false;
+        };
         let dir_prefix = pat.trim_end_matches('/');
         rel == pat
             || (pat.ends_with('/') && (rel == dir_prefix || rel.starts_with(&pat)))
@@ -298,6 +346,8 @@ where
                 if let Some(item) = todos.get_mut(idx) {
                     item.status = "completed".to_string();
                 }
+            } else if let Some(item) = todos.get_mut(idx) {
+                item.status = "cancelled".to_string();
             }
             escalated.push(reason);
             continue;
@@ -642,19 +692,15 @@ mod tests {
             steps[1].to_todo_item("pending"),
         ];
         let args = json!({ "todos": todos }).to_string();
-        let mut gate = crate::gate::Gate::phase_readonly();
         let cancel = crate::CancelToken::new();
         let halted = || false;
         let _res = crate::session_tools::try_run(crate::session_tools::SessionCall {
             name: "todo_write",
             arguments: &args,
-            gate: &mut gate,
             session,
             attended: false,
             cancel: &cancel,
             halted: &halted,
-            base_readonly: false,
-            plan_at_start: false,
             on_event: &mut |_| {},
         });
 
@@ -664,5 +710,65 @@ mod tests {
         apply_session_step_scope(session, &mut tools);
         let names: Vec<&str> = tools.iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, vec!["read_file", "search_replace"]);
+    }
+
+    #[test]
+    fn path_in_scope_rejects_parent_traversal_escape() {
+        let ws = Path::new("/repo");
+        assert!(!path_in_scope("src/../../etc/passwd", &["src/".into()], ws));
+        assert!(!path_in_scope("../secret", &["src/".into()], ws));
+        assert!(path_in_scope("src/nested/../main.rs", &["src/".into()], ws));
+    }
+
+    #[test]
+    fn path_in_scope_rejects_outside_absolute_paths_and_accepts_windows_workspace_prefix() {
+        let unix_ws = Path::new("/repo");
+        assert!(!path_in_scope("/src/main.rs", &["src/".into()], unix_ws));
+        assert!(!path_in_scope("/etc/passwd", &["etc/".into()], unix_ws));
+        assert!(path_in_scope(
+            "/repo/src/main.rs",
+            &["src/".into()],
+            unix_ws
+        ));
+
+        let win_ws = Path::new("C:\\Repo");
+        assert!(path_in_scope(
+            "c:\\repo\\src\\main.rs",
+            &["src/".into()],
+            win_ws
+        ));
+        assert!(!path_in_scope(
+            "D:\\repo\\src\\main.rs",
+            &["src/".into()],
+            win_ws
+        ));
+        assert!(!path_in_scope("/src/main.rs", &["src/".into()], win_ws));
+    }
+
+    #[test]
+    fn code_holds_sidecar_failed_online_marks_todo_cancelled() {
+        let ws = Path::new("C:/repo");
+        let steps = vec![sample_steps()[0].clone()];
+        let all_tools = all_coding_tools();
+        let prev = super::super::local_sidecar::holder();
+        super::super::local_sidecar::set_holder(super::super::local_sidecar::SidecarHolder::Code);
+
+        let out = execute_hybrid_plan(
+            false,
+            ws,
+            "System intro.",
+            &all_tools,
+            &steps,
+            |_step, _input, _tools, _attempt| unreachable!("must not run locally"),
+            |_step, _reason| Err("online failed".into()),
+        );
+
+        match prev {
+            Some(h) => super::super::local_sidecar::set_holder(h),
+            None => super::super::local_sidecar::clear_holder(),
+        }
+
+        assert!(out.completed_steps.is_empty());
+        assert_eq!(out.todos[0].status, "cancelled");
     }
 }

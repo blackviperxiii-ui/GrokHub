@@ -111,7 +111,7 @@ describe("ChatSide", () => {
     ]);
     expect(api.getMission).toHaveBeenCalledWith("c1");
 
-    const pc = await screen.findByRole("region", { name: "PC loadout" });
+    const pc = await screen.findByRole("region", { name: "PC rig" });
     expect(within(pc).getByText("92%")).toBeVisible();
     expect(within(pc).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["GPU74°", "DriverLatest"]);
     // The Tune-up CTA stays on Home: amber is the chat's Send here.
@@ -138,7 +138,7 @@ describe("ChatSide", () => {
     // Empty Objectives filler stays out of the rail when nothing is active.
     expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
     // The PC card is this PC's own tile, whether or not Home holds it.
-    const pc = await screen.findByRole("region", { name: "PC loadout" });
+    const pc = await screen.findByRole("region", { name: "PC rig" });
     expect(within(pc).getByText("GPU 74° · driver latest")).toBeVisible();
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
     expect(api.getHome).not.toHaveBeenCalled();
@@ -146,7 +146,7 @@ describe("ChatSide", () => {
 
   it("a paired browser takes the PC card from the host's Home, and none when Home lacks it", async () => {
     const { unmount } = render(<ChatSide active pulse remote onOpen={() => {}} />);
-    const pc = await screen.findByRole("region", { name: "PC loadout" });
+    const pc = await screen.findByRole("region", { name: "PC rig" });
     expect(within(pc).getByText("92%")).toBeVisible();
     expect(api.getHome).toHaveBeenCalledWith(undefined);
     unmount();
@@ -154,7 +154,7 @@ describe("ChatSide", () => {
     render(<ChatSide active pulse remote onOpen={() => {}} />);
     await screen.findByRole("region", { name: "From Pulse" });
     await act(async () => {});
-    expect(screen.queryByRole("region", { name: "PC loadout" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "PC rig" })).toBeNull();
     expect(api.getPcSnapshot).not.toHaveBeenCalled();
     expect(desk.desktopNyxGet).not.toHaveBeenCalled();
   });
@@ -165,7 +165,7 @@ describe("ChatSide", () => {
     await screen.findByRole("region", { name: "From Pulse" });
     await act(async () => {});
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("region", { name: "PC loadout" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "PC rig" })).toBeNull();
   });
 
   it("reads no Pulse where the app has none, and nothing while Chat is hidden", async () => {
@@ -190,7 +190,7 @@ describe("ChatSide", () => {
     api.getMission.mockRejectedValue(new Error("refused"));
     api.getPulse.mockRejectedValue(new Error("refused"));
     render(<ChatSide active pulse onOpen={() => {}} />);
-    await screen.findByRole("region", { name: "PC loadout" });
+    await screen.findByRole("region", { name: "PC rig" });
     expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
     expect(screen.queryByRole("region", { name: "From Pulse" })).toBeNull();
   });
@@ -199,13 +199,13 @@ describe("ChatSide", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       render(<ChatSide active pulse={false} onOpen={() => {}} />);
-      expect(await screen.findByRole("region", { name: "PC loadout" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "PC rig" })).toBeVisible();
       api.getPcSnapshot.mockRejectedValue(new Error("refused"));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
       expect(api.getPcSnapshot).toHaveBeenCalledTimes(2);
-      expect(screen.queryByRole("region", { name: "PC loadout" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "PC rig" })).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -361,7 +361,7 @@ describe("Objectives beside chat", () => {
         <ChatSnapshot active onOpen={() => {}} />
       </>,
     );
-    await screen.findByRole("region", { name: "PC loadout" });
+    await screen.findByRole("region", { name: "PC rig" });
     await screen.findByRole("complementary", { name: "Snapshot" });
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
   });

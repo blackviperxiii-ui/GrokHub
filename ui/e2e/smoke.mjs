@@ -186,13 +186,7 @@ function mockReply(callNumber, body) {
     return textReply(DESK_REPLY);
   }
   // Checked after the desktop prompt, whose body carries this turn as history.
-  if (body.includes(PLAN_PROMPT)) {
-    if (body.includes("smoke-plan-exit")) return textReply(PLAN_REPLY);
-    if (body.includes("smoke-plan-write")) {
-      return toolCall("smoke-plan-exit", "exit_plan_mode", { plan: PLAN_TEXT });
-    }
-    return toolCall("smoke-plan-write", "write", { path: "plan-note.txt", content: "no" });
-  }
+  if (body.includes(PLAN_PROMPT)) return textReply(PLAN_REPLY);
   if (callNumber === 1) return toolCall("smoke-write", "write", { path: NOTE, content: NOTE_TEXT });
   if (callNumber === 2) return toolCall("smoke-read", "read_file", { target_file: NOTE });
   if (callNumber === 3) {
@@ -374,10 +368,10 @@ const AUTOMATION = "every day at 7am say hello from the smoke test";
 const MEMORY_NOTE = "the smoke test likes kumquats";
 const PULSE_ACTION = "close every done card on the smoke workboard";
 const JOURNAL_QUESTION = "Should the smoke test ship the shell first?";
-// The app reads this as a plan with no picker (intent_tests.rs pins it).
+// The app answers this as an ordinary chat turn: no plan to approve
+// (intent_tests.rs pins it).
 const PLAN_PROMPT = "make a plan to tidy the smoke notes";
-const PLAN_TEXT = "1. Read the smoke notes. 2. Merge the duplicates.";
-const PLAN_REPLY = "Plan approved, ready to tidy";
+const PLAN_REPLY = "Tidied, nothing to approve";
 const DESK_PROMPT = "clear out the old folder from the terminal";
 const DESK_TEXT = "rm -rf ~/old";
 const DESK_REPLY = "Cleared the old folder";
@@ -1038,32 +1032,14 @@ async function usePersonality(s, config, name) {
   console.log(`personality: ${name} in use`);
 }
 
-async function plan(s, workspace) {
+async function noPlan(s) {
   await tab(s, "Chat");
   const [picker] = await wd("POST", `${s}/elements`, { using: "css selector", value: "[aria-label='Session mode']" });
   if (picker) throw new Error("the composer still shows a mode picker");
   const box = await waitFor("the message box", () => find(s, "textarea[aria-label='Message']"));
   await typeInto(s, box, PLAN_PROMPT);
   await click(s, "form.composer button[type='submit']");
-  const card = await waitFor("the plan card", () => find(s, ".card.elicit[aria-label=\"The plan\"]"));
-  const shown = await cardText(s, card, (t) => t.includes(PLAN_TEXT));
-  if (!shown.includes(PLAN_TEXT)) throw new Error(`plan card said ${JSON.stringify(shown)}`);
-  if (existsSync(join(workspace, "plan-note.txt"))) throw new Error("plan mode wrote a file");
-  const voiced = mockSeen.find((c) => c.body.includes(PLAN_PROMPT));
-  if (!voiced?.body.includes("Personality: Pirate.")) throw new Error("the plan turn's prompt had no Pirate voice");
-  console.log("the chat prompt carries the Pirate voice");
-  const refused = mockSeen.find((c) => c.body.includes("smoke-plan-write") && c.body.includes("function_call_output"));
-  if (!refused || !refused.body.includes("read-only")) throw new Error("the write was not refused as read-only");
-  await shot(s, "plan-card");
-  console.log("plan mode refused the write and showed the plan");
-  // Since #1838 a plan card with reply chips offers "Yes, go" in place of
-  // the Approve plan button; either one approves.
-  const approve = await wd("POST", `${s}/element/${card}/element`, {
-    using: "xpath",
-    value: ".//button[normalize-space()='Approve plan' or normalize-space()='Yes, go']",
-  });
-  await wd("POST", `${s}/element/${approve[ELEMENT]}/click`, {});
-  await waitFor("the reply after the plan", async () => {
+  await waitFor("the reply", async () => {
     const els = await wd("POST", `${s}/elements`, {
       using: "css selector",
       value: ".bubble.assistant:not(.streaming)",
@@ -1073,7 +1049,13 @@ async function plan(s, workspace) {
     }
     return null;
   });
-  console.log(`plan approved: ${JSON.stringify(PLAN_REPLY)}, no picker needed`);
+  const [card] = await wd("POST", `${s}/elements`, { using: "css selector", value: ".card.elicit[aria-label=\"The plan\"]" });
+  if (card) throw new Error("a plan card asked for approval");
+  const voiced = mockSeen.find((c) => c.body.includes(PLAN_PROMPT));
+  if (!voiced?.body.includes("Personality: Pirate.")) throw new Error("the turn's prompt had no Pirate voice");
+  console.log("the chat prompt carries the Pirate voice");
+  await shot(s, "no-plan-reply");
+  console.log(`answered with no plan to approve: ${JSON.stringify(PLAN_REPLY)}`);
 }
 
 // Agent door: start share on Devices, pair a computer over the hub, share a
@@ -1570,7 +1552,7 @@ async function permissions(s, config) {
   console.log("permissions: rule removed");
 }
 
-// Settings → Appearance: Ops Dark pins Loadout colors on the page right away
+// Settings → Appearance: Ops Dark pins Nyx Agent colors on the page right away
 // and saves in shell.json; System hands them back to the OS.
 async function appearance(s, config) {
   await tab(s, "Settings");
@@ -2364,7 +2346,7 @@ async function main() {
     await journal(s, config);
     await palette(s);
     await usePersonality(s, config, "Pirate");
-    await plan(s, workspace);
+    await noPlan(s);
     await usePersonality(s, config, "Nyx");
     await localAi(s, config);
     await labs(s, config);
@@ -2429,7 +2411,7 @@ async function desktop(s, config) {
   const desk = await waitFor("the desktop switch", () =>
     wd("POST", `${s}/element`, {
       using: "xpath",
-      value: "//label[contains(., 'Let Loadout control the desktop')]//button[@role='switch']",
+      value: "//label[contains(., 'Let Nyx Agent control the desktop')]//button[@role='switch']",
     }).then((el) => el[ELEMENT]),
   );
   // The switch saves on the flip.

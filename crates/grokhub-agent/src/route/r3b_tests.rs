@@ -1693,7 +1693,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     assert!(
         link.contains("%2Fcallback&code_challenge=")
             && link.contains("&code_challenge_method=S256&state=")
-            && link.ends_with("&key_label=Loadout"),
+            && link.ends_with("&key_label=Nyx Agent"),
         "{link}"
     );
     let sent = wire.0.lock().unwrap().clone();
@@ -1998,7 +1998,7 @@ fn explicit_chats_never_reach_openrouter_or_xai_and_banned_asks_never_leave() {
     );
     let held = bodies[1].to_string();
     assert!(!held.contains("schoolgirl"), "{held}");
-    assert!(held.contains("Loadout held this message back"), "{held}");
+    assert!(held.contains("Nyx Agent held this message back"), "{held}");
     for body in &bodies {
         assert_eq!(
             body["provider"],
@@ -3310,7 +3310,18 @@ fn the_backup_is_the_next_pick_from_the_same_filter() {
         ..super::policy::Fit::default()
     };
     let backup = |primary: &str, n: &providers::PickNeed, ctx| {
-        providers::openrouter_backup(&reg, &none(), &table, "debug", primary, n, fit(ctx), NOW)
+        providers::openrouter_backup(
+            &reg,
+            &none(),
+            &table,
+            &Default::default(),
+            &Default::default(),
+            "debug",
+            primary,
+            n,
+            fit(ctx),
+            NOW,
+        )
     };
     assert_eq!(
         backup(
@@ -3790,7 +3801,7 @@ fn provider_fallible_covers_limits_credit_and_outages_only() {
         // the app's own offline mode blocks every cloud route alike.
         ClientError::Protocol("HTTP 400: maximum context length exceeded".into()),
         ClientError::Transport(
-            "Offline only is on, so Loadout can't reach the internet. Turn it off in Settings → Privacy & data to use this."
+            "Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this."
                 .into(),
         ),
     ];

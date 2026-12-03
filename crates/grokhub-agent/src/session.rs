@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use grokhub_core::chat_meta::{ReactionEntry, ReplyRef};
+use grokhub_core::chat_meta::{ReactionEntry, ReactionRow, ReplyRef};
 use grokhub_core::cli_history::GrokSession;
 use serde_json::{json, Value};
 
@@ -73,12 +73,8 @@ enum Record {
     Thought(String),
     /// Emoji reaction event on a message (`removed = true` removes that emoji).
     Reaction {
-        message_id: String,
-        emoji: String,
+        entry: ReactionEntry,
         removed: bool,
-        ts_ms: u64,
-        model: Option<String>,
-        route: Option<String>,
     },
     /// Inline quoted reply link on a user message (local metadata only).
     ReplyLink {
@@ -90,9 +86,20 @@ enum Record {
     /// Producing model and route for an assistant message id (local metadata only).
     TurnRoute {
         message_id: String,
-        model: String,
-        route: String,
+        origin: TurnOrigin,
     },
+}
+
+/// What produced an assistant message: ids only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnOrigin {
+    pub model: String,
+    /// `provider/class`, e.g. `xai/chat:default`.
+    pub route: String,
+    /// The ask's task type, when the router's learner saw the turn.
+    pub kind: Option<String>,
+    /// The learner's `model@effort` arm for the turn.
+    pub arm: Option<String>,
 }
 
 /// One thought of a turn as it streamed, with how many of the turn's tool
@@ -798,39 +805,33 @@ pub fn record_usage(
 }
 
 /// Append a local emoji reaction event (`removed = true` removes that emoji).
-pub fn append_reaction(
-    id: &str,
-    message_id: &str,
-    emoji: &str,
-    removed: bool,
-    ts_ms: u64,
-    model: Option<&str>,
-    route: Option<&str>,
-) -> Result<(), String> {
+pub fn append_reaction(id: &str, entry: &ReactionEntry, removed: bool) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
-    if tombstoned(&id) || message_id.trim().is_empty() || emoji.trim().is_empty() {
+    if tombstoned(&id) || entry.message_id.trim().is_empty() || entry.emoji.trim().is_empty() {
         return Ok(());
     }
-    touch(&id, "", model.unwrap_or(""))?;
-    append_json(
-        &id,
-        &record_json(&Record::Reaction {
-            message_id: message_id.trim().to_string(),
-            emoji: emoji.trim().to_string(),
-            removed,
-            ts_ms,
-            model: model
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            route: route
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        }),
-    )?;
+    let entry = ReactionEntry {
+        message_id: entry.message_id.trim().to_string(),
+        emoji: entry.emoji.trim().to_string(),
+        ts_ms: entry.ts_ms,
+        model: trimmed(entry.model.as_deref()),
+        route: trimmed(entry.route.as_deref()),
+        rating: entry.rating,
+        kind: trimmed(entry.kind.as_deref()),
+        arm: trimmed(entry.arm.as_deref()),
+        burst: entry.burst,
+    };
+    touch(&id, "", entry.model.as_deref().unwrap_or(""))?;
+    append_json(&id, &record_json(&Record::Reaction { entry, removed }))?;
     bump_history();
     Ok(())
+}
+
+/// `v` trimmed, `None` when blank.
+fn trimmed(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Append a local quoted-reply link for a user message.
@@ -852,12 +853,15 @@ pub fn append_reply_link(id: &str, message_id: &str, reply: &ReplyRef) -> Result
     Ok(())
 }
 
-/// Append the producing model and route for an assistant message id.
+/// Append the producing model and route for an assistant message id, with
+/// the learner's task type and arm when it saw the turn.
 pub fn append_turn_route(
     id: &str,
     message_id: &str,
     model: &str,
     route: &str,
+    kind: Option<&str>,
+    arm: Option<&str>,
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) || message_id.trim().is_empty() {
@@ -868,8 +872,12 @@ pub fn append_turn_route(
         &id,
         &record_json(&Record::TurnRoute {
             message_id: message_id.trim().to_string(),
-            model: model.trim().to_string(),
-            route: route.trim().to_string(),
+            origin: TurnOrigin {
+                model: model.trim().to_string(),
+                route: route.trim().to_string(),
+                kind: trimmed(kind),
+                arm: trimmed(arm),
+            },
         }),
     )?;
     Ok(())
@@ -883,37 +891,50 @@ pub fn active_reactions(info: &SessionInfo) -> BTreeMap<String, Vec<ReactionEntr
             out.clear();
             continue;
         }
-        if let Record::Reaction {
-            message_id,
-            emoji,
-            removed,
-            ts_ms,
-            model,
-            route,
-        } = record
-        {
-            let list = out.entry(message_id.clone()).or_default();
+        if let Record::Reaction { entry, removed } = record {
+            let list = out.entry(entry.message_id.clone()).or_default();
             if *removed {
-                list.retain(|entry| entry.emoji != *emoji);
+                list.retain(|e| e.emoji != entry.emoji);
                 if list.is_empty() {
-                    out.remove(message_id);
+                    out.remove(&entry.message_id);
                 }
-            } else if let Some(existing) = list.iter_mut().find(|entry| entry.emoji == *emoji) {
-                existing.ts_ms = *ts_ms;
-                existing.model = model.clone();
-                existing.route = route.clone();
+            } else if let Some(existing) = list.iter_mut().find(|e| e.emoji == entry.emoji) {
+                *existing = entry.clone();
             } else {
-                list.push(ReactionEntry {
-                    message_id: message_id.clone(),
-                    emoji: emoji.clone(),
-                    ts_ms: *ts_ms,
-                    model: model.clone(),
-                    route: route.clone(),
-                });
+                list.push(entry.clone());
             }
         }
     }
     out
+}
+
+/// One signal row per active reaction, oldest first. A reaction saved
+/// without a task type or arm (0.122) takes its message's turn route's.
+pub fn reaction_rows(info: &SessionInfo) -> Vec<ReactionRow> {
+    let routes = turn_routes(info);
+    let mut rows: Vec<ReactionRow> = active_reactions(info)
+        .values()
+        .flatten()
+        .map(|entry| {
+            let mut row = ReactionRow::from_entry(&info.id, entry);
+            if let Some(origin) = routes.get(&entry.message_id) {
+                row.kind = row.kind.or_else(|| origin.kind.clone());
+                row.arm = row.arm.or_else(|| origin.arm.clone());
+            }
+            row
+        })
+        .collect();
+    rows.sort_by_key(|row| row.ts_ms);
+    rows
+}
+
+/// Whether `emoji` was ever added to `message_id` in this chat, even if it
+/// was taken back or a compaction came after.
+pub fn reacted_before(info: &SessionInfo, message_id: &str, emoji: &str) -> bool {
+    info.records.iter().any(|record| {
+        matches!(record, Record::Reaction { entry, removed: false }
+            if entry.message_id == message_id && entry.emoji == emoji)
+    })
 }
 
 /// Reply-to links persisted on a session keyed by message id.
@@ -944,21 +965,16 @@ pub fn reply_links(info: &SessionInfo) -> BTreeMap<String, ReplyRef> {
     out
 }
 
-/// Producing `(model, route)` metadata keyed by assistant message id.
-pub fn turn_routes(info: &SessionInfo) -> BTreeMap<String, (String, String)> {
+/// What produced each assistant message, keyed by message id.
+pub fn turn_routes(info: &SessionInfo) -> BTreeMap<String, TurnOrigin> {
     let mut out = BTreeMap::new();
     for record in &info.records {
         if matches!(record, Record::Compaction { .. }) {
             out.clear();
             continue;
         }
-        if let Record::TurnRoute {
-            message_id,
-            model,
-            route,
-        } = record
-        {
-            out.insert(message_id.clone(), (model.clone(), route.clone()));
+        if let Record::TurnRoute { message_id, origin } = record {
+            out.insert(message_id.clone(), origin.clone());
         }
     }
     out
@@ -1049,6 +1065,8 @@ pub fn delete_session(id: &str) -> Result<(), String> {
         let _ = fs::remove_dir_all(&media);
     }
     crate::tasks::forget_session(&id);
+    crate::session_tools::forget_session(&id);
+    crate::lead::set_lead_session(&id, false);
     bump_history();
     Ok(())
 }
@@ -1250,7 +1268,11 @@ fn remap_post_compaction_metadata(records: &mut Vec<Record>, id_map: &HashMap<St
             true
         } else {
             match rec {
-                Record::Reaction { message_id, .. } | Record::TurnRoute { message_id, .. } => {
+                Record::Reaction {
+                    entry: ReactionEntry { message_id, .. },
+                    ..
+                }
+                | Record::TurnRoute { message_id, .. } => {
                     if let Some(next) = id_map.get(message_id) {
                         *message_id = next.clone();
                         true
@@ -2134,23 +2156,27 @@ fn parse_record(value: &Value) -> Option<Record> {
         }
         THOUGHT_RECORD => Some(Record::Thought(string_field(value, "text"))),
         REACTION_RECORD => Some(Record::Reaction {
-            message_id: string_field(value, "messageId"),
-            emoji: string_field(value, "emoji"),
+            entry: ReactionEntry {
+                message_id: string_field(value, "messageId"),
+                emoji: string_field(value, "emoji"),
+                ts_ms: u64_field(value, "tsMs"),
+                model: opt_string_field(value, "model"),
+                route: opt_string_field(value, "route"),
+                rating: value
+                    .get("rating")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i8::try_from(n).ok()),
+                kind: opt_string_field(value, "kind"),
+                arm: opt_string_field(value, "arm"),
+                burst: value
+                    .get("burst")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+            },
             removed: value
                 .get("removed")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            ts_ms: u64_field(value, "tsMs"),
-            model: value
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            route: value
-                .get("route")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
         }),
         REPLY_LINK_RECORD => Some(Record::ReplyLink {
             message_id: string_field(value, "messageId"),
@@ -2160,8 +2186,12 @@ fn parse_record(value: &Value) -> Option<Record> {
         }),
         TURN_ROUTE_RECORD => Some(Record::TurnRoute {
             message_id: string_field(value, "messageId"),
-            model: string_field(value, "model"),
-            route: string_field(value, "route"),
+            origin: TurnOrigin {
+                model: string_field(value, "model"),
+                route: string_field(value, "route"),
+                kind: opt_string_field(value, "kind"),
+                arm: opt_string_field(value, "arm"),
+            },
         }),
         _ => None,
     }
@@ -2248,26 +2278,23 @@ fn record_json(record: &Record) -> Value {
         Record::Usage { usage, meter, at } => usage_json(usage, meter, *at),
         Record::Compaction { items, own, folded } => compaction_json(items, (*own, *folded)),
         Record::Thought(text) => json!({"type": THOUGHT_RECORD, "text": text}),
-        Record::Reaction {
-            message_id,
-            emoji,
-            removed,
-            ts_ms,
-            model,
-            route,
-        } => {
+        Record::Reaction { entry, removed } => {
             let mut v = json!({
                 "type": REACTION_RECORD,
-                "messageId": message_id,
-                "emoji": emoji,
+                "messageId": entry.message_id,
+                "emoji": entry.emoji,
                 "removed": removed,
-                "tsMs": ts_ms,
+                "tsMs": entry.ts_ms,
             });
-            if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
-                v["model"] = json!(m);
+            put_opt(&mut v, "model", entry.model.as_deref());
+            put_opt(&mut v, "route", entry.route.as_deref());
+            if let Some(r) = entry.rating {
+                v["rating"] = json!(r);
             }
-            if let Some(r) = route.as_deref().filter(|s| !s.is_empty()) {
-                v["route"] = json!(r);
+            put_opt(&mut v, "kind", entry.kind.as_deref());
+            put_opt(&mut v, "arm", entry.arm.as_deref());
+            if let Some(k) = entry.burst {
+                v["burst"] = json!(k);
             }
             v
         }
@@ -2283,16 +2310,17 @@ fn record_json(record: &Record) -> Value {
             "replyToRole": reply_to_role,
             "replyToText": reply_to_text,
         }),
-        Record::TurnRoute {
-            message_id,
-            model,
-            route,
-        } => json!({
-            "type": TURN_ROUTE_RECORD,
-            "messageId": message_id,
-            "model": model,
-            "route": route,
-        }),
+        Record::TurnRoute { message_id, origin } => {
+            let mut v = json!({
+                "type": TURN_ROUTE_RECORD,
+                "messageId": message_id,
+                "model": origin.model,
+                "route": origin.route,
+            });
+            put_opt(&mut v, "kind", origin.kind.as_deref());
+            put_opt(&mut v, "arm", origin.arm.as_deref());
+            v
+        }
     }
 }
 
@@ -2382,6 +2410,22 @@ fn string_field(value: &Value, key: &str) -> String {
         .and_then(|field| field.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// A string field that is absent or empty reads as `None`.
+fn opt_string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Set `key` only when `v` holds text, so old readers see the old line.
+fn put_opt(line: &mut Value, key: &str, v: Option<&str>) {
+    if let Some(v) = v.filter(|s| !s.is_empty()) {
+        line[key] = json!(v);
+    }
 }
 
 fn u64_field(value: &Value, key: &str) -> u64 {
@@ -4337,14 +4381,37 @@ mod tests {
         assert_eq!(full, short);
     }
 
+    /// A reaction on `m-1` as the toggle writes it.
+    fn react(emoji: &str, ts_ms: u64, rating: Option<i8>) -> ReactionEntry {
+        ReactionEntry {
+            message_id: "m-1".into(),
+            emoji: emoji.into(),
+            ts_ms,
+            model: Some("grok-4.7".into()),
+            route: Some("xai/chat:default".into()),
+            rating,
+            kind: Some("code_small".into()),
+            arm: Some("grok-4.7@medium".into()),
+            burst: Some(2),
+        }
+    }
+
     #[test]
-    fn reactions_and_reply_links_persist_across_reload_with_model_and_route() {
+    fn reactions_and_reply_links_persist_across_reload_with_route_rating_and_arm() {
         let (_dir, _guard) = isolated("reactions-roundtrip");
         let id = "shell-reactions-1";
         let usage = Usage::default();
         let items = [user("hello"), assistant("hi there")];
         record_turn(id, "/work", "grok-4.7", &items, &usage, "pool", "hello").unwrap();
-        append_turn_route(id, "m-1", "grok-4.7", "xai/chat:default").unwrap();
+        append_turn_route(
+            id,
+            "m-1",
+            "grok-4.7",
+            "xai/chat:default",
+            Some("code_small"),
+            Some("grok-4.7@medium"),
+        )
+        .unwrap();
         append_reply_link(
             id,
             "m-2",
@@ -4357,60 +4424,21 @@ mod tests {
         .unwrap();
 
         // Add 🔥 reaction on m-1
-        append_reaction(
-            id,
-            "m-1",
-            "🔥",
-            false,
-            1_700_000_000_001,
-            Some("grok-4.7"),
-            Some("xai/chat:default"),
-        )
-        .unwrap();
+        append_reaction(id, &react("🔥", 1_700_000_000_001, Some(3)), false).unwrap();
         let reloaded = load_session(id).unwrap();
         assert_eq!(
             active_reactions(&reloaded)["m-1"],
-            vec![ReactionEntry {
-                message_id: "m-1".into(),
-                emoji: "🔥".into(),
-                ts_ms: 1_700_000_000_001,
-                model: Some("grok-4.7".into()),
-                route: Some("xai/chat:default".into()),
-            }]
+            vec![react("🔥", 1_700_000_000_001, Some(3))]
         );
         assert_eq!(reloaded.input().len(), 2);
 
         // Change reaction: remove 🔥 and add 👍
-        append_reaction(
-            id,
-            "m-1",
-            "🔥",
-            true,
-            1_700_000_000_002,
-            Some("grok-4.7"),
-            Some("xai/chat:default"),
-        )
-        .unwrap();
-        append_reaction(
-            id,
-            "m-1",
-            "👍",
-            false,
-            1_700_000_000_003,
-            Some("grok-4.7"),
-            Some("xai/chat:default"),
-        )
-        .unwrap();
+        append_reaction(id, &react("🔥", 1_700_000_000_002, Some(3)), true).unwrap();
+        append_reaction(id, &react("👍", 1_700_000_000_003, Some(1)), false).unwrap();
         let reloaded2 = load_session(id).unwrap();
         assert_eq!(
             active_reactions(&reloaded2)["m-1"],
-            vec![ReactionEntry {
-                message_id: "m-1".into(),
-                emoji: "👍".into(),
-                ts_ms: 1_700_000_000_003,
-                model: Some("grok-4.7".into()),
-                route: Some("xai/chat:default".into()),
-            }]
+            vec![react("👍", 1_700_000_000_003, Some(1))]
         );
         assert_eq!(
             reply_links(&reloaded2)["m-2"],
@@ -4422,13 +4450,75 @@ mod tests {
         );
         assert_eq!(
             turn_routes(&reloaded2)["m-1"],
-            ("grok-4.7".into(), "xai/chat:default".into())
+            TurnOrigin {
+                model: "grok-4.7".into(),
+                route: "xai/chat:default".into(),
+                kind: Some("code_small".into()),
+                arm: Some("grok-4.7@medium".into()),
+            }
+        );
+        let rows = reaction_rows(&reloaded2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].rating,
+                rows[0].kind.as_deref(),
+                rows[0].arm.as_deref()
+            ),
+            (1, Some("code_small"), Some("grok-4.7@medium"))
         );
 
         // Remove 👍
-        append_reaction(id, "m-1", "👍", true, 1_700_000_000_004, None, None).unwrap();
+        append_reaction(id, &react("👍", 1_700_000_000_004, None), true).unwrap();
         let reloaded3 = load_session(id).unwrap();
         assert!(active_reactions(&reloaded3).is_empty());
+    }
+
+    #[test]
+    fn old_reaction_lines_still_parse() {
+        let (_dir, _guard) = isolated("reactions-0122");
+        let id = "shell-reactions-0122";
+        let items = [user("hello"), assistant("hi there")];
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &items,
+            &Usage::default(),
+            "pool",
+            "hello",
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(session_file(id).unwrap())
+            .unwrap();
+        for line in [
+            r#"{"type":"turn_route","messageId":"m-1","model":"grok-4.7","route":"xai/chat:default"}"#,
+            r#"{"type":"reaction","messageId":"m-1","emoji":"👎","removed":false,"tsMs":5,"model":"grok-4.7","route":"xai/chat:default"}"#,
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+        drop(file);
+
+        let info = load_session(id).unwrap();
+        let entry = &active_reactions(&info)["m-1"][0];
+        assert_eq!(
+            (entry.emoji.as_str(), entry.model.as_deref(), entry.rating),
+            ("👎", Some("grok-4.7"), None)
+        );
+        assert_eq!(
+            (entry.kind.as_deref(), entry.arm.as_deref(), entry.burst),
+            (None, None, None)
+        );
+        let origin = &turn_routes(&info)["m-1"];
+        assert_eq!(
+            (origin.kind.as_deref(), origin.arm.as_deref()),
+            (None, None)
+        );
+        // The row takes the table's rating; with no arm it can never steer the router.
+        let row = &reaction_rows(&info)[0];
+        assert_eq!((row.rating, row.ts_ms, row.arm.as_deref()), (-2, 5, None));
     }
 
     #[test]
@@ -4516,7 +4606,47 @@ mod tests {
         )
         .unwrap();
         delete_session(race_id).unwrap();
-        append_reaction(race_id, "m-0", "🔥", false, 1, None, None).unwrap();
+        let fire = ReactionEntry {
+            message_id: "m-0".into(),
+            emoji: "🔥".into(),
+            ts_ms: 1,
+            model: None,
+            route: None,
+            rating: Some(3),
+            kind: None,
+            arm: None,
+            burst: None,
+        };
+        append_reaction(race_id, &fire, false).unwrap();
         assert!(!session_file(race_id).unwrap().exists());
+    }
+
+    #[test]
+    fn delete_session_clears_todos_and_lead_state() {
+        let cfg = crate::harness::test_dir("del-cleanup");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-del-cleanup";
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            &Usage::default(),
+            "included",
+            "hi",
+        )
+        .unwrap();
+        let sidecar = session_file(id).unwrap().with_extension("todos.json");
+        fs::write(&sidecar, "[]").unwrap();
+        let _ = crate::session_tools::todos_for(id);
+        crate::lead::set_lead_session(id, true);
+
+        delete_session(id).unwrap();
+        assert!(!sidecar.exists());
+        assert!(!crate::lead::lead_on(id));
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

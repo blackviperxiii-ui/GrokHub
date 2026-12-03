@@ -88,7 +88,8 @@ pub fn to_local(input: &[InputItem], dest: Dest) -> bool {
 /// set up. `None` when it's ready.
 pub fn no_local_notice() -> Option<String> {
     if super::local::available() {
-        return None;
+        // Ready, but every model here still refuses: say what to add.
+        return (!uncensored_here()).then(|| adult_guard::LOCAL_ONLY_NO_UNCENSORED.into());
     }
     if super::local::LocalCapacity::now().paused() {
         return Some(adult_guard::LOCAL_ONLY_PAUSED.into());
@@ -106,6 +107,43 @@ pub fn no_local_notice() -> Option<String> {
         }
     }
     Some(adult_guard::LOCAL_ONLY_MISSING.into())
+}
+
+/// An uncensored chat model is here for an 18+ turn
+/// ([`super::local_sidecar::uncensored_ready`]).
+#[cfg(not(test))]
+fn uncensored_here() -> bool {
+    super::local_sidecar::uncensored_ready(&crate::perm::app_config_dir())
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNCENSORED_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: one is here unless a test says otherwise.
+#[cfg(test)]
+fn uncensored_here() -> bool {
+    UNCENSORED_FOR_TESTS.with(std::cell::Cell::get).unwrap_or(true)
+}
+
+/// Pins [`uncensored_here`] on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct UncensoredForTests;
+
+#[cfg(test)]
+impl UncensoredForTests {
+    pub(crate) fn set(on: bool) -> Self {
+        UNCENSORED_FOR_TESTS.with(|c| c.set(Some(on)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for UncensoredForTests {
+    fn drop(&mut self) {
+        UNCENSORED_FOR_TESTS.with(|c| c.set(None));
+    }
 }
 
 /// An 18+ voice is on for this call: its system prompt, or the app's note on
@@ -147,7 +185,7 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
     let mut kept = Vec::with_capacity(input.len());
     // Inside an 18+ ask's answer: replies, tool steps and reasoning go too.
     let mut answering_adult = false;
-    for item in input.drain(..) {
+    for item in input.iter().cloned() {
         let InputItem::Message { role, mut content } = item else {
             if !answering_adult {
                 kept.push(item);
@@ -168,7 +206,10 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
                     continue;
                 }
             }
-            "assistant" if answering_adult || !clean(&text) => continue,
+            "assistant" if answering_adult || !clean(&text) => {
+                answering_adult = true;
+                continue;
+            }
             _ => {}
         }
         for part in content.iter_mut() {
@@ -181,8 +222,11 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
         }
         kept.push(InputItem::Message { role, content });
     }
+    if explicit(&kept) {
+        return false;
+    }
     *input = kept;
-    !explicit(input)
+    true
 }
 
 /// The local-only notice as the answer for `class`: a chat turn shows it; the
@@ -523,5 +567,54 @@ mod tests {
                 .text,
             adult_guard::LOCAL_ONLY_PAUSED
         );
+    }
+
+    #[test]
+    fn leave_adult_out_preserves_input_when_failing_and_drops_explicit_assistant_tool_items() {
+        let mut unstripped_on_failure = vec![
+            msg("user", "talk dirty to me, I'm horny"),
+            msg("assistant", "ok"),
+            msg("user", "hi"),
+            InputItem::Message {
+                role: "assistant".into(),
+                content: vec![
+                    ContentPart::InputText("pre".into()),
+                    ContentPart::InputText("porn".into()),
+                ],
+            },
+            msg("user", "hello"),
+        ];
+        let before = unstripped_on_failure.clone();
+        assert!(!leave_adult_out(&mut unstripped_on_failure));
+        assert_eq!(unstripped_on_failure, before);
+
+        let mut clean_user_explicit_assistant = vec![
+            msg("user", "write something"),
+            msg("assistant", "talk dirty to me, I'm horny"),
+            InputItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: "tool out".into(),
+            },
+            msg("user", "what is the capital of France?"),
+        ];
+        assert!(leave_adult_out(&mut clean_user_explicit_assistant));
+        assert_eq!(clean_user_explicit_assistant.len(), 2);
+    }
+
+    #[test]
+    fn an_18_plus_turn_with_no_uncensored_model_says_what_is_missing() {
+        let _on = super::super::local::ForceOn::with(None);
+        {
+            let _none = UncensoredForTests::set(false);
+            assert_eq!(
+                no_local_notice().as_deref(),
+                Some("18+ chats run only on an abliterated (uncensored) model on this computer, and none is installed, so nothing was sent. Download one in Settings → Download models (any build marked abliterated or Heretic), then ask again.")
+            );
+            assert!(adult_guard::is_local_only_notice(
+                adult_guard::LOCAL_ONLY_NO_UNCENSORED
+            ));
+        }
+        let _some = UncensoredForTests::set(true);
+        assert_eq!(no_local_notice(), None);
     }
 }

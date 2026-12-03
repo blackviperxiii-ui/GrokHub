@@ -1,6 +1,7 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
 pub(crate) mod batch;
+pub(crate) mod board_cards;
 pub(crate) mod coding;
 pub(crate) mod connections;
 pub(crate) mod control;
@@ -21,6 +22,7 @@ mod models_check;
 pub(crate) mod mods;
 pub(crate) mod output_budget;
 pub(crate) mod ports;
+pub(crate) mod preference;
 pub(crate) mod ptc;
 pub mod rank;
 mod read_file;
@@ -298,7 +300,13 @@ pub fn dispatch_for_job(
                 None => ToolOutput::err(*grokhub_core::desktop_mcp::OFF_MSG),
             }
         }
-        other => ToolOutput::err(gate::readonly_refusal(other)),
+        other => {
+            #[cfg(test)]
+            if let Some(body) = written_stub_result(other) {
+                return ToolOutput::ok(body);
+            }
+            ToolOutput::err(gate::readonly_refusal(other))
+        }
     }
 }
 
@@ -381,6 +389,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     }
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
+        board_cards::NAME => board_cards::run(ctx.workspace, args),
         "list_dir" => list_dir::run(ctx.workspace, args),
         // A scratch chat's search skips every MEMORY.md.
         "grep" if ctx.session.is_some_and(crate::scratch::is_scratch) => {
@@ -607,7 +616,38 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x0080) // FILE_READ_ATTRIBUTES
+            .share_mode(0x07)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` owns a valid handle and `info` is zero-initialized out-param storage.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        (ok != 0).then_some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    match (file_id(a), file_id(b)) {
+        (Some(id_a), Some(id_b)) => id_a == id_b,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
@@ -710,6 +750,102 @@ pub fn u32_field(v: &Value, key: &str) -> Option<u32> {
     v.get(key)
         .and_then(|x| x.as_u64())
         .map(|n| n.min(u64::from(u32::MAX)) as u32)
+}
+
+/// Test stand-in for a tool the turn offers but the catalog does not ship
+/// (`notion_query` in the Qwen XML loop tests). One install per test.
+#[cfg(test)]
+mod written_stub {
+    use std::cell::RefCell;
+
+    use serde_json::{json, Value};
+
+    struct Stub {
+        name: String,
+        result: String,
+    }
+
+    thread_local! {
+        static STUBS: RefCell<Vec<Stub>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STUBS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    pub(crate) fn install(rows: &[(&str, &str)]) -> Guard {
+        STUBS.with(|slot| {
+            *slot.borrow_mut() = rows
+                .iter()
+                .map(|(name, result)| Stub {
+                    name: (*name).to_string(),
+                    result: (*result).to_string(),
+                })
+                .collect();
+        });
+        Guard
+    }
+
+    pub(crate) fn known(name: &str) -> bool {
+        STUBS.with(|slot| slot.borrow().iter().any(|stub| stub.name == name))
+    }
+
+    pub(crate) fn result(name: &str) -> Option<String> {
+        STUBS.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|stub| stub.name == name)
+                .map(|stub| stub.result.clone())
+        })
+    }
+
+    pub(crate) fn schemas() -> Vec<Value> {
+        STUBS.with(|slot| {
+            slot.borrow()
+                .iter()
+                .map(|stub| {
+                    json!({
+                        "type": "function",
+                        "name": stub.name,
+                        "description": "Test stand-in for a written tool call.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "path": {"type": "string"},
+                                "target_file": {"type": "string"}
+                            },
+                            "additionalProperties": true
+                        }
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_written_stub(rows: &[(&str, &str)]) -> written_stub::Guard {
+    written_stub::install(rows)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_known(name: &str) -> bool {
+    written_stub::known(name)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_result(name: &str) -> Option<String> {
+    written_stub::result(name)
+}
+
+#[cfg(test)]
+pub(crate) fn written_stub_schemas() -> Vec<serde_json::Value> {
+    written_stub::schemas()
 }
 
 #[cfg(test)]
@@ -1251,6 +1387,28 @@ mod tests {
         assert!(!read.failed, "{}", read.text);
         assert!(read.text.contains("hello from chat"), "{}", read.text);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn person_only_file_blocks_hard_linked_consent_store() {
+        let root = crate::harness::test_dir("consent-hardlink");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let consent = crate::harness::consent_path(&cfg);
+        if let Some(parent) = consent.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&consent, "{}").unwrap();
+        let link = ws.join("alias.jsonl");
+        if std::fs::hard_link(&consent, &link).is_ok() {
+            assert!(
+                person_only_file(&cfg, &link).is_some(),
+                "hardlink to consent store must be refused"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

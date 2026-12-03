@@ -108,11 +108,29 @@ pub fn line(model: &str, local_name: Option<&str>, effort: Option<&str>) -> Stri
     )
 }
 
+fn strip_stamp(text: &mut String) -> bool {
+    let stripped = if text.starts_with(OPENS) {
+        text.clear();
+        true
+    } else if let Some(at) = text.rfind(&format!("\n\n{OPENS}")) {
+        text.truncate(at);
+        true
+    } else {
+        false
+    };
+    if stripped {
+        let kept = text.trim_end().len();
+        text.truncate(kept);
+    }
+    stripped
+}
+
 /// Put [`line`] at the end of the first system message (one is added when
 /// there is none), replacing a stamp this function left there before (only
 /// its own trailing paragraph, never text that merely names the tag). One
 /// system message stays one: some on-device chat templates take a single
-/// system turn only. An xAI Grok model is left as it is.
+/// system turn only. An xAI Grok model is left as it is (stripping any
+/// prior non-Grok stamp on failover).
 pub fn stamp(
     input: &mut Vec<InputItem>,
     model: &str,
@@ -120,6 +138,27 @@ pub fn stamp(
     effort: Option<&str>,
 ) {
     if is_grok(model) {
+        let mut drop_idx = None;
+        for (idx, item) in input.iter_mut().enumerate() {
+            let InputItem::Message { role, content } = item else {
+                continue;
+            };
+            if role != "system" && role != "developer" {
+                continue;
+            }
+            if let Some(ContentPart::InputText(text)) = content
+                .iter_mut()
+                .find(|c| matches!(c, ContentPart::InputText(_)))
+            {
+                if strip_stamp(text) && text.is_empty() && content.len() == 1 {
+                    drop_idx = Some(idx);
+                }
+                break;
+            }
+        }
+        if let Some(idx) = drop_idx {
+            input.remove(idx);
+        }
         return;
     }
     let para = line(model, local_name, effort);
@@ -134,11 +173,7 @@ pub fn stamp(
             .iter_mut()
             .find(|c| matches!(c, ContentPart::InputText(_)))
         {
-            if text.starts_with(OPENS) {
-                text.clear();
-            } else if let Some(at) = text.rfind(&format!("\n\n{OPENS}")) {
-                text.truncate(at);
-            }
+            strip_stamp(text);
             let kept = text.trim_end().len();
             text.truncate(kept);
             if !text.is_empty() {
@@ -227,13 +262,13 @@ mod tests {
     #[test]
     fn the_stamp_rides_the_first_system_message_once_and_skips_grok() {
         let mut input = vec![
-            system("You are Grok inside Loadout."),
+            system("You are Grok inside Nyx Agent."),
             user("which model are you?"),
         ];
         stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
         assert_eq!(input.len(), 2, "no second system message");
         let first = text_of(&input[0]).to_string();
-        assert!(first.starts_with("You are Grok inside Loadout.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
+        assert!(first.starts_with("You are Grok inside Nyx Agent.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
         assert!(first.contains("never insist you are Grok"));
         // A second stamp (xAI fell back to another route) replaces the first.
         stamp(&mut input, "openrouter/vendor/model", None, None);
@@ -246,9 +281,9 @@ mod tests {
         assert!(!again.contains("Qwen3-8B"));
         assert_eq!(text_of(&input[1]), "which model are you?");
         // A Grok model keeps the prompt untouched.
-        let mut grok = vec![system("You are Grok inside Loadout."), user("hi")];
+        let mut grok = vec![system("You are Grok inside Nyx Agent."), user("hi")];
         stamp(&mut grok, "grok-4.7", None, Some("high"));
-        assert_eq!(text_of(&grok[0]), "You are Grok inside Loadout.");
+        assert_eq!(text_of(&grok[0]), "You are Grok inside Nyx Agent.");
         // No system message: one is added up front.
         let mut bare = vec![user("hi")];
         stamp(&mut bare, "anthropic/claude-x", None, None);
@@ -310,5 +345,20 @@ mod tests {
         assert!(text.starts_with("Rules mention [Model identity] lines. Keep this.\n\n[Model identity] This reply comes from"), "{text}");
         assert_eq!(text.matches("This reply comes from").count(), 1, "{text}");
         assert!(text.contains(", which "), "{text}");
+    }
+
+    #[test]
+    fn falling_back_to_grok_strips_a_prior_non_grok_identity_stamp() {
+        let mut input = vec![system("You are Grok inside Nyx Agent."), user("hi")];
+        stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
+        assert!(text_of(&input[0]).contains(TAG));
+        stamp(&mut input, "grok-4.7", None, Some("high"));
+        assert_eq!(text_of(&input[0]), "You are Grok inside Nyx Agent.");
+
+        let mut bare = vec![user("hi")];
+        stamp(&mut bare, "openrouter/vendor/model", None, None);
+        assert_eq!(bare.len(), 2);
+        stamp(&mut bare, "grok-4.7", None, None);
+        assert_eq!(bare, vec![user("hi")]);
     }
 }

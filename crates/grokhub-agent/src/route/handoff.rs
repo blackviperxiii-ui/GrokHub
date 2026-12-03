@@ -148,6 +148,10 @@ pub fn begin(session: &str) {
     }
     let mut chains = CHAINS.lock().unwrap_or_else(|e| e.into_inner());
     chains.remove(session);
+    STASHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session);
 }
 
 /// A step on this conversation finished: its failures stop shadowing the
@@ -679,5 +683,17 @@ mod tests {
             note.contains("The previous model ran out of credit"),
             "{note}"
         );
+    }
+
+    #[test]
+    fn begin_clears_stale_stashed_switches() {
+        let err = ClientError::Server {
+            status: 503,
+            message: "down".into(),
+            retry_after_secs: None,
+        };
+        note_switch("s-stale-begin", "grok-4.7", "openrouter/m", &err);
+        begin("s-stale-begin");
+        assert!(take_stashed("s-stale-begin").is_empty());
     }
 }

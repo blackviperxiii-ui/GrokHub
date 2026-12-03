@@ -10,7 +10,7 @@ import {
 } from "./transport";
 
 /** How chat handles tools that change things (the cabin's permission mode). */
-export type Approvals = "ask" | "auto" | "always";
+export type Approvals = "auto" | "always";
 
 export interface SignedIn {
   name: string | null;
@@ -30,6 +30,9 @@ export interface Settings {
   /** Settings → Defaults → Always collapse: thoughts start folded in every
    * chat. Missing from a desktop older than the setting. */
   alwaysCollapseThoughts?: boolean;
+  /** Settings → Defaults → Show thinking. Off hides Hangout thought cards.
+   * Missing from a desktop older than the setting, which reads as off. */
+  showThinking?: boolean;
   /** Settings → Let the app control the desktop. */
   desktopControl: boolean;
   /** Settings → Appearance. */
@@ -166,6 +169,9 @@ export interface TodoWire {
 
 export type ChatEvent =
   | { kind: "text"; text: string }
+  /** The current attempt's text is dropped. The streaming bubble keeps only
+   * text from before that attempt. */
+  | { kind: "draftDropped" }
   /** The model's thinking as it streams; never part of the reply. */
   | { kind: "thought"; text: string }
   | {
@@ -207,7 +213,7 @@ export type ChatEvent =
   | {
       kind: "elicit";
       id: string;
-      /** "Plan" for a plan to approve, "Question" for the agent's question, or the connector. */
+      /** "Question" for the agent's question, or the connector. */
       server: string;
       message: string;
       mode: "form" | "url";
@@ -253,9 +259,11 @@ export type ChatEvent =
       undo: string[];
       steps: { title: string; failed: boolean }[];
     }
-  /** Model badge under an on-device reply (Order 0.104): display name, optional
-   * under-bar marker, optional non-routing warning. Before Done; never saved. */
-  | { kind: "modelLine"; text: string; underBar?: boolean; warning?: string }
+  /** Model badge under a reply (Order 0.104): display name, optional
+   * under-bar marker, optional non-routing warning. `model` is the id that
+   * answered; the chat shows the badge on the first reply and when it changes.
+   * Before Done; never saved. */
+  | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
   /** The evidence receipt for the turn that just ended. */
   | {
       kind: "evidence";
@@ -540,7 +548,7 @@ export function answerHeavySkillConfirm(
 }
 
 /** What a message typed during a reply is for (src-tauri/src/turns.rs). */
-export type RunningRoute = "side" | "steer" | "queue" | "stop";
+export type RunningRoute = "side" | "steer" | "stop";
 
 export interface TurnRead {
   route: RunningRoute;
@@ -839,14 +847,6 @@ export function answerElicit(
   });
 }
 
-export function answerPermission(
-  conversationId: string,
-  callId: string,
-  answer: Answer,
-): Promise<void> {
-  return invoke<void>("answer_permission", { conversationId, callId, answer });
-}
-
 /** Helper questions this chat still waits on, for when it opens. */
 export function helperQuestions(conversationId: string): Promise<ChatEvent[]> {
   if (!inShell()) return Promise.resolve([]);
@@ -883,8 +883,8 @@ export function cancelChat(conversationId: string): Promise<void> {
   return invoke<void>("cancel_chat", { conversationId });
 }
 
-/** Steer now: queued words join the running reply at its next step. False
- * when that chat has no reply running, so the words stay queued. */
+/** Words typed during a reply join it at its next step. False when that
+ * chat has no reply running (or the line is a research command). */
 export function steerChat(
   conversationId: string,
   text: string,
@@ -1380,6 +1380,24 @@ export interface MemoryRow {
   group: string;
   /** Claims this line corrects, joined for the panel. */
   corrects: string;
+  /** What the fact is about: `games`, `hardware`, … `about`. */
+  category: string;
+  /** Other names search finds it by ("wow"). */
+  aliases: string[];
+  /** Why this contextual card was saved (outside SOUL.md, MEMORY.md, USER.md). */
+  whySaved?: string;
+  /** What was learned about the user, workflow, or environment. */
+  learned?: string;
+  /** What to keep watching, validating, or improving going forward. */
+  continueLearning?: string;
+}
+
+/** The one-time About you cleanup, while its Undo lasts. */
+export interface MemoryCleanup {
+  /** Old file, browsing and machine lines the cleanup took out. */
+  cleaned: number;
+  /** The last day Undo works, `YYYY-MM-DD`. */
+  undoUntil: string;
 }
 
 export interface MemoryNotes {
@@ -1391,8 +1409,21 @@ export interface MemoryNotes {
   amr: boolean;
   /** Learned-memory writes. Off stops notes, proposals and edits. */
   writesOn: boolean;
-  /** User-model rows, proposed ones included. */
+  /** User-model rows, an old unapproved guess included. */
   rows: MemoryRow[];
+  /** Set while the cleanup's Undo lasts. */
+  cleanup: MemoryCleanup | null;
+  /** Legacy raw chat/command/chitchat cards still in Personal memory. */
+  noiseCount?: number;
+  /** Set while the raw chat noise cleanup's Undo lasts. */
+  noiseCleanup?: MemoryCleanup | null;
+}
+
+export interface NoiseCleanupResult {
+  cleaned: number;
+  locked: number;
+  message: string;
+  notes: MemoryNotes;
 }
 
 export interface MemoryHit {
@@ -1480,8 +1511,8 @@ export type SlashEffect =
   /** A destructive command waits for a yes: run `yes` when the person agrees. */
   | { kind: "confirm"; prompt: string; yes: string }
   | { kind: "deleted"; id: string; title: string }
-  /** `/queue`: held until the live reply ends, or sent at once. */
-  | { kind: "queue"; text: string }
+  /** `/deep-research <topic>`: the line goes to the agent as a turn of its own. */
+  | { kind: "turn"; text: string }
   /** `/palette`. */
   | { kind: "palette" }
   /** `/view-plan`: the latest plan from Plan mode. */
@@ -1540,8 +1571,20 @@ export function approveMemoryRow(id: string): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("approve_memory_row", { id });
 }
 
-export function rejectMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("reject_memory_row", { id });
+/** Undo the About you cleanup: the old lines come back. Desktop only. */
+export function undoProfileCleanup(): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_profile_cleanup");
+}
+
+/** Archive legacy raw chat quote cards from Personal contextual memory
+ * without touching SOUL.md, MEMORY.md, or USER.md. Desktop only. */
+export function cleanupRawChatNoise(): Promise<NoiseCleanupResult> {
+  return invoke<NoiseCleanupResult>("cleanup_raw_chat_noise");
+}
+
+/** Undo the most recent raw chat noise cleanup. Desktop only. */
+export function undoRawChatNoise(): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_raw_chat_noise");
 }
 
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {
@@ -1675,6 +1718,7 @@ export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
 export interface ReflectResult {
   status: string;
   diff: string;
+  boundaryNote?: string;
   files: MemoryFiles;
 }
 
@@ -3062,7 +3106,7 @@ export function uiReady(mark?: string, uiMs?: number): Promise<void> {
   return invoke<void>("ui_ready", mark ? { mark, uiMs } : undefined);
 }
 
-/** Home's PC Loadout tile on its own, for Chat's side column. Not on the web. */
+/** Home's PC Rig tile on its own, for Chat's side column. Not on the web. */
 export function getPcSnapshot(): Promise<TileView> {
   return invoke<TileView>("get_pc_snapshot");
 }
@@ -3926,6 +3970,80 @@ export function diagnosticsPreview(chat: string | null): Promise<DiagnosticsPrev
 
 export function diagnosticsSave(): Promise<DiagnosticsSaved> {
   return invoke<DiagnosticsSaved>("diagnostics_save");
+}
+
+export type ErrorCategory =
+  | "panic"
+  | "tauri"
+  | "ui"
+  | "localModel"
+  | "download"
+  | "mcp"
+  | "routing"
+  | "tool"
+  | "settings"
+  | "other";
+
+export type HealOutcome = "healed" | "partiallyHealed" | "needsDev";
+
+export interface HealAttempt {
+  atMs: number;
+  action: string;
+  outcome: HealOutcome;
+  detail: string;
+}
+
+export interface ErrorReport {
+  id: string;
+  fingerprint: string;
+  category: ErrorCategory;
+  message: string;
+  stack: string;
+  occurredAtMs: number;
+  appVersion: string;
+  commit: string;
+  os: string;
+  arch: string;
+  hardware: string;
+  healAttempts: HealAttempt[];
+  outcome: HealOutcome;
+  count: number;
+}
+
+export interface ErrorReportsPage {
+  reports: ErrorReport[];
+  note: string;
+}
+
+export interface ErrorReportsExport {
+  json: string;
+  markdown: string;
+  path: string | null;
+  status: string;
+}
+
+export function getErrorReports(): Promise<ErrorReportsPage> {
+  return invoke<ErrorReportsPage>("get_error_reports");
+}
+
+export function getErrorReport(id: string): Promise<ErrorReport> {
+  return invoke<ErrorReport>("get_error_report", { id });
+}
+
+export function reportError(
+  category: ErrorCategory | string,
+  message: string,
+  stack: string,
+): Promise<ErrorReport> {
+  return invoke<ErrorReport>("report_error", { category, message, stack });
+}
+
+export function exportErrorReports(save: boolean): Promise<ErrorReportsExport> {
+  return invoke<ErrorReportsExport>("export_error_reports", { save });
+}
+
+export function clearErrorReports(): Promise<ErrorReportsPage> {
+  return invoke<ErrorReportsPage>("clear_error_reports");
 }
 
 export type PluginAct = "trust" | "enable" | "disable" | "remove";
@@ -5050,8 +5168,6 @@ export interface Behavior {
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
   quietEnd: string;
-  /** Tokens a day, one of `budgets`; 0 is off. */
-  dailyTokenBudget: number;
   /** Which way the composer's near-tied suggestions lean. */
   lane: Lane;
 }
@@ -5062,7 +5178,6 @@ export type Lane = "coding" | "life";
 export interface BehaviorPage {
   closeToTray: boolean;
   behavior: Behavior;
-  budgets: { value: number; label: string }[];
 }
 
 export function getBehavior(): Promise<BehaviorPage> {
@@ -5119,8 +5234,14 @@ export function saveDefaults(
   workspace: string,
   approvals: Approvals,
   alwaysCollapseThoughts: boolean,
+  showThinking: boolean,
 ): Promise<Settings> {
-  return invoke<Settings>("save_defaults", { workspace, approvals, alwaysCollapseThoughts });
+  return invoke<Settings>("save_defaults", {
+    workspace,
+    approvals,
+    alwaysCollapseThoughts,
+    showThinking,
+  });
 }
 
 /** Settings → Privacy & data (src-tauri/src/privacy.rs). */
@@ -5751,7 +5872,7 @@ export function homeOpenClip(index: number): Promise<void> {
   return invoke<void>("home_open_clip", { index });
 }
 
-/** PC Loadout → Details: this PC's hardware read as rows, or null until the
+/** PC Rig → Details: this PC's hardware read as rows, or null until the
  * launch read lands. Desktop only. */
 export function homePcDetails(): Promise<TileRow[] | null> {
   return invoke<TileRow[] | null>("home_pc_details");
@@ -6008,6 +6129,29 @@ export function codeRepo(): Promise<CodeRepo> {
 
 export function codeDiff(path: string): Promise<CodeDiff> {
   return invoke<CodeDiff>("code_diff", { path });
+}
+
+/** A Code tab diff range beyond "Uncommitted". */
+export type CodeRange = "turn" | "branch";
+
+/** The files a range changed. `base` names what the branch range compares with. */
+export interface CodeRangeChanges {
+  files: CodeChanged[];
+  more: boolean;
+  base: string | null;
+}
+
+/** Marks the start of an agent turn: "Last turn" compares with this. */
+export function codeTurnMark(): Promise<void> {
+  return invoke<void>("code_turn_mark");
+}
+
+export function codeRangeChanges(range: CodeRange): Promise<CodeRangeChanges> {
+  return invoke<CodeRangeChanges>("code_range_changes", { range });
+}
+
+export function codeRangeDiff(path: string, range: CodeRange): Promise<CodeDiff> {
+  return invoke<CodeDiff>("code_range_diff", { path, range });
 }
 
 /** A same-name project, user, cabin or plugin skill that shadows a built-in. */
@@ -6398,9 +6542,6 @@ export interface CodePanelSettings {
   localOnlyNonstop: boolean;
   /** Code tab only. Separate from Settings → Privacy offline-only. */
   codeLocalOnly: boolean;
-  backupBeforeRisky: boolean;
-  maxRepeatedFailures: number;
-  stallTimeoutMins: number;
   backupRetentionWarn: number;
 }
 
@@ -6786,11 +6927,11 @@ export interface ModSource {
   label: string;
 }
 
-/** A game Loadout may mod. */
+/** A game Nyx Agent may mod. */
 export interface ModGame {
   id: string;
   name: string;
-  /** What Loadout mods there ("Singleplayer only" and the like). */
+  /** What Nyx Agent mods there ("Singleplayer only" and the like). */
   modeNote: string;
   /** Preferred first. */
   sources: ModSource[];
@@ -6803,7 +6944,7 @@ export interface ModGame {
   suggestionsHidden: boolean;
 }
 
-/** A game Loadout won't mod, and why. */
+/** A game Nyx Agent won't mod, and why. */
 export interface CantModGame {
   key: string;
   name: string;

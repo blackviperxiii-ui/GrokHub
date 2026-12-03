@@ -321,7 +321,10 @@ pub fn step_down_due(need_mb: u64, scale: &Scale) -> bool {
     let Some(room) = scale.room else {
         return false;
     };
-    scale.gaming || scale.saving || !performance_ready(&room) || !fits(need_mb, &room, need_mb, 0)
+    scale.gaming
+        || scale.saving
+        || !performance_ready(&room)
+        || !fits(need_mb, &room, need_mb, HEADROOM_MB)
 }
 
 static ROOM: Mutex<Option<(Room, u64)>> = Mutex::new(None);

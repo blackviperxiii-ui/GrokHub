@@ -88,7 +88,7 @@ describe("OnboardStage", () => {
     expect(mock.onboard).not.toHaveBeenCalled();
     rerender(<OnboardStage after />);
     expect(await screen.findByRole("dialog", { name: WELCOME_TITLE })).toBeInTheDocument();
-    expect(WELCOME_TITLE).toBe("Help Loadout get to know you");
+    expect(WELCOME_TITLE).toBe("Help Nyx Agent get to know you");
     expect(mock.onboard).toHaveBeenCalledWith({ act: "view" });
   });
 

@@ -3,11 +3,11 @@
 //! facts, these only phrase them.
 
 use super::view::{TileRow, TileText, Tone};
+use crate::compact_tokens;
 use crate::disk::DiskUse;
 use crate::game_guard::GameGuard;
 use crate::local_picker::CpuSimd;
 use crate::local_profile::{Gpu, LocalProfile, Thermal};
-use crate::{budget_level, compact_tokens, BudgetLevel};
 
 /// The Small PC tile: the main GPU's °C when the OS reports it, else the
 /// PC's thermal reading.
@@ -44,29 +44,17 @@ pub struct WeekSpend {
     pub pct: Option<u8>,
 }
 
-/// Today's tokens against the daily cap, plus this week's spend and the last
+/// Today's tokens, plus this week's spend and the last
 /// day's prompt-cache share when known. A share under `cache_floor_pct` is
 /// flagged.
 pub fn usage_text(
     used: u64,
-    cap: u64,
     week: Option<WeekSpend>,
     week_cap_usd: u32,
     cache_pct: Option<u8>,
     cache_floor_pct: u8,
 ) -> TileText {
-    let caption = if cap == 0 {
-        "Tokens today · no daily cap".to_string()
-    } else {
-        let pct = used.saturating_mul(100) / cap.max(1);
-        format!("Tokens today · {pct}% of {}", compact_tokens(cap))
-    };
-    let tone = match budget_level(used, cap) {
-        Some(BudgetLevel::Over) => Tone::Alert,
-        Some(BudgetLevel::Near) => Tone::Warn,
-        _ if used == 0 => Tone::Quiet,
-        _ => Tone::Normal,
-    };
+    let tone = if used == 0 { Tone::Quiet } else { Tone::Normal };
     let spend = week.filter(|w| w.usd > 0.0 || w.pct.is_some()).map(|w| {
         if week_cap_usd > 0 {
             format!("${:.2} of ${week_cap_usd} this week", w.usd)
@@ -87,7 +75,7 @@ pub fn usage_text(
     };
     TileText {
         big: compact_tokens(used),
-        caption,
+        caption: "Tokens today".to_string(),
         detail,
         tone,
     }
@@ -177,12 +165,12 @@ pub struct UpdateFacts {
     pub steam: Vec<String>,
 }
 
-/// The Updates & Drivers tile in words: Loadout first, then games, the OS
+/// The Updates & Drivers tile in words: Nyx Agent first, then games, the OS
 /// and the GPU driver.
 pub fn updates_text(loadout_update: bool, f: &UpdateFacts, gpu_driver: Option<&str>) -> TileText {
     let mut waiting = Vec::new();
     if loadout_update {
-        waiting.push("Loadout".to_string());
+        waiting.push("Nyx Agent".to_string());
     }
     match f.steam.len() {
         0 => {}
@@ -203,9 +191,9 @@ pub fn updates_text(loadout_update: bool, f: &UpdateFacts, gpu_driver: Option<&s
     };
     let caption = if waiting.is_empty() {
         match f.os {
-            OsUpdates::NotAllowed => "Loadout and Steam checked · system checks off".into(),
-            OsUpdates::Unknown | OsUpdates::NoChecker => "Loadout and Steam checked".into(),
-            OsUpdates::Pending(_) => "Loadout, Steam and system checked".into(),
+            OsUpdates::NotAllowed => "Nyx Agent and Steam checked · system checks off".into(),
+            OsUpdates::Unknown | OsUpdates::NoChecker => "Nyx Agent and Steam checked".into(),
+            OsUpdates::Pending(_) => "Nyx Agent, Steam and system checked".into(),
         }
     } else {
         waiting.join(" · ")
@@ -235,7 +223,7 @@ pub fn game_mode_text(guard: GameGuard, game: Option<&str>, local_paused: bool) 
         (false, _) => "No game running".to_string(),
     };
     let caption = match (guard.anticheat, guard.idle_anticheat) {
-        (Some(ac), _) => format!("{ac} active · Loadout stays hands-off"),
+        (Some(ac), _) => format!("{ac} active · Nyx Agent stays hands-off"),
         (None, Some(ac)) => format!("{ac} installed · idle"),
         (None, None) if playing => "Desktop control paused while you play".to_string(),
         (None, None) => "Watching for games by process name only".to_string(),
@@ -460,7 +448,7 @@ fn gpu_line(g: &Gpu) -> String {
     parts.join(" · ")
 }
 
-/// The PC Loadout details sheet: every GPU, then CPU, RAM, free disk, power
+/// The PC Rig details sheet: every GPU, then CPU, RAM, free disk, power
 /// and heat, in reading order. A fact the hardware read missed is left out;
 /// power always shows.
 pub fn pc_sheet_rows(p: &LocalProfile) -> Vec<TileRow> {
@@ -574,6 +562,32 @@ mod tests {
         rows.iter()
             .map(|(l, v)| (l.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn usage_tile_shows_the_compact_token_count_without_a_cap() {
+        let tile = usage_text(1_234_567, None, 0, None, 50);
+        assert_eq!(tile.big, "1.2M");
+        assert_eq!(tile.caption, "Tokens today");
+        assert_eq!(tile.detail, None);
+        assert_eq!(tile.tone, Tone::Normal);
+        let quiet = usage_text(0, None, 0, None, 50);
+        assert_eq!((quiet.big.as_str(), quiet.tone), ("0", Tone::Quiet));
+        let with_week = usage_text(
+            812_000,
+            Some(WeekSpend {
+                usd: 3.5,
+                pct: Some(14),
+            }),
+            25,
+            Some(40),
+            50,
+        );
+        assert_eq!(with_week.big, "812k");
+        assert_eq!(
+            with_week.detail.as_deref(),
+            Some("$3.50 of $25 this week · cache 40% (low)")
+        );
     }
 
     #[test]

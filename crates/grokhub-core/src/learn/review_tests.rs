@@ -148,12 +148,12 @@ fn a_simulated_user_ends_with_their_habit_the_apps_faults_and_a_report_without_t
     );
     // The report for the developers leaves the user's skill out.
     assert_eq!(
-        report(&found, " Loadout 9.9.9 ").as_deref(),
+        report(&found, " Nyx Agent 9.9.9 ").as_deref(),
         Some(
             "## What the app measured going wrong\n\n\
              - `model:weak-model` went well in 8 of its last 32 runs (25%).\n\
              - Settings: 32% of the app's own changes were kept in the last four weeks, down from 100%. It only offers for now.\n\n\
-             ---\nMeasured by Loadout 9.9.9 on one PC. Ids and counts only.\n"
+             ---\nMeasured by Nyx Agent 9.9.9 on one PC. Ids and counts only.\n"
         )
     );
 }
@@ -176,7 +176,7 @@ fn a_good_week_has_no_faults_no_digest_and_no_report() {
     let found = faults(engine.beliefs(), state.score(), START + 20 * DAY);
     assert_eq!(found, Vec::new());
     assert_eq!(digest(&found), "");
-    assert_eq!(report(&found, "Loadout 9.9.9"), None);
+    assert_eq!(report(&found, "Nyx Agent 9.9.9"), None);
     // A fault in the user's own skill alone is for the self-review, not for
     // the developers.
     let own = [Fault::Unreliable {
@@ -184,10 +184,59 @@ fn a_good_week_has_no_faults_no_digest_and_no_report() {
         good: 2,
         runs: 12,
     }];
-    assert_eq!(report(&own, "Loadout 9.9.9"), None);
+    assert_eq!(report(&own, "Nyx Agent 9.9.9"), None);
     assert_eq!(
         digest(&own),
         "What the app measured about itself (ids and counts only):\n\
          - `skill:my-skill` went well in 2 of its last 12 runs (16%).\n"
     );
+}
+
+#[test]
+fn context_digest_surfaces_active_loops_and_excludes_raw_chat_noise() {
+    use super::review::{context_digest, digest_with_context};
+    use crate::amr::{Node, NodeType};
+
+    let nodes = vec![
+        Node {
+            id: "clean-1".into(),
+            node_type: NodeType::Routine,
+            source: "reflect:context".into(),
+            confidence: 0.85,
+            body: "Prefers isolated env vars when running PowerShell tests".into(),
+            learned: "Uses isolated USERPROFILE and CARGO_HOME during Windows test runs".into(),
+            continue_learning: "Verify PowerShell profile errors never pollute cargo verification"
+                .into(),
+            category: "habits".into(),
+            ..Default::default()
+        },
+        Node {
+            id: "noise-1".into(),
+            node_type: NodeType::Fact,
+            source: "chat:qa#1".into(),
+            confidence: 0.9,
+            body: "QA check: reply with just the word ok.".into(),
+            ..Default::default()
+        },
+        Node {
+            id: "noise-2".into(),
+            node_type: NodeType::Fact,
+            source: "chat:banter#2".into(),
+            confidence: 0.9,
+            body: "lol".into(),
+            ..Default::default()
+        },
+    ];
+    let habits = habit::extract_context_habits(&nodes, START);
+    assert_eq!(habits.len(), 1);
+    let ctx = context_digest(&habits);
+    assert!(ctx.contains("Active continue-learning loops from contextual memory:"));
+    assert!(ctx.contains("Verify PowerShell profile errors"));
+    assert!(ctx.contains("Verified execution habits from contextual memory:"));
+    assert!(ctx.contains("isolated USERPROFILE"));
+    assert!(!ctx.contains("QA check"));
+    assert!(!ctx.contains("lol"));
+
+    let combined = digest_with_context(&[], &habits);
+    assert_eq!(combined, ctx);
 }

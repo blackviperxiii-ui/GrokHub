@@ -15,7 +15,7 @@
 //!
 //! The tell lists stay small on purpose. Banning thousands of slop phrases
 //! breaks output (Antislop, arXiv 2510.15061); steering does the work, and the
-//! lists only catch what the real Loadout logs showed.
+//! lists only catch what the real Nyx Agent logs showed.
 
 /// The core block for the cached chat prefix. Safety, approvals, honesty and
 /// the hard limits sit above it; a personality sets tone on top of it.
@@ -205,7 +205,7 @@ const MACHINERY: [&str; 18] = [
 
 /// More machinery words a casual turn's thoughts drop, on top of
 /// [`MACHINERY`] and [`PROCESS`], unless the person used the word themselves.
-const THOUGHT_MACHINERY: [&str; 14] = [
+const THOUGHT_MACHINERY: [&str; 20] = [
     "tool",
     "tools",
     "terminal",
@@ -220,6 +220,12 @@ const THOUGHT_MACHINERY: [&str; 14] = [
     "another model",
     "model i was using",
     "carrying on with another",
+    "chip",
+    "chips",
+    "hidden block",
+    "personality",
+    "persona",
+    "turn-end rule",
 ];
 
 /// `phrase` in `text` as whole words: no letter, digit or `_` either side.
@@ -546,6 +552,8 @@ pub struct Turn<'a> {
     pub care: &'a str,
     /// The Brief's mood (`calm`, `urgent`, `frustrated`, `low`).
     pub mood: &'a str,
+    /// A Code tab session: its agent keeps the work voice whatever the mood.
+    pub code: bool,
 }
 
 /// Most words a message may have and still get the short-reply cue.
@@ -573,20 +581,32 @@ impl Turn<'_> {
 }
 
 /// The per-turn line for `turn`, plus a fix line when the last reply slipped.
-pub fn cue(turn: &Turn, last: &[Tell]) -> String {
-    let shape = if matches!(turn.mood, "low" | "frustrated" | "urgent") || turn.care == "critical" {
-        STEADY
+///
+/// A Code tab turn ([`Turn::code`]) whose mood is `frustrated` or `urgent` gets
+/// no talk line: the person is pushing a stalled agent, not asking to be
+/// soothed, so the work voice holds. It returns `None` unless a fix line is due.
+pub fn cue(turn: &Turn, last: &[Tell]) -> Option<String> {
+    let work_voice_holds = turn.code && matches!(turn.mood, "frustrated" | "urgent");
+    let shape = if work_voice_holds {
+        None
+    } else if matches!(turn.mood, "low" | "frustrated" | "urgent") || turn.care == "critical" {
+        Some(STEADY)
     } else if matches!(turn.intent, "task" | "repair" | "research") {
-        WORK
+        Some(WORK)
     } else if turn.casual() {
-        SHORT
+        Some(SHORT)
     } else {
-        BASE
+        Some(BASE)
     };
-    let mut out = shape.to_string();
+    let mut out = shape.map(str::to_string);
     if let Some(fix) = fix_line(last) {
-        out.push(' ');
-        out.push_str(&fix);
+        match out.as_mut() {
+            Some(line) => {
+                line.push(' ');
+                line.push_str(&fix);
+            }
+            None => out = Some(fix),
+        }
     }
     out
 }
@@ -724,11 +744,15 @@ mod tests {
             intent,
             care,
             mood,
+            code: false,
         };
-        assert_eq!(cue(&turn("yo", "chat", "casual", "calm"), &[]), SHORT);
         assert_eq!(
-            cue(&turn("is my gpu ok?", "question", "casual", "calm"), &[]),
-            SHORT
+            cue(&turn("yo", "chat", "casual", "calm"), &[]).as_deref(),
+            Some(SHORT)
+        );
+        assert_eq!(
+            cue(&turn("is my gpu ok?", "question", "casual", "calm"), &[]).as_deref(),
+            Some(SHORT)
         );
         assert_eq!(
             cue(
@@ -739,14 +763,18 @@ mod tests {
                     "frustrated"
                 ),
                 &[]
-            ),
-            STEADY
+            )
+            .as_deref(),
+            Some(STEADY)
         );
         assert_eq!(
-            cue(&turn("clean up my drive", "task", "careful", "calm"), &[]),
-            WORK
+            cue(&turn("clean up my drive", "task", "careful", "calm"), &[]).as_deref(),
+            Some(WORK)
         );
-        assert_eq!(cue(&turn("hi", "chat", "critical", "calm"), &[]), STEADY);
+        assert_eq!(
+            cue(&turn("hi", "chat", "critical", "calm"), &[]).as_deref(),
+            Some(STEADY)
+        );
         assert_eq!(
             cue(
                 &turn(
@@ -756,8 +784,35 @@ mod tests {
                     "calm"
                 ),
                 &[]
-            ),
-            BASE
+            )
+            .as_deref(),
+            Some(BASE)
+        );
+    }
+
+    #[test]
+    fn a_code_session_keeps_the_work_voice_when_frustrated_or_urgent() {
+        let turn = |code, mood| Turn {
+            text: "you stopped again keep going",
+            intent: "task",
+            care: "careful",
+            mood,
+            code,
+        };
+        assert_eq!(cue(&turn(true, "frustrated"), &[]), None);
+        assert_eq!(cue(&turn(true, "urgent"), &[]), None);
+        let chat = cue(&turn(false, "frustrated"), &[]).expect("chat tabs keep the steady cue");
+        assert_eq!(chat, STEADY);
+        assert!(chat.contains("stressed"), "{chat}");
+        assert_eq!(cue(&turn(false, "urgent"), &[]).as_deref(), Some(STEADY));
+        // `low` is unchanged in a Code session.
+        assert_eq!(cue(&turn(true, "low"), &[]).as_deref(), Some(STEADY));
+        // A slipped reply is still named.
+        assert_eq!(
+            cue(&turn(true, "frustrated"), &[Tell::StockOpener]).as_deref(),
+            Some(
+                "Your last reply slipped: it opened with a stock phrase, so start with the answer."
+            )
         );
     }
 
@@ -768,12 +823,13 @@ mod tests {
             intent: "chat",
             care: "casual",
             mood: "calm",
+            code: false,
         };
         assert_eq!(
             cue(&turn, &[Tell::Telegraph, Tell::ProcessTalk, Tell::Slop, Tell::ProcessTalk]),
-            format!(
+            Some(format!(
                 "{SHORT} Your last reply slipped: it narrated checklists, tools, cards or limits, so say what happened in plain words; it read like clipped notes, so use full, natural sentences."
-            )
+            ))
         );
         assert_eq!(fix_line(&[]), None);
     }
@@ -826,6 +882,15 @@ mod tests {
         ));
         assert!(admits_empty("The search came up empty, sorry."));
         assert!(!admits_empty("Found it: the patch shipped on Tuesday."));
+    }
+
+    #[test]
+    fn a_casual_thought_drops_chip_and_personality_words() {
+        let mut thoughts = CasualThoughts::new("been sick since friday");
+        let leaked = thoughts.push(
+            "I should follow the chip format and the Sarcastic Sidekick rules. Rough week, sorry you're sick.",
+        );
+        assert_eq!(leaked.trim(), "Rough week, sorry you're sick.");
     }
 
     #[test]

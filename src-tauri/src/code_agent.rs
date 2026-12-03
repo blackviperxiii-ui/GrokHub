@@ -24,13 +24,16 @@ pub const SKILLS_NOTE: &str = "This chat works in a Code tab project. Follow the
 pub const MORE_HEAD: &str = "### More built-in skills";
 pub const MORE_NOTE: &str = "Load one of these with the skill tool when it fits the task.";
 pub const PUSH_NOTE: &str = "Push with `git push origin <branch>` (or `git push origin HEAD`) on its own. The push guard checks every push: never main or the default branch, never a force-push, and a form it can't read is refused.";
+pub const DO_THE_WORK_NOTE: &str = "A card's commands are the task: run them with run_terminal_command and report the output you saw, not what you would expect it to be.";
 pub const BOARD_MCP_NOTE: &str = "When the ask is about the Notion Command Center or a board card assigned to you, call a Notion connector tool first (search or query). Do not search the repo for the card.";
 
 /// Code tab identity: the companion's name, so Assigned-to-you cards are yours.
 /// Chat personality tone stays out; only who you are goes in (Order 0.109).
 pub fn code_identity_block() -> String {
     let name = grokhub_core::brand::companion_name();
-    format!("You are {name}. Cards and board work assigned to {name} are yours. {BOARD_MCP_NOTE}")
+    format!(
+        "You are {name}. Cards and board work assigned to {name} are yours. {DO_THE_WORK_NOTE} {BOARD_MCP_NOTE}"
+    )
 }
 
 /// A skill's text without its `---` front matter.
@@ -93,6 +96,9 @@ fn command_of(arguments: &str) -> Option<String> {
     v.get("command")?.as_str().map(str::to_string)
 }
 
+/// Why the agent's push to a branch set to confirm each push did not run.
+pub const PUSH_NEEDS_CONFIRM: &str = "push guard: this branch is set to confirm each push, and nothing here asks; leave this push for the person to make from the Code tab";
+
 /// What the push guard says about one tool call, `None` when it isn't a push.
 pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -> Option<Decision> {
     if !SHELL_TOOLS.contains(&name) {
@@ -103,7 +109,9 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
     Some(
         match chat_push::decide(config_dir, workspace, &cfg, &command)? {
             Verdict::Run => Decision::Run,
-            Verdict::Ask => Decision::Ask,
+            // Nothing asks any more, so a push the ship settings want
+            // confirmed stays on the push rail.
+            Verdict::Ask => Decision::Refuse(PUSH_NEEDS_CONFIRM.into()),
             Verdict::Refuse(why) => Decision::Refuse(why),
         },
     )

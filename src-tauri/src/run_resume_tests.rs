@@ -66,6 +66,7 @@ fn notes(dir: &Path, id: &str) -> Vec<String> {
 
 const ALWAYS: RunGate = RunGate {
     mode: PermMode::Always,
+    readonly: false,
     desktop: false,
     origin: grokhub_agent::web_origin::RunOrigin::Window,
 };
@@ -97,8 +98,9 @@ fn an_automation_card_continues_its_session_with_the_block_and_keeps_ask() {
 
     let p = prepare(&dir, "a-1", "grok-4.7", ALWAYS, false, &intact_s1, 0, NOW).expect("prepared");
     assert!((p.session_id.as_str(), p.resume) == ("s-1", true));
-    // Started in Ask: the resume stays in Ask though Approvals is Always now.
-    assert_eq!(p.gate.mode, PermMode::Ask);
+    // Started read-only (stored `ask`): the resume stays read-only though
+    // Approvals is Always now.
+    assert_eq!((p.gate.mode, p.gate.readonly), (PermMode::Auto, true));
     assert_eq!(
         p.block,
         "Resuming workboard card a-1 \"Card a-1\" after the app restarted, from its checkpoint.\n\

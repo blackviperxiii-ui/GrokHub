@@ -453,7 +453,8 @@ pub(crate) fn parse_public_url(raw: &str) -> Result<UrlParts, String> {
     if scheme != "http" && scheme != "https" {
         return Err("only http and https urls are allowed".into());
     }
-    if rest.contains('@') {
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
         return Err("urls with userinfo are not allowed".into());
     }
     let (host, port, path_src) = split_host(rest)?;
@@ -1342,7 +1343,7 @@ mod tests {
 
         let both = policy(vec![allow.clone(), deny.clone()]);
         let decided = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1355,7 +1356,7 @@ mod tests {
             "{decided:?}"
         );
 
-        // Always Allow runs past an ask rule (only hard classes stop it); Supervised asks.
+        // Always Allow and attended Auto run past an ask rule (only hard classes stop it).
         let always = decide_with(
             &chat(true, PermMode::Always, false),
             "web_fetch",
@@ -1367,7 +1368,7 @@ mod tests {
         );
         assert_eq!(always, Decision::Run);
         let asked = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1375,9 +1376,9 @@ mod tests {
             ws,
             Some(&policy(vec![ask.clone()])),
         );
-        assert_eq!(asked, Decision::Ask);
+        assert_eq!(asked, Decision::Run);
         let asked_away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1388,7 +1389,7 @@ mod tests {
         assert!(matches!(asked_away, Decision::Refuse(_)), "{asked_away:?}");
 
         let allowed = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1399,7 +1400,7 @@ mod tests {
         assert_eq!(allowed, Decision::Run);
 
         let open = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1407,9 +1408,9 @@ mod tests {
             ws,
             Some(&policy(Vec::new())),
         );
-        assert_eq!(open, Decision::Ask);
+        assert_eq!(open, Decision::Run);
         let away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "web_fetch",
             url,
             false,
@@ -1483,7 +1484,7 @@ mod tests {
             "{plan_names:?}"
         );
         assert!(!plan_names.iter().any(|n| n == "image_generate"));
-        let live = names(chat(true, PermMode::Ask, false));
+        let live = names(chat(true, PermMode::Auto, false));
         for name in [
             "web_fetch",
             "image_generate",
@@ -1669,5 +1670,13 @@ mod tests {
             "{opened}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_public_url_allows_at_sign_in_path_or_query_but_refuses_userinfo() {
+        assert!(parse_public_url("http://user:pass@example.com/a").is_err());
+        let parts = parse_public_url("https://example.com/@alice?email=a@b.com").unwrap();
+        assert_eq!(parts.host, "example.com");
+        assert_eq!(parts.path, "/@alice?email=a@b.com");
     }
 }

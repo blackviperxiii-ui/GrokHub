@@ -1,4 +1,4 @@
-// Settings → Permissions → "What Loadout can read" (src-tauri/src/scopes.rs).
+// Settings → Permissions → "What Nyx Agent can read" (src-tauri/src/scopes.rs).
 import { call, subscribe, type UnlistenFn } from "./transport";
 
 export interface GrantedScope {

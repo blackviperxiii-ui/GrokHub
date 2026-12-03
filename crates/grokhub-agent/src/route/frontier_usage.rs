@@ -144,7 +144,11 @@ pub struct Store {
 
 impl Store {
     pub fn note(&mut self, event: &Event) {
-        let tokens = event.tokens.input.saturating_add(event.tokens.out);
+        let tokens = event
+            .tokens
+            .input
+            .saturating_add(event.tokens.out)
+            .saturating_add(event.tokens.reasoning);
         let day = self.days.entry(event.day.clone()).or_default();
         day.entry(event.project.clone())
             .or_default()
@@ -315,6 +319,7 @@ pub fn project_for_session(session: &str, episode: &str) -> String {
 }
 
 static WRITE: Mutex<()> = Mutex::new(());
+static TRIM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Append one call to the log and fold it into the rollup. Never fails the call.
 pub fn note(config_dir: &Path, event: &Event) {
@@ -323,7 +328,12 @@ pub fn note(config_dir: &Path, event: &Event) {
     }
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = append_line(&log_path(config_dir), event);
-    trim_log(config_dir);
+    if TRIM_COUNT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(256)
+    {
+        trim_log(config_dir);
+    }
     let mut store = load(config_dir);
     store.schema = SCHEMA;
     store.note(event);
@@ -567,5 +577,32 @@ mod tests {
             Some("Local 0% · frontier escalations 100% this week")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_note_counts_reasoning_tokens() {
+        let mut store = Store::default();
+        let ev = Event {
+            ts_ms: 1,
+            day: "2026-01-01".into(),
+            project: APP_PROJECT.into(),
+            episode: String::new(),
+            lane: Lane::Frontier,
+            provider: "xai".into(),
+            model: "grok-4".into(),
+            class: "chat:default".into(),
+            escalated: false,
+            reason: String::new(),
+            tokens: RouteTokens {
+                input: 10,
+                out: 5,
+                cached: 0,
+                reasoning: 20,
+            },
+            cost_usd: 0.0,
+            rules: Vec::new(),
+        };
+        store.note(&ev);
+        assert_eq!(store.days["2026-01-01"][ALL_PROJECT].frontier_tokens, 35);
     }
 }

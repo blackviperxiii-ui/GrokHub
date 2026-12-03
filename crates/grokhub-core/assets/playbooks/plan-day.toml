@@ -1,11 +1,12 @@
-# Loadout playbook: one day plan, nothing booked on its own.
+# Nyx Agent playbook: one day plan, nothing booked on its own.
 #
 # Copy this file to `playbooks/` in the settings folder (Settings → Playbooks →
 # Duplicate does it for you) to change it. A file there with the same id
 # replaces the shipped one; Reset puts the shipped one back.
 #
-# Look steps only read. Safe steps can be undone. Risky steps ask you first,
-# every time; a playbook can never make Loadout skip an approval.
+# Look steps only read. Safe steps can be undone. A risky hard-class step runs
+# on its rail or is refused with the reason; a playbook can never get a step
+# past the gate.
 
 id = "plan-day"
 name = "Plan the day"
@@ -16,7 +17,7 @@ backup = "Nothing is changed until a booking step: keep the drafted plan in the 
 verify = "There is exactly one plan in the reply, and no calendar event, invite or reminder was created on its own."
 rollback = "If a booking was made by mistake, cancel or delete it once approved and say so."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]
@@ -47,4 +48,4 @@ name = "Book"
 tier = "risky"
 
 [[phase.step]]
-name = "Create a calendar event, invite or reminder only after approval — never book automatically"
+name = "Create a calendar event, invite or reminder only after the user says yes — never book automatically"

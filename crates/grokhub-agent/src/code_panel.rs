@@ -1,7 +1,8 @@
 //! Code tab Settings panel: per-project toggles for local-only nonstop coding
-//! and pre-action backups before risky actions.
+//! and thresholds. Risky actions always take a backup first; there is no
+//! setting for it.
 //!
-//! Both toggles are off by default and saved per project in the app config
+//! The toggles are off by default and saved per project in the app config
 //! folder (never inside the user's repo).
 //!
 //! Safety invariants enforced unconditionally:
@@ -9,7 +10,7 @@
 //!   and never force-push.
 //! - Backups are never auto-deleted; exceeding the retention threshold only
 //!   surfaces a warning.
-//! - Hard-class and dangerous commands still ask even when both toggles and
+//! - Hard-class and dangerous commands still ask even when nonstop and
 //!   Allow always are on.
 
 use std::cell::RefCell;
@@ -34,10 +35,10 @@ pub const APP_LOCAL_ONLY_FILE: &str = "app-local-only.json";
 pub const BACKUPS_FILE: &str = "code-panel-backups.json";
 /// Folder inside a non-git workspace holding pre-action copies.
 pub const BACKUP_DIR_NAME: &str = ".loadout-backups";
-/// Default consecutive identical failures before nonstop coding stops.
-pub const DEFAULT_MAX_REPEATED_FAILURES: u32 = 3;
-/// Default minutes without progress before nonstop coding stops.
-pub const DEFAULT_STALL_TIMEOUT_MINS: u32 = 15;
+/// Consecutive failures of one step that feed the stall recovery ladder.
+pub const NONSTOP_FAILURE_STREAK: u32 = 3;
+/// Minutes without progress that feed the stall recovery ladder.
+pub const NONSTOP_IDLE_MINS: u64 = 15;
 /// Default backup count above which the panel shows a retention warning.
 pub const DEFAULT_BACKUP_RETENTION_WARN: usize = 20;
 /// Distinct files edited in one turn that count as a mass edit.
@@ -127,7 +128,7 @@ const PACKAGE_INSTALLERS: &[(&str, &[&str])] = &[
     ("winget", &["install", "uninstall", "upgrade"]),
 ];
 
-/// Per-project Code tab panel settings. Both toggles default to `false`.
+/// Per-project Code tab panel settings. The toggles default to `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PanelSettings {
@@ -138,13 +139,6 @@ pub struct PanelSettings {
     /// Code tab only. When set, Code-tab conversations for this project route
     /// to local models. App-wide local-only is a separate setting.
     pub code_local_only: bool,
-    /// When Allow always is on, back up before risky-looking actions and
-    /// continue without prompting (hard-class and dangerous commands still ask).
-    pub backup_before_risky: bool,
-    /// Stop nonstop coding after this many repeated failures of the same step.
-    pub max_repeated_failures: u32,
-    /// Stop nonstop coding after this many minutes with no real progress.
-    pub stall_timeout_mins: u32,
     /// Warn (never auto-delete) when backup count exceeds this threshold.
     pub backup_retention_warn: usize,
 }
@@ -154,9 +148,6 @@ impl Default for PanelSettings {
         Self {
             local_only_nonstop: false,
             code_local_only: false,
-            backup_before_risky: false,
-            max_repeated_failures: DEFAULT_MAX_REPEATED_FAILURES,
-            stall_timeout_mins: DEFAULT_STALL_TIMEOUT_MINS,
             backup_retention_warn: DEFAULT_BACKUP_RETENTION_WARN,
         }
     }
@@ -165,8 +156,6 @@ impl Default for PanelSettings {
 impl PanelSettings {
     /// Clamp numeric thresholds into safe bounds.
     pub fn clamped(mut self) -> Self {
-        self.max_repeated_failures = self.max_repeated_failures.clamp(1, 20);
-        self.stall_timeout_mins = self.stall_timeout_mins.clamp(1, 240);
         self.backup_retention_warn = self.backup_retention_warn.clamp(1, 500);
         self
     }
@@ -531,7 +520,7 @@ fn episode_follows_code_session(session: &str, episode: &str) -> bool {
 }
 
 /// Load a project's panel settings. Missing files or projects return defaults
-/// (both toggles off).
+/// (toggles off).
 pub fn load_settings(config_dir: &Path, workspace: &Path) -> PanelSettings {
     let _ = migrate_local_only_scope(config_dir);
     let key = project_key(workspace);
@@ -771,11 +760,13 @@ pub fn retention_warning_for(count: usize, limit: usize) -> Option<String> {
     }
 }
 
-// ---- AC-7: Hard-class and dangerous commands still ask ----
+// ---- AC-7: Hard-class and dangerous commands never run on nonstop ----
+
+/// Why nonstop refuses a hard-class or dangerous step.
+pub const NONSTOP_RAIL: &str = "nonstop rail: a hard-class or risky shell step (a delete, a force push, an unreadable or dangerous command) does not run while nonstop is on; do the rest without it, or turn nonstop off and run it with someone here";
 
 /// True when `name`/`arguments` is hard-class or a dangerous/unsplittable
-/// shell command that must still prompt even when both Code tab toggles and
-/// Allow always are enabled (AC-7).
+/// shell command that nonstop never runs, Allow always or not (AC-7).
 pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bool {
     let hard = grokhub_core::host_safety::in_workspace(workspace, || {
         !crate::harness::decide(crate::harness::Step::Tool { name, arguments }).is_allow()
@@ -794,9 +785,9 @@ pub fn is_hard_or_dangerous(name: &str, arguments: &str, workspace: &Path) -> bo
     false
 }
 
-/// Enforcement hook called from [`crate::code_guard::apply`]: when either Code
-/// tab Settings toggle is on for `session`, hard-class and dangerous commands
-/// always ask (never downgraded to `Run` by Allow always or either toggle).
+/// Enforcement hook called from [`crate::code_guard::apply`]: when nonstop is
+/// on for `session`, hard-class and dangerous commands are refused (never
+/// run by Allow always or nonstop).
 pub fn enforce_hard_and_dangerous(
     session: &str,
     name: &str,
@@ -810,11 +801,11 @@ pub fn enforce_hard_and_dangerous(
     let Some((_, _, settings)) = session_settings(session) else {
         return base;
     };
-    if !settings.local_only_nonstop && !settings.backup_before_risky {
+    if !settings.local_only_nonstop {
         return base;
     }
     if is_hard_or_dangerous(name, arguments, workspace) {
-        Decision::Ask
+        Decision::Refuse(NONSTOP_RAIL.into())
     } else {
         base
     }
@@ -1319,7 +1310,7 @@ fn try_work_branch_commit(
         workspace,
         &[
             "-c",
-            "user.name=Loadout Checkpoint",
+            "user.name=Nyx Agent Checkpoint",
             "-c",
             "user.email=checkpoint@local",
             "commit",
@@ -1367,7 +1358,7 @@ fn try_git_stash_snapshot(
         workspace,
         &[
             "-c",
-            "user.name=Loadout Backup",
+            "user.name=Nyx Agent Backup",
             "-c",
             "user.email=backup@local",
             "-c",
@@ -1627,45 +1618,17 @@ fn restore_dir_recursive(
 
 // ---- AC-4: Nonstop loop and stall guards ----
 
-/// Why nonstop coding stopped, with enough context to draw a clear status card
-/// naming why and where (AC-4).
+/// Why nonstop coding stopped. Only the repetition guard stops a run; repeated
+/// failures and idle time feed the stall ladder through [`NonstopTrip`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NonstopStopReason {
-    RepeatedFailure {
-        step: String,
-        count: u32,
-        limit: u32,
-        last_error: String,
-    },
-    NoProgress {
-        elapsed_mins: u64,
-        limit_mins: u32,
-        where_at: String,
-    },
-    RepetitionCut {
-        where_at: String,
-    },
+    RepetitionCut { where_at: String },
 }
 
 impl NonstopStopReason {
     /// One-line plain summary appended to the assistant turn.
     pub fn summary_line(&self) -> String {
         match self {
-            Self::RepeatedFailure {
-                step,
-                count,
-                limit,
-                last_error,
-            } => format!(
-                "Nonstop coding stopped: `{step}` failed {count} times in a row (limit: {limit}). Last error: {last_error}"
-            ),
-            Self::NoProgress {
-                elapsed_mins,
-                limit_mins,
-                where_at,
-            } => format!(
-                "Nonstop coding stopped: no progress for {elapsed_mins} min (limit: {limit_mins} min) at {where_at}."
-            ),
             Self::RepetitionCut { where_at } => format!(
                 "Nonstop coding stopped: the local model reply hit the repetition guard at {where_at}."
             ),
@@ -1676,26 +1639,6 @@ impl NonstopStopReason {
     /// the chat explaining both **why** and **where** nonstop coding stopped.
     pub fn status_card_body(&self) -> String {
         match self {
-            Self::RepeatedFailure {
-                step,
-                count,
-                limit,
-                last_error,
-            } => format!(
-                "Findings from this run\n\n\
-                 - High: Nonstop coding stopped after {count} repeated failures of the same step (limit {limit}).\n\
-                 - Info: Where: {step}\n\
-                 - Info: Last error: {last_error}"
-            ),
-            Self::NoProgress {
-                elapsed_mins,
-                limit_mins,
-                where_at,
-            } => format!(
-                "Findings from this run\n\n\
-                 - High: Nonstop coding stopped after {elapsed_mins} minutes with no progress (limit {limit_mins} minutes).\n\
-                 - Info: Where: {where_at}"
-            ),
             Self::RepetitionCut { where_at } => format!(
                 "Findings from this run\n\n\
                  - High: Nonstop coding stopped because the local model hit the repetition guard.\n\
@@ -1705,12 +1648,41 @@ impl NonstopStopReason {
     }
 }
 
+/// A nonstop threshold the run just hit. The run loop hands it to the stall
+/// recovery ladder (retry, switch, replan, escalate, blocked) and keeps going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NonstopTrip {
+    RepeatedFailure {
+        step: String,
+        count: u32,
+        last_error: String,
+    },
+    NoProgress {
+        elapsed_mins: u64,
+        where_at: String,
+    },
+}
+
+impl NonstopTrip {
+    /// The cause the ladder names in its guidance message.
+    pub fn cause(&self) -> String {
+        match self {
+            Self::RepeatedFailure {
+                step,
+                count,
+                last_error,
+            } => format!("`{step}` failed {count} times in a row (last error: {last_error})"),
+            Self::NoProgress {
+                elapsed_mins,
+                where_at,
+            } => format!("no progress for {elapsed_mins} min at {where_at}"),
+        }
+    }
+}
+
 /// Runtime guard for nonstop coding (AC-4).
 #[derive(Debug, Clone)]
 pub struct NonstopGuard {
-    max_repeated_failures: u32,
-    stall_timeout_mins: u32,
-    stall_timeout_ms: u64,
     last_progress_ms: u64,
     last_failed_key: Option<String>,
     consecutive_failures: u32,
@@ -1718,12 +1690,8 @@ pub struct NonstopGuard {
 }
 
 impl NonstopGuard {
-    pub fn new(settings: &PanelSettings, now_ms: u64) -> Self {
-        let clamped = settings.clone().clamped();
+    pub fn new(now_ms: u64) -> Self {
         Self {
-            max_repeated_failures: clamped.max_repeated_failures,
-            stall_timeout_mins: clamped.stall_timeout_mins,
-            stall_timeout_ms: u64::from(clamped.stall_timeout_mins).saturating_mul(60_000),
             last_progress_ms: now_ms,
             last_failed_key: None,
             consecutive_failures: 0,
@@ -1731,8 +1699,10 @@ impl NonstopGuard {
         }
     }
 
-    /// Record one completed tool call. Returns `Some(NonstopStopReason)` when
-    /// the repeated-failure limit or no-progress timer trips.
+    /// Record one completed tool call. Returns `Some(NonstopTrip)` when
+    /// [`NONSTOP_FAILURE_STREAK`] failures of one step in a row or
+    /// [`NONSTOP_IDLE_MINS`] without progress were just reached. A trip resets
+    /// its own counter, so the next one needs another full streak or window.
     pub fn note_call(
         &mut self,
         step_key: &str,
@@ -1741,7 +1711,7 @@ impl NonstopGuard {
         failed: bool,
         error_text: &str,
         now_ms: u64,
-    ) -> Option<NonstopStopReason> {
+    ) -> Option<NonstopTrip> {
         if !step_label.trim().is_empty() {
             self.last_where = step_label.trim().to_string();
         }
@@ -1752,7 +1722,7 @@ impl NonstopGuard {
                 self.last_failed_key = Some(step_key.to_string());
                 self.consecutive_failures = 1;
             }
-            if self.consecutive_failures >= self.max_repeated_failures {
+            if self.consecutive_failures >= NONSTOP_FAILURE_STREAK {
                 let short_err: String = error_text
                     .lines()
                     .find(|l| !l.trim().is_empty())
@@ -1760,34 +1730,32 @@ impl NonstopGuard {
                     .chars()
                     .take(160)
                     .collect();
-                return Some(NonstopStopReason::RepeatedFailure {
+                let trip = NonstopTrip::RepeatedFailure {
                     step: self.last_where.clone(),
                     count: self.consecutive_failures,
-                    limit: self.max_repeated_failures,
                     last_error: short_err,
-                });
+                };
+                self.last_failed_key = None;
+                self.consecutive_failures = 0;
+                return Some(trip);
             }
         } else if matches!(did, Did::Worked | Did::Changed) {
             self.last_failed_key = None;
             self.consecutive_failures = 0;
             self.last_progress_ms = now_ms;
         }
-        self.check_clock(&self.last_where, now_ms)
+        self.check_clock(now_ms)
     }
 
-    /// Check whether `stall_timeout_mins` have elapsed without real progress.
-    pub fn check_clock(&self, where_at: &str, now_ms: u64) -> Option<NonstopStopReason> {
+    /// Trip when [`NONSTOP_IDLE_MINS`] have passed without real progress, then
+    /// restart the window.
+    pub fn check_clock(&mut self, now_ms: u64) -> Option<NonstopTrip> {
         let elapsed_ms = now_ms.saturating_sub(self.last_progress_ms);
-        if elapsed_ms >= self.stall_timeout_ms {
-            let place = if where_at.trim().is_empty() {
-                self.last_where.clone()
-            } else {
-                where_at.trim().to_string()
-            };
-            return Some(NonstopStopReason::NoProgress {
+        if elapsed_ms >= NONSTOP_IDLE_MINS.saturating_mul(60_000) {
+            self.last_progress_ms = now_ms;
+            return Some(NonstopTrip::NoProgress {
                 elapsed_mins: elapsed_ms / 60_000,
-                limit_mins: self.stall_timeout_mins,
-                where_at: place,
+                where_at: self.last_where.clone(),
             });
         }
         None

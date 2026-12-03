@@ -222,15 +222,15 @@ mod tests {
     fn held_messages_name_the_other_app() {
         assert_eq!(
             held_message(AppKind::Cabin, Some(AppKind::Shell)),
-            "The other Loadout app is already open with this profile. Quit it from its tray, then try again."
+            "The other Nyx Agent app is already open with this profile. Quit it from its tray, then try again."
         );
         assert_eq!(
             held_message(AppKind::Shell, Some(AppKind::Cabin)),
-            "The other Loadout app is already open with this profile. Quit it from its tray, then try again."
+            "The other Nyx Agent app is already open with this profile. Quit it from its tray, then try again."
         );
         assert_eq!(
             held_message(AppKind::Shell, None),
-            "Another copy of Loadout is already open with this profile. Quit it from its tray, then try again."
+            "Another copy of Nyx Agent is already open with this profile. Quit it from its tray, then try again."
         );
     }
 

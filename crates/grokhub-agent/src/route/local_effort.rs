@@ -154,7 +154,7 @@ pub fn parse_thinking(props_json: &str) -> Thinking {
 /// exactly between two listed levels (the template's own default).
 pub fn nearest(want: &str, levels: &[String]) -> Option<String> {
     let want = rung(want)?;
-    let mut best: Option<(usize, &String)> = None;
+    let mut best: Option<(usize, usize)> = None;
     let mut tie = false;
     for level in levels {
         let Some(r) = rung(level) else {
@@ -163,18 +163,22 @@ pub fn nearest(want: &str, levels: &[String]) -> Option<String> {
         let d = r.abs_diff(want);
         match best {
             Some((bd, _)) if d > bd => {}
-            Some((bd, _)) if d == bd => tie = true,
+            Some((bd, br)) if d == bd => {
+                if r != br {
+                    tie = true;
+                }
+            }
             _ => {
-                best = Some((d, level));
+                best = Some((d, r));
                 tie = false;
             }
         }
     }
-    let (d, level) = best?;
+    let (d, r) = best?;
     if tie && d > 0 {
         return None;
     }
-    Some(EFFORT_LADDER[rung(level)?].to_string())
+    Some(EFFORT_LADDER[r].to_string())
 }
 
 /// Read how the model thinks from a running llama-server on loopback, with
@@ -184,13 +188,14 @@ pub fn fetch_thinking(host: &str, port: u16, token: &str, timeout: Duration) -> 
     if !super::local_sidecar::is_loopback_host(host) {
         return Thinking::default();
     }
+    let url_host = if host == "::1" { "[::1]" } else { host };
     let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
         connect: timeout,
         read: Some(timeout),
         ..Default::default()
     });
     let resp = agent
-        .get(&format!("http://{host}:{port}/props"))
+        .get(&format!("http://{url_host}:{port}/props"))
         .header("Authorization", &format!("Bearer {token}"))
         .call();
     match resp {
@@ -252,6 +257,11 @@ mod tests {
         assert_eq!(
             nearest(" XHigh ", &levels(&["High"])).as_deref(),
             Some("high")
+        );
+        // Duplicate entries of the same rung are not a tie.
+        assert_eq!(
+            nearest("medium", &levels(&["low", "Low"])).as_deref(),
+            Some("low")
         );
     }
 

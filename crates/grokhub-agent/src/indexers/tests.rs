@@ -232,32 +232,51 @@ fn all_scopes_off_on_boot_reads_nothing() {
     fx.assert_no_egress();
 }
 
-/// A `files:<tmp>/Documents` grant indexes only that tree; `.ssh` keys and
-/// `secrets.json` inside it are skipped and appear nowhere.
+/// Bodies of the summary nodes from `source`, sorted.
+fn summaries(fx: &Fixture, source: &str) -> Vec<String> {
+    let mut out: Vec<String> = scope_store(&fx.cfg)
+        .nodes_from(source)
+        .into_iter()
+        .map(|n| n.body)
+        .collect();
+    out.sort();
+    out
+}
+
+/// No listed path ends in a file name: the walk lists folders, opens no file.
+fn assert_no_file_read(fx: &Fixture, names: &[&str]) {
+    let touched = fx.fs.touched_text();
+    for never in names {
+        assert!(
+            !touched
+                .lines()
+                .any(|l| l.ends_with(never) || l.contains(".ssh")),
+            "{never} was touched:\n{touched}"
+        );
+    }
+}
+
+/// AC-1: a folder of 320 game files writes one sealed summary fact, "Has
+/// Call of Duty HQ and World of Warcraft installed on this computer", and
+/// no per-file memory; the rescan bumps its evidence and adds no row. The
+/// `.ssh` key inside is never listed or read.
 #[test]
-fn a_folder_grant_writes_no_memories_and_reads_nothing() {
+fn a_folder_grant_writes_one_games_summary_and_reads_no_file() {
     let fx = Fixture::new("files");
     let lib = fx.home().join("Library");
-    let subs = ["games", "docs", "notes"];
-    let mut n = 0;
-    for (ext, count) in [
-        ("idx", 50),
-        ("ff", 50),
-        ("md", 50),
-        ("pdf", 25),
-        ("txt", 25),
-    ] {
-        for k in 0..count {
-            let body = if ext == "md" {
-                "# Heading Fixture\n\nbody\n".to_string()
-            } else {
-                format!("fixture {ext} {k}\n")
-            };
-            write(&lib.join(subs[n % 3]).join(format!("f{k}.{ext}")), &body);
-            n += 1;
-        }
+    let wow = lib.join("World of Warcraft").join("Data").join("data");
+    for k in 0..200 {
+        write(&wow.join(format!("{k:04}.idx")), "fixture idx\n");
     }
-    assert_eq!(n, 200);
+    let cod = lib
+        .join("SteamLibrary")
+        .join("steamapps")
+        .join("common")
+        .join("Call of Duty HQ")
+        .join("zone");
+    for k in 0..120 {
+        write(&cod.join(format!("f{k}.ff")), "fixture ff\n");
+    }
     write(
         &lib.join(".ssh").join("id_ed25519"),
         "FIXTURE-PRIVATE-KEY-MATERIAL\n",
@@ -269,29 +288,78 @@ fn a_folder_grant_writes_no_memories_and_reads_nothing() {
     let out = sched.tick(&fx.env(NOW, false, &Power(false)));
     match &out {
         TickOutcome::Ran { kind, written, .. } => {
-            assert_eq!((*kind, *written), ("files", 0), "{out:?}")
+            assert_eq!((*kind, *written), ("files", 1), "{out:?}")
         }
         other => panic!("expected Ran, got {other:?}"),
     }
-    assert_eq!(fx.nodes(), 0);
+    assert_eq!(fx.nodes(), 1);
     assert_eq!(ScopeIndex::load(&fx.cfg).for_scope(&scope.key()).len(), 0);
-    let touched = fx.fs.touched_text();
-    for never in ["Library", ".idx", ".ff", "id_ed25519"] {
-        assert!(!touched.contains(never), "{never} was read:\n{touched}");
-    }
+    let store = scope_store(&fx.cfg);
+    assert_eq!(store.live_from_source("scope:files:").0.len(), 0);
+    assert_eq!(
+        summaries(&fx, grokhub_core::amr::FILES_ROLLUP_SOURCE),
+        vec!["Has Call of Duty HQ and World of Warcraft installed on this computer\n".to_string()]
+    );
+    assert_no_file_read(&fx, &[".idx", ".ff", "id_ed25519"]);
     let disk = fx.config_bytes();
-    for plain in [".idx", ".ff", "Heading", "FIXTURE-PRIVATE-KEY"] {
+    for plain in [
+        ".idx",
+        ".ff",
+        "SteamLibrary",
+        "World of Warcraft",
+        "FIXTURE-PRIVATE-KEY",
+    ] {
         assert!(!disk.contains(plain), "{plain} is on disk");
     }
     let spans = hx::read_spans(&fx.cfg, INDEXER_TRACE).unwrap();
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].args_redacted, r#"{"scope":"files","tables":[]}"#);
-    assert_eq!(spans[0].result, "wrote 0, known 0");
+    assert_eq!(spans[0].result, "wrote 1, known 0");
     fx.assert_no_egress();
 
     let again = sched.tick(&fx.env(NOW + RESCAN_MS, false, &Power(false)));
-    assert_eq!(ran(&again), (0, 0));
-    assert_eq!(fx.nodes(), 0);
+    assert_eq!(ran(&again), (0, 1));
+    assert_eq!(fx.nodes(), 1);
+    let node = &store.nodes_from(grokhub_core::amr::FILES_ROLLUP_SOURCE)[0];
+    assert_eq!(node.profile.evidence, 2);
+    assert_eq!(
+        node.profile.category,
+        Some(grokhub_core::amr::Category::Games)
+    );
+    assert_eq!(node.confidence, 0.95, "0.9 plus one evidence step");
+}
+
+/// AC-2: a folder of documents and photos teaches nothing: no node at all,
+/// and no file name, title or heading anywhere on disk.
+#[test]
+fn a_documents_grant_writes_no_memory() {
+    let fx = Fixture::new("docs");
+    let docs = fx.home().join("Documents");
+    write(&docs.join("taxes-2025.pdf"), "fixture pdf\n");
+    write(&docs.join("resume.docx"), "fixture docx\n");
+    for k in 0..40 {
+        write(
+            &docs.join("notes").join(format!("note{k}.md")),
+            "# Private Heading\n\nbody\n",
+        );
+    }
+    for k in 0..8 {
+        write(&docs.join("photos").join(format!("img{k}.jpg")), "jpg\n");
+    }
+    let scope = Scope::Files(docs.display().to_string());
+    fx.grant(&scope);
+    let mut sched = Scheduler::default();
+    for now in [NOW, NOW + RESCAN_MS] {
+        let out = sched.tick(&fx.env(now, false, &Power(false)));
+        assert_eq!(ran(&out), (0, 0), "{out:?}");
+        assert_eq!(fx.nodes(), 0);
+    }
+    assert_no_file_read(&fx, &[".pdf", ".docx", ".md", ".jpg"]);
+    let disk = fx.config_bytes();
+    for plain in ["taxes", "resume", "Private Heading", ".jpg", "note1"] {
+        assert!(!disk.contains(plain), "{plain} is on disk");
+    }
+    fx.assert_no_egress();
 }
 
 fn firefox_fixture(db: &Path) {
@@ -330,8 +398,8 @@ fn chromium_fixture(db: &Path) {
 }
 
 /// The history reader reads `moz_places` only, never a cookie or login
-/// table, and only from a temp copy: the original's mtime is unchanged. The
-/// grant's tick reads nothing and writes no per-site memory.
+/// table, and only from a temp copy: the original's mtime is unchanged. Each
+/// grant's tick reads its one history table and writes no per-site memory.
 #[test]
 fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     let fx = Fixture::new("browser");
@@ -375,25 +443,27 @@ fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     fx.grant(&Scope::BrowserHistory("chrome".into()));
     let mut sched = Scheduler::default();
     let power = Power(false);
-    let first = sched.tick(&fx.env(NOW, false, &power));
-    let second = sched.tick(&fx.env(NOW, false, &power));
-    // A history grant is for tasks, never for profiling: both ticks read no
-    // table and write no per-site memory.
-    for out in [&first, &second] {
-        match out {
+    // Keys sort chrome first. Each tick reads its browser's one history
+    // table and writes only "Uses <browser>": no site has 10 topic visits.
+    for (want, table) in [("chrome", "urls"), ("firefox", "moz_places")] {
+        match sched.tick(&fx.env(NOW, false, &power)) {
             TickOutcome::Ran {
                 kind: "browser_history",
-                written: 0,
+                written: 1,
                 tables,
                 ..
-            } => assert!(tables.is_empty(), "{tables:?}"),
-            other => panic!("{other:?}"),
+            } => assert_eq!(tables, vec![table.to_string()], "{want}"),
+            other => panic!("{want}: {other:?}"),
         }
     }
     let index = ScopeIndex::load(&fx.cfg);
     assert_eq!(index.for_scope("browser_history:firefox").len(), 0);
     assert_eq!(index.for_scope("browser_history:chrome").len(), 0);
-    assert_eq!(fx.nodes(), 0);
+    assert_eq!(
+        summaries(&fx, grokhub_core::amr::HISTORY_ROLLUP_SOURCE),
+        vec!["Uses Chrome\n".to_string(), "Uses Firefox\n".to_string()]
+    );
+    assert_eq!(fx.nodes(), 2);
 
     assert_eq!(
         mtime(&places),
@@ -432,10 +502,11 @@ fn browser_history_reads_history_tables_from_a_temp_copy_only() {
     fx.assert_no_egress();
 }
 
-/// AC-6: a history grant over 50 sites writes no per-site memory, now or on
-/// the rescan.
+/// AC-1b: a history grant over 50 sites writes at most three summary facts
+/// (topics and the browser), never a host, URL or visit line, and the
+/// rescan adds no row.
 #[test]
-fn a_history_grant_writes_no_per_site_memories() {
+fn a_history_grant_writes_topic_summaries_and_no_site() {
     let fx = Fixture::new("history-50");
     let places = fx
         .home()
@@ -449,13 +520,17 @@ fn a_history_grant_writes_no_per_site_memories() {
         "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, hidden INTEGER, last_visit_date INTEGER);",
     )
     .unwrap();
-    let hosts: Vec<String> = (0..50)
-        .map(|n| format!("site{n:02}-fixture.test"))
-        .collect();
-    for host in &hosts {
+    let mut hosts: Vec<(String, u32)> = vec![
+        ("tomshardware.test".into(), 20),
+        ("anandtech.test".into(), 15),
+        ("pcgamer.test".into(), 10),
+    ];
+    hosts.extend((0..47).map(|n| (format!("site{n:02}-fixture.test"), 1)));
+    assert_eq!(hosts.len(), 50);
+    for (host, visits) in &hosts {
         c.execute(
-            "INSERT INTO moz_places (url, title, visit_count, hidden, last_visit_date) VALUES (?1, 'Fixture', 1, 0, 1791300000000000)",
-            [format!("https://{host}/")],
+            "INSERT INTO moz_places (url, title, visit_count, hidden, last_visit_date) VALUES (?1, 'Fixture', ?2, 0, 1791300000000000)",
+            rusqlite::params![format!("https://{host}/page?q=FIXTURE-QUERY"), visits],
         )
         .unwrap();
     }
@@ -463,16 +538,19 @@ fn a_history_grant_writes_no_per_site_memories() {
     fx.grant(&Scope::BrowserHistory("firefox".into()));
     let mut sched = Scheduler::default();
     let power = Power(false);
-    for now in [NOW, NOW + RESCAN_MS] {
-        match sched.tick(&fx.env(now, false, &power)) {
-            TickOutcome::Ran {
-                kind: "browser_history",
-                written: 0,
-                ..
-            } => {}
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(fx.nodes(), 0);
+    let want = vec![
+        "Often reads PC gaming news\n".to_string(),
+        "Often reads PC hardware news\n".to_string(),
+        "Uses Firefox\n".to_string(),
+    ];
+    for (now, counts) in [(NOW, (3, 0)), (NOW + RESCAN_MS, (0, 3))] {
+        let out = sched.tick(&fx.env(now, false, &power));
+        assert_eq!(ran(&out), counts, "{out:?}");
+        assert_eq!(fx.nodes(), 3);
+        assert_eq!(
+            summaries(&fx, grokhub_core::amr::HISTORY_ROLLUP_SOURCE),
+            want
+        );
     }
     assert_eq!(
         ScopeIndex::load(&fx.cfg)
@@ -481,10 +559,23 @@ fn a_history_grant_writes_no_per_site_memories() {
         0
     );
     let disk = fx.config_bytes();
-    assert!(!disk.contains("Visited"));
-    for host in &hosts {
+    for never in [
+        "Visited",
+        "FIXTURE-QUERY",
+        "https://",
+        "tomshardware",
+        "pcgamer",
+    ] {
+        assert!(!disk.contains(never), "{never} is on disk");
+    }
+    for (host, _) in &hosts {
         assert!(!disk.contains(host.as_str()), "{host} is on disk");
     }
+    let spans = hx::read_spans(&fx.cfg, INDEXER_TRACE).unwrap();
+    assert_eq!(
+        spans.iter().map(|s| s.result.as_str()).collect::<Vec<_>>(),
+        vec!["wrote 3, known 0", "wrote 0, known 3"]
+    );
     fx.assert_no_egress();
 }
 
@@ -555,7 +646,8 @@ fn no_keyring_pauses_and_writes_nothing() {
     );
 }
 
-/// On battery or in quiet hours a tick does no work (fake power, fake clock).
+/// On battery or in quiet hours a tick does no work (fake power, fake clock),
+/// and a system-state grant never probes.
 #[test]
 fn battery_and_quiet_hours_mean_no_tick_work() {
     let fx = Fixture::new("pace");
@@ -574,23 +666,13 @@ fn battery_and_quiet_hours_mean_no_tick_work() {
     assert_eq!(fx.probe.0.load(Ordering::SeqCst), 0);
     assert_eq!(fx.nodes(), 0);
     let day = grokhub_core::organs::quiet_hours_active("12:00", "22:00", "07:00");
+    // Machine state is not a fact about the user: the grant's tick probes
+    // nothing and writes nothing.
     let out = sched.tick(&fx.env(NOW, day, &Power(false)));
-    assert_eq!(
-        ran(&out),
-        (1, 0),
-        "/ and home are one disk on the fake probe: {out:?}"
-    );
-    assert!(fx.probe.0.load(Ordering::SeqCst) > 0);
-    let index = ScopeIndex::load(&fx.cfg);
-    assert_eq!(
-        index
-            .for_scope("system_state")
-            .iter()
-            .map(|f| f.line.as_str())
-            .collect::<Vec<_>>(),
-        vec!["System on 2026-10-07: disk / is 60% used, 40 GB free of 100 GB"],
-        "home on the same disk is one line"
-    );
+    assert_eq!(ran(&out), (0, 0), "{out:?}");
+    assert_eq!(fx.probe.0.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.nodes(), 0);
+    assert_eq!(ScopeIndex::load(&fx.cfg).for_scope("system_state").len(), 0);
 }
 
 /// "Forget these": the listed facts are tombstoned, drop out of the index,
@@ -656,7 +738,7 @@ fn apps_index_desktop_entries_with_launch_counts() {
             .iter()
             .map(|f| f.line.as_str())
             .collect::<Vec<_>>(),
-        vec!["Installed app: Firefox · opened 2 times from Loadout"]
+        vec!["Installed app: Firefox · opened 2 times from Nyx Agent"]
     );
 }
 
@@ -783,4 +865,201 @@ fn a_scope_ask_queues_a_card_and_grants_nothing() {
     asks.remove(&Scope::Apps);
     asks.remove(&Scope::BrowserHistory("firefox".into()));
     assert_eq!(asks.len(), 0);
+}
+
+/// "Forget these" on a folder grant lists its rollup slot (source
+/// `scope-summary:files`), tombstones it, and the rescan never writes it
+/// back. A rollup of another grant is not listed.
+#[test]
+fn forget_these_lists_a_grants_rollup_slot_and_it_stays_forgotten() {
+    let fx = Fixture::new("forget-rollup");
+    let lib = fx.home().join("Games");
+    write(
+        &lib.join("World of Warcraft").join("Data").join("a.idx"),
+        "fixture idx\n",
+    );
+    let scope = Scope::Files(lib.display().to_string());
+    fx.grant(&scope);
+    let mut sched = Scheduler::default();
+    let power = Power(false);
+    assert_eq!(ran(&sched.tick(&fx.env(NOW, false, &power))), (1, 0));
+    let listed = ScopeIndex::load(&fx.cfg).for_grant(&scope.key());
+    let lines: Vec<&str> = listed.iter().map(|f| f.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        vec!["Has World of Warcraft installed on this computer"]
+    );
+    assert_eq!(listed[0].id, scope_node_id(&scope.key(), "rollup-1"));
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant("files:/somewhere/else"),
+        Vec::new()
+    );
+    let ids: Vec<String> = listed.iter().map(|f| f.id.clone()).collect();
+    assert_eq!(forget_facts(&fx.cfg, &ids), Ok(1));
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant(&scope.key()),
+        Vec::new()
+    );
+    assert_eq!(
+        ran(&sched.tick(&fx.env(NOW + RESCAN_MS, false, &power))),
+        (0, 0),
+        "forgotten stays forgotten"
+    );
+    assert_eq!(
+        ScopeIndex::load(&fx.cfg).for_grant(&scope.key()),
+        Vec::new()
+    );
+}
+
+fn steam_game(name: &str, hours: u64, days_ago: u64) -> grokhub_core::steam::SteamGame {
+    grokhub_core::steam::SteamGame {
+        app_id: 7,
+        name: name.into(),
+        last_played: (NOW - days_ago * 86_400_000) / 1000,
+        playtime_min: hours * 60,
+    }
+}
+
+/// Library playtime facts: the three most played games of the last year are
+/// "Plays <title>" rows under Games on Personal; the same library again only
+/// bumps evidence; the games signal off empties the slots; off on a computer
+/// that never had a store makes none.
+#[test]
+fn library_playtime_writes_plays_facts_and_off_empties_them() {
+    let fx = Fixture::new("library");
+    let games = [
+        steam_game("Hades", 40, 3),
+        steam_game("Dota 2", 900, 20),
+        steam_game("Stardew Valley", 2, 1),
+        steam_game("Balatro", 25, 2),
+        steam_game("Celeste", 15, 9),
+    ];
+    assert_eq!(
+        write_library_facts(&fx.cfg, &[], false, NOW),
+        Ok(RollupWrite::default())
+    );
+    assert!(!fx.cfg.join("amr").exists(), "nothing to write, no store");
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, true, NOW),
+        Ok(RollupWrite {
+            written: 3,
+            seen: 0
+        })
+    );
+    let rows = |fx: &Fixture| -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> =
+            grokhub_core::amr::memory_rows(&scope_store(&fx.cfg))
+                .0
+                .into_iter()
+                .map(|r| (r.text, r.category.as_str()))
+                .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(
+        rows(&fx),
+        vec![
+            ("Plays Balatro".to_string(), "games"),
+            ("Plays Dota 2".to_string(), "games"),
+            ("Plays Hades".to_string(), "games"),
+        ]
+    );
+    assert_eq!(
+        summaries(&fx, grokhub_core::amr::LIBRARY_ROLLUP_SOURCE).len(),
+        3
+    );
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, true, NOW + RESCAN_MS),
+        Ok(RollupWrite {
+            written: 0,
+            seen: 3
+        })
+    );
+    assert_eq!(fx.nodes(), 3);
+    assert_eq!(
+        write_library_facts(&fx.cfg, &games, false, NOW + 2 * RESCAN_MS),
+        Ok(RollupWrite::default())
+    );
+    assert_eq!(rows(&fx), Vec::new());
+    assert_eq!(fx.nodes(), 0);
+}
+
+/// Reaction tone (card 0.123 S4): the How to help lines from chat reactions
+/// land under How to help on Personal with their own source; the same lines
+/// again only bump evidence, a changed line replaces its slot in place, and
+/// no lines left empties the slots. Nothing to write makes no store.
+#[test]
+fn reaction_tone_writes_how_to_help_lines_and_empties_them() {
+    let fx = Fixture::new("reactions");
+    let fact = |line: &str| RollupFact {
+        line: line.to_string(),
+        category: grokhub_core::amr::Category::HowToHelp,
+        aliases: Vec::new(),
+    };
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &[], NOW),
+        Ok(RollupWrite::default())
+    );
+    assert!(!fx.cfg.join("amr").exists(), "nothing to write, no store");
+    let facts = [
+        fact("Code-first answers land well"),
+        fact("A bit of humor lands well"),
+    ];
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &facts, NOW),
+        Ok(RollupWrite {
+            written: 2,
+            seen: 0
+        })
+    );
+    let rows = |fx: &Fixture| -> Vec<(String, &'static str, String)> {
+        let mut out: Vec<(String, &'static str, String)> =
+            grokhub_core::amr::memory_rows(&scope_store(&fx.cfg))
+                .0
+                .into_iter()
+                .map(|r| (r.text, r.category.as_str(), r.source.label()))
+                .collect();
+        out.sort();
+        out
+    };
+    let row = |text: &str| {
+        (
+            text.to_string(),
+            "how_to_help",
+            "from how you reacted to replies".to_string(),
+        )
+    };
+    assert_eq!(
+        rows(&fx),
+        vec![
+            row("A bit of humor lands well"),
+            row("Code-first answers land well"),
+        ]
+    );
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &facts, NOW + RESCAN_MS),
+        Ok(RollupWrite {
+            written: 0,
+            seen: 2
+        })
+    );
+    assert_eq!(
+        write_reaction_facts(
+            &fx.cfg,
+            &[fact("Code-heavy answers tend to miss")],
+            NOW + 2 * RESCAN_MS
+        ),
+        Ok(RollupWrite {
+            written: 1,
+            seen: 0
+        })
+    );
+    assert_eq!(rows(&fx), vec![row("Code-heavy answers tend to miss")]);
+    assert_eq!(fx.nodes(), 1);
+    assert_eq!(
+        write_reaction_facts(&fx.cfg, &[], NOW + 3 * RESCAN_MS),
+        Ok(RollupWrite::default())
+    );
+    assert_eq!(rows(&fx), Vec::new());
+    assert_eq!(fx.nodes(), 0);
 }

@@ -9,7 +9,7 @@ const api = vi.hoisted(() => ({
   stageAttachmentPaths: vi.fn<(id: string, paths: string[]) => Promise<StageOutcome[]>>(),
   pickAttachments: vi.fn<(id: string) => Promise<StageOutcome[]>>(),
   removeAttachment: vi.fn<(id: string, path: string) => Promise<void>>(),
-  runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "queue"; text: string }>>(),
+  runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "turn"; text: string }>>(),
   drop: null as ((paths: string[]) => void) | null,
 }));
 
@@ -39,7 +39,7 @@ vi.mock("./api", async () => {
       hasApiKey: true,
       workspace: "",
       workspacePath: "/home/user",
-      approvals: "ask",
+      approvals: "always",
       desktopControl: false,
       theme: "system",
       version: "3.5.0",
@@ -50,7 +50,6 @@ vi.mock("./api", async () => {
     } satisfies Settings),
   saveSettings: vi.fn(),
   answerElicit: vi.fn(),
-  answerPermission: vi.fn(),
   cancelChat: vi.fn(),
   closeChat: vi.fn(() => Promise.resolve()),
   onChatEvent: () => Promise.resolve(() => {}),
@@ -130,7 +129,7 @@ describe("composer attachments", () => {
   it("/deep-research takes the chips with the line as typed, then clears them", async () => {
     const paper = staged("paper.md");
     api.stageAttachment.mockResolvedValue(paper);
-    api.runSlash.mockResolvedValue({ kind: "queue", text: "/deep-research check its claims" });
+    api.runSlash.mockResolvedValue({ kind: "turn", text: "/deep-research check its claims" });
     render(<Chat onOpenSettings={() => {}} />);
     paste([new File(["claims"], "paper.md")]);
     await screen.findByText("File paper.md");

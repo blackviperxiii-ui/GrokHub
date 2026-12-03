@@ -227,7 +227,7 @@ fn a_connector_send_runs_with_no_card_and_waits_on_the_hold() {
 
 #[test]
 fn a_send_the_rail_cant_hold_is_refused_not_asked() {
-    const WHY: &str = "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
+    const WHY: &str = "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool";
     let send = serde_json::json!({"label": "Send", "role": "button", "window": "Mail"});
     assert_eq!(
         refused(&decide(Step::Desk {
@@ -329,13 +329,13 @@ fn a_secret_that_could_leave_is_refused() {
     );
     assert_eq!(
         refused(&shell("echo 'u:new' | chpasswd")),
-        "credentials rail: Loadout never sets or types this computer's account passwords"
+        "credentials rail: Nyx Agent never sets or types this computer's account passwords"
     );
     assert_eq!(
         refused(&decide(Step::Repair {
             command: "echo hunter22 | sudo -S apt-get -f install",
         })),
-        "credentials rail: Loadout never sets or types this computer's account passwords"
+        "credentials rail: Nyx Agent never sets or types this computer's account passwords"
     );
     assert_eq!(
         refused(&decide(Step::Tool {
@@ -563,4 +563,21 @@ fn a_pay_click_keystroke_or_command_is_refused_not_asked() {
         })),
         format!("money rail: {WHY}")
     );
+}
+
+#[test]
+fn gh_api_rails_catch_header_value_shift_case_inline_force_and_admin_equals() {
+    for cmd in [
+        "gh api -H Accept:application/json -X DELETE /repos/o/r",
+        "gh api -X DELETE /Repos/O/R",
+        "gh api -X PATCH /repos/o/r/Protection -f enforce_admins=false",
+        "gh api -X PATCH /repos/o/r/git/refs/heads/dev -Fforce=true",
+        "gh pr merge 12 --squash --admin=true",
+    ] {
+        let hit = check(HardClass::Ship, Subject::Shell { command: cmd });
+        assert!(
+            matches!(hit, Some(Err(_))),
+            "expected rail block for: {cmd}, got {hit:?}"
+        );
+    }
 }

@@ -1,4 +1,4 @@
-//! Which games Loadout can read, and through which door.
+//! Which games Nyx Agent can read, and through which door.
 //!
 //! Every integration is read-only and goes through something the game's
 //! maker built for it: a file the game itself writes, a local API the maker
@@ -6,8 +6,8 @@
 //! system loads. None reads game memory, injects, hooks, attaches to the
 //! process or sends the game input.
 //!
-//! A game with kernel-level anti-cheat gets no addon or mod from Loadout,
-//! only files it writes and its maker's local API, so nothing Loadout adds
+//! A game with kernel-level anti-cheat gets no addon or mod from Nyx Agent,
+//! only files it writes and its maker's local API, so nothing Nyx Agent adds
 //! runs alongside that anti-cheat. The table's own test holds every entry
 //! to that.
 
@@ -29,8 +29,8 @@ pub enum Channel {
     GameFile(&'static str),
     /// A local, read-only API the game's maker documents.
     OfficialLocalApi(&'static str),
-    /// Loadout's own addon or mod, loaded by the game's official addon or
-    /// mod system, which only writes a file Loadout reads.
+    /// Nyx Agent's own addon or mod, loaded by the game's official addon or
+    /// mod system, which only writes a file Nyx Agent reads.
     OfficialAddon(&'static str),
     /// The game maker's own read-only web API, with a key the user makes.
     /// Nothing runs on the user's computer beside the game.
@@ -52,7 +52,7 @@ impl Channel {
     }
 }
 
-/// Whether Loadout reads a game today.
+/// Whether Nyx Agent reads a game today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Built,
@@ -70,20 +70,20 @@ pub struct Integration {
 }
 
 impl Integration {
-    /// Kernel anti-cheat games take no addon or mod from Loadout.
+    /// Kernel anti-cheat games take no addon or mod from Nyx Agent.
     pub fn follows_the_rules(&self) -> bool {
         !self.channels.is_empty()
             && !(matches!(self.protection, Protection::Kernel(_))
                 && self.channels.iter().any(|c| c.is_addon()))
     }
 
-    /// One line for Settings: how Loadout reads it.
+    /// One line for Settings: how Nyx Agent reads it.
     pub fn how(&self) -> String {
         let ways: Vec<&str> = self.channels.iter().map(|c| c.describe()).collect();
         let mut line = ways.join("; ");
         match self.protection {
             Protection::Kernel(ac) => {
-                line.push_str(&format!(". Has {ac}, so Loadout adds nothing to the game"))
+                line.push_str(&format!(". Has {ac}, so Nyx Agent adds nothing to the game"))
             }
             Protection::UserMode(ac) => line.push_str(&format!(". Read-only alongside {ac}")),
             Protection::None => {}
@@ -104,7 +104,7 @@ pub const ALL: &[Integration] = &[
         protection: Protection::UserMode("Warden"),
         channels: &[
             Channel::OfficialAddon(
-                "Loadout's WoW addon saves your characters, gold, item level and boss kills through Blizzard's addon API",
+                "Nyx Agent's WoW addon saves your characters, gold, item level and boss kills through Blizzard's addon API",
             ),
             Channel::GameFile("WoW's own combat log after /combatlog"),
             Channel::OfficialWebApi(
@@ -159,7 +159,7 @@ pub const ALL: &[Integration] = &[
         steam_app_id: Some(306130),
         protection: Protection::None,
         channels: &[Channel::OfficialAddon(
-            "a Loadout addon through ZeniMax's Lua addon API and saved variables, installed only when you click",
+            "a Nyx Agent addon through ZeniMax's Lua addon API and saved variables, installed only when you click",
         )],
         status: Status::Built,
     },
@@ -169,7 +169,7 @@ pub const ALL: &[Integration] = &[
         steam_app_id: Some(427520),
         protection: Protection::None,
         channels: &[Channel::OfficialAddon(
-            "a Loadout mod through Factorio's mod API that writes a summary to script-output, installed only when you click",
+            "a Nyx Agent mod through Factorio's mod API that writes a summary to script-output, installed only when you click",
         )],
         status: Status::Built,
     },
@@ -300,13 +300,13 @@ mod tests {
         }
         assert_eq!(
             by_id("league").unwrap().how(),
-            "Riot's Live Client Data API on this computer. Has Riot Vanguard, so Loadout adds nothing to the game"
+            "Riot's Live Client Data API on this computer. Has Riot Vanguard, so Nyx Agent adds nothing to the game"
         );
         assert_eq!(by_id("poe2").unwrap().steam_app_id, Some(2694490));
         assert_eq!(by_id("dota2").unwrap().steam_app_id, Some(570));
         let d2 = by_id("destiny2").unwrap();
         assert!(d2.follows_the_rules());
-        assert!(d2.how().contains("so Loadout adds nothing to the game"));
+        assert!(d2.how().contains("so Nyx Agent adds nothing to the game"));
         assert_eq!(by_id("osrs").unwrap().steam_app_id, Some(1343370));
         let gw2 = by_id("gw2").unwrap();
         assert!(!gw2.channels[0].is_addon());

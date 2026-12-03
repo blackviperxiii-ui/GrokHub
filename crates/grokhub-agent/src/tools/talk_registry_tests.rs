@@ -27,7 +27,7 @@ impl Drop for LazyOn {
 
 fn gate(readonly: bool) -> Gate {
     Gate {
-        mode: PermMode::Ask,
+        mode: PermMode::Auto,
         readonly_session: readonly,
         attended: true,
         desktop: false,

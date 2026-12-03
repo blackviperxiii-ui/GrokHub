@@ -202,6 +202,9 @@ pub struct TurnView<'a> {
     pub background: bool,
     /// Local hour, 0-23; `None` reads it from the chat's clock.
     pub hour: Option<u8>,
+    /// The earlier ask a go-on line ("keep going", "you stopped again keep
+    /// going") carries on, when this turn is one.
+    pub carried: Option<&'a str>,
 }
 
 /// "Talk like a pirate", "be more like Gandalf": the user picked a style
@@ -220,36 +223,75 @@ fn asks_for_a_style(text: &str) -> bool {
     .any(|w| low.contains(w))
 }
 
+/// Most open to-do rows a resume note lists.
+const RESUME_ROWS: usize = 8;
+/// Most characters of the earlier ask a resume note repeats.
+const RESUME_ASK_CHARS: usize = 400;
+
+/// The line that ends a resume note.
+pub const RESUME_LINE: &str =
+    "Resume the goal above. Do not restart discovery or re-read files you already read.";
+
+/// A go-on turn's note: the earlier ask, the chat's open to-do rows, and the
+/// order to pick the work back up.
+fn resume_note(conversation_id: &str, ask: &str) -> String {
+    let ask: String = ask.trim().chars().take(RESUME_ASK_CHARS).collect();
+    let mut lines = vec![format!("Goal so far: {ask}")];
+    let open: Vec<String> = crate::session_tools::todos_for(conversation_id)
+        .into_iter()
+        .filter(|row| matches!(row.status.as_str(), "pending" | "in_progress"))
+        .take(RESUME_ROWS)
+        .map(|row| format!("- {}", row.content.trim()))
+        .collect();
+    if !open.is_empty() {
+        lines.push("Open to-dos:".to_string());
+        lines.extend(open);
+    }
+    lines.push(RESUME_LINE.to_string());
+    lines.join("\n")
+}
+
 /// Steps the chat's voice for one user turn and stores the turn's note for
 /// [`turn_block`]. Returns the note (empty for a background run). Every
 /// foreground chat gets the conversation core's cue, registered or not, so
 /// the core holds in both shells; a registered chat's voice lines come first.
+/// A Code tab chat keeps its work voice when the person is frustrated or
+/// urgent: no steady cue, no hand-off to another voice. A go-on turn also
+/// carries the earlier ask and the open to-do rows.
 pub fn step(conversation_id: &str, view: TurnView) -> String {
     let block = if view.background || conversation_id.is_empty() {
         String::new()
     } else {
+        let code = crate::code_guard::is_set(conversation_id);
         let talk = conversation::Turn {
             text: view.text,
             intent: view.intent,
             care: view.care,
             mood: view.mood,
+            code,
         };
         let (last, after_empty) = take_tells(conversation_id, talk.casual());
-        let mut cue = conversation::cue(&talk, &last);
+        let mut cue = conversation::cue(&talk, &last).unwrap_or_default();
         if after_empty {
-            cue.push(' ');
+            if !cue.is_empty() {
+                cue.push(' ');
+            }
             cue.push_str(conversation::CAME_UP_EMPTY);
         }
         let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         let voice = match all.iter_mut().find(|(id, _)| id == conversation_id) {
-            Some((_, s)) => s.step(view),
+            Some((_, s)) => s.step(view, code),
             None => String::new(),
         };
-        if voice.is_empty() {
-            cue
-        } else {
-            format!("{voice}\n{cue}")
-        }
+        let resume = view
+            .carried
+            .map(|ask| resume_note(conversation_id, ask))
+            .unwrap_or_default();
+        [voice, resume, cue]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let m = turn.get_or_insert_with(HashMap::new);
@@ -273,7 +315,7 @@ pub fn turn_block(conversation_id: &str) -> Option<String> {
 }
 
 impl Session {
-    fn step(&mut self, view: TurnView) -> String {
+    fn step(&mut self, view: TurnView, code: bool) -> String {
         let hour = view
             .hour
             .unwrap_or_else(|| self.cfg.local_hour(grokhub_core::now_ms()));
@@ -304,7 +346,8 @@ impl Session {
             question: view.intent == "question",
             creative: view.intent == "creative",
             low_mood,
-            frustrated,
+            // A Code tab chat never hands its work to another voice over a mood.
+            frustrated: frustrated && !code,
             adult: self.heat.is_some()
                 && grokhub_core::adult_guard::check(view.text)
                     == grokhub_core::adult_guard::Risk::Explicit,
@@ -338,6 +381,9 @@ impl Session {
         if moved.switched {
             lines.push(voice_flow::handoff_line(voice.name.trim()));
         }
+        if low_mood {
+            lines.push(voice_flow::LOW_MOOD_TONE.to_string());
+        }
         lines.push(voice_flow::depth_note(&voice));
         let serious = view.intent == "repair"
             || view.care == "critical"
@@ -363,6 +409,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_guard;
     use grokhub_core::personality::{builtin, builtins};
 
     fn cfg(home: &str, adult: Option<Heat>) -> VoiceConfig {
@@ -384,6 +431,7 @@ mod tests {
             mood,
             background: false,
             hour: Some(20),
+            carried: None,
         }
     }
 
@@ -425,6 +473,25 @@ mod tests {
         assert!(!fix.contains("Quip slot"), "no jokes while fixing: {fix}");
         forget(id);
         assert_eq!(active_voice(id), None);
+    }
+
+    #[test]
+    fn a_low_mood_stays_sarcastic_sidekick() {
+        let id = "vs-low-sidekick";
+        register(id, cfg("sarcastic-sidekick", None));
+        let home = step(id, view("hey, what's up", "chat", "calm"));
+        assert!(home.contains("Stay in voice: Sarcastic Sidekick"), "{home}");
+        assert!(!home.contains("speak as Gentle Listener"), "{home}");
+        let note = step(id, view("been sick since friday", "chat", "low"));
+        assert_eq!(active_voice(id).as_deref(), Some("sarcastic-sidekick"));
+        assert!(note.contains("Stay in voice: Sarcastic Sidekick"), "{note}");
+        assert!(
+            note.contains("They sound low or unwell: be gentler inside your own voice; no jokes at their expense; keep your usual style."),
+            "{note}"
+        );
+        assert!(!note.contains("speak as Gentle Listener"), "{note}");
+        assert!(!note.contains("Follow only these"), "{note}");
+        forget(id);
     }
 
     #[test]
@@ -619,5 +686,91 @@ mod tests {
         assert_eq!(pending_tells(id), Vec::<Tell>::new());
         forget(id);
         assert!(!after_empty(id));
+    }
+
+    fn code_chat(id: &str) {
+        code_guard::set(
+            id,
+            Some(std::sync::Arc::new(
+                |_: &str, _: &str, _: &std::path::Path| None,
+            )),
+        );
+    }
+
+    #[test]
+    fn a_frustrated_code_turn_keeps_the_work_voice() {
+        let steady = grokhub_core::conversation::STEADY;
+        let mut frustrated = view("you stopped again keep going", "task", "frustrated");
+        frustrated.care = "careful";
+        register("vs-code-frustrated", cfg("nyx", None));
+        code_chat("vs-code-frustrated");
+        let work = step("vs-code-frustrated", frustrated);
+        assert_eq!(
+            work,
+            "Stay in voice: Nyx. Be a nerdy, techie gamer friend: warm, fun and genuinely helpful."
+        );
+        assert!(
+            !work.contains(steady) && !work.contains("stressed"),
+            "{work}"
+        );
+        assert_eq!(
+            turn_block("vs-code-frustrated").as_deref(),
+            Some(work.as_str())
+        );
+        // The same turn in a chat tab keeps the steady cue.
+        register("vs-chat-frustrated", cfg("nyx", None));
+        let chat = step("vs-chat-frustrated", frustrated);
+        assert!(chat.ends_with(steady), "{chat}");
+        assert!(chat.contains("stressed"), "{chat}");
+        code_guard::set("vs-code-frustrated", None);
+        forget("vs-code-frustrated");
+        forget("vs-chat-frustrated");
+    }
+
+    #[test]
+    fn a_go_on_turn_resumes_the_earlier_ask_and_names_the_open_todos() {
+        let id = "vs-resume-note";
+        crate::session_tools::invalidate_todos(id);
+        let mut go_on = view("you stopped again keep going", "task", "calm");
+        go_on.care = "careful";
+        go_on.carried = Some("rename the photos in my Downloads folder by date");
+        let block = step(id, go_on);
+        assert_eq!(
+            block,
+            format!(
+                "Goal so far: rename the photos in my Downloads folder by date\n{RESUME_LINE}\n{}",
+                grokhub_core::conversation::WORK
+            )
+        );
+        assert_eq!(turn_block(id).as_deref(), Some(block.as_str()));
+        forget(id);
+
+        let row = |id: &str, content: &str, status: &str| crate::session_tools::TodoItem {
+            id: id.to_string(),
+            content: content.to_string(),
+            status: status.to_string(),
+            ..Default::default()
+        };
+        crate::session_tools::set_todos_in_cache(
+            id,
+            vec![
+                row("1", "scan Downloads", "completed"),
+                row("2", "read the EXIF dates", "in_progress"),
+                row("3", "rename the files", "pending"),
+            ],
+        );
+        let block = step(id, go_on);
+        assert_eq!(
+            block,
+            format!(
+                "Goal so far: rename the photos in my Downloads folder by date\nOpen to-dos:\n- read the EXIF dates\n- rename the files\n{RESUME_LINE}\n{}",
+                grokhub_core::conversation::WORK
+            )
+        );
+        // A turn that carries nothing gets no resume note.
+        let plain = step(id, view("rename my photos", "task", "calm"));
+        assert!(!plain.contains("Goal so far"), "{plain}");
+        crate::session_tools::invalidate_todos(id);
+        forget(id);
     }
 }

@@ -93,8 +93,12 @@ impl HybridEstimate {
     pub fn beats_single_online(&self) -> bool {
         if self.planned_steps < HYBRID_MIN_STEPS
             || self.single_online_ms == 0
+            || !self.single_online_cost_usd.is_finite()
             || self.single_online_cost_usd <= 0.0
-            || self.local_tok_s.is_some_and(|tps| tps <= 0.0)
+            || !self.hybrid_total_cost_usd.is_finite()
+            || self
+                .local_tok_s
+                .is_some_and(|tps| !tps.is_finite() || tps <= 0.0)
         {
             return false;
         }
@@ -141,21 +145,47 @@ pub struct AutoCtx<'a> {
     pub default_effort: Option<&'a str>,
 }
 
-fn pick_best_online(candidates: &[OnlineCandidate]) -> Option<&OnlineCandidate> {
+fn finite_score(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+fn pick_best_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&OnlineCandidate> {
     candidates.iter().max_by(|a, b| {
-        a.quality_score
-            .total_cmp(&b.quality_score)
+        let tools_a = !is_code || a.supports_tools;
+        let tools_b = !is_code || b.supports_tools;
+        tools_a
+            .cmp(&tools_b)
+            .then_with(|| {
+                finite_score(a.quality_score, f64::NEG_INFINITY)
+                    .total_cmp(&finite_score(b.quality_score, f64::NEG_INFINITY))
+            })
             .then_with(|| a.is_prepaid_or_plan.cmp(&b.is_prepaid_or_plan))
-            .then_with(|| b.estimated_cost_usd.total_cmp(&a.estimated_cost_usd))
+            .then_with(|| {
+                finite_score(b.estimated_cost_usd, f64::INFINITY)
+                    .total_cmp(&finite_score(a.estimated_cost_usd, f64::INFINITY))
+            })
     })
 }
 
-fn pick_small_online(candidates: &[OnlineCandidate]) -> Option<&OnlineCandidate> {
+fn pick_small_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&OnlineCandidate> {
     candidates.iter().min_by(|a, b| {
-        b.is_prepaid_or_plan
-            .cmp(&a.is_prepaid_or_plan)
-            .then_with(|| a.estimated_cost_usd.total_cmp(&b.estimated_cost_usd))
-            .then_with(|| b.quality_score.total_cmp(&a.quality_score))
+        let tools_a = !is_code || a.supports_tools;
+        let tools_b = !is_code || b.supports_tools;
+        tools_b
+            .cmp(&tools_a)
+            .then_with(|| b.is_prepaid_or_plan.cmp(&a.is_prepaid_or_plan))
+            .then_with(|| {
+                finite_score(a.estimated_cost_usd, f64::INFINITY)
+                    .total_cmp(&finite_score(b.estimated_cost_usd, f64::INFINITY))
+            })
+            .then_with(|| {
+                finite_score(b.quality_score, f64::NEG_INFINITY)
+                    .total_cmp(&finite_score(a.quality_score, f64::NEG_INFINITY))
+            })
     })
 }
 
@@ -206,9 +236,9 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     let usage = ctx.usage.clone();
 
     // Local first toggle (while retained for Slice 1..3) wins when a local
-    // model exists and gaming isn't forcing a GPU hold.
-    if ctx.local_first && !ctx.gaming {
-        if let Some(loc) = ctx.local.as_ref() {
+    // model exists, fits VRAM, and neither gaming nor a held sidecar blocks it.
+    if ctx.local_first && !ctx.gaming && (ctx.is_code || !ctx.code_holds_sidecar) {
+        if let Some(loc) = ctx.local.as_ref().filter(|l| l.fits_vram) {
             return AutoDecision {
                 target: AutoTarget::Local {
                     model: loc.model.clone(),
@@ -299,7 +329,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
 
     // 2. Gaming (online): never load or warm local GPU; cancel prewarm.
     if ctx.gaming {
-        let best = pick_best_online(&ctx.online_candidates).expect("non-empty online");
+        let best = pick_best_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
         return AutoDecision {
             target: AutoTarget::Online {
                 provider: best.provider.clone(),
@@ -320,7 +350,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     // else Big online.
     let big = ctx.big_or_multi_step || ctx.planned_steps >= HYBRID_MIN_STEPS;
     if big {
-        let best = pick_best_online(&ctx.online_candidates).expect("non-empty online");
+        let best = pick_best_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
         let local_exec_ok = ctx
             .local
             .as_ref()
@@ -357,7 +387,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
             mode: AutoMode::Single,
             rule: "auto:big_online",
             cancel_prewarm: false,
-            gpu_load_allowed: true,
+            gpu_load_allowed: ctx.is_code || !ctx.code_holds_sidecar,
             planner_model: None,
             executor_model: None,
             usage,
@@ -389,7 +419,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
         }
     }
 
-    let small = pick_small_online(&ctx.online_candidates).expect("non-empty online");
+    let small = pick_small_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
     AutoDecision {
         target: AutoTarget::Online {
             provider: small.provider.clone(),
@@ -399,7 +429,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
         mode: AutoMode::Single,
         rule: "auto:small_fit",
         cancel_prewarm: false,
-        gpu_load_allowed: !ctx.is_code && !ctx.code_holds_sidecar,
+        gpu_load_allowed: ctx.is_code || !ctx.code_holds_sidecar,
         planner_model: None,
         executor_model: None,
         usage,
@@ -618,5 +648,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn non_finite_candidates_and_toolless_code_routes_are_rejected() {
+        let h = HybridEstimate {
+            planned_steps: 5,
+            single_online_ms: 1_000,
+            single_online_cost_usd: f64::INFINITY,
+            hybrid_total_ms: 500,
+            hybrid_total_cost_usd: 0.01,
+            local_tok_s: Some(f64::NAN),
+        };
+        assert!(!h.beats_single_online());
+
+        let mut ctx = base_ctx();
+        ctx.is_code = true;
+        ctx.big_or_multi_step = true;
+        ctx.code_holds_sidecar = true;
+        ctx.online_candidates = vec![
+            OnlineCandidate {
+                provider: "or".into(),
+                model: "bad-nan".into(),
+                is_prepaid_or_plan: true,
+                supports_tools: false,
+                estimated_cost_usd: 0.0,
+                quality_score: f64::NAN,
+                effort: None,
+            },
+            online("xai", "grok-4.7", true, 0.0, 0.9),
+        ];
+        let d = auto_route("refactor workspace", &ctx);
+        assert!(
+            matches!(&d.target, AutoTarget::Online { model, .. } if model == "grok-4.7"),
+            "{d:?}"
+        );
+        assert!(d.gpu_load_allowed);
     }
 }

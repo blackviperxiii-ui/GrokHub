@@ -22,7 +22,8 @@ pub struct ArmMetrics {
     pub schema_bytes: u64,
     /// Bytes of every request after the first in its task.
     pub followup_bytes: u64,
-    /// Of [`Self::followup_bytes`], bytes shared with the previous request's start.
+    /// Of [`Self::followup_bytes`], bytes shared with the start of the earlier
+    /// request in the task that shares the most.
     pub prefix_stable_bytes: u64,
 }
 
@@ -66,7 +67,7 @@ impl ArmMetrics {
         }
     }
 
-    /// Share of follow-up request bytes that repeat the previous request's start.
+    /// Share of follow-up request bytes that repeat an earlier request's start.
     pub fn prefix_stable_ratio(&self) -> f64 {
         ratio(self.prefix_stable_bytes, self.followup_bytes)
     }
@@ -184,31 +185,35 @@ pub struct CapturedRequest {
 pub struct RequestTotals {
     pub model_calls: u64,
     pub input_tokens: u64,
-    /// Tokens inside the prefix shared with the previous request (rounded down).
+    /// Tokens inside the prefix shared with an earlier request (rounded down).
     pub cached_tokens: u64,
     pub schema_bytes: u64,
     pub followup_bytes: u64,
     pub prefix_stable_bytes: u64,
 }
 
-/// Each request bills its bytes; the prefix it shares with the previous request in
-/// the same task counts as cached (a provider prefix cache would hit there).
+/// Each request bills its bytes; the longest prefix it shares with an earlier
+/// request in the same task counts as cached (a provider prefix cache keeps
+/// each prefix it saw, so a side call such as the Auto judge's, with its own
+/// prompt, does not push the chat's prefix out).
 pub fn derive_usage(requests: &[CapturedRequest]) -> RequestTotals {
     let mut out = RequestTotals::default();
-    let mut prev: Option<&[u8]> = None;
-    for req in requests {
+    for (at, req) in requests.iter().enumerate() {
         let body = req.body.as_bytes();
         let len = body.len() as u64;
         out.model_calls += 1;
         out.input_tokens += estimate_tokens(len);
         out.schema_bytes += req.schema_bytes;
-        if let Some(prev) = prev {
-            let shared = common_prefix_len(prev, body) as u64;
+        if at > 0 {
+            let shared = requests[..at]
+                .iter()
+                .map(|earlier| common_prefix_len(earlier.body.as_bytes(), body))
+                .max()
+                .unwrap_or(0) as u64;
             out.followup_bytes += len;
             out.prefix_stable_bytes += shared;
             out.cached_tokens += shared / BYTES_PER_TOKEN;
         }
-        prev = Some(body);
     }
     out
 }

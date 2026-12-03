@@ -98,6 +98,18 @@ register_slash! {
 }
 
 register_slash! {
+    /// `/reflect` (shorthand for `/learn reflect`): reflect this chat into memory.
+    REFLECT {
+        names: ["/reflect"],
+        effect: Local,
+        sample: "/reflect",
+        parse: |rest| {
+            (rest.is_empty() || rest.eq_ignore_ascii_case("now")).then_some(Slash::LearnReflect)
+        },
+    }
+}
+
+register_slash! {
     LEARNED {
         names: ["/learned"],
         effect: Local,

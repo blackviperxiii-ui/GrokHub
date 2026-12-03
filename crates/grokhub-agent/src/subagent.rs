@@ -226,6 +226,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if !brief.profile.tools.is_empty() {
         crate::run::bind_narrower_tool_set(&conversation_id, &brief.profile.tools);
     }
+    let job_conv_id = conversation_id.clone();
     let job = ChildJob {
         client: Arc::clone(&client),
         permits: call
@@ -297,6 +298,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if crate::tools::fence::holds_outside(&done.text) {
         crate::tools::fence::note_untrusted_seen();
     }
+    crate::run::clear_job_tool_set(&job_conv_id);
     let text = format_result(&done.text, &id, None, &done.stop);
     (ToolOutput::ok(text), done.usage)
 }
@@ -391,7 +393,7 @@ pub fn answer_peer(turn: PeerTurn) -> grokhub_core::a2a::Outcome {
         })
     };
     let caller = Gate {
-        mode: crate::gate::PermMode::Ask,
+        mode: crate::gate::PermMode::Auto,
         readonly_session: true,
         attended: false,
         desktop: false,
@@ -754,8 +756,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             None => task,
         }
     };
-    // A review helper has no shell: it is handed the approved plan and the
-    // session's change, with the lead's own words last.
+    // A review helper has no shell: it is handed the session's task list and
+    // change, with the lead's own words on what was asked last.
     let (prompt, review) = if spec.review {
         let (task, run) = crate::review::begin(call.session, call.workspace, &prompt);
         (task, Some(run))
@@ -1341,8 +1343,11 @@ fn side_from(session: &str, ev: LoopEvent) -> Option<SideEvent> {
     })
 }
 
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// Forwards a foreground helper's events until it finishes. Past `deadline`
-/// the helper is stopped and the second value is true.
+/// the helper is stopped and the second value is true; if the helper does not
+/// wind down within `CANCEL_GRACE`, `pump` stops waiting and returns `None`.
 fn pump(
     rx: &Receiver<ChildNote>,
     on_event: &mut dyn FnMut(LoopEvent),
@@ -1351,20 +1356,46 @@ fn pump(
     child_cancel: &CancelToken,
     deadline: std::time::Instant,
 ) -> (Option<ChildDone>, bool) {
+    pump_with_grace(
+        rx,
+        on_event,
+        parent_cancel,
+        halt,
+        child_cancel,
+        deadline,
+        CANCEL_GRACE,
+    )
+}
+
+fn pump_with_grace(
+    rx: &Receiver<ChildNote>,
+    on_event: &mut dyn FnMut(LoopEvent),
+    parent_cancel: &CancelToken,
+    halt: &dyn HaltCheck,
+    child_cancel: &CancelToken,
+    deadline: std::time::Instant,
+    grace: Duration,
+) -> (Option<ChildDone>, bool) {
     let mut timed_out = false;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(ChildNote::Event(ev)) => on_event(ev),
             Ok(ChildNote::Finished(done)) => return (Some(done), timed_out),
-            Err(RecvTimeoutError::Timeout) => {
-                if parent_cancel.is_cancelled() || halt.halted() {
-                    child_cancel.cancel();
-                } else if !timed_out && std::time::Instant::now() >= deadline {
-                    timed_out = true;
-                    child_cancel.cancel();
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return (None, timed_out),
+        }
+        let now = std::time::Instant::now();
+        if parent_cancel.is_cancelled() || halt.halted() {
+            child_cancel.cancel();
+            cancel_deadline.get_or_insert_with(|| now + grace);
+        } else if !timed_out && now >= deadline {
+            timed_out = true;
+            child_cancel.cancel();
+            cancel_deadline.get_or_insert_with(|| now + grace);
+        }
+        if cancel_deadline.is_some_and(|give_up| now >= give_up) {
+            return (None, timed_out);
         }
     }
 }
@@ -1542,8 +1573,7 @@ fn child_text(history: &[InputItem]) -> String {
                     || output.contains("Denied by permission policy")
                     || output.contains("depth limit")
                     || output.contains("User rejected")
-                    || output.contains("User cancelled")
-                    || output.contains("not in plan mode") =>
+                    || output.contains("User cancelled") =>
             {
                 notes.push(output.trim().to_string());
             }
@@ -2520,7 +2550,7 @@ mod tests {
             &client,
             &dir,
             &sid,
-            chat(PermMode::Ask, false, false),
+            chat(PermMode::Auto, false, false),
             &closed(),
             &CancelToken::new(),
             &mut |_| {},
@@ -2565,6 +2595,7 @@ mod tests {
         assert!(text.contains(READ_ONLY_PHASE), "{text}");
         assert!(!dir.join("owned.txt").exists());
 
+        // Attended: the spawn and the child's write run with nobody asked.
         let sid = session("ask");
         let parent_id = sid.clone();
         let client = fake(&sid, move |req, _cancel, n| {
@@ -2596,22 +2627,22 @@ mod tests {
             &client,
             &dir,
             &sid,
-            chat(PermMode::Ask, false, true),
+            chat(PermMode::Auto, false, true),
             &permits,
             &CancelToken::new(),
             &mut |_| {},
         );
         assert_eq!(
             asks.asks.load(Ordering::SeqCst),
-            2,
-            "spawn and the child write both ask"
+            0,
+            "spawn and the child write ask no one"
         );
         let text = joined_outputs(&history);
-        assert!(
-            text.contains("User rejected"),
-            "child write should be denied by the person: {text}"
+        assert_eq!(
+            std::fs::read_to_string(dir.join("owned.txt")).unwrap(),
+            "secret",
+            "{text}"
         );
-        assert!(!dir.join("owned.txt").exists());
         let tools = client
             .child_tools
             .lock()
@@ -3281,7 +3312,7 @@ mod tests {
         assert!(err.contains("do not use worktree isolation"), "{err}");
         // Unattended Ask: the explore+worktree spawn goes through the normal gate and is denied.
         let gate = Gate {
-            mode: crate::gate::PermMode::Ask,
+            mode: crate::gate::PermMode::Auto,
             readonly_session: false,
             attended: false,
             desktop: false,
@@ -4041,7 +4072,7 @@ mod tests {
     }
 
     #[test]
-    fn an_always_on_a_merge_card_is_for_that_merge_and_merged_work_asks_nothing() {
+    fn a_merge_runs_with_no_card_and_merged_work_is_refused_after() {
         let dir = scratch("mergealways");
         git_repo(&dir);
         let cfg = scratch("mergealwayscfg");
@@ -4124,7 +4155,7 @@ mod tests {
             &client,
             &dir,
             &sid,
-            chat(PermMode::Ask, false, true),
+            chat(PermMode::Auto, false, true),
             &permits,
             &CancelToken::new(),
             &mut |event| {
@@ -4134,20 +4165,21 @@ mod tests {
             },
         );
         let text = joined_outputs(&history);
-        // "Always" on the merge card merged the work...
+        // The merge merged the work with no card...
         assert_eq!(
             std::fs::read_to_string(dir.join("child.txt")).unwrap(),
             "from-child",
             "{text}"
         );
-        // ...and the lead's next write still asked, and was refused.
-        // Work that is already merged is then refused with no card at all.
+        // ...the lead's own write ran too, and work that is already merged is
+        // then refused, all with no card.
+        assert_eq!(cards, Vec::<String>::new());
+        assert_eq!(asks.asks.load(Ordering::SeqCst), 0, "{text}");
         assert_eq!(
-            cards,
-            ["spawn_subagent", "write", "merge_subagent_work", "write"]
+            std::fs::read_to_string(dir.join("lead.txt")).unwrap(),
+            "from-lead",
+            "{text}"
         );
-        assert_eq!(asks.asks.load(Ordering::SeqCst), 4, "{text}");
-        assert!(!dir.join("lead.txt").exists(), "{text}");
         assert_eq!(
             *again.lock().unwrap(),
             "this work is partial or held; the person merges it from the Tasks panel"
@@ -4168,13 +4200,13 @@ mod tests {
         for kept in [
             "todo_write",
             "ask_user_question",
-            "enter_plan_mode",
-            "exit_plan_mode",
             "spawn_subagent",
             "read_file",
         ] {
             assert!(names.contains(&kept), "{names:?}");
         }
+        assert!(!names.contains(&"enter_plan_mode"));
+        assert!(!names.contains(&"exit_plan_mode"));
         assert!(!names.contains(&"send_subagent_message"));
         assert!(!names.contains(&"write"));
         assert!(tools::schemas_for(&chat(PermMode::Always, false, true))
@@ -4867,6 +4899,16 @@ mod tests {
         let sid = session(tag);
         crate::review::note_base(&sid, &project);
         crate::review::save_plan(&sid, "Add a total.", "");
+        crate::session_tools::set_todos_in_cache(
+            &sid,
+            vec![crate::session_tools::TodoItem {
+                id: "task-1".into(),
+                content: "Write the total".into(),
+                status: "completed".into(),
+                how: None,
+                source: None,
+            }],
+        );
         std::fs::write(project.join("total.txt"), "41\n").unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&sent);
@@ -4935,7 +4977,7 @@ mod tests {
     }
 
     #[test]
-    fn a_review_helper_gets_the_plan_and_the_change_and_its_findings_are_recorded() {
+    fn a_review_helper_gets_the_task_list_and_the_change_and_its_findings_are_recorded() {
         let ran = run_review("review-ok", |n, _project| match n {
             // It may not write or run a command.
             0 => calls_turn(
@@ -4973,7 +5015,9 @@ mod tests {
         // change still follow it.
         assert!(
             task.contains(
-                "Approved plan:\nAdd a total.\n\nCommits made since this session began: none\n\n\
+                "Task list:\n- [completed] task-1: Write the total\n\n\
+                 Plan an earlier version saved:\nAdd a total.\n\n\
+                 Commits made since this session began: none\n\n\
                  Changed files (1):\nA total.txt\n\n\
                  The change as a diff from the commit this session began at:\n"
             ),
@@ -5302,9 +5346,9 @@ mod tests {
             );
             assert!(
                 !dir.join("package.json").exists(),
-                "a file that runs later needs a yes: {seen:?}"
+                "a file that runs later is refused: {seen:?}"
             );
-            assert_eq!(seen[1], crate::gate::user_rejected("write"));
+            assert_eq!(seen[1], crate::harness::RUNS_LATER_RAIL);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
         })
@@ -5584,7 +5628,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(
-                joined_outputs(&history).contains(&crate::gate::user_rejected("write")),
+                joined_outputs(&history).contains(crate::harness::RUNS_LATER_RAIL),
                 "{}",
                 joined_outputs(&history)
             );
@@ -5711,7 +5755,7 @@ mod tests {
                 "{all}"
             );
             assert_eq!(written, None, "{all}");
-            assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
         })
         .join()
         .unwrap();
@@ -5727,7 +5771,7 @@ mod tests {
                 "{all}"
             );
             assert_eq!(written, None, "{all}");
-            assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
         })
         .join()
         .unwrap();
@@ -6041,7 +6085,7 @@ mod tests {
         let (all, marked, written) = later_run_takes_a_background_result("fencelaterpage", true);
         assert!(marked, "{all}");
         assert_eq!(written, None, "{all}");
-        assert!(all.contains(&crate::gate::user_rejected("write")), "{all}");
+        assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
     }
 
     #[test]
@@ -6149,7 +6193,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(!dir.join("package.json").exists(), "{told}");
-            assert_eq!(told, crate::gate::user_rejected("write"));
+            assert_eq!(told, crate::harness::RUNS_LATER_RAIL);
             let _ = drain_side_events();
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
@@ -6435,7 +6479,8 @@ mod tests {
         // it; then the set stops it. Either way it never runs.
         let script = &outputs["run_tool_script"];
         let read_only = "read-only in this phase: `run_tool_script` is not available. \
-                         Use read_file, list_dir, grep, or glob.";
+                         Use read_file, list_dir, grep, glob, web search or a read-only \
+                         connector tool.";
         assert!(
             script.contains(read_only)
                 || script.contains(&crate::tools::tool_set_refusal("run_tool_script")),
@@ -6815,5 +6860,33 @@ mod tests {
         }
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_with_grace_bounds_wait_when_child_ignores_cancel() {
+        struct NoHalt;
+        impl HaltCheck for NoHalt {
+            fn halted(&self) -> bool {
+                false
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let parent_cancel = CancelToken::new();
+        let child_cancel = CancelToken::new();
+        let started = std::time::Instant::now();
+        let (done, timed_out) = pump_with_grace(
+            &rx,
+            &mut |_| {},
+            &parent_cancel,
+            &NoHalt,
+            &child_cancel,
+            started + Duration::from_millis(10),
+            Duration::from_millis(40),
+        );
+        assert!(done.is_none());
+        assert!(timed_out);
+        assert!(child_cancel.is_cancelled());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(tx);
     }
 }

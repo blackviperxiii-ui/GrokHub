@@ -182,7 +182,7 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// The busiest presenter in a round of counts, leaving out Loadout itself and
+/// The busiest presenter in a round of counts, leaving out Nyx Agent itself and
 /// anything in [`NOT_GAMES`]. The two columns are DxgKrnl and DXGI counts of
 /// the same presents, so the larger one is the process's count.
 pub fn busiest_presenter(
@@ -397,7 +397,7 @@ mod tests {
         .into();
         let names: HashMap<u32, &str> = [(10, "dwm.exe"), (20, "game.exe"), (30, "DWM.EXE")].into();
         let mut name = |pid: u32| names.get(&pid).map(|n| n.to_string());
-        // 40 is Loadout itself; 30 and 10 are the compositor.
+        // 40 is Nyx Agent itself; 30 and 10 are the compositor.
         assert_eq!(
             super::busiest_presenter(&counts, 40, &mut name),
             Some((20, 144))

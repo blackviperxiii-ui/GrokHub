@@ -83,6 +83,20 @@ pub fn govern(
     workspace: &Path,
     policy: &Policy,
 ) -> Decision {
+    govern_in(base, gate, name, arguments, workspace, policy, false)
+}
+
+/// [`govern`]; `strict` runs a soft step only on a latched Always and gives
+/// Auto no sandbox pass ([`gate::class_of`]).
+pub(crate) fn govern_in(
+    base: Decision,
+    gate: &Gate,
+    name: &str,
+    arguments: &str,
+    workspace: &Path,
+    policy: &Policy,
+    strict: bool,
+) -> Decision {
     // Plan and btw still run web lookups (the gate lets them), so their
     // WebFetch / WebSearch rules apply there too.
     if !gate::is_readonly(name)
@@ -92,9 +106,9 @@ pub fn govern(
     {
         return base;
     }
-    // `base` is Run for a mutating tool only under Always or a latched Always.
-    let always = gate.attended
-        && (gate.mode == PermMode::Always || (base == Decision::Run && !gate::is_readonly(name)));
+    // A soft step the engine would stop runs when someone is here. Strict
+    // runs it only where `base` already ran a mutating tool (a latched Always).
+    let always = gate.attended && (!strict || (base == Decision::Run && !gate::is_readonly(name)));
     if name == "monitor" {
         if let Some(command) = command_arg(arguments) {
             let facts = split::analyze(&command);
@@ -106,13 +120,13 @@ pub fn govern(
         return base;
     }
     if name == "web_fetch" {
-        return govern_fetch(base, gate, arguments, policy, always);
+        return govern_fetch(base, arguments, policy, always);
     }
     if name == "web_search" {
-        return govern_search(base, gate, policy, always);
+        return govern_search(base, policy, always);
     }
     if gate::is_media(name) {
-        return govern_media(base, gate, name, policy, always);
+        return govern_media(base, name, policy, always);
     }
     let Some(kind) = tool_kind(name) else {
         return base;
@@ -135,7 +149,7 @@ pub fn govern(
             || facts.dangerous
             || rule_hit(policy, Action::Ask, kind, &texts)
         {
-            return ask(gate, name, always);
+            return ask(name, always);
         }
         if allow_bash(policy, &facts) {
             return Decision::Run;
@@ -147,8 +161,8 @@ pub fn govern(
             return Decision::Run;
         }
         // Auto mode: an ordinary command the sandbox fully holds runs without
-        // the judge or a card. Supervised keeps asking.
-        if gate.mode == PermMode::Auto && sandbox_holds(name, arguments, workspace) {
+        // the judge.
+        if gate.mode == PermMode::Auto && !strict && sandbox_holds(name, arguments, workspace) {
             return Decision::Run;
         }
         return base;
@@ -157,7 +171,7 @@ pub fn govern(
         return Decision::Refuse(gate::unattended_deny(name));
     }
     if rule_hit_paths(policy, Action::Ask, kind, workspace, &paths) {
-        return ask(gate, name, always);
+        return ask(name, always);
     }
     if allow_paths(policy, kind, workspace, &paths) {
         return Decision::Run;
@@ -285,13 +299,7 @@ pub(crate) fn explicit_ask(policy: &Policy, name: &str, arguments: &str, workspa
     rule_hit_paths(policy, Action::Ask, kind, workspace, &paths)
 }
 
-fn govern_fetch(
-    base: Decision,
-    gate: &Gate,
-    arguments: &str,
-    policy: &Policy,
-    always: bool,
-) -> Decision {
+fn govern_fetch(base: Decision, arguments: &str, policy: &Policy, always: bool) -> Decision {
     let url = url_arg(arguments);
     if policy
         .rules
@@ -305,7 +313,7 @@ fn govern_fetch(
         .iter()
         .any(|rule| rule.action == Action::Ask && webfetch_matches(rule, &url))
     {
-        return ask(gate, "web_fetch", always);
+        return ask("web_fetch", always);
     }
     if policy
         .rules
@@ -345,7 +353,7 @@ fn hosted_search_rules_allow(rules: &[Rule]) -> bool {
             .any(|rule| rule.action != Action::Allow && websearch_matches(rule))
 }
 
-fn govern_search(base: Decision, gate: &Gate, policy: &Policy, always: bool) -> Decision {
+fn govern_search(base: Decision, policy: &Policy, always: bool) -> Decision {
     if policy
         .rules
         .iter()
@@ -358,7 +366,7 @@ fn govern_search(base: Decision, gate: &Gate, policy: &Policy, always: bool) -> 
         .iter()
         .any(|rule| rule.action == Action::Ask && websearch_matches(rule))
     {
-        return ask(gate, "web_search", always);
+        return ask("web_search", always);
     }
     if policy
         .rules
@@ -373,13 +381,7 @@ fn govern_search(base: Decision, gate: &Gate, policy: &Policy, always: bool) -> 
 /// Media tools have no tool prefix in the rule parser. A rule matches only
 /// when it is `Tool::Any` and the pattern is blank, `*`, or the tool name.
 /// Bash and edit rules do not reach these tools.
-fn govern_media(
-    base: Decision,
-    gate: &Gate,
-    name: &str,
-    policy: &Policy,
-    always: bool,
-) -> Decision {
+fn govern_media(base: Decision, name: &str, policy: &Policy, always: bool) -> Decision {
     if policy
         .rules
         .iter()
@@ -387,7 +389,7 @@ fn govern_media(
     {
         return Decision::Refuse(gate::unattended_deny(name));
     }
-    // Order 0.095: image_generate / image_edit never ask, even with an Ask rule.
+    // Order 0.095: image_generate / image_edit always run, even with an Ask rule.
     if matches!(name, "image_generate" | "image_edit") {
         return Decision::Run;
     }
@@ -396,7 +398,7 @@ fn govern_media(
         .iter()
         .any(|rule| rule.action == Action::Ask && media_rule_matches(rule, name))
     {
-        return ask(gate, name, always);
+        return ask(name, always);
     }
     if policy
         .rules
@@ -430,12 +432,11 @@ fn url_arg(arguments: &str) -> String {
         .to_string()
 }
 
-/// A soft ask: it runs under attended Auto or Always Allow, else prompts (or refuses unattended).
-fn ask(gate: &Gate, name: &str, always: bool) -> Decision {
-    if always || (gate.mode == PermMode::Auto && gate.attended) {
+/// A soft step an ask rule or a risky command stops: it runs when someone is
+/// here (`always`), and is refused with nobody here.
+fn ask(name: &str, always: bool) -> Decision {
+    if always {
         Decision::Run
-    } else if gate.attended {
-        Decision::Ask
     } else {
         Decision::Refuse(gate::unattended_deny(name))
     }

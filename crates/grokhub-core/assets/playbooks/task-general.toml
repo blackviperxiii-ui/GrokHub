@@ -1,4 +1,4 @@
-# Loadout playbook: slim fallback for tasks and repairs when no specialist fits.
+# Nyx Agent playbook: slim fallback for tasks and repairs when no specialist fits.
 # Desktop and files keep their own playbooks; this one is the general catch-all.
 #
 # Copy this file to `playbooks/` in the settings folder (Settings → Playbooks →
@@ -7,8 +7,8 @@
 #
 # Phases go from read-only (look), to safe (reversible changes), to risky.
 # A step that runs a hard-class command (money, send, delete, credentials,
-# irreversible system actions) must be risky, and it still asks you first.
-# A playbook can never make Loadout skip an approval.
+# irreversible system actions) must be risky, and it runs on its rail or is
+# refused with the reason. A playbook can never get a step past the gate.
 
 id = "task-general"
 name = "Any task"
@@ -19,7 +19,7 @@ backup = "Before changing a file or setting, keep a copy of how it was (a .bak n
 verify = "After the change, look again: re-read the file, run the tests or build, or check the setting took."
 rollback = "If a check fails, put the copy back and say what went wrong."
 give_up = [
-  "a hard approval was refused",
+  "a hard step was refused",
   "hardware, access or a sign-in is missing",
   "every approach here failed and was checked",
 ]

@@ -27,6 +27,10 @@ pub(crate) const JOIN_MAX: usize = 8;
 const ADOPTED_SETTLE: Duration = Duration::from_millis(200);
 /// The most step names kept for one helper; the oldest is dropped first.
 const STEP_LOG: usize = 40;
+/// Maximum queued background notices per session; oldest are dropped first.
+const NOTICE_CAP: usize = 256;
+/// Maximum unterminated line bytes buffered by a monitor before flushing.
+const PENDING_LINE_CAP: usize = 64 * 1024;
 
 /// On while a host wants to hear which sessions' task lists changed.
 static WATCH: AtomicBool = AtomicBool::new(false);
@@ -270,6 +274,15 @@ struct HubInner {
     joined: HashSet<String>,
     halted: bool,
     pending_usage: crate::Usage,
+}
+
+impl HubInner {
+    fn push_notice(&mut self, note: Notice) {
+        while self.notices.len() >= NOTICE_CAP {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(note);
+    }
 }
 
 /// One session's background commands, monitors, and pending notices.
@@ -660,7 +673,7 @@ impl TaskHub {
         {
             let mut hub = self.lock();
             if !hub.joined.contains(id) {
-                hub.notices.push_back(note);
+                hub.push_notice(note);
             }
         }
         self.mark();
@@ -994,7 +1007,7 @@ impl TaskHub {
         if note.head.is_empty() && note.body.is_empty() {
             return;
         }
-        self.lock().notices.push_back(note);
+        self.lock().push_notice(note);
     }
 
     fn task(&self, id: &str) -> Result<Arc<TaskSlot>, String> {
@@ -1286,6 +1299,17 @@ fn watch_lines(
             while let Some(pos) = pending.find('\n') {
                 let line: String = pending.drain(..=pos).collect();
                 emit_line(&hub, &label, &pattern, line.trim_end_matches(['\n', '\r']));
+            }
+            while pending.len() > PENDING_LINE_CAP {
+                let mut split = PENDING_LINE_CAP;
+                while split > 0 && !pending.is_char_boundary(split) {
+                    split -= 1;
+                }
+                if split == 0 {
+                    split = pending.len();
+                }
+                let line: String = pending.drain(..split).collect();
+                emit_line(&hub, &label, &pattern, line.trim_end_matches('\r'));
             }
         }
         if !matches!(phase, Phase::Running) {
@@ -2473,5 +2497,20 @@ mod tests {
             CloseHandle(handle);
             ok != 0 && code == STILL_ACTIVE as u32
         }
+    }
+
+    #[test]
+    fn push_notice_caps_queue_and_retains_newest() {
+        let hub = TaskHub::new("notice-cap");
+        for i in 0..(NOTICE_CAP + 12) {
+            hub.push_notice(Notice::new(format!("note-{i}")));
+        }
+        let drained = hub.drain_notices();
+        assert_eq!(drained.len(), NOTICE_CAP);
+        assert_eq!(drained[0].head, "note-12");
+        assert_eq!(
+            drained[NOTICE_CAP - 1].head,
+            format!("note-{}", NOTICE_CAP + 11)
+        );
     }
 }

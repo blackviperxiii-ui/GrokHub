@@ -619,7 +619,7 @@ fn this_computers_model_costs_nothing_and_a_provider_is_priced_high() {
     assert!(Provider::parse("bard").is_err());
 }
 
-/// Plans, waits for approval, then writes the change the plan named.
+/// Writes its steps as a todo row, makes the change, closes the row.
 struct Planner;
 
 impl ModelClient for Planner {
@@ -635,7 +635,7 @@ impl ModelClient for Planner {
         });
         let call = |name: &str, args: &str| TurnOutput {
             calls: vec![crate::FunctionCall {
-                call_id: format!("c-{name}"),
+                call_id: format!("c-{name}-{}", args.len()),
                 name: name.into(),
                 arguments: args.into(),
             }],
@@ -649,10 +649,17 @@ impl ModelClient for Planner {
             });
         }
         Ok(match last {
-            None => call("exit_plan_mode", r#"{"plan":"Set fps_cap to 165."}"#),
-            Some(out) if out.contains("Plan approved") => call(
+            None => call(
+                "todo_write",
+                r#"{"todos":[{"id":"fps","content":"Set fps_cap to 165","status":"in_progress"}]}"#,
+            ),
+            Some(out) if out.contains("[in_progress] fps: Set fps_cap to 165") => call(
                 "write",
                 r#"{"path":"configs/game.ini","content":"[Display]\nresolution=2560x1440\nfps_cap=165\nvsync=0\n"}"#,
+            ),
+            Some(out) if !out.contains("[completed] fps: Set fps_cap to 165") => call(
+                "todo_write",
+                r#"{"merge":true,"todos":[{"id":"fps","status":"completed"}]}"#,
             ),
             Some(_) => {
                 sink(StreamEvent::TextDelta("Done, fps_cap is 165.".into()));
@@ -666,10 +673,10 @@ impl ModelClient for Planner {
 }
 
 #[test]
-fn a_plan_mode_case_gets_its_plan_approved_and_finishes() {
+fn a_todo_case_writes_its_rows_and_finishes() {
     let opts = LiveOpts {
         k: 1,
-        only: Some("plan-then-edit".into()),
+        only: Some("todo-then-edit".into()),
         ..LiveOpts::new("grok-4.3")
     };
     let report = run_live(Arc::new(Planner), &opts, parse_budget("1").unwrap());

@@ -1,10 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   PERSONAL_ADD_GROUPS,
   addMemory,
   addPersonalFact,
   applyMemoryRawTidy,
   approveMemoryRow,
+  cleanupRawChatNoise,
   dismissMemoryRawTidy,
   editMemoryRow,
   exportMemoryWiki,
@@ -14,13 +15,14 @@ import {
   getMemoryFiles,
   pauseMemoryRow,
   reflectMemory,
-  rejectMemoryRow,
   restoreMemoryFile,
   saveMemory,
   saveMemoryFile,
   searchMemory,
   setMemoryWrites,
   tidyMemoryLedger,
+  undoProfileCleanup,
+  undoRawChatNoise,
   wipePersonal,
   type MemoryFiles,
   type MemoryHit,
@@ -30,6 +32,7 @@ import {
   type PersonalGroupKey,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import "./features/memory/Memory.css";
 import { MemoryMap } from "./MemoryMap";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
@@ -64,18 +67,73 @@ export const PERSONAL_GROUP_ORDER = [
   "Your routines",
   "What you need",
   "How you like things done",
-  "Waiting for your OK",
 ];
 
-/** Rows whose text, source or group holds every word of `query`. */
+/** About you's categories in page order, as (key the shell sends, name shown). */
+export const CATEGORIES: readonly (readonly [string, string])[] = [
+  ["games", "Games"],
+  ["hardware", "Hardware"],
+  ["preferences", "Preferences"],
+  ["workflow", "Workflow"],
+  ["workflows", "Workflows"],
+  ["tools", "Tools"],
+  ["projects", "Projects"],
+  ["communication", "Communication"],
+  ["goals", "Goals"],
+  ["habits", "Habits"],
+  ["people", "People"],
+  ["work", "Work"],
+  ["how_to_help", "How to help"],
+  ["about", "About you"],
+];
+
+export function categoryName(key: string): string {
+  const known = CATEGORIES.find(([k]) => k === key)?.[1];
+  if (known) return known;
+  if (!key) return "About you";
+  return key
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+/** Each category that holds a row, with its count, in page order; one the
+ * page doesn't know goes last. */
+export function categoryCounts(rows: MemoryRow[]): [string, string, number][] {
+  const keys = CATEGORIES.map(([key]) => key);
+  for (const row of rows) if (!keys.includes(row.category)) keys.push(row.category);
+  return keys
+    .map((key): [string, string, number] => [
+      key,
+      categoryName(key),
+      rows.filter((row) => row.category === key).length,
+    ])
+    .filter(([, , n]) => n > 0);
+}
+
+/** Rows whose text, contextual fields, other names, category, source or group
+ * holds every word of `query`, so "wow" finds "Plays World of Warcraft". */
 export function searchRows(rows: MemoryRow[], query: string): MemoryRow[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;
   return rows.filter((row) => {
-    const hay = `${row.text} ${row.source} ${row.group}`.toLowerCase();
+    const hay = [
+      row.text,
+      row.whySaved ?? "",
+      row.learned ?? "",
+      row.continueLearning ?? "",
+      ...row.aliases,
+      categoryName(row.category),
+      row.source,
+      row.group,
+    ]
+      .join(" ")
+      .toLowerCase();
     return words.every((word) => hay.includes(word));
   });
 }
+
+/** The first line of a USER.md the shell generates from the facts. */
+export const USER_MD_HEAD = "Generated from About you.";
 
 /** Rows by group, in page order, skipping empty groups. */
 export function groupRows(rows: MemoryRow[]): [string, MemoryRow[]][] {
@@ -90,7 +148,7 @@ export function groupRows(rows: MemoryRow[]): [string, MemoryRow[]][] {
 export function rowMeta(row: MemoryRow): string {
   const bits: string[] = [];
   if (row.paused) bits.push("Paused, not used");
-  else if (row.proposed) bits.push("Waiting for your OK");
+  else if (row.proposed) bits.push("A guess, not used");
   bits.push(row.source);
   const day = row.updated.slice(0, 10);
   if (day) bits.push(day);
@@ -111,8 +169,13 @@ export function Memory() {
   });
   const [memFiles, setMemFiles] = useState<MemoryFiles | null>(null);
   const [tab, setTab] = useState<MemoryTab>("MEMORY.md");
+  const tabRef = useRef(tab);
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
   const [tabFile, setTabFile] = useState<File>({ base: "", draft: "" });
   const [reflectDiff, setReflectDiff] = useState("");
+  const [reflectBoundary, setReflectBoundary] = useState("");
   const [saving, setSaving] = useState(false);
   const [line, setLine] = useState("");
   const [lineGlobal, setLineGlobal] = useState(false);
@@ -126,17 +189,19 @@ export function Memory() {
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
+  const [category, setCategory] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   function showFiles(next: MemoryFiles, keepDraft: boolean) {
     setMemFiles(next);
-    const body = tabBody(next, tab);
+    const body = tabBody(next, tabRef.current);
     setTabFile((now) =>
       keepDraft && now.draft !== now.base ? now : { base: body, draft: body },
     );
   }
 
   function openTab(next: MemoryTab) {
+    tabRef.current = next;
     if (!memFiles) {
       setTab(next);
       return;
@@ -165,8 +230,10 @@ export function Memory() {
   // (they close over `tab` and would re-fetch on every tab change). Seeds
   // MEMORY.md — the default tab; openTab fills the editor on a switch.
   useEffect(() => {
+    let live = true;
     getMemory().then(
       (next) => {
+        if (!live) return;
         setNotes(next);
         setFiles((now) => {
           const out = { ...now };
@@ -178,27 +245,36 @@ export function Memory() {
           return out;
         });
       },
-      fail,
+      (err) => {
+        if (live) fail(err);
+      },
     );
     getMemoryFiles().then(
       (next) => {
+        if (!live) return;
         setMemFiles(next);
-        const body = tabBody(next, "MEMORY.md");
+        const body = tabBody(next, tabRef.current);
         setTabFile((now) =>
           now.draft !== now.base ? now : { base: body, draft: body },
         );
       },
-      fail,
+      (err) => {
+        if (live) fail(err);
+      },
     );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
   async function saveTab() {
     if (!memFiles) return;
+    const startedTab = tab;
     setSaving(true);
     try {
-      const { files: next, redacted } = await saveMemoryFile(tab, tabFile.draft, tabFile.base);
-      showFiles(next, false);
-      if (tab === "MEMORY.md") {
+      const { files: next, redacted } = await saveMemoryFile(startedTab, tabFile.draft, tabFile.base);
+      showFiles(next, startedTab !== tabRef.current);
+      if (startedTab === "MEMORY.md") {
         const refreshed = await getMemory();
         show(refreshed, ["global"]);
       }
@@ -206,7 +282,7 @@ export function Memory() {
     } catch (err) {
       fail(err);
       await getMemoryFiles().then(
-        (next) => showFiles(next, false),
+        (next) => showFiles(next, startedTab !== tabRef.current),
         () => {},
       );
     } finally {
@@ -215,11 +291,12 @@ export function Memory() {
   }
 
   async function restoreTab() {
+    const startedTab = tab;
     setBusy(true);
     try {
-      const next = await restoreMemoryFile(tab);
-      showFiles(next, false);
-      ok(`Restored ${tab} from its last saved copy.`);
+      const next = await restoreMemoryFile(startedTab);
+      showFiles(next, startedTab !== tabRef.current);
+      ok(`Restored ${startedTab} from its last saved copy.`);
     } catch (err) {
       fail(err);
     } finally {
@@ -228,11 +305,13 @@ export function Memory() {
   }
 
   async function runReflect() {
+    const startedTab = tab;
     setBusy(true);
     try {
       const done = await reflectMemory();
-      showFiles(done.files, false);
+      showFiles(done.files, startedTab !== tabRef.current);
       setReflectDiff(done.diff);
+      setReflectBoundary(done.boundaryNote ?? "");
       ok(done.status);
       const refreshed = await getMemory();
       show(refreshed, []);
@@ -243,10 +322,36 @@ export function Memory() {
     }
   }
 
-  async function runTidyLedger() {
+  async function runCleanupNoise() {
     setBusy(true);
     try {
-      showFiles(await tidyMemoryLedger(), false);
+      const done = await cleanupRawChatNoise();
+      show(done.notes, []);
+      ok(done.message);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runUndoNoise() {
+    setBusy(true);
+    try {
+      show(await undoRawChatNoise(), []);
+      ok("Undone. The archived chat cards are back.");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runTidyLedger() {
+    const startedTab = tab;
+    setBusy(true);
+    try {
+      showFiles(await tidyMemoryLedger(), startedTab !== tabRef.current);
       ok("Moved Pulse ledger lines into memory/pulse-ledger.md.");
     } catch (err) {
       fail(err);
@@ -385,106 +490,165 @@ export function Memory() {
     </div>
   );
 
-  const shown = searchRows(notes.rows, find);
+  const counts = categoryCounts(notes.rows);
+  // A category whose last row went shows everything again.
+  const picked = counts.some(([key]) => key === category) ? category : null;
+  const shown = searchRows(notes.rows, find).filter(
+    (row) => picked === null || row.category === picked,
+  );
+  const generated = tab === "USER.md" && tabFile.base.startsWith(USER_MD_HEAD);
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
-  const row = (line: MemoryRow) => (
-    <li key={line.id} className={line.paused ? "card paused" : "card"}>
-      {editId === line.id ? (
-        <input
-          aria-label={`Edit text for ${line.text}`}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-      ) : (
-        <p>{line.text}</p>
-      )}
-      <p className="card-status">{rowMeta(line)}</p>
-      {line.corrects && <p>Corrects: {line.corrects}</p>}
-      <div className="memory-row-actions">
-        {line.proposed ? (
-          <>
-            <button
-              type="button"
-              aria-label={`OK ${line.text}`}
-              disabled={!notes.writesOn}
-              onClick={() => void apply(approveMemoryRow(line.id), "Saved.")}
-            >
-              OK
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              aria-label={`No ${line.text}`}
-              onClick={() => void apply(rejectMemoryRow(line.id), "Dropped.")}
-            >
-              No
-            </button>
-          </>
-        ) : editId === line.id ? (
-          <>
-            <button
-              type="button"
-              disabled={!notes.writesOn || !draft.trim()}
-              onClick={() => void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.")}
-            >
-              Save
-            </button>
-            <button type="button" className="quiet" onClick={() => setEditId(null)}>
-              Cancel
-            </button>
-          </>
+  const row = (line: MemoryRow) => {
+    const whySaved = line.whySaved?.trim() ?? "";
+    const learned = line.learned?.trim() ?? "";
+    const continueLearning = line.continueLearning?.trim() ?? "";
+    const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
+    const stateLabel = line.paused ? "Paused" : line.proposed ? "Needs approval" : "In use";
+    const stateClass = line.paused
+      ? "memory-badge"
+      : line.proposed
+        ? "memory-badge memory-badge-state"
+        : "memory-badge memory-badge-active";
+
+    return (
+      <li
+        key={line.id}
+        className={`card memory-card${line.paused ? " paused" : ""}${line.proposed ? " proposed" : ""}`}
+      >
+        <div className="memory-card-head">
+          <div className="memory-card-badges">
+            <span className="memory-badge memory-badge-category">{categoryName(line.category)}</span>
+            <span className="memory-badge">{line.group}</span>
+          </div>
+          <span className={stateClass}>{stateLabel}</span>
+        </div>
+        {editId === line.id ? (
+          <input
+            className="memory-card-edit"
+            aria-label={`Edit text for ${line.text}`}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
         ) : (
-          <>
-            {!line.paused && (
-              <button
-                type="button"
-                className="quiet"
-                aria-label={`Edit ${line.text}`}
-                disabled={!notes.writesOn}
-                onClick={() => {
-                  setEditId(line.id);
-                  setDraft(line.text);
-                }}
-              >
-                Edit
-              </button>
-            )}
-            <button
-              type="button"
-              className="quiet"
-              aria-label={`${line.paused ? "Use again" : "Don't use"} ${line.text}`}
-              onClick={() =>
-                void apply(
-                  pauseMemoryRow(line.id, !line.paused),
-                  line.paused ? "In use again." : "Kept, but not used until you say so.",
-                )
-              }
-            >
-              {line.paused ? "Use again" : "Don't use"}
-            </button>
-            <button
-              type="button"
-              className="quiet danger"
-              aria-label={`Forget ${line.text}`}
-              onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
-            >
-              Forget
-            </button>
-          </>
+          <p className="memory-card-context">{line.text}</p>
         )}
-      </div>
-    </li>
-  );
+        {hasContextDetails && (
+          <dl className="memory-card-fields">
+            {whySaved && (
+              <div className="memory-card-field">
+                <dt>Why saved</dt>
+                <dd>{whySaved}</dd>
+              </div>
+            )}
+            {learned && (
+              <div className="memory-card-field">
+                <dt>What was learned</dt>
+                <dd>{learned}</dd>
+              </div>
+            )}
+            {continueLearning && (
+              <div className="memory-card-field is-continue">
+                <dt>Continue learning</dt>
+                <dd>{continueLearning}</dd>
+              </div>
+            )}
+            {line.corrects && (
+              <div className="memory-card-field">
+                <dt>Correction</dt>
+                <dd>Corrects: {line.corrects}</dd>
+              </div>
+            )}
+          </dl>
+        )}
+        <div className="memory-card-foot">
+          <p className="card-status">{rowMeta(line)}</p>
+          <div className="memory-row-actions">
+            {line.proposed ? (
+              <>
+                <button
+                  type="button"
+                  aria-label={`Use it ${line.text}`}
+                  disabled={!notes.writesOn}
+                  onClick={() => void apply(approveMemoryRow(line.id), "In use.")}
+                >
+                  Use it
+                </button>
+                <button
+                  type="button"
+                  className="quiet danger"
+                  aria-label={`Forget ${line.text}`}
+                  onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
+                >
+                  Forget
+                </button>
+              </>
+            ) : editId === line.id ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!notes.writesOn || !draft.trim()}
+                  onClick={() => void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.")}
+                >
+                  Save
+                </button>
+                <button type="button" className="quiet" onClick={() => setEditId(null)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                {!line.paused && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label={`Edit ${line.text}`}
+                    disabled={!notes.writesOn}
+                    onClick={() => {
+                      setEditId(line.id);
+                      setDraft(line.text);
+                    }}
+                  >
+                    Edit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-label={`${line.paused ? "Use again" : "Don't use"} ${line.text}`}
+                  onClick={() =>
+                    void apply(
+                      pauseMemoryRow(line.id, !line.paused),
+                      line.paused ? "In use again." : "Kept, but not used until you say so.",
+                    )
+                  }
+                >
+                  {line.paused ? "Use again" : "Don't use"}
+                </button>
+                <button
+                  type="button"
+                  className="quiet danger"
+                  aria-label={`Forget ${line.text}`}
+                  onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
+                >
+                  Forget
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </li>
+    );
+  };
 
   return (
     <PageShell className="memory" aria-label="Personal">
       <PageHead title="Personal">
-        What {PRODUCT_NAME} knows about you, and where it learned it. It all stays on this computer.
+        What {PRODUCT_NAME} learns about you — who you are, your interests, likes, dislikes, and preferences — and uses automatically to tailor how it helps you. Stays local on this computer.
       </PageHead>
       {inShell() && (
-        <>
+        <div className="memory-hero-actions">
           <button type="button" className="chip" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
             Get to know you
           </button>
@@ -497,8 +661,34 @@ export function Memory() {
           >
             First-run setup
           </button>
-        </>
+        </div>
       )}
+      <section className="memory-boundary" aria-label="Memory boundaries">
+        <div className="memory-boundary-head">
+          <span className="memory-boundary-title">Where each kind of memory lives</span>
+          <p className="memory-boundary-sub">
+            Personal cards below stay separate from your Markdown config files.
+          </p>
+        </div>
+        <dl className="memory-boundary-grid">
+          <div className="memory-boundary-item">
+            <dt>Personal contextual cards</dt>
+            <dd>Synthesized context, why it was saved, what was learned, and continue-learning loops.</dd>
+          </div>
+          <div className="memory-boundary-item">
+            <dt>SOUL.md</dt>
+            <dd>Assistant voice, tone, and behavior rules you edit directly.</dd>
+          </div>
+          <div className="memory-boundary-item">
+            <dt>USER.md</dt>
+            <dd>Generated summary synced from About you cards.</dd>
+          </div>
+          <div className="memory-boundary-item">
+            <dt>MEMORY.md</dt>
+            <dd>Manual long-term notes kept separate from chat reflection.</dd>
+          </div>
+        </dl>
+      </section>
       <Toggle
         checked={notes.writesOn}
         onChange={(on) =>
@@ -533,9 +723,59 @@ export function Memory() {
         </button>
       </form>
       <StatusLine note={note} className="note" />
+      {inShell() && (notes.noiseCount ?? 0) > 0 && (
+        <div className="memory-noise-banner" role="group" aria-label="Raw chat cleanup">
+          <p className="note">
+            Found {(notes.noiseCount ?? 0).toLocaleString("en-US")} legacy raw chat{" "}
+            {notes.noiseCount === 1 ? "quote" : "quotes"} in Personal contextual cards. Archive{" "}
+            {notes.noiseCount === 1 ? "it" : "them"} without touching SOUL.md, MEMORY.md, or USER.md.
+          </p>
+          <div className="memory-noise-actions">
+            <button type="button" disabled={busy} onClick={() => void runCleanupNoise()}>
+              Clean up chat noise
+            </button>
+          </div>
+        </div>
+      )}
+      {notes.noiseCleanup && (
+        <div className="memory-noise-banner" role="group" aria-label="Raw chat cleanup undo">
+          <p className="note">
+            Archived {notes.noiseCleanup.cleaned.toLocaleString("en-US")} raw chat quote{" "}
+            {notes.noiseCleanup.cleaned === 1 ? "card" : "cards"} from Personal contextual memory
+            (SOUL.md, MEMORY.md, and USER.md untouched). Undo brings them back until{" "}
+            {notes.noiseCleanup.undoUntil}.
+          </p>
+          {inShell() && (
+            <div className="memory-noise-actions">
+              <button type="button" disabled={busy} onClick={() => void runUndoNoise()}>
+                Undo
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {notes.cleanup && (
+        <div className="confirm" role="group" aria-label="Cleanup">
+          <p className="note">
+            Cleaned up {notes.cleanup.cleaned.toLocaleString("en-US")} old{" "}
+            {notes.cleanup.cleaned === 1 ? "entry" : "entries"} from scanned folders, sites and
+            PC readings; a short summary took their place. Undo brings them back until{" "}
+            {notes.cleanup.undoUntil}.
+          </p>
+          {inShell() && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void apply(undoProfileCleanup(), "Undone. The old entries are back.")}
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      )}
       {notes.rows.length === 0 ? (
         <p className="empty">
-          Nothing learned yet. {PRODUCT_NAME} adds to this as you chat, or add something above.
+          Nothing learned yet. {PRODUCT_NAME} builds this profile automatically as you chat so it can adapt to you, or you can add a note above.
         </p>
       ) : (
         <>
@@ -567,23 +807,45 @@ export function Memory() {
               onKeep={(_keep, drop) => void apply(forgetMemoryRow(drop), "Kept one line and forgot the other.")}
             />
           ) : (
-            <>
-              <input
-                aria-label="Search what it knows"
-                placeholder="Search"
-                value={find}
-                onChange={(e) => setFind(e.target.value)}
-              />
-              {shown.length === 0 && <p className="empty">None matched.</p>}
-              {groupRows(shown).map(([group, list]) => (
-                <div key={group} className="memory-group">
-                  <h3>{group}</h3>
-                  <ul className="rows" aria-label={group}>
-                    {list.map(row)}
-                  </ul>
-                </div>
-              ))}
-            </>
+            <div className="memory-about">
+              <nav className="memory-categories" aria-label="Categories">
+                <ul>
+                  {[["", "All", notes.rows.length] as const, ...counts].map(([key, name, n]) => {
+                    const on = (picked ?? "") === key;
+                    return (
+                      <li key={key || "all"}>
+                        <button
+                          type="button"
+                          className="chip"
+                          aria-pressed={on}
+                          onClick={() => setCategory(key || null)}
+                        >
+                          {name} <span className="count">{n}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </nav>
+              <div className="memory-about-rows">
+                <input
+                  type="search"
+                  aria-label="Search what it knows"
+                  placeholder="Search, like wow or gpu"
+                  value={find}
+                  onChange={(e) => setFind(e.target.value)}
+                />
+                {shown.length === 0 && <p className="empty">None matched.</p>}
+                {groupRows(shown).map(([group, list]) => (
+                  <div key={group} className="memory-group">
+                    <h3>{group}</h3>
+                    <ul className="rows" aria-label={group}>
+                      {list.map(row)}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </>
       )}
@@ -632,7 +894,7 @@ export function Memory() {
           <button
             type="button"
             className="quiet"
-            disabled={busy || !memFiles || !tabPrev(memFiles, tab)}
+            disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
             onClick={() => void restoreTab()}
           >
             Restore
@@ -640,12 +902,18 @@ export function Memory() {
           <button
             type="button"
             aria-label={`Save ${tab}`}
-            disabled={saving || tabFile.draft === tabFile.base}
+            disabled={saving || generated || tabFile.draft === tabFile.base}
             onClick={() => void saveTab()}
           >
             Save {tab}
           </button>
         </div>
+        {generated && (
+          <p className="note">
+            Generated from About you, so it can't be edited here. Change a fact above and this file
+            follows.
+          </p>
+        )}
         {memFiles && tab !== "MEMORY.md" && !tabFile.draft.trim() && (
           <p className="note">
             Still the starter template. {PRODUCT_NAME} fills this in as you chat, or write it here.
@@ -699,10 +967,11 @@ export function Memory() {
           </div>
         )}
         {reflectDiff && (
-          <p className="note" aria-label="Last reflect">
-            Last reflect
+          <div className="memory-reflect-card" aria-label="Last reflect">
+            <span className="memory-boundary-title">Last reflect</span>
+            {reflectBoundary && <p className="note">{reflectBoundary}</p>}
             <pre className="card-detail">{reflectDiff}</pre>
-          </p>
+          </div>
         )}
         {memFiles ? (
           <div className="memory-file">
@@ -711,6 +980,7 @@ export function Memory() {
               <textarea
                 rows={10}
                 aria-label={tab}
+                readOnly={generated}
                 value={tabFile.draft}
                 onChange={(e) => setTabFile((now) => ({ ...now, draft: e.target.value }))}
               />

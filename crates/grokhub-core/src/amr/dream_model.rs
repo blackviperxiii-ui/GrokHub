@@ -4,7 +4,7 @@
 //! write a lesson, and even then the lesson goes through the replay gate.
 
 use super::dream::DreamReport;
-use super::signal::{propose_line, Noted};
+use super::signal::{guess_line, Noted};
 use super::store::AmrStore;
 use super::write::{remember_line, LineWrite, Remembered};
 use super::AmrError;
@@ -146,7 +146,9 @@ pub fn allows_lesson_write(dream_model: bool, writer: CoreWriter) -> bool {
 /// A core line after the sleep-time rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedCore {
-    Proposed(Noted),
+    /// Written as a background guess ([`guess_line`]): live at or over the
+    /// calibrated threshold, else skipped.
+    Guessed(Noted),
     Remembered(Remembered),
 }
 
@@ -160,7 +162,8 @@ pub fn stage_core_line(
     if allows_direct_core_write(dream_model, writer) {
         remember_line(store, write, now_ms).map(StagedCore::Remembered)
     } else {
-        propose_line(store, write.text, write.source, now_ms).map(StagedCore::Proposed)
+        guess_line(store, write.text, write.source, write.confidence, now_ms)
+            .map(StagedCore::Guessed)
     }
 }
 
@@ -168,12 +171,14 @@ pub fn stage_core_line(
 /// cards an earlier build posted, which quoted the line it proposed.
 pub const MORNING_CARD_SOURCE: &str = "dream-model";
 
-/// The morning line. It counts the proposals and quotes none: the line goes on
-/// a Pulse card, and a card keeps it after the proposal is paused or wiped.
-pub fn morning_text(proposed: &[String], lesson_applied: bool, threshold_log: &str) -> String {
-    let head = match proposed.len() {
-        0 => "Proposed nothing".to_string(),
-        n => format!("Proposed {n}"),
+/// The morning line. It counts the guesses that went live (at or over the
+/// calibrated bar) and quotes none: the line goes on a Pulse card, and a card
+/// keeps it after the fact is paused or wiped.
+pub fn morning_text(guessed: &[String], lesson_applied: bool, threshold_log: &str) -> String {
+    let head = match guessed.len() {
+        0 => "No new guesses".to_string(),
+        1 => "1 new guess in use".to_string(),
+        n => format!("{n} new guesses in use"),
     };
     let lesson = if lesson_applied {
         "applied dream-lessons"
@@ -255,7 +260,7 @@ mod tests {
         assert_eq!(morning.name(), "morning_summary");
         assert_eq!(
             morning.summary(),
-            Some("Proposed nothing. no lesson applied. reflect_min_confidence 0.70")
+            Some("No new guesses. no lesson applied. reflect_min_confidence 0.70")
         );
     }
 
@@ -266,7 +271,7 @@ mod tests {
         assert_eq!(queued.name(), "proposals_queued");
         let morning = queued
             .advance(DreamStep::Summarize {
-                text: "Proposed nothing. no lesson applied. reflect_min_confidence 0.70".into(),
+                text: "No new guesses. no lesson applied. reflect_min_confidence 0.70".into(),
             })
             .unwrap();
         assert_eq!(morning.name(), "morning_summary");
@@ -280,11 +285,13 @@ mod tests {
         assert_eq!(MODEL_DREAM_OUTPUT_TOKEN_CAP, 4096);
     }
 
+    /// AC-9: a guess at or over the calibrated bar goes live at once, one
+    /// under it is not written, and nothing is ever tagged `proposed`.
     #[test]
-    fn flag_on_proposes_and_flag_off_remembers() {
+    fn flag_on_guesses_go_live_over_the_bar_and_drop_under_it() {
         let tmp = Tmp::new("stage");
         let store = tmp.store();
-        let proposed = stage_core_line(
+        let live = stage_core_line(
             &store,
             &write("prefers quiet mornings"),
             1,
@@ -292,18 +299,24 @@ mod tests {
             CoreWriter::InTurn,
         )
         .unwrap();
-        assert!(matches!(proposed, StagedCore::Proposed(Noted::New(_))));
-        assert!(store.recall("quiet").is_empty());
-        let dream = stage_core_line(
-            &store,
-            &write("speaks in short lines"),
-            2,
-            true,
-            CoreWriter::DreamPass,
-        )
-        .unwrap();
-        assert!(matches!(dream, StagedCore::Proposed(Noted::New(_))));
+        assert!(matches!(live, StagedCore::Guessed(Noted::New(_))));
+        assert_eq!(store.recall("quiet").len(), 1);
+        let low = LineWrite {
+            confidence: 0.4,
+            ..write("speaks in short lines")
+        };
+        let dream = stage_core_line(&store, &low, 2, true, CoreWriter::DreamPass).unwrap();
+        assert_eq!(
+            dream,
+            StagedCore::Guessed(Noted::Skipped("below the confidence bar"))
+        );
         assert!(store.recall("short").is_empty());
+        assert_eq!(store.node_file_count(), 1);
+        assert!(store
+            .load_live()
+            .nodes
+            .iter()
+            .all(|n| !n.tags.iter().any(|t| t == super::super::PROPOSED_TAG)));
         let kept = stage_core_line(
             &store,
             &write("keeps a slate board"),
@@ -328,14 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn morning_line_counts_the_proposals_and_quotes_none() {
+    fn morning_line_counts_the_live_guesses_and_quotes_none() {
         assert_eq!(
             morning_text(
                 &["prefers quiet mornings".into()],
                 true,
                 "reflect_min_confidence 0.70"
             ),
-            "Proposed 1. applied dream-lessons. reflect_min_confidence 0.70"
+            "1 new guess in use. applied dream-lessons. reflect_min_confidence 0.70"
         );
         assert_eq!(
             morning_text(
@@ -346,7 +359,7 @@ mod tests {
                 false,
                 "reflect_min_confidence 0.75"
             ),
-            "Proposed 2. no lesson applied. reflect_min_confidence 0.75"
+            "2 new guesses in use. no lesson applied. reflect_min_confidence 0.75"
         );
     }
 }

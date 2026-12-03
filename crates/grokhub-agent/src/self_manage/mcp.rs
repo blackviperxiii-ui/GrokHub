@@ -15,9 +15,8 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use crate::harness::{self as hx, GateOutcome, HardClass, Origin};
+use crate::harness::{self as hx, GateOutcome, Origin};
 use crate::self_manage::{self as sm, SELF_MCP_SERVER};
 use serde_json::{json, Value};
 
@@ -26,11 +25,9 @@ pub const SELF_TRACE: &str = "grokhub-self";
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const LINE_CAP: usize = 1 << 20;
 
-/// What the server needs from the world: the park handoff, the elicit card,
-/// and Halt. Tests swap in fakes.
+/// What the server needs from the world: the elicit card and Halt. Tests
+/// swap in fakes.
 pub trait SelfIo {
-    /// Post a park file and wait. True only on the user's Approve.
-    fn park(&mut self, req: &hx::ParkRequest) -> bool;
     /// Send `elicitation/create` and wait for its result object.
     fn elicit(&mut self, params: Value) -> Option<Value>;
     fn halted(&mut self) -> bool;
@@ -96,7 +93,7 @@ impl<'a> SelfServer<'a> {
         })
     }
 
-    /// Gate, park, ask for secrets, run, and write the spans.
+    /// Gate, ask for secrets, run, and write the spans.
     fn call(&mut self, tool: &str, args: &Value, io: &mut dyn SelfIo) -> (bool, String) {
         let mcp = format!("{SELF_MCP_SERVER}__{tool}");
         let Some(class) = sm::self_class(&mcp, args) else {
@@ -125,7 +122,8 @@ impl<'a> SelfServer<'a> {
                 self.span(hx::Span::hard_approve("", &mcp, &span_args, class));
                 Some(class)
             }
-            GateOutcome::Refuse { reason } => {
+            // The hard gate never parks: a rail runs a step or refuses it.
+            GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
                 self.span(hx::Span::deny(
                     "",
                     &mcp,
@@ -134,16 +132,6 @@ impl<'a> SelfServer<'a> {
                     class.as_str(),
                 ));
                 return (false, reason);
-            }
-            GateOutcome::Park { reason, hard, .. } => {
-                let class = hard.unwrap_or(HardClass::Delete);
-                if !self.park(&mcp, args, class, io) {
-                    let why = format!("Denied: {reason}. user did not approve it.");
-                    self.span(hx::Span::deny("", &mcp, &span_args, &why, class.as_str()));
-                    return (false, why);
-                }
-                self.span(hx::Span::hard_approve("", &mcp, &span_args, class));
-                Some(class)
             }
         };
         let ctx = sm::SelfCtx::new(self.config_dir);
@@ -166,24 +154,6 @@ impl<'a> SelfServer<'a> {
         }
         self.span(span);
         (!out.failed, out.text)
-    }
-
-    fn park(&self, mcp: &str, args: &Value, class: HardClass, io: &mut dyn SelfIo) -> bool {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let req = hx::ParkRequest {
-            id: format!(
-                "self-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ),
-            path: "A".into(),
-            tool: mcp.into(),
-            action: hx::redact_args(&park_action(mcp, args)),
-            class: class.as_str().into(),
-            ts_ms: grokhub_core::now_ms(),
-        };
-        self.span(hx::Span::hard_park("", mcp, &safe_args(args), class));
-        io.park(&req)
     }
 
     fn span(&self, span: hx::Span) {
@@ -247,22 +217,6 @@ pub fn safe_args(args: &Value) -> String {
     hx::redact_args(&grokhub_core::redact_secrets(&a.to_string()))
 }
 
-/// The line the hard card shows.
-fn park_action(mcp: &str, args: &Value) -> String {
-    let leaf = mcp.rsplit("__").next().unwrap_or(mcp);
-    let what = args
-        .get("name")
-        .or_else(|| args.get("id"))
-        .and_then(|n| n.as_str())
-        .unwrap_or("?");
-    let token = if sm::needs_token(args) {
-        " with a token you type"
-    } else {
-        ""
-    };
-    format!("{} {what}{token}", leaf.replace('_', " "))
-}
-
 fn rpc_result(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
@@ -278,7 +232,7 @@ fn tool_reply(id: &Value, ok: bool, text: &str) -> String {
     )
 }
 
-/// The real world: park files, stdio elicitation, the halt stamp.
+/// The real world: stdio elicitation, the halt stamp.
 struct LiveIo<'a> {
     config_dir: &'a Path,
     started: u64,
@@ -287,22 +241,6 @@ struct LiveIo<'a> {
 }
 
 impl SelfIo for LiveIo<'_> {
-    fn park(&mut self, req: &hx::ParkRequest) -> bool {
-        if hx::post_park(self.config_dir, req).is_err() {
-            return false;
-        }
-        let started = self.started;
-        let dir = self.config_dir;
-        let mut halted = || stamp_halted(dir, started);
-        hx::wait_park(
-            self.config_dir,
-            &req.id,
-            hx::APPROVAL_TTL,
-            Duration::from_millis(200),
-            &mut halted,
-        )
-    }
-
     fn elicit(&mut self, params: Value) -> Option<Value> {
         static N: AtomicU64 = AtomicU64::new(0);
         let id = format!("self-elicit-{}", N.fetch_add(1, Ordering::Relaxed));

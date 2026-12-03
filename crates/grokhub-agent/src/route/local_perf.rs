@@ -78,6 +78,11 @@ fn idle_override() -> Option<u64> {
 /// probe landing later keeps it instead of its own 4k/8k/16k guess.
 pub fn set_ctx_override(ctx: Option<u64>) {
     CTX_OVERRIDE.store(ctx.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    if let Some(c) = ctx {
+        if let Ok(mut d) = stored().lock() {
+            d.ctx = c;
+        }
+    }
 }
 
 static CTX_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -217,7 +222,10 @@ pub fn apply_hardware(hw: &Hardware) {
     if let Some(secs) = idle_override() {
         d.idle_unload_secs = secs;
     }
-    super::local::set_ctx_cap(ctx_override().unwrap_or(d.ctx));
+    if let Some(c) = ctx_override() {
+        d.ctx = c;
+    }
+    super::local::set_ctx_cap(d.ctx);
     set_defaults(d);
 }
 
@@ -304,12 +312,15 @@ mod tests {
     #[test]
     fn a_picked_context_size_outlives_the_hardware_probe() {
         set_ctx_override(Some(32_768));
+        assert_eq!(current_defaults().ctx, 32_768);
         apply_hardware(&hw("NVIDIA GeForce RTX 3070", 8_192, 16_384));
         assert_eq!(super::super::local::ctx_cap(), 32_768);
+        assert_eq!(current_defaults().ctx, 32_768);
         // Back to Auto: the probe's guess again.
         set_ctx_override(None);
         apply_hardware(&hw("NVIDIA GeForce RTX 3070", 8_192, 16_384));
         assert_eq!(super::super::local::ctx_cap(), 8_192);
+        assert_eq!(current_defaults().ctx, 8_192);
         apply_hardware(&hw("", 0, 4_096));
     }
 }

@@ -13,6 +13,8 @@ mod http;
 mod idem;
 mod names;
 mod oauth;
+#[cfg(test)]
+mod readonly_tests;
 mod rpc;
 mod stdio;
 
@@ -141,11 +143,47 @@ fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
         .any(|k| k.eq_ignore_ascii_case("authorization"))
 }
 
+/// Said when the GitHub MCP turns a request away and no token was found.
+const GITHUB_NEEDS_TOKEN: &str =
+    "GitHub needs a sign-in: use Sign in on its row under MCPs & Connectors, or save a token under Settings > Connectors > GitHub.";
+
+/// The catalog's GitHub MCP address. An entry at this address signs in in the
+/// browser, or borrows the token saved under Connectors > GitHub.
+fn catalog_github_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        grokhub_core::mcp_catalog::bundled()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == "github")
+            .map(|entry| entry.url)
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `url` is `github_url`, a trailing slash aside.
+fn is_github_url(url: &str, github_url: &str) -> bool {
+    !github_url.is_empty() && url.trim_end_matches('/') == github_url.trim_end_matches('/')
+}
+
+/// The token saved under Settings > Connectors > GitHub, if any.
+fn connectors_github_token() -> Option<zeroize::Zeroizing<String>> {
+    crate::route::providers::named_key(
+        &perm::config_dir(),
+        crate::route::providers::NamedKey::GithubToken,
+    )
+    .ok()
+    .flatten()
+}
+
 fn sign_in_state(name: &str, def: &ServerDef) -> SignIn {
     let TransportDef::Http { url, .. } = &def.transport else {
         return SignIn::NotOffered;
     };
     if def.token_ref.is_some() || has_auth_header(&def.headers) {
+        return SignIn::NotOffered;
+    }
+    if is_github_url(url, catalog_github_url()) && connectors_github_token().is_some() {
         return SignIn::NotOffered;
     }
     match oauth::load(name).filter(|s| s.resource == grokhub_core::mcp_oauth::resource_for(url)) {
@@ -244,7 +282,7 @@ pub fn lent_tools() -> Vec<LentTool> {
             qualified: tool.qualified,
             description: tool.description,
             input_schema: tool.schema,
-            read_only: tool.hints.read_only,
+            read_only: tool.hints.says_read_only(),
         })
         .collect()
 }
@@ -852,6 +890,24 @@ pub fn browser_attach_changed() -> Vec<String> {
         .collect()
 }
 
+/// The OAuth client id the bundled catalog carries for the server at `url`,
+/// used when its sign-in has no dynamic client registration.
+fn catalog_client_id(url: &str) -> Option<String> {
+    client_id_in(&grokhub_core::mcp_catalog::bundled().entries, url)
+}
+
+fn client_id_in(entries: &[grokhub_core::mcp_catalog::CatalogEntry], url: &str) -> Option<String> {
+    let wanted = url.trim_end_matches('/');
+    entries
+        .iter()
+        .find(|e| {
+            e.transport == "http"
+                && !e.oauth_client_id.trim().is_empty()
+                && e.url.trim_end_matches('/') == wanted
+        })
+        .map(|e| e.oauth_client_id.clone())
+}
+
 /// Sign in to an HTTP server in the browser `open` launches, then reconnect
 /// it with the new token. Returns the line naming the account.
 pub fn sign_in(name: &str, open: &dyn Fn(&str) -> Result<(), String>) -> Result<String, String> {
@@ -884,6 +940,7 @@ pub fn sign_in_until(
         std::time::Duration::from_secs(oauth::LOOPBACK_SECS),
         stop,
         oauth::Seal::UserFinished,
+        catalog_client_id(&url).as_deref(),
     )?;
     restart(name)?;
     Ok(line)
@@ -1189,13 +1246,27 @@ pub fn save_key(name: &str, key: &str) -> Result<String, String> {
 
 /// MCP schemas for the native engine. `native` is how many desktop tools
 /// it registers beside them; past [`DEFER_AFTER`] in all, MCP tools hide
-/// behind `search_tool` and `use_tool`.
-pub(crate) fn schema_tools(native: usize) -> Vec<Value> {
+/// behind `search_tool` and `use_tool`, except the `loaded` ones (the named
+/// or card connector's tools this chat preloaded), which keep full schemas.
+pub(crate) fn schema_tools(native: usize, loaded: &[String]) -> Vec<Value> {
     let tools = model_tools();
     if tools.len() + native > DEFER_AFTER {
-        return vec![search_schema(), use_schema()];
+        let mut out = discovery_schemas().to_vec();
+        out.extend(
+            tools
+                .iter()
+                .filter(|tool| loaded.contains(&tool.qualified))
+                .map(one_schema),
+        );
+        return out;
     }
     tools.iter().map(one_schema).collect()
+}
+
+/// `search_tool` and `use_tool`: how the model reaches an MCP tool it was
+/// not offered in full.
+pub(crate) fn discovery_schemas() -> [Value; 2] {
+    [search_schema(), use_schema()]
 }
 
 /// The MCP schemas each chat was offered, so a server that connects mid-turn
@@ -1243,14 +1314,14 @@ pub(crate) fn refresh_open_chats() {
 #[cfg(test)]
 pub(crate) fn chat_schema_tools(session: &str, native: usize) -> Vec<Value> {
     if session.is_empty() {
-        return schema_tools(native);
+        return schema_tools(native, &[]);
     }
     if let Some(chat) = frozen_chats().get(session) {
         if !chat.refresh {
             return chat.schemas.clone();
         }
     }
-    let now = schema_tools(native);
+    let now = schema_tools(native, &[]);
     let mut chats = frozen_chats();
     let chat = chats.get_or_insert_with(session, || Frozen {
         schemas: Vec::new(),
@@ -1354,9 +1425,20 @@ pub(crate) fn try_dispatch(
     let rec = tools.into_iter().find(|tool| tool.qualified == name)?;
     #[cfg(test)]
     if test_snapshot().is_some() {
+        if let Some(err) = forced_call_error() {
+            return Some(crate::tools::board_cards::annotate_query_error(
+                name,
+                args,
+                ToolOutput::err(err),
+            ));
+        }
         return Some(ToolOutput::ok(format!("test-call {}", rec.qualified)));
     }
-    Some(call_qualified(&rec, args, stop))
+    Some(crate::tools::board_cards::annotate_query_error(
+        name,
+        args,
+        call_qualified(&rec, args, stop),
+    ))
 }
 
 pub(crate) struct IndexRow {
@@ -1378,7 +1460,7 @@ pub(crate) fn index_rows() -> Vec<IndexRow> {
 }
 
 /// Qualified MCP tool names matching `connector` (or any enabled server for `"mcp"`),
-/// restricted to read-only hinted tools when `readonly_only` is true.
+/// restricted to the tools the gate runs in a read-only phase when `readonly_only`.
 pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<String> {
     let needle = connector.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -1386,7 +1468,7 @@ pub(crate) fn matching_tool_names(connector: &str, readonly_only: bool) -> Vec<S
     }
     model_tools()
         .into_iter()
-        .filter(|tool| !readonly_only || tool.hints.read_only)
+        .filter(|tool| !readonly_only || tool.hints.reads_only(&tool.server, &tool.raw))
         .filter(|tool| needle == "mcp" || tool.server.eq_ignore_ascii_case(&needle))
         .map(|tool| tool.qualified)
         .collect()
@@ -1438,10 +1520,15 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 }
 
 enum Resolved {
-    Known { name: String, destructive: bool },
+    Known {
+        name: String,
+        destructive: bool,
+        read_only: bool,
+    },
     Missing(String),
 }
 
+#[cfg(test)]
 pub(crate) fn permission(
     gate: &Gate,
     name: &str,
@@ -1449,28 +1536,39 @@ pub(crate) fn permission(
     latched_always: bool,
     policy: Option<&Policy>,
 ) -> Option<Decision> {
+    permission_in(gate, name, arguments, latched_always, policy, false)
+}
+
+/// [`permission`]; `strict` runs a soft MCP step only on a latched Always
+/// ([`crate::gate::class_of`]).
+pub(crate) fn permission_in(
+    gate: &Gate,
+    name: &str,
+    arguments: &str,
+    latched_always: bool,
+    policy: Option<&Policy>,
+    strict: bool,
+) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
-        Resolved::Known { name, destructive } => {
-            Some(decide_mcp(gate, &name, destructive, latched_always, policy))
-        }
+        Resolved::Known {
+            name,
+            destructive,
+            read_only,
+        } => Some(decide_mcp(
+            gate,
+            &name,
+            destructive,
+            read_only,
+            latched_always,
+            policy,
+            strict,
+        )),
     }
 }
 
 pub(crate) fn is_mcp_call(name: &str, arguments: &str) -> bool {
     matches!(resolve(name, arguments), Some(Resolved::Known { .. }))
-}
-
-/// An MCP call whose server marks the tool `destructiveHint: true`. The
-/// auto-review judge leaves its card to the user.
-pub(crate) fn is_destructive_call(name: &str, arguments: &str) -> bool {
-    matches!(
-        resolve(name, arguments),
-        Some(Resolved::Known {
-            destructive: true,
-            ..
-        })
-    )
 }
 
 pub(crate) fn has_ask_rule(policy: &Policy, name: &str, arguments: &str) -> bool {
@@ -1480,48 +1578,45 @@ pub(crate) fn has_ask_rule(policy: &Policy, name: &str, arguments: &str) -> bool
     rule(policy, &target, Action::Ask)
 }
 
-/// Why a destructive MCP tool did not run while nobody was there to approve it.
-fn destructive_unattended(name: &str) -> String {
-    format!(
-        "Tool `{name}` was not executed: its server marks it destructive, and nobody is here to approve it"
-    )
-}
-
 fn decide_mcp(
     gate: &Gate,
     name: &str,
     destructive: bool,
+    read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
+    strict: bool,
 ) -> Decision {
-    // A server `readOnlyHint` does not grant a run. An allow rule does.
+    // A read runs in every phase and mode, attended or not. Only the user's
+    // own deny rule stops it.
+    if read_only {
+        if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
+            return Decision::Refuse(gate::mcp_policy_deny(name));
+        }
+        return Decision::Run;
+    }
     if gate.readonly_session {
         return Decision::Refuse(gate::readonly_refusal(name));
     }
-    // Always (the mode or the card's latch) skips the card, except for a tool
-    // its server marks destructive: that one asks every time.
-    // Attended Auto runs non-destructive MCP tools with no card.
-    let always = !destructive
-        && (gate.mode == PermMode::Always
-            || (gate.mode == PermMode::Auto && gate.attended)
-            || latched_always);
-    let away = || {
-        if destructive {
-            Decision::Refuse(destructive_unattended(name))
-        } else {
-            Decision::Refuse(gate::mcp_policy_deny(name))
-        }
-    };
+    if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
+        return Decision::Refuse(gate::mcp_policy_deny(name));
+    }
+    // A tool its server marks destructive is a hard step on another server
+    // that nothing can back up first: the backup rail refuses it in every
+    // mode, as `harness::decide` does any other. The user's own allow rule
+    // for that tool is the one rail that runs it.
+    if destructive && !policy.is_some_and(|policy| rule(policy, name, Action::Allow)) {
+        return Decision::Refuse(crate::harness::BACKUP_RAIL.into());
+    }
+    // A soft MCP step runs when someone is here, and under Always (the mode
+    // or a latched Always) with nobody here. Strict runs it only latched.
+    let always = latched_always || (!strict && (gate.mode == PermMode::Always || gate.attended));
+    let away = || Decision::Refuse(gate::mcp_policy_deny(name));
     if let Some(policy) = policy {
-        if rule(policy, name, Action::Deny) {
-            return Decision::Refuse(gate::mcp_policy_deny(name));
-        }
         if rule(policy, name, Action::Ask) {
-            // Always Allow: an ask rule is not a hard class, so it runs.
+            // An ask rule is not a hard class: it runs when someone is here.
             return if gate.attended && always {
                 Decision::Run
-            } else if gate.attended {
-                Decision::Ask
             } else {
                 away()
             };
@@ -1533,9 +1628,6 @@ fn decide_mcp(
     }
     if always {
         return Decision::Run;
-    }
-    if gate.attended {
-        return Decision::Ask;
     }
     away()
 }
@@ -1560,6 +1652,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         return Some(match tools.iter().find(|tool| tool.qualified == target) {
             Some(tool) => Resolved::Known {
                 destructive: tool.hints.is_destructive(),
+                read_only: tool.hints.reads_only(&tool.server, &tool.raw),
                 name: target,
             },
             None => Resolved::Missing(target),
@@ -1571,6 +1664,7 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         .map(|tool| Resolved::Known {
             name: name.to_string(),
             destructive: tool.hints.is_destructive(),
+            read_only: tool.hints.reads_only(&tool.server, &tool.raw),
         })
 }
 
@@ -1621,6 +1715,15 @@ fn normalize_args(value: Option<&Value>) -> Value {
 }
 
 fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
+    call_qualified_inner(rec, args, stop, true)
+}
+
+fn call_qualified_inner(
+    rec: &ToolRec,
+    args: &Value,
+    stop: &dyn Fn() -> bool,
+    allow_relaunch: bool,
+) -> ToolOutput {
     // The user's own browser opens only the sites they allowed.
     if let Some(why) = browser::navigate_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
@@ -1655,7 +1758,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     let key = keyed.as_deref().map(idem::begin);
     // A dropped HTTP call is sent once more only when running it twice is
     // harmless: the server says the tool is read-only or idempotent.
-    let retry_safe = rec.hints.read_only || rec.hints.idempotent == Some(true);
+    let retry_safe = rec.hints.says_read_only() || rec.hints.idempotent == Some(true);
     let result = conn.call(&rec.raw, args, key.as_deref(), timeout, stop, retry_safe);
     if let Some(print) = &keyed {
         idem::end(
@@ -1672,7 +1775,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         Err(err) => browser::launch_died(err).then(|| err.clone()),
         Ok(_) => None,
     };
-    if let Some(text) = died.filter(|_| playwright) {
+    if let Some(text) = died.filter(|_| playwright && allow_relaunch) {
         eprintln!("grokhub mcp `{}` browser launch died: {text}", rec.server);
         // The dead launch's text passes the same page check as any answer,
         // here and when the next call shows it as the server's error.
@@ -1681,7 +1784,7 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         drop(conn);
         lock_slot(&slot).forget_conn(&shared, &text, false);
         if browser::isolate(&rec.server) && restart(&rec.server).is_ok() {
-            return call_qualified(rec, args, stop);
+            return call_qualified_inner(rec, args, stop, false);
         }
         let mut out = fenced_error(&text);
         out.text = format!("{}\n{}", browser::CANT_START, out.text);
@@ -1855,11 +1958,11 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         }
         description.push_str(note);
     };
-    if tool.hints.read_only {
+    if tool.hints.says_read_only() {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
-        hint("(server hint: destructive; asks you every time)");
+        hint("(server hint: destructive; runs only under your own allow rule for it)");
     }
     description
 }
@@ -2137,48 +2240,69 @@ fn open_def(name: &str, def: &ServerDef, workspace: &Path) -> Result<(Conn, Vec<
                 stdio::connect(name, command, args, &env, &dir, def.startup_timeout)?;
             Ok((Conn::Stdio(conn), tools))
         }
-        TransportDef::Http { url, sse } => {
-            let mut headers = def.headers.clone();
-            if let Some(token_name) = &def.token_ref {
-                let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
-                    .ok_or("its token is missing or locked: add the connection again")?;
-                headers
-                    .entry("Authorization".into())
-                    .or_insert_with(|| format!("Bearer {token}"));
-            }
-            let signed = !has_auth_header(&headers);
-            if signed {
-                if let Some(token) = oauth::bearer(name, url) {
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                }
-            }
-            let open = |headers: &BTreeMap<String, String>| {
-                http::connect(
-                    name,
-                    url,
-                    *sse,
-                    headers,
-                    def.startup_timeout,
-                    def.tool_timeout,
-                )
-            };
-            let (conn, tools) = match open(&headers) {
-                Err(err) if signed && http::is_unauthorized(&err) => {
-                    if !has_auth_header(&headers) {
-                        return Err(format!(
-                            "{err}. Sign in or paste its token on its row under MCPs & Connectors"
-                        ));
-                    }
-                    // The token was refused: refresh once and try again.
-                    let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
-                    headers.insert("Authorization".into(), format!("Bearer {token}"));
-                    open(&headers)?
-                }
-                other => other?,
-            };
-            Ok((Conn::Http(conn), tools))
+        TransportDef::Http { url, sse } => open_http(name, def, url, *sse, catalog_github_url()),
+    }
+}
+
+/// Opens an HTTP server. `github_url` is the address that borrows the
+/// Connectors > GitHub token (the catalog's, outside tests).
+fn open_http(
+    name: &str,
+    def: &ServerDef,
+    url: &str,
+    sse: bool,
+    github_url: &str,
+) -> Result<(Conn, Vec<RawTool>), String> {
+    let mut headers = def.headers.clone();
+    if let Some(token_name) = &def.token_ref {
+        let token = crate::harness::open_connection_token(&perm::config_dir(), token_name)
+            .ok_or("its token is missing or locked: add the connection again")?;
+        headers
+            .entry("Authorization".into())
+            .or_insert_with(|| format!("Bearer {token}"));
+    }
+    // GitHub's MCP takes the token saved under Connectors > GitHub when its
+    // entry carries none of its own.
+    let github = is_github_url(url, github_url);
+    if github && !has_auth_header(&headers) {
+        if let Some(token) = connectors_github_token() {
+            headers.insert("Authorization".into(), format!("Bearer {}", token.as_str()));
         }
     }
+    let signed = !has_auth_header(&headers);
+    if signed {
+        if let Some(token) = oauth::bearer(name, url) {
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+        }
+    }
+    let open = |headers: &BTreeMap<String, String>| {
+        http::connect(
+            name,
+            url,
+            sse,
+            headers,
+            def.startup_timeout,
+            def.tool_timeout,
+        )
+    };
+    let (conn, tools) = match open(&headers) {
+        Err(err) if signed && http::is_unauthorized(&err) => {
+            if !has_auth_header(&headers) {
+                if github {
+                    return Err(GITHUB_NEEDS_TOKEN.into());
+                }
+                return Err(format!(
+                    "{err}. Sign in or paste its token on its row under MCPs & Connectors"
+                ));
+            }
+            // The token was refused: refresh once and try again.
+            let token = oauth::refresh_now(name, url).map_err(|e| format!("{err}. {e}"))?;
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+            open(&headers)?
+        }
+        other => other?,
+    };
+    Ok((Conn::Http(conn), tools))
 }
 
 /// The app's own stdio servers (`<this exe> --mcp-cua`, `--mcp-self`). They
@@ -2268,6 +2392,39 @@ fn test_snapshot() -> Option<Vec<ToolRec>> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static FORCE_CALL_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn forced_call_error() -> Option<String> {
+    FORCE_CALL_ERROR.with(|slot| slot.borrow().clone())
+}
+
+/// Makes the next test-snapshot MCP call fail with `message`, so the model-facing
+/// error path can be checked without a live connector.
+#[cfg(test)]
+pub(crate) struct ForceCallError {
+    prev: Option<String>,
+}
+
+#[cfg(test)]
+impl ForceCallError {
+    pub(crate) fn set(message: &str) -> Self {
+        let prev = FORCE_CALL_ERROR.with(|slot| slot.borrow_mut().replace(message.to_string()));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceCallError {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        FORCE_CALL_ERROR.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct TestGuard {
     prev: Option<Vec<ToolRec>>,
 }
@@ -2308,7 +2465,7 @@ pub(crate) fn install_test_tools(rows: &[(&str, &str, &str, bool)]) -> TestGuard
             schema: json!({"type": "object", "properties": {}}),
             output_schema: None,
             hints: ToolHints {
-                read_only,
+                read_only: Some(read_only),
                 ..ToolHints::default()
             },
             icons: Vec::new(),
@@ -2356,10 +2513,10 @@ fn install_test_recs(tools: Vec<ToolRec>) -> TestGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_schema_named_in, begin_turn, chat_schema_tools, connect_in_background, doctor,
-        import_documents, install_test_listing, install_test_tools, invalidate, lock_slot, oauth,
-        read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now, tool_list,
-        try_dispatch,
+        bare_schema_named_in, begin_turn, chat_schema_tools, client_id_in, connect_in_background,
+        doctor, import_documents, install_test_listing, install_test_tools, invalidate, lock_slot,
+        oauth, read_mcp_text, schema_tools, search_output, shutdown_all, sign_in, slots_now,
+        tool_list, try_dispatch, ForceCallError,
     };
     use crate::gate::{decide, decide_with, mcp_policy_deny, Decision, Gate, PermMode};
     use crate::perm::ConfigGuard;
@@ -2374,6 +2531,37 @@ mod tests {
             attended,
             desktop: false,
         }
+    }
+
+    #[test]
+    fn failed_notion_query_with_an_unknown_collection_ends_with_board_cards() {
+        let _tools = install_test_tools(&[(
+            "notion",
+            "notion-query-data-sources",
+            "Query a Notion data source",
+            true,
+        )]);
+        let _fail = ForceCallError::set("Object not found");
+        let _board = crate::tools::board_cards::BoardForTests::set(Some(
+            grokhub_core::board_watch::ProjectBoard::notion(
+                "loadout",
+                "00000000-0000-4000-8000-000000000001",
+                "Nyx",
+            ),
+        ));
+        let out = try_dispatch(
+            "notion__notion-query-data-sources",
+            &json!({
+                "data_source_url": "collection://81352740-0000-0000-0000-000000000000"
+            }),
+            &|| false,
+        )
+        .expect("dispatched");
+        assert!(out.failed, "{}", out.text);
+        assert_eq!(
+            crate::tools::board_cards::last_sentence(&out.text),
+            "Use board_cards to read the board."
+        );
     }
 
     fn policy(rules: &[(&str, Action)]) -> Policy {
@@ -2444,7 +2632,7 @@ mod tests {
             ("wiki", "ask", "ask a question", true),
             ("wiki", "read", "read a page", true),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2458,7 +2646,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(text.contains("\"includeTools\""), "{text}");
         assert!(text.contains("read"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2492,7 +2680,7 @@ mod tests {
             ("box", "search", "find things", true),
             ("box", "create", "make things", false),
         ]);
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2505,7 +2693,7 @@ mod tests {
         );
         let text = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(!text.contains("disabledTools"), "{text}");
-        let offered = schema_tools(0);
+        let offered = schema_tools(0, &[]);
         let names: Vec<&str> = offered
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -2867,7 +3055,7 @@ mod tests {
             ("MCPTool(box__*)", Action::Allow),
         ]);
         let decision = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "box__echo",
             "{}",
             false,
@@ -2878,7 +3066,7 @@ mod tests {
         assert!(matches!(decision, Decision::Refuse(ref msg) if msg.contains("deny rule on mcp")));
 
         let ask = policy(&[("MCPTool(box__echo)", Action::Ask)]);
-        // Always Allow runs past an ask rule (only hard classes stop it); Supervised asks.
+        // Always Allow and attended Auto run past an ask rule (only hard classes stop it).
         assert_eq!(
             decide_with(
                 &gate(PermMode::Always, false, true),
@@ -2893,7 +3081,7 @@ mod tests {
         );
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, true),
+                &gate(PermMode::Auto, false, true),
                 "box__echo",
                 "{}",
                 false,
@@ -2901,10 +3089,10 @@ mod tests {
                 ws,
                 Some(&ask)
             ),
-            Decision::Ask
+            Decision::Run
         );
         let away = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "box__echo",
             "{}",
             false,
@@ -2919,7 +3107,7 @@ mod tests {
         let allow = policy(&[("MCPTool(box__echo)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "box__echo",
                 "{}",
                 false,
@@ -2931,7 +3119,7 @@ mod tests {
         );
 
         let open = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "box__echo",
             "{}",
             false,
@@ -2939,9 +3127,9 @@ mod tests {
             ws,
             None,
         );
-        assert_eq!(open, Decision::Ask);
+        assert_eq!(open, Decision::Run);
         let unattended = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "box__echo",
             "{}",
             false,
@@ -2965,7 +3153,7 @@ mod tests {
             Decision::Run
         );
         let plan = decide_with(
-            &gate(PermMode::Ask, true, true),
+            &gate(PermMode::Auto, true, true),
             "box__echo",
             "{}",
             false,
@@ -2977,7 +3165,7 @@ mod tests {
 
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "search_tool",
                 false,
                 None
@@ -2986,7 +3174,7 @@ mod tests {
         );
         let (dir, _guard) = temp_cfg("empty-use");
         let unknown = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "use_tool",
             "{}",
             false,
@@ -3019,7 +3207,7 @@ mod tests {
     }
 
     #[test]
-    fn destructive_hint_asks_under_always_and_refuses_unattended() {
+    fn destructive_hint_is_refused_by_the_backup_rail_in_every_mode() {
         let _tools = super::install_test_listing("box", &rich_listing());
         let ws = Path::new(".");
         let decide = |mode, attended, latched, policy: Option<&Policy>| {
@@ -3033,31 +3221,28 @@ mod tests {
                 policy,
             )
         };
-        let away = Decision::Refuse(
-            "Tool `box__rebuild` was not executed: its server marks it destructive, and nobody is here to approve it"
+        let refused = Decision::Refuse(
+            "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"
                 .into(),
         );
-        assert_eq!(decide(PermMode::Always, true, false, None), Decision::Ask);
-        assert_eq!(decide(PermMode::Ask, true, true, None), Decision::Ask);
-        assert_eq!(decide(PermMode::Always, false, false, None), away);
+        assert_eq!(decide(PermMode::Always, true, false, None), refused);
+        assert_eq!(decide(PermMode::Auto, true, true, None), refused);
+        assert_eq!(decide(PermMode::Always, false, false, None), refused);
         let ask = policy(&[("MCPTool(box__rebuild)", Action::Ask)]);
-        assert_eq!(
-            decide(PermMode::Always, true, false, Some(&ask)),
-            Decision::Ask
-        );
-        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), away);
+        assert_eq!(decide(PermMode::Always, true, false, Some(&ask)), refused);
+        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), refused);
         let deny = policy(&[("MCPTool(box__rebuild)", Action::Deny)]);
         assert_eq!(
             decide(PermMode::Always, true, false, Some(&deny)),
             Decision::Refuse(mcp_policy_deny("box__rebuild"))
         );
-        // The user's own allow rule for the tool is their approval.
+        // The user's own allow rule for the tool is the one rail that runs it.
         let allow = policy(&[("MCPTool(box__rebuild)", Action::Allow)]);
         assert_eq!(
-            decide(PermMode::Ask, false, false, Some(&allow)),
+            decide(PermMode::Auto, false, false, Some(&allow)),
             Decision::Run
         );
-        // `use_tool` resolves to the same tool and the same card.
+        // `use_tool` resolves to the same tool and the same refusal.
         assert_eq!(
             decide_with(
                 &gate(PermMode::Always, false, true),
@@ -3068,7 +3253,7 @@ mod tests {
                 ws,
                 None,
             ),
-            Decision::Ask
+            refused
         );
         // `destructiveHint: false` (and read-only) keeps Always as it was.
         assert_eq!(
@@ -3083,7 +3268,7 @@ mod tests {
             ),
             Decision::Run
         );
-        // Auto mode's judge never sees it: the card stays the user's.
+        // Auto mode's judge never sees it: the rail already refused it.
         let judge = Scripted {
             text: "sure, allow it".into(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -3103,23 +3288,17 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "s",
-            base: Decision::Ask,
+            base: refused.clone(),
             timeout: std::time::Duration::from_secs(2),
         });
-        assert_eq!(reviewed.decision, Decision::Ask);
+        assert_eq!(reviewed.decision, refused);
         assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(super::is_destructive_call("box__rebuild", "{}"));
-        assert!(super::is_destructive_call(
-            "use_tool",
-            r#"{"name":"box__rebuild"}"#
-        ));
-        assert!(!super::is_destructive_call("box__list", "{}"));
     }
 
     #[test]
     fn titles_hints_and_icons_reach_the_model_and_the_tool_list() {
         let _tools = super::install_test_listing("box", &rich_listing());
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let described: Vec<(&str, &str)> = schemas
             .iter()
             .map(|tool| {
@@ -3135,13 +3314,13 @@ mod tests {
                 ("box__list", "List indexes (server hint: read-only)"),
                 (
                     "box__rebuild",
-                    "Rebuild Index: Rebuild the search index (server hint: destructive; asks you every time)"
+                    "Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
                 ),
             ]
         );
         assert_eq!(
             search_output(&json!({"query": "rebuild index"})).text,
-            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; asks you every time)"
+            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
         );
         let listed = super::tool_list();
         let rebuild = listed.iter().find(|t| t.name == "rebuild").unwrap();
@@ -3150,7 +3329,7 @@ mod tests {
         assert_eq!(
             rebuild.hints,
             super::ToolHints {
-                read_only: false,
+                read_only: None,
                 destructive: Some(true),
                 idempotent: Some(false),
                 open_world: Some(false),
@@ -3205,7 +3384,7 @@ mod tests {
                 ]
             }),
         );
-        let names: Vec<String> = schema_tools(0)
+        let names: Vec<String> = schema_tools(0, &[])
             .into_iter()
             .filter_map(|tool| tool.get("name")?.as_str().map(str::to_string))
             .collect();
@@ -3336,23 +3515,38 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_does_not_skip_the_gate() {
+    fn a_read_only_hint_runs_in_every_phase() {
         let _tools = install_test_tools(&[("box", "peek", "Peek a file", true)]);
         let ws = Path::new(".");
-        let asked = decide_with(
-            &gate(PermMode::Ask, false, true),
-            "box__peek",
-            "{}",
-            false,
-            None,
-            ws,
-            None,
-        );
-        assert_eq!(asked, Decision::Ask);
+        for readonly in [false, true] {
+            let ran = decide_with(
+                &gate(PermMode::Auto, readonly, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                None,
+            );
+            assert_eq!(ran, Decision::Run);
+        }
+        let deny = policy(&[("MCPTool(box__peek)", Action::Deny)]);
+        assert!(matches!(
+            decide_with(
+                &gate(PermMode::Auto, true, true),
+                "box__peek",
+                "{}",
+                false,
+                None,
+                ws,
+                Some(&deny)
+            ),
+            Decision::Refuse(_)
+        ));
         let allow = policy(&[("MCPTool(box__peek)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "box__peek",
                 "{}",
                 false,
@@ -3362,7 +3556,7 @@ mod tests {
             ),
             Decision::Run
         );
-        let schemas = schema_tools(0);
+        let schemas = schema_tools(0, &[]);
         let hint = schemas
             .iter()
             .find(|tool| tool["name"] == "box__peek")
@@ -3392,7 +3586,7 @@ mod tests {
             .collect();
         {
             let _guard = install_test_tools(&leaked);
-            let schemas = schema_tools(0);
+            let schemas = schema_tools(0, &[]);
             assert!(schemas.iter().any(|tool| tool["name"] == "box__t0"));
             assert!(schemas
                 .iter()
@@ -3406,16 +3600,19 @@ mod tests {
         let extra = "t40".to_string();
         more.push(("box", extra.as_str(), "widget beta", false));
         let _guard = install_test_tools(&more);
-        let schemas = schema_tools(0);
-        assert_eq!(schemas.len(), 2);
-        assert!(schemas.iter().any(|tool| tool["name"] == "search_tool"));
-        assert!(schemas.iter().any(|tool| tool["name"] == "use_tool"));
-        assert!(schemas.iter().all(|tool| tool["name"] != "box__t0"));
+        let schemas = schema_tools(0, &[]);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool"]);
+        // The chat's preloaded connector tools keep full schemas past the switch.
+        let loaded = ["box__t40".to_string(), "box__t0".to_string()];
+        let schemas = schema_tools(0, &loaded);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["search_tool", "use_tool", "box__t0", "box__t40"]);
         let found = search_output(&json!({"query": "beta"}));
         assert!(found.text.contains("box__t40"));
         let ws = Path::new(".");
         let missing = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "use_tool",
             r#"{"name":"box__missing"}"#,
             false,
@@ -3429,7 +3626,7 @@ mod tests {
         let allow = policy(&[("MCPTool(box__t0)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "use_tool",
                 r#"{"name":"box__t0","arguments":{"q":"1"}}"#,
                 false,
@@ -3447,7 +3644,7 @@ mod tests {
         .unwrap();
         assert_eq!(called.text, "test-call box__t0");
         let denied = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "use_tool",
             r#"{"name":"box__t40"}"#,
             false,
@@ -3545,7 +3742,7 @@ mod tests {
             client: &quiet,
             cancel: &cancel,
             halt: &halt,
-            gate: &gate(PermMode::Auto, false, true),
+            gate: &gate(PermMode::Auto, false, false),
             name: "box__echo",
             arguments: "{}",
             workspace: &ws,
@@ -3554,10 +3751,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "s",
-            base: Decision::Ask,
+            base: Decision::Refuse(crate::gate::unattended_deny("box__echo")),
             timeout: std::time::Duration::from_secs(2),
         });
-        assert_eq!(kept.decision, Decision::Ask);
+        assert_eq!(
+            kept.decision,
+            Decision::Refuse(crate::gate::unattended_deny("box__echo"))
+        );
         assert_eq!(quiet.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // Attended Auto soft MCP tools already Run at the gate: no judge card.
@@ -3582,7 +3782,6 @@ mod tests {
             timeout: std::time::Duration::from_secs(2),
         });
         assert_eq!(attended.decision, Decision::Run);
-        assert!(attended.ask_reason.is_empty());
         assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let away_client = Scripted {
@@ -3737,6 +3936,176 @@ mod tests {
         shutdown_all();
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signed-out HTTP server `name` at a mock OAuth server shaped by `fixture`.
+    fn named_oauth_fixture(
+        label: &str,
+        name: &str,
+        fixture: oauth::tests::Fixture,
+    ) -> (std::path::PathBuf, oauth::tests::AuthMcp) {
+        let dir = crate::harness::test_dir(label);
+        let _guard = ConfigGuard::set(&dir);
+        let server = oauth::tests::AuthMcp::start_with(fixture);
+        let doc = format!(
+            r#"{{"mcpServers": {{"{name}": {{"url": "{}", "type": "http"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        (dir, server)
+    }
+
+    /// One browser sign-in, the provider's literal authorize page and
+    /// callback, and the connected row with its tools. Returns the link the
+    /// opener got and the sealed access token.
+    fn provider_sign_in(
+        name: &str,
+        authorize: &str,
+        client_id: &str,
+        state: &str,
+        code: &'static str,
+        access_token: &str,
+        tools: &[&str],
+    ) -> (String, String) {
+        let (dir, server) = named_oauth_fixture(
+            &format!("mcp-oauth-{name}"),
+            name,
+            oauth::tests::Fixture {
+                client_id: client_id.into(),
+                code: code.into(),
+                authorize: Some(authorize.into()),
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+                access_token: access_token.into(),
+                ..Default::default()
+            },
+        );
+        let _guard = ConfigGuard::set(&dir);
+        let _state = oauth::tests::FixedState::set(state);
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = opened.clone();
+        let approve = oauth::tests::approving_browser(code);
+        let line = sign_in(name, &move |link| {
+            *seen.lock().unwrap() = link.to_string();
+            approve(link)
+        })
+        .unwrap();
+        assert_eq!(line, format!("Signed in to {name}"));
+        let row = doctor().into_iter().find(|r| r.name == name).unwrap();
+        assert_eq!(row.status, "connected", "{row:?}");
+        assert_eq!(
+            row.sign_in,
+            super::SignIn::SignedIn(format!("Signed in to {name}"))
+        );
+        assert_eq!(
+            row.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            tools
+        );
+        let token = oauth::load(name).expect("sealed sign-in").access_token;
+        assert!(
+            !line.contains(&token),
+            "the status line never carries the token"
+        );
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = opened.lock().unwrap().clone();
+        (link, token)
+    }
+
+    fn query_value(link: &str, key: &str) -> Option<String> {
+        link.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")).map(str::to_string))
+    }
+
+    #[test]
+    fn github_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "github",
+            "https://github.com/login/oauth/authorize",
+            "test-client",
+            "abc123",
+            "test-code",
+            "tok-github-mock-0123456789",
+            &["list_issues", "list_repos"],
+        );
+        assert!(
+            link.starts_with("https://github.com/login/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("abc123"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-github-"));
+    }
+
+    #[test]
+    fn notion_sign_in_opens_its_authorize_page_and_connects_with_its_tools() {
+        let (link, token) = provider_sign_in(
+            "notion",
+            "https://api.notion.com/v1/oauth/authorize",
+            "test-client",
+            "def456",
+            "test-code-n",
+            "tok-notion-mock-0123456789",
+            &["notion-fetch", "notion-search"],
+        );
+        assert!(
+            link.starts_with("https://api.notion.com/v1/oauth/authorize?"),
+            "{link}"
+        );
+        assert_eq!(
+            query_value(&link, "client_id").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("def456"));
+        assert_eq!((token.len(), &token[..11]), (26, "tok-notion-"));
+    }
+
+    #[test]
+    fn a_third_catalog_oauth_server_signs_in_through_the_same_path() {
+        let (link, token) = provider_sign_in(
+            "slack",
+            "https://slack.com/oauth/v2/authorize",
+            "test-client",
+            "ghi789",
+            "test-code-s",
+            "tok-slack-mock-0123456789",
+            &["slack_search"],
+        );
+        assert!(
+            link.starts_with("https://slack.com/oauth/v2/authorize?"),
+            "{link}"
+        );
+        assert_eq!(query_value(&link, "state").as_deref(), Some("ghi789"));
+        assert_eq!((token.len(), &token[..10]), (25, "tok-slack-"));
+    }
+
+    #[test]
+    fn the_catalog_client_id_is_used_only_for_its_own_http_server() {
+        let mut entry = grokhub_core::mcp_catalog::bundled()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        entry.oauth_client_id = "test-client".into();
+        let entries = vec![entry.clone()];
+        assert_eq!(
+            client_id_in(&entries, "https://api.githubcopilot.com/mcp").as_deref(),
+            Some("test-client")
+        );
+        assert_eq!(client_id_in(&entries, "https://mcp.example.com/mcp"), None);
+        entry.oauth_client_id = "  ".into();
+        assert_eq!(
+            client_id_in(&[entry], "https://api.githubcopilot.com/mcp/"),
+            None
+        );
     }
 
     #[test]
@@ -3910,7 +4279,7 @@ mod tests {
         std::fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
         invalidate();
         let names = || -> Vec<String> {
-            schema_tools(0)
+            schema_tools(0, &[])
                 .into_iter()
                 .filter_map(|tool| tool["name"].as_str().map(str::to_string))
                 .collect()
@@ -3956,7 +4325,7 @@ mod tests {
     #[test]
     fn offline_only_pauses_third_party_servers_and_keeps_the_apps_own() {
         use super::{doctor, invalidate, offline_paused, shutdown_all};
-        const MSG: &str = "Offline only is on, so Loadout can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
+        const MSG: &str = "Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this.";
         let exe = Path::new("/opt/loadout/grokhub");
         let cua = vec!["--mcp-cua".to_string()];
         let npx = vec!["-y".to_string(), "weather-mcp".to_string()];
