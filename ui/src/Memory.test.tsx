@@ -355,6 +355,74 @@ describe("Memory", () => {
     expect(screen.queryByLabelText("Project notes")).toBeNull();
   });
 
+  it("a failed load offers Try again, which loads the page", async () => {
+    api.getMemory
+      .mockRejectedValueOnce("The memory store is busy.")
+      .mockResolvedValueOnce(notes());
+    render(<Memory />);
+    expect(await screen.findByText("The memory store is busy.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getMemory).toHaveBeenCalledTimes(2);
+    expect(await screen.findByLabelText("Project notes")).toHaveValue("the build needs node 22\n");
+    expect(screen.queryByText("The memory store is busy.")).toBeNull();
+  });
+
+  it("memory files that fail to load say so and Try again loads them", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.getMemoryFiles.mockReset();
+    api.getMemoryFiles
+      .mockRejectedValueOnce("MEMORY.md is locked.")
+      .mockResolvedValueOnce(memFiles());
+    render(<Memory />);
+    expect(await screen.findByText("The memory files couldn't load.")).toBeInTheDocument();
+    expect(screen.queryByText("Loading memory files…")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("MEMORY.md is locked.");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\n");
+    expect(screen.queryByText("The memory files couldn't load.")).toBeNull();
+    expect(api.getMemoryFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it("a second Forget click while the first is in flight sends nothing", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    let finish: () => void = () => {};
+    api.forgetMemoryRow.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(notes());
+        }),
+    );
+    render(<Memory />);
+    const forget = await screen.findByRole("button", { name: "Forget Has a dog called Biscuit" });
+    await userEvent.click(forget);
+    expect(forget).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit Has a dog called Biscuit" })).toBeDisabled();
+    await userEvent.click(forget);
+    expect(api.forgetMemoryRow).toHaveBeenCalledTimes(1);
+    finish();
+    expect(await screen.findByText("Forgotten.")).toBeInTheDocument();
+  });
+
+  it("Enter saves an edit, Escape cancels it, and an unchanged line can't be saved", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.editMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, text: "Has two dogs" }] }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    const box = screen.getByLabelText("Edit text for Has a dog called Biscuit");
+    expect(box).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Edit text for Has a dog called Biscuit")).toBeNull();
+    expect(api.editMemoryRow).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    await userEvent.clear(screen.getByLabelText("Edit text for Has a dog called Biscuit"));
+    await userEvent.keyboard("Has two dogs{Enter}");
+    expect(api.editMemoryRow).toHaveBeenCalledWith("mem-dog", "Has two dogs");
+    expect(await screen.findByText("Saved in your words.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "About you" })).toHaveTextContent("Has two dogs");
+  });
+
   it("an old guess says it is not used and takes Use it or Forget, with no waiting list", async () => {
     const learned = notes({ rows: [LUNCH] });
     api.getMemory.mockResolvedValue(learned);
@@ -366,7 +434,9 @@ describe("Memory", () => {
     expect(list).toHaveTextContent("Lunch is at noon on Friday");
     expect(list).toHaveTextContent("A guess, not used · you said it in chat (turn 2) · 2026-10-07");
     expect(list).toHaveTextContent("Corrects: Lunch is at noon on Monday");
+    expect(within(list).getByText("Guess")).toBeInTheDocument();
     expect(screen.queryByText(/Waiting for your OK/)).toBeNull();
+    expect(screen.queryByText(/approval/i)).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Use it Lunch is at noon on Friday" }));
     expect(api.approveMemoryRow).toHaveBeenCalledWith("mem-lunch");
@@ -537,13 +607,18 @@ describe("Memory", () => {
     await userEvent.type(box, "Has two dogs");
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(api.editMemoryRow).toHaveBeenCalledWith("mem-dog", "Has two dogs");
+    // The row's buttons come back only once the edit lands; waiting on its
+    // note keeps the next click from racing it.
+    expect(await screen.findByText("Saved in your words.")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Don't use Has a dog called Biscuit" }));
     expect(api.pauseMemoryRow).toHaveBeenCalledWith("mem-dog", true);
+    expect(await screen.findByText("Kept, but not used until you say so.")).toBeInTheDocument();
     await userEvent.click(
       screen.getByRole("button", { name: "Use again Plays after the kids are in bed" }),
     );
     expect(api.pauseMemoryRow).toHaveBeenCalledWith("mem-nights", false);
+    expect(await screen.findByText("In use again.")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Edit Plays after the kids are in bed" }),
       "a paused line is used again before it is edited",

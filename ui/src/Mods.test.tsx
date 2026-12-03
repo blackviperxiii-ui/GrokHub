@@ -36,7 +36,7 @@ const install = vi.hoisted(() => ({
 
 vi.mock("./modsInstallApi", () => install);
 
-import { Mods, NO_GAMES, NOTHING, shortCount, SUBTITLE } from "./Mods";
+import { Mods, NO_GAMES, NOTHING, RAIL_FAILED, shortCount, SUBTITLE } from "./Mods";
 
 function game(over: Partial<ModGame> = {}): ModGame {
   return {
@@ -86,6 +86,14 @@ const RAIL: ModGamesView = {
   cant: [{ key: "apex", name: "Apex Legends", reason: "Easy Anti-Cheat. Mods there can get accounts banned." }],
   status: "Watching 2 games for new mods.",
   offline: false,
+};
+
+const DRAWER = {
+  files: [{ id: "f1", name: "Main file", line: "1.0.0 · 2.0 MB", offer: { kind: "install" }, waiting: false }],
+  blocked: null,
+  needs: [],
+  about: "About it.",
+  note: null,
 };
 
 beforeEach(() => {
@@ -193,8 +201,13 @@ describe("Mods", () => {
     const row = within(await screen.findByRole("region", { name: "For you" }));
     expect(row.getByText("SpaceCore")).toBeInTheDocument();
     expect(row.getByText("Trending now")).toBeInTheDocument();
+    install.modsFiles.mockResolvedValue(DRAWER);
     await user.click(row.getByRole("button", { name: "View" }));
     await waitFor(() => expect(api.modsBrowse).toHaveBeenCalledWith("stardew", "nexus", "trending", 0));
+    // View opens the card's own mod, though Trending's first page doesn't list it.
+    const drawer = within(await screen.findByRole("complementary", { name: "SpaceCore details" }));
+    expect(await drawer.findByText("1.0.0 · 2.0 MB")).toBeInTheDocument();
+    expect(install.modsFiles).toHaveBeenCalledWith("stardew", "nexus", "77", "The fastest rendering optimization mod.");
     await user.click(row.getByRole("button", { name: "Not for me" }));
     expect(api.modsNotForMe).toHaveBeenCalledWith("nexus", "77");
     await waitFor(() => expect(screen.queryByRole("region", { name: "For you" })).not.toBeInTheDocument());
@@ -254,5 +267,39 @@ describe("Mods", () => {
       expect(list.querySelectorAll("img.mods-icon")).toHaveLength(1);
       expect(list.querySelectorAll("div.mods-icon.placeholder")).toHaveLength(3);
     });
+  });
+
+  it("says when the games can't be read, and Retry reads them again", async () => {
+    const user = userEvent.setup();
+    api.modsGames.mockRejectedValueOnce("Mods is off on this device.");
+    render(<Mods />);
+    const line = await screen.findByText(`${RAIL_FAILED} Mods is off on this device.`, { exact: false });
+    expect(screen.queryByText("Loading your games…")).not.toBeInTheDocument();
+    await user.click(within(line).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("navigation", { name: "Moddable games" })).toBeInTheDocument();
+    expect(api.modsGames).toHaveBeenCalledTimes(2);
+    expect(api.modsForYou).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Couldn't read the games/)).not.toBeInTheDocument();
+  });
+
+  it("puts the drawer beside the list, closes it with Escape and when the source changes", async () => {
+    const user = userEvent.setup();
+    install.modsFiles.mockResolvedValue(DRAWER);
+    const { container } = render(<Mods />);
+    const list = within(await screen.findByRole("list", { name: "Mods" }));
+    expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse");
+    await user.click(list.getAllByRole("button", { name: "View" })[0]);
+    await screen.findByRole("complementary", { name: "Sodium details" });
+    expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse has-drawer");
+    expect(container.querySelector(".mods-browse")?.getAttribute("style")).toBeNull();
+    expect(list.getAllByRole("button", { name: "View" })[0]).toHaveAttribute("aria-expanded", "true");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
+    expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse");
+    await user.click(list.getAllByRole("button", { name: "View" })[0]);
+    await screen.findByRole("complementary", { name: "Sodium details" });
+    await user.click(within(screen.getByRole("group", { name: "Source" })).getByRole("button", { name: "CurseForge" }));
+    expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(api.modsBrowse).toHaveBeenCalledWith("minecraft", "curseforge", "popular", 0));
   });
 });
