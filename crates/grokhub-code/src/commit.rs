@@ -895,7 +895,7 @@ fn log(
             host: host.id().into(),
             branch: place.branch.into(),
             command: command.into(),
-            mode: ship::ShipMode::Ask.id().into(),
+            mode: String::new(),
             approved_by: "user".into(),
             exit,
             summary: summary.into(),

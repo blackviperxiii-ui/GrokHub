@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use super::*;
-use crate::ship::{Hosts, ShipMode};
+use crate::ship::Hosts;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -88,10 +88,9 @@ fn head(f: &Fixture) -> String {
     sh_git(&f.work, &["rev-parse", "HEAD"])
 }
 
-/// Ask mode, with the local origin allowed as a host.
-fn ask() -> CodeShip {
+/// The defaults, with the local origin allowed as a host.
+fn both_hosts() -> CodeShip {
     CodeShip {
-        mode: ShipMode::Ask,
         hosts: Hosts {
             github: true,
             other: true,
@@ -118,7 +117,7 @@ fn a_revert_is_a_new_commit_pushed_through_the_guard() {
     let f = fixture("ok");
     let three = head(&f);
     let short = sh_git(&f.work, &["rev-parse", "--short", &three]);
-    let p = plan(&f.config, &f.work, &ask(), &three);
+    let p = plan(&f.config, &f.work, &both_hosts(), &three);
     assert_eq!(p.blocked, None);
     assert_eq!(p.subject, "three");
     assert_eq!(p.revert_command, format!("git revert --no-edit {three}"));
@@ -127,7 +126,7 @@ fn a_revert_is_a_new_commit_pushed_through_the_guard() {
         "git push --porcelain origin HEAD:refs/heads/fix"
     );
 
-    let done = go(&f, &ask(), &three).unwrap();
+    let done = go(&f, &both_hosts(), &three).unwrap();
     let now = head(&f);
     assert_eq!(
         done.summary,
@@ -163,11 +162,11 @@ fn main_and_the_default_branch_are_never_reverted_and_pushed() {
     sh_git(&f.work, &["switch", "-q", "main"]);
     let one = head(&f);
     let before = origin_sha(&f, "main");
-    let p = plan(&f.config, &f.work, &ask(), &one);
+    let p = plan(&f.config, &f.work, &both_hosts(), &one);
     let why =
         "main is the main or default branch. The app never pushes to it; make a branch first.";
     assert_eq!(p.blocked.as_deref(), Some(why));
-    assert_eq!(go(&f, &ask(), &one), Err(why.to_string()));
+    assert_eq!(go(&f, &both_hosts(), &one), Err(why.to_string()));
     // Nothing changed, here or on origin.
     assert_eq!(head(&f), one);
     assert_eq!(origin_sha(&f, "main"), before);
@@ -177,13 +176,10 @@ fn main_and_the_default_branch_are_never_reverted_and_pushed() {
 }
 
 #[test]
-fn it_always_asks_even_in_auto_beta() {
+fn it_always_asks() {
     let f = fixture("ask");
     let three = head(&f);
-    let cfg = CodeShip {
-        mode: ShipMode::AutoBeta,
-        ..ask()
-    };
+    let cfg = both_hosts();
     let p = plan(&f.config, &f.work, &cfg, &three);
     let out = revert(
         &f.config,
@@ -203,11 +199,11 @@ fn a_confirm_for_another_commit_or_branch_is_refused() {
     let f = fixture("stale");
     let three = head(&f);
     let two = sh_git(&f.work, &["rev-parse", "HEAD~1"]);
-    let p = plan(&f.config, &f.work, &ask(), &two);
+    let p = plan(&f.config, &f.work, &both_hosts(), &two);
     let wrong = revert(
         &f.config,
         &f.work,
-        &ask(),
+        &both_hosts(),
         &three,
         true,
         &p.revert_command,
@@ -217,11 +213,11 @@ fn a_confirm_for_another_commit_or_branch_is_refused() {
         wrong,
         Err("The branch changed since you confirmed. Check the commands and confirm again.".into())
     );
-    let p = plan(&f.config, &f.work, &ask(), &three);
+    let p = plan(&f.config, &f.work, &both_hosts(), &three);
     let other = revert(
         &f.config,
         &f.work,
-        &ask(),
+        &both_hosts(),
         &three,
         true,
         &p.revert_command,
@@ -238,7 +234,9 @@ fn dirty_trees_merges_and_strangers_are_refused() {
     let three = head(&f);
     std::fs::write(f.work.join("a.txt"), "local edit\n").unwrap();
     assert_eq!(
-        plan(&f.config, &f.work, &ask(), &three).blocked.as_deref(),
+        plan(&f.config, &f.work, &both_hosts(), &three)
+            .blocked
+            .as_deref(),
         Some("Commit or stash your changes first; a revert needs a clean working tree.")
     );
     sh_git(&f.work, &["checkout", "--", "a.txt"]);
@@ -247,7 +245,7 @@ fn dirty_trees_merges_and_strangers_are_refused() {
         plan(
             &f.config,
             &f.work,
-            &ask(),
+            &both_hosts(),
             "0123456789abcdef0123456789abcdef01234567"
         )
         .blocked
@@ -255,7 +253,9 @@ fn dirty_trees_merges_and_strangers_are_refused() {
         Some("That commit isn't on this branch.")
     );
     assert_eq!(
-        plan(&f.config, &f.work, &ask(), "HEAD").blocked.as_deref(),
+        plan(&f.config, &f.work, &both_hosts(), "HEAD")
+            .blocked
+            .as_deref(),
         Some("That commit isn't on this branch.")
     );
 
@@ -270,7 +270,9 @@ fn dirty_trees_merges_and_strangers_are_refused() {
     );
     let merge = head(&f);
     assert_eq!(
-        plan(&f.config, &f.work, &ask(), &merge).blocked.as_deref(),
+        plan(&f.config, &f.work, &both_hosts(), &merge)
+            .blocked
+            .as_deref(),
         Some("That's a merge commit. The Code tab reverts one commit at a time.")
     );
     assert_eq!(head(&f), merge);
@@ -282,7 +284,7 @@ fn a_conflict_stops_and_leaves_the_tree_as_it_was() {
     let two = sh_git(&f.work, &["rev-parse", "HEAD~1"]);
     let three = head(&f);
     assert_eq!(
-        go(&f, &ask(), &two),
+        go(&f, &both_hosts(), &two),
         Err("The revert hit a conflict, so it was stopped and nothing changed. Fix it by hand, or revert a newer commit first.".into())
     );
     assert_eq!(head(&f), three);

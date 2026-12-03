@@ -1,16 +1,15 @@
 //! Code tab slice 5b: the per-project deploy command.
 //!
-//! Off by default. When on, the command runs through the same confirm-and-remember
-//! store as test runs (`code_runs`, kind deploy): Ask mode confirms every run;
-//! Auto-beta runs a remembered command without asking and asks again when the
-//! command text changes. The project's secrets are set in the child's
-//! environment, and the output and the activity line are redacted (held values
-//! first, then the usual token patterns).
+//! Off by default. When on, the saved command runs on the click, with no
+//! confirm, through the same runner as test runs (`code_runs`, kind deploy).
+//! The project's secrets are set in the child's environment, and the output
+//! and the activity line are redacted (held values first, then the usual
+//! token patterns).
 
 use crate::activity::{self as code_activity, Entry, Kind as ActKind};
-use crate::runs::{self as code_runs, Decision, Kind, Mode, RunResult};
+use crate::runs::{self as code_runs, Kind, RunResult};
 use crate::secrets::{self as code_secrets, Vault};
-use crate::ship::{CodeShip, ShipMode};
+use crate::ship::CodeShip;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,8 +22,7 @@ pub const RUN_EVENT: &str = "code-deploy-run";
 
 pub const DISABLED: &str = "Deploy is off for this project. Turn it on in Settings → Code.";
 pub const NO_COMMAND: &str = "Set a deploy command in Settings → Code first.";
-pub const NEEDS_CONFIRM: &str = "This command needs a confirmation first.";
-pub const CHANGED: &str = "The deploy command changed. Look at it and confirm again.";
+pub const CHANGED: &str = "The deploy command changed since it was shown. Check it and try again.";
 
 /// One project's deploy settings. `enabled` is false until the user turns it on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -57,11 +55,6 @@ static WRITE: Mutex<()> = Mutex::new(());
 pub struct Plan {
     pub deploy_enabled: bool,
     pub command: String,
-    pub needs_confirm: bool,
-    /// The command currently remembered for this project, if any.
-    pub remembered: Option<String>,
-    /// `ask` or `autoBeta`.
-    pub mode: String,
     /// Why a deploy can't run now, if it can't.
     pub blocked: Option<String>,
 }
@@ -95,8 +88,7 @@ pub fn settings(config_dir: &Path, repo_key: &str) -> Settings {
         .unwrap_or_default()
 }
 
-/// Save this project's deploy switch and command. The command is trimmed. A
-/// changed command is not remembered, so the next run asks.
+/// Save this project's deploy switch and command. The command is trimmed.
 pub fn save_settings(
     config_dir: &Path,
     repo_key: &str,
@@ -120,17 +112,9 @@ pub fn save_settings(
     Ok(next)
 }
 
-fn run_mode(mode: ShipMode) -> Mode {
-    match mode {
-        ShipMode::Ask => Mode::Ask,
-        ShipMode::AutoBeta => Mode::Auto,
-    }
-}
-
-/// The deploy for this project, and whether it asks first.
-pub fn plan_for_key(config_dir: &Path, repo_key: &str, ship: &CodeShip) -> Result<Plan, String> {
+/// The deploy for this project, and why it can't run when it can't.
+pub fn plan_for_key(config_dir: &Path, repo_key: &str) -> Plan {
     let s = settings(config_dir, repo_key);
-    let remembered = code_runs::remembered(config_dir, Kind::Deploy, repo_key)?;
     let blocked = if !s.deploy_enabled {
         Some(DISABLED.to_string())
     } else if s.command.is_empty() {
@@ -138,29 +122,11 @@ pub fn plan_for_key(config_dir: &Path, repo_key: &str, ship: &CodeShip) -> Resul
     } else {
         None
     };
-    let needs_confirm = match code_runs::check(
-        config_dir,
-        Kind::Deploy,
-        repo_key,
-        &s.command,
-        run_mode(ship.mode),
-    )? {
-        Decision::NeedsConfirm { .. } => true,
-        Decision::Remembered => false,
-    };
-    Ok(Plan {
+    Plan {
         deploy_enabled: s.deploy_enabled,
         command: s.command,
-        needs_confirm,
-        remembered,
-        mode: ship.mode.id().into(),
         blocked,
-    })
-}
-
-/// Forget the remembered deploy command, so the next run asks.
-pub fn forget_for_key(config_dir: &Path, repo_key: &str) -> Result<(), String> {
-    code_runs::forget(config_dir, Kind::Deploy, repo_key)
+    }
 }
 
 /// Where a deploy ran, for the activity line.
@@ -170,17 +136,15 @@ pub struct Where {
     pub branch: String,
 }
 
-/// Run the deploy. `expected` is the command the person was shown; if the
-/// saved command differs now, nothing runs. Project secrets are set in the
-/// child's environment; output and the activity line are redacted.
-#[allow(clippy::too_many_arguments)]
+/// Run the deploy, with no confirm. `expected` is the command the person was
+/// shown; if the saved command differs now, nothing runs. Project secrets are
+/// set in the child's environment; output and the activity line are redacted.
 pub fn run_with(
     config_dir: &Path,
     repo_key: &str,
     workspace: &Path,
     ship: &CodeShip,
     expected: &str,
-    confirmed: bool,
     vault: &dyn Vault,
     place: &Where,
     mut on_chunk: impl FnMut(&str),
@@ -195,23 +159,8 @@ pub fn run_with(
     if expected.trim() != s.command {
         return Err(CHANGED.into());
     }
-    let decision = code_runs::check(
-        config_dir,
-        Kind::Deploy,
-        repo_key,
-        &s.command,
-        run_mode(ship.mode),
-    )?;
-    let approved_by = match decision {
-        Decision::NeedsConfirm { .. } if !confirmed => return Err(NEEDS_CONFIRM.into()),
-        Decision::NeedsConfirm { .. } => "user",
-        Decision::Remembered => "remembered",
-    };
     // A secret with no value stops the deploy before anything runs.
     let secrets = code_secrets::load_values(config_dir, vault, repo_key)?;
-    if approved_by == "user" {
-        code_runs::remember(config_dir, Kind::Deploy, repo_key, &s.command)?;
-    }
     let held = secrets.held();
     let result = code_runs::exec(
         workspace,
@@ -238,8 +187,8 @@ pub fn run_with(
             host: place.host.clone(),
             branch: place.branch.clone(),
             command: s.command.clone(),
-            mode: ship.mode.id().into(),
-            approved_by: approved_by.into(),
+            mode: String::new(),
+            approved_by: "rails".into(),
             exit,
             summary,
         },
@@ -270,14 +219,8 @@ pub fn save_settings_of(
     save_settings(config_dir, &key_of(workspace), next)
 }
 
-pub fn plan(config_dir: &Path, workspace: &Path, ship: &CodeShip) -> Result<Plan, String> {
-    plan_for_key(config_dir, &key_of(workspace), ship)
-}
-
-pub fn forget(config_dir: &Path, workspace: &Path, ship: &CodeShip) -> Result<Plan, String> {
-    let key = key_of(workspace);
-    forget_for_key(config_dir, &key)?;
-    plan_for_key(config_dir, &key, ship)
+pub fn plan(config_dir: &Path, workspace: &Path) -> Plan {
+    plan_for_key(config_dir, &key_of(workspace))
 }
 
 pub fn run(
@@ -285,7 +228,6 @@ pub fn run(
     workspace: &Path,
     ship: &CodeShip,
     expected: &str,
-    confirmed: bool,
     on_chunk: impl FnMut(&str),
 ) -> Result<RunResult, String> {
     let place = Where {
@@ -300,7 +242,6 @@ pub fn run(
         workspace,
         ship,
         expected,
-        confirmed,
         &code_secrets::Keychain,
         &place,
         on_chunk,

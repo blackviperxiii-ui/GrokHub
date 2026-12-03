@@ -5,9 +5,8 @@
 //!   for the skill tool. They can't be switched off and still don't show on
 //!   the Skills tab.
 //! - The agent's own `git push` goes through the Code tab's push guard
-//!   (`grokhub_code::chat_push`, on `ship::guard`): a card every time (a
-//!   push is hard class `ship`, so Auto-beta doesn't skip it), and never
-//!   main, the default branch or a force-push, in any mode.
+//!   (`grokhub_code::chat_push`, on `ship::guard`): never main, the default
+//!   branch or a force-push. A push it lets through runs with no card.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,9 +95,6 @@ fn command_of(arguments: &str) -> Option<String> {
     v.get("command")?.as_str().map(str::to_string)
 }
 
-/// Why the agent's push to a branch set to confirm each push did not run.
-pub const PUSH_NEEDS_CONFIRM: &str = "push guard: this branch is set to confirm each push, and nothing here asks; leave this push for the person to make from the Code tab";
-
 /// What the push guard says about one tool call, `None` when it isn't a push.
 pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -> Option<Decision> {
     if !SHELL_TOOLS.contains(&name) {
@@ -109,9 +105,6 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
     Some(
         match chat_push::decide(config_dir, workspace, &cfg, &command)? {
             Verdict::Run => Decision::Run,
-            // Nothing asks any more, so a push the ship settings want
-            // confirmed stays on the push rail.
-            Verdict::Ask => Decision::Refuse(PUSH_NEEDS_CONFIRM.into()),
             Verdict::Refuse(why) => Decision::Refuse(why),
         },
     )

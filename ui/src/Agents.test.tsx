@@ -31,7 +31,7 @@ const api = vi.hoisted(() => ({
   shipCommit: vi.fn<(conversationId: string, message: string, allowed: string[], command: string) => Promise<Committed>>(),
   shipWaive: vi.fn<(conversationId: string, tree: string, atMs: number, index: number) => Promise<Queue>>(),
   codeTestPlan: vi.fn<(command?: string | null, conversationId?: string) => Promise<CodeTestPlan>>(),
-  codeTestRun: vi.fn<(command: string, confirmed: boolean, conversationId?: string) => Promise<CodeTestResult>>(),
+  codeTestRun: vi.fn<(command: string, conversationId?: string) => Promise<CodeTestResult>>(),
   codeShipPlan: vi.fn<(action: CodeShipAction, conversationId?: string) => Promise<CodeShipPlan>>(),
   codeShipRun:
     vi.fn<
@@ -260,9 +260,7 @@ function pushPlan(action: CodeShipAction, over: Partial<CodeShipPlan> = {}): Cod
     action,
     branch: "work/one",
     command: action === "push" ? PUSH_COMMAND : PR_COMMAND,
-    needsConfirm: true,
     blocked: null,
-    mode: "ask",
     autoBase: "beta",
     appMade: false,
     prUrl: null,
@@ -1476,47 +1474,37 @@ describe("Agents", () => {
     expect(within(scan).getByText("and 3 more")).toBeInTheDocument();
   });
 
-  it("the first Run of a test command asks with the exact command, then runs it in the session", async () => {
+  it("Run runs a new test command in the session on the first click, with no ask", async () => {
     api.getQueue.mockResolvedValue(LEAD_QUEUE);
     api.shipStatus.mockResolvedValue(SHIP_BLOCKED);
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: null });
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 0, output: "ok\n", cut: false, changedFiles: false });
     render(<Agents conversationId="shell-c1" live onAsk={() => {}} />);
 
-    await userEvent.click(await screen.findByRole("button", { name: "Run" }));
-    const ask = await screen.findByRole("alertdialog", { name: "Run the tests?" });
-    expect(within(ask).getByText("cargo test")).toBeInTheDocument();
-    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1"]]);
-    expect(api.codeTestRun).not.toHaveBeenCalled();
-    // Cancel runs nothing.
-    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(api.codeTestRun).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    const run = await screen.findByRole("button", { name: "Run" });
     api.shipStatus.mockResolvedValue(SHIP_READY);
-    await userEvent.click(
-      within(await screen.findByRole("alertdialog", { name: "Run the tests?" })).getByRole("button", { name: "Run" }),
-    );
-    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", true, "shell-c1"]]);
+    await userEvent.click(run);
     const tests = within(screen.getByRole("list", { name: "Checks" })).getByRole("listitem", { name: "Tests" });
     expect(await within(tests).findByText("Tests passed.")).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1"]]);
+    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", "shell-c1"]]);
     // The checks are read again after the run.
     expect(await within(tests).findByText("Passed: cargo test")).toBeInTheDocument();
     expect(api.shipStatus).toHaveBeenCalledTimes(2);
   });
 
-  it("a remembered test command runs with no ask, and a failed or file-changing run says so", async () => {
+  it("a failed or file-changing test run says so", async () => {
     api.getQueue.mockResolvedValue(LEAD_QUEUE);
     api.shipStatus.mockResolvedValue(SHIP_BLOCKED);
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 3, output: "", cut: false, changedFiles: false });
     render(<Agents conversationId="shell-c1" live onAsk={() => {}} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Run" }));
     expect(await screen.findByText("Tests exited with 3.")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", false, "shell-c1"]]);
+    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", "shell-c1"]]);
 
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 0, output: "", cut: false, changedFiles: true });
     await userEvent.click(screen.getByRole("button", { name: "Run" }));
@@ -1880,15 +1868,14 @@ describe("Agents", () => {
     expect(screen.getByText("and 3 more")).toBeInTheDocument();
   });
 
-  it("after the commit, Push asks with the exact command of the commit made here and pushes in the session", async () => {
+  it("after the commit, Push pushes the commit made here in the session, with no confirm", async () => {
     const clean: Review = { ...REVIEW, findings: [{ severity: "info", text: "README:1 reads well" }], blockers: 0 };
     api.getQueue.mockResolvedValue({ ...LEAD_QUEUE, review: clean });
     api.shipStatus.mockResolvedValue(SHIP_COMMITTED);
-    // Even a plan that says no confirm is asked about here.
     api.codeShipPlan.mockImplementation((action) =>
       Promise.resolve(
         action === "push"
-          ? pushPlan("push", { needsConfirm: false })
+          ? pushPlan("push")
           : pushPlan("pr", { blocked: "Push the commit first: the pull request is opened for it." }),
       ),
     );
@@ -1908,15 +1895,12 @@ describe("Agents", () => {
     ]);
     expect(api.codeActivity.mock.calls).toEqual([["shell-c1"]]);
     await userEvent.click(push);
-    const card = await screen.findByRole("group", { name: "Push this branch?" });
-    expect(within(card).getByLabelText("Command to run")).toHaveTextContent(PUSH_COMMAND);
-    expect(api.codeShipRun).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Push" }));
-    expect(api.codeShipRun.mock.calls).toEqual([["push", true, PUSH_COMMAND, "shell-c1"]]);
     expect(await screen.findByText("Pushed 44444444 to work/one on origin.")).toBeInTheDocument();
+    expect(api.codeShipRun.mock.calls).toEqual([["push", PUSH_COMMAND, "shell-c1"]]);
+    expect(screen.queryByRole("group", { name: "Push this branch?" })).toBeNull();
   });
 
-  it("Open PR in the Tasks panel says why it waits, then asks with the gh command, and Cancel opens nothing", async () => {
+  it("Open PR in the Tasks panel says why it waits, then runs the gh command with no confirm", async () => {
     const clean: Review = { ...REVIEW, findings: [{ severity: "info", text: "README:1 reads well" }], blockers: 0 };
     api.getQueue.mockResolvedValue({ ...LEAD_QUEUE, review: clean });
     api.shipStatus.mockResolvedValue(SHIP_COMMITTED);
@@ -1929,14 +1913,20 @@ describe("Agents", () => {
     expect(await screen.findByText("Push the commit first: the pull request is opened for it.")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
 
-    // Once the push went through, the PR asks with the exact command.
-    api.codeShipPlan.mockImplementation((action) => Promise.resolve(pushPlan(action)));
-    await userEvent.click(screen.getByRole("button", { name: "Open PR into beta" }));
-    const card = await screen.findByRole("group", { name: "Open this PR?" });
-    expect(within(card).getByLabelText("Command to run")).toHaveTextContent(PR_COMMAND);
-    await userEvent.click(within(card).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
     expect(api.codeShipRun).not.toHaveBeenCalled();
+
+    // Once the push went through, the PR runs with the planned command.
+    api.codeShipPlan.mockImplementation((action) => Promise.resolve(pushPlan(action)));
+    api.codeShipRun.mockResolvedValue({
+      command: PR_COMMAND,
+      exit: 0,
+      output: "https://github.com/o/r/pull/7\n",
+      summary: "Opened a PR from work/one into beta.",
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Open PR into beta" }));
+    expect(await screen.findByText("Opened a PR from work/one into beta.")).toBeInTheDocument();
+    expect(api.codeShipRun.mock.calls).toEqual([["pr", PR_COMMAND, "shell-c1"]]);
+    expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
     expect(api.codeShipPlan.mock.calls.every(([, id]) => id === "shell-c1")).toBe(true);
   });
 

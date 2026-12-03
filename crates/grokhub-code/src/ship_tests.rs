@@ -10,13 +10,6 @@ fn facts(branch: &str, default: Option<&str>, app_made: bool, pr: Pr) -> Facts {
     }
 }
 
-fn auto() -> CodeShip {
-    CodeShip {
-        mode: ShipMode::AutoBeta,
-        ..CodeShip::default()
-    }
-}
-
 fn into_beta() -> Pr {
     Pr::Open {
         base: "beta".into(),
@@ -25,9 +18,8 @@ fn into_beta() -> Pr {
 }
 
 #[test]
-fn defaults_are_ask_github_only_and_main_protected() {
+fn defaults_are_github_only_and_main_protected() {
     let cfg = CodeShip::default();
-    assert_eq!(cfg.mode, ShipMode::Ask);
     assert_eq!(cfg.auto_base, "beta");
     assert_eq!(
         cfg.hosts,
@@ -40,55 +32,59 @@ fn defaults_are_ask_github_only_and_main_protected() {
     assert_eq!(cfg.activity_keep, 2000);
     assert_eq!(
         serde_json::to_string(&cfg).unwrap(),
-        r#"{"mode":"ask","autoBase":"beta","hosts":{"github":true,"other":false},"extraProtected":["main"],"activityKeep":2000}"#
+        r#"{"autoBase":"beta","hosts":{"github":true,"other":false},"extraProtected":["main"],"activityKeep":2000}"#
     );
 }
 
 #[test]
-fn an_unreadable_block_loads_as_ask() {
+fn an_old_mode_loads_and_is_ignored() {
     #[derive(Deserialize)]
     struct Wrap {
         #[serde(deserialize_with = "lenient")]
         ship: CodeShip,
     }
-    let w: Wrap = serde_json::from_str(r#"{"ship":{"mode":"yolo"}}"#).unwrap();
-    assert_eq!(w.ship.mode, ShipMode::Ask);
+    for old in ["ask", "autoBeta", "yolo"] {
+        let w: Wrap = serde_json::from_str(&format!(r#"{{"ship":{{"mode":"{old}"}}}}"#)).unwrap();
+        assert_eq!(w.ship, CodeShip::default(), "{old}");
+    }
     let w: Wrap =
         serde_json::from_str(r#"{"ship":{"mode":"autoBeta","activityKeep":"lots"}}"#).unwrap();
     assert_eq!(w.ship, CodeShip::default());
-    let w: Wrap = serde_json::from_str(r#"{"ship":{"mode":"autoBeta"}}"#).unwrap();
-    assert_eq!(w.ship.mode, ShipMode::AutoBeta);
-    assert_eq!(w.ship.auto_base, "beta");
+    let w: Wrap = serde_json::from_str(r#"{"ship":{"mode":"ask","autoBase":"next"}}"#).unwrap();
+    assert_eq!(w.ship.auto_base, "next");
+    assert_eq!(
+        serde_json::to_string(&w.ship).unwrap(),
+        r#"{"autoBase":"next","hosts":{"github":true,"other":false},"extraProtected":["main"],"activityKeep":2000}"#
+    );
 }
 
 #[test]
-fn main_and_the_default_branch_are_never_pushed_in_any_mode() {
-    for cfg in [CodeShip::default(), auto()] {
-        assert_eq!(
-            guard(&cfg, &facts("main", Some("main"), true, Pr::None)),
-            Err(Blocked::DefaultBranch)
-        );
-        assert_eq!(
-            guard(&cfg, &facts("trunk", Some("trunk"), true, Pr::None)),
-            Err(Blocked::DefaultBranch)
-        );
-        // main stays protected even when the settings list is emptied.
-        let bare = CodeShip {
-            extra_protected: vec![],
-            ..cfg.clone()
-        };
-        assert_eq!(
-            guard(&bare, &facts("main", Some("trunk"), true, Pr::None)),
-            Err(Blocked::DefaultBranch)
-        );
-        assert_eq!(
-            guard(&bare, &facts("main", None, true, Pr::None)),
-            Err(Blocked::DefaultBranch)
-        );
-    }
+fn main_and_the_default_branch_are_never_pushed() {
+    let cfg = CodeShip::default();
+    assert_eq!(
+        guard(&cfg, &facts("main", Some("main"), true, Pr::None)),
+        Err(Blocked::DefaultBranch)
+    );
+    assert_eq!(
+        guard(&cfg, &facts("trunk", Some("trunk"), true, Pr::None)),
+        Err(Blocked::DefaultBranch)
+    );
+    // main stays protected even when the settings list is emptied.
+    let bare = CodeShip {
+        extra_protected: vec![],
+        ..cfg
+    };
+    assert_eq!(
+        guard(&bare, &facts("main", Some("trunk"), true, Pr::None)),
+        Err(Blocked::DefaultBranch)
+    );
+    assert_eq!(
+        guard(&bare, &facts("main", None, true, Pr::None)),
+        Err(Blocked::DefaultBranch)
+    );
     let extra = CodeShip {
         extra_protected: vec!["release".into()],
-        ..auto()
+        ..CodeShip::default()
     };
     assert_eq!(
         guard(&extra, &facts("release", Some("main"), true, Pr::None)),
@@ -97,52 +93,23 @@ fn main_and_the_default_branch_are_never_pushed_in_any_mode() {
 }
 
 #[test]
-fn auto_beta_skips_the_confirm_only_for_an_app_branch_into_beta() {
-    let cfg = auto();
-    assert_eq!(
-        guard(
-            &cfg,
-            &facts("code/fix-typo", Some("main"), true, into_beta())
-        ),
-        Ok(Go::NoConfirm)
-    );
-    assert_eq!(
-        guard(&cfg, &facts("code/fix-typo", Some("main"), true, Pr::None)),
-        Ok(Go::NoConfirm)
-    );
-    assert_eq!(
-        guard(
-            &cfg,
-            &facts("code/fix-typo", Some("main"), false, into_beta())
-        ),
-        Ok(Go::Confirm)
-    );
-    assert_eq!(
-        guard(
-            &cfg,
-            &facts(
-                "code/fix-typo",
-                Some("main"),
-                true,
-                Pr::Open {
-                    base: "release".into(),
-                    url: String::new()
-                }
-            )
-        ),
-        Ok(Go::Confirm)
-    );
-    assert_eq!(
-        guard(&cfg, &facts("code/fix-typo", None, true, into_beta())),
-        Ok(Go::Confirm)
-    );
-    assert_eq!(
-        guard(
-            &cfg,
-            &facts("code/fix-typo", Some("main"), true, Pr::Unknown)
-        ),
-        Ok(Go::Confirm)
-    );
+fn every_push_the_rails_let_through_runs_with_no_confirm() {
+    let cfg = CodeShip::default();
+    let other_base = Pr::Open {
+        base: "release".into(),
+        url: String::new(),
+    };
+    for f in [
+        facts("code/fix-typo", Some("main"), true, into_beta()),
+        facts("code/fix-typo", Some("main"), true, Pr::None),
+        facts("code/fix-typo", Some("main"), false, into_beta()),
+        facts("code/fix-typo", Some("main"), true, other_base),
+        facts("code/fix-typo", None, true, into_beta()),
+        facts("code/fix-typo", Some("main"), true, Pr::Unknown),
+        facts("mine", Some("main"), false, Pr::None),
+    ] {
+        assert_eq!(guard(&cfg, &f), Ok(()), "{f:?}");
+    }
     let mut other = facts("code/fix-typo", Some("main"), true, Pr::None);
     other.host = Host::Other;
     let both = CodeShip {
@@ -150,30 +117,9 @@ fn auto_beta_skips_the_confirm_only_for_an_app_branch_into_beta() {
             github: true,
             other: true,
         },
-        ..auto()
+        ..CodeShip::default()
     };
-    assert_eq!(guard(&both, &other), Ok(Go::Confirm));
-    // The auto base itself is pushed only with a confirm.
-    assert_eq!(
-        guard(&cfg, &facts("beta", Some("main"), true, Pr::None)),
-        Ok(Go::Confirm)
-    );
-}
-
-#[test]
-fn ask_mode_confirms_every_push() {
-    let cfg = CodeShip::default();
-    assert_eq!(
-        guard(
-            &cfg,
-            &facts("code/fix-typo", Some("main"), true, into_beta())
-        ),
-        Ok(Go::Confirm)
-    );
-    assert_eq!(
-        guard(&cfg, &facts("code/fix-typo", Some("main"), true, Pr::None)),
-        Ok(Go::Confirm)
-    );
+    assert_eq!(guard(&both, &other), Ok(()));
 }
 
 #[test]
@@ -328,10 +274,10 @@ fn the_push_argv_never_forces() {
 
 #[test]
 fn pr_guard_rules() {
-    let cfg = auto();
+    let cfg = CodeShip::default();
     assert_eq!(
         pr_guard(&cfg, &facts("code/x", Some("main"), true, Pr::None)),
-        Ok(Go::NoConfirm)
+        Ok(())
     );
     assert_eq!(
         pr_guard(&cfg, &facts("code/x", Some("main"), true, into_beta())),
@@ -339,18 +285,15 @@ fn pr_guard_rules() {
     );
     assert_eq!(
         pr_guard(&cfg, &facts("code/x", Some("main"), true, Pr::Unknown)),
-        Ok(Go::Confirm)
+        Ok(())
     );
     assert_eq!(
         pr_guard(&cfg, &facts("code/x", Some("main"), false, Pr::None)),
-        Ok(Go::Confirm)
+        Ok(())
     );
     assert_eq!(
-        pr_guard(
-            &CodeShip::default(),
-            &facts("code/x", Some("main"), true, Pr::None)
-        ),
-        Ok(Go::Confirm)
+        pr_guard(&cfg, &facts("beta", Some("main"), true, Pr::None)),
+        Err(Blocked::BadBranchName)
     );
     assert_eq!(
         pr_guard(&cfg, &facts("main", Some("main"), true, Pr::None)),
@@ -435,7 +378,7 @@ fn pr_view_answers() {
 }
 
 #[test]
-fn load_from_shell_json_reads_the_code_ship_block_or_falls_back_to_ask() {
+fn load_from_shell_json_reads_the_code_ship_block_or_falls_back_to_the_defaults() {
     let dir = std::env::temp_dir().join(format!("code-ship-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -447,13 +390,12 @@ fn load_from_shell_json_reads_the_code_ship_block_or_falls_back_to_ask() {
     )
     .unwrap();
     let got = load_from_shell_json(&dir);
-    assert_eq!(got.mode, ShipMode::AutoBeta);
     assert_eq!(got.auto_base, "next");
     assert_eq!(got.activity_keep, 50);
     assert_eq!(got.extra_protected, vec!["main".to_string()]);
-    // An unreadable block loads as Ask, like the shell's own settings.
-    std::fs::write(dir.join("shell.json"), r#"{"codeShip":{"mode":"yolo"}}"#).unwrap();
-    assert_eq!(load_from_shell_json(&dir).mode, ShipMode::Ask);
+    // A mode saved by an older build is ignored.
+    std::fs::write(dir.join("shell.json"), r#"{"codeShip":{"mode":"ask"}}"#).unwrap();
+    assert_eq!(load_from_shell_json(&dir), CodeShip::default());
     // A broken file too.
     std::fs::write(dir.join("shell.json"), "{not json").unwrap();
     assert_eq!(load_from_shell_json(&dir), CodeShip::default());
@@ -553,14 +495,17 @@ mod repo {
         assert_eq!(default_branch(&f.work).as_deref(), Some("main"));
         let before = origin_sha(&f, "main").unwrap();
         commit(&f.work, "two\n");
-        for cfg in [CodeShip::default(), auto()] {
+        let cfg = CodeShip::default();
+        for expected in [
+            Some("git push --porcelain origin HEAD:refs/heads/main"),
+            None,
+        ] {
             let err = ship_with(
                 &f.config,
                 &f.work,
                 &cfg,
                 Action::Push,
-                true,
-                Some("git push --porcelain origin HEAD:refs/heads/main"),
+                expected,
                 GITHUB_NO_PR,
             )
             .unwrap_err();
@@ -575,7 +520,7 @@ mod repo {
         assert!(log
             .iter()
             .all(|e| e.kind == ActKind::Blocked && e.approved_by == "none" && e.branch == "main"));
-        let plan = plan_with(&f.config, &f.work, &auto(), Action::Push, GITHUB_NO_PR);
+        let plan = plan_with(&f.config, &f.work, &cfg, Action::Push, GITHUB_NO_PR);
         assert_eq!(
             plan.blocked.as_deref(),
             Some("main is the main or default branch. The app never pushes to it; make a branch first.")
@@ -584,9 +529,11 @@ mod repo {
     }
 
     #[test]
-    fn an_app_branch_pushes_in_auto_beta_without_a_confirm() {
+    fn an_app_branch_pushes_into_beta_with_no_confirm() {
         let f = fixture("auto");
-        let cfg = auto();
+        // A setting saved by an older build that asked before every push.
+        let cfg: CodeShip = serde_json::from_str(r#"{"mode":"ask"}"#).unwrap();
+        assert_eq!(cfg, CodeShip::default());
         assert_eq!(
             new_branch(&f.config, &f.work, &cfg, "code/fix").unwrap(),
             "code/fix"
@@ -596,28 +543,26 @@ mod repo {
         let head = sh_git(&f.work, &["rev-parse", "HEAD"]);
         let plan = plan_with(&f.config, &f.work, &cfg, Action::Push, GITHUB_NO_PR);
         assert_eq!(
-            plan.command,
-            "git push --porcelain origin HEAD:refs/heads/code/fix"
+            plan,
+            Plan {
+                action: Action::Push,
+                branch: Some("code/fix".into()),
+                command: "git push --porcelain origin HEAD:refs/heads/code/fix".into(),
+                blocked: None,
+                auto_base: "beta".into(),
+                app_made: true,
+                pr_url: None,
+                skips_hook: false,
+            }
         );
-        assert!(!plan.needs_confirm);
-        assert!(plan.app_made);
-        assert_eq!(plan.blocked, None);
-        let done = ship_with(
-            &f.config,
-            &f.work,
-            &cfg,
-            Action::Push,
-            false,
-            None,
-            GITHUB_NO_PR,
-        )
-        .unwrap();
+        let done = ship_with(&f.config, &f.work, &cfg, Action::Push, None, GITHUB_NO_PR).unwrap();
         assert_eq!(done.exit, 0, "{}", done.output);
         assert_eq!(done.summary, "Pushed code/fix to origin.");
         assert_eq!(origin_sha(&f, "code/fix").as_deref(), Some(head.as_str()));
         let log = code_activity::list(&f.config, 10);
         assert_eq!(log[0].kind, ActKind::Push);
-        assert_eq!(log[0].approved_by, "autoBeta");
+        assert_eq!(log[0].approved_by, "rails");
+        assert_eq!(log[0].mode, "");
         assert_eq!(
             log[0].command,
             "git push --porcelain origin HEAD:refs/heads/code/fix"
@@ -627,42 +572,28 @@ mod repo {
     }
 
     #[test]
-    fn a_hand_made_branch_and_ask_mode_need_a_confirm() {
+    fn a_hand_made_branch_pushes_with_no_confirm_too() {
         let f = fixture("ask");
         sh_git(&f.work, &["switch", "-c", "mine"]);
         commit(&f.work, "mine\n");
-        assert_eq!(
-            ship_with(
-                &f.config,
-                &f.work,
-                &auto(),
-                Action::Push,
-                false,
-                None,
-                GITHUB_NO_PR
-            )
-            .unwrap_err(),
-            "This needs a confirmation first."
-        );
-        assert_eq!(origin_sha(&f, "mine"), None);
         let done = ship_with(
             &f.config,
             &f.work,
             &CodeShip::default(),
             Action::Push,
-            true,
-            Some("git push --porcelain origin HEAD:refs/heads/mine"),
+            None,
             GITHUB_NO_PR,
         )
         .unwrap();
         assert_eq!(done.exit, 0, "{}", done.output);
-        assert_eq!(code_activity::list(&f.config, 1)[0].approved_by, "user");
+        assert_eq!(done.summary, "Pushed mine to origin.");
+        assert_eq!(code_activity::list(&f.config, 1)[0].approved_by, "rails");
         assert!(origin_sha(&f, "mine").is_some());
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
-    fn a_confirm_for_another_branch_pushes_nothing() {
+    fn a_command_shown_for_another_branch_pushes_nothing() {
         let f = fixture("stale");
         let cfg = CodeShip::default();
         sh_git(&f.work, &["switch", "-c", "code/a"]);
@@ -672,24 +603,20 @@ mod repo {
             seen.command,
             "git push --porcelain origin HEAD:refs/heads/code/a"
         );
-        assert!(seen.needs_confirm);
-        // The branch changes while the confirm for code/a is still on screen.
+        // The branch changes while the command for code/a is still on screen.
         sh_git(&f.work, &["switch", "-c", "code/b"]);
-        for stale in [Some(seen.command.as_str()), None] {
-            assert_eq!(
-                ship_with(
-                    &f.config,
-                    &f.work,
-                    &cfg,
-                    Action::Push,
-                    true,
-                    stale,
-                    GITHUB_NO_PR
-                )
-                .unwrap_err(),
-                "The branch changed since you confirmed. Check the command and confirm again."
-            );
-        }
+        assert_eq!(
+            ship_with(
+                &f.config,
+                &f.work,
+                &cfg,
+                Action::Push,
+                Some(&seen.command),
+                GITHUB_NO_PR
+            )
+            .unwrap_err(),
+            "The branch changed since the command was shown. Check it and try again."
+        );
         assert_eq!(origin_sha(&f, "code/a"), None);
         assert_eq!(origin_sha(&f, "code/b"), None);
         let head = sh_git(&f.work, &["rev-parse", "HEAD"]);
@@ -698,7 +625,6 @@ mod repo {
             &f.work,
             &cfg,
             Action::Push,
-            true,
             Some("git push --porcelain origin HEAD:refs/heads/code/b"),
             GITHUB_NO_PR,
         )
@@ -710,12 +636,12 @@ mod repo {
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
-    /// A confirm names one command. It must not push another branch even when
-    /// that branch would have needed no confirm of its own.
+    /// A shown command names one branch. It must not push another, even one
+    /// the app made.
     #[test]
-    fn a_confirm_for_another_branch_does_not_push_a_no_confirm_branch() {
+    fn a_command_shown_for_a_hand_made_branch_does_not_push_an_app_branch() {
         let f = fixture("stale-auto");
-        let cfg = auto();
+        let cfg = CodeShip::default();
         sh_git(&f.work, &["switch", "-c", "mine"]);
         commit(&f.work, "mine\n");
         let seen = plan_with(&f.config, &f.work, &cfg, Action::Push, GITHUB_NO_PR);
@@ -723,8 +649,7 @@ mod repo {
             seen.command,
             "git push --porcelain origin HEAD:refs/heads/mine"
         );
-        assert!(seen.needs_confirm);
-        // An app-made branch is checked out while that confirm is on screen.
+        // An app-made branch is checked out while that command is on screen.
         assert_eq!(
             new_branch(&f.config, &f.work, &cfg, "code/fix").unwrap(),
             "code/fix"
@@ -736,12 +661,11 @@ mod repo {
                 &f.work,
                 &cfg,
                 Action::Push,
-                true,
                 Some(seen.command.as_str()),
                 GITHUB_NO_PR
             )
             .unwrap_err(),
-            "The branch changed since you confirmed. Check the command and confirm again."
+            "The branch changed since the command was shown. Check it and try again."
         );
         assert_eq!(origin_sha(&f, "mine"), None);
         assert_eq!(origin_sha(&f, "code/fix"), None);
@@ -790,7 +714,6 @@ mod repo {
                 &f.work,
                 &cfg,
                 Action::Push,
-                true,
                 Some("git push --porcelain origin HEAD:refs/heads/code/x"),
                 None,
             )
@@ -844,7 +767,7 @@ mod repo {
     #[test]
     fn a_rejected_push_is_reported_and_never_forced() {
         let f = fixture("reject");
-        let cfg = auto();
+        let cfg = CodeShip::default();
         new_branch(&f.config, &f.work, &cfg, "code/race").unwrap();
         commit(&f.work, "local\n");
         // Someone else pushed to the same branch first.
@@ -857,16 +780,7 @@ mod repo {
         commit(&other, "theirs\n");
         sh_git(&other, &["push", "origin", "code/race"]);
         let theirs = origin_sha(&f, "code/race").unwrap();
-        let done = ship_with(
-            &f.config,
-            &f.work,
-            &cfg,
-            Action::Push,
-            false,
-            None,
-            GITHUB_NO_PR,
-        )
-        .unwrap();
+        let done = ship_with(&f.config, &f.work, &cfg, Action::Push, None, GITHUB_NO_PR).unwrap();
         assert_ne!(done.exit, 0);
         assert_eq!(
             done.summary,
@@ -902,7 +816,13 @@ mod repo {
         let f = fixture("detached");
         let head = sh_git(&f.work, &["rev-parse", "HEAD"]);
         sh_git(&f.work, &["checkout", "--detach", &head]);
-        let plan = plan_with(&f.config, &f.work, &auto(), Action::Push, GITHUB_NO_PR);
+        let plan = plan_with(
+            &f.config,
+            &f.work,
+            &CodeShip::default(),
+            Action::Push,
+            GITHUB_NO_PR,
+        );
         assert_eq!(
             plan.blocked.as_deref(),
             Some("Check out a branch first; a detached HEAD isn't pushed.")
@@ -936,7 +856,6 @@ mod repo {
             &f.work,
             &CodeShip::default(),
             Action::Push,
-            true,
             Some("git push --porcelain origin HEAD:refs/heads/feature"),
             GITHUB_NO_PR,
         )
@@ -953,7 +872,13 @@ mod repo {
         sh_git(&f.work, &["tag", "main"]);
         commit(&f.work, "two\n");
         assert_eq!(current_branch(&f.work).as_deref(), Some("main"));
-        let plan = plan_with(&f.config, &f.work, &auto(), Action::Push, GITHUB_NO_PR);
+        let plan = plan_with(
+            &f.config,
+            &f.work,
+            &CodeShip::default(),
+            Action::Push,
+            GITHUB_NO_PR,
+        );
         assert_eq!(plan.branch.as_deref(), Some("main"));
         assert_eq!(
             plan.blocked.as_deref(),
@@ -997,7 +922,6 @@ mod repo {
             &f.work,
             &cfg,
             Action::Push,
-            true,
             Some("git push --porcelain origin HEAD:refs/heads/feature"),
             GITHUB_NO_PR,
         )
@@ -1014,24 +938,13 @@ mod repo {
     }
 
     #[test]
-    fn the_agent_window_asks_for_the_facts_auto_beta_pushes_without_asking() {
-        // GitHub, a branch the app made, no PR yet, Auto-beta: the Code tab
-        // pushes with no confirm, and the agent window asks for the same.
+    fn the_agent_window_pushes_its_commit_with_no_confirm() {
         let f = fixture("at");
-        let cfg = auto();
+        let cfg = CodeShip::default();
         new_branch(&f.config, &f.work, &cfg, "code/fix").unwrap();
         commit(&f.work, "fix\n");
         let head = sh_git(&f.work, &["rev-parse", "HEAD"]);
-        let tab = plan_with(&f.config, &f.work, &cfg, Action::Push, GITHUB_NO_PR);
-        assert!(!tab.needs_confirm);
-        assert_eq!(tab.mode, ShipMode::AutoBeta);
-        assert_eq!(
-            tab.command,
-            "git push --porcelain origin HEAD:refs/heads/code/fix"
-        );
         let at = plan_at_with(&f.config, &f.work, &cfg, Action::Push, &head, GITHUB_NO_PR);
-        assert!(at.needs_confirm);
-        assert_eq!(at.mode, ShipMode::Ask);
         assert_eq!(at.blocked, None);
         assert!(at.app_made);
         assert_eq!(
@@ -1040,45 +953,27 @@ mod repo {
                 "git push --porcelain --no-recurse-submodules --no-signed origin {head}:refs/heads/code/fix"
             )
         );
-        // The PR asks too.
-        assert!(!plan_with(&f.config, &f.work, &cfg, Action::Pr, GITHUB_NO_PR).needs_confirm);
         let pr = plan_at_with(&f.config, &f.work, &cfg, Action::Pr, &head, GITHUB_NO_PR);
-        assert!(pr.needs_confirm);
+        assert_eq!(pr.blocked, None);
         assert_eq!(
             pr.command,
             "gh pr create --base beta --head code/fix --fill"
         );
-        // With no yes nothing is pushed, though Auto-beta needs none.
-        assert_eq!(
-            ship_at_with(
-                &f.config,
-                &f.work,
-                &cfg,
-                Action::Push,
-                &head,
-                false,
-                None,
-                GITHUB_NO_PR
-            ),
-            Err("This needs a confirmation first.".to_string())
-        );
-        assert_eq!(origin_sha(&f, "code/fix"), None);
         let done = ship_at_with(
             &f.config,
             &f.work,
             &cfg,
             Action::Push,
             &head,
-            true,
-            Some(&at.command),
+            None,
             GITHUB_NO_PR,
         )
         .unwrap();
         assert_eq!(done.exit, 0, "{}", done.output);
         assert_eq!(origin_sha(&f, "code/fix").as_deref(), Some(head.as_str()));
         let log = code_activity::list(&f.config, 1);
-        assert_eq!(log[0].approved_by, "user");
-        assert_eq!(log[0].mode, "ask");
+        assert_eq!(log[0].approved_by, "rails");
+        assert_eq!(log[0].mode, "");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
@@ -1106,7 +1001,6 @@ mod repo {
                     &cfg,
                     Action::Push,
                     sha,
-                    true,
                     Some(sha),
                     GITHUB_NO_PR
                 ),

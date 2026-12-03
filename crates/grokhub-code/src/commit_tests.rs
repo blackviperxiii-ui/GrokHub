@@ -1,5 +1,4 @@
 use super::*;
-use crate::runs::Mode;
 use grokhub_agent::perm::ConfigGuard;
 use grokhub_agent::review::Review;
 use std::cell::RefCell;
@@ -181,18 +180,9 @@ fn reviewed(fx: &Fixture, blockers: u32) {
 /// When [`reviewed`] says the review was written.
 const REVIEWED_AT: u64 = 1_700_000_000_000;
 
-/// Runs `command` as the project's tests, confirmed, through the real runner.
+/// Runs `command` as the project's tests through the real runner.
 fn run_tests(fx: &Fixture, command: &str) -> runs::RunResult {
-    runs::run_with(
-        &fx.cfg,
-        &fx.project,
-        command,
-        true,
-        Mode::Auto,
-        &MemVault::default(),
-        |_| {},
-    )
-    .unwrap()
+    runs::run_with(&fx.cfg, &fx.project, command, &MemVault::default(), |_| {}).unwrap()
 }
 
 fn status(fx: &Fixture) -> ShipStatus {

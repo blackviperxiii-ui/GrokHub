@@ -1,8 +1,6 @@
-//! Confirm-and-remember store for Code tab runs (tests now; deploy in slice 5b).
-//!
-//! A remembered command is valid only while its text is unchanged and it has
-//! not been forgotten. Callers pass a [`Mode`] so Ask still confirms every
-//! time and Auto may run a remembered command without asking.
+//! Code tab test runs and the deploy runner they share. Nothing asks: a run
+//! starts on the click. The last test command run in a project is kept, so
+//! the Tests box offers it again and the Tasks panel's checks name it.
 
 use crate::secrets::{Keychain, Loaded, Shield, Vault};
 use grokhub_core::model_download::sha256_hex;
@@ -38,32 +36,12 @@ impl Kind {
     }
 }
 
-/// How a remembered command is treated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Mode {
-    /// Confirm every run, even when this exact command is remembered.
-    Ask,
-    /// A remembered matching command may run without asking.
-    Auto,
-}
-
-/// Whether this command may run under the given mode, or needs a confirm first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "camelCase")]
-pub enum Decision {
-    NeedsConfirm { command: String },
-    Remembered,
-}
-
-/// What the Code tab shows before a test run: the command to use, and whether
-/// it still needs a confirm.
+/// What the Code tab shows before a test run: the command to use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub command: String,
-    pub needs_confirm: bool,
-    /// The command currently remembered for this project and kind, if any.
+    /// The test command last run in this project, if any.
     pub remembered: Option<String>,
 }
 
@@ -91,13 +69,6 @@ pub struct LastRun {
     /// after the run.
     pub tree: String,
     pub at_ms: u64,
-}
-
-/// Settings → Code: whether this project's test command is remembered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RememberedView {
-    pub command: Option<String>,
 }
 
 /// A chunk of redacted output (or the end of the run) for the log pane.
@@ -182,34 +153,6 @@ fn package_has_test(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Look up whether this (kind, repo, command) may run under `mode`.
-///
-/// A remembered entry is invalid when the command text differs or was forgotten.
-/// [`Mode::Ask`] always returns [`Decision::NeedsConfirm`].
-pub fn check(
-    config_dir: &Path,
-    kind: Kind,
-    repo_key: &str,
-    command: &str,
-    mode: Mode,
-) -> Result<Decision, String> {
-    Ok(decide(&load(config_dir)?, kind, repo_key, command, mode))
-}
-
-fn decide(store: &Store, kind: Kind, repo_key: &str, command: &str, mode: Mode) -> Decision {
-    let command = command.trim().to_string();
-    match mode {
-        Mode::Ask => Decision::NeedsConfirm { command },
-        Mode::Auto => {
-            if remembered_command(store, kind, repo_key).as_deref() == Some(command.as_str()) {
-                Decision::Remembered
-            } else {
-                Decision::NeedsConfirm { command }
-            }
-        }
-    }
-}
-
 fn remembered_command(store: &Store, kind: Kind, repo_key: &str) -> Option<String> {
     store
         .entries
@@ -218,7 +161,7 @@ fn remembered_command(store: &Store, kind: Kind, repo_key: &str) -> Option<Strin
         .map(|e| e.command.clone())
 }
 
-/// Record that this exact command was confirmed for this project and kind.
+/// Keep `command` as the one last run for this project and kind.
 pub fn remember(
     config_dir: &Path,
     kind: Kind,
@@ -246,19 +189,6 @@ pub fn remembered(config_dir: &Path, kind: Kind, repo_key: &str) -> Result<Optio
     Ok(remembered_command(&load(config_dir)?, kind, repo_key))
 }
 
-/// Forget the remembered command for this project and kind, if any.
-pub fn forget(config_dir: &Path, kind: Kind, repo_key: &str) -> Result<(), String> {
-    let mut store = load(config_dir)?;
-    let before = store.entries.len();
-    store
-        .entries
-        .retain(|e| !(e.kind == kind && e.repo_key == repo_key));
-    if store.entries.len() != before {
-        save(config_dir, &store)?;
-    }
-    Ok(())
-}
-
 fn path(config_dir: &Path) -> PathBuf {
     config_dir.join(FILE)
 }
@@ -284,13 +214,8 @@ pub(crate) fn project_key(workspace: &Path) -> String {
     repo_key(workspace, crate::repo::origin_url(workspace).as_deref())
 }
 
-/// The command the Tests section should show, and whether it still needs a confirm.
-pub fn plan(
-    config_dir: &Path,
-    workspace: &Path,
-    command: Option<&str>,
-    mode: Mode,
-) -> Result<Plan, String> {
+/// The command the Tests section should show.
+pub fn plan(config_dir: &Path, workspace: &Path, command: Option<&str>) -> Result<Plan, String> {
     let key = project_key(workspace);
     let store = load(config_dir)?;
     let remembered = remembered_command(&store, Kind::Test, &key);
@@ -301,48 +226,26 @@ pub fn plan(
         .or_else(|| remembered.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| detect_test_command(workspace));
-    let decision = decide(&store, Kind::Test, &key, &command, mode);
     Ok(Plan {
-        needs_confirm: matches!(decision, Decision::NeedsConfirm { .. }),
         remembered,
         command,
     })
 }
 
-/// The remembered test command for Settings → Code.
-pub fn remembered_view(config_dir: &Path, workspace: &Path) -> Result<RememberedView, String> {
-    let key = project_key(workspace);
-    let store = load(config_dir)?;
-    Ok(RememberedView {
-        command: remembered_command(&store, Kind::Test, &key),
-    })
-}
-
-/// Forget this project's remembered test command.
-pub fn forget_test(config_dir: &Path, workspace: &Path) -> Result<RememberedView, String> {
-    let key = project_key(workspace);
-    forget(config_dir, Kind::Test, &key)?;
-    remembered_view(config_dir, workspace)
-}
-
-/// Confirm (when needed), remember, and run the test command in the workspace.
+/// Run the test command in the workspace, with no confirm, and keep it as
+/// the project's test command.
 ///
 /// Output is redacted before `on_chunk` sees it and before it is stored in the
 /// result: the usual token patterns, and the project's secret values from the
 /// keychain (a test run never has them in its environment, but the project
-/// may print them itself). [`Mode::Ask`] still requires `confirmed` on every
-/// run; memory is kept so a later Auto call can use it.
+/// may print them itself).
 pub fn run(
     config_dir: &Path,
     workspace: &Path,
     command: &str,
-    confirmed: bool,
-    mode: Mode,
     on_chunk: impl FnMut(&str),
 ) -> Result<RunResult, String> {
-    run_with(
-        config_dir, workspace, command, confirmed, mode, &Keychain, on_chunk,
-    )
+    run_with(config_dir, workspace, command, &Keychain, on_chunk)
 }
 
 /// [`run`], with the project's secret values read from `vault`.
@@ -350,8 +253,6 @@ pub fn run_with(
     config_dir: &Path,
     workspace: &Path,
     command: &str,
-    confirmed: bool,
-    mode: Mode,
     vault: &dyn Vault,
     mut on_chunk: impl FnMut(&str),
 ) -> Result<RunResult, String> {
@@ -360,15 +261,8 @@ pub fn run_with(
         return Err("Set a test command first.".into());
     }
     let key = project_key(workspace);
-    let store = load(config_dir)?;
-    match decide(&store, Kind::Test, &key, command, mode) {
-        Decision::NeedsConfirm { .. } if !confirmed => {
-            return Err("This command needs a confirmation first.".into());
-        }
-        Decision::NeedsConfirm { .. } => {
-            remember(config_dir, Kind::Test, &key, command)?;
-        }
-        Decision::Remembered => {}
+    if remembered_command(&load(config_dir)?, Kind::Test, &key).as_deref() != Some(command) {
+        remember(config_dir, Kind::Test, &key, command)?;
     }
     let held = crate::secrets::held_values(config_dir, vault, &key);
     // A folder with no repository, or one whose tree cannot be read, runs
@@ -644,126 +538,35 @@ mod tests {
         dir
     }
 
-    fn store_check(config: &Path, kind: Kind, key: &str, command: &str, mode: Mode) -> Decision {
-        check(config, kind, key, command, mode).unwrap()
-    }
-
     #[test]
-    fn first_run_of_cargo_test_needs_confirm_with_the_exact_command() {
-        let config = temp_dir("first");
-        let got = store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Auto);
-        assert_eq!(
-            got,
-            Decision::NeedsConfirm {
-                command: "cargo test".into()
-            }
-        );
-    }
-
-    #[test]
-    fn after_confirm_the_same_command_is_remembered() {
+    fn remember_keeps_one_command_for_each_project_and_kind() {
         let config = temp_dir("remember");
-        remember(&config, Kind::Test, "repo-a", "cargo test").unwrap();
+        assert_eq!(remembered(&config, Kind::Test, "repo-a").unwrap(), None);
+        remember(&config, Kind::Test, "repo-a", "  cargo test  ").unwrap();
         assert_eq!(
-            store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Auto),
-            Decision::Remembered
+            remembered(&config, Kind::Test, "repo-a")
+                .unwrap()
+                .as_deref(),
+            Some("cargo test")
         );
-    }
-
-    #[test]
-    fn a_changed_command_needs_confirm_again() {
-        let config = temp_dir("changed");
-        remember(&config, Kind::Test, "repo-a", "cargo test").unwrap();
+        remember(&config, Kind::Test, "repo-a", "cargo test -- --ignored").unwrap();
         assert_eq!(
-            store_check(
-                &config,
-                Kind::Test,
-                "repo-a",
-                "cargo test -- --ignored",
-                Mode::Auto
-            ),
-            Decision::NeedsConfirm {
-                command: "cargo test -- --ignored".into()
-            }
+            remembered(&config, Kind::Test, "repo-a")
+                .unwrap()
+                .as_deref(),
+            Some("cargo test -- --ignored")
         );
-        // The original memory is still there until this new command is confirmed.
+        remember(&config, Kind::Deploy, "repo-a", "npm run deploy").unwrap();
         assert_eq!(
-            store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Auto),
-            Decision::Remembered
+            remembered(&config, Kind::Test, "repo-a")
+                .unwrap()
+                .as_deref(),
+            Some("cargo test -- --ignored")
         );
-    }
-
-    #[test]
-    fn forget_clears_the_remembered_test_command() {
-        let config = temp_dir("forget");
-        remember(&config, Kind::Test, "repo-a", "cargo test").unwrap();
-        forget(&config, Kind::Test, "repo-a").unwrap();
+        assert_eq!(remembered(&config, Kind::Test, "repo-b").unwrap(), None);
         assert_eq!(
-            store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Auto),
-            Decision::NeedsConfirm {
-                command: "cargo test".into()
-            }
-        );
-    }
-
-    #[test]
-    fn ask_mode_needs_confirm_even_when_the_command_is_remembered() {
-        let config = temp_dir("ask");
-        remember(&config, Kind::Test, "repo-a", "cargo test").unwrap();
-        assert_eq!(
-            store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Ask),
-            Decision::NeedsConfirm {
-                command: "cargo test".into()
-            }
-        );
-        // Memory stays, so Auto can still use it.
-        assert_eq!(
-            store_check(&config, Kind::Test, "repo-a", "cargo test", Mode::Auto),
-            Decision::Remembered
-        );
-    }
-
-    #[test]
-    fn deploy_kind_uses_the_same_remember_change_and_forget_rules() {
-        let config = temp_dir("deploy");
-        let key = "repo-b";
-        let cmd = "npm run deploy";
-        assert_eq!(
-            store_check(&config, Kind::Deploy, key, cmd, Mode::Auto),
-            Decision::NeedsConfirm {
-                command: "npm run deploy".into()
-            }
-        );
-        remember(&config, Kind::Deploy, key, cmd).unwrap();
-        assert_eq!(
-            store_check(&config, Kind::Deploy, key, cmd, Mode::Auto),
-            Decision::Remembered
-        );
-        assert_eq!(
-            store_check(
-                &config,
-                Kind::Deploy,
-                key,
-                "npm run deploy -- --prod",
-                Mode::Auto
-            ),
-            Decision::NeedsConfirm {
-                command: "npm run deploy -- --prod".into()
-            }
-        );
-        forget(&config, Kind::Deploy, key).unwrap();
-        assert_eq!(
-            store_check(&config, Kind::Deploy, key, cmd, Mode::Auto),
-            Decision::NeedsConfirm {
-                command: "npm run deploy".into()
-            }
-        );
-        // Forgetting deploy does not forget a test command on the same repo.
-        remember(&config, Kind::Test, key, "cargo test").unwrap();
-        forget(&config, Kind::Deploy, key).unwrap();
-        assert_eq!(
-            store_check(&config, Kind::Test, key, "cargo test", Mode::Auto),
-            Decision::Remembered
+            remember(&config, Kind::Test, "repo-a", "   "),
+            Err("Set a command first.".to_string())
         );
     }
 
@@ -820,18 +623,22 @@ mod tests {
     }
 
     #[test]
-    fn run_without_confirm_is_refused_until_confirmed() {
+    fn a_new_command_runs_on_the_first_click_and_is_offered_next_time() {
         let config = temp_dir("gate");
         let work = temp_dir("gate-work");
-        let err = run(&config, &work, "echo already-ok", false, Mode::Auto, |_| {}).unwrap_err();
-        assert_eq!(err, "This command needs a confirmation first.");
-        let out = run(&config, &work, "echo already-ok", true, Mode::Auto, |_| {}).unwrap();
+        let out = run(&config, &work, "echo already-ok", |_| {}).unwrap();
         assert_eq!(out.command, "echo already-ok");
         assert_eq!(out.exit, 0);
         assert!(out.output.contains("already-ok"), "{}", out.output);
-        // Second run does not need confirm.
-        let again = run(&config, &work, "echo already-ok", false, Mode::Auto, |_| {}).unwrap();
-        assert_eq!(again.exit, 0);
+        let next = plan(&config, &work, None).unwrap();
+        assert_eq!(next.command, "echo already-ok");
+        assert_eq!(next.remembered.as_deref(), Some("echo already-ok"));
+        let changed = run(&config, &work, "echo changed", |_| {}).unwrap();
+        assert_eq!(changed.exit, 0);
+        assert_eq!(
+            plan(&config, &work, None).unwrap().remembered.as_deref(),
+            Some("echo changed")
+        );
     }
 
     #[test]
@@ -845,10 +652,7 @@ mod tests {
         #[cfg(not(windows))]
         let command = format!("printf 'token={token}\\n'");
         let mut chunks = String::new();
-        let out = run(&config, &work, &command, true, Mode::Auto, |c| {
-            chunks.push_str(c)
-        })
-        .unwrap();
+        let out = run(&config, &work, &command, |c| chunks.push_str(c)).unwrap();
         assert!(!out.output.contains(token), "{}", out.output);
         assert!(!chunks.contains(token), "{chunks}");
         assert!(
@@ -951,10 +755,7 @@ mod tests {
         )
         .unwrap();
         let mut chunks = String::new();
-        let out = run(&config, &work, "sh t.sh", true, Mode::Auto, |c| {
-            chunks.push_str(c)
-        })
-        .unwrap();
+        let out = run(&config, &work, "sh t.sh", |c| chunks.push_str(c)).unwrap();
         let expected = format!("{} key=[redacted] end\n", "a".repeat(8170));
         assert_eq!(out.output, expected);
         assert_eq!(chunks, expected);
@@ -971,7 +772,7 @@ mod tests {
             "printf '%s\\342\\202\\254\\n' \"$(head -c 8191 /dev/zero | tr '\\0' a)\"\n",
         )
         .unwrap();
-        let out = run(&config, &work, "sh t.sh", true, Mode::Auto, |_| {}).unwrap();
+        let out = run(&config, &work, "sh t.sh", |_| {}).unwrap();
         assert_eq!(out.output, format!("{}\u{20ac}\n", "a".repeat(8191)));
     }
 
@@ -1082,7 +883,7 @@ mod tests {
         let config = temp_dir("last");
         let work = repo_dir("last-work");
         assert_eq!(last_run(&config, &project_key(&work)), None);
-        let done = run(&config, &work, "exit 3", true, Mode::Auto, |_| {}).unwrap();
+        let done = run(&config, &work, "exit 3", |_| {}).unwrap();
         assert_eq!((done.exit, done.changed_files), (3, false));
         let last = last_run(&config, &project_key(&work)).expect("a last run");
         assert!(last.at_ms > 0);
@@ -1099,8 +900,8 @@ mod tests {
         );
         // The next run takes its place; another project's row is its own.
         let other = repo_dir("last-other");
-        run(&config, &other, "echo ok", true, Mode::Auto, |_| {}).unwrap();
-        run(&config, &work, "echo ok", true, Mode::Auto, |_| {}).unwrap();
+        run(&config, &other, "echo ok", |_| {}).unwrap();
+        run(&config, &work, "echo ok", |_| {}).unwrap();
         let last = last_run(&config, &project_key(&work)).expect("a last run");
         assert_eq!((last.command.as_str(), last.exit), ("echo ok", 0));
         assert_eq!(
@@ -1118,17 +919,9 @@ mod tests {
     fn a_test_run_that_changes_a_file_is_not_kept_and_says_so() {
         let config = temp_dir("changed-files");
         let work = repo_dir("changed-files-work");
-        run(&config, &work, "echo ok", true, Mode::Auto, |_| {}).unwrap();
+        run(&config, &work, "echo ok", |_| {}).unwrap();
         assert!(last_run(&config, &project_key(&work)).is_some());
-        let done = run(
-            &config,
-            &work,
-            "echo made> made.txt",
-            true,
-            Mode::Auto,
-            |_| {},
-        )
-        .unwrap();
+        let done = run(&config, &work, "echo made> made.txt", |_| {}).unwrap();
         assert_eq!((done.exit, done.changed_files), (0, true));
         // The earlier run is forgotten too: it was of the same files, and
         // this run of them did not end clean.
@@ -1139,7 +932,7 @@ mod tests {
     fn tests_in_a_folder_with_no_repository_run_and_leave_no_record() {
         let config = temp_dir("no-repo");
         let work = temp_dir("no-repo-work");
-        let done = run(&config, &work, "echo ok", true, Mode::Auto, |_| {}).unwrap();
+        let done = run(&config, &work, "echo ok", |_| {}).unwrap();
         assert_eq!(
             (done.exit, done.output.trim(), done.changed_files),
             (0, "ok", false)
@@ -1152,7 +945,7 @@ mod tests {
         let config = temp_dir("empty");
         let work = temp_dir("empty-work");
         assert_eq!(
-            run(&config, &work, "   ", true, Mode::Auto, |_| {}).unwrap_err(),
+            run(&config, &work, "   ", |_| {}).unwrap_err(),
             "Set a test command first."
         );
     }

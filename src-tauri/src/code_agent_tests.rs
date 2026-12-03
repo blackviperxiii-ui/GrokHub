@@ -104,8 +104,7 @@ fn only_shell_tools_with_a_push_reach_the_guard() {
     assert_eq!(
         check(&dir, "monitor", &shell("git push -f origin code/x"), &dir),
         Some(Decision::Refuse(
-            "Force-pushing is never allowed, in any mode. Push without it, or make a new branch."
-                .into()
+            "Force-pushing is never allowed. Push without it, or make a new branch.".into()
         ))
     );
     let _ = std::fs::remove_dir_all(&dir);

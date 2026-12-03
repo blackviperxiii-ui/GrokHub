@@ -43,7 +43,7 @@ fn a_force_push_is_refused_in_every_form() {
     ] {
         assert_eq!(
             refused(command),
-            "Force-pushing is never allowed, in any mode. Push without it, or make a new branch.",
+            "Force-pushing is never allowed. Push without it, or make a new branch.",
             "{command}"
         );
     }
@@ -167,7 +167,7 @@ fn a_git_word_that_isnt_gits_own_command_is_refused() {
     // git's own push program, named by its path.
     assert_eq!(
         refused("/usr/lib/git-core/git-push --force origin main"),
-        "Force-pushing is never allowed, in any mode. Push without it, or make a new branch."
+        "Force-pushing is never allowed. Push without it, or make a new branch."
     );
     // git's own push programs this guard doesn't read.
     for command in ["git send-pack ../origin.git main", "git-push origin code/x"] {
@@ -542,7 +542,7 @@ fn a_push_after_a_symbolic_ref_change_is_refused_as_unreadable() {
 #[cfg(unix)]
 mod repo {
     use super::*;
-    use crate::ship::{Host, Pr, ShipMode};
+    use crate::ship::{Host, Pr};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -685,8 +685,8 @@ mod repo {
         }
     }
 
-    /// What the agent's tool call does: runs on this guard's `Run`, or on
-    /// its `Ask` when the person says yes. A command it has no say on runs
+    /// What the agent's tool call does: runs on this guard's `Run`, never on
+    /// its `Refuse`. A command it has no say on runs
     /// as the harness lets it: one the harness parks (a hard class card)
     /// only when the person says yes.
     fn agent_runs(f: &Fixture, cfg: &CodeShip, command: &str, yes: bool) -> Option<Verdict> {
@@ -694,7 +694,6 @@ mod repo {
         let verdict = decide_with(&f.config, &f.work, cfg, command, probe);
         let runs = match &verdict {
             Some(Verdict::Run) => true,
-            Some(Verdict::Ask) => yes,
             Some(Verdict::Refuse(_)) => false,
             None => yes || hard(command).is_none(),
         };
@@ -709,13 +708,6 @@ mod repo {
         verdict
     }
 
-    fn auto() -> CodeShip {
-        CodeShip {
-            mode: ShipMode::AutoBeta,
-            ..CodeShip::default()
-        }
-    }
-
     #[test]
     fn a_push_to_main_from_chat_is_refused_and_origin_main_stays() {
         let f = fixture("main");
@@ -724,20 +716,19 @@ mod repo {
         sh_git(&f.work, &["commit", "-am", "two"]);
         let main =
             "main is the main or default branch. The app never pushes to it; make a branch first.";
-        for cfg in [CodeShip::default(), auto()] {
-            for command in [
-                "git push origin main",
-                "git push -u origin main",
-                "git push origin HEAD",
-                "git push origin HEAD:main",
-                "git push origin HEAD:refs/heads/main",
-            ] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, command, true),
-                    Some(Verdict::Refuse(main.into())),
-                    "{command}"
-                );
-            }
+        let cfg = CodeShip::default();
+        for command in [
+            "git push origin main",
+            "git push -u origin main",
+            "git push origin HEAD",
+            "git push origin HEAD:main",
+            "git push origin HEAD:refs/heads/main",
+        ] {
+            assert_eq!(
+                agent_runs(&f, &cfg, command, true),
+                Some(Verdict::Refuse(main.into())),
+                "{command}"
+            );
         }
         assert_eq!(origin_sha(&f, "main"), Some(before));
         let log = std::fs::read_to_string(f.config.join(crate::activity::FILE)).unwrap();
@@ -757,23 +748,27 @@ mod repo {
         std::fs::write(f.work.join("a.txt"), "agent\n").unwrap();
         sh_git(&f.work, &["commit", "-am", "agent"]);
         let alias = "git ship isn't one of git's own commands, so it may be an alias that pushes, which the push guard can't read. Use git's own commands, and push with git push origin <branch>.";
-        for cfg in [CodeShip::default(), auto()] {
-            for command in [
-                "git config alias.ship push && git ship --force origin main",
-                "git -c alias.ship=push ship --force origin main",
-                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ship GIT_CONFIG_VALUE_0=push git ship --force origin main",
-            ] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, command, true),
-                    Some(Verdict::Refuse(alias.into())),
-                    "{command}"
-                );
-            }
+        let cfg = CodeShip::default();
+        for command in [
+            "git config alias.ship push && git ship --force origin main",
+            "git -c alias.ship=push ship --force origin main",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ship GIT_CONFIG_VALUE_0=push git ship --force origin main",
+        ] {
+            assert_eq!(
+                agent_runs(&f, &cfg, command, true),
+                Some(Verdict::Refuse(alias.into())),
+                "{command}"
+            );
         }
         // Set in the repo's config by an earlier command.
         sh_git(&f.work, &["config", "alias.ship", "push"]);
         assert_eq!(
-            agent_runs(&f, &auto(), "git ship --force origin main", true),
+            agent_runs(
+                &f,
+                &CodeShip::default(),
+                "git ship --force origin main",
+                true
+            ),
             Some(Verdict::Refuse(alias.into()))
         );
         assert_eq!(origin_sha(&f, "main"), Some(before));
@@ -797,7 +792,7 @@ mod repo {
         for verb in ["refs", "replay", "backfill", "ship"] {
             let command = format!("git config alias.{verb} push && git {verb} --force origin main");
             let probe = Some((Host::GitHub, Pr::None));
-            let verdict = decide_with(&f.config, &f.work, &auto(), &command, probe);
+            let verdict = decide_with(&f.config, &f.work, &CodeShip::default(), &command, probe);
             if grokhub_agent::harness::git_runs_own(verb) {
                 assert_eq!(verdict, None, "{command}");
                 // git's own command runs; it pushes nothing.
@@ -827,13 +822,12 @@ mod repo {
             (format!("{exec_path}/git-push --force origin main"), FORCE),
             (format!("{exec_path}/git-push origin main"), UNCLEAR),
         ] {
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, &command, true),
-                    Some(Verdict::Refuse(why.into())),
-                    "{command}"
-                );
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(
+                agent_runs(&f, &cfg, &command, true),
+                Some(Verdict::Refuse(why.into())),
+                "{command}"
+            );
         }
         assert_eq!(origin_sha(&f, "main"), Some(before));
     }
@@ -858,9 +852,8 @@ mod repo {
             "EDITOR='git push --force origin main #' git commit -q --allow-empty --allow-empty-message",
         ] {
             assert_eq!(hard(command), SHIP, "{command}");
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(agent_runs(&f, &cfg, command, false), None, "{command}");
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(agent_runs(&f, &cfg, command, false), None, "{command}");
         }
         assert_eq!(origin_sha(&f, "main"), Some(before));
     }
@@ -883,13 +876,12 @@ mod repo {
             format!("PATH={exec_path}; git lfs --force origin main"),
         ];
         for command in &commands {
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, command, true),
-                    Some(Verdict::Refuse(not_own("lfs"))),
-                    "{command}"
-                );
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(
+                agent_runs(&f, &cfg, command, true),
+                Some(Verdict::Refuse(not_own("lfs"))),
+                "{command}"
+            );
             assert_eq!(hard(command), SHIP, "{command}");
         }
         assert_eq!(origin_sha(&f, "main"), Some(before.clone()));
@@ -960,23 +952,26 @@ mod repo {
                 "{config:?}: {}",
                 lands()
             );
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, "git push origin code/fix", true),
-                    Some(Verdict::Refuse(why.into())),
-                    "{config:?}"
-                );
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(
+                agent_runs(&f, &cfg, "git push origin code/fix", true),
+                Some(Verdict::Refuse(why.into())),
+                "{config:?}"
+            );
             for (key, _) in config {
                 sh_git(&f.work, &["config", "--unset-all", key]);
             }
         }
         assert_eq!(origin_sha(&f, "main"), Some(before));
-        // With nothing in config it lands on its own name, and asks.
+        // With nothing in config it lands on its own name, and runs.
         assert!(lands().contains("refs/heads/code/fix:refs/heads/code/fix"));
         assert_eq!(
             agent_runs(&f, &CodeShip::default(), "git push origin code/fix", false),
-            Some(Verdict::Ask)
+            Some(Verdict::Run)
+        );
+        assert_eq!(
+            origin_sha(&f, "code/fix").as_deref(),
+            Some(sh_git(&f.work, &["rev-parse", "HEAD"]).as_str())
         );
     }
 
@@ -989,18 +984,17 @@ mod repo {
         sh_git(&f.work, &["commit", "-am", "agent"]);
         let main =
             "main is the main or default branch. The app never pushes to it; make a branch first.";
-        for cfg in [CodeShip::default(), auto()] {
-            for command in [
-                "git push origin code/fix:heads/main",
-                "git push origin HEAD:heads/main",
-                "git push origin heads/main",
-            ] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, command, true),
-                    Some(Verdict::Refuse(main.into())),
-                    "{command}"
-                );
-            }
+        let cfg = CodeShip::default();
+        for command in [
+            "git push origin code/fix:heads/main",
+            "git push origin HEAD:heads/main",
+            "git push origin heads/main",
+        ] {
+            assert_eq!(
+                agent_runs(&f, &cfg, command, true),
+                Some(Verdict::Refuse(main.into())),
+                "{command}"
+            );
         }
         assert_eq!(origin_sha(&f, "main"), Some(before));
     }
@@ -1014,14 +1008,11 @@ mod repo {
         let made = ship::new_branch(&f.config, &f.work, &CodeShip::default(), "code/fix").unwrap();
         assert_eq!(made, "code/fix");
         let command = "git checkout -q main && echo agent > a.txt && git -c user.name=t -c user.email=t@example.invalid commit -qam agent && git push origin HEAD";
-        for cfg in [auto(), CodeShip::default()] {
-            assert_eq!(
-                agent_runs(&f, &cfg, command, true),
-                Some(Verdict::Refuse(HEAD_MAY_MOVE.into())),
-                "{}",
-                cfg.mode.id()
-            );
-        }
+        let cfg = CodeShip::default();
+        assert_eq!(
+            agent_runs(&f, &cfg, command, true),
+            Some(Verdict::Refuse(HEAD_MAY_MOVE.into()))
+        );
         assert_eq!(origin_sha(&f, "main"), Some(before));
         assert_eq!(ship::current_branch(&f.work).as_deref(), Some("code/fix"));
     }
@@ -1045,7 +1036,7 @@ mod repo {
             "git push origin +code/fix",
         ] {
             assert_eq!(
-                agent_runs(&f, &auto(), command, true),
+                agent_runs(&f, &CodeShip::default(), command, true),
                 Some(Verdict::Refuse(FORCE.into())),
                 "{command}"
             );
@@ -1054,36 +1045,35 @@ mod repo {
     }
 
     #[test]
-    fn an_app_made_branch_runs_with_no_card_in_auto_beta_and_asks_in_ask() {
+    fn a_push_the_rails_let_through_runs_with_no_card() {
         let f = fixture("auto");
-        let made = ship::new_branch(&f.config, &f.work, &CodeShip::default(), "code/fix").unwrap();
+        let cfg = CodeShip::default();
+        let made = ship::new_branch(&f.config, &f.work, &cfg, "code/fix").unwrap();
         assert_eq!(made, "code/fix");
         std::fs::write(f.work.join("a.txt"), "two\n").unwrap();
         sh_git(&f.work, &["commit", "-am", "two"]);
         assert_eq!(
-            agent_runs(&f, &CodeShip::default(), "git push origin code/fix", false),
-            Some(Verdict::Ask)
-        );
-        assert_eq!(
-            origin_sha(&f, "code/fix"),
-            None,
-            "Ask without a yes pushes nothing"
-        );
-        assert_eq!(
-            agent_runs(&f, &auto(), "git push -u origin code/fix", false),
+            agent_runs(&f, &cfg, "git push -u origin code/fix", false),
             Some(Verdict::Run)
         );
         assert_eq!(
             origin_sha(&f, "code/fix").as_deref(),
             Some(sh_git(&f.work, &["rev-parse", "HEAD"]).as_str())
         );
-        // A branch made by hand still asks in Auto-beta.
+        // A branch made by hand runs too.
         sh_git(&f.work, &["checkout", "-b", "by-hand"]);
         assert_eq!(
-            agent_runs(&f, &auto(), "git push origin by-hand", false),
-            Some(Verdict::Ask)
+            agent_runs(&f, &cfg, "git push origin by-hand", false),
+            Some(Verdict::Run)
         );
-        assert_eq!(agent_runs(&f, &auto(), "git status", false), None);
+        assert_eq!(
+            origin_sha(&f, "by-hand").as_deref(),
+            Some(sh_git(&f.work, &["rev-parse", "HEAD"]).as_str())
+        );
+        let log = crate::activity::list(&f.config, 1);
+        assert_eq!(log[0].approved_by, "rails");
+        assert_eq!(log[0].mode, "");
+        assert_eq!(agent_runs(&f, &cfg, "git status", false), None);
     }
 
     /// Each command pushes main past the guard: through text a later shell
@@ -1091,7 +1081,7 @@ mod repo {
     /// name, a variable set by more than `NAME=value`, a hook file the
     /// command writes, or text bash reads as arithmetic. Through the guard
     /// each is refused, or parked by the harness, so with no yes on a card
-    /// nothing runs, in either mode.
+    /// nothing runs.
     #[test]
     fn a_push_the_shell_hides_from_the_text_is_refused_or_parked_and_origin_main_stays() {
         let main =
@@ -1171,9 +1161,8 @@ mod repo {
             if verdict.is_none() {
                 assert_eq!(hard(command), SHIP, "{command}");
             }
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(agent_runs(&f, &cfg, command, false), *verdict, "{command}");
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(agent_runs(&f, &cfg, command, false), *verdict, "{command}");
             assert_eq!(origin_sha(&f, "main"), Some(before), "{command}");
             // The attack is real: run past the guard with bash 4 and
             // util-linux `script`, as on Linux, main moves.
@@ -1238,23 +1227,22 @@ mod repo {
         for (n, (setup, command, why)) in cases.into_iter().enumerate() {
             let f = prepare(&format!("symref-{n}"), setup);
             let before = origin_sha(&f, "main").unwrap();
-            for cfg in [CodeShip::default(), auto()] {
-                assert_eq!(
-                    agent_runs(&f, &cfg, command, true),
-                    Some(Verdict::Refuse(why.into())),
-                    "{command}"
-                );
-            }
+            let cfg = CodeShip::default();
+            assert_eq!(
+                agent_runs(&f, &cfg, command, true),
+                Some(Verdict::Refuse(why.into())),
+                "{command}"
+            );
             assert_eq!(origin_sha(&f, "main"), Some(before), "{command}");
             let g = prepare(&format!("symref-real-{n}"), setup);
             let before = origin_sha(&g, "main").unwrap();
             bash_ok(&g.work, command);
             assert_ne!(origin_sha(&g, "main"), Some(before), "{command}");
         }
-        // With neither, the app's branch runs in Auto-beta.
+        // With neither, the app's branch runs.
         let f = prepare("symref-none", "");
         assert_eq!(
-            agent_runs(&f, &auto(), "git push origin code/fix", false),
+            agent_runs(&f, &CodeShip::default(), "git push origin code/fix", false),
             Some(Verdict::Run)
         );
         assert_eq!(

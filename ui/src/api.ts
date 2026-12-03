@@ -6153,10 +6153,10 @@ export function codeBuiltins(): Promise<CodeBuiltin[]> {
   return invoke<CodeBuiltin[]>("code_builtins");
 }
 
-/** Code tab: the test command to show, and whether the first run still needs a confirm. */
+/** Code tab: the test command to show. A run needs no confirm. */
 export interface CodeTestPlan {
   command: string;
-  needsConfirm: boolean;
+  /** The test command last run in this project. */
   remembered: string | null;
 }
 
@@ -6169,11 +6169,6 @@ export interface CodeTestResult {
   /** The run changed a file of the project, so it does not count as a run of
    * the change that is there now. */
   changedFiles: boolean;
-}
-
-/** Settings → Code: the remembered test command for this project, if any. */
-export interface CodeTestRemembered {
-  command: string | null;
 }
 
 /** A redacted chunk of test output, or the end of the run. */
@@ -6190,20 +6185,8 @@ export function codeTestPlan(command?: string | null, conversationId?: string): 
 }
 
 /** With `conversationId`, in the folder that session works in. */
-export function codeTestRun(
-  command: string,
-  confirmed: boolean,
-  conversationId?: string,
-): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_test_run", { command, confirmed, conversationId: conversationId ?? null });
-}
-
-export function codeTestRemembered(): Promise<CodeTestRemembered> {
-  return invoke<CodeTestRemembered>("code_test_remembered");
-}
-
-export function codeTestForget(): Promise<CodeTestRemembered> {
-  return invoke<CodeTestRemembered>("code_test_forget");
+export function codeTestRun(command: string, conversationId?: string): Promise<CodeTestResult> {
+  return invoke<CodeTestResult>("code_test_run", { command, conversationId: conversationId ?? null });
 }
 
 /** The Command page: the project folder's name and the lines it remembers. */
@@ -6315,11 +6298,10 @@ export function onCodeTerm(
   return subscribe<CodeTermChunk>("code-term", handler);
 }
 
-/** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). */
-export type CodeShipMode = "ask" | "autoBeta";
+/** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). Nothing
+ * asks: the rails decide. */
 export interface CodeShipSettings {
-  mode: CodeShipMode;
-  /** The only PR base Auto-beta works with, and the base of "Open PR into". */
+  /** The base of "Open PR into". */
   autoBase: string;
   hosts: { github: boolean; other: boolean };
   /** Protected on top of main and the repo's default branch. */
@@ -6329,14 +6311,12 @@ export interface CodeShipSettings {
 
 export type CodeShipAction = "push" | "pr";
 
-/** What a push or "Open PR into" would run, and whether it asks first. */
+/** What a push or "Open PR into" would run, or why it won't. */
 export interface CodeShipPlan {
   action: CodeShipAction;
   branch: string | null;
   command: string;
-  needsConfirm: boolean;
   blocked: string | null;
-  mode: CodeShipMode;
   autoBase: string;
   appMade: boolean;
   prUrl: string | null;
@@ -6370,15 +6350,17 @@ export interface CodeActivityEntry {
   host: string;
   branch: string;
   command: string;
+  /** Empty. Lines written by older builds hold `ask` or `autoBeta`. */
   mode: string;
-  approvedBy: "user" | "autoBeta" | "remembered" | "none";
+  /** `rails`: ran with no confirm. `autoBeta` and `remembered` are from older builds. */
+  approvedBy: "rails" | "user" | "autoBeta" | "remembered" | "none";
   exit: number | null;
   summary: string;
 }
 
 /** The session a push card belongs to: the agent window's Tasks panel,
- * which pushes the commit made there, always asks, and works in that
- * session's folder. Left out, the Code tab's own card. */
+ * which pushes the commit made there and works in that session's folder.
+ * Left out, the Code tab's own card. */
 function forSession(conversationId?: string): { conversationId?: string } {
   return conversationId === undefined ? {} : { conversationId };
 }
@@ -6387,16 +6369,14 @@ export function codeShipPlan(action: CodeShipAction, conversationId?: string): P
   return invoke<CodeShipPlan>("code_ship_plan", { action, ...forSession(conversationId) });
 }
 
-/** `command` is the command the confirm card showed; the app refuses when it would now run a different one. */
+/** Runs with no confirm. `command` is the command the page showed; the app refuses when it would now run a different one. */
 export function codeShipRun(
   action: CodeShipAction,
-  confirmed: boolean,
   command?: string | null,
   conversationId?: string,
 ): Promise<CodeShipped> {
   return invoke<CodeShipped>("code_ship_run", {
     action,
-    confirmed,
     command: command ?? null,
     ...forSession(conversationId),
   });
@@ -6447,14 +6427,10 @@ export function codeSecretDelete(
   return invoke<CodeSecretList>("code_secret_delete", { name, confirmed });
 }
 
-/** Code tab and Settings → Code: this project's deploy command and whether it asks first. */
+/** Code tab and Settings → Code: this project's deploy command. A deploy needs no confirm. */
 export interface CodeDeployPlan {
   deployEnabled: boolean;
   command: string;
-  needsConfirm: boolean;
-  /** The command currently remembered for this project, if any. */
-  remembered: string | null;
-  mode: CodeShipMode;
   /** Why a deploy can't run now, if it can't. */
   blocked: string | null;
 }
@@ -6479,16 +6455,9 @@ export function codeDeploySave(
   });
 }
 
-export function codeDeployForget(): Promise<CodeDeployPlan> {
-  return invoke<CodeDeployPlan>("code_deploy_forget");
-}
-
-/** Run the deploy. `command` is the text the person was shown; the shell refuses if it changed. */
-export function codeDeployRun(
-  command: string,
-  confirmed: boolean,
-): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_deploy_run", { command, confirmed });
+/** Run the deploy, with no confirm. `command` is the text the person was shown; the shell refuses if it changed. */
+export function codeDeployRun(command: string): Promise<CodeTestResult> {
+  return invoke<CodeTestResult>("code_deploy_run", { command });
 }
 
 /** Code tab Settings panel (src-tauri/src/code_panel_cmd.rs). */

@@ -212,14 +212,13 @@ fn plan_of(fx: &Fixture, action: Action) -> Plan {
     plan(&fx.cfg, &fx.project, &fx.session, &cfg(), action)
 }
 
-fn push(fx: &Fixture, confirmed: bool, command: Option<&str>) -> Result<ship::Shipped, String> {
+fn push(fx: &Fixture, command: Option<&str>) -> Result<ship::Shipped, String> {
     push_with(
         &fx.cfg,
         &fx.project,
         &fx.session,
         &cfg(),
         Action::Push,
-        confirmed,
         command,
     )
 }
@@ -242,46 +241,33 @@ fn refused_with(fx: &Fixture, sha: &str, why: &str) {
     let plan = plan_of(fx, Action::Push);
     assert_eq!(plan.blocked.as_deref(), Some(why));
     assert_eq!(plan.command, "");
-    assert_eq!(
-        push(fx, true, Some(&push_command(sha))),
-        Err(why.to_string())
-    );
+    assert_eq!(push(fx, Some(&push_command(sha))), Err(why.to_string()));
     assert_eq!(on_origin(fx, "work/one"), None);
 }
 
 // -- the push -----------------------------------------------------------------
 
 #[test]
-fn the_commit_made_here_is_pushed_by_its_id_after_a_yes_to_the_exact_command() {
+fn the_commit_made_here_is_pushed_by_its_id_with_no_confirm() {
     let fx = fixture("push");
     let sha = committed(&fx);
     let plan = plan_of(&fx, Action::Push);
     assert_eq!(plan.command, push_command(&sha));
     assert_eq!(plan.blocked, None);
-    assert!(plan.needs_confirm);
-    assert_eq!(plan.mode, ShipMode::Ask);
     assert_eq!(plan.branch.as_deref(), Some("work/one"));
 
-    // No yes, or a yes to another command, pushes nothing.
-    assert_eq!(
-        push(&fx, false, None),
-        Err("This needs a confirmation first.".to_string())
-    );
+    // A click on a command the panel no longer shows pushes nothing.
     assert_eq!(
         push(
             &fx,
-            true,
             Some("git push --porcelain origin HEAD:refs/heads/work/one")
         ),
-        Err(
-            "The branch changed since you confirmed. Check the command and confirm again."
-                .to_string()
-        )
+        Err("The branch changed since the command was shown. Check it and try again.".to_string())
     );
     assert_eq!(on_origin(&fx, "work/one"), None);
     assert!(!shipped(&fx).pushed);
 
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, None).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
     // The grafts file the push is told not to read brings no hint.
     assert!(!done.output.contains("hint:"), "{}", done.output);
@@ -294,8 +280,8 @@ fn the_commit_made_here_is_pushed_by_its_id_after_a_yes_to_the_exact_command() {
     assert!(shipped(&fx).pushed);
     let log = code_activity::list(&fx.cfg, 10);
     assert_eq!(log[0].kind, ActKind::Push);
-    assert_eq!(log[0].approved_by, "user");
-    assert_eq!(log[0].mode, "ask");
+    assert_eq!(log[0].approved_by, "rails");
+    assert_eq!(log[0].mode, "");
     assert_eq!(log[0].command, push_command(&sha));
     assert_eq!(log[1].kind, ActKind::Commit);
 }
@@ -377,10 +363,7 @@ fn another_branch_at_the_same_commit_is_not_pushed() {
     git(&fx.project, &["switch", "-q", "-c", "work/two"]);
     let why = "The commit was made on work/one, which is not checked out now.";
     assert_eq!(plan_of(&fx, Action::Push).blocked.as_deref(), Some(why));
-    assert_eq!(
-        push(&fx, true, Some(&push_command(&sha))),
-        Err(why.to_string())
-    );
+    assert_eq!(push(&fx, Some(&push_command(&sha))), Err(why.to_string()));
     assert_eq!(on_origin(&fx, "work/two"), None);
     assert_eq!(on_origin(&fx, "work/one"), None);
 }
@@ -450,7 +433,7 @@ fn a_grafts_file_and_a_replace_ref_do_not_widen_what_is_pushed() {
     let plan = plan_of(&fx, Action::Push);
     assert_eq!(plan.blocked, None);
     assert_eq!(plan.command, push_command(&sha));
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
     assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
     assert!(!origin_has(&fx, &side), "the side commit was sent");
@@ -542,7 +525,7 @@ fn a_review_of_the_commit_made_here_lets_it_push() {
     let plan = plan_of(&fx, Action::Push);
     assert_eq!(plan.blocked, None);
     assert_eq!(plan.command, push_command(&sha));
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
     assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
 
@@ -593,7 +576,6 @@ fn a_program_set_in_the_repositorys_config_after_the_commit_never_runs() {
             &cfg(),
             Action::Push,
             &sha,
-            true,
             Some(&push_command(&sha)),
         ),
         Err(why.to_string())
@@ -602,7 +584,7 @@ fn a_program_set_in_the_repositorys_config_after_the_commit_never_runs() {
     assert_eq!(on_origin(&fx, "work/one"), None);
 }
 
-/// Trust m1: a `pushurl` set after the commit would send the confirmed push
+/// Trust m1: a `pushurl` set after the commit would send the push
 /// of "origin" to another repository, and `pushInsteadOf` would too.
 #[test]
 fn a_push_address_set_in_the_repositorys_config_after_the_commit_is_refused() {
@@ -667,88 +649,68 @@ fn a_push_sends_no_tag_and_runs_no_hook_whatever_the_repositorys_config_says() {
         &["config", "core.hooksPath", hooks.to_str().unwrap()],
     );
 
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
     assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
     assert_eq!(git(&fx.origin, &["tag", "--list"]), "");
     assert!(!marker.exists(), "the pre-push hook ran");
 }
 
-// -- gates 8 and 9: always asked, and a pull request after the push ------------
+// -- gates 8 and 9: no confirm, and a pull request after the push -----------
 
 const GITHUB_NO_PR: Probe = Some((Host::GitHub, Pr::None));
 
 #[test]
-fn a_pull_request_waits_for_the_push_and_always_asks_even_in_auto_beta() {
+fn a_pull_request_waits_for_the_push_and_neither_asks() {
     let fx = fixture("pr");
     let sha = committed(&fx);
-    let auto = CodeShip {
-        mode: ShipMode::AutoBeta,
-        ..cfg()
-    };
     let pr_plan = || {
         plan_with(
             &fx.cfg,
             &fx.project,
             &fx.session,
-            &auto,
+            &cfg(),
             Action::Pr,
             GITHUB_NO_PR,
         )
     };
-    let pr_run = |confirmed: bool, command: Option<&str>| {
+    let pr_run = |command: Option<&str>| {
         push_probed(
             &fx.cfg,
             &fx.project,
             &fx.session,
-            &auto,
+            &cfg(),
             Action::Pr,
-            confirmed,
             command,
             GITHUB_NO_PR,
         )
     };
     let not_pushed = "Push the commit first: the pull request is opened for it.";
     assert_eq!(pr_plan().blocked.as_deref(), Some(not_pushed));
-    assert_eq!(pr_run(false, None), Err(not_pushed.to_string()));
+    assert_eq!(pr_run(None), Err(not_pushed.to_string()));
 
-    // Auto-beta on GitHub, and the push still asks.
     let push_plan = plan_with(
         &fx.cfg,
         &fx.project,
         &fx.session,
-        &auto,
+        &cfg(),
         Action::Push,
         GITHUB_NO_PR,
     );
-    assert!(push_plan.needs_confirm);
-    assert_eq!(push_plan.mode, ShipMode::Ask);
-    assert_eq!(
-        push_probed(
-            &fx.cfg,
-            &fx.project,
-            &fx.session,
-            &auto,
-            Action::Push,
-            false,
-            None,
-            GITHUB_NO_PR,
-        ),
-        Err("This needs a confirmation first.".to_string())
-    );
+    assert_eq!(push_plan.blocked, None);
+    assert_eq!(push_plan.command, push_command(&sha));
     let done = push_probed(
         &fx.cfg,
         &fx.project,
         &fx.session,
-        &auto,
+        &cfg(),
         Action::Push,
-        true,
-        Some(&push_command(&sha)),
+        None,
         GITHUB_NO_PR,
     )
     .unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
-    assert_eq!(code_activity::list(&fx.cfg, 1)[0].approved_by, "user");
+    assert_eq!(code_activity::list(&fx.cfg, 1)[0].approved_by, "rails");
 
     let plan = pr_plan();
     assert_eq!(plan.blocked, None);
@@ -756,29 +718,17 @@ fn a_pull_request_waits_for_the_push_and_always_asks_even_in_auto_beta() {
         plan.command,
         "gh pr create --base beta --head work/one --fill"
     );
-    assert!(plan.needs_confirm);
-    assert_eq!(plan.mode, ShipMode::Ask);
-    // Without the yes, gh is never started.
+    // A click on a command the panel no longer shows never starts gh.
     assert_eq!(
-        pr_run(false, None),
-        Err("This needs a confirmation first.".to_string())
-    );
-    assert_eq!(
-        pr_run(
-            true,
-            Some("gh pr create --base main --head work/one --fill")
-        ),
-        Err(
-            "The branch changed since you confirmed. Check the command and confirm again."
-                .to_string()
-        )
+        pr_run(Some("gh pr create --base main --head work/one --fill")),
+        Err("The branch changed since the command was shown. Check it and try again.".to_string())
     );
 }
 
 /// Trust M1: after the push, a commit nobody reviewed is put on origin's
 /// branch from a side ref; HEAD here is still the commit made here and
 /// nothing is left to commit. The pull request would carry that commit, so
-/// the yes is refused before gh starts.
+/// it is refused before gh starts.
 #[test]
 fn a_pull_request_is_refused_when_origins_branch_is_not_the_commit_made_here() {
     let fx = fixture("pr-remote");
@@ -792,12 +742,11 @@ fn a_pull_request_is_refused_when_origins_branch_is_not_the_commit_made_here() {
             &fx.session,
             &auto,
             Action::Pr,
-            true,
             Some(pr_command),
             GITHUB_NO_PR,
         )
     };
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
 
     // A commit on top, made by plumbing and pushed from a side ref.
@@ -833,7 +782,7 @@ fn a_pull_request_is_refused_when_origins_branch_is_not_the_commit_made_here() {
 fn origins_branch_is_not_read_while_offline_only_is_on() {
     let fx = fixture("pr-offline");
     let sha = committed(&fx);
-    let done = push(&fx, true, Some(&push_command(&sha))).unwrap();
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
     assert_eq!(done.exit, 0, "{}", done.output);
     assert_eq!(
         crate::ship::origin_branch(&fx.project, "work/one"),

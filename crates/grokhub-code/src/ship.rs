@@ -1,17 +1,15 @@
 //! Code tab slice 5a: push the current branch and open a PR into the auto
-//! base, behind a guard. Two modes, both settings: Ask (the default) confirms
-//! every push and PR; Auto-beta skips the confirm only for a branch this app
-//! made, on GitHub, with no PR yet or a PR into the auto base.
+//! base, behind a guard. Nothing asks: the rails decide, and a push or PR
+//! they let through runs on the click.
 //!
-//! Fixed rules in every mode, not settings: never push `main` or the repo's
-//! detected default branch, never force-push. The app builds every git and
-//! gh argv itself (no shell, no free text), never emits a force, mirror,
-//! delete or prune flag, and never deletes a branch. A rejected push is
-//! reported, never retried. Hooks and fsmonitor are off for every git call.
+//! The rails, not settings: never push `main` or the repo's detected
+//! default branch, never force-push. The app builds every git and gh argv
+//! itself (no shell, no free text), never emits a force, mirror, delete or
+//! prune flag, and never deletes a branch. A rejected push is reported,
+//! never retried. Hooks and fsmonitor are off for every git call.
 //!
 //! The agent window's Tasks panel pushes through [`plan_at`] and [`ship_at`]:
-//! always Ask, whatever the setting, and the push names the one commit made
-//! there, never `HEAD`.
+//! the push names the one commit made there, never `HEAD`.
 
 use crate::activity::{self as code_activity, Entry, Kind as ActKind};
 use crate::runs::repo_key;
@@ -30,32 +28,11 @@ pub const ALWAYS_PROTECTED: &str = "main";
 /// The most push or PR output kept for the window.
 pub const OUTPUT_CAP: usize = 64 * 1024;
 
-/// Settings → Code → Pushes and PRs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ShipMode {
-    /// Skip the confirm for an app-made branch into the auto base on GitHub.
-    AutoBeta,
-    /// Confirm every push and PR. A value this build doesn't know reads as Ask.
-    #[default]
-    #[serde(other)]
-    Ask,
-}
-
-impl ShipMode {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::AutoBeta => "autoBeta",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Hosts {
     pub github: bool,
-    /// Any other host. Off by default; when on, it still always asks.
+    /// Any other host. Off by default.
     pub other: bool,
 }
 
@@ -68,12 +45,12 @@ impl Default for Hosts {
     }
 }
 
-/// `shell.json` → `codeShip`.
+/// `shell.json` → `codeShip`. A `mode` saved by an older build loads and is
+/// ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CodeShip {
-    pub mode: ShipMode,
-    /// The only PR base Auto-beta works with, and the base of "Open PR into".
+    /// The base of "Open PR into".
     pub auto_base: String,
     pub hosts: Hosts,
     /// Protected on top of `main` and the detected default branch.
@@ -85,7 +62,6 @@ pub struct CodeShip {
 impl Default for CodeShip {
     fn default() -> Self {
         Self {
-            mode: ShipMode::Ask,
             auto_base: "beta".into(),
             hosts: Hosts::default(),
             extra_protected: vec![ALWAYS_PROTECTED.into()],
@@ -94,7 +70,7 @@ impl Default for CodeShip {
     }
 }
 
-/// A block this build can't read loads as the defaults (Ask), never an error.
+/// A block this build can't read loads as the defaults, never an error.
 pub fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<CodeShip, D::Error> {
     let raw = Value::deserialize(d)?;
     Ok(serde_json::from_value(raw).unwrap_or_default())
@@ -102,7 +78,7 @@ pub fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<CodeShip, D::Error> {
 
 /// The shell's `codeShip` block, read straight from `shell.json` in the
 /// config folder, so the cabin follows the same push settings. A missing
-/// file, block or unreadable value gives the defaults (Ask).
+/// file, block or unreadable value gives the defaults.
 pub fn load_from_shell_json(config_dir: &Path) -> CodeShip {
     std::fs::read_to_string(config_dir.join("shell.json"))
         .ok()
@@ -182,13 +158,6 @@ impl Blocked {
             Self::PrOpen => format!("{branch} already has an open PR."),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Go {
-    Confirm,
-    NoConfirm,
 }
 
 /// What the guard knows about one push.
@@ -311,36 +280,14 @@ fn host_on(cfg: &CodeShip, host: Host) -> Result<(), Blocked> {
     }
 }
 
-/// Auto-beta skips the confirm only when every one of these holds.
-fn auto_ok(cfg: &CodeShip, f: &Facts) -> bool {
-    cfg.mode == ShipMode::AutoBeta
-        && f.app_made
-        && f.host == Host::GitHub
-        && f.default_branch.is_some()
-        && branch_ok(&cfg.auto_base).is_ok()
-        && cfg.auto_base != ALWAYS_PROTECTED
-        && f.default_branch.as_deref() != Some(cfg.auto_base.as_str())
-        && f.branch != cfg.auto_base
-}
-
-/// The push guard.
-pub fn guard(cfg: &CodeShip, f: &Facts) -> Result<Go, Blocked> {
+/// The push guard: a push it lets through runs with no confirm.
+pub fn guard(cfg: &CodeShip, f: &Facts) -> Result<(), Blocked> {
     protected(cfg, &f.branch, f.default_branch.as_deref())?;
-    host_on(cfg, f.host)?;
-    let pr_fits = match &f.pr {
-        Pr::None => true,
-        Pr::Open { base, .. } => base == &cfg.auto_base,
-        Pr::Unknown => false,
-    };
-    Ok(if auto_ok(cfg, f) && pr_fits {
-        Go::NoConfirm
-    } else {
-        Go::Confirm
-    })
+    host_on(cfg, f.host)
 }
 
 /// The PR guard: a PR from this branch into the auto base, GitHub only.
-pub fn pr_guard(cfg: &CodeShip, f: &Facts) -> Result<Go, Blocked> {
+pub fn pr_guard(cfg: &CodeShip, f: &Facts) -> Result<(), Blocked> {
     protected(cfg, &f.branch, f.default_branch.as_deref())?;
     host_on(cfg, f.host)?;
     if f.host != Host::GitHub {
@@ -352,11 +299,7 @@ pub fn pr_guard(cfg: &CodeShip, f: &Facts) -> Result<Go, Blocked> {
     if branch_ok(&cfg.auto_base).is_err() || cfg.auto_base == f.branch {
         return Err(Blocked::BadBranchName);
     }
-    Ok(if auto_ok(cfg, f) && f.pr == Pr::None {
-        Go::NoConfirm
-    } else {
-        Go::Confirm
-    })
+    Ok(())
 }
 
 /// The push argv after `git`: the current commit to the same-named branch on
@@ -503,7 +446,7 @@ pub fn pr_view_args(branch: &str) -> Vec<String> {
     .collect()
 }
 
-/// The command as the confirm shows it and the activity log keeps it.
+/// The command as the Code tab shows it and the activity log keeps it.
 pub fn shown(program: &str, args: &[String]) -> String {
     std::iter::once(program.to_string())
         .chain(args.iter().cloned())
@@ -603,7 +546,7 @@ pub fn current_branch(dir: &Path) -> Option<String> {
 }
 
 /// The default branch from the local `origin/HEAD` (no network). `None`
-/// when it was never set; Auto-beta then asks.
+/// when it was never set.
 pub fn default_branch(dir: &Path) -> Option<String> {
     git_line(
         dir,
@@ -614,7 +557,7 @@ pub fn default_branch(dir: &Path) -> Option<String> {
 }
 
 /// True when the repo has a pre-push hook that git would run. The app's own
-/// push runs no hooks, so the confirm can say this one is passed over.
+/// push runs no hooks, so the Code tab can say this one is passed over.
 fn has_pre_push_hook(dir: &Path) -> bool {
     // Not `git_cmd::git()`: that points the hooks folder at the null device,
     // and this asks where the repo's own hooks folder is. Nothing is run.
@@ -774,12 +717,10 @@ pub enum Action {
 pub struct Plan {
     pub action: Action,
     pub branch: Option<String>,
-    /// The exact command, as the confirm shows it.
+    /// The exact command it runs.
     pub command: String,
-    pub needs_confirm: bool,
     /// Why it won't run, when it won't.
     pub blocked: Option<String>,
-    pub mode: ShipMode,
     pub auto_base: String,
     pub app_made: bool,
     pub pr_url: Option<String>,
@@ -875,20 +816,11 @@ fn command_for(
     }
 }
 
-/// The settings with every push and PR confirmed: the agent window's.
-fn asking(cfg: &CodeShip) -> CodeShip {
-    CodeShip {
-        mode: ShipMode::Ask,
-        ..cfg.clone()
-    }
-}
-
 pub fn plan(config_dir: &Path, dir: &Path, cfg: &CodeShip, action: Action) -> Plan {
     plan_with(config_dir, dir, cfg, action, None)
 }
 
 /// What the agent window's push of the commit `sha`, or its PR, would run.
-/// It always asks: the settings are read as Ask, whatever they say.
 pub fn plan_at(config_dir: &Path, dir: &Path, cfg: &CodeShip, action: Action, sha: &str) -> Plan {
     plan_at_with(config_dir, dir, cfg, action, sha, None)
 }
@@ -901,7 +833,7 @@ pub(crate) fn plan_at_with(
     sha: &str,
     probe: Probe,
 ) -> Plan {
-    plan_on(config_dir, dir, &asking(cfg), action, Some(sha), probe)
+    plan_on(config_dir, dir, cfg, action, Some(sha), probe)
 }
 
 fn plan_with(config_dir: &Path, dir: &Path, cfg: &CodeShip, action: Action, probe: Probe) -> Plan {
@@ -920,9 +852,7 @@ fn plan_on(
         action,
         branch: current_branch(dir),
         command: String::new(),
-        needs_confirm: true,
         blocked: None,
-        mode: cfg.mode,
         auto_base: cfg.auto_base.clone(),
         app_made: false,
         pr_url: None,
@@ -950,9 +880,8 @@ fn plan_on(
         Action::Push => guard(cfg, f),
         Action::Pr => pr_guard(cfg, f),
     };
-    match verdict {
-        Ok(go) => out.needs_confirm = go == Go::Confirm,
-        Err(b) => out.blocked = Some(b.message(&f.branch)),
+    if let Err(b) = verdict {
+        out.blocked = Some(b.message(&f.branch));
     }
     out
 }
@@ -976,7 +905,7 @@ fn log(
             host: ctx.facts.host.id().into(),
             branch: ctx.facts.branch.clone(),
             command: command.into(),
-            mode: cfg.mode.id().into(),
+            mode: String::new(),
             approved_by: approved_by.into(),
             exit,
             summary: summary.into(),
@@ -985,24 +914,24 @@ fn log(
     );
 }
 
-/// Push or open the PR. The guard runs again here, so a stale window can't
-/// skip it. Unless the guard said no confirm, `confirmed` must be true and
-/// `expected` must be the command the person saw, so a yes given for one
-/// branch never runs for another.
+/// What [`ship`] says when `expected` is not the command it would run now.
+pub const STALE: &str = "The branch changed since the command was shown. Check it and try again.";
+
+/// Push or open the PR, with no confirm. The guard runs again here, so a
+/// stale window can't skip it. `expected`, when given, must be the command
+/// the window showed, so a click made for one branch never runs for another.
 pub fn ship(
     config_dir: &Path,
     dir: &Path,
     cfg: &CodeShip,
     action: Action,
-    confirmed: bool,
     expected: Option<&str>,
 ) -> Result<Shipped, String> {
-    ship_with(config_dir, dir, cfg, action, confirmed, expected, None)
+    ship_with(config_dir, dir, cfg, action, expected, None)
 }
 
-/// The agent window's push of the commit `sha`, or its PR. Always Ask:
-/// `confirmed` must be true and `expected` the command the confirm showed.
-/// The push names `sha`, never `HEAD`, with [`PUSH_PINS`]; gh runs its git
+/// The agent window's push of the commit `sha`, or its PR, with no confirm.
+/// `expected`, when given, must be the command the window showed. The push names `sha`, never `HEAD`, with [`PUSH_PINS`]; gh runs its git
 /// calls with [`GH_GIT_PINS`]. Right before either spawns, the repository's
 /// own config is read again for a program it would run.
 pub fn ship_at(
@@ -1011,10 +940,9 @@ pub fn ship_at(
     cfg: &CodeShip,
     action: Action,
     sha: &str,
-    confirmed: bool,
     expected: Option<&str>,
 ) -> Result<Shipped, String> {
-    ship_at_with(config_dir, dir, cfg, action, sha, confirmed, expected, None)
+    ship_at_with(config_dir, dir, cfg, action, sha, expected, None)
 }
 
 pub(crate) fn ship_at_with(
@@ -1023,24 +951,13 @@ pub(crate) fn ship_at_with(
     cfg: &CodeShip,
     action: Action,
     sha: &str,
-    confirmed: bool,
     expected: Option<&str>,
     probe: Probe,
 ) -> Result<Shipped, String> {
     if !commit_id(sha) {
         return Err(NOT_A_COMMIT.into());
     }
-    let cfg = asking(cfg);
-    ship_on(
-        config_dir,
-        dir,
-        &cfg,
-        action,
-        Some(sha),
-        confirmed,
-        expected,
-        probe,
-    )
+    ship_on(config_dir, dir, cfg, action, Some(sha), expected, probe)
 }
 
 fn ship_with(
@@ -1048,13 +965,10 @@ fn ship_with(
     dir: &Path,
     cfg: &CodeShip,
     action: Action,
-    confirmed: bool,
     expected: Option<&str>,
     probe: Probe,
 ) -> Result<Shipped, String> {
-    ship_on(
-        config_dir, dir, cfg, action, None, confirmed, expected, probe,
-    )
+    ship_on(config_dir, dir, cfg, action, None, expected, probe)
 }
 
 fn ship_on(
@@ -1063,7 +977,6 @@ fn ship_on(
     cfg: &CodeShip,
     action: Action,
     sha: Option<&str>,
-    confirmed: bool,
     expected: Option<&str>,
     probe: Probe,
 ) -> Result<Shipped, String> {
@@ -1077,43 +990,24 @@ fn ship_on(
         Action::Push => guard(cfg, f),
         Action::Pr => pr_guard(cfg, f),
     };
-    let go = match verdict {
-        Ok(go) => go,
-        Err(b) => {
-            let msg = b.message(&f.branch);
-            log(
-                config_dir,
-                cfg,
-                &ctx,
-                ActKind::Blocked,
-                &command,
-                "none",
-                None,
-                &msg,
-            );
-            return Err(msg);
-        }
-    };
-    // A confirm names one command. It is refused for any other, also one
-    // that would have needed no confirm.
-    let stale = match expected {
-        Some(seen) => seen != command.as_str(),
-        None => go == Go::Confirm && confirmed,
-    };
-    if go == Go::Confirm && !confirmed {
-        return Err("This needs a confirmation first.".into());
-    }
-    if stale {
-        return Err(
-            "The branch changed since you confirmed. Check the command and confirm again.".into(),
+    if let Err(b) = verdict {
+        let msg = b.message(&f.branch);
+        log(
+            config_dir,
+            cfg,
+            &ctx,
+            ActKind::Blocked,
+            &command,
+            "none",
+            None,
+            &msg,
         );
+        return Err(msg);
+    }
+    if expected.is_some_and(|seen| seen != command) {
+        return Err(STALE.into());
     }
     grokhub_core::offline::refuse()?;
-    let approved_by = if go == Go::NoConfirm {
-        "autoBeta"
-    } else {
-        "user"
-    };
     if pinned {
         refuse_untrusted(dir)?;
     }
@@ -1155,7 +1049,7 @@ fn ship_on(
         &ctx,
         kind,
         &command,
-        approved_by,
+        "rails",
         Some(exit),
         &summary,
     );

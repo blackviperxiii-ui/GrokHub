@@ -263,7 +263,6 @@ export const CHECKS_BLOCKED = "In the way of a commit:";
 export const CHECKS_PASS = "Every check passes.";
 /** A test run that wrote to the project does not count for the change. */
 export const TESTS_CHANGED_FILES = "The tests changed files; run them again.";
-export const TEST_RUN_QUESTION = "Run the tests?";
 
 /** The tests check in one line, with the exact command. */
 export function testsLine(tests: TestsCheck): string {
@@ -509,8 +508,6 @@ export function Agents({
   const [shipNote, setShipNote] = useState<string | null>(null);
   /** Counts the reads the person or a test run asked for. */
   const [shipAsk, setShipAsk] = useState(0);
-  /** The test command a confirm window asks about. */
-  const [testAsk, setTestAsk] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   /** How the last test run from this panel ended. */
   const [testSaid, setTestSaid] = useState<string | null>(null);
@@ -546,7 +543,6 @@ export function Agents({
     setAskedOn(null);
     setShip(null);
     setShipNote(null);
-    setTestAsk(null);
     setTestSaid(null);
     setWaiveAsk(null);
     setAllowed([]);
@@ -774,26 +770,16 @@ export function Agents({
     }
   }
 
-  /** Runs the session's test command in its folder. The first run of a
-   * command asks with the exact command. */
-  async function runTests(confirmed?: string) {
+  /** Runs the session's test command in its folder, with no confirm. */
+  async function runTests() {
     if (!conversationId || testing) return;
     const id = conversationId;
-    setTestAsk(null);
     setTestSaid(null);
     setTesting(true);
     try {
-      let command = confirmed;
-      if (command === undefined) {
-        const plan = await codeTestPlan(null, id);
-        if (onScreen.current !== id) return;
-        if (plan.needsConfirm) {
-          setTestAsk(plan.command);
-          return;
-        }
-        command = plan.command;
-      }
-      const result = await codeTestRun(command, confirmed !== undefined, id);
+      const plan = await codeTestPlan(null, id);
+      if (onScreen.current !== id) return;
+      const result = await codeTestRun(plan.command, id);
       if (onScreen.current !== id) return;
       setTestSaid(
         result.changedFiles ? TESTS_CHANGED_FILES : result.exit === 0 ? "Tests passed." : `Tests exited with ${result.exit}.`,
@@ -1512,17 +1498,6 @@ export function Agents({
           danger
           onConfirm={() => void act(asked, "discard")}
           onClose={() => setAsk(null)}
-        />
-      )}
-      {testAsk !== null && (
-        <WorkConfirm
-          question={TEST_RUN_QUESTION}
-          text={testAsk}
-          yes="Run"
-          no="Cancel"
-          danger={false}
-          onConfirm={() => void runTests(testAsk)}
-          onClose={() => setTestAsk(null)}
         />
       )}
       {waiveAsk !== null && review?.atMs === waiveAsk.atMs && review.findings[waiveAsk.at] && (

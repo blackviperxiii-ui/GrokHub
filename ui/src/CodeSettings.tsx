@@ -1,10 +1,7 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import {
-  codeDeployForget,
   codeDeployPlan,
   codeDeploySave,
-  codeTestForget,
-  codeTestRemembered,
   getCodeShip,
   saveCodeShip,
   vstackSyncNow,
@@ -18,13 +15,10 @@ import { Toggle } from "./Toggle";
 import "./Code.css";
 
 export const CODE_SETTINGS_NOTE =
-  "The first test run in a project asks and shows the exact command. After that, the same command runs without asking until you change it or turn this off.";
-export const CODE_SETTINGS_NONE = "Nothing remembered yet. The next test run will ask you to confirm the command.";
+  "Tests, deploys, pushes and PRs run when you click them, with no confirm. The rules below decide what can run.";
 
 export const SHIP_SETTINGS_RULES =
-  "Always, in either mode: main and the repo's default branch are never pushed, nothing is force-pushed, and no branch is deleted without asking.";
-export const SHIP_MODE_ASK = "Ask before every push and PR";
-export const SHIP_MODE_AUTO = "Auto-beta: no ask for a branch made in the Code tab, on GitHub, into the PR base";
+  "Pushes and PRs run with no confirm. main, the repo's default branch and the branches below are never pushed, nothing is force-pushed, and no branch is deleted.";
 
 /** Settings → Code → Pushes and PRs. */
 export function ShipSettings() {
@@ -70,22 +64,6 @@ export function ShipSettings() {
   return (
     <div className="code-settings" role="group" aria-label="Pushes and PRs">
       <h3>Pushes and PRs</h3>
-      <fieldset className="channel">
-        <legend>Mode</legend>
-        <label>
-          <input type="radio" name="code-ship-mode" checked={ship.mode === "ask"} onChange={() => void save({ ...ship, mode: "ask" })} />
-          {SHIP_MODE_ASK}
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="code-ship-mode"
-            checked={ship.mode === "autoBeta"}
-            onChange={() => void save({ ...ship, mode: "autoBeta" })}
-          />
-          {SHIP_MODE_AUTO}
-        </label>
-      </fieldset>
       <p className="note">{SHIP_SETTINGS_RULES}</p>
       <form
         className="code-test-row"
@@ -114,7 +92,7 @@ export function ShipSettings() {
         </button>
       </form>
       <Toggle checked={ship.hosts.other} onChange={(on) => void save({ ...ship, hosts: { ...ship.hosts, other: on } })}>
-        Push to git hosts other than GitHub (always asks)
+        Push to git hosts other than GitHub
       </Toggle>
       {note && (
         <p className="note" role="status">
@@ -126,10 +104,9 @@ export function ShipSettings() {
 }
 
 export const DEPLOY_SETTINGS_NOTE =
-  "Off until you turn it on. Ask mode confirms every deploy and shows the exact command. In Auto-beta, a deploy you confirmed once runs without asking until its command changes.";
-export const DEPLOY_SETTINGS_NONE = "Nothing remembered yet. The next deploy will ask you to confirm the command.";
+  "Off until you turn it on. Once on, Deploy runs this project's command when you click it, with no confirm.";
 
-/** Settings → Code → Deploy: the switch, this project's command, and forgetting what was confirmed. */
+/** Settings → Code → Deploy: the switch and this project's command. */
 export function DeploySettings() {
   const [plan, setPlan] = useState<CodeDeployPlan | null>(null);
   const [command, setCommand] = useState("");
@@ -165,18 +142,6 @@ export function DeploySettings() {
     }
   }
 
-  async function forget() {
-    setBusy(true);
-    setNote(null);
-    try {
-      setPlan(await codeDeployForget());
-    } catch (err) {
-      setNote(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   if (!plan) return note ? <p className="note">{note}</p> : null;
   const changed = command.trim() !== plan.command;
   return (
@@ -187,49 +152,29 @@ export function DeploySettings() {
         Let the Code tab deploy this project
       </Toggle>
       {plan.deployEnabled && (
-        <>
-          <form
-            className="code-test-row"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (busy || !changed) return;
-              void save(plan.deployEnabled, command);
-            }}
-          >
-            <label>
-              Deploy command
-              <input
-                value={command}
-                spellCheck={false}
-                autoComplete="off"
-                placeholder="npm run deploy"
-                disabled={busy}
-                onChange={(e) => setCommand(e.target.value)}
-              />
-            </label>
-            <button type="submit" disabled={busy || !changed}>
-              Save deploy command
-            </button>
-          </form>
-          {plan.remembered ? (
-            <>
-              <Toggle
-                checked
-                disabled={busy}
-                onChange={(on) => {
-                  if (!on) void forget();
-                }}
-              >
-                Remember this project's deploy command
-              </Toggle>
-              <p className="note">
-                Remembered command: <code>{plan.remembered}</code>
-              </p>
-            </>
-          ) : (
-            <p className="empty">{DEPLOY_SETTINGS_NONE}</p>
-          )}
-        </>
+        <form
+          className="code-test-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (busy || !changed) return;
+            void save(plan.deployEnabled, command);
+          }}
+        >
+          <label>
+            Deploy command
+            <input
+              value={command}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="npm run deploy"
+              disabled={busy}
+              onChange={(e) => setCommand(e.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={busy || !changed}>
+            Save deploy command
+          </button>
+        </form>
       )}
       {note && (
         <p className="note" role="status">
@@ -298,61 +243,11 @@ export function VstackSettings() {
   );
 }
 
-/** Settings → Code: forget the remembered test command for this project. */
+/** Settings → Code. */
 export function CodeSettings() {
-  const [command, setCommand] = useState<string | null | undefined>(undefined);
-  const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    codeTestRemembered().then((page) => setCommand(page.command), (err) => setNote(String(err)));
-  }, []);
-
-  async function forget() {
-    setBusy(true);
-    setNote(null);
-    try {
-      const page = await codeTestForget();
-      setCommand(page.command);
-    } catch (err) {
-      setNote(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const remembered = Boolean(command);
   return (
     <div className="code-settings" role="group" aria-label="Code settings">
       <p className="note">{CODE_SETTINGS_NOTE}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
-      {command === undefined && !note && <p className="empty">Loading…</p>}
-      {command !== undefined && (
-        <>
-          {remembered ? (
-            <>
-              <Toggle
-                checked
-                disabled={busy}
-                onChange={(on) => {
-                  if (!on) void forget();
-                }}
-              >
-                Remember this project's test command
-              </Toggle>
-              <p className="note">
-                Remembered command: <code>{command}</code>
-              </p>
-            </>
-          ) : (
-            <p className="empty">{CODE_SETTINGS_NONE}</p>
-          )}
-        </>
-      )}
       <VstackSettings />
       <ShipSettings />
       <DeploySettings />

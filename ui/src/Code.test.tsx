@@ -20,8 +20,8 @@ const api = vi.hoisted(() => ({
   codeRangeDiff: vi.fn<(path: string, range: CodeRange) => Promise<CodeDiff>>(),
   codeTurnMark: vi.fn(() => Promise.resolve()),
   codeBuiltins: vi.fn<() => Promise<CodeBuiltin[]>>(),
-  codeTestPlan: vi.fn<(command?: string | null) => Promise<{ command: string; needsConfirm: boolean; remembered: string | null }>>(),
-  codeTestRun: vi.fn<(command: string, confirmed: boolean) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
+  codeTestPlan: vi.fn<(command?: string | null) => Promise<{ command: string; remembered: string | null }>>(),
+  codeTestRun: vi.fn<(command: string) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
   codeRunStop: vi.fn<() => Promise<boolean>>(),
   codeFilesList: vi.fn<(path: string) => Promise<CodeFileListing>>(),
   codeFileRead: vi.fn(),
@@ -32,9 +32,7 @@ const api = vi.hoisted(() => ({
       action,
       branch: "beta",
       command: "git push --porcelain origin HEAD:refs/heads/beta",
-      needsConfirm: true,
       blocked: null,
-      mode: "ask",
       autoBase: "beta",
       appMade: false,
       prUrl: null,
@@ -45,7 +43,7 @@ const api = vi.hoisted(() => ({
   codeNewBranch: vi.fn(),
   codeActivity: vi.fn(() => Promise.resolve([])),
   codeDeployPlan: vi.fn<() => Promise<CodeDeployPlan>>(),
-  codeDeployRun: vi.fn<(command: string, confirmed: boolean) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
+  codeDeployRun: vi.fn<(command: string) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
   onCodeDeployRun: vi.fn(() => Promise.resolve(() => {})),
   codeSessionBind: vi.fn<(conversationId: string) => Promise<string>>(),
   codeSessionLead: vi.fn<(conversationId: string) => Promise<boolean>>(),
@@ -166,7 +164,6 @@ import {
   Code,
   CODE_BUILTINS,
   CODE_CLEAN,
-  CODE_CONFIRM,
   CODE_NOT_REPO,
   CODE_REVIEW_PROMPT,
   CODE_SIDE_TAB_KEY,
@@ -256,7 +253,7 @@ describe("Code tab", () => {
     api.codeTestRun.mockReset();
     api.onCodeRun.mockReset();
     api.onCodeRun.mockResolvedValue(() => {});
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: null });
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 0, output: "test ok\n", cut: false });
     api.codeRunStop.mockReset();
     api.codeRunStop.mockResolvedValue(true);
@@ -268,9 +265,6 @@ describe("Code tab", () => {
     api.codeDeployPlan.mockResolvedValue({
       deployEnabled: false,
       command: "",
-      needsConfirm: true,
-      remembered: null,
-      mode: "ask",
       blocked: "Deploy is off for this project. Turn it on in Settings → Code.",
     });
     api.codePanelState.mockReset();
@@ -450,7 +444,7 @@ describe("Code tab", () => {
   it("keeps a typed test command when the tab shows again, and runs it", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     api.codeTestPlan.mockImplementation((typed) =>
-      Promise.resolve({ command: typed ?? "cargo test", needsConfirm: false, remembered: "cargo test" }),
+      Promise.resolve({ command: typed ?? "cargo test", remembered: "cargo test" }),
     );
     const view = render(<Tab shown />);
     await openSideTab("Tests");
@@ -465,21 +459,19 @@ describe("Code tab", () => {
     expect(screen.getByLabelText("Test command")).toHaveValue("cargo test -p grokhub-core --lib perm");
     await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
     await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
-    expect(api.codeTestPlan).toHaveBeenCalledWith("cargo test -p grokhub-core --lib perm");
-    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test -p grokhub-core --lib perm", false);
+    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test -p grokhub-core --lib perm");
   });
 
   it("an untouched test command takes the fresh one when the tab shows again", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValueOnce({ command: "cargo test", needsConfirm: true, remembered: null });
-    api.codeTestPlan.mockResolvedValue({ command: "npm test", needsConfirm: false, remembered: "npm test" });
+    api.codeTestPlan.mockResolvedValueOnce({ command: "cargo test", remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", remembered: "npm test" });
     const view = render(<Tab shown />);
     await openSideTab("Tests");
     await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("cargo test"));
     view.rerender(<Tab shown={false} />);
     view.rerender(<Tab shown />);
     await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("npm test"));
-    expect(screen.queryByText("The first run of this command will ask before it starts.")).toBeNull();
   });
 
   it("says so when the workspace isn't a repo or has no changes", async () => {
@@ -640,56 +632,32 @@ describe("Code tab", () => {
     expect(overrideLabel({ scope: "user", name: "deploy" })).toBe("overridden by user skill deploy");
   });
 
-  it("shows the exact command on the first-run confirm card", async () => {
+  it("runs a new test command on the first click, with no confirm card", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     expect(await screen.findByRole("heading", { name: CODE_TESTS })).toBeInTheDocument();
     expect(await screen.findByLabelText("Test command")).toHaveValue("cargo test");
     await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
-    expect(await screen.findByRole("group", { name: CODE_CONFIRM })).toBeInTheDocument();
-    expect(screen.getByLabelText("Command to run")).toHaveTextContent("cargo test");
-    expect(api.codeTestRun).not.toHaveBeenCalled();
-  });
-
-  it("runs after confirm and does not ask again for the same command", async () => {
-    api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan
-      .mockResolvedValueOnce({ command: "cargo test", needsConfirm: true, remembered: null })
-      .mockResolvedValueOnce({ command: "cargo test", needsConfirm: true, remembered: null })
-      .mockResolvedValueOnce({ command: "cargo test", needsConfirm: false, remembered: "cargo test" })
-      .mockResolvedValueOnce({ command: "cargo test", needsConfirm: false, remembered: "cargo test" })
-      .mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
-    render(<Code shown onOpenSettings={() => {}} />);
-    await openSideTab("Tests");
-    await userEvent.click(await screen.findByRole("button", { name: "Run tests" }));
-    const card = await screen.findByRole("group", { name: CODE_CONFIRM });
-    await userEvent.click(card.querySelector("button")!);
-    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test", true);
     expect(await screen.findByLabelText("Test output")).toHaveTextContent("test ok");
-    expect(screen.queryByRole("group", { name: CODE_CONFIRM })).not.toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
-    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test", false);
-    expect(screen.queryByRole("group", { name: CODE_CONFIRM })).not.toBeInTheDocument();
+    expect(api.codeTestRun.mock.calls).toEqual([["cargo test"]]);
+    expect(screen.queryByLabelText("Command to run")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
-  it("asks again when the command changes", async () => {
+  it("a changed test command runs on its first click too", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     const field = await screen.findByLabelText("Test command");
+    await waitFor(() => expect(field).toHaveValue("cargo test"));
     await userEvent.clear(field);
     await userEvent.type(field, "cargo test -- --ignored");
-    api.codeTestPlan.mockResolvedValue({
-      command: "cargo test -- --ignored",
-      needsConfirm: true,
-      remembered: "cargo test",
-    });
     await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
-    expect(await screen.findByLabelText("Command to run")).toHaveTextContent("cargo test -- --ignored");
-    expect(api.codeTestRun).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
+    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test -- --ignored");
+    expect(screen.queryByLabelText("Command to run")).toBeNull();
   });
 
   it("draws a changed file as a quiet row, and its diff as a region the keyboard can scroll", async () => {
@@ -820,7 +788,7 @@ describe("Code tab", () => {
   it("gives the test output and a skill's body a role and a place in the tab order", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     api.codeBuiltins.mockResolvedValue([{ name: "follow-through", description: "Ledger.", body: "# Follow Through", overriddenBy: null }]);
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("cargo test"));
@@ -833,19 +801,9 @@ describe("Code tab", () => {
     expect(screen.getByRole("region", { name: "Built-in skill follow-through" })).toHaveAttribute("tabindex", "0");
   });
 
-  it("moves focus to Cancel when the test confirm card appears", async () => {
-    api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    render(<Code shown onOpenSettings={() => {}} />);
-    await openSideTab("Tests");
-    await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("cargo test"));
-    await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
-    const card = await screen.findByRole("group", { name: CODE_CONFIRM });
-    expect(document.activeElement).toBe(within(card).getByRole("button", { name: "Cancel" }));
-  });
-
   it("a running test shows Stop beside it, and Stop ends the run", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     let finish: (result: { command: string; exit: number; output: string; cut: boolean }) => void = () => {};
     api.codeTestRun.mockImplementationOnce(() => new Promise((done) => (finish = done)));
     render(<Code shown onOpenSettings={() => {}} />);
@@ -869,7 +827,7 @@ describe("Code tab", () => {
 
   it("makes Run tests the call to action only once a command is set", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "", needsConfirm: false, remembered: "" });
+    api.codeTestPlan.mockResolvedValue({ command: "", remembered: "" });
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     const run = await screen.findByRole("button", { name: "Run tests" });
@@ -885,7 +843,7 @@ describe("Code tab", () => {
 
   it("says why a run could not be stopped", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     api.codeTestRun.mockImplementationOnce(() => new Promise(() => {}));
     api.codeRunStop.mockRejectedValue("The run could not be stopped.");
     render(<Code shown onOpenSettings={() => {}} />);
@@ -909,7 +867,7 @@ describe("Code tab", () => {
   /** The Tests section with a command that runs without asking. */
   async function testsReady() {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("cargo test"));
@@ -977,9 +935,6 @@ describe("Code tab", () => {
     api.codeDeployPlan.mockResolvedValue({
       deployEnabled: true,
       command: "npm run deploy",
-      needsConfirm: false,
-      remembered: "npm run deploy",
-      mode: "autoBeta",
       blocked: null,
     });
     api.codeDeployRun.mockResolvedValue({ command: "npm run deploy", exit: 0, output: "done\n", cut: false });
@@ -1014,7 +969,7 @@ describe("Code tab", () => {
   it("a project switch starts the workspace afresh in the new folder", async () => {
     api.codeRepo.mockResolvedValueOnce(repo());
     api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "-old\n+new\n", cut: false });
-    api.codeTestPlan.mockResolvedValueOnce({ command: "cargo test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValueOnce({ command: "cargo test", remembered: null });
     render(<Code shown onOpenSettings={() => {}} />);
     await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
     expect(await screen.findByLabelText("Diff of src/a.rs")).toBeInTheDocument();
@@ -1022,7 +977,7 @@ describe("Code tab", () => {
     expect(screen.getByLabelText("Test command")).toHaveValue("cargo test");
 
     api.codeRepo.mockResolvedValue(repo({ branch: "main", upstream: null, ahead: 0, files: [{ path: "lib/b.ts", status: "added", staged: true }] }));
-    api.codeTestPlan.mockResolvedValue({ command: "npm test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", remembered: null });
     await userEvent.click(barButton("stub switch"));
     await openSideTab("Editor");
     expect(await screen.findByRole("button", { name: /lib\/b\.ts/ })).toBeInTheDocument();
@@ -1542,16 +1497,15 @@ describe("Code tab", () => {
     expect(projectsTab).toHaveAttribute("aria-selected", "true");
   });
 
-  it("keeps only one primary CTA in Tests while confirming", async () => {
+  it("keeps Run tests the one primary CTA in Tests", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
-    api.codeTestPlan.mockResolvedValue({ command: "npm test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", remembered: null });
     render(<Code shown onOpenSettings={() => {}} />);
     await openSideTab("Tests");
     const runBtn = await screen.findByRole("button", { name: "Run tests" });
     expect(runBtn).toHaveClass("cta");
     await userEvent.click(runBtn);
-    const confirm = await screen.findByRole("group", { name: CODE_CONFIRM });
-    expect(runBtn).not.toHaveClass("cta");
-    expect(within(confirm).getByRole("button", { name: "Run tests" })).toHaveClass("cta");
+    await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
+    expect(document.querySelectorAll(".code-tests .cta")).toHaveLength(1);
   });
 });
