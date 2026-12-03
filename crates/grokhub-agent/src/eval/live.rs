@@ -1158,6 +1158,25 @@ impl HaltCheck for NoHalt {
     }
 }
 
+/// One try's temp folder, deleted whole when dropped. Eval code only reads
+/// and deletes what it seeded; it never hands a file to the OS opener.
+/// Windows can hold a just-run test binary for a moment, so a failed delete
+/// is tried again a few times before it is left.
+struct TryDir(std::path::PathBuf);
+
+impl Drop for TryDir {
+    fn drop(&mut self) {
+        for wait_ms in [0, 100, 300, 900] {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
 fn seed(dir: &Path, files: &[(&str, &str)]) {
     for (path, body) in files {
         let p = dir.join(path);
@@ -1215,6 +1234,9 @@ fn one_try(
             .unwrap_or_default()
             .as_nanos()
     ));
+    // Removed when the try ends, a panic included, so no fixture or scratch
+    // file the model made (a bare `check_test`, say) stays behind in Temp.
+    let try_dir = TryDir(dir.clone());
     let ws = dir.join("ws");
     let cfg = dir.join("cfg");
     let _ = std::fs::create_dir_all(&ws);
@@ -1377,7 +1399,7 @@ fn one_try(
         .remove(&conversation_id);
     let tool_calls = chat.as_ref().map(|c| c.tool_calls).unwrap_or(0);
     let malformed_calls = chat.as_ref().map(|c| c.malformed).unwrap_or(0);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(try_dir);
     Attempt {
         task: task.id,
         set: task.set,

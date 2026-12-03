@@ -279,8 +279,24 @@ fn existing(saves: &Saves, token: &str) -> Result<PathBuf, String> {
 pub fn open(saves: &Saves, token: &str) -> Result<(), String> {
     crate::capabilities::needs(cfg!(desktop), "Opening a saved file")?;
     let path = existing(saves, token)?;
+    no_chooser(&path)?;
     tauri_plugin_opener::open_path(&path, None::<&str>)
         .map_err(|e| format!("Couldn't open it: {e}"))
+}
+
+/// Windows asks "Select an app" for a file with no extension or no program;
+/// such a file is never handed to the OS opener. Show in folder still works.
+pub(crate) fn no_chooser(path: &std::path::Path) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match grokhub_core::open_guard::open_refusal_here(&name) {
+        Some(_) => Err(no_app_message(&name)),
+        None => Ok(()),
+    }
+}
+
+/// What Open says for a file Windows has no program for.
+pub(crate) fn no_app_message(name: &str) -> String {
+    format!("No app on this PC opens {name}. Use Show in folder instead.")
 }
 
 /// Show in folder: the file manager with the file selected.
@@ -304,6 +320,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn open_never_hands_windows_a_file_it_has_no_app_for() {
+        let plain = std::path::Path::new("/home/user/Exports/check_test");
+        if cfg!(windows) {
+            assert_eq!(
+                no_chooser(plain),
+                Err("No app on this PC opens check_test. Use Show in folder instead.".to_string())
+            );
+        } else {
+            assert_eq!(no_chooser(plain), Ok(()));
+        }
+        assert_eq!(no_chooser(std::path::Path::new("/home/user/Exports/chat.txt")), Ok(()));
     }
 
     #[test]

@@ -1646,3 +1646,65 @@ fn rt05_routing_arm_parses_and_compares_auto_router_vs_flagship_and_local_first(
     assert!(md.contains("always_flagship"), "{md}");
     assert!(md.contains("local_first"), "{md}");
 }
+
+#[test]
+fn a_try_folder_and_everything_in_it_is_gone_when_the_try_ends() {
+    let dir = std::env::temp_dir().join(format!("gh-live-trydir-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    std::fs::write(dir.join("ws").join("check_test"), b"").unwrap();
+    std::fs::write(dir.join("ws").join("notes.txt"), b"kept until the end").unwrap();
+    let guard = TryDir(dir.clone());
+    assert!(dir.join("ws").join("check_test").is_file());
+    drop(guard);
+    assert!(!dir.exists(), "{} is still there", dir.display());
+    // Already gone: dropping again is quiet.
+    drop(TryDir(dir.clone()));
+    assert!(!dir.exists());
+}
+
+/// Eval and test code only read and delete fixtures: no source in the eval
+/// folder names a way to hand a file to the OS opener (which on Windows
+/// shows "Select an app to open" for a file like `check_test`).
+#[test]
+fn no_eval_code_hands_a_file_to_the_os_opener() {
+    let sources: [(&str, &str); 22] = [
+        ("ab.rs", include_str!("ab.rs")),
+        ("care_first.rs", include_str!("care_first.rs")),
+        ("close_check.rs", include_str!("close_check.rs")),
+        ("coding.rs", include_str!("coding.rs")),
+        ("efficiency.rs", include_str!("efficiency.rs")),
+        ("effort_sweep.rs", include_str!("effort_sweep.rs")),
+        ("harness_behavior.rs", include_str!("harness_behavior.rs")),
+        ("live.rs", include_str!("live.rs")),
+        ("live_guard.rs", include_str!("live_guard.rs")),
+        ("live_shape.rs", include_str!("live_shape.rs")),
+        ("live_tests.rs", include_str!("live_tests.rs")),
+        ("longmem.rs", include_str!("longmem.rs")),
+        ("memory_index.rs", include_str!("memory_index.rs")),
+        ("metrics.rs", include_str!("metrics.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+        ("naturalness.rs", include_str!("naturalness.rs")),
+        ("paired.rs", include_str!("paired.rs")),
+        ("recall_set.rs", include_str!("recall_set.rs")),
+        ("scan.rs", include_str!("scan.rs")),
+        ("skills.rs", include_str!("skills.rs")),
+        ("sycophancy.rs", include_str!("sycophancy.rs")),
+        ("turn_endings.rs", include_str!("turn_endings.rs")),
+    ];
+    // Built from parts so this file doesn't trip its own check.
+    let openers = [
+        ["Shell", "Execute"].concat(),
+        ["open", "_path("].concat(),
+        ["Invoke", "-Item"].concat(),
+        ["Start", "-Process"].concat(),
+        ["xdg", "-open"].concat(),
+        ["tauri_plugin", "_opener"].concat(),
+        ["Command::new(\"", "explorer"].concat(),
+        ["Command::new(\"", "open\")"].concat(),
+    ];
+    for (name, text) in sources {
+        for opener in &openers {
+            assert!(!text.contains(opener.as_str()), "{name} names {opener}");
+        }
+    }
+}

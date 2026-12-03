@@ -1478,6 +1478,24 @@ pub(crate) fn plain_dir(path: &str) -> String {
 #[cfg(any(windows, test))]
 const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
 
+/// Runs after the prelude, before the command: nothing the agent types can
+/// make Windows show its "Select an app to open" chooser. Running or opening
+/// a file with no extension, or with one no program is registered for
+/// (`.\check_test`, `& path`, `Invoke-Item`/`ii`, `Start-Process`/`start`/
+/// `saps`, piped items too), fails with a plain line the model can act on;
+/// `.exe`, `.com`, `.bat`, `.cmd`, `.ps1`, PATH programs and files with a
+/// program run as before. The program check reads the same registry places as
+/// `grokhub_core::open_guard::has_program`. Native programs go through
+/// `PostCommandLookupAction`; the two cmdlets get proxies built from their own
+/// metadata, so every parameter still binds. `-ErrorAction Ignore` and the
+/// closing `$Error.Clear()` leave no error record for the exit epilogue.
+#[cfg(any(windows, test))]
+const PS_OPEN_GUARD: &str = r##"function GrokHubHasProgram([string]$x) { $x = $x.ToLowerInvariant(); if ($x -in '.exe','.com','.bat','.cmd','.ps1') { return $true }; if (-not $x -or $x -eq '.') { return $false }; $k = Get-Item -LiteralPath "Registry::HKEY_CLASSES_ROOT\$x" -ErrorAction Ignore; if ($k -and ($k.GetValue('') -or $k.GetValue('PerceivedType') -or (@($k.GetSubKeyNames()) -match '^(OpenWithProgids|shell)$'))) { return $true }; Test-Path -LiteralPath "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$x\UserChoice" }
+function GrokHubNoProgram($Paths) { foreach ($p in @($Paths)) { if ($null -eq $p -or "$p" -eq '') { continue }; $f = @(Get-Item -LiteralPath "$p" -Force -ErrorAction Ignore); if (-not $f) { $f = @(Get-Item -Path "$p" -Force -ErrorAction Ignore) }; foreach ($i in $f) { if ($i -is [IO.FileInfo] -and -not (GrokHubHasProgram $i.Extension)) { throw "'$($i.Name)' is a file with no program to open it; read it with Get-Content or delete it instead." } } } }
+foreach ($GrokHubC in 'Invoke-Item', 'Start-Process') { try { $GrokHubB = [System.Management.Automation.ProxyCommand]::Create([System.Management.Automation.CommandMetadata]::new((Get-Command "Microsoft.PowerShell.Management\$GrokHubC" -CommandType Cmdlet))); $GrokHubB = [regex]::Replace($GrokHubB, '(?m)^(begin|process)\r?\n\{', "`$0`n    GrokHubNoProgram @(`$PSBoundParameters['FilePath'], `$PSBoundParameters['Path'], `$PSBoundParameters['LiteralPath'])"); Set-Item -LiteralPath "function:global:$GrokHubC" -Value ([scriptblock]::Create($GrokHubB)) } catch {} }
+$ExecutionContext.InvokeCommand.PostCommandLookupAction = { param($n, $e) if ($e.Command -is [System.Management.Automation.ApplicationInfo] -and -not (GrokHubHasProgram ([IO.Path]::GetExtension($e.Command.Path)))) { $m = "'$([IO.Path]::GetFileName($e.Command.Path))' is a file with no program to open it; read it with Get-Content or delete it instead."; $e.CommandScriptBlock = [scriptblock]::Create("throw '$($m.Replace("'", "''"))'") } }; $Error.Clear()
+"##;
+
 /// Closes every agent and hook script so the process exit code is the exit
 /// code of the last command the agent wrote, as in bash. Windows PowerShell
 /// 5.1 otherwise ends a `-EncodedCommand` run with 1 whenever `$?` is false,
@@ -1502,11 +1520,11 @@ fn with_exit_epilogue(command: &str) -> String {
     format!("{command}\n{PS_EXIT_EPILOGUE}")
 }
 
-/// The whole script PowerShell runs for `command`: the prelude, the command,
-/// then the epilogue.
+/// The whole script PowerShell runs for `command`: the prelude, the open
+/// guard, the command, then the epilogue.
 #[cfg(any(windows, test))]
 fn ps_script(command: &str) -> String {
-    format!("{PS_PRELUDE}{}", with_exit_epilogue(command))
+    format!("{PS_PRELUDE}{PS_OPEN_GUARD}{}", with_exit_epilogue(command))
 }
 
 #[cfg(test)]
@@ -1773,6 +1791,8 @@ mod tests {
     fn the_powershell_script_for_cargo_test_is_the_prelude_the_command_and_the_exit_epilogue() {
         let expected = concat!(
             "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n",
+        );
+        let epilogue = concat!(
             "cargo test\n",
             "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\n",
             "if ($GrokHubOk) { exit 0 }\n",
@@ -1780,7 +1800,87 @@ mod tests {
             "if ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\n",
             "exit 1\n",
         );
-        assert_eq!(super::ps_script("cargo test"), expected);
+        assert_eq!(
+            super::ps_script("cargo test"),
+            format!("{expected}{}{epilogue}", super::PS_OPEN_GUARD)
+        );
+    }
+
+    #[test]
+    fn the_open_guard_covers_every_route_to_the_os_opener_and_says_what_to_do() {
+        let guard = super::PS_OPEN_GUARD;
+        assert_eq!(guard.lines().count(), 4, "{guard}");
+        assert!(guard.ends_with("; $Error.Clear()\n"), "{guard}");
+        for part in [
+            "$ExecutionContext.InvokeCommand.PostCommandLookupAction = {",
+            "[System.Management.Automation.ApplicationInfo]",
+            "foreach ($GrokHubC in 'Invoke-Item', 'Start-Process')",
+            "Microsoft.PowerShell.Management\\$GrokHubC",
+            "$PSBoundParameters['FilePath'], `$PSBoundParameters['Path'], `$PSBoundParameters['LiteralPath']",
+            "if ($x -in '.exe','.com','.bat','.cmd','.ps1') { return $true }",
+            "Registry::HKEY_CLASSES_ROOT\\$x",
+            "Explorer\\FileExts\\$x\\UserChoice",
+            "is a file with no program to open it; read it with Get-Content or delete it instead.",
+        ] {
+            assert!(guard.contains(part), "missing {part}");
+        }
+        assert!(!guard.contains("SilentlyContinue"), "errors must not reach $Error");
+        // The same words as the shared check the Code tab and the app use.
+        assert_eq!(
+            grokhub_core::open_guard::no_program_message("check_test"),
+            "'check_test' is a file with no program to open it; read it with Get-Content or delete it instead."
+        );
+    }
+
+    /// The guard really runs in the agent's PowerShell. With its program
+    /// check forced to "none" a harmless real program (`where.exe`) stands
+    /// in for an unassociated file, so a broken guard just runs where.exe
+    /// and never shows the Windows chooser. Reads and deletes still work.
+    #[cfg(windows)]
+    #[test]
+    fn windows_the_open_guard_refuses_before_the_os_is_asked() {
+        let dir = scratch("open-guard");
+        std::fs::write(dir.join("check_test"), b"").unwrap();
+        let refused = run(
+            &dir,
+            &json!({"command": "function global:GrokHubHasProgram { $false }; where.exe /?"}),
+            &|| false,
+        );
+        assert!(refused.failed, "{}", refused.text);
+        assert!(refused.text.starts_with("exit 1"), "{}", refused.text);
+        assert!(
+            refused.text.contains("'where.exe' is a file with no program to open it; read it with Get-Content or delete it instead."),
+            "{}",
+            refused.text
+        );
+        let started = run(
+            &dir,
+            &json!({"command": "function global:GrokHubHasProgram { $false }; Start-Process -FilePath \"$env:SystemRoot\\System32\\where.exe\" -WindowStyle Hidden"}),
+            &|| false,
+        );
+        assert!(
+            started.text.contains("'where.exe' is a file with no program to open it"),
+            "{}",
+            started.text
+        );
+        let checks = run(
+            &dir,
+            &json!({"command": "\"$(GrokHubHasProgram '') $(GrokHubHasProgram '.gh-no-such-ext-7f3a') $(GrokHubHasProgram '.txt') $(GrokHubHasProgram '.exe') $((Get-Command .\\check_test).CommandType)\""}),
+            &|| false,
+        );
+        assert_eq!(
+            checks.text.trim_end().replace("\r\n", "\n"),
+            "exit 0\nFalse False True True Application",
+            "{}",
+            checks.text
+        );
+        let kept = run(
+            &dir,
+            &json!({"command": "Get-Content check_test; Remove-Item check_test; Test-Path check_test; cmd /c \"exit 0\""}),
+            &|| false,
+        );
+        assert_eq!(kept.text.trim_end().replace("\r\n", "\n"), "exit 0\nFalse", "{}", kept.text);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2407,7 +2507,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{ps_script, with_exit_epilogue, PS_PRELUDE};
+    use super::{ps_script, with_exit_epilogue, PS_OPEN_GUARD, PS_PRELUDE};
     use base64::Engine;
     use windows_sys::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -3107,7 +3207,7 @@ mod win {
             .map_err(|err| format!("could not stage a long command: {err}"))?;
         let quoted = path.display().to_string().replace('\'', "''");
         Ok(line(&format!(
-            "{PS_PRELUDE}$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
+            "{PS_PRELUDE}{PS_OPEN_GUARD}$p = '{quoted}'; $s = [IO.File]::ReadAllText($p); try {{ [IO.File]::Delete($p) }} catch {{}}; . ([scriptblock]::Create($s))"
         )))
     }
 

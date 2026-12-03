@@ -428,6 +428,17 @@ pub(crate) fn exec(
     if !workspace.is_dir() {
         return Err("The workspace folder isn't there.".into());
     }
+    // A plain file named as the command would get the Windows "Select an app"
+    // chooser from cmd; say so instead of starting it.
+    if cfg!(windows) {
+        if let Some(why) = grokhub_core::open_guard::cmd_refusal(
+            command,
+            workspace,
+            &grokhub_core::open_guard::has_program,
+        ) {
+            return Err(why);
+        }
+    }
     // Held from the check until the child's id is stored, so two calls at the
     // same moment can never both start.
     let mut current = CURRENT.lock().map_err(|e| e.to_string())?;
@@ -845,6 +856,21 @@ mod tests {
             "{}",
             out.output
         );
+    }
+
+    /// A plain file named as the command never reaches cmd (which would
+    /// hand it to the Windows chooser), and nothing is held while refusing.
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_file_named_as_the_command_is_refused_before_cmd_starts() {
+        let work = temp_dir("plain-file-work");
+        std::fs::write(work.join("check_test"), b"").unwrap();
+        let refused = exec(&work, "check_test", Kind::Test, &[], None, &mut |_: &str| {});
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("'check_test' is a file with no program to open it; read it with Get-Content or delete it instead.")
+        );
+        assert!(work.join("check_test").is_file(), "the file is left to read or delete");
     }
 
     #[test]

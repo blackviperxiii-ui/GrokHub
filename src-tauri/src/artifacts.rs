@@ -262,6 +262,7 @@ pub fn open_with(
         return Err(NOT_OURS.into());
     }
     crate::capabilities::needs(cfg!(desktop), "Opening a chat artifact")?;
+    crate::export::no_chooser(&file)?;
     tauri_plugin_opener::open_path(&file, None::<&str>)
         .map_err(|e| format!("Couldn't open it: {e}"))
 }
