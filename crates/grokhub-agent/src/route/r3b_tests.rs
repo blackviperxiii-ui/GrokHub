@@ -37,7 +37,7 @@ use crate::client::{
     StreamEvent, TurnOutput,
 };
 use crate::harness::{
-    answer_next_park, grant_destination, read_egress, revoke_grant, test_dir, DataClass, UserClick,
+    grant_destination, read_egress, revoke_grant, test_dir, DataClass, UserClick,
 };
 use crate::CancelToken;
 
@@ -142,23 +142,13 @@ fn send(dir: &Path) -> Result<TurnOutput, ClientError> {
 }
 
 #[test]
-fn zero_egress_without_a_grant_approve_once_is_one_line_and_revoke_blocks_the_next_call() {
+fn zero_egress_without_a_grant_the_rail_refuses_and_a_grant_sends_until_revoked() {
     let (dir, wire) = setup("r3b-egress");
     add_provider(&dir, OR_URL, KEY, NOW).unwrap();
-    // Key, no grant: blocked, with a hard send card. Deny sends nothing.
-    let card = answer_next_park(dir.clone(), false);
+    // Key, no grant: the send rail refuses at once and sends nothing.
     let err = send(&dir).unwrap_err().to_string();
-    let park = card.join().unwrap().expect("a hard send card");
-    assert_eq!(
-        (park.class.as_str(), park.tool.as_str()),
-        ("send", providers::PROVIDER_TOOL)
-    );
-    assert_eq!(
-        park.action,
-        "model.provider → openrouter.ai (chats, memory)"
-    );
     assert!(
-        err.contains("hard-class send") && err.contains("Denied: nothing was sent."),
+        err.contains("hard-class send: Send to openrouter.ai (chat, personal) with no grant: allow it in Settings > AI models. Nothing was sent."),
         "{err}"
     );
     assert_eq!(
@@ -166,13 +156,11 @@ fn zero_egress_without_a_grant_approve_once_is_one_line_and_revoke_blocks_the_ne
         (0, 0),
         "0 egress without a grant"
     );
-    // Approve once (a click): exactly one egress line, and the call goes.
-    let card = answer_next_park(dir.clone(), true);
+    // A standing grant (the Settings click): one line naming it.
+    let g = grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
     assert_eq!(send(&dir).unwrap().text, "hello from the provider");
-    card.join().unwrap().expect("asked again");
     let log = read_egress(&dir);
-    assert_eq!(wire.n(), 1);
-    assert_eq!(log.len(), 1);
+    assert_eq!((wire.n(), log.len()), (1, 1));
     assert_eq!(
         (
             log[0].dest.as_str(),
@@ -180,29 +168,18 @@ fn zero_egress_without_a_grant_approve_once_is_one_line_and_revoke_blocks_the_ne
             log[0].grant_id.as_str(),
             log[0].span_id.as_str()
         ),
-        (OR_DEST, "approved_once", "approved-once", "conv-1:7")
+        (OR_DEST, "grant", g.id.as_str(), "conv-1:7")
     );
     assert_eq!(
         log[0].data_classes,
         vec![DataClass::Chat, DataClass::Personal]
     );
-    // A standing grant (the Settings card's click): no card, one line naming it.
-    let g = grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
-    send(&dir).unwrap();
-    let log = read_egress(&dir);
-    assert_eq!((wire.n(), log.len()), (2, 2));
-    assert_eq!(
-        (log[1].basis.as_str(), log[1].grant_id.as_str()),
-        ("grant", g.id.as_str())
-    );
-    // Revoke: the next call is blocked again.
+    // Revoke: the next call is refused again.
     assert_eq!(revoke_grant(&dir, &g.id), Ok(true));
-    let card = answer_next_park(dir.clone(), false);
     assert!(send(&dir).is_err());
-    card.join().unwrap().expect("the card is back");
     assert_eq!(
         (wire.n(), read_egress(&dir).len()),
-        (2, 2),
+        (1, 1),
         "nothing left after the revoke"
     );
     let _ = std::fs::remove_dir_all(dir);

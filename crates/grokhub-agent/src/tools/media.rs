@@ -291,13 +291,9 @@ fn endpoint(path: &str) -> String {
 /// EgressGuard (Spike-4c) in front of each Imagine call. The prompt is chat,
 /// or personal when it carries a recall-pack line; api.x.ai is a model host,
 /// so both go with one line. Polls and result downloads carry no user data.
-fn guard(
-    url: &str,
-    data: &[crate::harness::DataClass],
-    stop: &dyn Fn() -> bool,
-) -> Result<(), String> {
+fn guard(url: &str, data: &[crate::harness::DataClass]) -> Result<(), String> {
     let req = crate::harness::EgressReq::new(url, data);
-    crate::harness::guard_or_park(&crate::perm::config_dir(), &req, "imagine", &mut || stop())
+    crate::harness::guard_quiet(&crate::perm::config_dir(), &req)
 }
 
 fn https_host(url: &str) -> Option<String> {
@@ -771,7 +767,7 @@ fn save_results(text: &str, api: &dyn ImagineApi, dir: &std::path::Path, video: 
         let bytes = if let Some(data) = url.strip_prefix("data:") {
             decode_data_url(data)
         } else {
-            guard(url, &[], &|| false).and_then(|()| api.download(url))
+            guard(url, &[]).and_then(|()| api.download(url))
         };
         let saved = bytes.and_then(|bytes| {
             if bytes.len() < 32 {
@@ -1039,13 +1035,12 @@ fn run_call(
     api: &dyn ImagineApi,
     stop: &dyn Fn() -> bool,
 ) -> Result<(String, Option<Arc<dyn ImagineApi>>), String> {
-    // With no bearer the post can't go: say why, and park or log nothing.
+    // With no bearer the post can't go: say why, and log nothing.
     api.signs()?;
     let url = endpoint(call.path);
     guard(
         &url,
         crate::harness::model_text_classes(&call.body.to_string()),
-        stop,
     )?;
     let resend = || {
         if stop() {
@@ -1054,7 +1049,6 @@ fn run_call(
         guard(
             &url,
             crate::harness::model_text_classes(&call.body.to_string()),
-            stop,
         )
         .map(|()| true)
     };
@@ -1069,7 +1063,6 @@ fn run_call(
                     guard(
                         &url,
                         crate::harness::model_text_classes(&fallback.to_string()),
-                        stop,
                     )?;
                     let took = api.pin();
                     let client = took.as_deref().unwrap_or(api);
@@ -1148,7 +1141,7 @@ fn poll_video(
             return Err(why.to_string());
         }
         let path = format!("videos/{id}");
-        guard(&endpoint(&path), &[], stop)?;
+        guard(&endpoint(&path), &[])?;
         let body = api.get_json(&path)?;
         if let Some(url) = video_url_now(&body)? {
             return Ok(url);

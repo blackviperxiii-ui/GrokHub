@@ -9,9 +9,8 @@
 //!   `models/providers.json` holds only the id, kind and base URL.
 //! - Every request ([`ProviderSource`]'s model list and [`call_model`]) asks
 //!   `harness::decide` ([`Step::Provider`](crate::harness::Step)) through
-//!   [`guard_provider`] / [`provider_or_park`]: it goes only under your
-//!   destination grant covering every data class it carries, else it is a
-//!   hard send card. Each one that goes writes one egress line (no content).
+//!   [`guard_provider`]: it goes only under your destination grant covering
+//!   every data class it carries, else the send rail refuses it. Each one that goes writes one egress line (no content).
 //! - Its models are cost class `new_provider`: the router takes one only when
 //!   the key and the grant exist (the grant covering the request's data, so
 //!   sensitive data needs a grant that names it), its listed price is under
@@ -48,8 +47,7 @@ use crate::client::{
     StreamEvent, TurnOutput, Usage, USER_AGENT,
 };
 use crate::harness::{
-    egress_dest, guard_provider, is_model_host, provider_or_park, ConsentLedger, DataClass,
-    EgressReq, GateOutcome,
+    egress_dest, guard_provider, is_model_host, ConsentLedger, DataClass, EgressReq, GateOutcome,
 };
 use crate::CancelToken;
 
@@ -2404,9 +2402,8 @@ enum Prep {
 }
 
 /// Everything a provider call does before the wire: the guards, the
-/// grant (one egress line, `span_id` on it; with no grant a hard send
-/// card parks and waits — Approve once = one `approved_once` line — and
-/// Deny, Esc, the timeout or a cancel send nothing) and the body.
+/// grant (one egress line, `span_id` on it; with no grant the send rail
+/// refuses and nothing is sent) and the body.
 /// `stream` asks Anthropic or OpenRouter for its event stream.
 fn prepare_call(
     config_dir: &Path,
@@ -2418,7 +2415,6 @@ fn prepare_call(
     span_id: &str,
     cancel: &CancelToken,
     stream: bool,
-    park: bool,
 ) -> Result<Prep, ClientError> {
     let (pid, wire_model) = split_provider_model(model)
         .ok_or_else(|| ClientError::Protocol(format!("`{model}` is not a provider model")))?;
@@ -2452,16 +2448,7 @@ fn prepare_call(
         span_id,
         ..EgressReq::new(&url, data)
     };
-    if park {
-        provider_or_park(
-            config_dir,
-            &egress,
-            PROVIDER_TOOL,
-            crate::harness::APPROVAL_TTL,
-            &mut || cancel.is_cancelled(),
-        )
-        .map_err(ClientError::Protocol)?;
-    } else if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
+    if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
         guard_provider(config_dir, &egress)
     {
         return Err(ClientError::Protocol(reason));
@@ -2510,8 +2497,7 @@ fn prepare_call(
 /// (`<provider>/<model>`), `effort` the router's pick from that model's own
 /// list, `class` the call's class (an OpenRouter call's backup is ranked for
 /// it). It goes only under your grant (one egress line, `span_id` on it);
-/// with no grant a hard send card parks and waits (Approve once = one
-/// `approved_once` line), and Deny, Esc, the timeout or a cancel send nothing.
+/// with no grant the send rail refuses it and nothing is sent.
 pub fn call_model(
     config_dir: &Path,
     class: &str,
@@ -2523,7 +2509,7 @@ pub fn call_model(
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, false, true,
+        config_dir, class, model, effort, req, data, span_id, cancel, false,
     )? {
         Prep::Held(turn) => return Ok(*turn),
         Prep::Ready(r) => r,
@@ -2610,7 +2596,7 @@ pub fn stream_model(
         return Ok(turn);
     }
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, true, true,
+        config_dir, class, model, effort, req, data, span_id, cancel, true,
     )? {
         Prep::Held(turn) => {
             if !turn.text.is_empty() {
@@ -2820,7 +2806,6 @@ pub fn probe_model(
         PROBE_DATA,
         span_id,
         &cancel,
-        false,
         false,
     )? {
         // Held back before the wire (a cancel, a spend hold): that says

@@ -1,0 +1,1 @@
+- Change: a send of memory or other personal data to a site with no grant no longer waits on a card. The send rail refuses it at once, says which grant would let it go, and sends nothing. Web fetch, web search, media, MCP and AI model calls all use this rail.
