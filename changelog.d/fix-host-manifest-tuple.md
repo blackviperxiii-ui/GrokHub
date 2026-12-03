@@ -1,0 +1,1 @@
+- Local AI: unwrap `selected_manifest_for_host` into `(Option<Manifest>, Option<&'static str>)` in `src-tauri` `host_manifest`.
