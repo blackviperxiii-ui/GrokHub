@@ -511,6 +511,18 @@ impl Objectives {
         true
     }
 
+    /// Undo a Drop: the goal is tracked again with its progress and what
+    /// it already paid.
+    pub fn restore(&mut self, id: &str, now: u64) -> bool {
+        let Some(g) = self.find(id) else { return false };
+        if g.state != GoalState::Dropped {
+            return false;
+        }
+        g.state = GoalState::Tracking;
+        g.updated_ms = now;
+        true
+    }
+
     /// Tracked goals, most recently moved first.
     pub fn tracking(&self) -> Vec<&Goal> {
         let mut out: Vec<&Goal> = self
