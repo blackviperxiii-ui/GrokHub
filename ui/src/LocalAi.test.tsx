@@ -538,18 +538,36 @@ describe("LocalAi", () => {
     expect(screen.queryByRole("list", { name: "Recommended" })).toBeNull();
   });
 
-  it("saves the Auto switches", async () => {
-    const v = PROFILES["8 GB GPU"];
-    api.getLocalAi.mockResolvedValue(v);
-    api.saveLocalAi.mockResolvedValue(v);
+  it("saves Pause while gaming immediately and preserves legacy idle/battery fields without showing their toggles", async () => {
+    const legacy = {
+      ...PROFILES["8 GB GPU"],
+      config: config({ useIdleTime: false, throttleOnBattery: false }),
+    };
+    api.getLocalAi.mockResolvedValue(legacy);
+    api.saveLocalAi.mockResolvedValue({
+      ...legacy,
+      config: config({ pauseForGames: false, useIdleTime: false, throttleOnBattery: false }),
+    });
     render(<LocalAi />);
     await userEvent.click(await screen.findByLabelText(/Pause while gaming/));
-    await userEvent.click(screen.getByLabelText(/Slow down on battery/));
-    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(screen.queryByLabelText(/Use idle time/)).toBeNull();
+    expect(screen.queryByLabelText(/Slow down on battery/)).toBeNull();
     expect(api.saveLocalAi).toHaveBeenCalledWith(
-      config({ pauseForGames: false, throttleOnBattery: false }),
+      config({ pauseForGames: false, useIdleTime: false, throttleOnBattery: false }),
     );
-    expect(await screen.findByText("Local AI saved.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Local AI keeps running while gaming or a fullscreen app is in front."),
+    ).toBeInTheDocument();
+  });
+
+  it("recovers from an initial load failure with Try again", async () => {
+    api.getLocalAi.mockRejectedValueOnce("Hardware probe timed out");
+    api.getLocalAi.mockResolvedValueOnce(PROFILES["8 GB GPU"]);
+    render(<LocalAi />);
+    expect(await screen.findByText("Hardware probe timed out")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText(/Pause while gaming/)).toBeInTheDocument();
+    expect(api.getLocalAi).toHaveBeenCalledTimes(2);
   });
 
   it("a model file with safety training removed asks once before it is added", async () => {
@@ -632,7 +650,7 @@ describe("LocalAi", () => {
     expect(api.saveLocalAi).toHaveBeenCalledWith(config());
   });
 
-  it("Advanced values save idle unload, never unload, and app lists by line", async () => {
+  it("Advanced values save idle unload and app lists by line without repeating Never unload", async () => {
     const v = PROFILES["16 GB GPU"];
     api.getLocalAi.mockResolvedValue(v);
     api.saveLocalAi.mockResolvedValue(v);
@@ -640,13 +658,13 @@ describe("LocalAi", () => {
     await openAdvanced();
     expect(screen.queryByLabelText("Device")).toBeNull();
     expect(screen.queryByText(/Memory caps/)).toBeNull();
+    expect(screen.queryByLabelText("Never unload the model")).toBeNull();
     await userEvent.type(screen.getByLabelText("GPU layers"), "20");
     await userEvent.type(screen.getByLabelText("Context"), "16384");
     await userEvent.selectOptions(screen.getByLabelText("KV cache"), "q4");
     const idle = screen.getByLabelText("Unload after idle (minutes)");
     await userEvent.tripleClick(idle);
     await userEvent.keyboard("3");
-    await userEvent.click(screen.getByLabelText("Never unload the model"));
     await userEvent.type(
       screen.getByLabelText(/Never pause for these apps/),
       "vlc.exe\n\n mpv ",
@@ -662,12 +680,31 @@ describe("LocalAi", () => {
           threads: null,
           kv: "q4",
           idleMinutes: 3,
-          neverUnload: true,
+          neverUnload: false,
           allowApps: ["vlc.exe", "mpv"],
           denyApps: ["blender"],
         },
       }),
     );
+  });
+
+  it("preserves a legacy saved neverUnload value and disables idle unload input", async () => {
+    const legacy = {
+      ...PROFILES["16 GB GPU"],
+      config: config({
+        manual: {
+          ...config().manual,
+          neverUnload: true,
+        },
+      }),
+    };
+    api.getLocalAi.mockResolvedValue(legacy);
+    api.saveLocalAi.mockResolvedValue(legacy);
+    render(<LocalAi />);
+    await openAdvanced();
+    expect(screen.getByLabelText("Unload after idle (minutes)")).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(legacy.config);
   });
 
   it("keeps the speed test and Keep loaded off while Local AI is off", async () => {

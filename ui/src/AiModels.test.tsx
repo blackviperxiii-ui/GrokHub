@@ -604,4 +604,24 @@ describe("AiModels", () => {
     render(<AiModels />);
     expect(screen.getByRole("status")).toHaveTextContent("Loading AI models…");
   });
+
+  it("recovers from an initial load failure with Try again", async () => {
+    api.getAiModels.mockRejectedValueOnce("Keyring locked");
+    api.getAiModels.mockResolvedValueOnce(EMPTY);
+    render(<AiModels />);
+    expect(await screen.findByText("Keyring locked")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No other providers yet.")).toBeVisible();
+    expect(api.getAiModels).toHaveBeenCalledTimes(2);
+  });
+
+  it("submits Add provider on Enter in the API key field", async () => {
+    api.getAiModels.mockResolvedValue(EMPTY);
+    api.addAiProvider.mockResolvedValue({ ...EMPTY, status: "Added openrouter." });
+    render(<AiModels />);
+    await userEvent.type(await screen.findByLabelText("Provider address"), "https://openrouter.ai/api/v1");
+    await userEvent.type(screen.getByLabelText("Provider API key"), "sk-or-test{Enter}");
+    expect(api.addAiProvider).toHaveBeenCalledWith("https://openrouter.ai/api/v1", "sk-or-test");
+    expect(await screen.findByText("Added openrouter.")).toBeVisible();
+  });
 });

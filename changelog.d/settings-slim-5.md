@@ -1,0 +1,1 @@
+- Slimmed Settings → Local AI and AI models: automated idle-time and battery-throttle toggles (preserving legacy saved values), removed duplicate Never unload toggle in Advanced, auto-saved Pause while gaming immediately, moved Save/Reset inside Advanced, added Enter submit for Add provider and Model file path, and added Try again recovery on initial load failures.
