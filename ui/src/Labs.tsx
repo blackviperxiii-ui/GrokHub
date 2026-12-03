@@ -6,7 +6,6 @@ import { inShell } from "./transport";
 import { useDesktopNyx } from "./useDesktopNyx";
 import { useNote } from "./ui";
 
-export const PLUGINS_MOVED = "Plugins are on the Marketplace page now, beside skills and connectors.";
 export const LABS_NOTE = "Early features. They work, but they may change.";
 export const CHANNEL_NOTE = "Switch between beta and stable in About, under Updates.";
 export const CHANNEL_NOTE_REMOTE =
@@ -16,7 +15,7 @@ export const DESKTOP_NYX_GAME = "On the desktop, hidden while you game.";
 export const DESKTOP_NYX_WAYLAND =
   "On this desktop, a see-through always-on-top window may not be honoured (common on Wayland). She still opens; the glass and float may not.";
 
-/** Settings → Labs: early features. Plugin bundles moved to the Marketplace page. */
+/** Settings → Labs: early features. */
 export function Labs() {
   return (
     <div className="labs" role="group" aria-label="Labs">
@@ -24,7 +23,6 @@ export function Labs() {
       <p className="note">{LABS_NOTE}</p>
       <p className="note">{inShell() ? CHANNEL_NOTE : CHANNEL_NOTE_REMOTE}</p>
       {inShell() && <DesktopCompanion />}
-      <p className="note">{PLUGINS_MOVED}</p>
       <Diagnostics />
     </div>
   );
