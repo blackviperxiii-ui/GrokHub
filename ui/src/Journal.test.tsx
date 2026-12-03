@@ -61,7 +61,10 @@ describe("Journal", () => {
   it("leans, then decides on the leaning", async () => {
     api.getJournal.mockResolvedValue({ active: [question()], history: [] });
     api.journalAct
-      .mockResolvedValueOnce({ active: [question({ leaning: "o2" })], history: [] })
+      .mockResolvedValueOnce({
+        active: [question({ leaning: "o2" })],
+        history: [],
+      })
       .mockResolvedValueOnce({
         active: [],
         history: [question({ status: "Decided", active: false, chosen: "Wait" })],
@@ -70,12 +73,19 @@ describe("Journal", () => {
     expect(await screen.findByRole("button", { name: "Decide" })).toBeDisabled();
 
     await userEvent.click(screen.getByRole("button", { name: "Wait" }));
-    expect(api.journalAct).toHaveBeenCalledWith("q1", { kind: "lean", optionId: "o2" });
+    expect(api.journalAct).toHaveBeenCalledWith("q1", {
+      kind: "lean",
+      optionId: "o2",
+    });
     expect(screen.getByRole("button", { name: "Wait" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Open · leaning Wait")).toBeVisible();
 
-    await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    expect(api.journalAct).toHaveBeenLastCalledWith("q1", { kind: "decide", optionId: "o2" });
+    expect(screen.getByRole("group", { name: "Options for Ship the shell first?" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Decide on Wait" }));
+    expect(api.journalAct).toHaveBeenLastCalledWith("q1", {
+      kind: "decide",
+      optionId: "o2",
+    });
     expect(screen.getByRole("status")).toHaveTextContent("Decided: Wait.");
     expect(screen.getByText(JOURNAL_EMPTY)).toBeVisible();
     expect(screen.getByText("History (1)")).toBeVisible();
@@ -93,7 +103,10 @@ describe("Journal", () => {
     });
     render(<Journal onMission={() => {}} />);
     await userEvent.type(await screen.findByLabelText("New option"), "e{Enter}");
-    expect(api.journalAct).toHaveBeenCalledWith("q1", { kind: "addOption", label: "e" });
+    expect(api.journalAct).toHaveBeenCalledWith("q1", {
+      kind: "addOption",
+      label: "e",
+    });
     expect(screen.getByRole("button", { name: "e" })).toBeVisible();
     expect(screen.queryByLabelText("New option")).toBeNull();
   });
@@ -105,12 +118,10 @@ describe("Journal", () => {
       prompt: "Mission from my decision journal: Ship the shell first?",
     };
     const onMission = vi.fn();
-    api.getJournal
-      .mockResolvedValueOnce({ active: [question()], history: [] })
-      .mockResolvedValue({
-        active: [question({ status: "Investigating", mission: "shell-new" })],
-        history: [],
-      });
+    api.getJournal.mockResolvedValueOnce({ active: [question()], history: [] }).mockResolvedValue({
+      active: [question({ status: "Investigating", mission: "shell-new" })],
+      history: [],
+    });
     api.journalToMission.mockResolvedValue(mission);
     render(<Journal onMission={onMission} />);
 
@@ -150,5 +161,61 @@ describe("Journal", () => {
       "That question is gone. The page now shows what is left.",
     );
     expect(await screen.findByText(JOURNAL_EMPTY)).toBeVisible();
+  });
+
+  it("offers Try again when the journal will not load, and shows it once it does", async () => {
+    api.getJournal
+      .mockRejectedValueOnce("decisions.json: expected value at line 1 column 1")
+      .mockResolvedValue({ active: [question()], history: [] });
+    render(<Journal onMission={() => {}} />);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "decisions.json: expected value at line 1 column 1",
+    );
+    expect(screen.queryByText(JOURNAL_EMPTY)).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await screen.findByText("Ship the shell first?", {
+        selector: ".card-title",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(api.getJournal).toHaveBeenCalledTimes(2);
+  });
+
+  it("brings an abandoned question back from History, but not a decided one", async () => {
+    api.getJournal.mockResolvedValue({
+      active: [],
+      history: [
+        question({
+          id: "q2",
+          question: "Keep Imagine?",
+          status: "Abandoned",
+          active: false,
+        }),
+        question({ status: "Decided", active: false, chosen: "Wait" }),
+      ],
+    });
+    api.journalAct.mockResolvedValue({
+      active: [question({ id: "q2", question: "Keep Imagine?" })],
+      history: [question({ status: "Decided", active: false, chosen: "Wait" })],
+    });
+    render(<Journal onMission={() => {}} />);
+    await screen.findByText("History (2)");
+    await userEvent.click(screen.getByText("History (2)"));
+    expect(
+      within(screen.getByRole("listitem", { name: "Ship the shell first?" })).queryByRole("button"),
+    ).toBeNull();
+
+    await userEvent.click(
+      within(screen.getByRole("listitem", { name: "Keep Imagine?" })).getByRole("button", {
+        name: "Reopen",
+      }),
+    );
+    expect(api.journalAct).toHaveBeenCalledWith("q2", { kind: "reopen" });
+    expect(screen.getByRole("status")).toHaveTextContent("Reopened.");
+    expect(screen.getByText("History (1)")).toBeVisible();
+    expect(card("Keep Imagine?").getByText("Open")).toBeVisible();
   });
 });
