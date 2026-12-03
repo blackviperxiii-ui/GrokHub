@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { doneLine, FollowUpRow, GoalAsk, Goals, MINE_EMPTY, PLAN_IT, SHELF_EMPTY, TODAY_EMPTY, YOUR_WEEK } from "./Goals";
+import { doneLine, droppedLine, FollowUpRow, GOAL_MAX, GoalAsk, Goals, MINE_EMPTY, PLAN_IT, SHELF_EMPTY, TODAY_EMPTY, TRY_AGAIN, YOUR_WEEK } from "./Goals";
 
 const EMPTY: GoalBoard = { today: [], mine: [], suggested: [], season: { label: "Oct to Dec 2026", done: 0, trophies: [], badges: [] } };
 
@@ -96,8 +96,8 @@ describe("Goals", () => {
     render(<Goals />);
     const list = await screen.findByRole("list", { name: "Goals" });
     const [fish, elden] = within(list).getAllByRole("listitem");
-    expect(within(elden).queryByRole("button", { name: "+1" })).not.toBeInTheDocument();
-    await userEvent.click(within(fish).getByRole("button", { name: "+1" }));
+    expect(within(elden).queryByRole("button", { name: /^\+1/ })).not.toBeInTheDocument();
+    await userEvent.click(within(fish).getByRole("button", { name: "+1 on Old School RuneScape · 99 Fishing" }));
     expect(api.goalAct).toHaveBeenLastCalledWith([{ act: "bump", id: "g1" }]);
     await screen.findByText(MINE_EMPTY);
   });
@@ -117,7 +117,7 @@ describe("Goals", () => {
     expect(shelf).toHaveTextContent("Elden Ring · Finish · Nov 2");
     const tray = screen.getByRole("list", { name: "Suggested" });
     expect(tray).toHaveTextContent("Track goal: Hades · 50 achievements?");
-    await userEvent.click(within(tray).getByRole("button", { name: "Not now" }));
+    await userEvent.click(within(tray).getByRole("button", { name: "Not now: Hades · 50 achievements" }));
     expect(api.goalAct).toHaveBeenCalledWith([{ act: "notNow", id: "g3" }]);
   });
 
@@ -144,6 +144,77 @@ describe("Goals", () => {
     expect(screen.getByText("Jul to Sep 2026 badge")).toBeInTheDocument();
     await userEvent.click(within(week).getByRole("button", { name: "Track" }));
     expect(api.goalAct).toHaveBeenCalledWith([{ act: "track", id: "g7" }]);
+  });
+
+  it("names each button after its goal so a screen reader can tell the rows apart", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING, ELDEN] });
+    render(<Goals />);
+    const list = await screen.findByRole("list", { name: "Goals" });
+    const names = within(list)
+      .getAllByRole("button")
+      .map((b) => b.getAttribute("aria-label"));
+    expect(names).toEqual([
+      "+1 on Old School RuneScape · 99 Fishing",
+      "Done: Old School RuneScape · 99 Fishing",
+      "Drop: Old School RuneScape · 99 Fishing",
+      "Done: Elden Ring · Finish",
+      "Drop: Elden Ring · Finish",
+    ]);
+    expect(screen.getByRole("region", { name: "My goals" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "This season" })).toBeInTheDocument();
+  });
+
+  it("Drop says what went and Undo brings it back", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING, ELDEN] });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [ELDEN] } });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [FISHING, ELDEN] } });
+    const onChange = vi.fn();
+    render(<Goals onChange={onChange} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Drop: Old School RuneScape · 99 Fishing" }));
+    expect(api.goalAct).toHaveBeenLastCalledWith([{ act: "drop", id: "g1" }]);
+    expect(await screen.findByText(droppedLine("Old School RuneScape · 99 Fishing"), { exact: false })).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.goalAct).toHaveBeenLastCalledWith([{ act: "restore", id: "g1" }]);
+    expect(await screen.findByText("93 / 99 · 6 levels to 99")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it("the Undo goes away after the next press", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING, ELDEN] });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [ELDEN] } });
+    api.goalAct.mockResolvedValueOnce({ board: EMPTY });
+    render(<Goals />);
+    await userEvent.click(await screen.findByRole("button", { name: "Drop: Old School RuneScape · 99 Fishing" }));
+    await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(screen.getByRole("button", { name: "Done: Elden Ring · Finish" }));
+    await screen.findByText(MINE_EMPTY);
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+  });
+
+  it("when the goals can't load it says why and Try again loads them", async () => {
+    api.getGoals.mockRejectedValueOnce("Couldn't read your goals");
+    api.getGoals.mockResolvedValueOnce({ ...EMPTY, mine: [ELDEN] });
+    render(<Goals />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't read your goals");
+    expect(screen.getByRole("status")).toHaveClass("status--error");
+    await userEvent.click(screen.getByRole("button", { name: TRY_AGAIN }));
+    expect(await screen.findByText("Not finished yet")).toBeInTheDocument();
+    expect(api.getGoals).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops typing at the length the goal is kept to, and the refusal clears when you type", async () => {
+    api.getGoals.mockResolvedValue(EMPTY);
+    api.goalAct.mockResolvedValue({ board: EMPTY, note: "Say what you want to do first." });
+    render(<Goals />);
+    const box = await screen.findByRole("textbox", { name: "New goal" });
+    expect(GOAL_MAX).toBe(120);
+    expect(box).toHaveAttribute("maxlength", "120");
+    await userEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Say what you want to do first.");
+    await userEvent.type(box, "f");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("counts goals in plain words", () => {
