@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   commandBoxApprove,
   commandBoxCheck,
@@ -17,6 +17,7 @@ export { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
 export const COMMAND_FIRST_NOTE =
   "After a yes it's remembered for this project. Changed text asks again. A line with a key or token in it is never remembered; it asks every time.";
 export const COMMAND_SENT = "Sent to Chat.";
+export const COMMAND_NO_FOLDER = "Project folder not available";
 export const COMMAND_NONE_YET = "Nothing run yet. Type a command above; it runs in the project folder.";
 /** The most past lines the page keeps for the up arrow and the list. */
 export const COMMAND_HISTORY_KEEP = 50;
@@ -33,18 +34,25 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
   const [history, setHistory] = useState<string[]>([]);
   /** Where the up arrow is in `history`; `null` while typing a new line. */
   const [back, setBack] = useState<number | null>(null);
+  /** What was typed before the up arrow started walking back, so down returns to it. */
+  const draft = useRef("");
   const [asking, setAsking] = useState<{ command: string; destructive: boolean } | null>(null);
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [viewFailed, setViewFailed] = useState(false);
 
   useEffect(() => {
-    commandBoxView().then(setView, (err) => setNote({ text: String(err), error: true }));
+    commandBoxView().then(setView, (err) => {
+      setViewFailed(true);
+      setNote({ text: String(err), error: true });
+    });
   }, []);
 
   function sent(command: string, prompt: string) {
     setHistory((now) => [...now.filter((c) => c !== command), command].slice(-COMMAND_HISTORY_KEEP));
     setLine("");
     setBack(null);
+    draft.current = "";
     setAsking(null);
     setNote({ text: COMMAND_SENT, error: false });
     onRun(prompt);
@@ -97,26 +105,35 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
     }
   }
 
+  /** Lines the arrows walk: the remembered ones from earlier sessions, then this session's. */
+  const recall = [...(view?.remembered ?? []).filter((c) => !history.includes(c)), ...history];
+
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key === "Enter") {
       event.preventDefault();
-      void run();
+      if (!event.nativeEvent.isComposing) void run();
       return;
     }
-    if (history.length === 0 || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    if (event.key === "Escape" && asking) {
+      event.preventDefault();
+      setAsking(null);
+      return;
+    }
+    if (recall.length === 0 || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     event.preventDefault();
-    const last = history.length - 1;
+    const last = recall.length - 1;
+    if (event.key === "ArrowUp" && back === null) draft.current = line;
     const next =
       event.key === "ArrowUp" ? (back === null ? last : Math.max(0, back - 1)) : back === null || back >= last ? null : back + 1;
     setBack(next);
-    setLine(next === null ? "" : history[next]);
+    setLine(next === null ? draft.current : recall[next]);
     setAsking(null);
   }
 
   const shown = [...history].reverse().slice(0, HISTORY_SHOWN);
   return (
     <PageShell className="code command-box" aria-label={COMMAND_TITLE}>
-      <PageHead title={COMMAND_TITLE}>{view ? `Runs in ${view.project}` : "Reading the project folder…"}</PageHead>
+      <PageHead title={COMMAND_TITLE}>{view ? `Runs in ${view.project}` : viewFailed ? COMMAND_NO_FOLDER : "Reading the project folder…"}</PageHead>
       <p className="note">{COMMAND_ABOUT}</p>
       <div className="code-test-row">
         <label className="command-box-line">
@@ -129,11 +146,13 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
             spellCheck={false}
             autoComplete="off"
             placeholder="git status"
-            disabled={busy}
+            readOnly={busy}
+            aria-busy={busy}
             onChange={(e) => {
               setLine(e.target.value);
               setBack(null);
               setAsking(null);
+              setNote(null);
             }}
             onKeyDown={onKeyDown}
           />
@@ -178,6 +197,7 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
                   title="Put it back in the box"
                   onClick={() => {
                     setLine(cmd);
+                    setBack(null);
                     setAsking(null);
                   }}
                 >
@@ -194,7 +214,18 @@ export function CommandBox({ onRun }: { onRun: (prompt: string) => void }) {
           <ul className="rows command-box-list" aria-label="Remembered for this project">
             {view.remembered.map((cmd) => (
               <li key={cmd}>
-                <code>{cmd}</code>
+                <button
+                  type="button"
+                  className="code-file quiet"
+                  title="Put it back in the box"
+                  onClick={() => {
+                    setLine(cmd);
+                    setBack(null);
+                    setAsking(null);
+                  }}
+                >
+                  {cmd}
+                </button>
               </li>
             ))}
           </ul>
