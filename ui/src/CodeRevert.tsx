@@ -22,8 +22,25 @@ export function CodeRevert({ onReverted, refreshKey = 0 }: { onReverted?: () => 
     setCommits(await codeRevertList());
   }, []);
 
+  const [seenRefresh, setSeenRefresh] = useState(refreshKey);
+  if (refreshKey !== seenRefresh) {
+    setSeenRefresh(refreshKey);
+    setConfirming(null);
+  }
+
   useEffect(() => {
-    codeRevertList().then(setCommits, (err) => setNote(String(err)));
+    let live = true;
+    codeRevertList().then(
+      (list) => {
+        if (live) setCommits(list);
+      },
+      (err) => {
+        if (live) setNote(String(err));
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [refreshKey]);
 
   async function start(c: CodeCommit) {
@@ -63,6 +80,7 @@ export function CodeRevert({ onReverted, refreshKey = 0 }: { onReverted?: () => 
     <div className="code-revert" role="group" aria-label={REVERT_TITLE}>
       <h3>{REVERT_TITLE}</h3>
       <p className="note">{REVERT_RULES}</p>
+      {commits === null && !note && <p className="empty">Loading…</p>}
       {commits && commits.length === 0 && <p className="empty">{REVERT_EMPTY}</p>}
       {commits && commits.length > 0 && (
         <ul className="rows code-commit-list" aria-label="Commits on this branch">

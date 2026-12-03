@@ -199,7 +199,13 @@ export function CodeShip({
         // The Tasks panel pushes the commit made there on the branch it was
         // made on, so it offers no other branch: a new one would leave the
         // commit behind and refuse every push.
-        <div className="code-test-row">
+        <form
+          className="code-test-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void makeBranch();
+          }}
+        >
           <label>
             New branch
             <input
@@ -211,10 +217,10 @@ export function CodeShip({
               onChange={(e) => setBranchName(e.target.value)}
             />
           </label>
-          <button type="button" onClick={() => void makeBranch()} disabled={busy || !branchName.trim()}>
+          <button type="submit" disabled={busy || !branchName.trim()}>
             Make branch
           </button>
-        </div>
+        </form>
       )}
       <div className="card-buttons code-ship-buttons">
         <button type="button" onClick={() => void start("push")} disabled={busy || !push}>
