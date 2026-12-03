@@ -1,1 +1,0 @@
-- Chats answer every message straight away: the app no longer decides on its own to plan first and wait for an OK. Typing /plan gets an answer too.

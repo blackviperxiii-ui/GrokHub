@@ -1,1 +1,0 @@
-- Settings → Error reports lists redacted local self-heal reports with copy and zip export (no chat inclusion).

@@ -1,1 +1,0 @@
-- Research: scout for a LoRA fine-tuned local model (base model, training data and privacy plan, cost, where it trains, eval). Recommendation is a bounded prototype; no code or product change (`research/loadout-lora-fine-tune-scout.md`).

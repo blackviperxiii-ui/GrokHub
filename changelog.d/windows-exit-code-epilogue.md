@@ -1,1 +1,0 @@
-- Fix: on Windows, `run_terminal_command` reports the exit code of the last command the agent wrote (a passing `cargo test 2>&1` no longer comes back as exit 1), as bash does.

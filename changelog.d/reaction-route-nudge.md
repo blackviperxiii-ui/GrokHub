@@ -1,1 +1,0 @@
-- Reactions now teach Auto which model and effort fit each kind of request: a reaction (or a quoted reply that praises or corrects an answer, at half weight) shifts that answer's model a little for that kind of request, fades by half every 30 days, and a burst or a taken-back reaction can't swing routing. Paused learning pauses this too.

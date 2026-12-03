@@ -1,1 +1,0 @@
-- Usage: the dead daily token budget is gone (the Behavior field, the budget presets, the near/over warning levels and the Home tile's budget tone). An old `shell.json` with `dailyTokenBudget` still loads, and Home still shows today's tokens in compact form.

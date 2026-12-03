@@ -1,1 +1,0 @@
-- Docs: scout findings for calling the Antigravity CLI as a hand-off subagent (terms, interfaces, build plan); research only, no code (card 0.121).

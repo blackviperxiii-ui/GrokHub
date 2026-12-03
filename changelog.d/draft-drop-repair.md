@@ -1,1 +1,0 @@
-- A loop repair that follows a step with no tool call drops that attempt's text, and a second "nothing ran" stall gets one automatic retry.
