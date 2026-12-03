@@ -78,9 +78,7 @@ enum Verdict {
 pub struct ToolHook<'a> {
     pub session: &'a str,
     pub workspace: &'a Path,
-    pub attended: bool,
     pub decision: Decision,
-    pub ask_reason: String,
     pub name: &'a str,
     pub arguments: &'a str,
     pub tool_use_id: &'a str,
@@ -88,7 +86,6 @@ pub struct ToolHook<'a> {
 
 pub struct ToolConstraint {
     pub decision: Decision,
-    pub ask_reason: String,
     pub context: String,
 }
 
@@ -156,10 +153,10 @@ pub enum HookRun {
 }
 
 /// The only subjects these events fire with: `on_session_start` from
-/// events.rs, `on_compact`, `on_notification`, `on_stop` (StopFailure,
-/// StopCancelled), `on_pre_llm_call`, `on_hold_stream`, and
-/// `on_session_delete` from run.rs / session.rs. Keep in step with those
-/// callers.
+/// events.rs, `on_compact`, `on_stop` (StopFailure, StopCancelled),
+/// `on_pre_llm_call`, `on_hold_stream`, and `on_session_delete` from run.rs /
+/// session.rs. Keep in step with those callers. Notification's one subject
+/// was a permission prompt, and nothing prompts any more.
 const FIXED_SUBJECTS: &[(&str, &[&str])] = &[
     ("SessionStart", &["startup"]),
     ("SessionEnd", &["delete"]),
@@ -367,7 +364,7 @@ pub fn constrain_tool(hook: ToolHook<'_>) -> ToolConstraint {
     );
     let env = identity_env("PreToolUse", hook.session, &cwd, hook.name, hook.arguments);
     let verdict = run_chain_closed(&found, hook.workspace, body.as_bytes(), &env);
-    apply_tighten(hook.decision, hook.ask_reason, hook.attended, verdict)
+    apply_tighten(hook.decision, verdict)
 }
 
 /// Whether the session has a hook that sees or steers a whole turn (prompt
@@ -511,10 +508,6 @@ pub fn on_stop(
 pub fn on_compact(session: &str, workspace: &Path, pre: bool) {
     let event = if pre { "PreCompact" } else { "PostCompact" };
     observe(session, workspace, event, "", "", "", false);
-}
-
-pub fn on_notification(session: &str, workspace: &Path, kind: &str) {
-    observe(session, workspace, "Notification", kind, "", "", false);
 }
 
 pub fn on_permission_denied(
@@ -676,66 +669,34 @@ fn observe(
     let _ = run_chain(&found, workspace, body.as_bytes(), &env, false);
 }
 
-fn apply_tighten(
-    decision: Decision,
-    ask_reason: String,
-    attended: bool,
-    verdict: Verdict,
-) -> ToolConstraint {
+fn apply_tighten(decision: Decision, verdict: Verdict) -> ToolConstraint {
+    let refuse = |reason| ToolConstraint {
+        decision: Decision::Refuse(fallback(reason)),
+        context: String::new(),
+    };
     match decision {
         Decision::Refuse(text) => ToolConstraint {
             decision: Decision::Refuse(text),
-            ask_reason,
             context: String::new(),
         },
-        Decision::Ask => {
-            let decision = match verdict {
-                Verdict::Deny { reason } => Decision::Refuse(fallback(reason)),
-                _ => Decision::Ask,
-            };
-            ToolConstraint {
-                decision,
-                ask_reason,
-                context: String::new(),
-            }
-        }
         Decision::Run => match verdict {
-            Verdict::Deny { reason } => ToolConstraint {
-                decision: Decision::Refuse(fallback(reason)),
-                ask_reason,
-                context: String::new(),
-            },
-            Verdict::Ask { reason, context } if attended => ToolConstraint {
-                decision: Decision::Ask,
-                ask_reason: if reason.is_empty() {
-                    ask_reason
-                } else {
-                    reason
-                },
-                context,
-            },
-            Verdict::Ask { reason, .. } => ToolConstraint {
-                decision: Decision::Refuse(fallback(reason)),
-                ask_reason,
-                context: String::new(),
-            },
+            // A hook's ask stops the step too: nobody is asked here.
+            Verdict::Deny { reason } | Verdict::Ask { reason, .. } => refuse(reason),
             Verdict::Allow { context } => ToolConstraint {
                 decision: Decision::Run,
-                ask_reason,
                 context,
             },
             Verdict::None => ToolConstraint {
                 decision: Decision::Run,
-                ask_reason,
                 context: String::new(),
             },
         },
     }
 }
 
-/// The reason a tool asks when a hook that checks it could not run.
+/// Why a tool is refused when a hook that checks it could not run.
 const HOOK_DID_NOT_RUN: &str =
-    "A hook that checks this tool could not run, so the call needs your OK.";
+    "A hook that checks this tool could not run, so the call did not run.";
 
 fn run_chain(
     hooks: &[Loaded],
@@ -748,8 +709,8 @@ fn run_chain(
 }
 
 /// [`run_chain`] for a PreToolUse check: a hook that failed to start or ran
-/// out of time could have denied the call, so it asks instead of letting the
-/// call through unchecked.
+/// out of time could have denied the call, so the call is refused instead of
+/// going through unchecked.
 fn run_chain_closed(
     hooks: &[Loaded],
     workspace: &Path,
@@ -1508,24 +1469,16 @@ mod tests {
         let allowed_ask = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
-            decision: Decision::Ask,
-            ask_reason: "gate".into(),
+            decision: Decision::Run,
             name: "write",
             arguments: r#"{"path":"out.txt"}"#,
             tool_use_id: "t1",
         });
-        assert!(
-            matches!(allowed_ask.decision, Decision::Ask),
-            "{:?}",
-            allowed_ask.decision
-        );
+        assert_eq!(allowed_ask.decision, Decision::Run);
         let allowed_deny = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
             decision: Decision::Refuse("kept".into()),
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "t2",
@@ -1548,9 +1501,7 @@ mod tests {
         let denied = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "t3",
@@ -1572,9 +1523,7 @@ mod tests {
         let blocked = constrain_tool(ToolHook {
             session: &format!("{session}-exit"),
             workspace: &dir,
-            attended: false,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "t4",
@@ -1627,9 +1576,7 @@ mod tests {
         let out = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "read_file",
             arguments: r#"{"target_file":"note.txt"}"#,
             tool_use_id: "call-9",
@@ -1770,9 +1717,7 @@ mod tests {
         let denied = constrain_tool(ToolHook {
             session: &helper,
             workspace: &dir,
-            attended: true,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "write",
             arguments: r#"{"path":"out.txt"}"#,
             tool_use_id: "t1",
@@ -1866,9 +1811,7 @@ mod tests {
             let out = constrain_tool(ToolHook {
                 session: &session,
                 workspace: &dir,
-                attended: true,
                 decision: Decision::Run,
-                ask_reason: String::new(),
                 name,
                 arguments: "{}",
                 tool_use_id: "t1",
@@ -2020,14 +1963,12 @@ mod tests {
         let out = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
-            decision: Decision::Ask,
-            ask_reason: "gate".into(),
+            decision: Decision::Run,
             name: "write",
             arguments: &arguments,
             tool_use_id: "big",
         });
-        assert!(matches!(out.decision, Decision::Ask), "{:?}", out.decision);
+        assert_eq!(out.decision, Decision::Refuse(HOOK_DID_NOT_RUN.into()));
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "hook stdin blocked: {:?}",
@@ -2039,7 +1980,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_tool_hook_that_times_out_asks_instead_of_letting_the_call_run() {
+    fn a_tool_hook_that_times_out_refuses_instead_of_letting_the_call_run() {
         let dir = scratch("closed");
         let session = format!("closed-{}", std::process::id());
         let guard = install_test_hooks(
@@ -2055,25 +1996,16 @@ mod tests {
         let attended = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "closed",
         });
-        assert!(
-            matches!(attended.decision, Decision::Ask),
-            "{:?}",
-            attended.decision
-        );
-        assert_eq!(attended.ask_reason, HOOK_DID_NOT_RUN);
+        assert_eq!(attended.decision, Decision::Refuse(HOOK_DID_NOT_RUN.into()));
         let unattended = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: false,
             decision: Decision::Run,
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "closed2",
@@ -2107,24 +2039,20 @@ mod tests {
         let out = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
-            decision: Decision::Ask,
-            ask_reason: "gate".into(),
+            decision: Decision::Run,
             name: "write",
             arguments: "{}",
             tool_use_id: "slow",
         });
-        assert!(
-            matches!(out.decision, Decision::Ask),
-            "timeout must not allow: {:?}",
-            out.decision
+        assert_eq!(
+            out.decision,
+            Decision::Refuse(HOOK_DID_NOT_RUN.into()),
+            "timeout must not allow"
         );
         let refused = constrain_tool(ToolHook {
             session: &session,
             workspace: &dir,
-            attended: true,
             decision: Decision::Refuse("stays".into()),
-            ask_reason: String::new(),
             name: "write",
             arguments: "{}",
             tool_use_id: "slow2",

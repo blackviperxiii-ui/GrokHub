@@ -12125,6 +12125,7 @@ mod web_command_tests {
             gate(RunOrigin::Window),
             RunGate {
                 mode: PermMode::Always,
+                readonly: false,
                 desktop: true,
                 origin: RunOrigin::Window,
             }
@@ -12134,6 +12135,7 @@ mod web_command_tests {
             web,
             RunGate {
                 mode: PermMode::Always,
+                readonly: false,
                 desktop: false,
                 origin: RunOrigin::Browser,
             }
@@ -12831,7 +12833,7 @@ mod web_command_tests {
     }
 
     /// Runs `text` in chat `chat` with `model` and the route a browser's send
-    /// gets (Ask, no desktop).
+    /// gets (Auto, no desktop).
     fn prompt_in_chat(
         dir: &std::path::Path,
         chat: &str,
@@ -12842,7 +12844,7 @@ mod web_command_tests {
             client: model,
             auth_kind: grokhub_agent::AuthKind::ApiKey,
             workspace: temp_dir(&format!("{chat}-ws")),
-            mode: grokhub_agent::PermMode::Ask,
+            mode: grokhub_agent::PermMode::Auto,
             desktop: false,
             session: crate::agent::SessionMode::Chat,
             voice: String::new(),

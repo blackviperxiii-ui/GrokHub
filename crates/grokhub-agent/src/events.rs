@@ -859,9 +859,7 @@ impl NativeEngine {
         let constrained = crate::hooks::constrain_tool(crate::hooks::ToolHook {
             session: &session,
             workspace: &self.workspace,
-            attended: gate.attended,
             decision: base,
-            ask_reason: String::new(),
             name: &call.name,
             arguments: &call.arguments,
             tool_use_id: &call.call_id,

@@ -19,7 +19,7 @@ use super::{
     REPLAN_END, REPLAN_NOTE, STALL_REPLAN, STEP_UP_STEPS,
 };
 use crate::client::{ContentPart, FunctionCall, InputItem, ModelClient, Usage};
-use crate::gate::{self, Decision, Gate, PermAnswer, PermitWait, Waited};
+use crate::gate::{self, Decision, Gate, PermitWait};
 use crate::harness::{
     self, action_loop, append_span, desk_args, done_without_criteria, hard_class, ladder_span,
     AccessMode, Finding, GateOutcome, LadderStep, Origin, Rung, Span, Step, RECOVERY_TOOL,
@@ -890,7 +890,7 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Gate one call and run, ask, or deny it. False stops the batch.
+    /// Gate one call and run or deny it. False stops the batch.
     fn step(&mut self, call: &FunctionCall, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
         self.ep.steps += 1;
         let n = self.ep.steps;
@@ -908,13 +908,9 @@ impl Run<'_, '_> {
         // Read once: the gate and the card must speak of the same control.
         let hinted = self.hinted(call);
         match self.verdict_on(call, hinted.as_ref()) {
-            // The hard gate never parks a step: its rail runs it or refuses it.
-            GateOutcome::Refuse { reason }
-            | GateOutcome::Park {
-                hard: Some(_),
-                reason,
-                ..
-            } => {
+            // Nothing parks a step: a rail runs it or refuses it, and a soft
+            // step runs.
+            GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => {
                 emit(on_event, call, "failed", &reason, None);
                 // A hinted desktop call is classed by the control it lands on.
                 let hinted_class = hinted.as_ref().and_then(|args| {
@@ -928,28 +924,6 @@ impl Run<'_, '_> {
                     .map_or("soft", |c| c.as_str());
                 self.record(&shape("deny", None, reason), &args_redacted, class, &id);
                 class == "soft"
-            }
-            GateOutcome::Park {
-                hard: None, reason, ..
-            } => {
-                if !self.ask(call, hinted.as_ref(), &reason, on_event) {
-                    emit(
-                        on_event,
-                        call,
-                        "failed",
-                        &gate::user_rejected(&call.name),
-                        None,
-                    );
-                    self.record(
-                        &shape("deny", None, gate::user_rejected(&call.name)),
-                        &args_redacted,
-                        "soft",
-                        &id,
-                    );
-                    return true;
-                }
-                self.run_allowed(call, &shape, &args_redacted, &id, on_event);
-                true
             }
             GateOutcome::Allow => {
                 self.run_allowed(call, &shape, &args_redacted, &id, on_event);
@@ -1092,8 +1066,7 @@ impl Run<'_, '_> {
     }
 
     /// `harness::decide` first (the only hard gate; a desktop call is also
-    /// read by its args, as on path A), then the soft gate for Ask / Auto /
-    /// Always. `zoom` is a read: decide only, it never runs anything.
+    /// read by its args, as on path A), then the soft gate for Auto / Always. `zoom` is a read: decide only, it never runs anything.
     fn verdict(&self, call: &FunctionCall) -> GateOutcome {
         self.verdict_on(call, self.hinted(call).as_ref())
     }
@@ -1164,42 +1137,8 @@ impl Run<'_, '_> {
                     GateOutcome::Allow
                 }
             }
-            Decision::Ask => GateOutcome::Park {
-                reason: format!("permission ask for `{}`", call.name),
-                hard: None,
-                needs_user: false,
-            },
             Decision::Refuse(reason) => GateOutcome::Refuse { reason },
         }
-    }
-
-    /// A soft ask: the cabin's own permission card, like any native step.
-    /// The card says what the step does (`hinted`: a desktop call's args with
-    /// the driver's hints), not the span's redacted args.
-    fn ask(
-        &mut self,
-        call: &FunctionCall,
-        hinted: Option<&Value>,
-        reason: &str,
-        on_event: &mut dyn FnMut(LoopEvent),
-    ) -> bool {
-        on_event(LoopEvent::Permission {
-            id: call.call_id.clone(),
-            name: call.name.clone(),
-            action: match hinted {
-                Some(args) => harness::desk_action(&call.name, args, "soft"),
-                None => arg_line(&call.name, &call.arguments),
-            },
-            reason: reason.into(),
-            hard: harness::hard_class(&call.name, &call.arguments).is_some(),
-        });
-        let halt = self.k.halt;
-        matches!(
-            self.k
-                .permits
-                .wait(&call.call_id, self.k.cancel, &|| halt.halted()),
-            Waited::Answer(PermAnswer::Allow | PermAnswer::Always)
-        )
     }
 }
 

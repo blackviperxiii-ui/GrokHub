@@ -258,7 +258,6 @@ mod tests {
             title: "run_command".into(),
             action: "cargo test".into(),
             reason: "check the fix".into(),
-            asks_every_time: false,
             hard: false,
         }
     }
@@ -290,7 +289,6 @@ mod tests {
                 title: "run_terminal_command".into(),
                 action: "rm -rf ~/old".into(),
                 reason: String::new(),
-                asks_every_time: false,
                 hard: true,
             },
         );

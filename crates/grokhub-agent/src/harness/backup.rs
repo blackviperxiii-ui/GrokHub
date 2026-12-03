@@ -784,6 +784,7 @@ pub fn snapshot_registry(
     Ok(manifest)
 }
 
+#[cfg(any(windows, test))]
 fn is_reg_not_found(stderr: &[u8]) -> bool {
     let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     msg.contains("unable to find") || msg.contains("cannot find") || msg.contains("not found")
@@ -1587,6 +1588,7 @@ fn restore_manifest_service(manifest: &BackupManifest) -> Result<(), String> {
     apply_service_start_type(&svc.name, &svc.start_type)
 }
 
+#[cfg(any(windows, test))]
 fn sc_config_args<'a>(name: &'a str, start_type: &'a str) -> [&'a str; 4] {
     ["config", name, "start=", start_type]
 }

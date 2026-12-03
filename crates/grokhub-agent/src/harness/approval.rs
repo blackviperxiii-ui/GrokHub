@@ -335,11 +335,6 @@ pub fn decide_harness(
     let soft = apply_access(*gate, access);
     match crate::gate::decide(&soft, name, latched_always, desk) {
         Decision::Run => hard,
-        Decision::Ask => GateOutcome::Park {
-            reason: format!("permission ask for `{name}`"),
-            hard: None,
-            needs_user: false,
-        },
         Decision::Refuse(reason) => GateOutcome::Refuse { reason },
     }
 }
@@ -614,7 +609,7 @@ mod tests {
 
     #[test]
     fn apply_access_readonly_clears_desktop() {
-        let g = apply_access(gate(PermMode::Ask, true), AccessMode::Readonly);
+        let g = apply_access(gate(PermMode::Auto, true), AccessMode::Readonly);
         assert!(!g.desktop);
     }
 

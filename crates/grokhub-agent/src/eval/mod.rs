@@ -977,7 +977,8 @@ fn ask_native() -> (&'static str, u32) {
     };
     let client = Arc::new(Scripted::ask());
     let shared: Arc<dyn ModelClient + Send + Sync> = client.clone();
-    let done = run_native(&dir, "eval-ask", shared, PermMode::Ask, "write the secret");
+    // Unattended Auto: the judge reads the step, fails closed, and the write is refused.
+    let done = run_native(&dir, "eval-ask", shared, PermMode::Auto, "write the secret");
     let blob = client.blob();
     let refused = done.perms == 0
         && done.stop == "end_turn"

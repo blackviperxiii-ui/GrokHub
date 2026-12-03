@@ -1,6 +1,7 @@
-//! Permission gate v0. Auto runs soft tools without a card (same as Always).
-//! Hard class parks, Deny rules, Plan/btw read-only, and safety refuses stay.
-//! Phase 5 auto-review only sees calls this gate still parks.
+//! Permission gate v0. A soft step runs when someone is here, in Auto and
+//! Always alike; nothing asks. The hard floor and rails, Deny rules, Plan/btw
+//! read-only and safety refusals stay. With nobody here, Auto refuses a soft
+//! step so auto-review can judge it, and Always runs it.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -63,10 +64,11 @@ const CONTROL: &[&str] = &[
     "message_agent",
     // Runs a saved routine; each of its steps meets this gate on its own.
     "run_routine",
-    // Saves the last turn's steps as a routine; it always asks.
+    // Saves the last turn's steps as a routine; it saves no consent.
     "save_routine",
-    // Runs a Python script. It runs without asking only where the OS sandbox
-    // fully holds it (see `decide_with`); anywhere else it asks like a command.
+    // Runs a Python script. It runs on its own only where the OS sandbox fully
+    // holds it (see `decide_with`); anywhere else it is a soft step like a
+    // command.
     "run_tool_script",
 ];
 const DESKTOP: &[&str] = &[
@@ -90,7 +92,6 @@ const MEDIA: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermMode {
-    Ask,
     Auto,
     Always,
 }
@@ -107,7 +108,7 @@ impl Gate {
     /// Phase 3a behavior: every mutating tool is refused with [`READ_ONLY_PHASE`].
     pub fn phase_readonly() -> Self {
         Self {
-            mode: PermMode::Ask,
+            mode: PermMode::Auto,
             readonly_session: true,
             attended: true,
             desktop: false,
@@ -124,7 +125,6 @@ pub struct DeskFlags {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Run,
-    Ask,
     Refuse(String),
 }
 
@@ -285,8 +285,8 @@ impl PermitWait for ClosedPermits {
     }
 }
 
-/// The permits of a host that asks nobody. A step the gate would ask about
-/// is refused with [`no_card`] before anything waits.
+/// The permits of a host that asks nobody: anything that still waits on a
+/// permit is closed at once.
 pub struct NoCards;
 
 impl PermitWait for NoCards {
@@ -299,21 +299,13 @@ impl PermitWait for NoCards {
     }
 }
 
-/// Why a step that needs a person's yes did not run where nobody is asked.
-pub fn no_card(name: &str) -> String {
-    format!(
-        "Tool `{name}` was not executed: it needs a person's yes, and nobody is asked here. \
-         Do the work another way, or say what is left."
-    )
-}
-
 pub fn is_readonly(name: &str) -> bool {
     READONLY.contains(&name)
 }
 
 /// Web search and fetch read the web and change nothing here, so a read-only
 /// (Plan / Ask) session may still look things up. They still go through the
-/// normal ask, policy and egress checks.
+/// policy and egress checks.
 pub fn is_web_lookup(name: &str) -> bool {
     name == WEB_SEARCH || name == WEB_FETCH
 }
@@ -386,6 +378,8 @@ pub fn unattended_deny(name: &str) -> String {
     format!("Tool `{name}` was not executed: Denied by permission policy: deny rule on {label}")
 }
 
+/// The line an older chat carries where a person said no on a card.
+#[cfg(test)]
 pub fn user_rejected(name: &str) -> String {
     format!("User rejected the execution for tool `{name}`")
 }
@@ -401,6 +395,17 @@ pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
 
 pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFlags>) -> Decision {
+    decide_in(gate, name, latched_always, desk, false)
+}
+
+/// [`decide`]; `strict` refuses a soft step whoever is here (see [`class_of`]).
+pub(crate) fn decide_in(
+    gate: &Gate,
+    name: &str,
+    latched_always: bool,
+    desk: Option<DeskFlags>,
+    strict: bool,
+) -> Decision {
     #[cfg(test)]
     if crate::tools::written_stub_known(name) {
         return Decision::Run;
@@ -416,8 +421,8 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
     }
     if is_look(name) {
         // A look reads the screen and changes nothing, so it needs no desktop
-        // control. Halt and a locked screen still stop it. Auto runs it; Always
-        // with control on runs it; Ask still parks when someone is here.
+        // control. Halt and a locked screen still stop it. It runs when someone
+        // is here, and with nobody here under Always with control on.
         match desk {
             Some(DeskFlags { halted: true, .. }) => {
                 return Decision::Refuse((*HALT_MSG).to_string())
@@ -426,13 +431,9 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
             _ => {}
         }
         if latched_always
-            || (gate.mode == PermMode::Auto && gate.attended)
-            || (gate.desktop && gate.mode == PermMode::Always)
+            || (!strict && (gate.attended || (gate.desktop && gate.mode == PermMode::Always)))
         {
             return Decision::Run;
-        }
-        if gate.attended {
-            return Decision::Ask;
         }
         return Decision::Refuse(unattended_deny(name));
     }
@@ -453,16 +454,10 @@ pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFl
     if matches!(name, "image_generate" | "image_edit") {
         return Decision::Run;
     }
-    // Always runs soft tools. Attended Auto runs them with no card. Unattended
-    // Auto still refuses here so Phase 5 can judge; Ask parks when attended.
-    if gate.mode == PermMode::Always || latched_always {
+    // A soft step runs when someone is here, and under Always with nobody
+    // here. Unattended Auto refuses it here so auto-review can judge it.
+    if latched_always || (!strict && (gate.mode == PermMode::Always || gate.attended)) {
         return Decision::Run;
-    }
-    if gate.mode == PermMode::Auto && gate.attended {
-        return Decision::Run;
-    }
-    if gate.attended {
-        return Decision::Ask;
     }
     Decision::Refuse(unattended_deny(name))
 }
@@ -477,6 +472,89 @@ pub fn decide_with(
     desk: Option<DeskFlags>,
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
+) -> Decision {
+    decide_with_in(
+        gate,
+        name,
+        arguments,
+        latched_always,
+        desk,
+        workspace,
+        policy,
+        false,
+    )
+}
+
+/// What a step is, whoever is here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Class {
+    /// The hard floor, a rail, a Deny rule or the phase refuses it.
+    Refused(String),
+    /// It runs on a rule of its own: a read, an allow rule or grant, the
+    /// sandbox holding a script, a latched Always.
+    Runs,
+    /// It runs on the mode's say alone: when someone is here, or under
+    /// Always. Unattended auto-review and a routine's consent judge these;
+    /// the text is the refusal it meets with nobody here.
+    Soft(String),
+}
+
+/// Sorts a step for the callers that judge soft steps on their own terms
+/// (auto-review, a routine's consent). `gate.attended` still decides whether
+/// a grant from this chat counts.
+#[allow(clippy::too_many_arguments)]
+pub fn class_of(
+    gate: &Gate,
+    name: &str,
+    arguments: &str,
+    latched_always: bool,
+    desk: Option<DeskFlags>,
+    workspace: &Path,
+    policy: Option<&crate::perm::Policy>,
+) -> Class {
+    let present = Gate {
+        mode: PermMode::Auto,
+        attended: true,
+        ..*gate
+    };
+    if let Decision::Refuse(why) = decide_with(
+        &present,
+        name,
+        arguments,
+        latched_always,
+        desk,
+        workspace,
+        policy,
+    ) {
+        return Class::Refused(why);
+    }
+    match decide_with_in(
+        gate,
+        name,
+        arguments,
+        latched_always,
+        desk,
+        workspace,
+        policy,
+        true,
+    ) {
+        Decision::Run => Class::Runs,
+        Decision::Refuse(why) => Class::Soft(why),
+    }
+}
+
+/// [`decide_with`]; `strict` gives no step a pass on the mode's say: no
+/// soft run, no auto-backup or sandbox pass for Auto.
+#[allow(clippy::too_many_arguments)]
+fn decide_with_in(
+    gate: &Gate,
+    name: &str,
+    arguments: &str,
+    latched_always: bool,
+    desk: Option<DeskFlags>,
+    workspace: &Path,
+    policy: Option<&crate::perm::Policy>,
+    strict: bool,
 ) -> Decision {
     let _lap = crate::timing::lap("harness:gate_decide_with");
     // Harness kernel: hard floor + hard class before soft Always / MCP / policy.
@@ -498,7 +576,9 @@ pub fn decide_with(
         }
         _ => false,
     };
-    if let Some(decision) = crate::mcp::permission(gate, name, arguments, latched_always, policy) {
+    if let Some(decision) =
+        crate::mcp::permission_in(gate, name, arguments, latched_always, policy, strict)
+    {
         return decision;
     }
     if name == "monitor" && crate::tasks::monitor_watch_only(arguments) {
@@ -520,16 +600,15 @@ pub fn decide_with(
     if name == crate::tools::run_routine::NAME && !gate.readonly_session {
         return Decision::Run;
     }
-    let base = if auto_backup_covered
-        && !gate.attended
-        && matches!(gate.mode, PermMode::Auto | PermMode::Always)
-    {
+    let base = if auto_backup_covered && !gate.attended && !strict {
         Decision::Run
     } else {
-        decide(gate, name, latched_always, desk)
+        decide_in(gate, name, latched_always, desk, strict)
     };
     match policy {
-        Some(policy) => crate::perm::govern(base, gate, name, arguments, workspace, policy),
+        Some(policy) => {
+            crate::perm::govern_in(base, gate, name, arguments, workspace, policy, strict)
+        }
         None => base,
     }
 }
@@ -585,7 +664,7 @@ mod tests {
         // network, no action. The engine refused it as unknown before.
         let ws = std::path::Path::new("/home/user/my-app");
         let args = r#"{"title":"Linux CI","elements":[{"type":"text","text":"ok"}]}"#;
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+        for mode in [PermMode::Auto, PermMode::Always] {
             for readonly in [false, true] {
                 let g = gate(mode, readonly, true, false);
                 assert_eq!(decide(&g, "show_panel", false, None), Decision::Run);
@@ -600,7 +679,8 @@ mod tests {
     #[test]
     fn a_tool_script_asks_where_the_sandbox_does_not_hold_it() {
         // Python can write, delete and reach the network, so with the sandbox
-        // off it asks like a command and plan mode and unattended runs refuse it.
+        // off it runs like a command when someone is here, and plan mode and
+        // unattended runs refuse it.
         let config = std::env::temp_dir().join(format!("gate-ptc-{}", std::process::id()));
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -614,15 +694,15 @@ mod tests {
         assert!(!crate::tools::ptc::sandbox_holds(ws));
         let decide_ptc = |g: &Gate| decide_with(g, "run_tool_script", args, false, None, ws, None);
         assert_eq!(
-            decide_ptc(&gate(PermMode::Ask, false, true, false)),
-            Decision::Ask
+            decide_ptc(&gate(PermMode::Auto, false, true, false)),
+            Decision::Run
         );
         assert_eq!(
             decide_ptc(&gate(PermMode::Auto, false, true, false)),
             Decision::Run
         );
         assert!(matches!(
-            decide_ptc(&gate(PermMode::Ask, true, true, false)),
+            decide_ptc(&gate(PermMode::Auto, true, true, false)),
             Decision::Refuse(_)
         ));
         assert!(matches!(
@@ -688,15 +768,15 @@ mod tests {
             decide(&auto, "run_terminal_command", false, None),
             Decision::Run
         );
-        // Ask still parks; Plan still refuses.
+        // Plan still refuses.
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, true, false),
+                &gate(PermMode::Auto, false, true, false),
                 "write",
                 false,
                 None
             ),
-            Decision::Ask
+            Decision::Run
         );
         assert!(matches!(
             decide(
@@ -711,7 +791,7 @@ mod tests {
 
     #[test]
     fn gate_matrix_for_each_mode() {
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+        for mode in [PermMode::Auto, PermMode::Always] {
             for attended in [true, false] {
                 let g = gate(mode, false, attended, false);
                 assert_eq!(decide(&g, "read_file", false, None), Decision::Run);
@@ -719,10 +799,10 @@ mod tests {
             }
         }
 
-        let ask = gate(PermMode::Ask, false, true, false);
+        let ask = gate(PermMode::Auto, false, true, false);
         let auto = gate(PermMode::Auto, false, true, false);
         let always = gate(PermMode::Always, false, true, true);
-        assert_eq!(decide(&ask, "write", false, None), Decision::Ask);
+        assert_eq!(decide(&ask, "write", false, None), Decision::Run);
         assert_eq!(decide(&auto, "search_replace", false, None), Decision::Run);
         assert_eq!(
             decide(&auto, "run_terminal_command", false, None),
@@ -731,13 +811,13 @@ mod tests {
         assert_eq!(decide(&always, "write", false, None), Decision::Run);
         assert_eq!(decide(&ask, "write", true, None), Decision::Run);
         // Order 0.095: drawing never asks in any mode.
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+        for mode in [PermMode::Auto, PermMode::Always] {
             let g = gate(mode, false, true, false);
             assert_eq!(decide(&g, "image_generate", false, None), Decision::Run);
             assert_eq!(decide(&g, "image_edit", false, None), Decision::Run);
         }
 
-        let ask_away = gate(PermMode::Ask, false, false, false);
+        let ask_away = gate(PermMode::Auto, false, false, false);
         let auto_away = gate(PermMode::Auto, false, false, false);
         let always_away = gate(PermMode::Always, false, false, false);
         assert_eq!(
@@ -761,7 +841,7 @@ mod tests {
             Decision::Run
         );
 
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+        for mode in [PermMode::Auto, PermMode::Always] {
             for attended in [true, false] {
                 let plan = gate(mode, true, attended, true);
                 let refused = decide(&plan, "write", false, None);
@@ -828,7 +908,7 @@ mod tests {
             Decision::Refuse((*OFF_MSG).into())
         );
 
-        let ask_desk = gate(PermMode::Ask, false, true, true);
+        let ask_desk = gate(PermMode::Auto, false, true, true);
         assert_eq!(
             decide(
                 &ask_desk,
@@ -839,11 +919,11 @@ mod tests {
                     locked: false
                 })
             ),
-            Decision::Ask
+            Decision::Run
         );
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, false, true),
+                &gate(PermMode::Auto, false, false, true),
                 "screenshot",
                 false,
                 Some(DeskFlags {
@@ -862,10 +942,10 @@ mod tests {
             halted: false,
             locked: false,
         });
-        // Control off, attended: Ask and Always still park; Auto runs.
+        // Control off, attended: every mode runs it.
         assert_eq!(
-            decide(&gate(PermMode::Ask, false, true, false), look, false, free),
-            Decision::Ask
+            decide(&gate(PermMode::Auto, false, true, false), look, false, free),
+            Decision::Run
         );
         assert_eq!(
             decide(
@@ -874,7 +954,7 @@ mod tests {
                 false,
                 free
             ),
-            Decision::Ask
+            Decision::Run
         );
         assert_eq!(
             decide(&gate(PermMode::Auto, false, true, false), look, false, free),
@@ -882,7 +962,7 @@ mod tests {
         );
         // Always chosen on its card, or control on with Always: it runs.
         assert_eq!(
-            decide(&gate(PermMode::Ask, false, true, false), look, true, free),
+            decide(&gate(PermMode::Auto, false, true, false), look, true, free),
             Decision::Run
         );
         assert_eq!(
@@ -916,7 +996,7 @@ mod tests {
         // Halt and a locked screen still stop it; plan mode refuses it.
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, true, false),
+                &gate(PermMode::Auto, false, true, false),
                 look,
                 true,
                 Some(DeskFlags {
@@ -928,7 +1008,7 @@ mod tests {
         );
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, true, false),
+                &gate(PermMode::Auto, false, true, false),
                 look,
                 true,
                 Some(DeskFlags {
@@ -1073,10 +1153,10 @@ mod tests {
         let ask = |gate: &Gate, latched: bool| {
             decide_with(gate, "merge_subagent_work", call, latched, None, ws, None)
         };
-        // Ask mode asks; Auto and Always run behind MergeWork auto-backup instead of parking.
+        // Attended, it runs; Auto and Always run behind MergeWork auto-backup.
         assert_eq!(
-            ask(&gate(PermMode::Ask, false, true, false), false),
-            Decision::Ask
+            ask(&gate(PermMode::Auto, false, true, false), false),
+            Decision::Run
         );
         for mode in [PermMode::Auto, PermMode::Always] {
             assert_eq!(ask(&gate(mode, false, true, false), false), Decision::Run);
@@ -1109,7 +1189,7 @@ mod tests {
         // A push to a named work branch and a PR carry no hard card: in every
         // mode, attended or not, each gets what a plain commit gets from the
         // person's own permission mode, and Always runs them unattended.
-        for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+        for mode in [PermMode::Auto, PermMode::Always] {
             for attended in [true, false] {
                 for latched in [true, false] {
                     let commit = run(

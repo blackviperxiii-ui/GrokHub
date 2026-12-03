@@ -2061,7 +2061,7 @@ pub(crate) mod tests {
         let bash = parse_rule("Bash(*)", Action::Allow).unwrap();
 
         let decided = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2072,7 +2072,7 @@ pub(crate) mod tests {
         assert!(matches!(decided, Decision::Refuse(_)), "{decided:?}");
 
         let allowed = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2082,7 +2082,7 @@ pub(crate) mod tests {
         );
         assert_eq!(allowed, Decision::Run);
 
-        // Order 0.095: image_generate never asks, even with an Ask rule or Ask mode.
+        // Order 0.095: image_generate always runs, even with an Ask rule.
         let always = decide_with(
             &chat(true, PermMode::Always, false),
             "image_generate",
@@ -2094,7 +2094,7 @@ pub(crate) mod tests {
         );
         assert_eq!(always, Decision::Run);
         let asked = decide_with(
-            &chat(true, PermMode::Ask, false),
+            &chat(true, PermMode::Auto, false),
             "image_generate",
             args,
             false,
@@ -2104,7 +2104,7 @@ pub(crate) mod tests {
         );
         assert_eq!(asked, Decision::Run);
         let asked_away = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "video_extend",
             args,
             false,
@@ -2117,7 +2117,7 @@ pub(crate) mod tests {
         assert!(matches!(asked_away, Decision::Refuse(_)), "{asked_away:?}");
 
         let bare = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "video_generate",
             args,
             false,
@@ -2129,7 +2129,7 @@ pub(crate) mod tests {
 
         // Order 0.095: image_edit auto-runs unattended too (Deny still stops it).
         let shell = decide_with(
-            &chat(false, PermMode::Ask, false),
+            &chat(false, PermMode::Auto, false),
             "image_edit",
             args,
             false,
@@ -2197,7 +2197,6 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(2),
         });
         assert_eq!(reviewed.decision, Decision::Run);
-        assert!(reviewed.ask_reason.is_empty());
 
         let explicit = policy(vec![ask]);
         let base = decide_with(

@@ -39,7 +39,7 @@ impl Kind {
     pub fn default_access(self) -> Access {
         match self {
             Kind::Customer => Access::ReadOnly,
-            Kind::Role | Kind::Family | Kind::Staff => Access::Ask,
+            Kind::Role | Kind::Family | Kind::Staff => Access::Auto,
         }
     }
 
@@ -59,9 +59,9 @@ impl Kind {
 pub enum Access {
     /// No writes and no shell.
     ReadOnly,
-    /// Anything that would need a person is refused.
-    Ask,
-    /// The app's judge decides, inside the hard floor and the sandbox.
+    /// The app's judge decides, inside the hard floor and the sandbox. An
+    /// older file's `ask` reads as this: nothing asks any more.
+    #[serde(alias = "ask")]
     Auto,
 }
 

@@ -192,7 +192,7 @@ fn notion_reads_run_in_a_read_only_phase_and_reach_the_server() {
     let doc = json!({"mcpServers": {"notion": {"url": server.url(), "type": "http"}}});
     std::fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
     invalidate();
-    let planning = gate(PermMode::Ask, true, true);
+    let planning = gate(PermMode::Auto, true, true);
     for read in READS {
         let name = format!("notion__{read}");
         assert_eq!(decide(&planning, &name), Decision::Run, "{name}");
@@ -214,7 +214,7 @@ fn notion_reads_run_in_a_read_only_phase_and_reach_the_server() {
 #[test]
 fn a_read_runs_and_a_write_is_refused_in_every_mode() {
     let _tools = install_test_listing("notion", &notion_listing());
-    for mode in [PermMode::Ask, PermMode::Auto, PermMode::Always] {
+    for mode in [PermMode::Auto, PermMode::Always] {
         for readonly in [true, false] {
             for attended in [true, false] {
                 let g = gate(mode, readonly, attended);
@@ -256,7 +256,7 @@ fn without_hints_the_name_decides() {
 #[test]
 fn use_tool_runs_a_read_and_the_intent_list_holds_only_reads() {
     let _tools = install_test_listing("notion", &notion_listing());
-    let planning = gate(PermMode::Ask, true, true);
+    let planning = gate(PermMode::Auto, true, true);
     let args = json!({"name": "notion__notion-search", "arguments": {}}).to_string();
     assert_eq!(
         decide_with(

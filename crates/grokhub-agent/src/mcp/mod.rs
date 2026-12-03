@@ -1528,12 +1528,26 @@ enum Resolved {
     Missing(String),
 }
 
+#[cfg(test)]
 pub(crate) fn permission(
     gate: &Gate,
     name: &str,
     arguments: &str,
     latched_always: bool,
     policy: Option<&Policy>,
+) -> Option<Decision> {
+    permission_in(gate, name, arguments, latched_always, policy, false)
+}
+
+/// [`permission`]; `strict` runs a soft MCP step only on a latched Always
+/// ([`crate::gate::class_of`]).
+pub(crate) fn permission_in(
+    gate: &Gate,
+    name: &str,
+    arguments: &str,
+    latched_always: bool,
+    policy: Option<&Policy>,
+    strict: bool,
 ) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
@@ -1548,6 +1562,7 @@ pub(crate) fn permission(
             read_only,
             latched_always,
             policy,
+            strict,
         )),
     }
 }
@@ -1570,6 +1585,7 @@ fn decide_mcp(
     read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
+    strict: bool,
 ) -> Decision {
     // A read runs in every phase and mode, attended or not. Only the user's
     // own deny rule stops it.
@@ -1592,19 +1608,15 @@ fn decide_mcp(
     if destructive && !policy.is_some_and(|policy| rule(policy, name, Action::Allow)) {
         return Decision::Refuse(crate::harness::BACKUP_RAIL.into());
     }
-    // Always (the mode or the card's latch) skips the card. Attended Auto
-    // runs MCP tools with no card.
-    let always = gate.mode == PermMode::Always
-        || (gate.mode == PermMode::Auto && gate.attended)
-        || latched_always;
+    // A soft MCP step runs when someone is here, and under Always (the mode
+    // or a latched Always) with nobody here. Strict runs it only latched.
+    let always = latched_always || (!strict && (gate.mode == PermMode::Always || gate.attended));
     let away = || Decision::Refuse(gate::mcp_policy_deny(name));
     if let Some(policy) = policy {
         if rule(policy, name, Action::Ask) {
-            // Always Allow: an ask rule is not a hard class, so it runs.
+            // An ask rule is not a hard class: it runs when someone is here.
             return if gate.attended && always {
                 Decision::Run
-            } else if gate.attended {
-                Decision::Ask
             } else {
                 away()
             };
@@ -1616,9 +1628,6 @@ fn decide_mcp(
     }
     if always {
         return Decision::Run;
-    }
-    if gate.attended {
-        return Decision::Ask;
     }
     away()
 }
@@ -3046,7 +3055,7 @@ mod tests {
             ("MCPTool(box__*)", Action::Allow),
         ]);
         let decision = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "box__echo",
             "{}",
             false,
@@ -3057,7 +3066,7 @@ mod tests {
         assert!(matches!(decision, Decision::Refuse(ref msg) if msg.contains("deny rule on mcp")));
 
         let ask = policy(&[("MCPTool(box__echo)", Action::Ask)]);
-        // Always Allow runs past an ask rule (only hard classes stop it); Supervised asks.
+        // Always Allow and attended Auto run past an ask rule (only hard classes stop it).
         assert_eq!(
             decide_with(
                 &gate(PermMode::Always, false, true),
@@ -3072,7 +3081,7 @@ mod tests {
         );
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, true),
+                &gate(PermMode::Auto, false, true),
                 "box__echo",
                 "{}",
                 false,
@@ -3080,10 +3089,10 @@ mod tests {
                 ws,
                 Some(&ask)
             ),
-            Decision::Ask
+            Decision::Run
         );
         let away = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "box__echo",
             "{}",
             false,
@@ -3098,7 +3107,7 @@ mod tests {
         let allow = policy(&[("MCPTool(box__echo)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "box__echo",
                 "{}",
                 false,
@@ -3110,7 +3119,7 @@ mod tests {
         );
 
         let open = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "box__echo",
             "{}",
             false,
@@ -3118,9 +3127,9 @@ mod tests {
             ws,
             None,
         );
-        assert_eq!(open, Decision::Ask);
+        assert_eq!(open, Decision::Run);
         let unattended = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "box__echo",
             "{}",
             false,
@@ -3144,7 +3153,7 @@ mod tests {
             Decision::Run
         );
         let plan = decide_with(
-            &gate(PermMode::Ask, true, true),
+            &gate(PermMode::Auto, true, true),
             "box__echo",
             "{}",
             false,
@@ -3156,7 +3165,7 @@ mod tests {
 
         assert_eq!(
             decide(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "search_tool",
                 false,
                 None
@@ -3165,7 +3174,7 @@ mod tests {
         );
         let (dir, _guard) = temp_cfg("empty-use");
         let unknown = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "use_tool",
             "{}",
             false,
@@ -3217,7 +3226,7 @@ mod tests {
                 .into(),
         );
         assert_eq!(decide(PermMode::Always, true, false, None), refused);
-        assert_eq!(decide(PermMode::Ask, true, true, None), refused);
+        assert_eq!(decide(PermMode::Auto, true, true, None), refused);
         assert_eq!(decide(PermMode::Always, false, false, None), refused);
         let ask = policy(&[("MCPTool(box__rebuild)", Action::Ask)]);
         assert_eq!(decide(PermMode::Always, true, false, Some(&ask)), refused);
@@ -3230,7 +3239,7 @@ mod tests {
         // The user's own allow rule for the tool is the one rail that runs it.
         let allow = policy(&[("MCPTool(box__rebuild)", Action::Allow)]);
         assert_eq!(
-            decide(PermMode::Ask, false, false, Some(&allow)),
+            decide(PermMode::Auto, false, false, Some(&allow)),
             Decision::Run
         );
         // `use_tool` resolves to the same tool and the same refusal.
@@ -3511,7 +3520,7 @@ mod tests {
         let ws = Path::new(".");
         for readonly in [false, true] {
             let ran = decide_with(
-                &gate(PermMode::Ask, readonly, true),
+                &gate(PermMode::Auto, readonly, true),
                 "box__peek",
                 "{}",
                 false,
@@ -3524,7 +3533,7 @@ mod tests {
         let deny = policy(&[("MCPTool(box__peek)", Action::Deny)]);
         assert!(matches!(
             decide_with(
-                &gate(PermMode::Ask, true, true),
+                &gate(PermMode::Auto, true, true),
                 "box__peek",
                 "{}",
                 false,
@@ -3537,7 +3546,7 @@ mod tests {
         let allow = policy(&[("MCPTool(box__peek)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "box__peek",
                 "{}",
                 false,
@@ -3603,7 +3612,7 @@ mod tests {
         assert!(found.text.contains("box__t40"));
         let ws = Path::new(".");
         let missing = decide_with(
-            &gate(PermMode::Ask, false, true),
+            &gate(PermMode::Auto, false, true),
             "use_tool",
             r#"{"name":"box__missing"}"#,
             false,
@@ -3617,7 +3626,7 @@ mod tests {
         let allow = policy(&[("MCPTool(box__t0)", Action::Allow)]);
         assert_eq!(
             decide_with(
-                &gate(PermMode::Ask, false, false),
+                &gate(PermMode::Auto, false, false),
                 "use_tool",
                 r#"{"name":"box__t0","arguments":{"q":"1"}}"#,
                 false,
@@ -3635,7 +3644,7 @@ mod tests {
         .unwrap();
         assert_eq!(called.text, "test-call box__t0");
         let denied = decide_with(
-            &gate(PermMode::Ask, false, false),
+            &gate(PermMode::Auto, false, false),
             "use_tool",
             r#"{"name":"box__t40"}"#,
             false,
@@ -3733,7 +3742,7 @@ mod tests {
             client: &quiet,
             cancel: &cancel,
             halt: &halt,
-            gate: &gate(PermMode::Auto, false, true),
+            gate: &gate(PermMode::Auto, false, false),
             name: "box__echo",
             arguments: "{}",
             workspace: &ws,
@@ -3742,10 +3751,13 @@ mod tests {
             desk: None,
             history: &[],
             conversation_id: "s",
-            base: Decision::Ask,
+            base: Decision::Refuse(crate::gate::unattended_deny("box__echo")),
             timeout: std::time::Duration::from_secs(2),
         });
-        assert_eq!(kept.decision, Decision::Ask);
+        assert_eq!(
+            kept.decision,
+            Decision::Refuse(crate::gate::unattended_deny("box__echo"))
+        );
         assert_eq!(quiet.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // Attended Auto soft MCP tools already Run at the gate: no judge card.
@@ -3770,7 +3782,6 @@ mod tests {
             timeout: std::time::Duration::from_secs(2),
         });
         assert_eq!(attended.decision, Decision::Run);
-        assert!(attended.ask_reason.is_empty());
         assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let away_client = Scripted {

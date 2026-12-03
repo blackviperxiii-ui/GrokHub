@@ -525,8 +525,8 @@ fn arm_label(arm: ArmKind) -> &'static str {
 fn perm_mode(raw: &str) -> Result<PermMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "always" => Ok(PermMode::Always),
-        "ask" => Ok(PermMode::Ask),
-        "auto" => Ok(PermMode::Auto),
+        // Nothing asks any more: an older arm's "ask" runs as Auto.
+        "ask" | "auto" => Ok(PermMode::Auto),
         other => Err(format!("unknown perm mode: {other}")),
     }
 }

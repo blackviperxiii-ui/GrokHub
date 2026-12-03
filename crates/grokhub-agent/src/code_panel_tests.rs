@@ -663,7 +663,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
     .unwrap();
     bind_session("code-chat-ac7", &cfg, Some(&ws));
 
-    // Hard-class delete (`rm`) STILL asks even if base were Run.
+    // Hard-class delete (`rm`) is still refused even if base were Run.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -673,9 +673,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Ask
+        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
     );
-    // Hard-class ship (`git push`) STILL asks.
+    // Hard-class ship (`git push`) is still refused.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -685,9 +685,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Ask
+        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
     );
-    // Dangerous command (`chmod 777`) STILL asks under Allow always + both toggles on.
+    // Dangerous command (`chmod 777`) is still refused under Allow always + both toggles on.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -697,9 +697,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Ask
+        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
     );
-    // Dangerous subshell (`sh -c ...`) STILL asks under Allow always + both toggles on.
+    // Dangerous subshell (`sh -c ...`) is still refused under Allow always + both toggles on.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -709,7 +709,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Ask
+        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
     );
     // Non-hard, non-dangerous risky action (e.g. `npm install`) continues as Run under Allow always.
     assert_eq!(

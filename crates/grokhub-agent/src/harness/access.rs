@@ -10,9 +10,10 @@ pub enum AccessMode {
     /// Observe / read / search only. Computer (click/type/…) tools not registered.
     #[default]
     Readonly,
-    /// Computer + host tools available; HardClass and write/exec still park on a card.
+    /// Computer + host tools available. Soft steps follow the permission
+    /// mode; a hard class runs on its rail or is refused. Nothing parks.
     Supervised,
-    /// Auto within allowlist. HardClass + hard floor still pause/deny.
+    /// Auto within allowlist. A hard class and the hard floor still refuse.
     /// Requires an explicit "Grant full" — Always-approve does not imply Full.
     Full,
 }
