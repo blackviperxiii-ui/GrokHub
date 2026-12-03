@@ -181,7 +181,7 @@ export function Memory() {
   const [lineGlobal, setLineGlobal] = useState(false);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MemoryHit[] | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const [editId, setEditId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [find, setFind] = useState("");
@@ -191,6 +191,9 @@ export function Memory() {
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
   const [category, setCategory] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Bumped by Try again; the load effect runs once per value.
+  const [loadTry, setLoadTry] = useState(0);
+  const [filesFailed, setFilesFailed] = useState(false);
 
   function showFiles(next: MemoryFiles, keepDraft: boolean) {
     setMemFiles(next);
@@ -259,13 +262,21 @@ export function Memory() {
         );
       },
       (err) => {
-        if (live) fail(err);
+        if (!live) return;
+        setFilesFailed(true);
+        fail(err);
       },
     );
     return () => {
       live = false;
     };
-  }, [fail]);
+  }, [fail, loadTry]);
+
+  function retryLoad() {
+    clear();
+    setFilesFailed(false);
+    setLoadTry((n) => n + 1);
+  }
 
   async function saveTab() {
     if (!memFiles) return;
@@ -395,13 +406,18 @@ export function Memory() {
     }
   }
 
+  /** Runs one row or switch change. Row buttons stay off until it lands, so a
+   * second click can't send it twice. */
   async function apply(next: Promise<MemoryNotes>, done: string) {
+    setBusy(true);
     try {
       show(await next, []);
       setEditId(null);
       ok(done);
     } catch (err) {
       fail(err);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -461,7 +477,20 @@ export function Memory() {
   }
 
   if (!notes) {
-    return <PageShell className="memory">{note?.text ?? "Loading…"}</PageShell>;
+    return (
+      <PageShell className="memory" aria-label="Personal">
+        {note?.error ? (
+          <>
+            <StatusLine note={note} className="note" />
+            <button type="button" onClick={retryLoad}>
+              Try again
+            </button>
+          </>
+        ) : (
+          "Loading…"
+        )}
+      </PageShell>
+    );
   }
 
   const editor = (scope: Scope, title: string, path: string) => (
@@ -505,7 +534,11 @@ export function Memory() {
     const learned = line.learned?.trim() ?? "";
     const continueLearning = line.continueLearning?.trim() ?? "";
     const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
-    const stateLabel = line.paused ? "Paused" : line.proposed ? "Needs approval" : "In use";
+    const stateLabel = line.paused ? "Paused" : line.proposed ? "Guess" : "In use";
+    const editable = notes.writesOn && !busy && Boolean(draft.trim()) && draft.trim() !== line.text;
+    const saveEdit = () => {
+      if (editable) void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.");
+    };
     const stateClass = line.paused
       ? "memory-badge"
       : line.proposed
@@ -528,8 +561,18 @@ export function Memory() {
           <input
             className="memory-card-edit"
             aria-label={`Edit text for ${line.text}`}
+            autoFocus
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                saveEdit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setEditId(null);
+              }
+            }}
           />
         ) : (
           <p className="memory-card-context">{line.text}</p>
@@ -570,7 +613,7 @@ export function Memory() {
                 <button
                   type="button"
                   aria-label={`Use it ${line.text}`}
-                  disabled={!notes.writesOn}
+                  disabled={busy || !notes.writesOn}
                   onClick={() => void apply(approveMemoryRow(line.id), "In use.")}
                 >
                   Use it
@@ -579,6 +622,7 @@ export function Memory() {
                   type="button"
                   className="quiet danger"
                   aria-label={`Forget ${line.text}`}
+                  disabled={busy}
                   onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
                 >
                   Forget
@@ -586,11 +630,7 @@ export function Memory() {
               </>
             ) : editId === line.id ? (
               <>
-                <button
-                  type="button"
-                  disabled={!notes.writesOn || !draft.trim()}
-                  onClick={() => void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.")}
-                >
+                <button type="button" disabled={!editable} onClick={saveEdit}>
                   Save
                 </button>
                 <button type="button" className="quiet" onClick={() => setEditId(null)}>
@@ -604,7 +644,7 @@ export function Memory() {
                     type="button"
                     className="quiet"
                     aria-label={`Edit ${line.text}`}
-                    disabled={!notes.writesOn}
+                    disabled={busy || !notes.writesOn}
                     onClick={() => {
                       setEditId(line.id);
                       setDraft(line.text);
@@ -617,6 +657,7 @@ export function Memory() {
                   type="button"
                   className="quiet"
                   aria-label={`${line.paused ? "Use again" : "Don't use"} ${line.text}`}
+                  disabled={busy}
                   onClick={() =>
                     void apply(
                       pauseMemoryRow(line.id, !line.paused),
@@ -630,6 +671,7 @@ export function Memory() {
                   type="button"
                   className="quiet danger"
                   aria-label={`Forget ${line.text}`}
+                  disabled={busy}
                   onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
                 >
                   Forget
@@ -691,6 +733,7 @@ export function Memory() {
       </section>
       <Toggle
         checked={notes.writesOn}
+        disabled={busy}
         onChange={(on) =>
           void apply(
             setMemoryWrites(on),
@@ -993,6 +1036,13 @@ export function Memory() {
                 </button>
               )}
             </div>
+          </div>
+        ) : filesFailed ? (
+          <div className="memory-keep">
+            <p className="note">The memory files couldn't load.</p>
+            <button type="button" className="quiet" onClick={retryLoad}>
+              Try again
+            </button>
           </div>
         ) : (
           <p className="note">Loading memory files…</p>
