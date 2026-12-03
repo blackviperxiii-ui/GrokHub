@@ -188,10 +188,6 @@ pub enum UiEvent {
         title: String,
         action: String,
         reason: String,
-        /// It asks on every such step whatever the approvals setting says (a
-        /// chat on the Claude plan), so the card offers no "Stop asking me".
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        asks_every_time: bool,
         /// A hard stop: only a person at this computer may allow it, so the
         /// decision inbox never lets a paired chat say yes.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -524,20 +520,6 @@ pub fn suggestions_for(ups: &crate::chips::FollowUps) -> Option<UiEvent> {
     (!items.is_empty()).then_some(UiEvent::Suggestions { items })
 }
 
-/// A turn's engine event for the page. On the Claude plan, Claude Code asks
-/// on every step that isn't allowed yet (the approvals setting doesn't reach
-/// it), so its cards say they ask every time.
-fn turn_event(event: AcpEvent, on_plan: bool) -> Option<UiEvent> {
-    let mut ui = ui_event(event)?;
-    if let UiEvent::Permission {
-        asks_every_time, ..
-    } = &mut ui
-    {
-        *asks_every_time = on_plan;
-    }
-    Some(ui)
-}
-
 /// Whether a permission ask is a hard stop. The app's own agent marks its
 /// asks exactly. A helper agent's ask doesn't say, so its action line is read
 /// as a command: a delete or force push there is hard too.
@@ -597,7 +579,6 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             title: ask.title,
             action: ask.action,
             reason: ask.reason,
-            asks_every_time: false,
         },
         AcpEvent::Err(message) => UiEvent::Error {
             message: grokhub_agent::credit_guard::sanitize_chat_error(&message),
@@ -1675,7 +1656,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             0
         };
         let ran = engine.prompt(&message.text, message.image.as_deref(), &mut |event| {
-            let Some(mut ui) = turn_event(event, on_plan) else {
+            let Some(mut ui) = ui_event(event) else {
                 return;
             };
             if let UiEvent::Elicit { options, chips, .. } = &mut ui {
@@ -3055,7 +3036,6 @@ mod tests {
             title: "write".into(),
             action: "note.txt".into(),
             reason: String::new(),
-            asks_every_time: false,
             hard: false,
         })
         .expect("json");
@@ -3063,7 +3043,7 @@ mod tests {
             json,
             serde_json::json!({"kind": "permission", "id": "c", "title": "write", "action": "note.txt", "reason": ""})
         );
-        // A Claude plan turn's card says so; the page then hides "Stop asking me".
+        // A Claude plan turn's card is the same card as any other.
         let ask = || {
             AcpEvent::Permission(grokhub_core::wire::PermissionAsk {
                 rpc_id: serde_json::json!(7),
@@ -3076,18 +3056,16 @@ mod tests {
                 hard: false,
             })
         };
-        let card = |asks_every_time| UiEvent::Permission {
+        let card = UiEvent::Permission {
             id: "c".into(),
             title: "Bash".into(),
             action: "touch a.txt".into(),
             reason: String::new(),
-            asks_every_time,
             hard: false,
         };
-        assert_eq!(turn_event(ask(), true), Some(card(true)));
-        assert_eq!(turn_event(ask(), false), Some(card(false)));
+        assert_eq!(ui_event(ask()), Some(card));
         assert_eq!(
-            turn_event(AcpEvent::Text("hi".into()), true),
+            ui_event(AcpEvent::Text("hi".into())),
             Some(UiEvent::Text { text: "hi".into() })
         );
         let plan_ask = serde_json::to_value(UiEvent::Permission {
@@ -3095,13 +3073,12 @@ mod tests {
             title: "Bash".into(),
             action: "touch a.txt".into(),
             reason: String::new(),
-            asks_every_time: true,
             hard: false,
         })
         .expect("json");
         assert_eq!(
             plan_ask,
-            serde_json::json!({"kind": "permission", "id": "c", "title": "Bash", "action": "touch a.txt", "reason": "", "asksEveryTime": true})
+            serde_json::json!({"kind": "permission", "id": "c", "title": "Bash", "action": "touch a.txt", "reason": ""})
         );
         assert_eq!(
             ui_event(AcpEvent::Plan("1. Read".into())),
