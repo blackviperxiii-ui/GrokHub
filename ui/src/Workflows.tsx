@@ -20,8 +20,7 @@ import "./Workboard.css";
 export const WORKFLOWS_NOTE =
   "Workflows put checked steps on a Workboard card: a step is done only when its check passes. Build your own, edit a copy of a built-in one, or share one as a file.";
 export const WORKFLOW_EDITOR_NOTE =
-  `Saved as workflows/<id>.toml in ${PRODUCT_NAME}'s settings folder. Write {name} for a value you fill in when the workflow goes on a card. A command that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and a risky one asks you every run.`;
-export const IMPORT_YES = "I read every command this workflow runs and want to import it.";
+  `Saved as workflows/<id>.toml in ${PRODUCT_NAME}'s settings folder. Write {name} for a value you fill in when the workflow goes on a card. A command that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and a risky one runs on its rail or is refused.`;
 
 const SOURCE_LABEL: Record<WorkflowLibraryRow["source"], string> = {
   shipped: "Built in",
@@ -276,7 +275,6 @@ function Editor(props: {
 function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, name: string) => void }) {
   const [text, setText] = useState("");
   const [preview, setPreview] = useState<WorkflowImportPreview | null>(null);
-  const [yes, setYes] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // The file is checked as soon as it is pasted or opened, so its commands show without a button.
@@ -298,17 +296,16 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
   async function bring() {
     if (!preview) return;
     try {
-      const page = await importWorkflow(text, yes);
+      const page = await importWorkflow(text);
       props.onImported(page, preview.template.name);
       setText("");
       setPreview(null);
-      setYes(false);
     } catch (err) {
       setError(String(err));
     }
   }
 
-  const needsYes = (preview?.commands.length ?? 0) > 0;
+  const runsCommands = (preview?.commands.length ?? 0) > 0;
   return (
     <section className="card workflow-import" aria-label="Import a workflow">
       <div className="card-title">Import a workflow</div>
@@ -322,7 +319,6 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
         onChange={(e) => {
           setText(e.target.value);
           setPreview(null);
-          setYes(false);
           setError(null);
         }}
       />
@@ -336,7 +332,6 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
           void file.text().then((t) => {
             setText(t);
             setPreview(null);
-            setYes(false);
             setError(null);
           });
         }}
@@ -346,26 +341,20 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
           <p className="card-detail-line">
             {preview.template.name}: {preview.template.summary} ({preview.template.step.length} steps)
           </p>
-          {needsYes ? (
+          {runsCommands ? (
             <ul className="rows" aria-label="Commands it runs">
               {preview.commands.map((c, i) => (
                 <li key={i}>
                   <strong>{c.step}</strong>: <code>{c.run}</code>
-                  {c.risky && " (risky: asks you every run)"}
+                  {c.risky && " (risky: runs on its rail)"}
                 </li>
               ))}
             </ul>
           ) : (
             <p className="note">It runs no commands.</p>
           )}
-          {needsYes && (
-            <label className="check">
-              <input type="checkbox" checked={yes} onChange={(e) => setYes(e.target.checked)} />
-              {IMPORT_YES}
-            </label>
-          )}
           <div className="card-buttons">
-            <button type="button" className="wb-primary-btn" disabled={props.busy || (needsYes && !yes)} onClick={() => void bring()}>
+            <button type="button" className="wb-primary-btn" disabled={props.busy} onClick={() => void bring()}>
               Import
             </button>
           </div>

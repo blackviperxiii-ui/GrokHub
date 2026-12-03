@@ -4272,8 +4272,8 @@ export function previewWorkflowImport(text: string): Promise<WorkflowImportPrevi
   return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
 }
 
-export function importWorkflow(text: string, approved: boolean): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_import", { text, approved });
+export function importWorkflow(text: string): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text });
 }
 
 /** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */

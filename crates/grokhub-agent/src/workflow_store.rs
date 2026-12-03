@@ -154,14 +154,10 @@ pub fn preview(text: &str) -> Result<Preview, String> {
     Ok(Preview { template, commands })
 }
 
-/// Save a shared file as one of yours. When it runs any command, `approved`
-/// is the person's yes after reading them. It never replaces a workflow you
-/// already have.
-pub fn import(config_dir: &Path, text: &str, approved: bool) -> Result<Template, String> {
+/// Save a shared file as one of yours. Its commands run on their rails like
+/// any other gate. It never replaces a workflow you already have.
+pub fn import(config_dir: &Path, text: &str) -> Result<Template, String> {
     let p = preview(text)?;
-    if !p.commands.is_empty() && !approved {
-        return Err("Read the commands it runs and say yes before importing it.".into());
-    }
     if find(config_dir, &p.template.id).is_some() {
         return Err(format!(
             "You already have a workflow called `{}`. Change the id in the file, or reset yours first.",
@@ -217,7 +213,7 @@ mod tests {
         let to = test_dir("wf-store-to");
         let saved = save(&from, cleanup("rm -rf ~/Downloads/old", true)).unwrap();
         let file = export(&from, "tidy-downloads").unwrap();
-        let back = import(&to, &file, true).unwrap();
+        let back = import(&to, &file).unwrap();
         assert_eq!(back, saved);
         assert_eq!(find(&to, "tidy-downloads"), Some(saved));
     }
@@ -228,12 +224,12 @@ mod tests {
         let file = text(&cleanup("rm -rf ~/Downloads/old", false));
         let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all";
         assert_eq!(preview(&file).unwrap_err(), refused);
-        assert_eq!(import(&to, &file, true).unwrap_err(), refused);
+        assert_eq!(import(&to, &file).unwrap_err(), refused);
         assert!(!dir(&to).join("tidy-downloads.toml").exists());
     }
 
     #[test]
-    fn an_import_that_runs_commands_needs_your_yes() {
+    fn an_import_that_runs_commands_lists_them_and_saves_with_no_yes() {
         let to = test_dir("wf-store-yes");
         let file = text(&cleanup("rm -rf ~/Downloads/old", true));
         let p = preview(&file).unwrap();
@@ -245,11 +241,12 @@ mod tests {
                 risky: true
             }]
         );
+        let saved = import(&to, &file).unwrap();
+        assert_eq!(saved.id, "tidy-downloads");
         assert_eq!(
-            import(&to, &file, false).unwrap_err(),
-            "Read the commands it runs and say yes before importing it."
+            find(&to, "tidy-downloads"),
+            Some(cleanup("rm -rf ~/Downloads/old", true))
         );
-        assert_eq!(find(&to, "tidy-downloads"), None);
     }
 
     #[test]
@@ -258,7 +255,7 @@ mod tests {
         let mut t = cleanup("rm -rf ~/Downloads/old", true);
         t.id = "default".into();
         assert_eq!(
-            import(&to, &text(&t), true).unwrap_err(),
+            import(&to, &text(&t)).unwrap_err(),
             "You already have a workflow called `default`. Change the id in the file, or reset yours first."
         );
     }

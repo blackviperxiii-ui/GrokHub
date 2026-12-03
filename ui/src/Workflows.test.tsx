@@ -10,12 +10,12 @@ const api = vi.hoisted(() => ({
   resetWorkflow: vi.fn<(id: string) => Promise<WorkflowLibrary>>(),
   exportWorkflow: vi.fn<(id: string) => Promise<string>>(),
   previewWorkflowImport: vi.fn<(text: string) => Promise<WorkflowImportPreview>>(),
-  importWorkflow: vi.fn<(text: string, approved: boolean) => Promise<WorkflowLibrary>>(),
+  importWorkflow: vi.fn<(text: string) => Promise<WorkflowLibrary>>(),
 }));
 
 vi.mock("./api", () => api);
 
-import { IMPORT_YES, Workflows, WORKFLOWS_NOTE } from "./Workflows";
+import { Workflows, WORKFLOWS_NOTE } from "./Workflows";
 
 const APP_UPDATE: WorkflowDef = {
   id: "app-update",
@@ -123,7 +123,7 @@ describe("Workflows", () => {
     ).toBeVisible();
   });
 
-  it("imports a shared file only after you read its commands and say yes", async () => {
+  it("imports a shared file with one press, listing its commands and no yes box", async () => {
     const text = 'id = "app-update-2"\n';
     api.previewWorkflowImport.mockResolvedValue({
       template: { ...APP_UPDATE, id: "app-update-2", name: "App update 2" },
@@ -141,14 +141,14 @@ describe("Workflows", () => {
     const commands = within(await box.findByRole("list", { name: "Commands it runs" }));
     expect(api.previewWorkflowImport).toHaveBeenCalledWith(text);
     expect(commands.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "Update: {update} (risky: asks you every run)",
+      "Update: {update} (risky: runs on its rail)",
       "Launch check: {launch}",
     ]);
+    expect(box.queryByRole("checkbox")).toBeNull();
     const bring = box.getByRole("button", { name: "Import" });
-    expect(bring).toBeDisabled();
-    await userEvent.click(box.getByLabelText(IMPORT_YES));
+    expect(bring).toBeEnabled();
     await userEvent.click(bring);
-    expect(api.importWorkflow).toHaveBeenCalledWith(text, true);
+    expect(api.importWorkflow).toHaveBeenCalledWith(text);
     expect(await screen.findByRole("status")).toHaveTextContent("Imported workflow App update 2.");
   });
 });
