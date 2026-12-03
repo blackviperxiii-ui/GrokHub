@@ -200,29 +200,45 @@ class CardsSyncTest(unittest.TestCase):
         )
         self.assertFalse(any("/dispatches" in url or "jules" in url for _, url, _ in rec.calls))
 
-    def ready_card(self, card_id, name, assigned):
+    def ready_card(self, card_id, name, assigned, project="Nyx Agent"):
+        props = {
+            "Name": {"type": "title", "title": [{"plain_text": name}]},
+            "Assigned": {"type": "select", "select": {"name": assigned}},
+            "Status": {"type": "select", "select": {"name": cards_sync.STATUS_READY}},
+        }
+        if project is not None:
+            props["Project"] = {"type": "select", "select": {"name": project}}
         return {
             "id": card_id,
             "url": f"https://www.notion.so/{card_id}",
-            "properties": {
-                "Name": {"type": "title", "title": [{"plain_text": name}]},
-                "Assigned": {"type": "select", "select": {"name": assigned}},
-                "Status": {"type": "select", "select": {"name": cards_sync.STATUS_READY}},
-            },
+            "properties": props,
         }
+
+    def test_status_constants_match_notion_board_options(self):
+        self.assertEqual(cards_sync.STATUS_READY, "Ready")
+        self.assertEqual(cards_sync.STATUS_DOING, "Working on it now")
+        self.assertEqual(cards_sync.STATUS_DONE, "Done")
 
     def test_sync_creates_issues_only_for_antigravity_cards_and_leaves_status_ready(self):
         c_claude = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        c_other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        c_legacy = "cccccccccccccccccccccccccccccccc"
         c_ag = CARD
         replies = {
             ("POST", f"{cards_sync.NOTION}/data_sources/ds1/query"): {
                 "results": [
                     self.ready_card(c_claude, "Claude task", "Claude"),
-                    self.ready_card(c_ag, "Antigravity task", "Antigravity"),
+                    self.ready_card(c_other, "Other project task", "Antigravity", project="Other"),
+                    self.ready_card(c_ag, "Antigravity task", "Antigravity", project="Nyx Agent"),
+                    self.ready_card(c_legacy, "Legacy project task", "Antigravity", project="Loadout"),
                 ]
             },
             ("GET", f"{cards_sync.NOTION}/blocks/{c_ag}/children"): {
                 "results": [{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "Details"}]}}],
+                "has_more": False,
+            },
+            ("GET", f"{cards_sync.NOTION}/blocks/{c_legacy}/children"): {
+                "results": [],
                 "has_more": False,
             },
             ("POST", ISSUES): {
@@ -234,13 +250,39 @@ class CardsSyncTest(unittest.TestCase):
         rec = self.run_with(replies, cards_sync.sync)
         query_calls = [body for m, u, body in rec.calls if m == "POST" and u.endswith("/data_sources/ds1/query")]
         self.assertEqual(len(query_calls), 1)
-        self.assertIn({"property": "Assigned", "select": {"equals": "Antigravity"}}, query_calls[0]["filter"]["and"])
-        self.assertEqual([(m, u) for m, u, _ in rec.writes()], [("POST", ISSUES)])
+        filt = query_calls[0]["filter"]["and"]
+        self.assertIn({"property": "Status", "select": {"equals": "Ready"}}, filt)
+        self.assertIn({"property": "Assigned", "select": {"equals": "Antigravity"}}, filt)
+        self.assertFalse(any(f.get("property") == "Project" for f in filt))
+        self.assertEqual([(m, u) for m, u, _ in rec.writes()], [("POST", ISSUES), ("POST", ISSUES)])
+        created_titles = [body["title"] for _, _, body in rec.writes()]
+        self.assertEqual(created_titles, ["Antigravity task", "Legacy project task"])
         created = rec.writes()[0][2]
-        self.assertEqual(created["title"], "Antigravity task")
         self.assertEqual(created["labels"], ["antigravity"])
         self.assertIn(f"<!-- notion-card: {c_ag} -->", created["body"])
         self.assertFalse(any("/dispatches" in url or "jules" in url for _, url, _ in rec.calls))
+
+    def test_cards_project_env_overrides_default_projects(self):
+        c_default = "dddddddddddddddddddddddddddddddd"
+        c_custom = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        replies = {
+            ("POST", f"{cards_sync.NOTION}/data_sources/ds1/query"): {
+                "results": [
+                    self.ready_card(c_default, "Default project", "Antigravity", project="Nyx Agent"),
+                    self.ready_card(c_custom, "Custom project", "Antigravity", project="Custom"),
+                ]
+            },
+            ("GET", f"{cards_sync.NOTION}/blocks/{c_custom}/children"): {"results": [], "has_more": False},
+            ("POST", ISSUES): {
+                "number": 503,
+                "html_url": f"https://github.com/{REPO}/issues/503",
+                "labels": [{"name": "antigravity"}],
+            },
+        }
+        with mock.patch.dict(os.environ, {"CARDS_PROJECT": "Custom"}):
+            rec = self.run_with(replies, cards_sync.sync)
+        self.assertEqual([(m, u) for m, u, _ in rec.writes()], [("POST", ISSUES)])
+        self.assertEqual(rec.writes()[0][2]["title"], "Custom project")
 
     def test_sync_respects_cap_and_allows_requeued_not_planned_card(self):
         c_open = "11111111111111111111111111111111"

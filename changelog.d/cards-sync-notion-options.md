@@ -1,0 +1,1 @@
+- CI: update `cards-sync` Notion status options (`Ready`/`Done`) and filter `Project` client-side so both `Nyx Agent` and `Loadout` cards sync without Notion validation errors.
