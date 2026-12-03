@@ -890,7 +890,7 @@ pub fn view(config_dir: &Path) -> LocalAiView {
     let bench = BenchCache::load(config_dir);
     let picker = picker(&p, &bench, &found_models(config_dir), &config);
     let set_up = local_sidecar::resolve_paths(config_dir).is_some();
-    let status = status(
+    let mut status = status(
         &p,
         &picker,
         &bench,
@@ -899,6 +899,9 @@ pub fn view(config_dir: &Path) -> LocalAiView {
         local_gov::level(),
         local_gov::reason(),
     );
+    if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
+        status.reason = format!("{}. {notice}", status.reason);
+    }
     let selected = picker.selected.as_str();
     let env = |k: &str| std::env::var(k).ok();
     LocalAiView {

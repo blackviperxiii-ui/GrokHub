@@ -101,6 +101,30 @@ pub fn apply(level: Level, reason: &'static str) {
     changed().notify_all();
 }
 
+/// A notice stays on the Local AI status this long.
+pub const NOTICE_MS: u64 = 300_000;
+
+fn notice_slot() -> &'static Mutex<Option<(String, u64)>> {
+    static N: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
+    N.get_or_init(|| Mutex::new(None))
+}
+
+/// A short, non-blocking line about what the governor just did for a game
+/// (the model unloaded, or a light one loaded beside it). It replaces the
+/// last one and shows on the Local AI status for [`NOTICE_MS`].
+pub fn post_notice(text: &str) {
+    if let Ok(mut n) = notice_slot().lock() {
+        *n = Some((text.to_string(), now_ms()));
+    }
+}
+
+/// The latest notice, while it is fresh.
+pub fn notice() -> Option<String> {
+    let n = notice_slot().lock().ok()?;
+    let (text, at) = n.as_ref()?;
+    (now_ms().saturating_sub(*at) < NOTICE_MS).then(|| text.clone())
+}
+
 /// Where [`apply`] logs level changes (`{config}/local`).
 pub fn set_log_dir(dir: PathBuf) {
     if let Ok(mut g) = gov().lock() {
@@ -263,6 +287,9 @@ pub(crate) fn reset_for_test() {
         g.restart_due = false;
         g.breaker = CrashBreaker::default();
         g.log_dir = None;
+    }
+    if let Ok(mut n) = notice_slot().lock() {
+        *n = None;
     }
     autoconfig::set_state(GovState::Normal);
 }

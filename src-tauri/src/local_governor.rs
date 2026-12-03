@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 /// Start the sampler once (desktop builds).
 pub fn start(config_dir: PathBuf) {
+    #[cfg(any(target_os = "linux", windows))]
+    grokhub_agent::route::local_sampler::set_gpu_probe(std::sync::Arc::new(|| {
+        grokhub_desktop::signals::external_gpu_pct(Some(std::process::id()))
+    }));
     grokhub_agent::route::local_sampler::start(config_dir, game);
 }
 

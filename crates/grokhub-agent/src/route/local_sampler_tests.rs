@@ -79,3 +79,155 @@ fn sampler_applies_same_level_reason_change_between_battery_and_game() {
     assert!(local_gov::restart_due());
     local_gov::reset_for_test();
 }
+
+mod game_reload {
+    use super::*;
+    use crate::route::local_sidecar::{note_local_use, SidecarHolder};
+    use grokhub_core::local_setup;
+
+    const GRANITE: &str = "ibm-granite4.2-3b-heretic-q4_k_m";
+
+    fn dir_with_light_model(name: &str) -> PathBuf {
+        let dir = crate::harness::test_dir(name);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let m = local_setup::model_by_id(GRANITE).unwrap();
+        std::fs::write(grokhub_core::model_download::final_path(&models, m), b"x").unwrap();
+        dir
+    }
+
+    fn room(free_ram_mb: u64) -> local_scale::Room {
+        local_scale::Room {
+            free_vram_mb: Some(6_000),
+            free_ram_mb,
+            ..local_scale::Room::default()
+        }
+    }
+
+    fn game_signals() -> Signals {
+        Signals {
+            game: Some(true),
+            ..Signals::default()
+        }
+    }
+
+    fn start_game(sampler: &mut Sampler, dir: &Path, base: u64) {
+        sampler.step(dir, &game_signals(), Some(room(20_000)));
+        sampler.observe(&game_signals(), base);
+        assert_eq!(local_gov::level(), Level::Unload);
+    }
+
+    #[test]
+    fn a_settled_game_with_room_and_recent_use_starts_a_light_model_beside_it() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-on");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+        for i in 0..3u64 {
+            sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+            assert!(!sampler.game.co_run, "still loading at {}s", i * 10);
+        }
+        sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + 30_000);
+        assert!(sampler.game.co_run);
+        assert_eq!(local_gov::level(), Level::Throttle);
+        assert_eq!(local_gov::reason(), "a game is running");
+        // The sampler's own next game sample keeps it at Throttle.
+        sampler.observe(&s, base + 32_000);
+        assert_eq!(local_gov::level(), Level::Throttle);
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn nothing_starts_while_free_memory_is_still_moving() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-loading");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+        for (i, free) in [30_000u64, 26_000, 22_000, 18_000, 14_000, 10_000]
+            .into_iter()
+            .enumerate()
+        {
+            sampler.tick_game_reload(&dir, &s, Some(room(free)), true, base + i as u64 * 10_000);
+        }
+        assert!(!sampler.game.co_run);
+        assert!(!sampler.game.attempted);
+        assert_eq!(local_gov::level(), Level::Unload);
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn nothing_starts_when_the_last_local_use_was_over_an_hour_ago() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-stale");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 3_600_001);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+        for i in 0..6u64 {
+            sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+        }
+        assert!(!sampler.game.co_run);
+        assert_eq!(sampler.game.last_hold, Some(Hold::NoRecentUse));
+        assert_eq!(local_gov::level(), Level::Unload);
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn nothing_starts_when_the_games_setting_is_off() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-off");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        for rules in [
+            Rules {
+                pause_for_games: false,
+                ..Rules::default()
+            },
+            Rules {
+                unload_for_games: false,
+                ..Rules::default()
+            },
+        ] {
+            let mut sampler = Sampler::new();
+            sampler.rules = rules;
+            let s = game_signals();
+            for i in 0..6u64 {
+                sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+            }
+            assert!(!sampler.game.co_run);
+            assert_eq!(sampler.game.last_hold, Some(Hold::Off));
+        }
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn the_game_ending_clears_the_hold_at_throttle() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-end");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+        for i in 0..4u64 {
+            sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+        }
+        assert!(sampler.game.co_run);
+        sampler.tick_game_reload(&dir, &Signals::default(), None, false, base + 40_000);
+        assert!(!sampler.game.co_run);
+        assert!(!sampler.game.attempted);
+        local_gov::reset_for_test();
+    }
+}
