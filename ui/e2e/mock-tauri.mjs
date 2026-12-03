@@ -1059,7 +1059,12 @@ export function initScript(theme = "ops-dark") {
         case "code_session_left":
           return null;
         case "code_diff":
-          return { path: "", hunks: [], binary: false };
+        case "code_range_diff":
+          return { path: "", text: "", cut: false };
+        case "code_range_changes":
+          return { files: [], more: false, base: null };
+        case "code_turn_mark":
+          return null;
         case "get_code_ship":
         case "save_code_ship":
           return fix.codeShip;
