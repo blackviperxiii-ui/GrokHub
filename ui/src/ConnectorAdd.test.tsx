@@ -158,4 +158,20 @@ describe("ConnectorAdd", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Imported one, two");
     expect(box).toHaveValue("");
   });
+
+  it("dismisses the tool picker first and then closes the dialog on Escape", async () => {
+    const onClose = vi.fn();
+    api.connectorCatalog.mockResolvedValue({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });
+    render(<ConnectorAdd onChanged={() => {}} onClose={onClose} />);
+    const brave = await screen.findByRole("listitem", { name: "Brave Search" });
+    await userEvent.click(within(brave).getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("dialog", { name: "Pick tools for Brave Search" })).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Pick tools for Brave Search" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
