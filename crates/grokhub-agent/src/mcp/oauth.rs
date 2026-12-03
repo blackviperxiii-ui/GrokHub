@@ -922,7 +922,7 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(line, "Signed in to linear");
-        assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         assert!(!line.contains("at-1") && !line.contains("rt-1"));
         let sealed =
             std::fs::read_to_string(dir.join("connection-tokens").join("linear.signin.sealed"))
@@ -946,7 +946,7 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(line, "Signed in to linear");
         assert!(
-            crate::harness::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "a finished user sign-in posts no approval"
         );
         let signin = load("linear").expect("sealed");
@@ -972,7 +972,7 @@ pub(super) mod tests {
         .unwrap_err();
         assert_eq!(err, "linear sign-in failed: invalid_grant");
         assert!(load("linear").is_none());
-        assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         let err = sign_in(
             "linear",
             &server.url(),
@@ -982,7 +982,7 @@ pub(super) mod tests {
         .unwrap_err();
         assert_eq!(err, "linear sign-in timed out");
         assert!(load("linear").is_none());
-        assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1002,7 +1002,7 @@ pub(super) mod tests {
         signin.expires_at = Some(grokhub_core::now_ms());
         save("linear", &signin).unwrap();
         assert_eq!(refresh_now("linear", &server.url()).as_deref(), Ok("at-2"));
-        assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         assert_eq!(load("linear").unwrap().access_token, "at-2");
         let sealed =
             std::fs::read_to_string(dir.join("connection-tokens").join("linear.signin.sealed"))

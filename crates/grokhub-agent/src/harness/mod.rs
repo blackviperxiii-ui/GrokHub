@@ -1,8 +1,8 @@
 //! Spike-0 agentic harness kernel.
 //!
 //! D1: a stricter layer in front of every tool call; it never loosens the
-//! permission pill. It adds a hard floor deny, a hard-class park (even under
-//! Always), and the desktop switch as Access.
+//! permission pill. It adds a hard floor deny, a hard class that runs only
+//! on its grant (even under Always), and the desktop switch as Access.
 //! D2: Readonly / Supervised is the Settings switch "Let Grok control the
 //! desktop"; Full is one inline Work-tree card. No new chrome.
 //! D3: Windows runs the same gate on the shipped `grokhub-desktop` tools.
@@ -42,8 +42,8 @@
 //! never retried. Typing into a credential field is hard class credentials.
 //!
 //! Spike-2b: a click is classified by the control it lands on (`hard.rs`
-//! `click_target_class`): a Send, Pay, Delete or Reset button parks before
-//! the click runs, on every path, and spans keep only the matched rule.
+//! `click_target_class`): a Send, Pay, Delete or Reset button needs its grant
+//! before the click runs, on every path, and spans keep only the matched rule.
 //!
 //! Spike-3a (AMR M4): `trail` turns one turn's spans into one AMR `trail`
 //! node at turn end, from already-redacted span fields only; `span_search`
@@ -71,7 +71,6 @@ mod git_words;
 mod hard;
 mod ladder;
 mod mindcheck;
-mod park;
 pub mod post_turn;
 mod proactive;
 pub mod provenance;
@@ -184,10 +183,6 @@ pub use mindcheck::{
     Candidate, Clock, MindCheck, MindEvent, MindRoute, MindSignal, Prior, SystemClock,
     MIND_APPROVE_STEP, MIND_ASK_AT, MIND_ASK_FIRST_MS, MIND_DENY, MIND_DISMISS_STEP,
     SKILL_CHANGE_KEY,
-};
-pub use park::{
-    answer_park, clear_park, park_dir, pending_parks, post_park, take_answer, wait_park,
-    ParkRequest,
 };
 pub use proactive::{
     answer_span, ledger_target, note_proactive, proactive_key, proactive_mind, proactive_span,

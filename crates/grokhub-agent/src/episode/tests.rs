@@ -13,9 +13,7 @@ use crate::client::{
     ResponsesRequest, StreamEvent, TurnOutput, Usage,
 };
 use crate::gate::{ClosedPermits, Gate, PermMode};
-use crate::harness::{
-    done_without_criteria, read_spans, ParkRequest, DONE_WITHOUT_CRITERIA, VERIFY_TOOL,
-};
+use crate::harness::{done_without_criteria, read_spans, DONE_WITHOUT_CRITERIA, VERIFY_TOOL};
 use crate::run::{HaltCheck, SteerQueue};
 use crate::tools::{DesktopOps, ToolOutput};
 use crate::CancelToken;
@@ -395,34 +393,38 @@ impl HaltCheck for Halt {
 /// A card an older build parked for this chat's Delete, and its answer.
 const OLD_CARD: &str = "epk-ep-old-8";
 
+/// Where an older build kept its cards.
+fn park_dir(dir: &std::path::Path) -> PathBuf {
+    dir.join("harness").join("park")
+}
+
 /// An older build's card for a Delete click on disk, answered: the kernel
 /// reads no card, so it runs nothing and takes nothing.
 fn old_card(dir: &std::path::Path, approve: bool) {
-    crate::harness::post_park(
-        dir,
-        &ParkRequest {
-            id: OLD_CARD.into(),
-            path: "E".into(),
-            tool: "click".into(),
-            action: "click Delete in Mail".into(),
-            class: "delete".into(),
-            ts_ms: T0,
-        },
+    let park = park_dir(dir);
+    std::fs::create_dir_all(&park).unwrap();
+    std::fs::write(
+        park.join(format!("{OLD_CARD}.json")),
+        r#"{"id":"epk-ep-old-8","path":"E","tool":"click","action":"click Delete in Mail","class":"delete","ts_ms":1800000000000}"#,
     )
     .unwrap();
-    crate::harness::answer_park(dir, OLD_CARD, approve).unwrap();
+    let word = if approve { "approve" } else { "deny" };
+    std::fs::write(park.join(format!("{OLD_CARD}.answer")), word).unwrap();
 }
 
 /// The old card's answer is still on disk: nothing took it.
 fn old_card_left(dir: &std::path::Path) -> bool {
-    crate::harness::park_dir(dir)
-        .join(format!("{OLD_CARD}.answer"))
-        .exists()
+    park_dir(dir).join(format!("{OLD_CARD}.answer")).exists()
 }
 
-/// No card file waits in the folder.
+/// No card file waits in the folder: every card on disk has its answer.
 fn no_card(r: &Rig) -> bool {
-    crate::harness::pending_parks(&r.dir).is_empty()
+    std::fs::read_dir(park_dir(&r.dir)).map_or(true, |rd| {
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .all(|p| p.with_extension("answer").exists())
+    })
 }
 
 struct Rig {
@@ -2596,7 +2598,7 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             "{label}"
         );
         old_card(&r.dir, true);
-        let answer = crate::harness::park_dir(&r.dir).join(format!("{OLD_CARD}.answer"));
+        let answer = park_dir(&r.dir).join(format!("{OLD_CARD}.answer"));
         std::fs::File::options()
             .write(true)
             .open(&answer)
@@ -2641,7 +2643,7 @@ fn an_old_builds_approved_card_on_disk_runs_nothing_and_is_left_alone() {
     assert_eq!(deletes(&r), 0, "the old card's Delete never ran");
     assert_eq!(r.desk.count("click"), 1);
     assert!(old_card_left(&r.dir), "its answer was never taken");
-    let req = crate::harness::park_dir(&r.dir).join(format!("{OLD_CARD}.json"));
+    let req = park_dir(&r.dir).join(format!("{OLD_CARD}.json"));
     assert!(req.exists(), "its request file is still there");
     assert!(r.spans().iter().all(|s| s.decision != "approve"));
 }

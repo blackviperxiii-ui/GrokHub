@@ -26,23 +26,41 @@ fn step(dir: &Path, chat: &str, id: &str, tool: &str, decision: &str, result: &s
     hx::append_span(dir, &span.in_episode(id).on_path("E")).expect("span");
 }
 
+/// Where an older build kept its cards.
+fn park_dir(dir: &Path) -> PathBuf {
+    dir.join("harness").join("park")
+}
+
 /// A card an older build's episode left on disk, named the way it named
 /// them. Nothing posts one now; the panel and the end leave it alone.
 fn old_card(dir: &Path, id: &str, n: u32, class: &str) -> String {
     let park_id = format!("epk-{id}-{n}");
-    hx::post_park(
-        dir,
-        &hx::ParkRequest {
-            id: park_id.clone(),
-            path: "E".into(),
-            tool: "click".into(),
-            action: "Click Send".into(),
-            class: class.into(),
-            ts_ms: n as u64,
-        },
+    let park = park_dir(dir);
+    std::fs::create_dir_all(&park).expect("park dir");
+    std::fs::write(
+        park.join(format!("{park_id}.json")),
+        format!(
+            r#"{{"id":"{park_id}","path":"E","tool":"click","action":"Click Send","class":"{class}","ts_ms":{n}}}"#
+        ),
     )
     .expect("park");
     park_id
+}
+
+/// An older build's Approve on its card, as it wrote it.
+fn old_answer(dir: &Path, park_id: &str) {
+    std::fs::write(park_dir(dir).join(format!("{park_id}.answer")), "approve").expect("answer");
+}
+
+/// The files left in the old card folder, sorted.
+fn park_files(dir: &Path) -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(park_dir(dir))
+        .expect("park dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    left
 }
 
 #[test]
@@ -120,19 +138,24 @@ fn the_answer_command_has_no_card_to_answer_and_writes_nothing() {
                 .into()
         )
     );
-    assert_eq!(hx::take_answer(&d, &card), None, "nothing was written");
-    assert_eq!(hx::pending_parks(&d).len(), 1);
+    assert_eq!(card, "epk-ep-1-3");
+    assert_eq!(
+        park_files(&d),
+        vec!["epk-ep-1-3.json".to_string()],
+        "nothing was written"
+    );
 }
 
 #[test]
 fn write_end_marks_the_episode_stopped_and_denies_nothing() {
     let d = dir("write-end");
-    let mine = old_card(&d, "ep-1", 3, "delete");
-    let other = old_card(&d, "ep-2", 1, "delete");
+    old_card(&d, "ep-1", 3, "delete");
+    old_card(&d, "ep-2", 1, "delete");
     write_end(&d, "chat", "ep-1", "stop");
-    let mut left: Vec<String> = hx::pending_parks(&d).into_iter().map(|p| p.id).collect();
-    left.sort();
-    assert_eq!(left, vec![mine, other]);
+    assert_eq!(
+        park_files(&d),
+        vec!["epk-ep-1-3.json".to_string(), "epk-ep-2-1.json".to_string()]
+    );
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
     assert_eq!(p.ended.as_deref(), Some("stop"));
     let spans: Vec<(String, String, String)> = hx::read_spans(&d, "chat")
@@ -373,16 +396,10 @@ fn decisions(p: &Panel) -> Vec<(u32, &str, &str)> {
 fn write_end_leaves_an_old_builds_answered_card_on_disk() {
     let d = dir("write-end-answered");
     let mine = old_card(&d, "ep-1", 3, "send");
-    hx::answer_park(&d, &mine, true).expect("answer");
+    old_answer(&d, &mine);
     write_end(&d, "chat", "ep-1", "halt");
-    let mut left: Vec<String> = std::fs::read_dir(hx::park_dir(&d))
-        .expect("park dir")
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    left.sort();
     assert_eq!(
-        left,
+        park_files(&d),
         vec![
             "epk-ep-1-3.answer".to_string(),
             "epk-ep-1-3.json".to_string()
@@ -409,7 +426,7 @@ fn an_old_park_row_is_not_a_step_and_an_approve_settles_nothing() {
         "parked: waiting for your approval",
     );
     let card = old_card(&d, "ep-1", 2, "send");
-    hx::answer_park(&d, &card, true).expect("answer");
+    old_answer(&d, &card);
     span(&d, "ep-1", 2, "click", "approve", "click ok");
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
     assert_eq!(decisions(&p), vec![(1, "allow", "click ok")]);

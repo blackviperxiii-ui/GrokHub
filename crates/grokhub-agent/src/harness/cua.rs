@@ -1123,9 +1123,7 @@ fn write_cua_span(dir: &Path, tool: &str, call: &DeskCall<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::{
-        pending_parks, read_spans, span_path, test_dir, write_turn_context, TurnContext,
-    };
+    use crate::harness::{read_spans, span_path, test_dir, write_turn_context, TurnContext};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1435,7 +1433,10 @@ mod tests {
             json!({"text":"48z1","element":{"role":"AXSecureTextField","label":"PIN"}}),
         );
         let out = p.handle_line(&pin, ON, &dir, &mut || false).unwrap();
-        assert!(pending_parks(&dir).is_empty(), "no card: the rail refuses");
+        assert!(
+            !dir.join("harness").join("park").exists(),
+            "no card: the rail refuses"
+        );
         assert!(
             text_of(&out).contains("credentials rail: typing into a password field"),
             "{}",
@@ -1489,7 +1490,7 @@ mod tests {
                 .unwrap();
             assert_eq!(text_of(&out), crate::harness::BACKUP_RAIL, "{tool}");
         }
-        assert!(pending_parks(&dir).is_empty(), "no card");
+        assert!(!dir.join("harness").join("park").exists(), "no card");
         assert!(
             fake.got.borrow().is_empty(),
             "the child received nothing: {:?}",
@@ -1531,7 +1532,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(text_of(&out), "press_key done");
-        assert!(pending_parks(&dir).is_empty(), "no card");
+        assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
         // The model only ever sees the slot, and the rail refuses it: nothing is typed.
         let out = p
@@ -1542,7 +1543,10 @@ mod tests {
                 &mut || false,
             )
             .unwrap();
-        assert!(pending_parks(&dir).is_empty(), "no card: the rail refuses");
+        assert!(
+            !dir.join("harness").join("park").exists(),
+            "no card: the rail refuses"
+        );
         assert!(
             text_of(&out).starts_with("credentials rail: typing into a password field"),
             "{}",
@@ -1613,7 +1617,7 @@ mod tests {
         };
         let refused = |p: &mut CuaProxy<Fake>, i: u64| {
             let out = p.handle_line(&click(i), ON, &dir, &mut || false).unwrap();
-            assert!(pending_parks(&dir).is_empty(), "#{i}: no card");
+            assert!(!dir.join("harness").join("park").exists(), "#{i}: no card");
             text_of(&out)
         };
         // #3: typed fields are soft; Pay has no amount, so the money rail refuses it.

@@ -475,7 +475,7 @@ mod tests {
             None,
             Some((hx::HardClass::Credentials, false)),
         );
-        assert!(hx::pending_parks(&dir).is_empty(), "no card");
+        assert!(!dir.join("harness").join("park").exists(), "no card");
         let spans = hx::read_spans(&dir, hx::CU_TRACE).unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!(
@@ -717,7 +717,7 @@ mod tests {
             ]
         );
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "open and focus never park"
         );
         assert_eq!(s.backend_mut().opened, vec!["org.kde.kate"]);
@@ -809,7 +809,7 @@ mod tests {
             reply_text(&shot),
             "Screen capture is blocked while BattlEye is running so it doesn't flag this PC."
         );
-        assert!(hx::pending_parks(&dir).is_empty(), "nothing parked");
+        assert!(!dir.join("harness").join("park").exists(), "nothing parked");
         let b = s.backend_mut();
         assert_eq!((b.clicks, b.keys), (0, 0));
         assert!(b.typed.is_empty() && b.opened.is_empty());
@@ -848,7 +848,7 @@ mod tests {
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
         let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no card: credentials rail refuses"
         );
         assert!(
@@ -916,7 +916,7 @@ mod tests {
         assert!(reply_text(&out).contains("Halted"), "{out:?}");
         assert_eq!(std::fs::read(&a).unwrap(), b"fixture report\n");
         assert_eq!(std::fs::read(&b).unwrap(), b"fixture draft\n");
-        assert!(hx::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -934,7 +934,7 @@ mod tests {
         // a verified backup, and Undo restores the deleted files byte-identically.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "deleted 2 paths");
-        assert!(hx::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         assert!(!a.exists() && !b.exists());
         assert_eq!(
             std::fs::read(&keep).unwrap(),
@@ -964,7 +964,7 @@ mod tests {
         // On a file manager it deletes files no backup can see: refused, no card.
         s.backend_mut().windows.active = "org.kde.dolphin Downloads — Dolphin".into();
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        assert!(hx::pending_parks(&dir).is_empty(), "no card");
+        assert!(!dir.join("harness").join("park").exists(), "no card");
         assert!(
             reply_text(&out).starts_with("backup rail:"),
             "{}",
@@ -984,7 +984,10 @@ mod tests {
                 &dir,
                 &mut || false,
             );
-            assert!(hx::pending_parks(&dir).is_empty(), "{keys}: no card");
+            assert!(
+                !dir.join("harness").join("park").exists(),
+                "{keys}: no card"
+            );
             assert!(
                 reply_text(&out).starts_with("backup rail:"),
                 "{keys}: {}",
@@ -1039,7 +1042,7 @@ mod tests {
         };
         let out = handle_desk_line(&mut s, &drag(25, 5), ON, &dir, &mut || false);
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no card: send rail refuses"
         );
         assert!(
@@ -1081,7 +1084,7 @@ mod tests {
             reply_text(&out)
         );
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no park cards for money/send rails"
         );
         assert_eq!(
@@ -1099,7 +1102,10 @@ mod tests {
             "{}",
             reply_text(&out)
         );
-        assert!(hx::pending_parks(&dir).is_empty(), "no card for Reset");
+        assert!(
+            !dir.join("harness").join("park").exists(),
+            "no card for Reset"
+        );
         // #9: Save is soft; Upload is refused by send rail.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
@@ -1161,7 +1167,7 @@ mod tests {
         s.backend_mut().slow = true;
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no park card: money rail refuses"
         );
         assert!(
@@ -1193,7 +1199,7 @@ mod tests {
         );
         let out = handle_desk_line(&mut s, &enter, ON, &dir, &mut || false);
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no card: send rail refuses"
         );
         assert!(
@@ -1210,7 +1216,7 @@ mod tests {
             &mut || false,
         );
         assert!(
-            hx::pending_parks(&dir).is_empty(),
+            !dir.join("harness").join("park").exists(),
             "no card: send rail refuses typed enter"
         );
         assert!(
@@ -1254,7 +1260,7 @@ mod tests {
             last.args_redacted, r#"{"x":5,"y":5}"#,
             "the cabin's hints never reach the span"
         );
-        assert!(hx::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         // Windows path A reads UI Automation for real here: it answers within
         // the cap, and anything it names is a labelled interactive control.
         // Wall-clock slack is generous: HIT_CAP is the recv timeout; spawn and

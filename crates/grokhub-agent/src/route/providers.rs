@@ -3122,7 +3122,7 @@ mod tests {
         let model = format!("{}/gpt-5", p.id);
         let err = probe_model(&dir, &model, TrialProbe::Text, "span-1").unwrap_err();
         assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
-        assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert!(!dir.join("harness").join("park").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
