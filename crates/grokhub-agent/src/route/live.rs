@@ -1175,10 +1175,20 @@ fn decide_inspect_inner(
         voice_reply.clone(),
         super::voice_route::session_active(),
     );
+    let code_surface =
+        !chat_online_first && (crate::code_guard::is_set(call.session) || code_local_only);
+    let loaded_local_model_owned: Option<String> = super::local_sidecar::loaded().and_then(|l| {
+        super::local_swap::catalog_for(&l.model)
+            .map(|m| m.id.to_string())
+            .or_else(|| {
+                l.model
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+    });
     let code_holds_local = super::local_sidecar::code_holds_sidecar();
-    let chat_local_fits_beside_code = chat_online_first
-        && code_holds_local
-        && super::local_resident::can_fit_chat_beside_code(config_dir);
+    let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
     if gaming_guard {
@@ -1252,6 +1262,8 @@ fn decide_inspect_inner(
         chat_online_first,
         code_holds_local,
         chat_local_fits_beside_code,
+        code_surface,
+        loaded_local_model: loaded_local_model_owned.as_deref(),
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);

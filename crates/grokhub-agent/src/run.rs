@@ -875,8 +875,9 @@ fn run_turn(
     let intention_block = (input.depth == 0)
         .then(|| crate::close_check::prompt_block(input.conversation_id))
         .filter(|block| !block.is_empty());
-    // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through.
-    let plan_skill_block = (input.depth == 0)
+    // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through (Code sessions only).
+    let chat_only_turn = crate::code_guard::is_chat_only(input.conversation_id);
+    let plan_skill_block = (input.depth == 0 && !chat_only_turn)
         .then(|| {
             let todos = crate::session_tools::todos_for(input.conversation_id);
             let plan_text: String = todos
@@ -1065,7 +1066,7 @@ fn run_turn(
     // Order 0.063: ledger of read_file/grep/list_dir outcomes + heavy-skill activation flag.
     let mut read_ledger = crate::grounding::ReadLedger::default();
     let mut heavy_skill_active =
-        crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some();
+        !chat_only_turn && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some();
     // Brain 2: the turn's Brief and the changes still waiting on a check.
     let mut brief = drive
         .as_ref()
@@ -1301,8 +1302,17 @@ fn run_turn(
             input.conversation_id,
             serde_json::json!({"model": input.model}),
         );
-        let board = crate::tools::board_cards::configured_board(input.workspace);
-        if turns == 1 && board.is_none() && crate::tools::board_cards::names_board_card(user_text) {
+        let chat_isolated = crate::code_guard::is_chat_only(input.conversation_id);
+        let board = if chat_isolated {
+            None
+        } else {
+            crate::tools::board_cards::configured_board(input.workspace)
+        };
+        if !chat_isolated
+            && turns == 1
+            && board.is_none()
+            && crate::tools::board_cards::names_board_card(user_text)
+        {
             history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
         }
         let board_connector = board.as_ref().and_then(|row| {
@@ -1820,7 +1830,11 @@ fn run_turn(
                 }
             }
             if notes.is_empty() {
-                if input.depth == 0 && !gate.readonly_session && edit_verify.needs_verify() {
+                if input.depth == 0
+                    && !gate.readonly_session
+                    && !crate::code_guard::is_chat_only(input.conversation_id)
+                    && edit_verify.needs_verify()
+                {
                     // Order 0.13: auto-lint before the test/check step.
                     let lint_cmd = crate::edit_verify::detect_lint(input.workspace, modified_paths);
                     let mut skip_test_after_lint = false;
@@ -2313,14 +2327,16 @@ fn run_turn(
                         crate::post_check::NOTHING_READ_LINE.into(),
                     );
                 }
-                finalize_grounding(
-                    &last_assistant,
-                    input.workspace,
-                    heavy_skill_active,
-                    &read_ledger,
-                    history,
-                    on_event,
-                );
+                if !crate::code_guard::is_chat_only(input.conversation_id) {
+                    finalize_grounding(
+                        &last_assistant,
+                        input.workspace,
+                        heavy_skill_active,
+                        &read_ledger,
+                        history,
+                        on_event,
+                    );
+                }
                 return finish(
                     input,
                     StopReason::EndTurn,

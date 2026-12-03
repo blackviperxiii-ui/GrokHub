@@ -6,7 +6,7 @@ import type { ImagineKind, ImagineMade, SessionMode, Settings, SlashEffect, Slas
 const api = vi.hoisted(() => ({
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
   getSettings: vi.fn<() => Promise<Settings>>(),
-  slashHits: vi.fn<(draft: string) => Promise<SlashHit[]>>(),
+  slashHits: vi.fn<(draft: string, opts?: { conversationId?: string; codeSession?: boolean }) => Promise<SlashHit[]>>(),
   runSlash: vi.fn<(line: string) => Promise<SlashEffect>>(),
   closeChat: vi.fn<(id: string) => Promise<void>>(),
   addAutomation: vi.fn<(text: string) => Promise<unknown[]>>(),
@@ -548,5 +548,46 @@ describe("composer slash commands", () => {
       expect(box).toHaveValue("/chat");
       expect(api.runSlash).not.toHaveBeenCalled();
     });
+  });
+
+  it("requests non-code slash hits in normal Chat (hiding /vstack) and codeSession hits in Code", async () => {
+    const VSTACK: SlashHit = {
+      cmd: "/vstack",
+      hint: "Vstack skill map",
+      insert: "/vstack ",
+      runOnPick: false,
+      disabled: null,
+    };
+    api.slashHits.mockImplementation((draft, opts) => {
+      const base = rowsFor(draft);
+      if (opts?.codeSession && "/vstack".startsWith(draft.trim().toLowerCase())) {
+        return Promise.resolve([...base, VSTACK]);
+      }
+      return Promise.resolve(base);
+    });
+
+    // Normal Chat: does not pass codeSession, /vstack is absent from autocomplete.
+    const { unmount } = render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "/vs");
+    await waitFor(() => expect(api.slashHits).toHaveBeenCalledWith("/vs"));
+    expect(screen.queryByRole("option", { name: /\/vstack/ })).toBeNull();
+    unmount();
+
+    // Code surface (embedded): passes { codeSession: true }, /vstack is present.
+    vi.clearAllMocks();
+    api.getSettings.mockResolvedValue(SETTINGS);
+    api.slashHits.mockImplementation((draft, opts) => {
+      const base = rowsFor(draft);
+      if (opts?.codeSession && "/vstack".startsWith(draft.trim().toLowerCase())) {
+        return Promise.resolve([...base, VSTACK]);
+      }
+      return Promise.resolve(base);
+    });
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await userEvent.type(screen.getByLabelText("Message the agent"), "/vs");
+    await waitFor(() =>
+      expect(api.slashHits).toHaveBeenCalledWith("/vs", { codeSession: true }),
+    );
+    expect(await screen.findByRole("option", { name: /\/vstack/ })).toBeInTheDocument();
   });
 });

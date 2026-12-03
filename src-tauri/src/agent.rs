@@ -75,11 +75,13 @@ pub fn system_prompt_for(
     let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
     // A Code tab session (its push guard is on) codes with dedicated engineering rules
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
+    // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
+    // `AGENTS.md`/`CLAUDE.md`, and repo facts.
     let code_session = grokhub_agent::code_guard::is_set(conversation_id);
     let mut rules = if code_session {
         grokhub_core::cabin_rules::cabin_code_rules(desktop)
     } else {
-        grokhub_core::cabin_rules::cabin_static_rules(desktop)
+        grokhub_core::cabin_rules::cabin_chat_rules(desktop)
     };
     if chips {
         rules.push_str("\n\n");
@@ -94,19 +96,20 @@ pub fn system_prompt_for(
         rules.push_str(&grokhub_agent::code_skills_section(
             &crate::code_agent::skills_block(),
         ));
+        // Real OS paths for workspace/home in Code sessions.
+        let home = grokhub_core::user_home();
+        let paths = grokhub_agent::paths_block(workspace, home.as_deref());
+        if !paths.is_empty() {
+            rules.push_str("\n\n");
+            rules.push_str(&paths);
+        }
+        return grokhub_agent::system_prompt_parts(&rules, &volatile, workspace);
     }
-    // Real OS paths before personality (voice rides after the paths block).
-    let home = grokhub_core::user_home();
-    let paths = grokhub_agent::paths_block(workspace, home.as_deref());
-    if !paths.is_empty() {
-        rules.push_str("\n\n");
-        rules.push_str(&paths);
-    }
-    if !code_session && !voice.trim().is_empty() {
+    if !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
-    grokhub_agent::system_prompt_parts(&rules, &volatile, workspace)
+    grokhub_agent::system_prompt_chat_parts(&rules, &volatile)
 }
 
 /// SOUL and USER blocks, then open intentions, then the safety closer.
@@ -1439,14 +1442,22 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             }
         };
         // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
-        // the person typed expand into the turn after plus-button attach lines
-        // are composed.
+        // the person typed expand into the turn only in Code sessions; normal
+        // Chat sessions never expand workspace files or git state.
+        let code_session = grokhub_agent::code_guard::is_set(&conversation_id);
+        if !code_session {
+            grokhub_agent::code_guard::set_chat_only(&conversation_id, true);
+        }
         let message = crate::attach::Composed {
-            text: grokhub_core::at_context::attach_at_context(
-                &message.text,
-                &typed,
-                &route.workspace,
-            ),
+            text: if code_session {
+                grokhub_core::at_context::attach_at_context(
+                    &message.text,
+                    &typed,
+                    &route.workspace,
+                )
+            } else {
+                message.text
+            },
             image: message.image,
         };
         // "From now on, use Claude" moves the chat onto the plan from this
@@ -1491,7 +1502,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
         // Code tab sessions never ask for reply chips (and strip any that leak).
-        let code_session = grokhub_agent::code_guard::is_set(&conversation_id);
         let chips_on = !code_session
             && crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
@@ -3215,7 +3225,7 @@ mod tests {
         let plain = system_prompt(ws, false, "");
         let with = system_prompt(ws, false, voice);
         assert!(!plain.contains(voice));
-        let rules = grokhub_core::cabin_rules::cabin_static_rules(false);
+        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
         let (at_rules, at_voice) = (with.find(rules.trim()), with.find(voice));
         assert!(at_rules.is_some() && at_voice.is_some(), "{with}");
         assert!(at_rules < at_voice, "the voice must come after the rules");
@@ -3310,7 +3320,7 @@ mod tests {
         .unwrap();
         let voice = "Personality: Pirate. Talk like a pirate.";
         let prompt = system_prompt(std::path::Path::new("/tmp"), false, voice);
-        let rules = grokhub_core::cabin_rules::cabin_static_rules(false);
+        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
         let at_rules = prompt.find(rules.trim()).expect("rules");
         let at_voice = prompt.find(voice).expect("voice");
         let at_soul = prompt.find("HARBOR_SOUL_MARK").expect("soul");

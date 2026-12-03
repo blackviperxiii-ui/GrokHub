@@ -110,7 +110,8 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
     )
 }
 
-/// Turns the guard on for a Code tab session, or off for any other chat.
+/// Turns the guard on for a Code tab session, or marks normal Chat sessions
+/// isolated from coding/repo/shell tools and repository context.
 pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     let guard: Option<code_guard::Guard> = coding.then(|| {
         let dir: PathBuf = config_dir.to_path_buf();
@@ -119,6 +120,7 @@ pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
         }) as code_guard::Guard
     });
     code_guard::set(conversation_id, guard);
+    code_guard::set_chat_only(conversation_id, !coding);
 }
 
 #[cfg(test)]

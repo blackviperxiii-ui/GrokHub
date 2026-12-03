@@ -8,10 +8,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Config + workspace the composer's `/` list needs to show loaded skills.
+#[derive(Clone, Copy)]
 pub struct HitsCtx<'a> {
     pub config_dir: &'a Path,
     pub workspace: &'a Path,
     pub home: Option<&'a Path>,
+    /// True only for Code sessions; normal Chat hides vstack / coding skills & commands.
+    pub code_session: bool,
 }
 
 /// Greyed rows from the full command list carry this reason: the app has
@@ -30,6 +33,8 @@ pub struct ShellCmd {
     pub run_on_pick: bool,
     /// Only the window on this computer can run it.
     pub desktop_only: bool,
+    /// Only Code tab sessions can see and run this command.
+    pub code_only: bool,
 }
 
 const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> ShellCmd {
@@ -39,6 +44,7 @@ const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> She
         insert,
         run_on_pick: insert.len() == cmd.len(),
         desktop_only: false,
+        code_only: false,
     }
 }
 
@@ -220,11 +226,22 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         )
     },
     row("/skill", "Run a skill…", "/skill "),
-    row(
-        "/backend-dev",
-        "Load tdd, land-it, and follow-through together",
-        "/backend-dev ",
-    ),
+    ShellCmd {
+        code_only: true,
+        ..row(
+            "/vstack",
+            "Guide to vstack coding skills and playbooks",
+            "/vstack ",
+        )
+    },
+    ShellCmd {
+        code_only: true,
+        ..row(
+            "/backend-dev",
+            "Load tdd, land-it, and follow-through together",
+            "/backend-dev ",
+        )
+    },
     row("/skills", "Open Skills", "/skills"),
     row(
         "/skills changes",
@@ -608,17 +625,44 @@ pub fn hits(draft: &str, remote: bool) -> Vec<Hit> {
     hits_with(draft, remote, None)
 }
 
+/// Whether `word` (e.g. `"/vstack"`, `"/backend-dev"`) is a Code-only command.
+pub fn is_code_only_command(word: &str) -> bool {
+    find(word).is_some_and(|c| c.code_only)
+}
+
+/// Whether a loaded skill row belongs to vstack / coding skills (Code sessions only).
+pub fn is_code_only_skill(row: &crate::skills::Row) -> bool {
+    matches!(
+        row.source,
+        crate::skills::Source::Builtin
+            | crate::skills::Source::Project
+            | crate::skills::Source::Plugin
+    ) || grokhub_agent::skills::is_vstack_skill_name(&row.name)
+}
+
+/// Whether a skill bundle belongs to vstack / coding skills (Code sessions only).
+pub fn is_code_only_bundle(bundle: &grokhub_core::SkillBundle) -> bool {
+    bundle.slug().eq_ignore_ascii_case("backend-dev")
+        || bundle
+            .skills
+            .iter()
+            .any(|s| grokhub_agent::skills::is_vstack_skill_name(s))
+}
+
 /// Like [`hits`], and when `skills` is set includes every enabled loaded
 /// skill and skill bundle as a selectable row (deduped against `SHELL_SLASH`).
+/// Normal Chat (`code_session == false`) excludes `/vstack`, vstack built-in
+/// skills, project/plugin coding skills, and coding bundles.
 pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<Hit> {
     let t = draft.trim_start();
     if !t.starts_with('/') || t.split_whitespace().count() > 1 || t.ends_with(' ') {
         return Vec::new();
     }
     let needle = t.to_ascii_lowercase();
+    let code_session = skills.is_some_and(|cx| cx.code_session);
     let mut out: Vec<Hit> = SHELL_SLASH
         .iter()
-        .filter(|c| c.cmd.starts_with(&needle))
+        .filter(|c| (!c.code_only || code_session) && c.cmd.starts_with(&needle))
         .map(|c| shell_hit(c, remote))
         .collect();
     let with_skills = skills.is_some();
@@ -653,6 +697,9 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         if !row.on {
             continue;
         }
+        if !cx.code_session && is_code_only_skill(row) {
+            continue;
+        }
         let cmd = format!("/{}", row.name);
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
@@ -676,6 +723,9 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         });
     }
     for bundle in grokhub_core::list_bundles(cx.config_dir) {
+        if !cx.code_session && is_code_only_bundle(&bundle) {
+            continue;
+        }
         let cmd = format!("/{}", bundle.slug());
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
@@ -699,11 +749,16 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
     }
 }
 
-/// The `/help` text: the shell's commands, one per line.
+/// The `/help` text: the shell's commands, one per line (Chat default omits Code-only rows).
 pub fn help() -> String {
+    help_for(false)
+}
+
+/// The `/help` text for either normal Chat (`code_session = false`) or Code (`code_session = true`).
+pub fn help_for(code_session: bool) -> String {
     let mut lines: Vec<String> = SHELL_SLASH
         .iter()
-        .filter(|c| !c.cmd.contains(' '))
+        .filter(|c| !c.cmd.contains(' ') && (!c.code_only || code_session))
         .map(|c| format!("{} — {}", c.insert.trim_end(), c.hint.trim_end_matches('…')))
         .collect();
     lines.push("Greyed commands in the / menu say why they don't run here.".into());
@@ -883,6 +938,10 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
         "/learned" => mine(Op::Learned(rest.to_string())),
         "/skill" if rest.is_empty() => Some(Err("Type the skill's name after /skill.".into())),
         "/skill" => mine(Op::Skill(rest.to_string())),
+        "/vstack" => mine(Op::SkillBundle {
+            slug: "vstack-help".into(),
+            args: rest.to_string(),
+        }),
         "/backend-dev" => mine(Op::SkillBundle {
             slug: "backend-dev".into(),
             args: rest.to_string(),
@@ -2171,49 +2230,90 @@ mod tests {
     }
 
     #[test]
-    fn hits_list_synced_skills_and_exclude_disabled() {
+    fn hits_list_synced_skills_in_code_and_gate_vstack_out_of_chat() {
         let (config, ws, _guard) = hits_home("skills");
-        let ctx = HitsCtx {
+        let chat_ctx = HitsCtx {
             config_dir: &config,
             workspace: &ws,
             home: None,
+            code_session: false,
         };
-        let qa = hits_with(
-            "/qa",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
+        let code_ctx = HitsCtx {
+            config_dir: &config,
+            workspace: &ws,
+            home: None,
+            code_session: true,
+        };
+
+        // Normal Chat: /vstack, /vstack-help, /viper-mode, /qa-walkthrough, /arena, /architect,
+        // and /backend-dev are absent from the command list and autocomplete.
+        let chat_all = hits_with("/", false, Some(chat_ctx));
+        let chat_all_cmds = cmds(&chat_all);
+        for forbidden in [
+            "/vstack",
+            "/vstack-help",
+            "/viper-mode",
+            "/qa-walkthrough",
+            "/arena",
+            "/architect",
+            "/backend-dev",
+        ] {
+            assert!(
+                !chat_all_cmds.contains(&forbidden),
+                "normal Chat must not list {forbidden}: {chat_all_cmds:?}"
+            );
+        }
+        assert_eq!(cmds(&hits_with("/vstack", false, Some(chat_ctx))), Vec::<&str>::new());
+        assert_eq!(cmds(&hits_with("/qa", false, Some(chat_ctx))), Vec::<&str>::new());
+        assert_eq!(cmds(&hits_with("/backend", false, Some(chat_ctx))), Vec::<&str>::new());
+        // Non-coding commands stay available in Chat.
+        for kept in ["/help", "/new", "/clear", "/remember", "/memory", "/imagine"] {
+            assert!(
+                chat_all_cmds.contains(&kept),
+                "normal Chat must keep {kept}: {chat_all_cmds:?}"
+            );
+        }
+
+        // Code session: /vstack and all vstack coding skills are present in the command list.
+        let code_vstack = hits_with("/vstack", false, Some(code_ctx));
+        assert!(
+            cmds(&code_vstack).contains(&"/vstack"),
+            "expected /vstack in Code: {code_vstack:?}"
         );
+        assert!(
+            cmds(&code_vstack).contains(&"/vstack-help"),
+            "expected /vstack-help in Code: {code_vstack:?}"
+        );
+        let qa = hits_with("/qa", false, Some(code_ctx));
         assert!(
             cmds(&qa).contains(&"/qa-walkthrough"),
             "expected /qa-walkthrough in {qa:?}"
         );
-
-        let ar = hits_with(
-            "/ar",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
-        );
+        let ar = hits_with("/ar", false, Some(code_ctx));
         assert!(cmds(&ar).contains(&"/arena"), "expected /arena in {ar:?}");
         assert!(
             cmds(&ar).contains(&"/architect"),
             "expected /architect in {ar:?}"
         );
 
-        // Built-in /backend-dev stays a single SHELL_SLASH row (no bundle dup).
-        let be = hits_with("/backend", false, Some(ctx));
+        // Built-in /backend-dev stays a single SHELL_SLASH row in Code (no bundle dup).
+        let be = hits_with("/backend", false, Some(code_ctx));
         assert_eq!(
             be.iter().filter(|h| h.cmd == "/backend-dev").count(),
             1,
             "{be:?}"
         );
+
+        // A user's own non-coding Cabin skill stays available in normal Chat unless switched off.
+        let custom_dir = config.join("skills").join("daily-brief");
+        std::fs::create_dir_all(&custom_dir).expect("dir");
+        std::fs::write(
+            custom_dir.join("SKILL.md"),
+            "---\nname: daily-brief\ndescription: Summarize my morning notes\n---\n\n# daily-brief\n",
+        )
+        .expect("skill");
+        let custom_chat = hits_with("/daily", false, Some(chat_ctx));
+        assert_eq!(cmds(&custom_chat), vec!["/daily-brief"]);
 
         let off_dir = config.join("skills").join("off-skill");
         std::fs::create_dir_all(&off_dir).expect("dir");
@@ -2223,15 +2323,7 @@ mod tests {
         )
         .expect("skill");
         grokhub_agent::set_skill_off_in(&config.join("skills"), "off-skill", true).expect("off");
-        let off = hits_with(
-            "/off",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
-        );
+        let off = hits_with("/off", false, Some(code_ctx));
         assert!(
             !cmds(&off).contains(&"/off-skill"),
             "disabled skill must not appear: {off:?}"

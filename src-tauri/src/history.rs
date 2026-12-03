@@ -1550,6 +1550,7 @@ mod tests {
             conversation_id: Some(id),
             bound: "",
             owned: None,
+            code_session: false,
         }
     }
 
@@ -1662,6 +1663,7 @@ mod tests {
             conversation_id: Some(id),
             bound: "",
             owned: Some(&mine),
+            code_session: false,
         };
         assert!(run(Op::Context, &browser).is_ok());
         let sessions = applied_text(run(Op::Sessions, &browser).expect("sessions"));

@@ -26,6 +26,8 @@ pub struct Ctx<'a> {
     pub bound: &'a str,
     /// Which chats a paired browser may see; `None` on this computer.
     pub owned: Option<&'a dyn Fn(&str) -> bool>,
+    /// True only for Code sessions; normal Chat refuses vstack / coding skills & bundles.
+    pub code_session: bool,
 }
 
 /// An effect, and the folder the chat works in afterwards when it changed
@@ -250,6 +252,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let home = grokhub_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
             let want = name.trim().trim_start_matches('/');
+            if !cx.code_session && grokhub_agent::skills::is_vstack_skill_name(want) {
+                return Err(format!("/{want} is only available in Code."));
+            }
             let row = page.rows.iter().find(|r| {
                 r.name.eq_ignore_ascii_case(want)
                     || r.trigger
@@ -258,6 +263,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                         .eq_ignore_ascii_case(want)
             });
             match row {
+                Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
+                    Err(format!("/{} is only available in Code.", r.name))
+                }
                 Some(r) if r.on => Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
@@ -268,6 +276,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 Some(r) => Err(format!("{} is switched off. Turn it on in Skills.", r.name)),
                 None => {
                     if let Some(bundle) = grokhub_core::bundle_by_slug(cx.config_dir, want) {
+                        if !cx.code_session && crate::slash::is_code_only_bundle(&bundle) {
+                            return Err(format!("/{} is only available in Code.", bundle.slug()));
+                        }
                         Ok(Applied {
                             effect: Effect::Mode {
                                 mode: "chat",
@@ -283,8 +294,15 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         }
         Op::SkillBundle { slug, args } => {
             let _config = ConfigGuard::set(cx.config_dir);
+            let want = slug.trim().trim_start_matches('/');
+            if !cx.code_session && grokhub_agent::skills::is_vstack_skill_name(want) {
+                return Err(format!("/{want} is only available in Code."));
+            }
             // (1) skill bundle, (2) loaded skill (respect on), (3) Unknown command.
             if let Some(bundle) = grokhub_core::bundle_by_slug(cx.config_dir, &slug) {
+                if !cx.code_session && crate::slash::is_code_only_bundle(&bundle) {
+                    return Err(format!("/{} is only available in Code.", bundle.slug()));
+                }
                 return Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
@@ -295,7 +313,6 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             }
             let home = grokhub_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
-            let want = slug.trim().trim_start_matches('/');
             let row = page.rows.iter().find(|r| {
                 r.name.eq_ignore_ascii_case(want)
                     || r.trigger
@@ -304,6 +321,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                         .eq_ignore_ascii_case(want)
             });
             match row {
+                Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
+                    Err(format!("/{} is only available in Code.", r.name))
+                }
                 Some(r) if r.on => {
                     let slash = if r.trigger.trim().starts_with('/') {
                         r.trigger.trim().to_string()
@@ -578,8 +598,15 @@ mod tests {
         }
     }
 
-    fn go(h: &Home, line: &str) -> Result<Effect, String> {
+    fn go_in(h: &Home, line: &str, code_session: bool) -> Result<Effect, String> {
         let action = slash::parse(line, false)?;
+        if !code_session {
+            if let Some(word) = slash::command_word(line) {
+                if slash::is_code_only_command(&word) {
+                    return Err(format!("{word} is only available in Code."));
+                }
+            }
+        }
         match action {
             Action::Op(op) => {
                 let bound = h.ws.display().to_string();
@@ -590,12 +617,21 @@ mod tests {
                         conversation_id: None,
                         bound: &bound,
                         owned: None,
+                        code_session,
                     },
                 )
                 .map(|a| a.effect)
             }
             other => slash::apply(other, &h.ws),
         }
+    }
+
+    fn go(h: &Home, line: &str) -> Result<Effect, String> {
+        go_in(h, line, false)
+    }
+
+    fn go_code(h: &Home, line: &str) -> Result<Effect, String> {
+        go_in(h, line, true)
     }
 
     fn text(effect: Result<Effect, String>) -> String {
@@ -618,6 +654,7 @@ mod tests {
                     conversation_id: Some(&main),
                     bound: &bound,
                     owned: None,
+                    code_session: false,
                 },
             )
             .map(|a| a.effect);
@@ -910,9 +947,13 @@ mod tests {
     }
 
     #[test]
-    fn backend_dev_bundle_loads_its_three_skills_at_once() {
+    fn backend_dev_bundle_loads_in_code_and_is_refused_in_chat() {
         let h = home("backend-dev-bundle");
-        match go(&h, "/backend-dev refactor the auth middleware") {
+        assert_eq!(
+            go(&h, "/backend-dev refactor the auth middleware"),
+            Err("/backend-dev is only available in Code.".to_string())
+        );
+        match go_code(&h, "/backend-dev refactor the auth middleware") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("bundle prompt");
@@ -929,9 +970,45 @@ mod tests {
     }
 
     #[test]
-    fn slash_skill_slug_loads_builtin_and_keeps_args() {
+    fn vstack_and_builtin_coding_skills_are_gated_to_code_only() {
         let h = home("slash-skill-slug");
-        match go(&h, "/qa-walkthrough") {
+        // Chat cannot invoke /vstack, /vstack-help, /qa-walkthrough, /arena, or /skill viper-mode.
+        assert_eq!(
+            go(&h, "/vstack"),
+            Err("/vstack is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/vstack-help"),
+            Err("/vstack-help is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/qa-walkthrough"),
+            Err("/qa-walkthrough is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/arena"),
+            Err("/arena is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/skill viper-mode"),
+            Err("/viper-mode is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/skill vstack"),
+            Err("/vstack is only available in Code.".to_string())
+        );
+
+        // Code can invoke /vstack, /qa-walkthrough (with args), and /arena.
+        match go_code(&h, "/vstack how do I pick a playbook") {
+            Ok(Effect::Mode { mode, text }) => {
+                assert_eq!(mode, "chat");
+                let body = text.expect("vstack prompt");
+                assert!(body.contains("vstack-help"), "{body}");
+                assert!(body.contains("how do I pick a playbook"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match go_code(&h, "/qa-walkthrough") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
@@ -942,7 +1019,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match go(&h, "/qa-walkthrough check the Code tab") {
+        match go_code(&h, "/qa-walkthrough check the Code tab") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
@@ -953,7 +1030,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match go(&h, "/arena") {
+        match go_code(&h, "/arena") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");

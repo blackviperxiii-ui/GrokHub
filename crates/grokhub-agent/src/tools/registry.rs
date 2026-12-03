@@ -161,16 +161,17 @@ fn current_session() -> Option<String> {
 
 #[derive(Clone)]
 struct FrozenTurnIndex {
-    gate_key: (bool, bool, bool, crate::gate::PermMode),
+    gate_key: (bool, bool, bool, crate::gate::PermMode, bool),
     index: String,
 }
 
-fn gate_key(gate: &Gate) -> (bool, bool, bool, crate::gate::PermMode) {
+fn gate_key(gate: &Gate, chat_only: bool) -> (bool, bool, bool, crate::gate::PermMode, bool) {
     (
         gate.readonly_session,
         gate.desktop,
         gate.attended,
         gate.mode,
+        chat_only,
     )
 }
 
@@ -345,21 +346,26 @@ pub fn ensure_intent_tools(
 
 /// Append every demoted tool to the chat's tail, once, in [`TALK_DEMOTED`] order.
 fn upgrade_talk(session: &str) {
+    let chat_only = crate::code_guard::is_chat_only(session);
     if talk::mark_upgraded(session) {
         for name in TALK_DEMOTED {
+            if chat_only && super::set::is_code_only_tool(name) {
+                continue;
+            }
             remember_loaded(session, name);
         }
     }
 }
 
 fn offer(gate: &Gate, cfg: Settings) -> Offer {
+    let session = current_session().unwrap_or_default();
+    let chat_only = crate::code_guard::is_chat_only(&session);
     if !cfg.enabled {
         return Offer {
-            stable: legacy_schemas(gate),
+            stable: legacy_schemas(gate, chat_only),
             volatile: Vec::new(),
         };
     }
-    let session = current_session().unwrap_or_default();
     let talk = talk_shaped(&session, cfg);
     let ws = workspace_plan(&session);
     // Indexed (not eager): deferred rows, plus the demoted ones on Talk, and
@@ -369,7 +375,7 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
             || (talk && talk::is_demoted(def.name))
             || ws.demotes(def.name)
     };
-    let rows = offered_defs(gate);
+    let rows = offered_defs(gate, chat_only);
     let mut stable: Vec<Value> = rows
         .iter()
         .filter(|def| !indexed(def))
@@ -391,7 +397,7 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     };
     // Self-manage reads (`*_list`, `connection_reload`) stay eager; its writes stay deferred.
     stable.extend(selfs.iter().filter(|r| r.read).map(|r| r.schema.clone()));
-    let gk = gate_key(gate);
+    let gk = gate_key(gate, chat_only);
     let frozen = (!session.is_empty()).then(|| {
         turn_indexes_by_session()
             .get(&session)
@@ -450,10 +456,10 @@ fn workspace_plan(session: &str) -> super::workspace_tools::Plan {
     super::workspace_tools::plan(session)
 }
 
-fn legacy_schemas(gate: &Gate) -> Vec<Value> {
+fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
     let mut tools = Vec::new();
     for def in read_defs() {
-        if (def.visible)(gate) {
+        if (def.visible)(gate) && !(chat_only && super::set::is_code_only_tool(def.name)) {
             tools.push((def.schema)());
         }
     }
@@ -461,17 +467,21 @@ fn legacy_schemas(gate: &Gate) -> Vec<Value> {
     tools.push(crate::subagent::spawn_schema());
     if gate.readonly_session {
         tools.extend(web_lookup_defs().map(|def| (def.schema)()));
-        tools.push(super::board_cards::schema());
+        if !chat_only {
+            tools.push(super::board_cards::schema());
+        }
         return tools;
     }
     tools.extend(crate::agent_message::schema());
     for def in action_defs().iter().chain(desktop_tail_defs().iter()) {
-        if (def.visible)(gate) {
+        if (def.visible)(gate) && !(chat_only && super::set::is_code_only_tool(def.name)) {
             tools.push((def.schema)());
         }
     }
     tools.extend(crate::self_manage::native_schemas());
-    tools.push(super::board_cards::schema());
+    if !chat_only {
+        tools.push(super::board_cards::schema());
+    }
     let native = if gate.desktop {
         desktop::schemas().len()
     } else {
@@ -490,13 +500,16 @@ fn web_lookup_defs() -> impl Iterator<Item = &'static ToolDef> {
 }
 
 /// Native rows the gate offers: read-only sessions get the read rows plus web lookups.
-fn offered_defs(gate: &Gate) -> Vec<&'static ToolDef> {
+fn offered_defs(gate: &Gate, chat_only: bool) -> Vec<&'static ToolDef> {
     let rows: Vec<&'static ToolDef> = if gate.readonly_session {
         read_defs().iter().chain(web_lookup_defs()).collect()
     } else {
         all_defs().collect()
     };
-    rows.into_iter().filter(|def| (def.visible)(gate)).collect()
+    rows.into_iter()
+        .filter(|def| (def.visible)(gate))
+        .filter(|def| !(chat_only && super::set::is_code_only_tool(def.name)))
+        .collect()
 }
 
 /// One self-manage tool as the native engine offers it.
@@ -686,6 +699,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
             desktop: true,
         };
         let session = current_session().unwrap_or_default();
+        let chat_only = crate::code_guard::is_chat_only(&session);
         let talk = talk_shaped(&session, cfg);
         let ws = workspace_plan(&session);
         let indexed = |def: &ToolDef| {
@@ -693,7 +707,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
                 || (talk && talk::is_demoted(def.name))
                 || ws.demotes(def.name)
         };
-        let rows = offered_defs(&gate);
+        let rows = offered_defs(&gate, chat_only);
         let selfs = self_rows();
         index = index_lines(&rows, &selfs, &indexed, &crate::mcp::index_rows());
         remember_index(&index);
@@ -746,6 +760,13 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         .trim();
     if name.is_empty() {
         return ToolOutput::err("name is required");
+    }
+    if current_session()
+        .as_deref()
+        .is_some_and(crate::code_guard::is_chat_only)
+        && super::set::is_code_only_tool(name)
+    {
+        return ToolOutput::err(super::set::chat_code_tool_refusal(name));
     }
     // KB-02/KB-04: the `work_*` tools are in neither the stable list nor the
     // index; they load by name only.
@@ -857,7 +878,7 @@ mod tests {
     #[test]
     fn disabled_matches_legacy_tool_list() {
         let gate = chat(false, false);
-        let legacy = legacy_schemas(&gate);
+        let legacy = legacy_schemas(&gate, false);
         let via = schemas_for_settings(&gate, OFF);
         assert_eq!(legacy.len(), via.len());
         let legacy_names: Vec<_> = legacy.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -1317,7 +1338,7 @@ mod tests {
             "work_add",
             "work_archive",
         ];
-        let legacy = serde_json::to_string(&legacy_schemas(&gate)).unwrap();
+        let legacy = serde_json::to_string(&legacy_schemas(&gate, false)).unwrap();
         for name in work_names {
             assert!(!stable_text.contains(name), "{name} is in the stable list");
             assert!(!legacy.contains(name), "{name} is in the legacy list");
@@ -1708,6 +1729,71 @@ mod tests {
                 .any(|n| n == "search_tool" || n == "use_tool"),
             "{offered:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_only_session_excludes_and_refuses_all_coding_tools_while_code_keeps_them() {
+        let dir = crate::harness::test_dir("registry-chat-isolation");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let chat_session = "conv-chat-isolation-test";
+        let code_session = "conv-code-isolation-test";
+        crate::code_guard::set_chat_only(chat_session, true);
+        crate::code_guard::set_chat_only(code_session, false);
+
+        let gate = Gate {
+            mode: crate::gate::PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let chat_defs = offered_defs(&gate, true);
+        let chat_names: Vec<&str> = chat_defs.iter().map(|d| d.name).collect();
+        bind_session(chat_session);
+        for forbidden in crate::tools::CODE_ONLY_TOOLS {
+            assert!(
+                !chat_names.contains(forbidden),
+                "chat session must not expose coding tool {forbidden}: {chat_names:?}"
+            );
+            let loaded = run_load_tool_schema(&serde_json::json!({ "name": forbidden }));
+            assert!(
+                loaded.failed,
+                "load_tool_schema should refuse {forbidden} in chat"
+            );
+            assert_eq!(
+                loaded.text,
+                crate::tools::set::chat_code_tool_refusal(forbidden)
+            );
+        }
+
+        // Direct dispatch refusal in chat_only session.
+        let stop = || false;
+        let ctx = crate::tools::ToolCtx {
+            workspace: &dir,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(chat_session),
+        };
+        for forbidden in ["run_terminal_command", "read_file", "write", "search_replace", "grep"] {
+            let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
+            assert!(out.failed, "dispatch must refuse {forbidden} in chat");
+            assert_eq!(out.text, crate::tools::set::chat_code_tool_refusal(forbidden));
+        }
+
+        // Code session still receives coding tools.
+        let code_defs = offered_defs(&gate, false);
+        let code_names: Vec<&str> = code_defs.iter().map(|d| d.name).collect();
+        for expected in ["read_file", "run_terminal_command", "search_replace", "grep"] {
+            assert!(
+                code_names.contains(&expected),
+                "code session should expose {expected}: {code_names:?}"
+            );
+        }
+
+        crate::code_guard::set_chat_only(chat_session, false);
+        crate::code_guard::set_chat_only(code_session, false);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

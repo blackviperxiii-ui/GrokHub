@@ -842,14 +842,27 @@ fn tell_display(window: &tauri::WebviewWindow) {
     });
 }
 
+/// True when `conversation_id` belongs to a Code tab session (in-memory, on-disk mark, or guard).
+fn is_code_session(state: &ShellState, conversation_id: Option<&str>) -> bool {
+    conversation_id.is_some_and(|id| {
+        state.code_sessions.holds(id)
+            || code_sessions::is_code_marked(&state.config_dir, id)
+            || grokhub_agent::code_guard::is_set(id)
+    })
+}
+
 /// The composer's command list for a draft that starts with `/`.
 #[tauri::command]
 async fn slash_hits(
     state: State<'_, ShellState>,
     draft: String,
+    conversation_id: Option<String>,
+    code_session: Option<bool>,
 ) -> Result<Vec<slash::Hit>, String> {
     let config_dir = state.config_dir.clone();
     let work = workspace(&state);
+    let coding =
+        code_session.unwrap_or_else(|| is_code_session(&state, conversation_id.as_deref()));
     off_main(move || {
         let home = grokhub_core::user_home();
         slash::hits_with(
@@ -859,6 +872,7 @@ async fn slash_hits(
                 config_dir: &config_dir,
                 workspace: &work,
                 home: home.as_deref(),
+                code_session: coding,
             }),
         )
     })
@@ -911,7 +925,20 @@ fn run_slash_line(
             }
         }
     }
+    let code_session = !remote && is_code_session(state, conversation_id);
     let action = slash::parse(line, remote)?;
+    if !code_session {
+        if let Some(word) = slash::command_word(line) {
+            if slash::is_code_only_command(&word) {
+                return Err(format!("{word} is only available in Code."));
+            }
+        }
+    }
+    if code_session && slash::command_word(line).as_deref() == Some("/help") {
+        return Ok(slash::Effect::Notice {
+            text: slash::help_for(true),
+        });
+    }
     if conversation_id.is_some_and(grokhub_agent::scratch::is_scratch)
         && slash::writes_memory(&action)
     {
@@ -949,6 +976,7 @@ fn run_slash_line(
             conversation_id,
             bound: &bound,
             owned,
+            code_session,
         },
     )?;
     if let Some(path) = done.workspace {
@@ -9027,6 +9055,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                     config_dir: &state.config_dir,
                     workspace: &work,
                     home: home.as_deref(),
+                    code_session: false,
                 }),
             ))
         }
