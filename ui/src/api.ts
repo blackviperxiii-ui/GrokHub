@@ -4435,9 +4435,15 @@ export interface DailyDropSettings {
   rss: boolean;
 }
 
+/** Kept as stored; no Settings control reads or changes it. */
 export interface HobbyPathSettings {
-  tips: boolean;
-  projects: boolean;
+  printing3d?: boolean;
+  modeling3d?: boolean;
+  rust?: boolean;
+  gameModding?: boolean;
+  digitalArt?: boolean;
+  cad?: boolean;
+  dailyMax?: number;
 }
 
 export interface PulseSourcesView {

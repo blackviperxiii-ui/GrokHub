@@ -91,15 +91,18 @@ export function SteamPulseSources() {
     );
   }
 
-  function idSaved(module: "achievements" | "deals") {
+  async function checkOn(current: SteamPulse) {
+    let next = current;
+    if (current.wishlistOn) next = await steamCheckNow("deals");
+    if (current.achievementsOn) next = await steamCheckNow("achievements");
+    return next;
+  }
+
+  function idSaved(current: SteamPulse) {
     return (
       <div className="labs-row">
         <span className="note">{STEAM_ID_SAVED}</span>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void run(() => steamCheckNow(module))}
-        >
+        <button type="button" disabled={busy} onClick={() => void run(() => checkOn(current))}>
           Check now
         </button>
         <button type="button" disabled={busy} onClick={() => void run(() => forgetSteamId())}>
@@ -131,7 +134,6 @@ export function SteamPulseSources() {
             {page.wishlistOn && (
               <div className="steam-source-detail">
                 <p className="note">{WISHLIST_HELP}</p>
-                {page.hasId ? idSaved("deals") : idEntry()}
                 <label>
                   Alert on
                   <select
@@ -163,12 +165,16 @@ export function SteamPulseSources() {
             {page.achievementsOn && (
               <div className="steam-source-detail">
                 <p className="note">{ACHIEVEMENTS_HELP}</p>
-                {page.hasId ? idSaved("achievements") : idEntry()}
                 {page.achPrivate && <p className="note">{ACH_PRIVATE}</p>}
                 {page.achNote && <p className="note">{page.achNote}</p>}
               </div>
             )}
           </div>
+          {(page.wishlistOn || page.achievementsOn) && (
+            <div className="steam-source-detail" role="group" aria-label="Steam account">
+              {page.hasId ? idSaved(page) : idEntry()}
+            </div>
+          )}
         </>
       )}
     </div>
