@@ -1,0 +1,1 @@
+- Marketplace → Plugins: a failed install, trust, turn-on or fetch now shows as an error instead of a success note, says what a slow install or fetch is doing, and installing from the list no longer clears a bundle source the user typed. A plugin list that fails to load has a Try again button.
