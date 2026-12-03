@@ -74,6 +74,9 @@ vi.mock("./LivingWall", () => ({ LivingWall: () => <p>Living wall row</p> }));
 vi.mock("./PriorityServiceTier", () => ({
   PriorityServiceTier: () => <p>Priority service tier row</p>,
 }));
+vi.mock("./BotDesktop", () => ({
+  BotDesktop: () => <p>Bot desktop row</p>,
+}));
 vi.mock("./SteamPulseSources", () => ({ SteamPulseSources: () => <p>Steam Pulse sources</p> }));
 vi.mock("./LocalModelsSource", () => ({ LocalModelsSource: () => <p>Local models source</p> }));
 vi.mock("./KnowMe", () => ({ KnowMe: () => <p>Know me panel</p> }));
@@ -184,9 +187,7 @@ describe("Settings", () => {
     expect(screen.queryByLabelText(/keeps Nyx Agent in the tray/)).toBeNull();
 
     await openSection("Defaults");
-    await userEvent.type(screen.getByLabelText("Work folder"), "/work");
-    await userEvent.selectOptions(screen.getByLabelText("When the AI wants to change things"), "always");
-    await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
+    await userEvent.type(screen.getByLabelText("Work folder"), "/work{Enter}");
     expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
     await openSection("Behavior");
     await userEvent.click(screen.getByRole("button", { name: "Behavior panel" }));
@@ -722,5 +723,30 @@ describe("Settings", () => {
     await userEvent.click(proxyCheckbox);
     expect(api.setGrokCliProxy).toHaveBeenCalledWith(false);
     expect(await screen.findByText("proxy toggle failed")).toBeVisible();
+  });
+
+  it("shows Priority service tier only when an xAI API key is saved", async () => {
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+    expect(await screen.findByText("No key saved yet.")).toBeInTheDocument();
+    expect(screen.queryByText("Priority service tier row")).toBeNull();
+    unmount();
+
+    api.getSettings.mockResolvedValue(shape({ hasApiKey: true }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+    expect(await screen.findByText("A key is saved.")).toBeInTheDocument();
+    expect(screen.getByText("Priority service tier row")).toBeInTheDocument();
+  });
+
+  it("shows Bot Desktop only when desktop control is on", async () => {
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
+    expect(screen.queryByText("Bot desktop row")).toBeNull();
+    unmount();
+
+    api.getSettings.mockResolvedValue(shape({ desktopControl: true }));
+    render(<Settings caps={DESKTOP} />);
+    expect(await screen.findByText("Bot desktop row")).toBeInTheDocument();
   });
 });

@@ -409,7 +409,7 @@ export function Settings({
         </Toggle>
         {settings?.desktopControl && <p className="note warn">{DESKTOP_NOTE}</p>}
         {globalHalt !== null && <p className="note">{globalHalt ? HALT_KEYS_NOTE : HALT_KEYS_LOCAL}</p>}
-        <BotDesktop />
+        {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
       </>
@@ -471,7 +471,7 @@ export function Settings({
             onChange={setSettings}
           />
         )}
-        <PriorityServiceTier />
+        {loaded.hasApiKey && <PriorityServiceTier />}
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>
           <p>{loaded.hasApiKey ? "A key is saved." : "No key saved yet."}</p>
