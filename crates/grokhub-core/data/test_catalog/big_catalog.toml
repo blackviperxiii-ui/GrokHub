@@ -1,0 +1,91 @@
+# Synthetic test catalog fixture for `kind = "big"` rows (AC-1 / AC-2 / AC-4).
+# Kept separate from `data/test_catalog/local_catalog.toml` because that file
+# is cryptographically signed by `SHA256SUMS.minisig`.
+
+version = 9
+
+[[model]]
+id = "test-big-moe-1"
+name = "Test Big MoE 1"
+kind = "big"
+repo = "bartowski/test-big-moe-1-GGUF"
+revision = "0123456789abcdef0123456789abcdef01234567"
+uploader = "bartowski"
+evidence = "published"
+quant = "Q4_K_M"
+license = "Apache 2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+badges = ["Big", "MoE"]
+tier = "T4"
+route = "chat"
+ctx_default = 8192
+run_mb = 40000
+mem_mb = 40000
+disk_mb = 32000
+needs_avx2 = true
+optional = false
+use_case = "general-chat"
+min_budget = { gpu = 8192, unified = 32768, cpu = 32768 }
+tok_s = { gpu = 18, unified = 16, cpu = 8 }
+
+[model.abliterated]
+by = "heretic"
+method = "heretic"
+
+[[model.shards]]
+file = "test-big-moe-1-00001-of-00002.gguf"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+bytes = 17179869184
+place = "mem"
+
+[[model.shards]]
+file = "test-big-moe-1-00002-of-00002.gguf"
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+bytes = 16384000000
+place = "disk"
+
+[[model]]
+id = "test-big-moe-2"
+name = "Test Big MoE 2"
+kind = "big"
+repo = "unsloth/test-big-moe-2-GGUF"
+revision = "fedcba9876543210fedcba9876543210fedcba98"
+uploader = "unsloth"
+evidence = "none"
+quant = "UD-Q3_K_XL"
+license = "MIT"
+license_url = "https://opensource.org/licenses/MIT"
+badges = ["Big", "MoE"]
+tier = "T5"
+route = "coding"
+ctx_default = 8192
+run_mb = 60000
+mem_mb = 60000
+disk_mb = 48000
+needs_avx2 = true
+optional = true
+use_case = "coding"
+min_budget = { gpu = 12288, unified = 49152, cpu = 49152 }
+tok_s = { gpu = 14, unified = 12, cpu = 6 }
+
+[model.abliterated]
+by = "heretic"
+method = "heretic"
+
+[[model.shards]]
+file = "test-big-moe-2-00001-of-00003.gguf"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+bytes = 1073741824
+place = "mem"
+
+[[model.shards]]
+file = "test-big-moe-2-00002-of-00003.gguf"
+sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+bytes = 2147483648
+place = "disk"
+
+[[model.shards]]
+file = "test-big-moe-2-00003-of-00003.gguf"
+sha256 = "3333333333333333333333333333333333333333333333333333333333333333"
+bytes = 3221225472
+place = "disk"

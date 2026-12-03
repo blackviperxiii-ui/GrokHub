@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use super::*;
-use crate::route::local_autoconfig::{autoconfig, KvType, Overrides};
+use crate::route::local_autoconfig::{autoconfig, KvType, Overrides, Placement};
 use grokhub_core::local_draft::Verdict;
 use grokhub_core::local_picker::CpuSimd;
 use grokhub_core::local_profile::{Backend, CpuInfo, Gpu, GpuVendor, PowerInfo, Thermal};
@@ -62,6 +62,7 @@ fn gemma_12b(tokenizer: Option<String>) -> GgufMeta {
         key_length: 256,
         value_length: 256,
         expert_count: 0,
+        expert_bytes: 0,
         file_mb: 7_039,
         tokenizer,
         nextn_layers: 0,
@@ -85,6 +86,7 @@ fn gemma_e2b() -> GgufMeta {
         key_length: 256,
         value_length: 256,
         expert_count: 0,
+        expert_bytes: 0,
         file_mb: 3_100,
         tokenizer: None,
         nextn_layers: 0,
@@ -212,9 +214,10 @@ fn a_drafter_fits_beside_a_moe_with_experts_in_ram() {
         &Overrides::default(),
         Some(&e2b),
     );
+    assert!(pair.fit);
     assert_eq!(
-        (pair.ngl, pair.all_layers, pair.n_cpu_moe, pair.ctx),
-        (31, 31, Some(24), 16_384)
+        (pair.ngl, pair.all_layers, pair.n_cpu_moe, pair.fallback_offload, pair.ctx),
+        (31, 31, None, Some((31, Some(24))), 16_384)
     );
     assert_eq!(fits(&card, &moe, &pair, GovState::Normal, &e2b), Some(true));
     // The experts held in RAM must fit there too.
@@ -547,15 +550,22 @@ fn every_launch_flag_is_live_in(help: &str) {
     // and each kind of draft.
     let full = |d: DraftArgs| LaunchArgs {
         backend: Backend::Vulkan,
+        fit: false,
+        placement: Placement::Split,
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: Some(4),
+        experts_mb: None,
+        fallback_offload: None,
         ctx: 16_384,
         kv: KvType::Q8,
         threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
         mlock: true,
+        ple: None,
+        rocm_table: false,
+        device: None,
         tensor_split: Some(vec![3, 1]),
         draft: Some(Box::new(d)),
         cpu_only: false,

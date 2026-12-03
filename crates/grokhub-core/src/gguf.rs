@@ -43,11 +43,18 @@ pub struct GgufMeta {
     /// Sliding-window layers' key and value widths when they differ (0: same).
     pub key_length_swa: u32,
     pub value_length_swa: u32,
+    /// Total bytes of MoE routed-expert tensors (`ffn_*_exps`) in the tensor table;
+    /// 0 when absent.
+    pub expert_bytes: u64,
 }
 
 impl GgufMeta {
     pub fn is_moe(&self) -> bool {
         self.expert_count > 1
+    }
+
+    pub fn expert_mb(&self) -> u64 {
+        self.expert_bytes / (1_024 * 1_024)
     }
 
     fn head_dim(&self) -> u32 {
@@ -342,10 +349,17 @@ fn value(
     }
 }
 
+/// True for MoE routed-expert tensors (`ffn_*_exps`), excluding shared experts
+/// (`ffn_*_shexp`).
+fn is_expert_tensor(name: &str) -> bool {
+    name.split('.')
+        .any(|seg| seg.starts_with("ffn_") && seg.ends_with("_exps"))
+}
+
 fn parse_inner(
     r: &mut impl Read,
     file_bytes: u64,
-    read_tensors: bool,
+    allow_split_continuation: bool,
 ) -> Result<GgufScanInfo, String> {
     let mut r = CountRead { inner: r, read: 0 };
     let mut magic = [0u8; 4];
@@ -408,7 +422,7 @@ fn parse_inner(
             .map_or(0, |(_, v)| u32::try_from(*v).unwrap_or(u32::MAX))
     };
     let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
-    if arch.is_empty() && !(read_tensors && is_split_continuation) {
+    if arch.is_empty() && !(allow_split_continuation && is_split_continuation) {
         return Err("GGUF header has no general.architecture".into());
     }
     let alignment = ints
@@ -420,10 +434,11 @@ fn parse_inner(
     }
 
     let mut data_end = r.read;
-    if read_tensors && tensors > 0 {
+    let mut expert_bytes: u64 = 0;
+    if tensors > 0 {
         let mut max_tensor_end: u64 = 0;
         for _ in 0..tensors {
-            let _name = string(&mut r)?;
+            let name = string(&mut r)?;
             let n_dims = u32_le(&mut r)?;
             if n_dims == 0 || n_dims > MAX_DIMS {
                 return Err(format!("invalid GGUF tensor dims {n_dims}"));
@@ -447,6 +462,9 @@ fn parse_inner(
             let tensor_bytes = blocks
                 .checked_mul(type_size)
                 .ok_or_else(|| "GGUF tensor byte size overflows".to_string())?;
+            if is_expert_tensor(&name) {
+                expert_bytes = expert_bytes.saturating_add(tensor_bytes);
+            }
             let end = offset
                 .checked_add(tensor_bytes)
                 .ok_or_else(|| "GGUF tensor offset overflows".to_string())?;
@@ -493,6 +511,7 @@ fn parse_inner(
         key_length_swa: get("attention.key_length_swa"),
         value_length_swa: get("attention.value_length_swa"),
         arch,
+        expert_bytes,
     };
     Ok(GgufScanInfo {
         meta,
@@ -638,6 +657,7 @@ mod tests {
                 kv_heads: vec![8, 8, 16, 8],
                 key_length_swa: 0,
                 value_length_swa: 0,
+                expert_bytes: 0,
             }
         );
         assert_eq!(
@@ -868,5 +888,36 @@ mod tests {
         assert!(ggml_type_layout(4).is_err());
         assert!(ggml_type_layout(31).is_err());
         assert!(ggml_type_layout(44).is_err());
+    }
+
+    #[test]
+    fn parse_meta_sums_only_moe_routed_expert_tensors() {
+        let h = Header::new()
+            .text("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 2)
+            .u32("qwen3moe.expert_count", 8);
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(4u64.to_le_bytes());
+        raw.extend(h.1.to_le_bytes());
+        raw.extend(&h.0);
+
+        let push_q4k = |buf: &mut Vec<u8>, name: &str, blocks: u64, offset: u64| {
+            buf.extend((name.len() as u64).to_le_bytes());
+            buf.extend(name.as_bytes());
+            buf.extend(2u32.to_le_bytes());
+            buf.extend(256u64.to_le_bytes());
+            buf.extend(blocks.to_le_bytes());
+            buf.extend(12u32.to_le_bytes()); // Q4_K: 256 elems = 144 bytes
+            buf.extend(offset.to_le_bytes());
+        };
+        push_q4k(&mut raw, "blk.0.attn_q.weight", 4, 0); // dense: 576 bytes (excluded)
+        push_q4k(&mut raw, "blk.0.ffn_gate_exps.weight", 10, 576); // expert: 1_440 bytes
+        push_q4k(&mut raw, "blk.0.ffn_down_exps.weight", 20, 2_016); // expert: 2_880 bytes
+        push_q4k(&mut raw, "blk.0.ffn_gate_shexp.weight", 5, 4_896); // shared expert: 720 bytes (excluded)
+
+        let meta = parse_meta(&mut raw.as_slice(), 100 * 1_024 * 1_024).unwrap();
+        assert_eq!(meta.expert_bytes, 4_320);
+        assert!(meta.is_moe());
     }
 }

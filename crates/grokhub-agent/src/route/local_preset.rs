@@ -327,15 +327,22 @@ mod tests {
 
         let launch = LaunchArgs {
             backend: Backend::Cpu,
+            fit: false,
+            placement: crate::route::local_autoconfig::Placement::Gpu,
             ngl: 32,
             all_layers: 32,
             n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 16_384,
             kv: KvType::Q8,
             threads: 8,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: None,
             draft: Some(Box::new(DraftArgs {
                 kind: DraftKind::Simple,

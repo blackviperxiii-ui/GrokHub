@@ -57,7 +57,7 @@ pub fn good_for(m: &LocalModel) -> String {
             Some(pair) => format!("Lets {} see pictures on this PC.", pair.name),
             None => "Lets a chat model see pictures on this PC.".into(),
         },
-        ModelKind::Chat => match m.run_mb {
+        ModelKind::Chat | ModelKind::Big => match m.run_mb {
             0..=5_000 => "Quick chats and background tasks, even on a laptop.",
             5_001..=9_000 => "Everyday chat and writing on a mid-range PC.",
             9_001..=18_000 => "Longer tasks and stronger answers.",
@@ -77,7 +77,7 @@ pub fn row_line(r: &Row) -> String {
     let mut line = format!(
         "{} · {} · {}",
         r.model.name,
-        ls::size_label(r.model.download_mb),
+        ls::size_label(ls::total_download_mb(r.model)),
         r.fit.label()
     );
     line.push_str(" · ");
@@ -169,11 +169,12 @@ pub fn queue(
         .count();
     let mut out: Vec<&'static LocalModel> = Vec::new();
     let mut take = |m: &'static LocalModel, out: &mut Vec<&'static LocalModel>| -> bool {
+        let need = ls::total_download_mb(m);
         if let Some(left) = room.as_mut() {
-            if *left < m.download_mb {
+            if *left < need {
                 return false;
             }
-            *left -= m.download_mb;
+            *left -= need;
         }
         out.push(m);
         true
@@ -215,7 +216,7 @@ pub fn queue(
 
 /// The Download all button's line: how many and how big.
 pub fn queue_line(q: &[&LocalModel]) -> String {
-    let mb: u64 = q.iter().map(|m| m.download_mb).sum();
+    let mb: u64 = q.iter().map(|m| ls::total_download_mb(m)).sum();
     match q.len() {
         0 => "Everything that fits is downloaded.".into(),
         1 => format!("1 model, {}.", ls::size_label(mb)),

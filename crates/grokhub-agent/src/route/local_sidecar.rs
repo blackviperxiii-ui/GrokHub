@@ -595,6 +595,25 @@ fn select_launch_args(
     (spawn_args(model, host, port, launch, bare_cpu), false, None)
 }
 
+/// Per-launch child environment variables (HIP device pinning and Windows
+/// ROCm SSD-table hints).
+pub fn apply_launch_env(cmd: &mut Command, launch: Option<&LaunchArgs>, windows: bool) {
+    if let Some(l) = launch {
+        if let Some(p) = autoconfig::profile() {
+            cmd.envs(super::local_flags::hip_visible_env(
+                l.backend,
+                &p.gpus,
+                |k| std::env::var_os(k).is_some(),
+            ));
+        }
+        cmd.envs(super::local_flags::rocm_table_env_for(
+            windows,
+            l.backend,
+            l.rocm_table || l.ple.is_some(),
+        ));
+    }
+}
+
 /// Spawns llama-server. Router mode (one server for the chat and embedding
 /// models) is used when `router_ok`, the engine has it and there is more than
 /// one model; the `bool` says whether it was, and the `Option<String>` is the
@@ -645,8 +664,8 @@ fn spawn_llama(
     if let Some(l) = launch {
         let file_mb = std::fs::metadata(model).map_or(0, |m| m.len()) / (1024 * 1024);
         let facts = super::local_warm::LoadFacts {
-            whole_on_gpu: !l.cpu_only && l.ngl >= l.all_layers && l.n_cpu_moe.is_none(),
-            mlock: l.mlock,
+            whole_on_gpu: l.whole_on_gpu(),
+            mlock: l.mlock && l.ple.is_none(),
             file_mb,
             free_ram_mb: autoconfig::free_now().ram_free_mb,
             cached_pct: super::local_warm::resident_pct(model),
@@ -654,7 +673,7 @@ fn spawn_llama(
                 .lines()
                 .any(|l| l.contains("--load-mode") && l.contains("dio")),
         };
-        if super::local_warm::direct_load(facts) {
+        if l.ple.is_none() && super::local_warm::direct_load(facts) {
             args.extend(["--load-mode".to_string(), "dio".to_string()]);
         }
         let options = super::local_flags::engine_options(binary);
@@ -677,16 +696,7 @@ fn spawn_llama(
     cmd.envs(super::local_warm::cache_env(|k| {
         std::env::var_os(k).is_some()
     }));
-    // ROCm: hide the iGPU so HIP can't crash on it; leave a user value alone.
-    if let Some(l) = launch {
-        if let Some(p) = autoconfig::profile() {
-            cmd.envs(super::local_flags::hip_visible_env(
-                l.backend,
-                &p.gpus,
-                |k| std::env::var_os(k).is_some(),
-            ));
-        }
-    }
+    apply_launch_env(&mut cmd, launch, cfg!(target_os = "windows"));
     if run.low_priority {
         super::local_flags::below_normal(&mut cmd);
     }
@@ -839,7 +849,7 @@ fn engine_died(err: &str) -> bool {
 pub fn retry_on_cpu(err: &str, log: &str, launch: Option<&LaunchArgs>, bare_cpu: bool) -> bool {
     let died = engine_died(err);
     let on_gpu = match launch {
-        Some(l) => !l.cpu_only,
+        Some(l) => !l.cpu_only && !l.fit,
         None => !bare_cpu,
     };
     died && on_gpu && !autoconfig::oom_in_log(log)
@@ -1015,7 +1025,7 @@ fn start_planned(
                         let _ = autoconfig::clean_start(dir, key, l.all_layers);
                     }
                     if let Some(tag) = &l.run.tune {
-                        let on_gpu = !l.cpu_only && l.ngl > 0;
+                        let on_gpu = !l.cpu_only && (l.fit || l.ngl > 0);
                         let headroom = on_gpu
                             .then(|| autoconfig::free_now().vram_free_mb)
                             .flatten();
@@ -1057,6 +1067,14 @@ fn start_planned(
             }
             None => {}
         }
+        if let Some(prev) = launch
+            .as_ref()
+            .filter(|l| l.fit && !autoconfig::oom_in_log(&log))
+        {
+            health::log("fit_fallback", Some(&err));
+            launch = Some(autoconfig::fallback_from_fit(prev));
+            continue;
+        }
         if gpu_err.is_none() && retry_on_cpu(&err, &log, launch.as_ref(), bare_cpu) {
             gpu_err = Some(err);
             match launch.as_ref() {
@@ -1075,7 +1093,7 @@ fn start_planned(
         };
         attempt += 1;
         match autoconfig::after_oom(prev, attempt) {
-            Retry::Again(next) => launch = Some(next),
+            Retry::Again(next) => launch = Some(*next),
             Retry::SmallerModel => {
                 let smaller = autoconfig::catalog_model_for(&paths.model)
                     .and_then(|m| autoconfig::next_smaller(m.id))
@@ -4281,15 +4299,22 @@ mod tests {
     fn gpu_launch() -> LaunchArgs {
         LaunchArgs {
             backend: grokhub_core::local_profile::Backend::Vulkan,
+            fit: false,
+            placement: autoconfig::Placement::Split,
             ngl: 49,
             all_layers: 49,
             n_cpu_moe: Some(4),
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 8192,
             kv: autoconfig::KvType::Q8,
             threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: Some(vec![3, 1]),
             draft: None,
             cpu_only: false,
@@ -4325,6 +4350,13 @@ mod tests {
         // A crash while a GPU was in play: try the CPU.
         assert!(retry_on_cpu(died, vk, Some(&gpu), false));
         assert!(retry_on_cpu(died, "", None, false));
+        // `--fit on` falls back via `fallback_from_fit` before retrying CPU.
+        let fit_launch = LaunchArgs {
+            fit: true,
+            fallback_offload: Some((49, Some(10))),
+            ..gpu.clone()
+        };
+        assert!(!retry_on_cpu(died, vk, Some(&fit_launch), false));
         // Already on the CPU: nothing left to drop.
         assert!(!retry_on_cpu(died, vk, Some(&cpu), false));
         assert!(!retry_on_cpu(died, vk, None, true));
@@ -4914,15 +4946,22 @@ mod tests {
     fn llama_command_passes_api_key_only_in_child_environment() {
         let launch = LaunchArgs {
             backend: grokhub_core::local_profile::Backend::Cpu,
+            fit: false,
+            placement: autoconfig::Placement::Cpu,
             ngl: 0,
             all_layers: 1,
             n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 4096,
             kv: autoconfig::KvType::Q8,
             threads: 2,
             threads_batch: None,
             flash_attn: false,
             mlock: false,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: None,
             draft: None,
             cpu_only: false,
@@ -4964,6 +5003,69 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
         assert!(args.windows(2).any(|w| w == ["-c", "16384"]));
         assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
+    }
+
+    #[test]
+    fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
+        let launch = LaunchArgs {
+            backend: grokhub_core::local_profile::Backend::Rocm,
+            fit: true,
+            placement: autoconfig::Placement::Split,
+            ngl: 31,
+            all_layers: 31,
+            n_cpu_moe: None,
+            experts_mb: Some(12_000),
+            fallback_offload: Some((31, Some(10))),
+            ctx: 16_384,
+            kv: autoconfig::KvType::Q8,
+            threads: 8,
+            threads_batch: None,
+            flash_attn: true,
+            mlock: true,
+            ple: Some(std::path::PathBuf::from("/tmp/m-ple.gguf")),
+            rocm_table: true,
+            device: None,
+            tensor_split: None,
+            draft: None,
+            cpu_only: false,
+            run: Default::default(),
+            projector: None,
+        };
+        let args = llama_args_with_launch(
+            Path::new("/tmp/m.gguf"),
+            "127.0.0.1",
+            8080,
+            &launch,
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-ot", "per_layer_token_embd=CPU"]),
+            "missing -ot per_layer_token_embd=CPU in {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "mmap+mlock"));
+
+        let mut win_cmd = Command::new("llama-server");
+        apply_launch_env(&mut win_cmd, Some(&launch), true);
+        let win_envs: Vec<(String, String)> = win_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            win_envs,
+            vec![
+                ("GGML_CUDA_NO_PINNED".to_string(), "1".to_string()),
+                ("LLAMA_MMAP_RANDOM".to_string(), "1".to_string()),
+            ]
+        );
+
+        let mut linux_cmd = Command::new("llama-server");
+        apply_launch_env(&mut linux_cmd, Some(&launch), false);
+        assert_eq!(linux_cmd.get_envs().count(), 0);
     }
 
     #[test]

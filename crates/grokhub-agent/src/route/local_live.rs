@@ -56,8 +56,14 @@ pub fn place_of(a: Option<&LaunchArgs>, bare_cpu: bool) -> Place {
     match a {
         _ if bare_cpu => Place::Cpu,
         None => Place::Gpu,
-        Some(a) if a.cpu_only || a.ngl == 0 => Place::Cpu,
-        Some(a) if a.ngl >= a.all_layers && a.n_cpu_moe.is_none() => Place::Gpu,
+        Some(a)
+            if a.cpu_only
+                || a.placement == super::local_autoconfig::Placement::Cpu
+                || (!a.fit && a.ngl == 0) =>
+        {
+            Place::Cpu
+        }
+        Some(a) if a.whole_on_gpu() => Place::Gpu,
         Some(a) => Place::Split {
             on_gpu: a.ngl.min(a.all_layers),
             all: a.all_layers,

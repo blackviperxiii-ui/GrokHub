@@ -78,21 +78,47 @@ pub struct Overrides {
     pub kv: Option<KvType>,
 }
 
+/// Where weights and experts sit at runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Every layer and expert sits on the GPU.
+    #[default]
+    Gpu,
+    /// Partial offload or `--fit on` spanning GPU and RAM.
+    Split,
+    /// Every layer runs on the CPU (`--device none`).
+    Cpu,
+}
+
 /// The `llama-server` flags one launch uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub backend: Backend,
+    /// Launch with `--fit on` first (omits `-ngl` and `--n-cpu-moe`).
+    pub fit: bool,
+    /// Runtime placement (`Gpu`, `Split`, `Cpu`).
+    pub placement: Placement,
     /// Layers on the GPU; `block_count + 1` is every layer plus the output.
     pub ngl: u32,
     pub all_layers: u32,
     /// MoE: layers whose experts stay in RAM (`--n-cpu-moe`).
     pub n_cpu_moe: Option<u32>,
+    /// Exact total MoE expert tensor size in MiB from GGUF (`ffn_*_exps`).
+    pub experts_mb: Option<u64>,
+    /// Computed `(ngl, n_cpu_moe)` fallback if `--fit on` fails or is benched slow.
+    pub fallback_offload: Option<(u32, Option<u32>)>,
     pub ctx: u32,
     pub kv: KvType,
     pub threads: u32,
     pub threads_batch: Option<u32>,
     pub flash_attn: bool,
     pub mlock: bool,
+    /// SSD table shard path (`--load-mode mmap --lazy-mode on --ple <path>`).
+    pub ple: Option<PathBuf>,
+    /// Windows ROCm table-row override (`-ot per_layer_token_embd=CPU` + env vars).
+    pub rocm_table: bool,
+    /// Explicit `--device <id>` (for Vulkan when both iGPU and dGPU exist).
+    pub device: Option<String>,
     pub tensor_split: Option<Vec<u64>>,
     /// Speculative decoding, when [`local_spec::plan`] turned it on.
     pub draft: Option<Box<DraftArgs>>,
@@ -140,10 +166,22 @@ pub fn projector_mb(bytes: u64) -> u64 {
 }
 
 impl LaunchArgs {
+    /// True only when every layer and every expert sits on the GPU (neither
+    /// partial offload nor a `--fit on` split).
+    pub fn whole_on_gpu(&self) -> bool {
+        !self.cpu_only
+            && self.placement == Placement::Gpu
+            && self.ngl >= self.all_layers
+            && self.n_cpu_moe.is_none()
+    }
+
     pub fn to_args(&self) -> Vec<String> {
-        let mut a = vec![
-            "-ngl".to_string(),
-            self.ngl.to_string(),
+        let mut a = if self.fit && !self.cpu_only {
+            vec!["--fit".to_string(), "on".into()]
+        } else {
+            vec!["-ngl".to_string(), self.ngl.to_string()]
+        };
+        a.extend([
             "-c".into(),
             self.ctx.to_string(),
             "--threads".into(),
@@ -154,18 +192,37 @@ impl LaunchArgs {
             self.kv.flag().into(),
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
-        ];
-        if let Some(n) = self.n_cpu_moe {
-            a.extend(["--n-cpu-moe".into(), n.to_string()]);
+        ]);
+        if !self.fit || self.cpu_only {
+            if let Some(n) = self.n_cpu_moe {
+                a.extend(["--n-cpu-moe".into(), n.to_string()]);
+            }
         }
         if let Some(t) = self.threads_batch {
             a.extend(["--threads-batch".into(), t.to_string()]);
         }
-        if self.mlock {
+        if let Some(ple) = &self.ple {
+            // SSD table rows stream lazily via mmap + --ple; never combine with mlock.
+            a.extend([
+                "--load-mode".into(),
+                "mmap".into(),
+                "--lazy-mode".into(),
+                "on".into(),
+                "--ple".into(),
+                ple.display().to_string(),
+            ]);
+        } else if self.mlock {
             // The pinned engine folds `--mlock` into the load mode.
             a.extend(["--load-mode".into(), "mmap+mlock".into()]);
         }
-        if let Some(split) = self.tensor_split.as_ref().filter(|_| self.ngl > 0) {
+        if self.rocm_table {
+            a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
+        }
+        if let Some(split) = self
+            .tensor_split
+            .as_ref()
+            .filter(|_| !self.cpu_only && (self.fit || self.ngl > 0))
+        {
             let s: Vec<String> = split.iter().map(u64::to_string).collect();
             a.extend(["--split-mode".into(), "layer".into()]);
             a.extend(["--tensor-split".into(), s.join(",")]);
@@ -175,12 +232,15 @@ impl LaunchArgs {
             a.extend(d.to_args());
         }
         if let Some(v) = &self.projector {
-            a.extend(v.to_args(self.cpu_only || self.ngl == 0));
+            let on_cpu = self.cpu_only || (!self.fit && self.ngl == 0);
+            a.extend(v.to_args(on_cpu));
         }
         if self.cpu_only {
             // `-ngl 0` alone still lets the GPU take big matmuls; this keeps
             // the engine off every GPU device.
             a.extend(["--device".into(), "none".into()]);
+        } else if let Some(dev) = &self.device {
+            a.extend(["--device".into(), dev.clone()]);
         }
         a.push("--cache-prompt".into());
         a
@@ -194,9 +254,8 @@ pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
     if running == next {
         return true;
     }
-    let whole_gpu = |l: &LaunchArgs| !l.cpu_only && l.ngl >= l.all_layers && l.n_cpu_moe.is_none();
-    whole_gpu(running)
-        && whole_gpu(next)
+    running.whole_on_gpu()
+        && next.whole_on_gpu()
         && LaunchArgs {
             threads: next.threads,
             threads_batch: next.threads_batch,
@@ -204,22 +263,38 @@ pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
         } == *next
 }
 
+/// Exact MoE expert tensor MiB when GGUF parsed them, else `EXPERT_SHARE_PCT` of `file_mb`.
+pub(crate) fn expert_share_mb(meta: &GgufMeta) -> u64 {
+    if meta.expert_bytes > 0 {
+        meta.expert_mb().min(meta.file_mb)
+    } else {
+        meta.file_mb * EXPERT_SHARE_PCT / 100
+    }
+}
+
 /// (GPU, RAM) MB one launch takes, for deciding whether a second server
 /// fits beside the running one during a warm relaunch.
 pub fn launch_need_mb(meta: &GgufMeta, l: &LaunchArgs) -> (u64, u64) {
     let kv = kv_mb_for(meta, l.ctx, l.kv, l.run.seqs());
     let over = overhead_mb(l.ctx);
-    if l.cpu_only || l.ngl == 0 {
+    if l.cpu_only || l.placement == Placement::Cpu || (!l.fit && l.ngl == 0) {
         return (0, meta.file_mb + kv + over);
     }
     let blocks = u64::from(meta.block_count.max(1));
-    let weights_gpu = match l.n_cpu_moe {
-        Some(n) => {
-            let experts = meta.file_mb * EXPERT_SHARE_PCT / 100;
-            let on_gpu = blocks.saturating_sub(u64::from(n).min(blocks));
-            meta.file_mb - experts + experts * on_gpu / blocks
+    let experts = expert_share_mb(meta);
+    let weights_gpu = if let Some(n) = l.n_cpu_moe {
+        let on_gpu = blocks.saturating_sub(u64::from(n).min(blocks));
+        meta.file_mb - experts + experts * on_gpu / blocks
+    } else if l.fit && l.placement == Placement::Split {
+        if let Some((fb_ngl, Some(fb_moe))) = l.fallback_offload {
+            let on_gpu = blocks.saturating_sub(u64::from(fb_moe).min(blocks));
+            let base = (meta.file_mb - experts) + experts * on_gpu / blocks;
+            base * u64::from(fb_ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
+        } else {
+            meta.file_mb - experts
         }
-        None => meta.file_mb * u64::from(l.ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1)),
+    } else {
+        meta.file_mb * u64::from(l.ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
     };
     (weights_gpu + kv + over, meta.file_mb - weights_gpu + 512)
 }
@@ -241,8 +316,13 @@ pub fn fits_beside(now: FreeNow, need: (u64, u64)) -> bool {
 pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
     LaunchArgs {
         backend: Backend::Cpu,
+        fit: false,
+        placement: Placement::Cpu,
         ngl: 0,
         n_cpu_moe: None,
+        fallback_offload: None,
+        rocm_table: false,
+        device: None,
         tensor_split: None,
         draft: prev.draft.as_ref().map(|d| {
             Box::new(DraftArgs {
@@ -252,6 +332,31 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
         }),
         cpu_only: true,
         run: run_with_slots(1),
+        ..prev.clone()
+    }
+}
+
+/// Drop `--fit on` to the computed explicit `-ngl` / `--n-cpu-moe` fallback.
+pub fn fallback_from_fit(prev: &LaunchArgs) -> LaunchArgs {
+    let (ngl, n_cpu_moe) = prev.fallback_offload.unwrap_or(if prev.cpu_only {
+        (0, None)
+    } else {
+        (prev.ngl, prev.n_cpu_moe)
+    });
+    let ngl = ngl.min(prev.all_layers);
+    let placement = if prev.cpu_only || ngl == 0 {
+        Placement::Cpu
+    } else if ngl < prev.all_layers || n_cpu_moe.is_some() {
+        Placement::Split
+    } else {
+        Placement::Gpu
+    };
+    LaunchArgs {
+        fit: false,
+        placement,
+        ngl,
+        n_cpu_moe,
+        fallback_offload: None,
         ..prev.clone()
     }
 }
@@ -373,11 +478,13 @@ fn ctx_steps(
 /// What a launch loads beside the model: the drafter it must load with,
 /// the MB of a vision projector (0 without one), and whether the model
 /// serves coding turns (which raise the Normal target context to 64K).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Beside<'a> {
     drafter: Option<&'a GgufMeta>,
     projector_mb: u64,
     coding: bool,
+    catalog: Option<&'a LocalModel>,
+    ple: Option<PathBuf>,
 }
 
 /// MB one model (or drafter) takes at `ctx`: its file, KV cache and buffers.
@@ -400,7 +507,7 @@ impl Beside<'_> {
 /// the slots `slots(ctx)` gives.
 fn fits(
     meta: &GgufMeta,
-    beside: Beside<'_>,
+    beside: &Beside<'_>,
     ctx: u32,
     kv: KvType,
     total_mb: u64,
@@ -419,7 +526,7 @@ const CPU_CTX_CAP: u32 = 8_192;
 /// only q4 reaches the floor context.
 fn pick_ctx(
     meta: &GgufMeta,
-    beside: Beside<'_>,
+    beside: &Beside<'_>,
     steps: &[u32],
     limit: u64,
     floor: u32,
@@ -466,6 +573,8 @@ pub fn autoconfig(
             drafter: reserve,
             projector_mb: 0,
             coding: false,
+            catalog: None,
+            ple: None,
         },
     )
 }
@@ -490,6 +599,8 @@ pub fn autoconfig_coding(
             drafter: reserve,
             projector_mb: 0,
             coding: true,
+            catalog: None,
+            ple: None,
         },
     )
 }
@@ -519,11 +630,11 @@ fn autoconfig_beside(
     let on_cpu = gpu_mb == 0;
     let slots = |ctx: u32| super::local_flags::slot_count(state, ctx, on_cpu);
     let mut full = (gpu_mb > 0)
-        .then(|| pick_ctx(meta, beside, &steps, gpu_mb, floor, o.kv, &slots))
+        .then(|| pick_ctx(meta, &beside, &steps, gpu_mb, floor, o.kv, &slots))
         .flatten();
     let mut single_slot = false;
     let single = (beside.coding && gpu_mb > 0 && full.map_or(0, |(c, _)| c) < floor)
-        .then(|| pick_ctx(meta, beside, &steps, gpu_mb, floor, o.kv, &|_| 1))
+        .then(|| pick_ctx(meta, &beside, &steps, gpu_mb, floor, o.kv, &|_| 1))
         .flatten();
     if let Some((c1, kv1)) = single.filter(|(c1, _)| *c1 > full.map_or(0, |(c, _)| c)) {
         full = Some((c1, kv1));
@@ -539,7 +650,7 @@ fn autoconfig_beside(
     };
     let capped: Vec<u32> = steps.iter().copied().filter(|c| *c <= cap).collect();
     let (ctx, kv) = full
-        .or_else(|| pick_ctx(meta, beside, &capped, gpu_mb + ram_mb, floor, o.kv, &slots))
+        .or_else(|| pick_ctx(meta, &beside, &capped, gpu_mb + ram_mb, floor, o.kv, &slots))
         .unwrap_or((4_096, o.kv.unwrap_or(KvType::Q4)));
     let all_layers = meta.block_count + 1;
     let seqs = if single_slot && full.is_some() {
@@ -550,8 +661,47 @@ fn autoconfig_beside(
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
     let gpu_left = gpu_mb.saturating_sub(beside.mb(ctx, kv, seqs));
-    let (ngl, n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
-    let ngl = o.ngl.map_or(ngl, |n| n.min(all_layers));
+    let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
+    let fit = gpu_mb > 0
+        && o.ngl.is_none()
+        && (beside.catalog.is_some_and(|m| m.fit)
+            || (meta.is_moe() && meta.file_mb > gpu_mb));
+    let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
+        let p = if computed_n_cpu_moe.is_some() || computed_ngl < all_layers {
+            Placement::Split
+        } else {
+            Placement::Gpu
+        };
+        (
+            all_layers,
+            None,
+            Some((computed_ngl, computed_n_cpu_moe)),
+            p,
+        )
+    } else {
+        let ngl = o.ngl.map_or(computed_ngl, |n| n.min(all_layers));
+        let p = if ngl == 0 {
+            Placement::Cpu
+        } else if ngl < all_layers || computed_n_cpu_moe.is_some() {
+            Placement::Split
+        } else {
+            Placement::Gpu
+        };
+        (ngl, computed_n_cpu_moe, None, p)
+    };
+    let ple = beside.ple.clone().or_else(|| {
+        beside
+            .catalog
+            .and_then(|m| m.disk_shard())
+            .map(|s| PathBuf::from(s.file))
+    });
+    let mlock = if ple.is_some() {
+        false
+    } else {
+        p.free_ram_mb.is_some_and(|free| free > 2 * meta.file_mb)
+    };
+    let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
+    let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
     let p_cores = p.cpu.p_cores.max(1);
     let threads = match state {
         GovState::RampUp => p_cores,
@@ -563,9 +713,13 @@ fn autoconfig_beside(
         .map_or(threads, |t| t.clamp(1, p.cpu.logical.max(1)));
     LaunchArgs {
         backend,
+        fit,
+        placement,
         ngl,
         all_layers,
         n_cpu_moe,
+        experts_mb,
+        fallback_offload,
         ctx,
         kv,
         threads,
@@ -573,7 +727,10 @@ fn autoconfig_beside(
         // llama.cpp refuses a quantized V cache without flash attention, and
         // the CPU backend runs it too.
         flash_attn: true,
-        mlock: p.free_ram_mb.is_some_and(|free| free > 2 * meta.file_mb),
+        mlock,
+        ple,
+        rocm_table,
+        device: None,
         tensor_split: p.device_plan().tensor_split,
         draft: None,
         cpu_only: false,
@@ -607,7 +764,7 @@ fn offload(meta: &GgufMeta, gpu_mb: u64, ctx: u32, kv: KvType, seqs: u32) -> (u3
         return (all, None);
     }
     if meta.is_moe() {
-        let experts = meta.file_mb * EXPERT_SHARE_PCT / 100;
+        let experts = expert_share_mb(meta);
         let dense = meta.file_mb - experts;
         if room >= dense {
             let per_layer = (experts / blocks).max(1);
@@ -642,7 +799,7 @@ pub const MAX_OOM_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retry {
-    Again(LaunchArgs),
+    Again(Box<LaunchArgs>),
     SmallerModel,
 }
 
@@ -655,21 +812,33 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     if attempt > MAX_OOM_RETRIES || prev.draft.is_some() {
         return Retry::SmallerModel;
     }
+    if prev.fit {
+        return Retry::Again(Box::new(fallback_from_fit(prev)));
+    }
     if prev.ngl == 0 {
         return Retry::SmallerModel;
     }
     let blocks = prev.all_layers.saturating_sub(1);
     if let Some(n) = prev.n_cpu_moe.filter(|n| *n < blocks) {
-        return Retry::Again(LaunchArgs {
+        return Retry::Again(Box::new(LaunchArgs {
             n_cpu_moe: Some((n + (blocks / 10).max(1)).min(blocks)),
             ..prev.clone()
-        });
+        }));
     }
-    Retry::Again(LaunchArgs {
-        ngl: (prev.ngl * 9 / 10).min(prev.ngl - 1),
+    let ngl = (prev.ngl * 9 / 10).min(prev.ngl - 1);
+    let placement = if ngl == 0 {
+        Placement::Cpu
+    } else if ngl < prev.all_layers {
+        Placement::Split
+    } else {
+        Placement::Gpu
+    };
+    Retry::Again(Box::new(LaunchArgs {
+        ngl,
         n_cpu_moe: None,
+        placement,
         ..prev.clone()
-    })
+    }))
 }
 
 /// The next smaller catalog model to chat with (never an optional one).
@@ -801,19 +970,36 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
             ..args
         });
     }
+    let ngl = args.ngl.min(t.ngl);
+    let ctx = args.ctx.min(t.ctx);
+    let kv = if t.kv == KvType::Q4 {
+        KvType::Q4
+    } else {
+        args.kv
+    };
+    let n_cpu_moe = match (args.n_cpu_moe, t.n_cpu_moe) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (None, Some(b)) if args.ngl >= t.ngl => Some(b),
+        (a, _) => a,
+    };
+    let has_cap = ngl < args.all_layers || n_cpu_moe.is_some();
+    let fit = args.fit && !has_cap;
+    let placement = if args.cpu_only || (!fit && ngl == 0) {
+        Placement::Cpu
+    } else if has_cap || (fit && args.placement == Placement::Split) {
+        Placement::Split
+    } else {
+        Placement::Gpu
+    };
+    let fallback_offload = if fit { args.fallback_offload } else { None };
     LaunchArgs {
-        ngl: args.ngl.min(t.ngl),
-        ctx: args.ctx.min(t.ctx),
-        kv: if t.kv == KvType::Q4 {
-            KvType::Q4
-        } else {
-            args.kv
-        },
-        n_cpu_moe: match (args.n_cpu_moe, t.n_cpu_moe) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (None, Some(b)) if args.ngl >= t.ngl => Some(b),
-            (a, _) => a,
-        },
+        fit,
+        placement,
+        ngl,
+        ctx,
+        kv,
+        n_cpu_moe,
+        fallback_offload,
         ..args
     }
 }
@@ -1389,10 +1575,18 @@ fn planned_as(
     let pairing = local_spec::pairing(&flags, model, &meta, &dir, &device);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
+    let catalog = catalog_model_for(model);
+    let ple = catalog.and_then(|m| m.disk_shard()).map(|s| {
+        model
+            .parent()
+            .map_or_else(|| PathBuf::from(s.file), |d| d.join(s.file))
+    });
     let beside = Beside {
         drafter: pairing.reserve(),
         projector_mb,
         coding,
+        catalog,
+        ple: ple.clone(),
     };
     let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
     let mut args = match load_tuned(&dir).get(&key) {
@@ -1409,6 +1603,10 @@ fn planned_as(
         Some(t) => apply_tuned(args, t),
         None => args,
     };
+    if args.backend == Backend::Vulkan && !args.cpu_only {
+        let devices = super::local_flags::list_devices_text(binary);
+        args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
+    }
     // The drafter's room check counts the projector too.
     args.projector = projector.cloned().map(Box::new);
     let launch = |args: &LaunchArgs, device: &str, pairing: local_spec::Pairing| {
@@ -1447,6 +1645,8 @@ fn planned_as(
                 drafter: Some(d),
                 projector_mb,
                 coding,
+                catalog,
+                ple: ple.clone(),
             };
             let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
             args.ctx = ram.ctx;
@@ -1459,7 +1659,7 @@ fn planned_as(
     let options = super::local_flags::engine_options(binary);
     // A tuned or gaming launch may have cut the context or left the GPU:
     // never more slots than memory was planned for, nor than now fit.
-    let on_cpu = args.cpu_only || args.ngl == 0;
+    let on_cpu = args.cpu_only || (!args.fit && args.ngl == 0);
     let n = args
         .run
         .seqs()
@@ -1469,7 +1669,7 @@ fn planned_as(
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
     args.run = if state == GovState::Throttle {
-        let on_gpu = !args.cpu_only && args.ngl > 0;
+        let on_gpu = !args.cpu_only && (args.fit || args.ngl > 0);
         super::local_flags::shared(&options, args.backend, on_gpu)
     } else {
         Default::default()
@@ -1547,7 +1747,9 @@ pub fn is_coding_model(model: &Path) -> bool {
 /// The catalog row for a model file, for [`next_smaller`].
 pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
     let name = model.file_name()?.to_str()?;
-    local_setup::local_models().iter().find(|m| m.file == name)
+    local_setup::local_models().iter().find(|m| {
+        (!m.file.is_empty() && m.file == name) || m.shards.first().is_some_and(|s| s.file == name)
+    })
 }
 
 #[cfg(test)]

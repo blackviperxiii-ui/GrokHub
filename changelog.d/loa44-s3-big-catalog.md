@@ -1,0 +1,1 @@
+- Local AI: add the `big` catalog model kind outside the 26-model standard cap, multi-shard GGUF download/resume/SHA-256/GGUF-scan support, pinned `revision` URLs, `mem_mb`/`disk_mb` memory gating, `TRUSTED_UPLOADERS` validation for new rows, and automatic `quarantine/<id>/` revocation for rows dropped by a newer signed catalog.

@@ -66,7 +66,12 @@ pub(crate) fn run(dir: &Path, now: u64, find: Find, get: cu::Get) -> Result<Opti
     };
     let channel = crate::shell_update::channel(dir);
     let rel = find(dir, channel)?;
-    let saved = cu::refresh(pubkey, &rel, dir, channel.as_str(), get)?;
+    let models_dir = crate::local_ai::models_dir().unwrap_or_else(|| dir.join("models"));
+    let (saved, revoked) =
+        cu::refresh_and_revoke(pubkey, &rel, dir, &models_dir, channel.as_str(), get)?;
+    for r in &revoked {
+        eprintln!("model catalog: {} ({})", r.id, r.note);
+    }
     // Switched channel while it downloaded: that switch's catalog wins.
     if saved.is_some() && crate::shell_update::channel(dir) != channel {
         cu::forget(dir);
