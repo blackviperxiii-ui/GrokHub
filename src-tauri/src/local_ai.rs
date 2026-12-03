@@ -668,7 +668,7 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
     grokhub_agent::device::run(cmd, args)
 }
 
-fn read_gpus() -> (Vec<Gpu>, GpuReader) {
+pub(crate) fn read_gpus() -> (Vec<Gpu>, GpuReader) {
     let nvidia = run(
         "nvidia-smi",
         &[

@@ -54,6 +54,7 @@ fn dense_12b() -> GgufMeta {
         key_length: 256,
         value_length: 256,
         expert_count: 0,
+        expert_bytes: 0,
         file_mb: 7_039,
         tokenizer: None,
         nextn_layers: 0,
@@ -178,15 +179,22 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
         a,
         LaunchArgs {
             backend: Backend::Cuda,
+            fit: false,
+            placement: Placement::Gpu,
             ngl: 49,
             all_layers: 49,
             n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
             ctx: 8_192,
             kv: KvType::Q4,
             threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: true,
+            ple: None,
+            rocm_table: false,
+            device: None,
             tensor_split: None,
             draft: None,
             cpu_only: false,
@@ -243,13 +251,20 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
         &Overrides::default(),
         None,
     );
+    assert!(a.fit);
+    assert_eq!(a.placement, Placement::Split);
     assert_eq!(
-        (a.ngl, a.n_cpu_moe, a.ctx, a.kv, a.threads),
-        (31, Some(14), 16_384, KvType::Q8, 8)
+        (a.ngl, a.n_cpu_moe, a.fallback_offload, a.ctx, a.kv, a.threads),
+        (31, None, Some((31, Some(14))), 16_384, KvType::Q8, 8)
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 31 -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --n-cpu-moe 14 --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
+        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
+    );
+    let fb = fallback_from_fit(&a);
+    assert_eq!(
+        (fb.fit, fb.placement, fb.ngl, fb.n_cpu_moe),
+        (false, Placement::Split, 31, Some(14))
     );
     // Idle: 90% of memory, every P-core, all threads for prompt batches.
     let r = autoconfig(
@@ -260,9 +275,10 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
         &Overrides::default(),
         None,
     );
+    assert!(r.fit);
     assert_eq!(
-        (r.n_cpu_moe, r.threads, r.threads_batch),
-        (Some(10), 16, Some(32))
+        (r.fallback_offload, r.threads, r.threads_batch),
+        (Some((31, Some(10))), 16, Some(32))
     );
 }
 
@@ -419,7 +435,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         match after_oom(&cur, attempt) {
             Retry::Again(next) => {
                 ngls.push(next.ngl);
-                cur = next;
+                cur = *next;
             }
             Retry::SmallerModel => panic!("gave up at attempt {attempt}"),
         }
@@ -460,7 +476,17 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         &Overrides::default(),
         None,
     );
-    match after_oom(&moe, 1) {
+    // First OOM drops `--fit on` to the computed fallback (31, Some(14)),
+    // second OOM steps MoE offload to (31, Some(17)).
+    let step1 = match after_oom(&moe, 1) {
+        Retry::Again(next) => {
+            assert!(!next.fit);
+            assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(14)));
+            *next
+        }
+        Retry::SmallerModel => panic!("MoE gave up on fit fallback"),
+    };
+    match after_oom(&step1, 2) {
         Retry::Again(next) => assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(17))),
         Retry::SmallerModel => panic!("MoE gave up"),
     }
@@ -774,15 +800,22 @@ fn the_vram_baseline_is_taken_with_our_model_loaded_so_loading_it_never_reads_as
 fn whole_gpu_12b() -> LaunchArgs {
     LaunchArgs {
         backend: Backend::Vulkan,
+        fit: false,
+        placement: Placement::Gpu,
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: None,
+        experts_mb: None,
+        fallback_offload: None,
         ctx: 16_384,
         kv: KvType::Q8,
         threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
         mlock: false,
+        ple: None,
+        rocm_table: false,
+        device: None,
         tensor_split: None,
         draft: None,
         cpu_only: false,
@@ -809,6 +842,7 @@ fn a_whole_gpu_launch_that_only_changes_threads_is_the_same_launch() {
     // Part of it on the CPU: threads do the work there, so they matter.
     let partial = LaunchArgs {
         ngl: 30,
+        placement: Placement::Split,
         ..whole_gpu_12b()
     };
     let partial_fewer = LaunchArgs {
@@ -828,6 +862,7 @@ fn a_launch_needs_its_gpu_weights_kv_and_buffers_on_the_gpu_and_the_rest_in_ram(
         ngl: 31,
         all_layers: 31,
         n_cpu_moe: Some(10),
+        placement: Placement::Split,
         ctx: 8_192,
         ..whole_gpu_12b()
     };
@@ -1341,6 +1376,7 @@ fn a_projector_comes_out_of_the_room_before_the_layers_and_the_context() {
                 drafter,
                 projector_mb,
                 coding: false,
+                ..Default::default()
             },
         )
     };
@@ -1528,6 +1564,7 @@ fn coding_36l(file_mb: u64) -> GgufMeta {
         key_length: 128,
         value_length: 128,
         expert_count: 128,
+        expert_bytes: 0,
         file_mb,
         tokenizer: None,
         nextn_layers: 0,
@@ -1674,4 +1711,202 @@ fn apply_tuned_preserves_n_cpu_moe_when_ngl_is_at_least_tuned() {
         ..tuned
     };
     assert_eq!(apply_tuned(args, &fewer_layers).n_cpu_moe, None);
+}
+
+#[test]
+fn s4_ac1_fit_on_for_big_catalog_and_fallback_drops_fit_to_explicit_offload() {
+    let p = gpu_16gb_profile();
+    let m = coding_36l(24_000);
+    let mut big = *grokhub_core::local_setup::local_models()
+        .iter()
+        .find(|row| row.is_chat())
+        .unwrap();
+    big.kind = grokhub_core::local_setup::ModelKind::Big;
+    big.fit = true;
+    big.file = "qwen3moe";
+    let mut args = autoconfig_beside(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        Beside {
+            catalog: Some(&big),
+            ..Default::default()
+        },
+    );
+    assert!(args.fit);
+    assert_eq!(args.placement, Placement::Split);
+    assert_eq!(args.ngl, 37);
+    assert_eq!(args.n_cpu_moe, None);
+    assert!(args.fallback_offload.is_some());
+
+    let flags = args.to_args();
+    assert!(flags.windows(2).any(|w| w == ["--fit", "on"]));
+    assert!(!flags.iter().any(|f| f == "-ngl" || f == "--n-cpu-moe"));
+
+    // Whole-on-GPU checks must treat fit+Split as split, not whole-on-GPU.
+    assert!(!args.whole_on_gpu());
+    args.experts_mb = Some(19_200);
+    // Uses fallback_offload's (fb_ngl=37, fb_moe=23) share: 19,200 * 23 / 37 = 11,935 MiB.
+    assert_eq!(
+        crate::route::local_resident::ram_share(m.file_mb, Some(&args), false, false),
+        11_935
+    );
+    assert_eq!(
+        crate::route::local_live::place_of(Some(&args), false),
+        crate::route::local_live::Place::Split {
+            on_gpu: 37,
+            all: 37,
+        }
+    );
+
+    let fb = fallback_from_fit(&args);
+    assert!(!fb.fit);
+    assert_eq!(fb.placement, Placement::Split);
+    let fb_flags = fb.to_args();
+    assert!(!fb_flags.iter().any(|f| f == "--fit"));
+    assert!(fb_flags.windows(2).any(|w| w == ["-ngl", "37"]));
+    assert!(fb_flags.iter().any(|f| f == "--n-cpu-moe"));
+}
+
+#[test]
+fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
+    // 48 layers, 1,200 MiB/layer experts (57,600 MiB) + 3,000 MiB dense = 60,600 MiB.
+    // On a 15,360 MiB GPU (Normal 80% = 12,288 MiB), the old 80% heuristic saw
+    // 12,120 MiB dense and failed the dense check; measured expert_bytes sees
+    // 3,000 MiB dense and gives explicit --n-cpu-moe offload.
+    let p = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4080",
+            15_360,
+            Some(15_360),
+        )],
+        98_304,
+        Some(80_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let m = GgufMeta {
+        arch: "qwen3moe".into(),
+        block_count: 48,
+        context_length: 131_072,
+        embedding_length: 4_096,
+        head_count: 32,
+        head_count_kv: 4,
+        key_length: 128,
+        value_length: 128,
+        expert_count: 128,
+        expert_bytes: 57_600 * 1_024 * 1_024,
+        file_mb: 60_600,
+        tokenizer: None,
+        nextn_layers: 0,
+        sliding_window: 0,
+        swa_pattern: vec![],
+        kv_heads: vec![],
+        key_length_swa: 0,
+        value_length_swa: 0,
+    };
+    let a = autoconfig(&p, &m, Backend::Cuda, GovState::Normal, &Overrides::default(), None);
+    assert!(a.fit);
+    assert_eq!(a.experts_mb, Some(57_600));
+    // Budget 12,288 MiB - (KV 816 MiB @ 16K Q8, 2 slots + overhead 640 MiB) = 10,832 MiB room.
+    // 10,832 - 3,000 dense = 7,832 MiB / 1,200 MiB/layer = 6 layers on GPU -> 42 in RAM.
+    assert_eq!(a.fallback_offload, Some((49, Some(42))));
+    let fb = fallback_from_fit(&a);
+    assert_eq!((fb.ngl, fb.n_cpu_moe), (49, Some(42)));
+}
+
+#[test]
+fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
+    let mut a = whole_gpu_12b();
+    a.mlock = true;
+    a.ple = Some(PathBuf::from("/tmp/models/big-ple.gguf"));
+    let flags = a.to_args();
+    assert_eq!(
+        flags,
+        vec![
+            "-ngl",
+            "49",
+            "-c",
+            "16384",
+            "--threads",
+            "8",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--flash-attn",
+            "on",
+            "--threads-batch",
+            "16",
+            "--load-mode",
+            "mmap",
+            "--lazy-mode",
+            "on",
+            "--ple",
+            "/tmp/models/big-ple.gguf",
+            "--cache-prompt",
+        ]
+    );
+    assert!(!flags.iter().any(|f| f == "mmap+mlock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn s4_ac5_planned_as_pins_vulkan_dgpu_only_when_igpu_also_present() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-ac5-vk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let bin = dir.join("llama-server");
+    let model = dir.join("model.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 512 MiB free)\\n  Vulkan1: AMD Radeon RX 9070 XT (16384 MiB, 16000 MiB free)\\n'\nelse\n  printf '%s\\n' --fit --device --flash-attn --load-mode --parallel --kv-unified --cache-prompt\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let both = machine(
+        vec![
+            Gpu {
+                integrated: true,
+                ..gpu(GpuVendor::Amd, "AMD Radeon(TM) Graphics", 512, Some(512))
+            },
+            gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", 16_384, Some(16_000)),
+        ],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    set_profile(both, dir.join("local"));
+    let pinned = planned_as(&bin, &model, None, false, None).expect("plans");
+    assert_eq!(pinned.args.backend, Backend::Vulkan);
+    assert_eq!(pinned.args.device.as_deref(), Some("Vulkan1"));
+    assert!(pinned
+        .args
+        .to_args()
+        .windows(2)
+        .any(|w| w == ["--device", "Vulkan1"]));
+
+    let dgpu_only = machine(
+        vec![gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", 16_384, Some(16_000))],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    set_profile(dgpu_only, dir.join("local"));
+    let unpinned = planned_as(&bin, &model, None, false, None).expect("plans");
+    assert_eq!(unpinned.args.backend, Backend::Vulkan);
+    assert_eq!(unpinned.args.device, None);
+    assert!(!unpinned.args.to_args().iter().any(|f| f == "--device"));
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -908,6 +908,7 @@ mod tests {
             disk_mb: None,
             shards: &[],
             added_after: None,
+            fit: false,
         }
     }
 

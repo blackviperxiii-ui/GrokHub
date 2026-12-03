@@ -243,6 +243,162 @@ pub fn hip_visible_env(
         .unwrap_or_default()
 }
 
+/// Environment variables for a Windows ROCm launch of a disk-table (`ple`)
+/// model: avoids pinned HIP host buffers and sequential mmap hints.
+pub fn rocm_table_env_for(
+    windows: bool,
+    backend: Backend,
+    is_table: bool,
+) -> Vec<(&'static str, String)> {
+    if windows && backend == Backend::Rocm && is_table {
+        vec![
+            ("GGML_CUDA_NO_PINNED", "1".to_string()),
+            ("LLAMA_MMAP_RANDOM", "1".to_string()),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`rocm_table_env_for`] for the current host OS.
+pub fn rocm_table_env(backend: Backend, is_table: bool) -> Vec<(&'static str, String)> {
+    rocm_table_env_for(cfg!(target_os = "windows"), backend, is_table)
+}
+
+fn list_devices_cache() -> &'static HelpCache {
+    static C: std::sync::OnceLock<HelpCache> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// `binary --list-devices`, stdout + stderr, cached by binary stamp.
+pub fn list_devices_text(binary: &Path) -> Arc<str> {
+    let key = binary_stamp(binary);
+    if let Some(ref k) = key {
+        if let Some(t) = list_devices_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(k).cloned())
+        {
+            return t;
+        }
+    }
+    let mut cmd = Command::new(binary);
+    cmd.arg("--list-devices").stdin(Stdio::null());
+    grokhub_core::proc_util::hide_windows_console(&mut cmd);
+    let Ok(o) = cmd.output() else {
+        return Arc::from("");
+    };
+    let mut raw = String::from_utf8_lossy(&o.stdout).into_owned();
+    raw.push_str(&String::from_utf8_lossy(&o.stderr));
+    let text: Arc<str> = raw.into();
+    if let Some(k) = key {
+        if o.status.success() && !text.trim().is_empty() {
+            if let Ok(mut c) = list_devices_cache().lock() {
+                c.insert(k, text.clone());
+            }
+        }
+    }
+    text
+}
+
+/// Parse `llama-server --list-devices` lines (`Vulkan0: AMD Radeon RX 9070 XT (...)`).
+pub fn parse_vulkan_devices(output: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((id, desc)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let id = id.trim();
+        let lower = id.to_ascii_lowercase();
+        if let Some(suffix) = lower.strip_prefix("vulkan") {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                out.push((id.to_string(), desc.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn norm_tokens(s: &str) -> Vec<String> {
+    let cleaned = s.to_ascii_lowercase().replace("(tm)", " ").replace("(r)", " ");
+    let name_part = cleaned.split('(').next().unwrap_or(&cleaned);
+    name_part
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && !matches!(*t, "corporation" | "inc"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn desc_matches_gpu(desc: &str, gpu_name: &str) -> bool {
+    let d_tokens = norm_tokens(desc);
+    let g_tokens = norm_tokens(gpu_name);
+    if d_tokens.is_empty() || g_tokens.is_empty() {
+        return false;
+    }
+    // Check if the GPU's model identifier (a token containing digits, e.g. 9070, 4090, 780m)
+    // or all non-trivial tokens match.
+    let model_tokens: Vec<&String> = g_tokens
+        .iter()
+        .filter(|t| t.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    if !model_tokens.is_empty() {
+        return model_tokens.iter().all(|t| d_tokens.contains(t));
+    }
+    g_tokens.iter().all(|t| d_tokens.contains(t))
+}
+
+fn parsed_vram_mib(desc: &str) -> u64 {
+    let Some(open) = desc.rfind('(') else {
+        return 0;
+    };
+    let inside = &desc[open + 1..];
+    let Some(first) = inside.split(',').next() else {
+        return 0;
+    };
+    first
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Select the discrete GPU's `--device <id>` from `llama-server --list-devices`
+/// when `Backend::Vulkan` runs on a machine with BOTH an integrated GPU and a
+/// discrete GPU. Returns `None` when only discrete GPU(s) or only iGPU exist.
+pub fn vulkan_dgpu_device(gpus: &[Gpu], list_devices_output: &str) -> Option<String> {
+    let has_igpu = gpus.iter().any(|g| g.integrated);
+    let dgpus: Vec<&Gpu> = gpus.iter().filter(|g| !g.integrated).collect();
+    if !has_igpu || dgpus.is_empty() {
+        return None;
+    }
+    let devices = parse_vulkan_devices(list_devices_output);
+    if devices.is_empty() {
+        return None;
+    }
+    let igpus: Vec<&Gpu> = gpus.iter().filter(|g| g.integrated).collect();
+    // 1. Direct name/model-number match against a discrete GPU (preferring entries
+    //    that don't also match an iGPU and breaking ties by largest VRAM).
+    if let Some((id, _)) = devices
+        .iter()
+        .filter(|(_, desc)| dgpus.iter().any(|g| desc_matches_gpu(desc, &g.name)))
+        .max_by_key(|(_, desc)| {
+            (
+                !igpus.iter().any(|g| desc_matches_gpu(desc, &g.name)),
+                parsed_vram_mib(desc),
+            )
+        })
+    {
+        return Some(id.clone());
+    }
+    // 2. Otherwise pick the entry that does not match an iGPU, preferring largest reported VRAM.
+    devices
+        .iter()
+        .filter(|(_, desc)| !igpus.iter().any(|g| desc_matches_gpu(desc, &g.name)))
+        .max_by_key(|(_, desc)| parsed_vram_mib(desc))
+        .map(|(id, _)| id.clone())
+}
+
 /// Nice value a low-priority child runs at on Unix.
 pub const LOW_NICE: i32 = 10;
 

@@ -283,6 +283,8 @@ pub struct LocalModel {
     pub shards: &'static [ModelShard],
     /// Optional catalog version marker indicating when the row was added.
     pub added_after: Option<u32>,
+    /// Launch with llama.cpp `--fit on` first before computed offload fallback.
+    pub fit: bool,
 }
 
 /// A chat model's built-in profile, derived by `.github/scripts/local_profiles.py`
@@ -413,6 +415,8 @@ struct CatalogRow {
     disk_mb: Option<u64>,
     #[serde(default)]
     added_after: Option<u32>,
+    #[serde(default)]
+    fit: bool,
 }
 
 /// `[[model.shards]]`: one GGUF shard in a split model.
@@ -643,6 +647,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             disk_mb: r.disk_mb,
             shards,
             added_after: r.added_after,
+            fit: r.fit,
         },
         job,
     ))
@@ -751,6 +756,11 @@ impl LocalModel {
     /// Its safety training was removed (the catalog's `abliterated` record).
     pub fn uncensored(&self) -> bool {
         self.abliterated.is_some()
+    }
+
+    /// First shard placed on SSD/disk (`place = "disk"`), for `--ple`.
+    pub fn disk_shard(&self) -> Option<&'static ModelShard> {
+        self.shards.iter().find(|s| s.place == ShardPlace::Disk)
     }
 }
 
@@ -1677,5 +1687,52 @@ bytes = 3221225472
             err.contains("bad-new-big-row"),
             "expected error naming offending id, got: {err}"
         );
+    }
+
+    #[test]
+    fn big_row_parses_fit_and_disk_shard() {
+        let toml = r#"
+version = 9
+
+[[model]]
+id = "big-fit-test"
+name = "Big Fit Test"
+kind = "big"
+repo = "unsloth/test-GGUF"
+revision = "abc123"
+uploader = "unsloth"
+quant = "Q4_K_M"
+license = "Apache-2.0"
+tier = "T4"
+route = "chat"
+ctx_default = 16384
+run_mb = 8000
+mem_mb = 8000
+needs_avx2 = true
+fit = true
+optional = false
+min_budget = { gpu = 8192 }
+tok_s = { gpu = 20, unified = 15, cpu = 8 }
+
+[model.abliterated]
+by = "unsloth"
+method = "heretic"
+
+[[model.shards]]
+file = "m-00001.gguf"
+sha256 = "01"
+bytes = 1073741824
+place = "mem"
+
+[[model.shards]]
+file = "m-ple.gguf"
+sha256 = "02"
+bytes = 2147483648
+place = "disk"
+"#;
+        let (_, rows) = parse_catalog(toml).expect("parses");
+        let m = &rows[0];
+        assert!(m.fit);
+        assert_eq!(m.disk_shard().map(|s| s.file), Some("m-ple.gguf"));
     }
 }
