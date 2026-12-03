@@ -94,6 +94,15 @@ export function Automations({
   const [slotValues, setSlotValues] = useState<Record<string, string>>({});
   const [keepRunning, setKeepRunning] = useState<boolean | null>(null);
   const [keepBusy, setKeepBusy] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  function reloadAutomations() {
+    setNote(null);
+    listAutomations().then(
+      (got) => setRows(got),
+      (err) => setNote(String(err)),
+    );
+  }
 
   useEffect(() => {
     if (!active) return;
@@ -203,13 +212,16 @@ export function Automations({
   async function add(event: FormEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    if (!text || submitting) return;
+    setSubmitting(true);
     try {
       setRows(await addAutomation(text));
       setDraft("");
       setNote(null);
     } catch (err) {
       setNote(String(err));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -295,8 +307,8 @@ export function Automations({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
           />
-          <button type="submit" className="cta" disabled={!draft.trim()}>
-            Add
+          <button type="submit" className="cta" disabled={submitting || !draft.trim()}>
+            {submitting ? "Adding…" : "Add"}
           </button>
         </form>
       </div>
@@ -334,6 +346,11 @@ export function Automations({
               <div className="auto-skel auto-skel--short" aria-hidden="true" />
             </div>
           </div>
+        )}
+        {rows === null && note && (
+          <button type="button" className="quiet" onClick={reloadAutomations}>
+            Try again
+          </button>
         )}
         {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
         <ul className="rows">
