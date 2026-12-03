@@ -39,7 +39,7 @@ vi.mock("./desktopNyxApi", () => desk);
 const transport = vi.hoisted(() => ({ shell: false }));
 vi.mock("./transport", () => ({ inShell: () => transport.shell }));
 
-import { CHANNEL_NOTE, Labs, PLUGINS_MOVED } from "./Labs";
+import { CHANNEL_NOTE, Labs } from "./Labs";
 
 describe("Labs", () => {
   beforeEach(() => {
@@ -47,13 +47,13 @@ describe("Labs", () => {
     api.listChats.mockClear();
   });
 
-  it("points to About for the channel and to the Marketplace for plugins", () => {
+  it("points to About for the channel and has no plugin pointer", () => {
     render(<Labs />);
     expect(
       screen.getByText("Switch between beta and stable on your computer, in About, under Updates."),
     ).toBeVisible();
     expect(screen.queryByText(/cabin/)).toBeNull();
-    expect(screen.getByText(PLUGINS_MOVED)).toBeVisible();
+    expect(screen.queryByText(/Marketplace/)).toBeNull();
     expect(screen.queryByRole("heading", { name: /Plugins/ })).toBeNull();
   });
 
