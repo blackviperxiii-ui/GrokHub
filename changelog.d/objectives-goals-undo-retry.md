@@ -1,0 +1,3 @@
+- Objectives: Drop now says what went and offers Undo, which puts the goal back with its progress.
+- Objectives: when the checklist or the goals can't load, the page says why and offers Try again, and the goals no longer disappear when only the checklist failed.
+- Objectives: each +1, Done, Drop, Track and Not now button is named after its goal for screen readers, the goal box stops at the 120 characters a goal keeps, and a refusal clears when you start typing.
