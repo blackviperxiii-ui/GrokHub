@@ -1302,7 +1302,6 @@ fn run_turn(
                 &mut wire,
                 &mut nested_agents,
                 input.workspace,
-                input.conversation_id,
                 input.model,
                 user_text,
                 input.context_length,
