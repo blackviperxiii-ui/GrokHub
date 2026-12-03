@@ -1,6 +1,7 @@
 // Reusable progress meters and steppers for Fleet, Workboard, and onboarding.
 // Visual reference: Quix Studio free Progress & Steppers (restyled for Loadout).
 import type { CSSProperties, ReactNode } from "react";
+import { CountText } from "./features/count/CountText";
 
 /** Clamp a fraction into 0..1. */
 export function clampFrac(frac: number): number {
@@ -97,7 +98,9 @@ export function UsageRing({
           strokeDashoffset={offset}
         />
       </svg>
-      <span className="usage-ring-pct">{pct}%</span>
+      <span className="usage-ring-pct">
+        <CountText value={pct} format={(n) => `${n}%`} />
+      </span>
     </span>
   );
 }
@@ -269,7 +272,9 @@ export function UsageMeter({
             strokeDashoffset={offset}
           />
         </svg>
-        <span className="usage-ring-pct">{pct}%</span>
+        <span className="usage-ring-pct">
+          <CountText value={pct} format={(n) => `${n}%`} />
+        </span>
       </span>
       <div className="usage-meter-body">
         {children}

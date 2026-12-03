@@ -816,6 +816,31 @@ describe("Home", () => {
     }
   });
 
+  it("moves a tile's XP fill from 10 to 80 and ends the progressbar on 80", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const withProgress = (progress: number): HomePage => ({
+        ...PAGE,
+        slots: PAGE.slots.map((s) =>
+          s.module === "pc_loadout" ? { ...s, refreshSecs: 10, tile: { kind: "view", view: { ...PC, progress } } } : s,
+        ),
+      });
+      api.getHome.mockResolvedValue(withProgress(10));
+      render(<Home {...routes()} remote={false} />);
+      const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+      const bar = () => within(pc).getByRole("progressbar");
+      expect(bar()).toHaveAttribute("aria-valuenow", "10");
+      expect(bar().querySelector(".xp-fill")).toHaveStyle({ width: "10%" });
+
+      api.getHome.mockResolvedValue(withProgress(80));
+      await vi.advanceTimersByTimeAsync(11_000);
+      await waitFor(() => expect(bar()).toHaveAttribute("aria-valuenow", "80"));
+      expect(bar().querySelector(".xp-fill")).toHaveStyle({ width: "80%" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("polls no faster than ten seconds and marks data past twice its age", () => {
     const at = (refreshSecs: number | null) => slot({ slot: "small-1", module: "x", name: "X", tile: { kind: "view", view: PC }, refreshSecs });
     expect(pollSecs([at(2), at(60)])).toBe(10);
