@@ -615,7 +615,59 @@ impl LocalRuntime for HttpLocalRuntime {
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
         let stop = cancel.stop_switch();
-        let resp = match self.send_tools(&body, &stop, cancel)? {
+        let offered = super::local_harmony::offered_tool_names(&req.tools);
+        match self.send_and_read_tools(&mut body, budget, &stop, cancel) {
+            Ok(mut turn) => {
+                if offered.is_empty() || !turn.calls.is_empty() {
+                    return Ok(turn);
+                }
+                match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
+                    super::local_harmony::HarmonyOutcome::None
+                    | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
+                    super::local_harmony::HarmonyOutcome::Malformed => {
+                        let mut retry_body =
+                            super::local_harmony::retry_body_for_parse_failure(&body);
+                        let mut retried =
+                            self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
+                        if retried.calls.is_empty() {
+                            let _ = super::local_harmony::recover_harmony_turn(
+                                &mut retried,
+                                &offered,
+                            );
+                        }
+                        Ok(retried)
+                    }
+                }
+            }
+            Err(err) => {
+                if offered.is_empty()
+                    || cancel.is_cancelled()
+                    || super::local_sidecar::cut_reason().is_some()
+                    || !super::local_harmony::is_tool_parse_error(&err)
+                {
+                    return Err(err);
+                }
+                let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
+                let mut retried =
+                    self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
+                if retried.calls.is_empty() {
+                    let _ = super::local_harmony::recover_harmony_turn(&mut retried, &offered);
+                }
+                Ok(retried)
+            }
+        }
+    }
+}
+
+impl HttpLocalRuntime {
+    fn send_and_read_tools(
+        &self,
+        body: &mut Value,
+        budget: u64,
+        stop: &grokhub_core::http::StopSwitch,
+        cancel: &CancelToken,
+    ) -> Result<TurnOutput, String> {
+        let resp = match self.send_tools(body, stop, cancel)? {
             Ok(resp) => resp,
             Err(status) => {
                 if let Some(why) = super::local_sidecar::cut_reason() {
@@ -628,8 +680,8 @@ impl LocalRuntime for HttpLocalRuntime {
                 if !again {
                     return Err(status_outcome(&status));
                 }
-                compact_old_tool_results(&mut body, budget / 2);
-                match self.send_tools(&body, &stop, cancel)? {
+                compact_old_tool_results(body, budget / 2);
+                match self.send_tools(body, stop, cancel)? {
                     Ok(resp) => resp,
                     Err(status) => {
                         if let Some(why) = super::local_sidecar::cut_reason() {
@@ -640,7 +692,7 @@ impl LocalRuntime for HttpLocalRuntime {
                 }
             }
         };
-        read_tool_reply(resp, cancel, &stop)
+        read_tool_reply(resp, cancel, stop)
     }
 }
 
@@ -2106,5 +2158,115 @@ mod tests {
             err.contains("local model error:") && err.contains("context full"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn chat_tools_retries_once_on_llama_server_tool_parse_error_and_succeeds() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, server) = http_hits(2, move |_, _| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return (
+                    500,
+                    r#"{"error":{"code":500,"message":"Failed to parse input at pos 142: unexpected token in harmony"}}"#
+                        .into(),
+                );
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}}]}}]}"#
+                    .into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].name, "read_file");
+        assert_eq!(out.calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+        let hits = server.join().unwrap();
+        let posts: Vec<_> = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .collect();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[1].1.contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
+    }
+
+    #[test]
+    fn chat_tools_retries_once_on_parse_error_and_surfaces_second_failure() {
+        let (base, server) = http_hits(2, |_, _| {
+            (
+                500,
+                r#"{"error":{"code":500,"message":"Failed to parse input at pos 88: harmony"}}"#
+                    .into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
+        assert!(err.contains("Failed to parse input at pos 88"), "{err}");
+        let hits = server.join().unwrap();
+        let posts = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .count();
+        assert_eq!(posts, 2);
+    }
+
+    #[test]
+    fn chat_tools_does_not_retry_non_parse_server_error() {
+        let (base, server) = http_hits(1, |_, _| (500, "internal server error".into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
+        assert_eq!(err, "local model HTTP 500: internal server error");
+        let hits = server.join().unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn chat_tools_recovers_raw_harmony_tool_call_without_extra_round_trip() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":"<|channel|>analysis<|message|>inspecting<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"src/lib.rs\"}<|call|>"}}]}"#;
+        let (base, server) = http_hits(1, move |_, _| (200, raw.into()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].call_id, "harmony_call_1");
+        assert_eq!(out.calls[0].name, "read_file");
+        assert_eq!(out.calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(out.text, "");
+        assert_eq!(out.reasoning, "inspecting");
+        let hits = server.join().unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn chat_tools_retries_once_on_malformed_harmony_content() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, server) = http_hits(2, move |_, _| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return (
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":"}}]}"#
+                        .into(),
+                );
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}"}}]}}]}"#
+                    .into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].name, "read_file");
+        assert_eq!(out.calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
+        let hits = server.join().unwrap();
+        assert_eq!(hits.len(), 2);
     }
 }

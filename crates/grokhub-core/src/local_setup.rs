@@ -1295,12 +1295,19 @@ mod tests {
         );
         assert_eq!(
             model_by_id("qwen2.5-coder-7b-heretic-q4_k_m")
-                .map(|m| { (m.tier, m.sha256, use_case(m.id)) }),
+                .map(|m| { (m.tier, m.sha256, use_case(m.id), m.badges, m.skills.code) }),
             Some((
                 "T2",
                 "8053aeda222ba79e865a6eddd268332fd4e4dbe406371318d6df1f9beae9502b",
-                UseCase::Coding,
+                UseCase::GeneralChat,
+                &[][..],
+                42,
             ))
+        );
+        assert_eq!(
+            model_by_id("openai-gpt-oss-20b-heretic-mxfp4_moe")
+                .map(|m| (m.tier, use_case(m.id), m.abliterated.map(|a| a.method))),
+            Some(("T3", UseCase::Coding, Some("heretic")))
         );
         let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();
         assert_eq!(video.kind, ModelKind::Image);
@@ -1585,7 +1592,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 9);
+        assert_eq!(v_base, 10);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"

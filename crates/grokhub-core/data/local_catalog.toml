@@ -71,7 +71,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 9
+version = 10
 
 [[model]]
 id = "gpt-oss-120b-heretic-v2-mxfp4"
@@ -446,6 +446,8 @@ tok_s_tier = { T3 = 210, T4 = 328 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
+# Default gpt-oss pick for coding routing (heretic build; stock gpt-oss-20b
+# suffered Harmony tool-call parse failures on coding tasks).
 id = "openai-gpt-oss-20b-heretic-mxfp4_moe"
 name = "OpenAI gpt-oss 20B"
 repo = "mradermacher/gpt-oss-20b-heretic-ara-v3-GGUF"
@@ -455,7 +457,7 @@ download_mb = 11549
 quant = "MXFP4_MOE"
 license = "Apache-2.0"
 kind = "chat"
-use_case = "reasoning"
+use_case = "coding"
 optional = true
 abliterated = { by = "p-e-w", method = "heretic" }
 badges = ["tools", "moe", "reasoning"]
@@ -707,6 +709,10 @@ tok_s_tier = { T2 = 61, T3 = 130, T4 = 202 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
+# Marked non-coding and excluded from coding routing picks: Qwen2.5-Coder-7B
+# ships a plain ChatML template without tool-calling support and was not
+# post-trained for structured tool calls (fails tool-call checks with and
+# without a custom template).
 id = "qwen2.5-coder-7b-heretic-q4_k_m"
 name = "Qwen2.5-Coder 7B"
 repo = "mradermacher/Qwen2.5-Coder-7B-Instruct-heretic-GGUF"
@@ -716,11 +722,11 @@ download_mb = 4466
 quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "chat"
-use_case = "coding"
+use_case = "general-chat"
 optional = true
 abliterated = { by = "trohrbaugh", method = "heretic" }
-badges = ["tools"]
-skills = { quality = 64, chat = 42, code = 82, reason = 55, write = 40, long = 48, adult = 52 }
+badges = []
+skills = { quality = 64, chat = 42, code = 42, reason = 55, write = 40, long = 48, adult = 52 }
 tier = "T2"
 route = "local:small"
 ctx_default = 8192
