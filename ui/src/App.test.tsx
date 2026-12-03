@@ -494,7 +494,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     const { container } = render(<App />);
     const bar = container.querySelector(".topbar");
-    expect(bar?.querySelector(".brand-mark")).toHaveTextContent("Loadout");
+    expect(bar?.querySelector(".brand-mark")).toHaveTextContent("Nyx Agent");
     expect(bar?.querySelector(".brand-mark img")).toHaveAttribute("alt", "");
     await screen.findByRole("button", { name: "Pulse" });
     const nav = screen.getByRole("navigation", { name: "Views" });
@@ -779,13 +779,13 @@ describe("App", () => {
     localStorage.removeItem("shell.railPrefs");
   });
 
-  it("the Command button opens it too, and Ask Loadout fills the chat box", async () => {
+  it("the Command button opens it too, and Ask Nyx Agent fills the chat box", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     await userEvent.click(screen.getByRole("button", { name: "Command" }));
     await userEvent.keyboard("tidy the board");
-    await userEvent.click(screen.getByRole("option", { name: "Ask Loadout: tidy the board" }));
+    await userEvent.click(screen.getByRole("option", { name: "Ask Nyx Agent: tidy the board" }));
     expect(screen.getByText("Chat page: tidy the board in this chat")).toBeVisible();
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
@@ -910,7 +910,7 @@ describe("App", () => {
     // The theme, Halt's desktop-control check, then the palette's sign-in check.
     await waitFor(() => expect(api.getSettings).toHaveBeenCalledTimes(3));
     await userEvent.keyboard("sign");
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Loadout: sign"]);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Nyx Agent: sign"]);
     api.getSettings.mockReset();
     api.getSettings.mockImplementation(() => Promise.resolve({ theme: "light", desktopControl: false }));
   });
@@ -924,7 +924,7 @@ describe("App", () => {
     // The theme, Halt's desktop-control check, then the palette's sign-in check.
     await waitFor(() => expect(api.getSettings).toHaveBeenCalledTimes(3));
     await userEvent.keyboard("sign");
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Loadout: sign"]);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Ask Nyx Agent: sign"]);
     api.getSettings.mockReset();
     api.getSettings.mockImplementation(() => Promise.resolve({ theme: "light", desktopControl: false }));
   });
@@ -1234,6 +1234,29 @@ describe("App", () => {
       within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open chat" }),
     );
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
+  });
+
+  it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    api.getWorkboard.mockResolvedValueOnce({
+      columns: [],
+      archived: [],
+      stamp: 1,
+      swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 },
+    } as never);
+    render(<App />);
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    expect(within(toasts).getByRole("status")).toHaveTextContent("Archived 2 finished cards");
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.workboardSweepUndo).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Put the archived cards back in Todo.")).toBeInTheDocument();
+    const after = screen.getByRole("list", { name: "Recent notifications" });
+    expect(within(after).getAllByRole("status")).toHaveLength(1);
+    expect(within(after).queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(menu).toHaveTextContent("Archived 2 finished cards");
+    expect(within(menu).queryByRole("button", { name: "Undo" })).toBeNull();
   });
 
   it("a running reply shows in Activity as running, with no queued rows", async () => {

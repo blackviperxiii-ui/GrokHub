@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(
             out,
             GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
+                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
             }
         );
     }

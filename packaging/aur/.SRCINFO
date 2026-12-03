@@ -1,5 +1,5 @@
 pkgbase = grokhub
-	pkgdesc = Loadout: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron
+	pkgdesc = Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron
 	pkgver = 3.9.0
 	pkgrel = 1
 	url = https://github.com/blackviperxiii-ui/GrokHub

@@ -178,7 +178,7 @@ describe("Wow", () => {
           install: "/home/user/Games/wow",
           flavor: "_retail_",
           label: "Retail",
-          addonLine: "Loadout addon not installed",
+          addonLine: "Nyx Agent addon not installed",
           action: "Install addon",
           characters: [],
           events: [],
@@ -191,7 +191,7 @@ describe("Wow", () => {
     });
     render(<Wow />);
     expect(await screen.findByText("WORLD OF WARCRAFT")).toBeVisible();
-    expect(screen.getByText(/Retail · Loadout addon not installed/)).toBeVisible();
+    expect(screen.getByText(/Retail · Nyx Agent addon not installed/)).toBeVisible();
     expect(
       screen.getByText(/Log in, then \/reload or log out/),
     ).toBeVisible();
@@ -291,7 +291,7 @@ describe("Eso", () => {
         },
       ],
       character: null,
-      note: "Installed. Turn on Loadout in ESO's Add-Ons menu, then it saves when you log out or reload the UI.",
+      note: "Installed. Turn on Nyx Agent in ESO's Add-Ons menu, then it saves when you log out or reload the UI.",
       empty: null,
     });
     rerender(<Eso />);

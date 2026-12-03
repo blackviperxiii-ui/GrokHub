@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Snap text sizes onto Loadout's one type scale (docs/design/type.md).
+"""Snap text sizes onto Nyx Agent's one type scale (docs/design/type.md).
 
 Scale (px): 12 caption, 14 body, 16 prose/title, 20 section, 24 headline,
 32 display. 10 is the badge step, reached only through `TYPE_BADGE`.

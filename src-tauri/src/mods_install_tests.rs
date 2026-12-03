@@ -223,7 +223,7 @@ fn an_anti_cheat_file_is_refused() {
         Err(e) => e,
         Ok(_) => panic!("an anti-cheat file was planned"),
     };
-    assert!(err.starts_with("Loadout won't install this:"), "{err}");
+    assert!(err.starts_with("Nyx Agent won't install this:"), "{err}");
     assert!(err.contains("can get the account banned"), "{err}");
     assert_eq!(files_under(&t.game_dir), vec!["Mods/Other/keep.txt"]);
     let _ = std::fs::remove_dir_all(&base);

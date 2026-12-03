@@ -670,8 +670,8 @@ mod linux {
         #[test]
         fn a_pipe_that_grokhub_or_another_program_reads_gets_no_password() {
             // `sudo -u "$USER" "$SUDO_ASKPASS"` in an agent command: the helper's
-            // stdout is the pipe Loadout reads for tool output. Here a child
-            // writes into a pipe this test process reads, as Loadout would.
+            // stdout is the pipe Nyx Agent reads for tool output. Here a child
+            // writes into a pipe this test process reads, as Nyx Agent would.
             let mut child = std::process::Command::new("sleep")
                 .arg("5")
                 .stdout(std::process::Stdio::piped())
@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(bin, "kdialog");
         assert_eq!(
             args,
-            vec!["--title", "Loadout", "--password", (*DIALOG_TEXT)]
+            vec!["--title", "Nyx Agent", "--password", (*DIALOG_TEXT)]
         );
         let (bin, args) = dialog_argv(false, &all).unwrap();
         assert_eq!(bin, "zenity");
@@ -1245,7 +1245,7 @@ mod tests {
             vec![
                 "--entry".to_string(),
                 "--hide-text".into(),
-                "--title=Loadout".into(),
+                "--title=Nyx Agent".into(),
                 format!("--text={}", *DIALOG_TEXT)
             ]
         );

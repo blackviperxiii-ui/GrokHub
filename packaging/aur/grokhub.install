@@ -4,11 +4,11 @@ post_install() {
 
   cat <<'EOF'
 
-  Loadout (desktop app)
+  Nyx Agent (desktop app)
 
   Run:    grokhub-shell
   Hub:    grokhub-hub (systemctl --user enable --now grokhub-hub)
-  Menu:   Applications → Loadout
+  Menu:   Applications → Nyx Agent
   Sign-in: first launch Get Started (SuperGrok OAuth)
 
   Config: ~/.config/GrokHub

@@ -958,7 +958,7 @@ mod tests {
         let index = index_of(&stable);
         assert!(!index.contains("skill_list —"), "{index}");
         assert!(
-            index.contains("automation_create — Create a Loadout automation"),
+            index.contains("automation_create — Create a Nyx Agent automation"),
             "{index}"
         );
         let out = run_load_tool_schema(&json!({"name": "skill_list"}));
@@ -1215,7 +1215,7 @@ mod tests {
         assert_eq!(lines, sorted);
         assert_eq!(
             lines.first(),
-            Some(&"automation_create — Create a Loadout automation")
+            Some(&"automation_create — Create a Nyx Agent automation")
         );
         assert!(lines.contains(&"scheduler_list — List scheduled automations [cron]"));
         assert!(lines.contains(&"screenshot — Capture the desktop screen [desktop]"));

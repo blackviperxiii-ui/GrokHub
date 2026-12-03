@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn the_url_asks_for_smart_turn_at_16k_with_escaped_keyterms() {
-        let url = stt_stream_url(&["Grok", "Loadout Hub", ""]);
+        let url = stt_stream_url(&["Grok", "Nyx Agent Hub", ""]);
         assert!(url.starts_with("wss://api.x.ai/v1/stt?sample_rate=16000&encoding=pcm"));
         for part in [
             "interim_results=true",
@@ -243,7 +243,7 @@ mod tests {
             "smart_turn_timeout=2500",
             "language=en",
             "keyterm=Grok",
-            "keyterm=Loadout+Hub",
+            "keyterm=Nyx Agent+Hub",
         ] {
             assert!(url.contains(part), "{part}: {url}");
         }

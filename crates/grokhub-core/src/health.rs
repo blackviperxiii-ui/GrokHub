@@ -106,7 +106,7 @@ mod tests {
         };
         assert_eq!(
             health_block(&h),
-            "Health\n\nUpdates: Loadout 2.10.99 is ready. Run /update.\nServices: 2 of 6 failed\n- xAI auth missing — Connect Grok OAuth in Settings\n- MCP github: error, timed out\nLast dream: 2026-10-08, 1 merged, 1 retired."
+            "Health\n\nUpdates: Nyx Agent 2.10.99 is ready. Run /update.\nServices: 2 of 6 failed\n- xAI auth missing — Connect Grok OAuth in Settings\n- MCP github: error, timed out\nLast dream: 2026-10-08, 1 merged, 1 retired."
         );
         assert_eq!(health_status(&h), "Health: 1 update · 2 failed");
     }
@@ -119,7 +119,7 @@ mod tests {
         };
         assert_eq!(
             health_block(&h),
-            "Health\n\nUpdates: none pending.\nServices: all 4 ok.\nLast dream: none yet. Loadout dreams once a night after the review, in memory repo mode."
+            "Health\n\nUpdates: none pending.\nServices: all 4 ok.\nLast dream: none yet. Nyx Agent dreams once a night after the review, in memory repo mode."
         );
         assert_eq!(health_status(&h), "Health: no updates · services ok");
         let quiet = HealthInput {
@@ -133,7 +133,7 @@ mod tests {
         };
         assert_eq!(
             health_block(&quiet),
-            "Health\n\nUpdates: Loadout 2.12.0 is ready. Run /update.\nServices: all 4 ok.\nLast dream: 2026-10-07, nothing changed."
+            "Health\n\nUpdates: Nyx Agent 2.12.0 is ready. Run /update.\nServices: all 4 ok.\nLast dream: 2026-10-07, nothing changed."
         );
         assert_eq!(health_status(&quiet), "Health: 1 update · services ok");
     }

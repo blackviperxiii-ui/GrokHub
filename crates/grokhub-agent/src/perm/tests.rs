@@ -1225,7 +1225,7 @@ fn always_allow_stops_only_for_hard_classes() {
             "{command:?}"
         );
     }
-    // A send Loadout puts on the wire itself runs on the send rail: Always
+    // A send Nyx Agent puts on the wire itself runs on the send rail: Always
     // and attended Auto run it, as any shell command.
     let sendmail = shell("sendmail user@example.com < report.txt");
     assert_eq!(

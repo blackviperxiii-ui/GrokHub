@@ -39,6 +39,7 @@ import {
 import { ActivityDock } from "./ActivityDock";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -1236,6 +1237,7 @@ export function App() {
           )}
         </main>
       </div>
+      <ToastStack notices={notices} onAction={noticeAction} />
     </div>
   );
 }

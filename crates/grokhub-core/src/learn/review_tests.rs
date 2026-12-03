@@ -148,12 +148,12 @@ fn a_simulated_user_ends_with_their_habit_the_apps_faults_and_a_report_without_t
     );
     // The report for the developers leaves the user's skill out.
     assert_eq!(
-        report(&found, " Loadout 9.9.9 ").as_deref(),
+        report(&found, " Nyx Agent 9.9.9 ").as_deref(),
         Some(
             "## What the app measured going wrong\n\n\
              - `model:weak-model` went well in 8 of its last 32 runs (25%).\n\
              - Settings: 32% of the app's own changes were kept in the last four weeks, down from 100%. It only offers for now.\n\n\
-             ---\nMeasured by Loadout 9.9.9 on one PC. Ids and counts only.\n"
+             ---\nMeasured by Nyx Agent 9.9.9 on one PC. Ids and counts only.\n"
         )
     );
 }
@@ -176,7 +176,7 @@ fn a_good_week_has_no_faults_no_digest_and_no_report() {
     let found = faults(engine.beliefs(), state.score(), START + 20 * DAY);
     assert_eq!(found, Vec::new());
     assert_eq!(digest(&found), "");
-    assert_eq!(report(&found, "Loadout 9.9.9"), None);
+    assert_eq!(report(&found, "Nyx Agent 9.9.9"), None);
     // A fault in the user's own skill alone is for the self-review, not for
     // the developers.
     let own = [Fault::Unreliable {
@@ -184,7 +184,7 @@ fn a_good_week_has_no_faults_no_digest_and_no_report() {
         good: 2,
         runs: 12,
     }];
-    assert_eq!(report(&own, "Loadout 9.9.9"), None);
+    assert_eq!(report(&own, "Nyx Agent 9.9.9"), None);
     assert_eq!(
         digest(&own),
         "What the app measured about itself (ids and counts only):\n\

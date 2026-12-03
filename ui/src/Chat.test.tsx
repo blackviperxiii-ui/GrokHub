@@ -37,10 +37,8 @@ const api = vi.hoisted(() => ({
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     }),
   ),
   composerGhostSuggest: vi.fn<(draft: string) => Promise<string>>(() => Promise.resolve("")),
@@ -317,10 +315,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.composerGhostSuggest.mockReset().mockResolvedValue("");
     api.handler = null;
@@ -336,10 +332,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.composerGhostSuggest.mockResolvedValue(" world");
     render(<Chat onOpenSettings={() => {}} />);
@@ -375,10 +369,8 @@ describe("Chat", () => {
         suggestions: true,
         quietStart: "",
         quietEnd: "",
-        dailyTokenBudget: 0,
         lane: "coding",
       },
-      budgets: [],
     });
     api.sendChat.mockReset();
     finish = holdTurn();
@@ -1691,7 +1683,7 @@ describe("Chat", () => {
 
     emit(id, { kind: "permission", id: "call-1", title: "write", action: "note.txt", reason: "" });
     expect(screen.queryByRole("group", { name: "Approve write" })).toBeNull();
-    expect(screen.queryByText("Loadout wants to run")).toBeNull();
+    expect(screen.queryByText("Nyx Agent wants to run")).toBeNull();
     expect(screen.queryByText("note.txt")).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
     expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
@@ -1735,7 +1727,7 @@ describe("Chat", () => {
       reason: "",
     });
     expect(screen.queryByRole("group", { name: "Approve merge_subagent_work" })).toBeNull();
-    expect(screen.queryByText("Loadout wants to merge a helper's work into the project")).toBeNull();
+    expect(screen.queryByText("Nyx Agent wants to merge a helper's work into the project")).toBeNull();
   });
 
   it("a turn that ends after a permission event leaves no Not run line", async () => {
@@ -2344,7 +2336,7 @@ describe("applyEvent", () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     // The composer names the product, not the model.
-    expect(screen.getByLabelText("Message")).toHaveAttribute("placeholder", "Message Loadout");
+    expect(screen.getByLabelText("Message")).toHaveAttribute("placeholder", "Message Nyx Agent");
     for (const name of ["Chat", "Plan", "btw", "Ask", "Auto", "Always"]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
@@ -2453,7 +2445,7 @@ describe("applyEvent", () => {
     expect(send).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Your answer"), "blue{Enter}");
     expect(api.answerElicit).toHaveBeenCalledWith(id, "ask-1", "accept", "answer", "blue");
-    expect(screen.getByRole("group", { name: "Loadout asks" })).toHaveTextContent("Sent.");
+    expect(screen.getByRole("group", { name: "Nyx Agent asks" })).toHaveTextContent("Sent.");
     emit(id, ask(2));
     finish();
     await waitFor(() =>
@@ -2471,11 +2463,11 @@ describe("applyEvent", () => {
     ]);
     expect(card).toHaveTextContent(
       "Sign in to start" +
-        "Loadout chats with your xAI API key. It's kept in this device's keychain, never in a file." +
+        "Nyx Agent chats with your xAI API key. It's kept in this device's keychain, never in a file." +
         "Add your API key" +
         "No key yet? Make one at console.x.ai.",
     );
-    expect(screen.queryByText("Ask Loadout anything.")).toBeNull();
+    expect(screen.queryByText("Ask Nyx Agent anything.")).toBeNull();
     await userEvent.click(within(card).getByRole("button", { name: "Add your API key" }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
@@ -2504,7 +2496,7 @@ describe("applyEvent", () => {
     render(<Chat onOpenSettings={() => {}} remote />);
     expect(
       await screen.findByText(
-        "Loadout on your computer isn't signed in yet. Sign in there, then chat here.",
+        "Nyx Agent on your computer isn't signed in yet. Sign in there, then chat here.",
       ),
     ).toBeVisible();
     expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
@@ -2940,15 +2932,15 @@ describe("Chat history", () => {
     await userEvent.click(screen.getByRole("button", { name: "Large" }));
     finish();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
-    const cards = () => screen.getAllByRole("group", { name: "Loadout asks" }).map((card) => card.textContent);
-    expect(cards()).toEqual(["Loadout asksWhich colour?You chose: Red", "Loadout asksWhich size?You chose: Large"]);
+    const cards = () => screen.getAllByRole("group", { name: "Nyx Agent asks" }).map((card) => card.textContent);
+    expect(cards()).toEqual(["Nyx Agent asksWhich colour?You chose: Red", "Nyx Agent asksWhich size?You chose: Large"]);
 
     const ask = screen.getByText("plan it");
     await userEvent.click(within(ask).getByRole("button", { name: MESSAGE_MENU_LABEL }));
     await userEvent.click(screen.getByRole("menuitem", { name: DELETE_MESSAGE_LABEL }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(screen.queryByText("plan it")).toBeNull());
-    expect(cards()).toEqual(["Loadout asksWhich colour?Sent.", "Loadout asksWhich size?Sent."]);
+    expect(cards()).toEqual(["Nyx Agent asksWhich colour?Sent.", "Nyx Agent asksWhich size?Sent."]);
   });
 
   it("deleting a message above two open questions keeps what was typed out of the other card", async () => {
@@ -2971,7 +2963,7 @@ describe("Chat history", () => {
     await waitFor(() => expect(screen.queryByText("go")).toBeNull());
     expect(boxes()).toEqual(["", ""]);
 
-    const second = screen.getAllByRole("group", { name: "Loadout asks" })[1];
+    const second = screen.getAllByRole("group", { name: "Nyx Agent asks" })[1];
     expect(second).toHaveTextContent("Token for B?");
     expect(within(second).getByRole("button", { name: "Send" })).toBeDisabled();
     await userEvent.type(within(second).getByRole("textbox", { name: "Answer" }), "beta-for-B");
@@ -3420,5 +3412,136 @@ describe("Chat steering", () => {
     expect(screen.getByText("focus on tests first")).toBeVisible();
 
     finish();
+  });
+});
+
+describe("Chat activity density", () => {
+  beforeEach(() => {
+    for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
+    api.closeChat.mockResolvedValue();
+    api.cancelChat.mockResolvedValue();
+    api.getSettings.mockReset().mockResolvedValue(SETTINGS);
+    api.getStartChat.mockReset().mockResolvedValue(null);
+    api.steerChat.mockReset().mockResolvedValue(true);
+    api.handler = null;
+    localStorage.clear();
+  });
+
+  function tools(id: string) {
+    emit(id, { kind: "tool", id: "t-run", title: "grep_files", status: "running", detail: "" });
+    emit(id, { kind: "tool", id: "t-ok", title: "read_file", status: "completed", detail: "" });
+    emit(id, { kind: "tool", id: "t-bad", title: "write_file", status: "failed", detail: "" });
+  }
+
+  async function turnWithTools() {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("do things");
+    emit(id, { kind: "text", text: "Looking around." });
+    tools(id);
+    emit(id, { kind: "text", text: "All finished." });
+    return { id, finish };
+  }
+
+  function pick(label: string) {
+    return userEvent.selectOptions(screen.getByRole("combobox", { name: "Activity log" }), label);
+  }
+
+  it("offers exactly the four modes and starts on Show all", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    const select = screen.getByRole("combobox", { name: "Activity log" });
+    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Show all",
+      "Hide successful",
+      "Hide all",
+      "Zen",
+    ]);
+    expect(select).toHaveValue("all");
+  });
+
+  it("Show all keeps the prompt, the intermediate message, the tool group and the reply", async () => {
+    await turnWithTools();
+    expect(screen.getByText("do things")).toBeVisible();
+    expect(screen.getByText("Looking around.")).toBeVisible();
+    expect(screen.getByText("Used 3 tools")).toBeVisible();
+    expect(screen.getByText("All finished.")).toBeVisible();
+  });
+
+  it("Hide successful keeps the running and the failed tool and drops the finished one", async () => {
+    await turnWithTools();
+    await pick("Hide successful");
+    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("grep_files")).toBeVisible();
+    expect(screen.getByText("write_file")).toBeVisible();
+    expect(screen.queryByText("read_file")).toBeNull();
+    expect(document.querySelectorAll(".card.tool")).toHaveLength(2);
+  });
+
+  it("Hide successful draws no group when every call succeeded", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("quiet");
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
+    await pick("Hide successful");
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("Hide all drops every tool card, shows Thinking while the turn runs and clears it at the end", async () => {
+    const { id, finish } = await turnWithTools();
+    emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
+    await pick("Hide all");
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector(".card.tool")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking…");
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("Zen shows only the prompt and the final reply", async () => {
+    const { id, finish } = await turnWithTools();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await pick("Zen");
+    expect(screen.getByText("do things")).toBeVisible();
+    expect(screen.getByText("All finished.")).toBeVisible();
+    expect(screen.queryByText("Looking around.")).toBeNull();
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("Zen keeps a reply that finished before a steer", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("initial task");
+    emit(id, { kind: "text", text: "First answer." });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
+    await userEvent.type(screen.getByLabelText("Message"), "also check tests");
+    await userEvent.click(screen.getByRole("button", { name: "Steer" }));
+    await waitFor(() => expect(screen.getByText("Steered")).toBeVisible());
+    emit(id, { kind: "text", text: "Midway note." });
+    emit(id, { kind: "tool", id: "t2", title: "grep_files", status: "completed", detail: "" });
+    emit(id, { kind: "text", text: "Second answer." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await pick("Zen");
+    expect(screen.getByText("initial task")).toBeVisible();
+    expect(screen.getByText("First answer.")).toBeVisible();
+    expect(screen.getByText("also check tests")).toBeVisible();
+    expect(screen.getByText("Second answer.")).toBeVisible();
+    expect(screen.queryByText("Midway note.")).toBeNull();
+    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+  });
+
+  it("the chosen mode is stored and read back after a restart", async () => {
+    const first = render(<Chat onOpenSettings={() => {}} />);
+    await pick("Zen");
+    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
+    first.unmount();
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("zen");
   });
 });

@@ -29,8 +29,6 @@ function stateFixture(over: Partial<CodePanelState> = {}): CodePanelState {
     settings: {
       localOnlyNonstop: false,
       codeLocalOnly: false,
-      maxRepeatedFailures: 3,
-      stallTimeoutMins: 15,
       backupRetentionWarn: 20,
     },
     backups: [],
@@ -74,8 +72,6 @@ describe("CodePanelSettings", () => {
     expect(api.codePanelSettingsSave).toHaveBeenCalledWith({
       localOnlyNonstop: true,
       codeLocalOnly: true,
-      maxRepeatedFailures: 3,
-      stallTimeoutMins: 15,
       backupRetentionWarn: 20,
     });
     expect(await screen.findByText("Local")).toBeInTheDocument();
@@ -87,6 +83,13 @@ describe("CodePanelSettings", () => {
     expect(source).not.toContain("Backup before risky actions");
     expect(source).not.toContain("When Allow always is on");
     expect(source).not.toContain("backupBeforeRisky");
+  });
+
+  it("has no stop-limit inputs in its source", () => {
+    expect(source).not.toContain("Stop after repeated failures");
+    expect(source).not.toContain("No-progress stop");
+    expect(source).not.toContain("maxRepeatedFailures");
+    expect(source).not.toContain("stallTimeoutMins");
   });
 
   it("lists backups, displays retention warning without deleting, and restores in one click", async () => {

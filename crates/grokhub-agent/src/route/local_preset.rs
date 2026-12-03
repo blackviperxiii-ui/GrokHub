@@ -5,7 +5,7 @@
 //! Router mode lets a single loopback `llama-server` supervise multiple models
 //! (e.g. a chat/vision model paired with its draft model plus a dedicated
 //! embedding model) without restarting the server on every swap, while
-//! preserving Loadout's strict draft pairing (`local_spec.rs`), VRAM/RAM
+//! preserving Nyx Agent's strict draft pairing (`local_spec.rs`), VRAM/RAM
 //! residency ledger (`local_resident.rs`), and thermal/gaming governor.
 
 use std::path::{Path, PathBuf};
@@ -133,7 +133,7 @@ impl RouterPreset {
     /// Render a deterministic `llama-server --models-preset` INI document.
     pub fn render_ini(&self) -> String {
         let mut out = String::new();
-        out.push_str("# Managed by Loadout local router\n");
+        out.push_str("# Managed by Nyx Agent local router\n");
         out.push_str("version = 1\n\n");
         for m in &self.models {
             let section = sanitize_section(&m.id);

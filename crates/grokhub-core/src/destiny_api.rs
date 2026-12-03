@@ -2,7 +2,7 @@
 //! (`https://www.bungie.net/Platform`), read with an API key from an
 //! application the user registers on Bungie.net themselves.
 //!
-//! Bungie's terms make a key personal, so Loadout ships none. Only public
+//! Bungie's terms make a key personal, so Nyx Agent ships none. Only public
 //! profile data is read (no sign-in): the player found by Bungie Name, their
 //! characters, triumph score and lifetime PvE and PvP stats. Nothing touches
 //! the game or BattlEye. This module is pure: the app hands in the function
@@ -22,7 +22,7 @@ pub const API_BASE: &str = "https://www.bungie.net/Platform";
 pub const KEY_PAGE: &str = "https://www.bungie.net/en/Application";
 /// Biggest answer read from one call.
 pub const MAX_BODY: u64 = 2 * 1024 * 1024;
-/// How often a snapshot is refreshed while Loadout runs.
+/// How often a snapshot is refreshed while Nyx Agent runs.
 pub const REFRESH_MS: u64 = 15 * 60 * 1000;
 
 /// `Name#1234` split into its two parts.
@@ -99,7 +99,7 @@ pub fn unwrap_envelope(text: &str) -> Result<(Value, u64), FetchError> {
                     )
                 }
                 (5, _) | (_, "SystemDisabled") => FetchError::Other(
-                    "Bungie.net is down for maintenance; Loadout tries again later.".into(),
+                    "Bungie.net is down for maintenance; Nyx Agent tries again later.".into(),
                 ),
                 (36 | 51, _) | (_, "ThrottleLimitExceeded") => FetchError::RateLimited {
                     retry_after_s: throttle.max(60),
@@ -319,7 +319,7 @@ impl FetchError {
         match self {
             Self::BadKey(m) | Self::NotFound(m) | Self::Other(m) => m.clone(),
             Self::RateLimited { retry_after_s } => format!(
-                "Bungie.net asked Loadout to slow down, so it waits {} before trying again.",
+                "Bungie.net asked Nyx Agent to slow down, so it waits {} before trying again.",
                 if *retry_after_s >= 60 {
                     format!("{} minutes", retry_after_s.div_ceil(60))
                 } else {

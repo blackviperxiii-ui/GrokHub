@@ -325,7 +325,7 @@ fn update_explains_and_runs_nothing() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "Open Loadout → Settings → Updates to update this install.\n"
+        "Open Nyx Agent → Settings → Updates to update this install.\n"
     );
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),

@@ -143,7 +143,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             advice(InstallKind::AppUpdater),
-            "Open Loadout → Settings → Updates to update this install."
+            "Open Nyx Agent → Settings → Updates to update this install."
         );
         assert_eq!(
             advice(InstallKind::Source),

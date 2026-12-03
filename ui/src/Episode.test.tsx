@@ -205,9 +205,9 @@ describe("Episode", () => {
     api.state.mockResolvedValue(null);
     render(<Episode conversationId="c1" desktopOn onResume={onResume} />);
     await waitFor(() => expect(api.handler).not.toBeNull());
-    const parks = [{ id: "epk-ep-1-3", tool: "click", action: "Loadout wants to click Send in Mail", class: "send" }];
+    const parks = [{ id: "epk-ep-1-3", tool: "click", action: "Nyx Agent wants to click Send in Mail", class: "send" }];
     act(() => api.handler?.(panel({ parks })));
-    expect(screen.getByRole("group", { name: "Waiting: Loadout wants to click Send in Mail" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Waiting: Nyx Agent wants to click Send in Mail" })).toBeInTheDocument();
     // The shell says a resume is due: nothing runs to pick the answer up.
     api.answer.mockResolvedValue(true);
     await userEvent.click(screen.getByRole("button", { name: "Allow" }));
@@ -236,7 +236,7 @@ describe("Episode", () => {
     const typed = "cd /tmp\u23ce\nrm -rf ~/Documents";
     const parks = [
       { id: "epk-ep-1-3", tool: "type", action: typed, class: "delete" },
-      { id: "epk-ep-1-4", tool: "click", action: "Loadout wants to click Send in Mail", class: "send" },
+      { id: "epk-ep-1-4", tool: "click", action: "Nyx Agent wants to click Send in Mail", class: "send" },
       { id: "epk-ep-1-5", tool: "key", action: "press Enter in Shop", class: "something_new" },
     ];
     act(() => api.handler?.(panel({ parks })));
@@ -244,7 +244,7 @@ describe("Episode", () => {
     expect(kinds).toEqual(["Delete", "Send", "Needs your OK"]);
     // The text keeps its line ends, so the page can wrap and scroll it whole.
     const actions = screen.getAllByRole("region", { name: CARD_ACTION }).map((el) => el.textContent);
-    expect(actions).toEqual([typed, "Loadout wants to click Send in Mail", "press Enter in Shop"]);
+    expect(actions).toEqual([typed, "Nyx Agent wants to click Send in Mail", "press Enter in Shop"]);
     expect(classWords("money")).toBe("Spend money");
     expect(classWords("credentials")).toBe("Password or key");
     expect(classWords("merge_work")).toBe("Merge helper work");

@@ -1,4 +1,4 @@
-//! Settings → Behavior, "What Loadout changed on its own": the cabin's Undo,
+//! Settings → Behavior, "What Nyx Agent changed on its own": the cabin's Undo,
 //! Keep and Restore rows (`change_undo.rs`, `skill_undo.rs`) for skills,
 //! connections and automations. Rows and result lines come from
 //! [`crate::changes`], so they read the same as `/skills changes` and every

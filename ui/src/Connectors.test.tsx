@@ -328,7 +328,7 @@ describe("Connectors", () => {
     expect(screen.queryByRole("button", { name: "Add…" })).not.toBeInTheDocument();
     expect(within(notion).queryByRole("switch")).not.toBeInTheDocument();
     expect(within(notion).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
-    expect(screen.getByText(/Add, sign in and switch connectors in Loadout on your computer/)).toBeInTheDocument();
+    expect(screen.getByText(/Add, sign in and switch connectors in Nyx Agent on your computer/)).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Hooks" })).not.toBeInTheDocument();
     expect(api.getHooks).not.toHaveBeenCalled();
     expect(screen.queryByRole("region", { name: "GitHub" })).not.toBeInTheDocument();

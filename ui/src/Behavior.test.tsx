@@ -31,7 +31,6 @@ const OFF: Shape = {
   suggestions: true,
   quietStart: "",
   quietEnd: "",
-  dailyTokenBudget: 0,
   lane: "coding",
 };
 
@@ -39,10 +38,6 @@ function page(over: Partial<Shape> = {}, closeToTray = true): BehaviorPage {
   return {
     closeToTray,
     behavior: { ...OFF, ...over },
-    budgets: [
-      { value: 0, label: "Off" },
-      { value: 1000000, label: "1.0M tokens a day" },
-    ],
   };
 }
 
@@ -125,7 +120,7 @@ describe("Behavior", () => {
     expect(await screen.findByLabelText("Sentence autocomplete")).toBeChecked();
 
     api.saveBehavior.mockResolvedValueOnce(page({ autocomplete: true }, false));
-    await userEvent.click(screen.getByLabelText(/keeps Loadout in the tray/));
+    await userEvent.click(screen.getByLabelText(/keeps Nyx Agent in the tray/));
     expect(api.saveBehavior).toHaveBeenLastCalledWith(false, { ...OFF, autocomplete: true });
     expect(onCloseToTray).toHaveBeenCalledWith(false);
     expect(screen.queryByLabelText("Daily token budget")).toBeNull();

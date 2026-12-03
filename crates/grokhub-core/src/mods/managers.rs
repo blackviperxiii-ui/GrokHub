@@ -1,4 +1,4 @@
-//! Mod managers that may already look after a game. Read-only: Loadout
+//! Mod managers that may already look after a game. Read-only: Nyx Agent
 //! looks for their marks and, when one manages the game, leaves installs
 //! to it instead of writing beside it.
 
@@ -47,7 +47,7 @@ fn mo2_points_at(ini: &str, game_dir: &Path) -> bool {
     })
 }
 
-/// The mod manager looking after this game, if Loadout can see one.
+/// The mod manager looking after this game, if Nyx Agent can see one.
 pub fn managing(game_id: &str, at: Places<'_>) -> Option<&'static str> {
     if let Some(dir) = at.game_dir {
         if dir.join("vortex.deployment.json").is_file()

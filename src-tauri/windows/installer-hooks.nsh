@@ -1,5 +1,9 @@
 ; NSIS hooks for the Windows installer (bundle.windows.nsis.installerHooks).
 ;
+; The app was "GrokHub Shell", then "Loadout", and is now "Nyx Agent". A
+; Loadout install updates in place: it keeps its folder, its shortcuts
+; become "Nyx Agent" ones and its old Apps entry is dropped.
+;
 ; Installs made before the Loadout rename live in a "GrokHub Shell" folder
 ; with "GrokHub Shell" shortcuts. The in-app updater runs this installer with
 ; /UPDATE, which makes no shortcuts of its own, so without these steps the
@@ -10,18 +14,26 @@
 !define LOADOUT_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define LOADOUT_OLD_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_OLD_NAME}"
 
+; The Loadout-era install (publisher and product both "Loadout").
+!define LOADOUT_PREV_NAME "Loadout"
+!define LOADOUT_PREV_PRODUCTKEY "Software\Loadout\Loadout"
+!define LOADOUT_PREV_MANUKEY "Software\Loadout"
+!define LOADOUT_PREV_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_PREV_NAME}"
+; Start at login keeps this value name (grokhub_core::brand::AUTOSTART_NAME).
+!define LOADOUT_RUN_NAME "Loadout"
+
 ; Before the publisher was set to Loadout, Tauri took it from the bundle
 ; identifier, so installs remember their folder under this key.
 !define LOADOUT_OLD_MANUKEY "Software\grokhub"
-!define LOADOUT_OLD_PRODUCTKEY "${LOADOUT_OLD_MANUKEY}\${PRODUCTNAME}"
+!define LOADOUT_OLD_PRODUCTKEY "${LOADOUT_OLD_MANUKEY}\Loadout"
 
 !define LOADOUT_PINS "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
 
 ; Replace the old shortcut in `dir` with this install's, keeping where the
 ; user put it. A new shortcut starts in $INSTDIR, not the deleted old folder.
-!macro LOADOUT_MOVE_SHORTCUT dir
-  ${If} ${FileExists} "${dir}\${LOADOUT_OLD_NAME}.lnk"
-    Delete "${dir}\${LOADOUT_OLD_NAME}.lnk"
+!macro LOADOUT_MOVE_SHORTCUT dir old
+  ${If} ${FileExists} "${dir}\${old}.lnk"
+    Delete "${dir}\${old}.lnk"
     ${IfNot} ${FileExists} "${dir}\${PRODUCTNAME}.lnk"
       SetOutPath "$INSTDIR"
       CreateShortCut "${dir}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -40,7 +52,10 @@
     StrCpy $R2 1
   ${EndIf}
   ReadRegStr $R0 SHCTX "${MANUPRODUCTKEY}" ""
-  ReadRegStr $R1 SHCTX "${LOADOUT_OLD_PRODUCTKEY}" ""
+  ReadRegStr $R1 SHCTX "${LOADOUT_PREV_PRODUCTKEY}" ""
+  ${If} $R1 == ""
+    ReadRegStr $R1 SHCTX "${LOADOUT_OLD_PRODUCTKEY}" ""
+  ${EndIf}
   ${If} $R2 = 1
   ${AndIf} $CmdLineInstallDir == ""
   ${AndIf} $R0 == ""
@@ -52,8 +67,10 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  !insertmacro LOADOUT_MOVE_SHORTCUT "$SMPROGRAMS"
-  !insertmacro LOADOUT_MOVE_SHORTCUT "$DESKTOP"
+  !insertmacro LOADOUT_MOVE_SHORTCUT "$SMPROGRAMS" "${LOADOUT_OLD_NAME}"
+  !insertmacro LOADOUT_MOVE_SHORTCUT "$DESKTOP" "${LOADOUT_OLD_NAME}"
+  !insertmacro LOADOUT_MOVE_SHORTCUT "$SMPROGRAMS" "${LOADOUT_PREV_NAME}"
+  !insertmacro LOADOUT_MOVE_SHORTCUT "$DESKTOP" "${LOADOUT_PREV_NAME}"
 
   ; A taskbar pin of the old exe keeps its file name, since renaming a pin
   ; unpins it, and points at the new exe with this app's id so it opens it.
@@ -66,7 +83,21 @@
   ; read it expect a bare path.
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
 
-  ; The install folder is now remembered under the Loadout key.
+  ; This install is now listed once, as Nyx Agent: the Loadout entry named
+  ; the same folder (kept in PREINSTALL), so only its registry keys go.
+  ReadRegStr $R0 SHCTX "${LOADOUT_PREV_UNINSTALL_KEY}" "InstallLocation"
+  StrCpy $R1 $R0 1
+  ${If} $R1 == '"'
+    StrCpy $R0 $R0 -1 1
+  ${EndIf}
+  ${If} $R0 == $INSTDIR
+  ${OrIf} $R0 == ""
+    DeleteRegKey SHCTX "${LOADOUT_PREV_UNINSTALL_KEY}"
+  ${EndIf}
+  DeleteRegKey SHCTX "${LOADOUT_PREV_PRODUCTKEY}"
+  DeleteRegKey /ifempty SHCTX "${LOADOUT_PREV_MANUKEY}"
+
+  ; The install folder is now remembered under the Nyx Agent key.
   DeleteRegKey SHCTX "${LOADOUT_OLD_PRODUCTKEY}"
   DeleteRegKey /ifempty SHCTX "${LOADOUT_OLD_MANUKEY}"
   DeleteRegValue HKCU "${LOADOUT_OLD_PRODUCTKEY}" "Installer Language"
@@ -74,12 +105,12 @@
   DeleteRegKey /ifempty HKCU "${LOADOUT_OLD_MANUKEY}"
 
   ; Start at login keeps the path it was switched on from, under either name.
-  ReadRegStr $R0 HKCU "${LOADOUT_RUN_KEY}" "${PRODUCTNAME}"
+  ReadRegStr $R0 HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}"
   ReadRegStr $R1 HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_OLD_NAME}"
   ${If} $R0 != ""
   ${OrIf} $R1 != ""
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_OLD_NAME}"
-    WriteRegStr HKCU "${LOADOUT_RUN_KEY}" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
+    WriteRegStr HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
   ${EndIf}
 
   ; Retire the old install: its program files, then its Apps entry once they are gone.

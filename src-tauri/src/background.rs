@@ -2,7 +2,7 @@
 //! `automations.json` the cabin shares with this app. This app has no
 //! scheduler of its own yet: the cabin fires due jobs while it is open, and
 //! here a job runs only on Run now. The page says who fires jobs, the next one
-//! due, when each last ran, and the quiet hours and budget saved in Behavior.
+//! due, when each last ran, and the quiet hours saved in Behavior.
 
 use grokhub_core::Automation;
 use serde::Serialize;
@@ -31,7 +31,7 @@ pub struct Page {
     pub next_due: Option<String>,
     /// "Quiet hours 22:00–07:00" or "No quiet hours".
     pub quiet: String,
-    /// "Daily token budget: Off".
+    /// "Limits: Server-governed (no app-side token cap)".
     pub budget: String,
     pub rows: Vec<Row>,
 }
@@ -169,7 +169,6 @@ mod tests {
         let behavior = Behavior {
             quiet_start: "22:00".into(),
             quiet_end: "07:00".into(),
-            daily_token_budget: 1_000_000,
             ..Behavior::default()
         };
         let got = page(&list, &behavior, NOW);

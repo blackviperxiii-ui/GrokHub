@@ -2,13 +2,13 @@
 
 Goal: GrokHub on Windows, macOS, Linux, iOS, Android and the web. The Rust
 crates (`grokhub-core`, `grokhub-agent`, `grokhub-hub`) stay and sit behind
-Tauri commands. Loadout is built with Tauri; the egui cabin is retired.
+Tauri commands. Nyx Agent is built with Tauri; the egui cabin is retired.
 
 Phase 0 started from `beta` @ `f0a5c7a` (2026-10-23).
 
 ## Decisions
 
-- **Tauri is the shipping shell.** Loadout is built with Tauri. Electron stays
+- **Tauri is the shipping shell.** Nyx Agent is built with Tauri. Electron stays
   out. Older "No Electron. No Tauri." notes applied only to the retired egui
   cabin.
 - **Repo rules win** over any planning notes where they differ. Since #832

@@ -20,11 +20,11 @@ pub const NAME: &str = "Guild Wars 2";
 pub const API_BASE: &str = "https://api.guildwars2.com";
 /// Where the user makes a key.
 pub const KEY_PAGE: &str = "https://account.arena.net/applications";
-/// The scopes Loadout uses. All read-only.
+/// The scopes Nyx Agent uses. All read-only.
 pub const SCOPES: [&str; 4] = ["account", "characters", "progression", "wallet"];
 /// Biggest answer read from one endpoint (achievements is the big one).
 pub const MAX_BODY: u64 = 4 * 1024 * 1024;
-/// How often a snapshot is refreshed while Loadout runs.
+/// How often a snapshot is refreshed while Nyx Agent runs.
 pub const REFRESH_MS: u64 = 10 * 60 * 1000;
 
 /// One endpoint, the scope it needs and its path.
@@ -116,7 +116,7 @@ pub struct Gw2Character {
     pub deaths: Option<u64>,
 }
 
-/// What the key let Loadout read. Missing scopes and fields stay `None`.
+/// What the key let Nyx Agent read. Missing scopes and fields stay `None`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Gw2Account {
     pub name: Option<String>,
@@ -128,7 +128,7 @@ pub struct Gw2Account {
     pub karma: Option<u64>,
     pub achievements_done: Option<u64>,
     pub raid_clears: Option<Vec<String>>,
-    /// The scopes Loadout uses that the key didn't have.
+    /// The scopes Nyx Agent uses that the key didn't have.
     #[serde(default)]
     pub missing: Vec<String>,
     /// When it was read, in ms since the epoch.
@@ -348,7 +348,7 @@ impl FetchError {
         match self {
             Self::BadKey(m) | Self::Other(m) => m.clone(),
             Self::RateLimited { retry_after_s } => format!(
-                "ArenaNet's API asked Loadout to slow down, so it waits {} before trying again.",
+                "ArenaNet's API asked Nyx Agent to slow down, so it waits {} before trying again.",
                 if *retry_after_s >= 60 {
                     format!("{} minutes", retry_after_s.div_ceil(60))
                 } else {
@@ -449,8 +449,8 @@ mod tests {
     use std::collections::HashMap;
 
     // Shapes from ArenaNet's API docs, with made-up values.
-    const TOKEN_ALL: &str = r#"{"id":"0000","name":"Loadout","permissions":["account","characters","progression","wallet","builds"]}"#;
-    const TOKEN_ACCOUNT: &str = r#"{"id":"0000","name":"Loadout","permissions":["account"]}"#;
+    const TOKEN_ALL: &str = r#"{"id":"0000","name":"Nyx Agent","permissions":["account","characters","progression","wallet","builds"]}"#;
+    const TOKEN_ACCOUNT: &str = r#"{"id":"0000","name":"Nyx Agent","permissions":["account"]}"#;
     const ACCOUNT: &str = r#"{"id":"A-B","name":"Tester.1234","age":7200000,"world":1001,"fractal_level":62,"wvw_rank":1204,"commander":false}"#;
     const CHARACTERS: &str = r#"[{"name":"Alt One","profession":"Thief","level":40,"age":36000,"deaths":3},{"name":"Main Guard","profession":"Guardian","level":80,"age":3600000,"deaths":120}]"#;
     const WALLET: &str =

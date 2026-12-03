@@ -11,7 +11,7 @@ vi.mock("./api", () => api);
 import { Background } from "./Background";
 
 const RUNNER =
-  "Loadout runs automations on their schedule while it is open or in the tray.";
+  "Nyx Agent runs automations on their schedule while it is open or in the tray.";
 
 describe("Background", () => {
   beforeEach(() => {

@@ -273,7 +273,7 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            Loadout is built with Tauri.
+            Nyx Agent is built with Tauri.
 
             ## Install
             **Linux:** `grokhub-shell-v*-linux-amd64.AppImage` or `.deb`, or
@@ -289,5 +289,5 @@ jobs:
             ## Verify
             `SHA256SUMS` lists every file's SHA-256 and `SHA256SUMS.minisig` signs it.
             `minisign -V -p minisign.pub -m SHA256SUMS`, then `sha256sum -c SHA256SUMS --ignore-missing`.
-            The public key is `packaging/minisign.pub` in the repo. GrokHub's updater checks both before it installs.
+            The public key is `packaging/minisign.pub` in the repo. Nyx Agent's updater checks both before it installs.
             The Windows installer isn't Authenticode-signed yet, so SmartScreen may ask before it runs.

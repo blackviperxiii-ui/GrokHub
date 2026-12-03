@@ -266,7 +266,7 @@ pub fn friendly_credit_notice(
             .map(|t| format!(" ({t})"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "Your Grok subscription doesn't cover Loadout's API calls. Your personal API team{team_part} has a $0 spending limit. \
+            "Your Grok subscription doesn't cover Nyx Agent's API calls. Your personal API team{team_part} has a $0 spending limit. \
              Add API credits or raise the limit at https://console.x.ai, or add an API key in Settings \
              (usage: https://grok.com | SuperGrok: https://grok.com/plans)."
         ));
@@ -404,7 +404,7 @@ mod tests {
             false,
         );
         assert!(notice.starts_with("Answered with OpenRouter instead. "));
-        assert!(notice.contains("Your Grok subscription doesn't cover Loadout's API calls."));
+        assert!(notice.contains("Your Grok subscription doesn't cover Nyx Agent's API calls."));
         assert!(notice.contains("personal API team (Personal) has a $0 spending limit"));
         assert!(notice.contains("https://console.x.ai"));
         assert!(notice.contains("https://grok.com"));

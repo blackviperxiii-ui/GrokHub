@@ -1,4 +1,4 @@
-# Loadout workflow: plan, build, test, verify, done.
+# Nyx Agent workflow: plan, build, test, verify, done.
 #
 # Each step has what done means and a check (its gate). A step is Done only
 # when its check passes, and the result is kept on the step as proof. A failed

@@ -635,7 +635,9 @@ pub(crate) fn on_device(
     if prompt.trim().is_empty() {
         return None;
     }
-    let explicit = match ag::check(&prompt) {
+    // The chat model writes this prompt: a hard limit it names only to rule
+    // out ("no minors") is not an ask for it (`check_written`).
+    let explicit = match ag::check_written(&prompt) {
         Risk::Banned(_) => return Some(ToolOutput::err(ag::MEDIA_BANNED)),
         Risk::Explicit => true,
         Risk::Clean => false,
@@ -643,9 +645,21 @@ pub(crate) fn on_device(
     if !explicit && signed_in() {
         return None;
     }
-    let Some(kit) = kit() else {
+    let Some(mut kit) = kit() else {
         return explicit.then(|| ToolOutput::err(li::NEEDS_GUARD));
     };
+    // What is drawn: "cat girls" as adult people with cat ears and a tail,
+    // and an 18+ picture always says adults only. The rails read it again.
+    let prompt = ag::picture_prompt(&prompt, explicit);
+    if matches!(ag::check_written(&prompt), Risk::Banned(_)) {
+        return Some(ToolOutput::err(ag::MEDIA_BANNED));
+    }
+    // An 18+ picture takes the uncensored picture model on disk.
+    if explicit {
+        if let Some(m) = grokhub_core::image_engine::image_model_for(&kit.models_dir, true) {
+            kit.model = m;
+        }
+    }
     let aspect = aspect_of(args).unwrap_or_default();
     let dir = media_dir
         .map(std::path::Path::to_path_buf)
@@ -1806,6 +1820,41 @@ pub(crate) mod tests {
             None
         )
         .is_none());
+    }
+
+    #[test]
+    fn naked_cat_girls_take_the_18_plus_picture_path_not_the_animals_rail() {
+        use crate::route::local_image as li;
+        let looked = std::cell::Cell::new(0);
+        let kit = || {
+            looked.set(looked.get() + 1);
+            None
+        };
+        let out = on_device(
+            "image_generate",
+            &json!({ "prompt": "naked cat girls" }),
+            &|| true,
+            &kit,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        // Not banned: it went looking for the on-device picture kit, which
+        // only an 18+ picture does while Grok is signed in.
+        assert_eq!(looked.get(), 1);
+        assert!(out.failed);
+        assert_eq!(out.text, li::NEEDS_GUARD);
+        // A prompt that only rules the limits out is not a banned ask.
+        let disclaimer = on_device(
+            "image_generate",
+            &json!({ "prompt": "naked adult catgirls, no minors, nothing with animals" }),
+            &|| true,
+            &|| None,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(disclaimer.text, li::NEEDS_GUARD);
     }
 
     #[test]

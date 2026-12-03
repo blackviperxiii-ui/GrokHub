@@ -469,9 +469,9 @@ fn skill_disable_and_enable_move_the_folder_and_log_each_move() {
     assert_eq!(
         ops,
         vec![
-            ("create", "created by Loadout"),
+            ("create", "created by Nyx Agent"),
             ("delete", "noisy"),
-            ("create", "turned back on by Loadout")
+            ("create", "turned back on by Nyx Agent")
         ]
     );
     let _ = std::fs::remove_dir_all(root);
@@ -638,7 +638,7 @@ fn automation_tools_use_the_scheduler_writer_and_its_weekly_cap() {
         (third.failed, third.text.as_str()),
         (
             true,
-            "Not added: Loadout already made 2 automations on its own this week. Keep one from its Work-tree row, or add this one yourself on the Automations page."
+            "Not added: Nyx Agent already made 2 automations on its own this week. Keep one from its Work-tree row, or add this one yourself on the Automations page."
         )
     );
     let changed = run_with(

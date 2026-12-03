@@ -1,4 +1,4 @@
-//! The Loadout mod for Factorio (`addons/factorio/loadout/`), built into the
+//! The Nyx Agent mod for Factorio (`addons/factorio/loadout/`), built into the
 //! app.
 //!
 //! The mod only listens to Factorio's official mod API events and writes
@@ -129,7 +129,7 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 pub fn install(mods: &Path) -> Result<(), String> {
     if state(mods) == ModState::Foreign {
         return Err(format!(
-            "{} already holds a mod named {FOLDER} that Loadout didn't install, so it was left alone.",
+            "{} already holds a mod named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             mod_dir(mods).display()
         ));
     }
@@ -152,7 +152,7 @@ pub fn remove(mods: &Path) -> Result<(), String> {
     match state(mods) {
         ModState::NotInstalled => Ok(()),
         ModState::Foreign => Err(format!(
-            "{} is a mod Loadout didn't install, so it was left alone.",
+            "{} is a mod Nyx Agent didn't install, so it was left alone.",
             mod_dir(mods).display()
         )),
         ModState::Current { .. } | ModState::Outdated { .. } => {

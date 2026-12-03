@@ -15,7 +15,7 @@
 //!
 //! The tell lists stay small on purpose. Banning thousands of slop phrases
 //! breaks output (Antislop, arXiv 2510.15061); steering does the work, and the
-//! lists only catch what the real Loadout logs showed.
+//! lists only catch what the real Nyx Agent logs showed.
 
 /// The core block for the cached chat prefix. Safety, approvals, honesty and
 /// the hard limits sit above it; a personality sets tone on top of it.

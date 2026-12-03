@@ -73,7 +73,7 @@ for key, name, sig in zip(rest[0::3], rest[1::3], rest[2::3]):
     }
 manifest = {
     "version": version,
-    "notes": f"Loadout {tag}",
+    "notes": f"Nyx Agent {tag}",
     "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "platforms": platforms,
 }

@@ -1,10 +1,10 @@
 //! Rocket League adapter for the game watcher, through Psyonix's official
 //! Stats API: while the game runs and the user has turned the API on in the
 //! game's own `DefaultStatsAPI.ini` (`PacketSendRate` above 0), the game
-//! sends JSON messages on a local TCP port (49123 by default). Loadout opens
+//! sends JSON messages on a local TCP port (49123 by default). Nyx Agent opens
 //! that loopback socket, reads, and never sends anything on it. Nothing
 //! reads game memory, injects, hooks or writes into the game folder (the
-//! game runs Easy Anti-Cheat), and Loadout never edits the ini itself.
+//! game runs Easy Anti-Cheat), and Nyx Agent never edits the ini itself.
 //!
 //! Each message is `{"Event": "...", "Data": {...}}`; some builds send
 //! `Data` as a JSON string, which is read the same way. Unknown events are

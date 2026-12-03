@@ -78,7 +78,7 @@ describe("SelfImprove", () => {
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     api.selfImproveIssue.mockResolvedValue({
       text: "## Retry the build\n\nRetry once on a flaky step.",
-      copied: "Issue copied. Paste it on GitHub yourself; Loadout sent nothing.",
+      copied: "Issue copied. Paste it on GitHub yourself; Nyx Agent sent nothing.",
     });
     render(<SelfImprove />);
     const ideas = within(await screen.findByRole("list", { name: "Saved ideas" }));
@@ -86,7 +86,7 @@ describe("SelfImprove", () => {
     await user.click(ideas.getByRole("button", { name: "Copy as GitHub issue" }));
     expect(api.selfImproveIssue).toHaveBeenCalledWith("Retry the build");
     expect(write).toHaveBeenCalledWith("## Retry the build\n\nRetry once on a flaky step.");
-    expect(await screen.findByText("Issue copied. Paste it on GitHub yourself; Loadout sent nothing.")).toBeInTheDocument();
+    expect(await screen.findByText("Issue copied. Paste it on GitHub yourself; Nyx Agent sent nothing.")).toBeInTheDocument();
   });
 
   it("says when nothing changed yet", async () => {

@@ -979,7 +979,7 @@ fn run_turn(
     let mut nonstop_guard = code_panel_cfg
         .as_ref()
         .filter(|(_, _, s)| s.local_only_nonstop)
-        .map(|(_, _, s)| crate::code_panel::NonstopGuard::new(s, grokhub_core::now_ms()));
+        .map(|_| crate::code_panel::NonstopGuard::new(grokhub_core::now_ms()));
     let mut edited_files_in_turn: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     // A subagent's checklist belongs to its parent.
@@ -2696,6 +2696,7 @@ fn run_turn(
             let halted = stop_for_halt(input);
             let mut did_for_nonstop = crate::stall::Did::Nothing;
             let mut stall_blocked = None;
+            let rung_before_call = stall_tracker.rung();
             if !refused {
                 let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
                 did_for_nonstop = did;
@@ -2775,7 +2776,7 @@ fn run_turn(
                     output.image_data_url.as_deref(),
                 );
             }
-            let nonstop_stop = nonstop_guard.as_mut().and_then(|g| {
+            let nonstop_trip = nonstop_guard.as_mut().and_then(|g| {
                 let step_label =
                     format!("{} {}", call.name, card_action(input.conversation_id, call));
                 g.note_call(
@@ -2787,6 +2788,16 @@ fn run_turn(
                     grokhub_core::now_ms(),
                 )
             });
+            // A call that already moved the ladder is not counted twice.
+            if let Some(trip) = nonstop_trip {
+                if stall_tracker.rung() == rung_before_call {
+                    if let crate::stall::RecoveryStep::Blocked(msg) =
+                        stall_tracker.note_external(&trip.cause())
+                    {
+                        stall_blocked = Some(msg);
+                    }
+                }
+            }
             if !output.failed && is_image_tool(&call.name) && output_produced_image(&output) {
                 image_produced_in_turn = true;
             }
@@ -2812,22 +2823,6 @@ fn run_turn(
                         on_event,
                     );
                     stop_with_note(history, on_event, msg);
-                    return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
-                }
-            }
-            if let Some(ns_reason) = nonstop_stop {
-                if !cancelled && !halted {
-                    call_i += 1;
-                    abandon_calls(
-                        &calls,
-                        call_i,
-                        &ns_reason.summary_line(),
-                        history,
-                        input.conversation_id,
-                        on_event,
-                    );
-                    on_event(LoopEvent::Findings(ns_reason.status_card_body()));
-                    stop_with_note(history, on_event, ns_reason.summary_line());
                     return finish(input, StopReason::MaxTurns, usage, compacted_once, true);
                 }
             }
@@ -4544,7 +4539,7 @@ fn dispatch_tool_call(
 /// helper's work, its size and the folder it goes into, read from the
 /// record: the key alone tells the person nothing. Every other call, and a
 /// merge request for work this chat does not have, shows [`action_line`].
-/// Undo-send hold: an approved send Loadout puts on the wire itself waits
+/// Undo-send hold: an approved send Nyx Agent puts on the wire itself waits
 /// [`crate::harness::send_hold::WINDOW`] for the person's Undo first. `Err`
 /// is the result when it never left.
 fn hold_send(
@@ -10988,7 +10983,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             .collect();
         assert_eq!(
             refused,
-            vec![&"send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".to_string()]
+            vec![&"send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".to_string()]
         );
         let plain = Spy {
             calls: AtomicUsize::new(0),
@@ -12340,7 +12335,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (out, history, events) = run_drive(&script, &dir, &conv);
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(script.seen.lock().unwrap().len(), 5);
-        let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(events
             .iter()
             .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &format!("\n\n{said}"))));
@@ -13030,6 +13025,82 @@ linter (or run the changed file) before you finish: a re-read or git status does
             .collect()
     }
 
+    fn message_texts(history: &[InputItem]) -> Vec<String> {
+        history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Message { content, .. } => Some(
+                    content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::InputText(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nonstop_failures_feed_the_stall_ladder_and_the_run_keeps_going() {
+        let _scope = crate::code_panel::TestSessionScope::enter();
+        let ws = workspace("nonstop-ladder");
+        let cfg = std::env::temp_dir().join(format!("gh-loop-cfg-ladder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let store = format!(
+            r#"{{"entries":[{{"projectKey":{},"localOnlyNonstop":true,"codeLocalOnly":false,"backupBeforeRisky":false,"maxRepeatedFailures":1,"stallTimeoutMins":1,"backupRetentionWarn":20}}]}}"#,
+            serde_json::to_string(&crate::code_panel::project_key(&ws)).unwrap()
+        );
+        std::fs::write(cfg.join(crate::code_panel::SETTINGS_FILE), store).unwrap();
+        std::fs::write(
+            cfg.join(crate::code_panel::APP_LOCAL_ONLY_FILE),
+            r#"{"localOnly":false,"origin":"default","previous":false,"migrated":true}"#,
+        )
+        .unwrap();
+        let conv = format!("code-panel-nonstop-ladder-{}", std::process::id());
+        crate::perm::clear_conversation(&conv);
+        let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+        crate::code_panel::bind_session(&conv, &cfg, Some(&ws));
+        let _job = bind_job_tool_set(conv.clone(), crate::tools::ToolSet::only(["read_file"]));
+        let failing = "<function=read_file><parameter=target_file>missing-file.txt</parameter></function>";
+        let (out, history, events, seen) = run_local_script(
+            &[failing, failing, failing, "Gave up on that file."],
+            &ws,
+            &conv,
+            "fix it",
+        );
+        assert_eq!(seen.len(), 4);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let outputs = tool_outputs(&history);
+        assert_eq!(outputs.len(), 3, "{outputs:?}");
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Findings(_))));
+        let texts = message_texts(&history);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Stall recovery (1/5 retry with hint)")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Nonstop coding stopped")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("Gave up on that file.")
+        );
+        clear_job_tool_set(&conv);
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
     #[test]
     fn qwen_xml_runs_notion_query_and_asks_again() {
         let dir = workspace("qwen-xml-one");
@@ -13275,7 +13346,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (out, history, events) = run_drive(&script, &dir, &conv);
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(script.seen.lock().unwrap().len(), 5);
-        let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
         );
@@ -13346,7 +13417,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             user_texts(&history)[1],
             "Marked completed without any check this run: \"Scan the Steam library\", \"Use it for Pulse\". Run a check that shows each one before you finish."
         );
-        let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
         );
