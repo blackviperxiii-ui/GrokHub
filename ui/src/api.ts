@@ -5168,8 +5168,6 @@ export interface Behavior {
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
   quietEnd: string;
-  /** Tokens a day, one of `budgets`; 0 is off. */
-  dailyTokenBudget: number;
   /** Which way the composer's near-tied suggestions lean. */
   lane: Lane;
 }
@@ -5180,7 +5178,6 @@ export type Lane = "coding" | "life";
 export interface BehaviorPage {
   closeToTray: boolean;
   behavior: Behavior;
-  budgets: { value: number; label: string }[];
 }
 
 export function getBehavior(): Promise<BehaviorPage> {
