@@ -107,7 +107,12 @@ fn scan_dir(dir: &Path, chat: &ChatRow, media_only: bool) -> Vec<Artifact> {
         let created = file_ms(&path).unwrap_or(chat.updated);
         let path_s = path.display().to_string();
         out.push(Artifact {
-            id: format!("{}:{}", chat.id, name),
+            id: format!(
+                "{}:{}:{}",
+                chat.id,
+                if media_only { "media" } else { "attach" },
+                name
+            ),
             kind,
             name,
             path: path_s,
@@ -173,63 +178,61 @@ fn link_name(url: &str) -> String {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     let trimmed = rest.trim_end_matches('/');
-    if trimmed.len() <= 64 {
+    if trimmed.chars().count() <= 64 {
         trimmed.to_string()
     } else {
-        format!("{}…", &trimmed[..63])
+        let head: String = trimmed.chars().take(63).collect();
+        format!("{head}…")
     }
 }
 
+fn scheme_len_at(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn ends_url(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+}
+
+/// http(s) URLs in free text. Walks whole characters, so non-ASCII text in
+/// a chat (or in the URL itself) never lands the scan inside a character.
 fn extract_urls(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while i + 8 < lower.len() {
-        let at = if lower[i..].starts_with("https://") {
-            Some(8)
-        } else if lower[i..].starts_with("http://") {
-            Some(7)
-        } else {
-            None
-        };
-        let Some(scheme_len) = at else {
-            i += 1;
+    let mut prev: Option<char> = None;
+    while let Some(c) = text[i..].chars().next() {
+        let scheme_len = scheme_len_at(&text[i..]);
+        // Only start at a boundary so `xhttps://` is skipped.
+        let at_boundary =
+            !prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '-' | '.'));
+        let Some(scheme_len) = scheme_len.filter(|_| at_boundary) else {
+            prev = Some(c);
+            i += c.len_utf8();
             continue;
         };
-        // Only start at a boundary so `xhttps://` is skipped.
-        if i > 0 {
-            let prev = bytes[i - 1] as char;
-            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' || prev == '.' {
-                i += 1;
-                continue;
-            }
-        }
         let start = i;
-        i += scheme_len;
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-            if c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
-            {
-                break;
-            }
-            i += 1;
-        }
-        let mut end = i;
+        let body = start + scheme_len;
+        let mut end = text[body..]
+            .char_indices()
+            .find(|(_, c)| ends_url(*c))
+            .map_or(text.len(), |(at, _)| body + at);
+        let resume = end;
         // Trim trailing punctuation common in prose.
-        while end > start + scheme_len {
-            let c = bytes[end - 1] as char;
-            if matches!(c, '.' | '!' | '?' | ':' | '/') {
-                end -= 1;
-            } else {
-                break;
-            }
+        while end > body && matches!(text.as_bytes()[end - 1], b'.' | b'!' | b'?' | b':' | b'/') {
+            end -= 1;
         }
-        if let Ok(url) = std::str::from_utf8(&bytes[start..end]) {
-            out.push(url.to_string());
-        }
+        out.push(text[start..end].to_string());
+        prev = text[..resume].chars().next_back();
+        i = resume;
     }
     out
 }
@@ -404,6 +407,49 @@ mod tests {
             .map(|a| a.path.as_str())
             .collect();
         assert_eq!(links, vec!["https://example.com/docs"]);
+    }
+
+    #[test]
+    fn urls_survive_non_ascii_text_around_and_inside_them() {
+        let text =
+            "caf\u{e9} \u{1f600} https://example.com/caf\u{e9}/\u{e0}x. then (http://b.example/p) \
+                    xhttps://no.example/ HTTPS://UP.example/A";
+        assert_eq!(
+            extract_urls(text),
+            vec![
+                "https://example.com/caf\u{e9}/\u{e0}x",
+                "http://b.example/p",
+                "HTTPS://UP.example/A",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_non_ascii_link_gets_a_short_name_without_panicking() {
+        let url = format!("https://example.com/{}", "\u{e9}".repeat(80));
+        let name = link_name(&url);
+        assert_eq!(name.chars().count(), 64);
+        assert!(name.starts_with("example.com/\u{e9}"));
+        assert!(name.ends_with('\u{2026}'));
+        assert_eq!(link_name("https://example.com/docs/"), "example.com/docs");
+    }
+
+    #[test]
+    fn the_same_file_name_in_media_and_attach_gets_two_ids() {
+        let d = dirs("ids");
+        let id = "shell-art-3";
+        write_session(&d.config, id, "twins", "hi");
+        for folder in ["media", "attach"] {
+            let dir = d.config.join("sessions").join(id).join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("same.png"), png_bytes()).unwrap();
+        }
+        let mut ids: Vec<String> = list(&d.config).into_iter().map(|a| a.id).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["shell-art-3:attach:same.png", "shell-art-3:media:same.png"]
+        );
     }
 
     #[test]

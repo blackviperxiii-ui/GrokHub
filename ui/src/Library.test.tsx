@@ -349,6 +349,19 @@ describe("Library", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Asked Steam to start Hades.");
   });
 
+  it("drops the last Play message when another game is picked", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES });
+    api.libraryPlay.mockResolvedValue("Asked Steam to start Hades.");
+    render(<Library />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hades" }));
+    const detail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(detail.getByRole("button", { name: "Play" }));
+    expect(await screen.findByText("Asked Steam to start Hades.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Portal 2" }));
+    expect(screen.queryByText("Asked Steam to start Hades.")).not.toBeInTheDocument();
+    expect(detail.getByRole("heading", { name: "Portal 2" })).toBeVisible();
+  });
+
   it("Play asks Battle.net to start the picked game", async () => {
     api.getLibrary.mockResolvedValue({ steamFound: true, games: [] });
     api.getBattlenet.mockResolvedValue({ found: true, games: BNET });
