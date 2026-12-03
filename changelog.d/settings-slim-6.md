@@ -1,0 +1,1 @@
+- Slimmed Settings → Code, Auto setup, and PC helpers: hid permanently-disabled test/deploy remember toggles when nothing is remembered, gated Deploy command controls on Deploy being enabled, added Enter submit to Ship and Deploy forms, and added Try again recovery on initial load failures in AutoSetupPage and PcHelpers.

@@ -87,7 +87,14 @@ export function ShipSettings() {
         </label>
       </fieldset>
       <p className="note">{SHIP_SETTINGS_RULES}</p>
-      <div className="code-test-row">
+      <form
+        className="code-test-row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!changed) return;
+          void save({ ...ship, autoBase: base.trim(), extraProtected: typedExtra });
+        }}
+      >
         <label>
           PR base
           <input value={base} spellCheck={false} autoComplete="off" onChange={(e) => setBase(e.target.value)} />
@@ -102,14 +109,10 @@ export function ShipSettings() {
             onChange={(e) => setExtra(e.target.value)}
           />
         </label>
-        <button
-          type="button"
-          disabled={!changed}
-          onClick={() => void save({ ...ship, autoBase: base.trim(), extraProtected: typedExtra })}
-        >
+        <button type="submit" disabled={!changed}>
           Save
         </button>
-      </div>
+      </form>
       <Toggle checked={ship.hosts.other} onChange={(on) => void save({ ...ship, hosts: { ...ship.hosts, other: on } })}>
         Push to git hosts other than GitHub (always asks)
       </Toggle>
@@ -183,31 +186,50 @@ export function DeploySettings() {
       <Toggle checked={plan.deployEnabled} disabled={busy} onChange={(on) => void save(on, command)}>
         Let the Code tab deploy this project
       </Toggle>
-      <div className="code-test-row">
-        <label>
-          Deploy command
-          <input
-            value={command}
-            spellCheck={false}
-            autoComplete="off"
-            placeholder="npm run deploy"
-            disabled={busy}
-            onChange={(e) => setCommand(e.target.value)}
-          />
-        </label>
-        <button type="button" disabled={busy || !changed} onClick={() => void save(plan.deployEnabled, command)}>
-          Save deploy command
-        </button>
-      </div>
-      <Toggle checked={Boolean(plan.remembered)} disabled={busy || !plan.remembered} onChange={(on) => { if (!on) void forget(); }}>
-        Remember this project's deploy command
-      </Toggle>
-      {plan.remembered ? (
-        <p className="note">
-          Remembered command: <code>{plan.remembered}</code>
-        </p>
-      ) : (
-        <p className="empty">{DEPLOY_SETTINGS_NONE}</p>
+      {plan.deployEnabled && (
+        <>
+          <form
+            className="code-test-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (busy || !changed) return;
+              void save(plan.deployEnabled, command);
+            }}
+          >
+            <label>
+              Deploy command
+              <input
+                value={command}
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="npm run deploy"
+                disabled={busy}
+                onChange={(e) => setCommand(e.target.value)}
+              />
+            </label>
+            <button type="submit" disabled={busy || !changed}>
+              Save deploy command
+            </button>
+          </form>
+          {plan.remembered ? (
+            <>
+              <Toggle
+                checked
+                disabled={busy}
+                onChange={(on) => {
+                  if (!on) void forget();
+                }}
+              >
+                Remember this project's deploy command
+              </Toggle>
+              <p className="note">
+                Remembered command: <code>{plan.remembered}</code>
+              </p>
+            </>
+          ) : (
+            <p className="empty">{DEPLOY_SETTINGS_NONE}</p>
+          )}
+        </>
       )}
       {note && (
         <p className="note" role="status">
@@ -311,13 +333,21 @@ export function CodeSettings() {
       {command === undefined && !note && <p className="empty">Loading…</p>}
       {command !== undefined && (
         <>
-          <Toggle checked={remembered} disabled={busy || !remembered} onChange={(on) => { if (!on) void forget(); }}>
-            Remember this project's test command
-          </Toggle>
           {remembered ? (
-            <p className="note">
-              Remembered command: <code>{command}</code>
-            </p>
+            <>
+              <Toggle
+                checked
+                disabled={busy}
+                onChange={(on) => {
+                  if (!on) void forget();
+                }}
+              >
+                Remember this project's test command
+              </Toggle>
+              <p className="note">
+                Remembered command: <code>{command}</code>
+              </p>
+            </>
           ) : (
             <p className="empty">{CODE_SETTINGS_NONE}</p>
           )}
