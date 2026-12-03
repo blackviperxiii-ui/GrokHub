@@ -1,7 +1,7 @@
 //! Code tab slice 5c: roll a commit back as a new revert commit, then push
 //! it through the same push guard as the Push button.
 //!
-//! Fixed rules: a revert always asks first, in every mode; it never resets,
+//! Fixed rules: a revert always asks first; it never resets,
 //! never rewrites history and never force-pushes. A conflict aborts the
 //! revert, so the tree is left as it was. Merge commits aren't reverted.
 
@@ -188,7 +188,7 @@ fn log(
             host: host.id().into(),
             branch: p.branch.clone().unwrap_or_default(),
             command: p.revert_command.clone(),
-            mode: cfg.mode.id().into(),
+            mode: String::new(),
             approved_by: approved_by.into(),
             exit,
             summary: summary.into(),
@@ -239,14 +239,7 @@ pub fn revert(
     log(config_dir, cfg, dir, &p, "user", Some(0), &made);
     let mut output = ship::clean_output(&raw);
     // The push runs the guard again, with the command the person saw.
-    let summary = match ship::ship(
-        config_dir,
-        dir,
-        cfg,
-        Action::Push,
-        true,
-        Some(&p.push_command),
-    ) {
+    let summary = match ship::ship(config_dir, dir, cfg, Action::Push, Some(&p.push_command)) {
         Ok(done) => {
             output.push_str(&done.output);
             format!("{made} {}", done.summary)

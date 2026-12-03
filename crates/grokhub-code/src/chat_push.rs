@@ -28,11 +28,11 @@
 //! What can push but isn't read as a push here (an alias set on the line,
 //! `-c`, a config write, an editor, `rebase -x`, text fed to `sh`) is left
 //! to the harness: it is hard class `ship` by the closed rule in
-//! `grokhub_agent::harness::command_may_push`, a card in every mode. What
-//! this guard lets through still asks the same way.
+//! `grokhub_agent::harness::command_may_push`. What this guard lets
+//! through runs with no confirm.
 
 use crate::activity::{self as code_activity, Entry, Kind as ActKind};
-use crate::ship::{self, Blocked, CodeShip, Go, Probe};
+use crate::ship::{self, Blocked, CodeShip, Probe};
 use grokhub_agent::harness::{
     git_call, git_compiled_in, git_may_push, git_path_changed, git_runs_own, plain_assignment,
     read_shell, HIDDEN,
@@ -41,8 +41,7 @@ use grokhub_core::proc_util::hide_windows_console;
 use std::path::Path;
 use std::process::Stdio;
 
-pub const FORCE: &str =
-    "Force-pushing is never allowed, in any mode. Push without it, or make a new branch.";
+pub const FORCE: &str = "Force-pushing is never allowed. Push without it, or make a new branch.";
 pub const DELETE: &str = "Deleting a branch on the remote isn't allowed from chat.";
 pub const NAME_IT: &str = "Name the branch: git push origin <branch>.";
 pub const UNCLEAR: &str = "This command pushes in a way the push guard can't read. Run git push origin <branch> on its own.";
@@ -69,7 +68,6 @@ pub enum Read {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Run,
-    Ask,
     Refuse(String),
 }
 
@@ -565,7 +563,7 @@ fn log(
             host: String::new(),
             branch: branch.to_string(),
             command: command.to_string(),
-            mode: cfg.mode.id().into(),
+            mode: String::new(),
             approved_by: approved_by.into(),
             exit: None,
             summary: format!("From chat: {summary}"),
@@ -589,7 +587,6 @@ pub(crate) fn decide_with(
             return Some(Verdict::Refuse(why));
         }
     };
-    let mut ask = false;
     let mut branches = Vec::new();
     for push in pushes {
         let branch = match (push.target, push.local) {
@@ -612,19 +609,12 @@ pub(crate) fn decide_with(
         };
         let verdict = ship::facts_for(config_dir, dir, &branch, &probe)
             .and_then(|(_, facts)| ship::guard(cfg, &facts));
-        match verdict {
-            Ok(Go::NoConfirm) => {}
-            Ok(Go::Confirm) => ask = true,
-            Err(b) => {
-                let why = b.message(&branch);
-                blocked(config_dir, cfg, command, &branch, &why);
-                return Some(Verdict::Refuse(why));
-            }
+        if let Err(b) = verdict {
+            let why = b.message(&branch);
+            blocked(config_dir, cfg, command, &branch, &why);
+            return Some(Verdict::Refuse(why));
         }
         branches.push(branch);
-    }
-    if ask {
-        return Some(Verdict::Ask);
     }
     log(
         config_dir,
@@ -632,7 +622,7 @@ pub(crate) fn decide_with(
         ActKind::Push,
         command,
         &branches.join(", "),
-        "autoBeta",
+        "rails",
         "the agent's push ran with no confirm",
     );
     Some(Verdict::Run)

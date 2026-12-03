@@ -37,11 +37,8 @@ fn dir(tag: &str) -> PathBuf {
     d
 }
 
-fn ship(mode: ShipMode) -> CodeShip {
-    CodeShip {
-        mode,
-        ..CodeShip::default()
-    }
+fn ship() -> CodeShip {
+    CodeShip::default()
 }
 
 fn place() -> Where {
@@ -70,25 +67,8 @@ fn echo_secret() -> String {
     "echo value=$DEPLOY_TOKEN; echo more=$DEPLOY_TOKEN >&2".into()
 }
 
-fn go(
-    config: &Path,
-    work: &Path,
-    mode: ShipMode,
-    command: &str,
-    confirmed: bool,
-    vault: &MockVault,
-) -> Result<RunResult, String> {
-    run_with(
-        config,
-        KEY,
-        work,
-        &ship(mode),
-        command,
-        confirmed,
-        vault,
-        &place(),
-        |_| {},
-    )
+fn go(config: &Path, work: &Path, command: &str, vault: &MockVault) -> Result<RunResult, String> {
+    run_with(config, KEY, work, &ship(), command, vault, &place(), |_| {})
 }
 
 #[test]
@@ -101,19 +81,11 @@ fn deploy_is_off_by_default_with_no_command() {
             command: String::new()
         }
     );
-    let plan = plan_for_key(&config, KEY, &ship(ShipMode::Ask)).unwrap();
+    let plan = plan_for_key(&config, KEY);
     assert!(!plan.deploy_enabled);
     assert_eq!(plan.blocked.as_deref(), Some(DISABLED));
     let work = dir("default-work");
-    let err = go(
-        &config,
-        &work,
-        ShipMode::Ask,
-        "echo hi",
-        true,
-        &MockVault::default(),
-    )
-    .unwrap_err();
+    let err = go(&config, &work, "echo hi", &MockVault::default()).unwrap_err();
     assert_eq!(err, DISABLED);
 }
 
@@ -141,132 +113,43 @@ fn settings_are_per_project() {
 }
 
 #[test]
-fn ask_mode_asks_every_time_even_when_remembered() {
-    let config = dir("ask");
-    let work = dir("ask-work");
-    let vault = MockVault::default();
-    on(&config, "echo deployed");
-    assert_eq!(
-        go(
-            &config,
-            &work,
-            ShipMode::Ask,
-            "echo deployed",
-            false,
-            &vault
-        )
-        .unwrap_err(),
-        NEEDS_CONFIRM
-    );
-    let done = go(&config, &work, ShipMode::Ask, "echo deployed", true, &vault).unwrap();
-    assert_eq!(done.exit, 0);
-    assert!(done.output.contains("deployed"), "{}", done.output);
-    // Remembered now, but Ask still asks.
-    assert_eq!(
-        go(
-            &config,
-            &work,
-            ShipMode::Ask,
-            "echo deployed",
-            false,
-            &vault
-        )
-        .unwrap_err(),
-        NEEDS_CONFIRM
-    );
-    assert!(
-        plan_for_key(&config, KEY, &ship(ShipMode::Ask))
-            .unwrap()
-            .needs_confirm
-    );
-}
-
-#[test]
-fn auto_beta_runs_a_remembered_deploy_without_asking_and_asks_when_the_command_changes() {
-    let config = dir("auto");
-    let work = dir("auto-work");
+fn a_new_deploy_command_runs_with_no_confirm_and_so_does_a_changed_one() {
+    let config = dir("no-confirm");
+    let work = dir("no-confirm-work");
     let vault = MockVault::default();
     on(&config, "echo one");
-    // First run asks, in Auto-beta too.
     assert_eq!(
-        go(
-            &config,
-            &work,
-            ShipMode::AutoBeta,
-            "echo one",
-            false,
-            &vault
-        )
-        .unwrap_err(),
-        NEEDS_CONFIRM
+        plan_for_key(&config, KEY),
+        Plan {
+            deploy_enabled: true,
+            command: "echo one".into(),
+            blocked: None,
+        }
     );
-    go(&config, &work, ShipMode::AutoBeta, "echo one", true, &vault).unwrap();
-    let again = go(
-        &config,
-        &work,
-        ShipMode::AutoBeta,
-        "echo one",
-        false,
-        &vault,
-    )
-    .unwrap();
-    assert!(again.output.contains("one"), "{}", again.output);
-    assert!(
-        !plan_for_key(&config, KEY, &ship(ShipMode::AutoBeta))
-            .unwrap()
-            .needs_confirm
-    );
-    // The command text changes: asks again.
+    let first = go(&config, &work, "echo one", &vault).unwrap();
+    assert_eq!(first.exit, 0);
+    assert_eq!(first.output.trim(), "one");
     on(&config, "echo two");
-    assert!(
-        plan_for_key(&config, KEY, &ship(ShipMode::AutoBeta))
-            .unwrap()
-            .needs_confirm
-    );
+    let changed = go(&config, &work, "echo two", &vault).unwrap();
+    assert_eq!(changed.output.trim(), "two");
+    let rows = code_activity::list(&config, 10);
     assert_eq!(
-        go(
-            &config,
-            &work,
-            ShipMode::AutoBeta,
-            "echo two",
-            false,
-            &vault
-        )
-        .unwrap_err(),
-        NEEDS_CONFIRM
+        rows.iter()
+            .map(|r| (r.approved_by.as_str(), r.mode.as_str(), r.command.as_str()))
+            .collect::<Vec<_>>(),
+        [("rails", "", "echo two"), ("rails", "", "echo one")]
     );
 }
 
 #[test]
-fn forget_clears_the_remembered_deploy() {
-    let config = dir("forget");
-    let work = dir("forget-work");
-    let vault = MockVault::default();
-    on(&config, "echo one");
-    go(&config, &work, ShipMode::AutoBeta, "echo one", true, &vault).unwrap();
-    assert_eq!(
-        plan_for_key(&config, KEY, &ship(ShipMode::AutoBeta))
-            .unwrap()
-            .remembered
-            .as_deref(),
-        Some("echo one")
-    );
-    forget_for_key(&config, KEY).unwrap();
-    let plan = plan_for_key(&config, KEY, &ship(ShipMode::AutoBeta)).unwrap();
-    assert_eq!(plan.remembered, None);
-    assert!(plan.needs_confirm);
-    assert_eq!(
-        go(
-            &config,
-            &work,
-            ShipMode::AutoBeta,
-            "echo one",
-            false,
-            &vault
-        )
-        .unwrap_err(),
-        NEEDS_CONFIRM
-    );
+fn no_code_in_the_crate_says_a_run_needs_a_confirmation() {
+    let gone = concat!("This command needs ", "a confirmation first.");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(gone), "{} still says it", path.display());
+    }
 }
 
 #[test]
@@ -274,16 +157,11 @@ fn a_command_that_changed_since_it_was_shown_does_not_run() {
     let config = dir("stale");
     let work = dir("stale-work");
     on(&config, "echo new");
-    let err = go(
-        &config,
-        &work,
-        ShipMode::Ask,
-        "echo old",
-        true,
-        &MockVault::default(),
-    )
-    .unwrap_err();
-    assert_eq!(err, CHANGED);
+    let err = go(&config, &work, "echo old", &MockVault::default()).unwrap_err();
+    assert_eq!(
+        err,
+        "The deploy command changed since it was shown. Check it and try again."
+    );
 }
 
 #[cfg(unix)]
@@ -300,9 +178,8 @@ fn a_secret_value_never_shows_in_the_deploy_output_the_chunks_or_the_activity_lo
         &config,
         KEY,
         &work,
-        &ship(ShipMode::Ask),
+        &ship(),
         &command,
-        true,
         &vault,
         &place(),
         |c| chunks.push_str(c),
@@ -336,7 +213,7 @@ fn a_secret_in_the_command_text_is_hidden_in_the_activity_log() {
     code_secrets::set_logged(&config, &vault, KEY, "DEPLOY_TOKEN", VALUE, 100).unwrap();
     let command = format!("echo --token={VALUE}");
     on(&config, &command);
-    let done = go(&config, &work, ShipMode::Ask, &command, true, &vault).unwrap();
+    let done = go(&config, &work, &command, &vault).unwrap();
     assert_eq!(done.command, "echo --token=[redacted]");
     assert_eq!(done.output.trim(), "--token=[redacted]");
     let log = std::fs::read_to_string(config.join(code_activity::FILE)).unwrap();
@@ -349,21 +226,13 @@ fn a_failed_deploy_is_logged_with_its_exit_code() {
     let config = dir("fail");
     let work = dir("fail-work");
     on(&config, "exit 3");
-    let done = go(
-        &config,
-        &work,
-        ShipMode::Ask,
-        "exit 3",
-        true,
-        &MockVault::default(),
-    )
-    .unwrap();
+    let done = go(&config, &work, "exit 3", &MockVault::default()).unwrap();
     assert_eq!(done.exit, 3);
     let rows = code_activity::list(&config, 10);
     assert_eq!(rows[0].kind, ActKind::Deploy);
     assert_eq!(rows[0].exit, Some(3));
     assert_eq!(rows[0].summary, "Deploy exited with 3.");
-    assert_eq!(rows[0].approved_by, "user");
+    assert_eq!(rows[0].approved_by, "rails");
     assert_eq!(rows[0].branch, "code/deploy");
 }
 
@@ -377,16 +246,12 @@ fn a_listed_secret_with_no_value_stops_the_deploy_before_it_runs() {
         .delete(&code_secrets::account(KEY, "DEPLOY_TOKEN"))
         .unwrap();
     on(&config, "echo hi");
-    let err = go(&config, &work, ShipMode::Ask, "echo hi", true, &vault).unwrap_err();
+    let err = go(&config, &work, "echo hi", &vault).unwrap_err();
     assert_eq!(
         err,
         "DEPLOY_TOKEN has no value in the keychain. Set it again in Settings → Code."
     );
-    // Not remembered, not logged: nothing ran.
-    assert_eq!(
-        code_runs::remembered(&config, Kind::Deploy, KEY).unwrap(),
-        None
-    );
+    // Not logged: nothing ran.
     assert!(code_activity::list(&config, 10).is_empty());
 }
 
@@ -463,9 +328,8 @@ fn a_value_split_around_a_line_of_the_other_stream_stays_hidden() {
         &config,
         KEY,
         &work,
-        &ship(ShipMode::Ask),
+        &ship(),
         command,
-        true,
         &vault,
         &place(),
         |c| chunks.push_str(c),
@@ -481,15 +345,7 @@ fn a_deploy_that_cannot_start_is_called_a_deploy() {
     let work = dir("no-start-work");
     // No program can be started with a NUL in its arguments.
     on(&config, "echo a\0b");
-    let err = go(
-        &config,
-        &work,
-        ShipMode::Ask,
-        "echo a\0b",
-        true,
-        &MockVault::default(),
-    )
-    .unwrap_err();
+    let err = go(&config, &work, "echo a\0b", &MockVault::default()).unwrap_err();
     assert_eq!(
         err.split(": ").next(),
         Some("couldn't start the deploy command")
@@ -515,10 +371,8 @@ fn a_test_run_hides_the_projects_secret_values_and_does_not_set_them() {
     )
     .unwrap();
     let mut chunks = String::new();
-    let done = code_runs::run_with(&config, &work, "sh t.sh", true, Mode::Auto, &vault, |c| {
-        chunks.push_str(c)
-    })
-    .unwrap();
+    let done =
+        code_runs::run_with(&config, &work, "sh t.sh", &vault, |c| chunks.push_str(c)).unwrap();
     assert_eq!(done.output, "value=[redacted]\nenv=[]\n");
     assert_eq!(chunks, "value=[redacted]\nenv=[]\n");
 }

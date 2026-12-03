@@ -94,35 +94,24 @@ pub fn push_plan(
     let mut plan = code_push::plan(config_dir, folder, conversation_id, cfg, action);
     if crate::helper_asks::in_turn(conversation_id) {
         plan.blocked = Some(IN_TURN.into());
-        plan.needs_confirm = true;
     }
     plan
 }
 
-/// Push or Open PR: after the person's yes to the exact command the confirm
-/// showed. Every check runs again first. An opened PR's link goes to the
-/// board card the session was started for, if any.
+/// Push or Open PR, with no confirm. Every check runs again first. An opened
+/// PR's link goes to the board card the session was started for, if any.
 pub fn push(
     config_dir: &Path,
     folder: &Path,
     conversation_id: &str,
     cfg: &CodeShip,
     action: Action,
-    confirmed: bool,
     command: Option<&str>,
 ) -> Result<code_ship::Shipped, String> {
     if crate::helper_asks::in_turn(conversation_id) {
         return Err(IN_TURN.into());
     }
-    let done = code_push::push_with(
-        config_dir,
-        folder,
-        conversation_id,
-        cfg,
-        action,
-        confirmed,
-        command,
-    );
+    let done = code_push::push_with(config_dir, folder, conversation_id, cfg, action, command);
     let pr_opened = done
         .as_ref()
         .ok()
@@ -248,7 +237,6 @@ mod tests {
                     &chat,
                     &CodeShip::default(),
                     action,
-                    true,
                     Some("git push")
                 ),
                 Err("Wait for the agent to finish its turn.".to_string())
@@ -258,19 +246,12 @@ mod tests {
         for action in [Action::Push, Action::Pr] {
             let plan = push_plan(&cfg, &folder, &chat, &CodeShip::default(), action);
             assert_eq!(plan.blocked.as_deref(), Some(none));
-            assert_eq!(plan.mode, code_ship::ShipMode::Ask);
-            assert_eq!(
-                push(
-                    &cfg,
-                    &folder,
-                    &chat,
-                    &CodeShip::default(),
-                    action,
-                    true,
-                    Some("git push")
-                ),
-                Err(none.to_string())
-            );
+            for command in [Some("git push"), None] {
+                assert_eq!(
+                    push(&cfg, &folder, &chat, &CodeShip::default(), action, command),
+                    Err(none.to_string())
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }

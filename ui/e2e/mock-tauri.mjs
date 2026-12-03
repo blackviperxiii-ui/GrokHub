@@ -514,19 +514,14 @@ const EMPTY_KNOW_ME = { on: false, signals: [], lastScan: null, tags: [] };
 const EMPTY_KNOW_ME_ANSWER = { view: EMPTY_KNOW_ME, status: "" };
 
 const EMPTY_CODE_SHIP = {
-  mode: "ask",
   autoBase: "beta",
   hosts: { github: true, other: false },
   extraProtected: ["main"],
   activityKeep: 2000,
 };
-const EMPTY_CODE_TEST = { command: null };
 const EMPTY_CODE_DEPLOY = {
   deployEnabled: false,
   command: "",
-  needsConfirm: true,
-  remembered: null,
-  mode: "ask",
   blocked: "Deploy is off for this project. Turn it on in Settings → Code.",
 };
 const EMPTY_CODE_SECRETS = { names: [] };
@@ -543,7 +538,6 @@ const EMPTY_CODE_REPO = {
 const EMPTY_CODE_PROJECTS = { bound: "/home/user/GrokHub", projects: [] };
 const EMPTY_CODE_TEST_PLAN = {
   command: "cargo test --workspace --locked",
-  needsConfirm: false,
   remembered: "cargo test --workspace --locked",
 };
 const EMPTY_MODEL_LIBRARY = {
@@ -621,7 +615,6 @@ export function initScript(theme = "ops-dark") {
     knowMe: EMPTY_KNOW_ME,
     knowMeAnswer: EMPTY_KNOW_ME_ANSWER,
     codeShip: EMPTY_CODE_SHIP,
-    codeTest: EMPTY_CODE_TEST,
     codeDeploy: EMPTY_CODE_DEPLOY,
     codeSecrets: EMPTY_CODE_SECRETS,
     modelLibrary: EMPTY_MODEL_LIBRARY,
@@ -1069,11 +1062,7 @@ export function initScript(theme = "ops-dark") {
         case "get_code_ship":
         case "save_code_ship":
           return fix.codeShip;
-        case "code_test_remembered":
-        case "code_test_forget":
-          return fix.codeTest;
         case "code_deploy_plan":
-        case "code_deploy_forget":
           return fix.codeDeploy;
         case "code_deploy_save":
           return fix.codeDeploy;

@@ -53,7 +53,6 @@ import type { View } from "./Palette";
 import { CodeShip } from "./CodeShip";
 import { CodeRevert } from "./CodeRevert";
 import { inShell } from "./transport";
-import { useCardFocus } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
 import { DiffView, readDiffLayout, writeDiffLayout } from "./features/diff/DiffView";
 import { DIFF_RANGES, type DiffLayout, type DiffRange } from "./features/diff/diffModel";
@@ -146,7 +145,6 @@ export const CODE_DESKTOP_ONLY = "The editor and terminal are only in the deskto
 export { CODE_REVIEW_PROMPT } from "./codeReview";
 export const CODE_BUILTINS = "Built-in skills";
 export const CODE_TESTS = "Tests";
-export const CODE_CONFIRM = "Run this test command?";
 export const CODE_NO_COMMAND = "Type a test command to run.";
 export const CODE_STOPPED = "Tests stopped.";
 
@@ -692,8 +690,6 @@ function CodeWorkspace({
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [command, setCommand] = useState("");
-  const [needsConfirm, setNeedsConfirm] = useState(true);
-  const [confirming, setConfirming] = useState(false);
   const [running, setRunning] = useState(false);
   const [log, setLog] = useState("");
   const [runNote, setRunNote] = useState<string | null>(null);
@@ -703,7 +699,6 @@ function CodeWorkspace({
   const [refreshes, setRefreshes] = useState(0);
   // True from a press on Stop until the next run starts.
   const stopAsked = useRef(false);
-  const cancel = useCardFocus<HTMLButtonElement>(confirming);
 
   // The file whose diff is on screen, the newest change to that pane, and the
   // newest file picked: an answer to an older one is dropped.
@@ -767,11 +762,8 @@ function CodeWorkspace({
   // Runs each time the tab shows. A command typed over the planned one stays;
   // untouched, the box takes the fresh plan.
   const planned = useRef("");
-  const showPlan = useEffectEvent((plan: { command: string; needsConfirm: boolean }) => {
-    if (command === planned.current) {
-      setCommand(plan.command);
-      setNeedsConfirm(plan.needsConfirm);
-    }
+  const showPlan = useEffectEvent((plan: { command: string }) => {
+    if (command === planned.current) setCommand(plan.command);
     planned.current = plan.command;
   });
 
@@ -857,52 +849,27 @@ function CodeWorkspace({
     writeDiffLayout(next);
   }
 
-  async function refreshPlan(nextCommand: string) {
-    const plan = await codeTestPlan(nextCommand);
-    setNeedsConfirm(plan.needsConfirm);
-    return plan;
-  }
-
   async function requestRun() {
     const trimmed = command.trim();
     if (!trimmed || running) return;
     setNote(null);
-    setRunNote(null);
-    try {
-      const plan = await refreshPlan(trimmed);
-      setCommand(plan.command);
-      if (plan.needsConfirm) {
-        setConfirming(true);
-        return;
-      }
-      await doRun(plan.command, false);
-    } catch (err) {
-      setRunNote(String(err));
-    }
+    setCommand(trimmed);
+    await doRun(trimmed);
   }
 
-  async function confirmRun() {
-    const trimmed = command.trim();
-    if (!trimmed || running) return;
-    setConfirming(false);
-    await doRun(trimmed, true);
-  }
-
-  async function doRun(cmd: string, confirmed: boolean) {
+  async function doRun(cmd: string) {
     setRunning(true);
     setLog("");
     setRunNote(null);
     stopAsked.current = false;
     try {
-      const result = await codeTestRun(cmd, confirmed);
+      const result = await codeTestRun(cmd);
       if (!result) throw new Error("No test result returned.");
       setLog(
         result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
       );
       const stopped = stopAsked.current && result.exit !== 0;
       setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
-      const plan = await codeTestPlan(cmd);
-      setNeedsConfirm(plan.needsConfirm);
     } catch (err) {
       setRunNote(stopAsked.current ? CODE_STOPPED : String(err));
     } finally {
@@ -941,16 +908,12 @@ function CodeWorkspace({
               autoComplete="off"
               placeholder="cargo test"
               disabled={running}
-              onChange={(e) => {
-                setCommand(e.target.value);
-                setConfirming(false);
-                setNeedsConfirm(true);
-              }}
+              onChange={(e) => setCommand(e.target.value)}
             />
           </label>
           <button
             type="button"
-            className={command.trim() && !confirming ? "code-run cta" : "code-run"}
+            className={command.trim() ? "code-run cta" : "code-run"}
             onClick={() => void requestRun()}
             disabled={running || !command.trim()}
           >
@@ -963,22 +926,6 @@ function CodeWorkspace({
           )}
         </div>
         {!command.trim() && <p className="note">{CODE_NO_COMMAND}</p>}
-        {confirming && (
-          <div className="card confirm-window" role="group" aria-label={CODE_CONFIRM}>
-            <p>{CODE_CONFIRM}</p>
-            <pre className="code-command" aria-label="Command to run">
-              {command.trim()}
-            </pre>
-            <div className="card-buttons">
-              <button type="button" className="cta" onClick={() => void confirmRun()} disabled={running}>
-                Run tests
-              </button>
-              <button ref={cancel} type="button" className="quiet" onClick={() => setConfirming(false)} disabled={running}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
         {runNote && (
           <p className="note" role="status">
             {runNote}
@@ -988,9 +935,6 @@ function CodeWorkspace({
           <pre className="code-log" tabIndex={0} role="log" aria-label="Test output">
             {log || "Running…"}
           </pre>
-        )}
-        {needsConfirm && !confirming && command.trim() && !running && (
-          <p className="note">The first run of this command will ask before it starts.</p>
         )}
       </div>
     );

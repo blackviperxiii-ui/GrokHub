@@ -433,23 +433,15 @@ uses too; the shell wraps it in the `code_*` commands
 - Read only: the branch, up to 500 changed files, one file's diff (the first
   256 KB), and the built-in skills with what overrides them. Review puts a
   prompt in Chat that asks the agent to look over the uncommitted changes.
-- What asks first:
-  - Tests. The first run of a command shows the exact command and asks.
-    After a yes, the same command text runs without asking in that project
-    until it changes or Settings → Code forgets it.
-  - Deploy. Off until it is turned on for the project in Settings → Code.
-    Ask mode shows the command and asks every time. Auto-beta runs a deploy
-    confirmed once without asking until its command changes; Forget makes
-    the next one ask.
-  - Push and Open PR. Ask mode (the default) shows the command and asks
-    every time. Auto-beta skips the ask only for a branch made in the Code
-    tab, on GitHub, when the repo's default branch could be read and the
-    branch has no PR yet or one into the PR base (`beta` unless changed). A
-    yes counts only for the command on the card: if the branch changed
-    since, nothing runs.
-  - Deleting a secret.
-  - New branch, an editor save and opening the terminal don't ask.
-- What is always refused, in either mode:
+- What runs with no confirm:
+  - Tests, Deploy, Push and Open PR run on the click; the rails below
+    decide what can run. Deploy is off until it is turned on for the
+    project in Settings → Code. A click runs only the command the section
+    showed: if the branch or the deploy command changed since, nothing
+    runs. A `mode` saved by an older build loads and is ignored.
+  - New branch, an editor save and opening the terminal.
+- What asks first: committing, reverting a commit and deleting a secret.
+- What is always refused:
   - A push of `main`, of the repo's default branch (read from the local
     `origin/HEAD`), or of a branch protected in Settings → Code.
   - A force-push, and deleting a branch. The app builds every git and gh
@@ -457,7 +449,7 @@ uses too; the shell wraps it in the `code_*` commands
   - A push from a detached HEAD, with no `origin` remote, or of a branch
     name git wouldn't take as a plain name (one that starts with `-`, for
     one). A host other than GitHub is refused until it is turned on in
-    Settings, and then always asks. A PR opens on GitHub only, and not when
+    Settings. A PR opens on GitHub only, and not when
     the branch already has one open.
   - In the editor: a path outside the project (`..`, a link that leads out,
     a link whose target is missing), anything in `.git`, a file over 512 KB

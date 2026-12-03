@@ -1,7 +1,7 @@
 //! The push and the pull request from the agent window's Tasks panel, after
-//! the commit made there. Each is the person's click on a confirm that shows
-//! the exact command, and each runs every check below again inside the call
-//! that acts; what the page showed is never trusted.
+//! the commit made there. Each runs on the person's click, with no confirm,
+//! and each runs every check below again inside the call that acts; what the
+//! page showed is never trusted.
 //!
 //! What is pushed is the commit the Tasks panel made, by its id, never
 //! `HEAD`: HEAD must still be that commit on the branch it was made on, the
@@ -12,14 +12,13 @@
 //! must name no program to run and no other push address. A pull request
 //! also needs the push to have gone through, and right before gh starts,
 //! origin's branch must still be that commit: gh opens the pull request for
-//! whatever the branch on origin holds. The settings are read as Ask, so
-//! every push and pull request asks, whatever they say.
+//! whatever the branch on origin holds.
 //!
 //! Every git call that reads the project for these checks is one of
 //! `grokhub_agent::ship_tree`'s, with replace refs and grafts off.
 
 use crate::commit::unread;
-use crate::ship::{self, Action, CodeShip, Plan, Probe, ShipMode};
+use crate::ship::{self, Action, CodeShip, Plan, Probe};
 use grokhub_agent::review::{self, Shipped};
 use grokhub_agent::ship_tree::{self, same_folder};
 use std::path::Path;
@@ -128,9 +127,7 @@ fn refused(folder: &Path, cfg: &CodeShip, action: Action, why: String) -> Plan {
         action,
         branch: ship::current_branch(folder),
         command: String::new(),
-        needs_confirm: true,
         blocked: Some(why),
-        mode: ShipMode::Ask,
         auto_base: cfg.auto_base.clone(),
         app_made: false,
         pr_url: None,
@@ -139,7 +136,7 @@ fn refused(folder: &Path, cfg: &CodeShip, action: Action, why: String) -> Plan {
 }
 
 /// What the Tasks panel's push, or its pull request, of the session's
-/// commit in `folder` would run, with the exact command the confirm shows.
+/// commit in `folder` would run, with the exact command.
 /// Read only.
 pub fn plan(
     config_dir: &Path,
@@ -166,22 +163,19 @@ pub(crate) fn plan_with(
     }
 }
 
-/// Pushes the session's commit in `folder`, or opens its pull request,
-/// after the person's yes. Every check runs again here; `confirmed` must be
-/// true and `command` the exact command the confirm showed. A push that
-/// went through is kept on the commit's record, which a pull request needs.
+/// Pushes the session's commit in `folder`, or opens its pull request, with
+/// no confirm. Every check runs again here; `command`, when given, must be
+/// the exact command the panel showed. A push that went through is kept on
+/// the commit's record, which a pull request needs.
 pub fn push_with(
     config_dir: &Path,
     folder: &Path,
     session: &str,
     cfg: &CodeShip,
     action: Action,
-    confirmed: bool,
     command: Option<&str>,
 ) -> Result<ship::Shipped, String> {
-    push_probed(
-        config_dir, folder, session, cfg, action, confirmed, command, None,
-    )
+    push_probed(config_dir, folder, session, cfg, action, command, None)
 }
 
 pub(crate) fn push_probed(
@@ -190,15 +184,14 @@ pub(crate) fn push_probed(
     session: &str,
     cfg: &CodeShip,
     action: Action,
-    confirmed: bool,
     command: Option<&str>,
     probe: Probe,
 ) -> Result<ship::Shipped, String> {
     let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
     let shipped = gate(folder, session, action)?;
     // gh opens the pull request for what origin's branch holds, so it must
-    // be the commit made here. Read over the network, so only for a yes.
-    if action == Action::Pr && confirmed {
+    // be the commit made here.
+    if action == Action::Pr {
         if ship::origin_branch(folder, &shipped.branch)?.as_deref() != Some(shipped.sha.as_str()) {
             return Err(format!(
                 "{} on origin is not the commit made here; open the pull request from your \
@@ -213,7 +206,6 @@ pub(crate) fn push_probed(
         cfg,
         action,
         &shipped.sha,
-        confirmed,
         command,
         probe,
     )?;

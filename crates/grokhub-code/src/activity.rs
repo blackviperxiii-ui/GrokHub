@@ -43,11 +43,12 @@ pub struct Entry {
     /// `github` or `other`.
     pub host: String,
     pub branch: String,
-    /// The exact command, as shown in the confirm.
+    /// The exact command, as the Code tab showed it.
     pub command: String,
-    /// `ask` or `autoBeta`.
+    /// Empty. Lines written by older builds hold `ask` or `autoBeta`.
     pub mode: String,
-    /// `user` (confirmed), `autoBeta` (no confirm needed) or `none` (blocked).
+    /// `rails` (ran with no confirm), `user` (the person's own action) or
+    /// `none` (blocked). Older lines may hold `autoBeta` or `remembered`.
     pub approved_by: String,
     pub exit: Option<i32>,
     pub summary: String,

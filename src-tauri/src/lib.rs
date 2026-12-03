@@ -4341,8 +4341,8 @@ async fn code_builtins(state: State<'_, ShellState>) -> Result<Vec<code::Builtin
     off_main(move || code::builtins(&dir, home.as_deref(), &config)).await
 }
 
-/// Code tab: the test command to show, and whether it still needs a confirm.
-/// With `conversation_id`, for the folder that session works in.
+/// Code tab: the test command to show. With `conversation_id`, for the
+/// folder that session works in.
 #[tauri::command]
 async fn code_test_plan(
     state: State<'_, ShellState>,
@@ -4351,43 +4351,33 @@ async fn code_test_plan(
 ) -> Result<code_runs::Plan, String> {
     let dir = workspace_of(&state, conversation_id.as_deref());
     let config = state.config_dir.clone();
-    off_main(move || code_runs::plan(&config, &dir, command.as_deref(), code_runs::Mode::Auto))
-        .await?
+    off_main(move || code_runs::plan(&config, &dir, command.as_deref())).await?
 }
 
-/// Code tab: run the test command. `confirmed` must be true when the store
-/// still wants a confirm for this command. With `conversation_id`, in the
-/// folder that session works in. A run in a git repository that leaves the
-/// files as it found them is kept as the project's last test run.
+/// Code tab: run the test command, with no confirm. With `conversation_id`,
+/// in the folder that session works in. A run in a git repository that
+/// leaves the files as it found them is kept as the project's last test run.
 #[tauri::command]
 async fn code_test_run(
     app: AppHandle,
     state: State<'_, ShellState>,
     command: String,
-    confirmed: bool,
     conversation_id: Option<String>,
 ) -> Result<code_runs::RunResult, String> {
     let dir = workspace_of(&state, conversation_id.as_deref());
     let config = state.config_dir.clone();
     off_main(move || {
-        let result = code_runs::run(
-            &config,
-            &dir,
-            &command,
-            confirmed,
-            code_runs::Mode::Auto,
-            |chunk| {
-                let _ = app.emit(
-                    code_runs::RUN_EVENT,
-                    code_runs::RunChunk {
-                        text: chunk.to_string(),
-                        done: false,
-                        exit: None,
-                        cut: false,
-                    },
-                );
-            },
-        );
+        let result = code_runs::run(&config, &dir, &command, |chunk| {
+            let _ = app.emit(
+                code_runs::RUN_EVENT,
+                code_runs::RunChunk {
+                    text: chunk.to_string(),
+                    done: false,
+                    exit: None,
+                    cut: false,
+                },
+            );
+        });
         if let Ok(done) = &result {
             let _ = app.emit(
                 code_runs::RUN_EVENT,
@@ -4409,26 +4399,6 @@ async fn code_test_run(
 #[tauri::command]
 async fn code_run_stop() -> Result<bool, String> {
     off_main(code_runs::stop).await
-}
-
-/// Settings → Code: the remembered test command for this project, if any.
-#[tauri::command]
-async fn code_test_remembered(
-    state: State<'_, ShellState>,
-) -> Result<code_runs::RememberedView, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || code_runs::remembered_view(&config, &dir)).await?
-}
-
-/// Settings → Code: forget the remembered test command so the next run asks.
-#[tauri::command]
-async fn code_test_forget(
-    state: State<'_, ShellState>,
-) -> Result<code_runs::RememberedView, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || code_runs::forget_test(&config, &dir)).await?
 }
 
 /// Command page: the project folder's name and the lines it remembers.
@@ -4464,10 +4434,10 @@ async fn command_box_forget(state: State<'_, ShellState>) -> Result<command_box:
     .await?
 }
 
-/// Code tab: what a push or "Open PR into" would run, and whether it asks first.
+/// Code tab: what a push or "Open PR into" would run, or why it won't.
 /// With `conversation_id`, the agent window's Tasks panel: the push of the
 /// commit made there, in the session's folder, after every check of the
-/// push, and always asked.
+/// push.
 #[tauri::command]
 async fn code_ship_plan(
     state: State<'_, ShellState>,
@@ -4484,16 +4454,14 @@ async fn code_ship_plan(
     .await
 }
 
-/// Code tab: push the current branch or open its PR, through the push guard.
-/// Unless the guard said no confirm is needed, `confirmed` must be true and
-/// `command` must be the command the confirm showed. With
-/// `conversation_id`, the Tasks panel's push of the commit made there, or
-/// its PR: every check runs again, and the confirm is always needed.
+/// Code tab: push the current branch or open its PR, through the push guard,
+/// with no confirm. `command`, when given, must be the command the page
+/// showed. With `conversation_id`, the Tasks panel's push of the commit made
+/// there, or its PR: every check runs again.
 #[tauri::command]
 async fn code_ship_run(
     state: State<'_, ShellState>,
     action: code_ship::Action,
-    confirmed: bool,
     command: Option<String>,
     conversation_id: Option<String>,
 ) -> Result<code_ship::Shipped, String> {
@@ -4501,16 +4469,8 @@ async fn code_ship_run(
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || match conversation_id {
-        Some(id) => ship_gate::push(
-            &config,
-            &dir,
-            &id,
-            &cfg,
-            action,
-            confirmed,
-            command.as_deref(),
-        ),
-        None => code_ship::ship(&config, &dir, &cfg, action, confirmed, command.as_deref()),
+        Some(id) => ship_gate::push(&config, &dir, &id, &cfg, action, command.as_deref()),
+        None => code_ship::ship(&config, &dir, &cfg, action, command.as_deref()),
     })
     .await?
 }
@@ -4578,13 +4538,12 @@ async fn code_secret_delete(
     off_main(move || code_secrets::delete_for(&config, &dir, &name, confirmed, keep)).await?
 }
 
-/// Code tab and Settings → Code: this project's deploy command and whether it asks first.
+/// Code tab and Settings → Code: this project's deploy command, or why it won't run.
 #[tauri::command]
 async fn code_deploy_plan(state: State<'_, ShellState>) -> Result<code_deploy::Plan, String> {
     let dir = workspace(&state);
     let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || code_deploy::plan(&config, &dir, &ship)).await?
+    off_main(move || code_deploy::plan(&config, &dir)).await
 }
 
 /// Settings → Code: this project's deploy switch and command.
@@ -4609,29 +4568,19 @@ async fn code_deploy_save(
     .await?
 }
 
-/// Settings → Code: forget the remembered deploy command so the next deploy asks.
-#[tauri::command]
-async fn code_deploy_forget(state: State<'_, ShellState>) -> Result<code_deploy::Plan, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || code_deploy::forget(&config, &dir, &ship)).await?
-}
-
-/// Code tab: run the deploy. `command` is the text the person was shown and
-/// `confirmed` must be true unless the mode and memory say no confirm is needed.
+/// Code tab: run the deploy, with no confirm. `command` is the text the
+/// person was shown; a deploy command changed since then does not run.
 #[tauri::command]
 async fn code_deploy_run(
     app: AppHandle,
     state: State<'_, ShellState>,
     command: String,
-    confirmed: bool,
 ) -> Result<code_runs::RunResult, String> {
     let dir = workspace(&state);
     let config = state.config_dir.clone();
     let ship = current(&state).code_ship;
     off_main(move || {
-        let result = code_deploy::run(&config, &dir, &ship, &command, confirmed, |chunk| {
+        let result = code_deploy::run(&config, &dir, &ship, &command, |chunk| {
             let _ = app.emit(
                 code_deploy::RUN_EVENT,
                 code_runs::RunChunk {
@@ -10545,8 +10494,6 @@ pub fn run() {
             code_test_plan,
             code_test_run,
             code_run_stop,
-            code_test_remembered,
-            code_test_forget,
             command_box_view,
             command_box_check,
             command_box_forget,
@@ -10571,7 +10518,6 @@ pub fn run() {
             code_secret_delete,
             code_deploy_plan,
             code_deploy_save,
-            code_deploy_forget,
             code_deploy_run,
             code_files_list,
             code_file_read,
