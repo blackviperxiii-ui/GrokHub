@@ -192,7 +192,6 @@ import {
   isScratchChat,
   itemsFrom,
   MISSION_BUSY,
-  SLASH_WAITS,
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
