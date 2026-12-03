@@ -1,6 +1,6 @@
 //! Windows: a write-restricted token (the same idea as Chromium's and Codex's
 //! Windows sandboxes). Reads and execs are unchanged; a write must be allowed
-//! both to the user and to one of the restricting SIDs: Loadout's own
+//! both to the user and to one of the restricting SIDs: Nyx Agent's own
 //! sandbox SID, Everyone (devices such as NUL) and the logon SID (the
 //! window station). The writable roots get one inheritable ACE for the
 //! sandbox SID, added once and kept; a normal token never checks it.
@@ -85,7 +85,7 @@ fn sid_bytes(authority: u8, subs: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Loadout's sandbox SID (the same on every run and machine). Writable roots
+/// Nyx Agent's sandbox SID (the same on every run and machine). Writable roots
 /// grant it write access; the restricted token lists it as a restricting SID.
 fn sandbox_sid() -> &'static Sid {
     static SID: OnceLock<Sid> = OnceLock::new();

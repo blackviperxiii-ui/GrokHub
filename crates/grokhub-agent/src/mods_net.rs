@@ -27,7 +27,7 @@ fn sent_classes(req: &Request, url: &str) -> &'static [DataClass] {
     hx::model_text_classes(&sent)
 }
 
-/// The CurseForge key Loadout ships with, when the build has one.
+/// The CurseForge key Nyx Agent ships with, when the build has one.
 fn shipped_curseforge_key() -> Option<String> {
     option_env!("CURSEFORGE_API_KEY")
         .map(str::trim)
@@ -199,7 +199,7 @@ impl ModsNet {
                 .filter(|next| fetch::image_source(next).is_some())
                 .ok_or_else(|| {
                     SourceError::Net(format!(
-                        "{} sent Loadout somewhere else, so it stopped",
+                        "{} sent Nyx Agent somewhere else, so it stopped",
                         src.label()
                     ))
                 })?;

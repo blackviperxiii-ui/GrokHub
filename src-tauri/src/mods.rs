@@ -35,13 +35,13 @@ pub struct SourceRow {
     pub label: &'static str,
 }
 
-/// A game Loadout may mod.
+/// A game Nyx Agent may mod.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameRow {
     pub id: &'static str,
     pub name: &'static str,
-    /// What Loadout mods there ("Singleplayer only" and the like).
+    /// What Nyx Agent mods there ("Singleplayer only" and the like).
     pub mode_note: String,
     /// Preferred first.
     pub sources: Vec<SourceRow>,
@@ -54,7 +54,7 @@ pub struct GameRow {
     pub suggestions_hidden: bool,
 }
 
-/// A game Loadout won't mod, and why.
+/// A game Nyx Agent won't mod, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CantRow {

@@ -77,7 +77,7 @@ def _inline(table, order):
 def emit(doc):
     """The canonical text of a profiles document."""
     out = [
-        "# Built-in model profiles: what Loadout's router knows about each cloud",
+        "# Built-in model profiles: what Nyx Agent's router knows about each cloud",
         "# model before it has measured anything. Prices are USD cents per 100M",
         "# tokens ($1 per 1M = 10_000). See docs/model-profiles.md. The weekly",
         "# updater (.github/scripts/model_profiles.py) rewrites this file in this",

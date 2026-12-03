@@ -1,7 +1,7 @@
 # Command Centre board guide (GitHub access only)
 
 Work is planned on the Notion board "Grok Bot Command Centre". Cards with
-Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Loadout").
+Status = Ready sync to GitHub issues on blackviperxiii-ui/GrokHub (app "Nyx Agent").
 You don't need Notion access: the issue is your copy of the card.
 
 ## Finding your work

@@ -164,10 +164,20 @@ pub fn pick_release(releases: &[Release], channel: Channel) -> Option<&Release> 
         })
 }
 
+/// Release download prefixes this app trusts: the repo's current name and the
+/// name it is moving to (Nyx Agent). GitHub's API reports links under the
+/// repo's current name, so a build that trusts both keeps updating across the
+/// rename.
+pub const RELEASE_DOWNLOAD_PREFIXES: &[&str] = &[
+    "https://github.com/blackviperxiii-ui/GrokHub/releases/download/",
+    "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/",
+];
+
 /// Only this repo's release downloads, and the URL must end in the asset's name.
 pub fn download_url_ok(url: &str, name: &str) -> bool {
-    let from_repo =
-        url.starts_with("https://github.com/blackviperxiii-ui/GrokHub/releases/download/");
+    let from_repo = RELEASE_DOWNLOAD_PREFIXES
+        .iter()
+        .any(|prefix| url.starts_with(prefix));
     from_repo && url.ends_with(&format!("/{name}")) && !name.contains('/') && !name.contains("..")
 }
 
@@ -471,5 +481,32 @@ mod tests {
             file.as_deref().map(str::trim),
             "packaging/minisign.pub and RELEASE_PUBKEY must match"
         );
+    }
+    #[test]
+    fn downloads_from_either_repo_name_pass_and_lookalikes_fail() {
+        assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "https://github.com/blackviperxiii-ui/NyxAgentX/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "https://github.com/someone-else/NyxAgent/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "https://github.com/blackviperxiii-ui/NyxAgent.evil.example/releases/download/v1/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "http://github.com/blackviperxiii-ui/NyxAgent/releases/download/v1/latest.json",
+            "latest.json"
+        ));
     }
 }

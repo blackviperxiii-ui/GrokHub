@@ -9,7 +9,7 @@
 //!   raw sockets, no DNS. `localhost` inside is the namespace's own, so a
 //!   test that starts a server and talks to it still works.
 //! - Reads: secret folders and files (keys, cloud and registry credentials,
-//!   browser profiles, the sign-in folder, Loadout's config folder) are
+//!   browser profiles, the sign-in folder, Nyx Agent's config folder) are
 //!   covered by an empty read-only folder or `/dev/null`.
 //!
 //! Everything here runs in the child between fork and exec, so it uses raw

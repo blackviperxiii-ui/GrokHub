@@ -1,4 +1,4 @@
-//! Settings → Permissions, "What Loadout can read": one row per learning
+//! Settings → Permissions, "What Nyx Agent can read": one row per learning
 //! scope, every one off until the user allows it. The same consent ledger,
 //! words and checks as the cabin's `scope_ui.rs`, so a scope allowed in one
 //! app shows in the other.

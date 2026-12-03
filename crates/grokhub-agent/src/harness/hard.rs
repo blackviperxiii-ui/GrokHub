@@ -742,7 +742,7 @@ pub fn click_rule(args: &serde_json::Value) -> Option<ClickRule> {
     click_target_in(t.effect.as_deref(), &t.label, &t.role, &t.context)
 }
 
-/// The hard card line for a parked click: "Loadout wants to click Send in Mail".
+/// The hard card line for a parked click: "Nyx Agent wants to click Send in Mail".
 pub fn click_action(args: &serde_json::Value, rule: &ClickRule) -> String {
     let t = click_target(args);
     let place = if t.context.is_empty() {
@@ -1170,7 +1170,7 @@ pub fn credential_field(args: &serde_json::Value) -> bool {
     })
 }
 
-/// A Send that Loadout puts on the wire itself, so it can wait for Undo: a
+/// A Send that Nyx Agent puts on the wire itself, so it can wait for Undo: a
 /// connector's send tool or a shell mail command. A click, keystroke or
 /// typed text in a browser or desktop app is that app sending; it keeps the
 /// card only.
@@ -3620,7 +3620,7 @@ mod tests {
         assert_eq!(rule.id, "send:Send");
         assert_eq!(
             click_action(&ax, &rule),
-            "Loadout wants to click Send in Compose — Mail"
+            "Nyx Agent wants to click Send in Compose — Mail"
         );
         assert_eq!(click_target(&ax).source, "ax");
         // The caller's own element (Cua `element`) counts too.
@@ -3632,7 +3632,7 @@ mod tests {
         assert_eq!(click_target(&named).source, "args");
         assert_eq!(
             click_action(&named, &click_rule(&named).unwrap()),
-            "Loadout wants to click Pay in the focused window"
+            "Nyx Agent wants to click Pay in the focused window"
         );
         let unknown = serde_json::json!({"x": 1, "y": 2, "_target": {"unknown": true}});
         assert_eq!(desk_classify("click", &unknown), HardHit::None);

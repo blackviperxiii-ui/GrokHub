@@ -1883,16 +1883,16 @@ mod tests {
                 "library",
                 "calm",
             ),
-            // Cabin app name "Loadout" must not steal the PC/parts playbook.
+            // Cabin app name "Nyx Agent" must not steal the PC/parts playbook.
             (
-                "open Loadout settings",
+                "open Nyx Agent settings",
                 Intent::Task,
                 Care::Careful,
                 "general",
                 "calm",
             ),
             (
-                "Loadout won't start",
+                "Nyx Agent won't start",
                 Intent::Repair,
                 Care::Critical,
                 "general",

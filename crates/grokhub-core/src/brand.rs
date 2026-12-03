@@ -10,6 +10,16 @@ use std::sync::{LazyLock, Mutex};
 /// can't move anyone's settings, sign-ins or installed copy.
 pub const INTERNAL_ID: &str = "GrokHub";
 
+/// Product names the app shipped under before, newest first. Folders named
+/// after the product (the user files folder) keep an existing older one.
+/// The Start at login entry's name (`~/.config/autostart/Loadout.desktop`,
+/// the `Loadout` value under Windows' Run key, the macOS launch agent). It
+/// stays put across the Nyx Agent rename so a switched-on entry keeps working
+/// and switching it off removes that same entry.
+pub const AUTOSTART_NAME: &str = "Loadout";
+
+pub const LEGACY_PRODUCT_NAMES: &[&str] = &["Loadout", "GrokHub"];
+
 const BRAND_JSON: &str = include_str!("../../../brand/brand.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -92,13 +102,13 @@ mod tests {
         assert_eq!(
             parse(BRAND_JSON),
             Some(Brand {
-                product_name: "Loadout".into(),
+                product_name: "Nyx Agent".into(),
                 tagline: "Gear up. Level up.".into(),
                 companion_name: "Nyx".into(),
                 support_label: "Support the developer".into(),
             })
         );
-        assert_eq!(product_name(), "Loadout");
+        assert_eq!(product_name(), "Nyx Agent");
         assert_eq!(tagline(), "Gear up. Level up.");
         assert_eq!(companion_name(), "Nyx");
         assert_eq!(support_label(), "Support the developer");
@@ -106,7 +116,7 @@ mod tests {
 
     #[test]
     fn rename_is_one_field() {
-        let renamed = BRAND_JSON.replace("\"Loadout\"", "\"Namehere\"");
+        let renamed = BRAND_JSON.replace("\"Nyx Agent\"", "\"Namehere\"");
         assert_eq!(
             parse(&renamed).map(|b| b.product_name),
             Some("Namehere".into())
@@ -130,7 +140,7 @@ mod tests {
     #[test]
     fn filled_names_the_product_and_reuses_one_copy() {
         let a = filled("Open {product} again, {product}.");
-        assert_eq!(a, "Open Loadout again, Loadout.");
+        assert_eq!(a, "Open Nyx Agent again, Nyx Agent.");
         assert!(std::ptr::eq(a, filled("Open {product} again, {product}.")));
         assert_eq!(filled("No name here."), "No name here.");
     }
@@ -138,5 +148,7 @@ mod tests {
     #[test]
     fn internal_id_stays_put() {
         assert_eq!(INTERNAL_ID, "GrokHub");
+        assert_eq!(AUTOSTART_NAME, "Loadout");
+        assert_eq!(LEGACY_PRODUCT_NAMES, &["Loadout", "GrokHub"]);
     }
 }

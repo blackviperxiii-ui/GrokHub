@@ -4,7 +4,7 @@
 //! archives nobody has touched in a month, archives already extracted next
 //! to themselves, and exact duplicates. Duplicates are found by size, then a
 //! SHA-256 of the bytes; nothing else reads a file's contents. Nothing is
-//! removed here: the user picks from a review list, Loadout moves the chosen
+//! removed here: the user picks from a review list, Nyx Agent moves the chosen
 //! files to the Trash or Recycle Bin when they say so, and they can restore
 //! them from there.
 
@@ -347,7 +347,7 @@ pub fn card(findings: &[Finding], now_ms: u64) -> Option<UpdateCard> {
         }
     }
     let body = format!(
-        "{}. They're listed in this card; Loadout moves them to the Recycle Bin when you say so, and you can restore them from there.",
+        "{}. They're listed in this card; Nyx Agent moves them to the Recycle Bin when you say so, and you can restore them from there.",
         counts.join(", ")
     );
     let mut card = digest_card(SOURCE_ID, &title, &body, now_ms);
@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(
             posted.body.as_deref(),
             Some(
-                "1 old installer, 1 big and old, 1 already extracted, 1 duplicate. They're listed in this card; Loadout moves them to the Recycle Bin when you say so, and you can restore them from there."
+                "1 old installer, 1 big and old, 1 already extracted, 1 duplicate. They're listed in this card; Nyx Agent moves them to the Recycle Bin when you say so, and you can restore them from there."
             )
         );
         assert_eq!(posted.source_id, SOURCE_ID);

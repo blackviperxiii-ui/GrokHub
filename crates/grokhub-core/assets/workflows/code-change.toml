@@ -1,4 +1,4 @@
-# Loadout workflow: a code change from plan to green CI.
+# Nyx Agent workflow: a code change from plan to green CI.
 #
 # A step is Done only when its check passes; the result is kept as proof.
 # A failed check sends the step back with the reason, and after `retry.max`

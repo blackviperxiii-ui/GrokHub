@@ -69,7 +69,7 @@ fn guard_catches_a_hardcoded_name() {
 fn tray_and_errors_use_the_brand_name() {
     assert_eq!(
         crate::remote::refused(),
-        "The web app can't do that. Use Loadout on your computer."
+        "The web app can't do that. Use Nyx Agent on your computer."
     );
     assert_eq!(crate::credential::SERVICE, "GrokHub");
 }

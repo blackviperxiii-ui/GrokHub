@@ -1552,7 +1552,7 @@ async function permissions(s, config) {
   console.log("permissions: rule removed");
 }
 
-// Settings → Appearance: Ops Dark pins Loadout colors on the page right away
+// Settings → Appearance: Ops Dark pins Nyx Agent colors on the page right away
 // and saves in shell.json; System hands them back to the OS.
 async function appearance(s, config) {
   await tab(s, "Settings");
@@ -2411,7 +2411,7 @@ async function desktop(s, config) {
   const desk = await waitFor("the desktop switch", () =>
     wd("POST", `${s}/element`, {
       using: "xpath",
-      value: "//label[contains(., 'Let Loadout control the desktop')]//button[@role='switch']",
+      value: "//label[contains(., 'Let Nyx Agent control the desktop')]//button[@role='switch']",
     }).then((el) => el[ELEMENT]),
   );
   // The switch saves on the flip.

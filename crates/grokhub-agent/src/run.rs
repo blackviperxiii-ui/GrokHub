@@ -4759,7 +4759,7 @@ fn dispatch_tool_call(
 /// helper's work, its size and the folder it goes into, read from the
 /// record: the key alone tells the person nothing. Every other call, and a
 /// merge request for work this chat does not have, shows [`action_line`].
-/// Undo-send hold: an approved send Loadout puts on the wire itself waits
+/// Undo-send hold: an approved send Nyx Agent puts on the wire itself waits
 /// [`crate::harness::send_hold::WINDOW`] for the person's Undo first. `Err`
 /// is the result when it never left.
 fn hold_send(
@@ -11178,7 +11178,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             .collect();
         assert_eq!(
             refused,
-            vec![&"send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".to_string()]
+            vec![&"send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".to_string()]
         );
         let plain = Spy {
             calls: AtomicUsize::new(0),
@@ -12537,7 +12537,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (out, history, events) = run_drive(&script, &dir, &conv);
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(script.seen.lock().unwrap().len(), 5);
-        let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(events
             .iter()
             .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &format!("\n\n{said}"))));
@@ -13548,7 +13548,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
         let (out, history, events) = run_drive(&script, &dir, &conv);
         assert_eq!(out.stop, StopReason::EndTurn);
         assert_eq!(script.seen.lock().unwrap().len(), 5);
-        let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
         );
@@ -13619,7 +13619,7 @@ linter (or run the changed file) before you finish: a re-read or git status does
             user_texts(&history)[1],
             "Marked completed without any check this run: \"Scan the Steam library\", \"Use it for Pulse\". Run a check that shows each one before you finish."
         );
-        let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Loadout can't do yet, I can note it as a feature request instead.";
+        let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
         );

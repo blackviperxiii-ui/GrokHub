@@ -1,4 +1,4 @@
-//! Plan-to-skill wiring for Loadout built-in vstack skills.
+//! Plan-to-skill wiring for Nyx Agent built-in vstack skills.
 //!
 //! The agent picks these on its own at the moments the Command Centre card
 //! named: ship/release gates, verification before done, and multi-step
@@ -158,7 +158,7 @@ pub fn prompt_block(ctx: &PlanSkillCtx<'_>) -> String {
 /// Standing reminder always listed with built-in skills (not moment-gated).
 pub fn standing_reminder() -> &'static str {
     "<plan-skills>\n\
-Built-in Loadout skills (always available via the skill tool or /name):\n\
+Built-in Nyx Agent skills (always available via the skill tool or /name):\n\
 - Before a ship or release step: qa-walkthrough; also av-qa-walkthrough when audio, video, capture, or streaming changed.\n\
 - Before marking work done: run a verification step (create-verification-skill / maintain-verification-skill / the project's verify skill).\n\
 - On any multi-step plan or mission: follow-through (ledger, check-ins, stalls, status).\n\

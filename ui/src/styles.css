@@ -111,7 +111,7 @@
 }
 
 :root {
-  /* Light (classic) defaults; dark OS / data-theme swaps to Loadout. */
+  /* Light (classic) defaults; dark OS / data-theme swaps to Nyx Agent. */
   --bg: #f6f6f4;
   --panel: #ffffff;
   --raised: #ffffff;
@@ -159,7 +159,7 @@
   --signal: #d7263d;
   --danger-text: var(--danger);
   --field-border: #8a8a86;
-  /* The window's 1px frame; the dark (Loadout) themes draw it red. */
+  /* The window's 1px frame; the dark (Nyx Agent) themes draw it red. */
   --frame: transparent;
   /* The open tab: a solid red fill on light, a red-tinted fill on dark. */
   --tab-open-bg: var(--red);
@@ -185,7 +185,7 @@
   font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
-/* Ops Dark — Loadout locked palette. Also the OS-dark default. */
+/* Ops Dark — Nyx Agent locked palette. Also the OS-dark default. */
 :root,
 :root[data-theme="dark"],
 :root[data-theme="ops-dark"] {
@@ -493,7 +493,7 @@ body {
   scrollbar-color: var(--selected) transparent;
 }
 
-/* Default = red outline (Loadout primary). One amber CTA per screen uses .cta. */
+/* Default = red outline (Nyx Agent primary). One amber CTA per screen uses .cta. */
 button {
   font: inherit;
   font-weight: 500;
@@ -7463,7 +7463,7 @@ button.primary:not(.quick-chip) {
   font-size: var(--font-prose);
 }
 
-/* Home → PC Loadout → Details: one caption over one value per line. */
+/* Home → PC Rig → Details: one caption over one value per line. */
 .pc-sheet {
   display: grid;
   gap: 8px;
@@ -9826,7 +9826,7 @@ fieldset.channel label {
   resize: vertical;
 }
 
-/* Progress meters and steppers (Quix Progress & Steppers restyled for Loadout).
+/* Progress meters and steppers (Quix Progress & Steppers restyled for Nyx Agent).
  * Black track, red fill; amber only on the current step mark. Glow animation
  * runs only when motion is allowed. */
 .status-tracker .sr-only,

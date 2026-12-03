@@ -262,13 +262,13 @@ mod tests {
     #[test]
     fn the_stamp_rides_the_first_system_message_once_and_skips_grok() {
         let mut input = vec![
-            system("You are Grok inside Loadout."),
+            system("You are Grok inside Nyx Agent."),
             user("which model are you?"),
         ];
         stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
         assert_eq!(input.len(), 2, "no second system message");
         let first = text_of(&input[0]).to_string();
-        assert!(first.starts_with("You are Grok inside Loadout.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
+        assert!(first.starts_with("You are Grok inside Nyx Agent.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
         assert!(first.contains("never insist you are Grok"));
         // A second stamp (xAI fell back to another route) replaces the first.
         stamp(&mut input, "openrouter/vendor/model", None, None);
@@ -281,9 +281,9 @@ mod tests {
         assert!(!again.contains("Qwen3-8B"));
         assert_eq!(text_of(&input[1]), "which model are you?");
         // A Grok model keeps the prompt untouched.
-        let mut grok = vec![system("You are Grok inside Loadout."), user("hi")];
+        let mut grok = vec![system("You are Grok inside Nyx Agent."), user("hi")];
         stamp(&mut grok, "grok-4.7", None, Some("high"));
-        assert_eq!(text_of(&grok[0]), "You are Grok inside Loadout.");
+        assert_eq!(text_of(&grok[0]), "You are Grok inside Nyx Agent.");
         // No system message: one is added up front.
         let mut bare = vec![user("hi")];
         stamp(&mut bare, "anthropic/claude-x", None, None);
@@ -349,11 +349,11 @@ mod tests {
 
     #[test]
     fn falling_back_to_grok_strips_a_prior_non_grok_identity_stamp() {
-        let mut input = vec![system("You are Grok inside Loadout."), user("hi")];
+        let mut input = vec![system("You are Grok inside Nyx Agent."), user("hi")];
         stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
         assert!(text_of(&input[0]).contains(TAG));
         stamp(&mut input, "grok-4.7", None, Some("high"));
-        assert_eq!(text_of(&input[0]), "You are Grok inside Loadout.");
+        assert_eq!(text_of(&input[0]), "You are Grok inside Nyx Agent.");
 
         let mut bare = vec![user("hi")];
         stamp(&mut bare, "openrouter/vendor/model", None, None);

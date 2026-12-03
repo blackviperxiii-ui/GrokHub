@@ -362,7 +362,7 @@ fn a_third_party_or_abliterated_file_needs_the_notice_once() {
     let catalog = file_row(
         Path::new(catalog_path),
         5 * 1_024 * 1_024 * 1_024,
-        "Loadout models",
+        "Nyx Agent models",
         &[],
     );
     assert_eq!(
@@ -495,7 +495,7 @@ fn limited_detection_is_named() {
         limits(&machine(Vec::new(), 8_192), "linux", &wayland),
         [
             "No GPU reader found (nvidia-smi or vulkaninfo), so models are sized for RAM.",
-            "On Wayland Loadout can't see which app is fullscreen, so Pause while gaming only sees games it can detect.",
+            "On Wayland Nyx Agent can't see which app is fullscreen, so Pause while gaming only sees games it can detect.",
         ]
     );
     let hypr = |k: &str| match k {

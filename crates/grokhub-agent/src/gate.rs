@@ -957,7 +957,7 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
         // A connector's delete has no rail and nothing can back it up: the
         // backup rail refuses it. Nothing asks.
@@ -976,7 +976,7 @@ mod tests {
         let away = gate(PermMode::Always, false, false, true);
         assert_eq!(
             decide_with(&away, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse("send rail: this send goes out where Loadout can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
         );
         // Soft write under Always still runs: the gate only tightens hard class.
         assert_eq!(

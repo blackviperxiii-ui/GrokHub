@@ -1,7 +1,7 @@
 //! The egress proxy for sandboxed shell commands. It listens on loopback and
 //! runs [`guard_egress`] on every host a command asks for, so offline mode and
 //! the egress log cover `curl`, `git`, `cargo` and the rest the same way they
-//! cover Loadout's own calls. A refused host gets a 403 with the reason.
+//! cover Nyx Agent's own calls. A refused host gets a 403 with the reason.
 //!
 //! It handles `CONNECT host:port` (HTTPS and anything tunneled) and plain
 //! `http://` requests. When the app itself runs behind a proxy, it goes
@@ -209,7 +209,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
     };
     let _ = client.set_read_timeout(None);
     let Some(req) = parse_head(&head) else {
-        refuse(&mut client, 400, "Loadout egress proxy: bad request");
+        refuse(&mut client, 400, "Nyx Agent egress proxy: bad request");
         return;
     };
     let pass = match guard(&req.host, &req.guard_url()) {
@@ -218,7 +218,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
             refuse(
                 &mut client,
                 403,
-                &format!("Loadout egress guard refused {}: {reason}", req.host),
+                &format!("Nyx Agent egress guard refused {}: {reason}", req.host),
             );
             return;
         }
@@ -235,7 +235,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
         refuse(
             &mut client,
             502,
-            &format!("Loadout egress proxy: could not reach {}", req.host),
+            &format!("Nyx Agent egress proxy: could not reach {}", req.host),
         );
         return;
     };
@@ -257,7 +257,7 @@ fn serve_with(mut client: TcpStream, guard: &dyn Fn(&str, &str) -> Result<Pass, 
         refuse(
             &mut client,
             502,
-            &format!("Loadout egress proxy: {} not reached: {why}", req.host),
+            &format!("Nyx Agent egress proxy: {} not reached: {why}", req.host),
         );
         return;
     }

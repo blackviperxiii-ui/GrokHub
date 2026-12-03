@@ -3555,7 +3555,7 @@ async fn get_home(
     home_read(home_args(&state, clock, conversation_id, None), home::page).await
 }
 
-/// Chat's side column: the PC Loadout tile, without reading the rest of Home.
+/// Chat's side column: the PC Rig tile, without reading the rest of Home.
 #[tauri::command]
 async fn get_pc_snapshot(
     state: State<'_, ShellState>,
@@ -7197,7 +7197,7 @@ async fn home_open_clip(index: usize) -> Result<(), String> {
     off_main(move || home_tiles::open_clip(index)).await?
 }
 
-/// Home's PC Loadout → Details: the hardware read as rows, or None until the
+/// Home's PC Rig → Details: the hardware read as rows, or None until the
 /// launch read lands.
 #[cfg(desktop)]
 #[tauri::command]

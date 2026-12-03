@@ -927,7 +927,7 @@ fn family_quiet_this_hour(
 /// Id prefix of the starter chips below.
 pub const SEED_PREFIX: &str = "seed-";
 
-/// Loadout's starter chips (the deck's Hangout four plus Home's picks). They
+/// Nyx Agent's starter chips (the deck's Hangout four plus Home's picks). They
 /// rank below anything the chat, history or signals suggest, so they only fill
 /// a thin row, and they dismiss and learn like any catalog chip (the label is
 /// fixed copy, never chat text).

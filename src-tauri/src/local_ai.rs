@@ -400,7 +400,7 @@ pub struct FileRow {
     pub path: String,
     pub name: String,
     pub size: String,
-    /// "LM Studio", "Ollama", "Loadout models" or "Model file".
+    /// "LM Studio", "Ollama", "Nyx Agent models" or "Model file".
     pub source: &'static str,
     /// Not a file from GrokHub's catalog.
     pub third_party: bool,

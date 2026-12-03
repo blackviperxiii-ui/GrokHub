@@ -1,6 +1,6 @@
 //! Isolated unofficial Grok subscription proxy (`cli-chat-proxy.grok.com`).
 //!
-//! Sends chat turns using ONLY Loadout's own keychain OAuth token (`xai_keychain`)
+//! Sends chat turns using ONLY Nyx Agent's own keychain OAuth token (`xai_keychain`)
 //! so a SuperGrok subscriber can route through the CLI proxy while keeping the
 //! official `api.x.ai` path (`XaiClient`) completely untouched as fallback.
 //! Never reads `~/.grok`, Grok CLI credential files, or browser cookies, and

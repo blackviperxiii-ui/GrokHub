@@ -126,7 +126,7 @@ const PAGE: HomePage = {
       slot: "medium-1",
       size: "medium",
       module: "pc_loadout",
-      name: "PC Loadout",
+      name: "PC Rig",
       purpose: "Health at a glance: score, temps, storage, RAM, startup apps",
       tile: { kind: "view", view: PC },
     }),
@@ -221,11 +221,11 @@ describe("Home", () => {
     const names = within(grid)
       .getAllByRole("heading")
       .map((h) => h.textContent);
-    expect(names).toEqual(["Objectives", "PC Loadout", "Recent Chats", "Automations", "Pulse · For You", "Up Next", "Squad"]);
+    expect(names).toEqual(["Objectives", "PC Rig", "Recent Chats", "Automations", "Pulse · For You", "Up Next", "Squad"]);
     expect(tile("Objectives")).toHaveClass("home-tile", "large");
     // The amber-washed objective surface follows the module, not the large slot.
     expect(tile("Objectives")).toHaveClass("objective-tile");
-    expect(tile("PC Loadout")).not.toHaveClass("objective-tile");
+    expect(tile("PC Rig")).not.toHaveClass("objective-tile");
     expect(tile("Recent Chats")).toHaveClass("medium");
     expect(tile("Automations")).toHaveClass("small");
 
@@ -257,7 +257,7 @@ describe("Home", () => {
     api.getHome.mockResolvedValue(PAGE);
     const go = routes();
     render(<Home {...go} remote={false} />);
-    const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+    const pc = await screen.findByRole("listitem", { name: "PC Rig" });
     expect(pc).not.toHaveClass("away");
     expect(pc).toHaveTextContent("RTX 4070");
     expect(pc).toHaveTextContent("12 GB VRAM · 32 GB RAM");
@@ -276,7 +276,7 @@ describe("Home", () => {
     expect(screen.queryByText(/cabin\b(?! to change)/)).toBeNull();
   });
 
-  it("PC Loadout → Details opens This PC from the hardware read, and Esc closes it", async () => {
+  it("PC Rig → Details opens This PC from the hardware read, and Esc closes it", async () => {
     api.getHome.mockResolvedValue(PAGE);
     api.homePcDetails.mockReset().mockResolvedValue([
       { label: "CPU", value: "16 cores, 32 threads · AVX2", tone: "normal", tap: null },
@@ -284,7 +284,7 @@ describe("Home", () => {
     ]);
     const go = routes();
     render(<Home {...go} remote={false} />);
-    const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+    const pc = await screen.findByRole("listitem", { name: "PC Rig" });
     const details = within(pc).getByRole("button", { name: "Details" });
     await userEvent.click(details);
     const sheet = await screen.findByRole("dialog", { name: "This PC" });
@@ -313,7 +313,7 @@ describe("Home", () => {
         .mockResolvedValueOnce(null)
         .mockResolvedValue([{ label: "Power", value: "Plugged in", tone: "normal", tap: null }]);
       render(<Home {...routes()} remote={false} />);
-      const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+      const pc = await screen.findByRole("listitem", { name: "PC Rig" });
       await userEvent.click(within(pc).getByRole("button", { name: "Details" }));
       const sheet = await screen.findByRole("dialog", { name: "This PC" });
       expect(await within(sheet).findByText("Reading this PC…")).toBeVisible();
@@ -331,7 +331,7 @@ describe("Home", () => {
     api.homePcDetails.mockReset().mockResolvedValue([]);
     const go = routes();
     const { unmount } = render(<Home {...go} remote />);
-    const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+    const pc = await screen.findByRole("listitem", { name: "PC Rig" });
     expect(within(pc).getAllByRole("button").map((b) => b.textContent)).toEqual(["Tune-up"]);
     unmount();
 
@@ -340,7 +340,7 @@ describe("Home", () => {
       slots: PAGE.slots.map((s) => (s.module === "pc_loadout" ? { ...s, size: "small" } : s)),
     });
     render(<Home {...go} remote />);
-    const small = await screen.findByRole("listitem", { name: "PC Loadout" });
+    const small = await screen.findByRole("listitem", { name: "PC Rig" });
     await userEvent.click(within(small).getByRole("button", { name: "RTX 4070" }));
     expect(go.onAsk).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -355,7 +355,7 @@ describe("Home", () => {
         .mockReset()
         .mockResolvedValue([{ label: "Power", value: "Plugged in", tone: "normal", tap: null }]);
       const { unmount } = render(<Home {...routes()} remote={false} />);
-      const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
+      const pc = await screen.findByRole("listitem", { name: "PC Rig" });
       await userEvent.click(within(pc).getByRole("button", { name: "Details" }));
       const sheet = await screen.findByRole("dialog", { name: "This PC" });
       expect(await within(sheet).findByText("Plugged in")).toBeVisible();
@@ -378,7 +378,7 @@ describe("Home", () => {
 
       api.homePcDetails.mockReset().mockRejectedValue("The hardware read failed.");
       render(<Home {...routes()} remote={false} />);
-      const again = await screen.findByRole("listitem", { name: "PC Loadout" });
+      const again = await screen.findByRole("listitem", { name: "PC Rig" });
       await userEvent.click(within(again).getByRole("button", { name: "Details" }));
       const failed = await screen.findByRole("dialog", { name: "This PC" });
       expect(await within(failed).findByRole("status")).toHaveTextContent("The hardware read failed.");
@@ -576,7 +576,7 @@ describe("Home", () => {
           size: "medium",
           module: "storage",
           name: "Storage",
-          tile: { kind: "view", view: view({ state: "unsupported", text: { big: "—", caption: "Shows on the PC that runs Loadout", detail: null, tone: "quiet" } }) },
+          tile: { kind: "view", view: view({ state: "unsupported", text: { big: "—", caption: "Shows on the PC that runs Nyx Agent", detail: null, tone: "quiet" } }) },
         }),
         slot({
           slot: "medium-2",
@@ -685,14 +685,14 @@ describe("Home", () => {
     api.getHome.mockResolvedValue({
       ...PAGE,
       slots: [
-        slot({ slot: "large", size: "large", module: "pc_loadout", name: "PC Loadout", tile: { kind: "view", view: PC } }),
+        slot({ slot: "large", size: "large", module: "pc_loadout", name: "PC Rig", tile: { kind: "view", view: PC } }),
         slot({ slot: "small-1", module: "objectives", name: "Objectives", tile: { kind: "objectives", mission: null, xp: XP } }),
       ],
     });
     render(<Home {...routes()} remote={false} />);
     expect(await screen.findByText(NO_STEPS)).toBeInTheDocument();
-    expect(tile("PC Loadout")).toHaveClass("large");
-    expect(tile("PC Loadout")).not.toHaveClass("objective-tile");
+    expect(tile("PC Rig")).toHaveClass("large");
+    expect(tile("PC Rig")).not.toHaveClass("objective-tile");
     expect(tile("Objectives")).toHaveClass("small", "objective-tile");
   });
 
@@ -790,7 +790,7 @@ describe("Home", () => {
     expect(status).toHaveTextContent("home_layout.json: no access");
     api.getHome.mockResolvedValue(PAGE);
     await userEvent.click(within(status).getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("listitem", { name: "PC Loadout" })).toBeInTheDocument();
+    expect(await screen.findByRole("listitem", { name: "PC Rig" })).toBeInTheDocument();
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -802,7 +802,7 @@ describe("Home", () => {
         slots: PAGE.slots.map((s) => (s.module === "pc_loadout" ? { ...s, refreshSecs: 30 } : s)),
       });
       render(<Home {...routes()} remote={false} />);
-      await screen.findByRole("listitem", { name: "PC Loadout" });
+      await screen.findByRole("listitem", { name: "PC Rig" });
       expect(api.getHome).toHaveBeenCalledTimes(1);
       api.getHome.mockRejectedValue("offline");
       await vi.advanceTimersByTimeAsync(29_000);
@@ -810,7 +810,7 @@ describe("Home", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       await waitFor(() => expect(api.getHome).toHaveBeenCalledTimes(2));
       expect(await screen.findByRole("status")).toHaveTextContent("show what Home last read");
-      expect(screen.getByRole("listitem", { name: "PC Loadout" })).toHaveTextContent("RTX 4070");
+      expect(screen.getByRole("listitem", { name: "PC Rig" })).toHaveTextContent("RTX 4070");
     } finally {
       vi.useRealTimers();
     }
@@ -849,7 +849,7 @@ describe("Home", () => {
     const grid = await screen.findByRole("list", { name: "Tiles" });
     expect(within(grid).getAllByRole("listitem")).toHaveLength(3);
     expect(screen.queryByText(/Loading Home/)).toBeNull();
-    expect(within(tile("PC Loadout")).getByText("Loading…")).toBeVisible();
+    expect(within(tile("PC Rig")).getByText("Loading…")).toBeVisible();
     expect(within(tile("Up Next")).getByText("Loading…")).toBeVisible();
   });
 
@@ -868,7 +868,7 @@ describe("Home", () => {
       return missionControl.slots.find((s) => s.module === module)!.tile;
     });
     render(<Home {...routes()} remote={false} />);
-    const pcTile = await screen.findByRole("listitem", { name: "PC Loadout" });
+    const pcTile = await screen.findByRole("listitem", { name: "PC Rig" });
     expect(await within(pcTile).findByRole("button", { name: "Try again" })).toBeVisible();
     expect(tile("Objectives")).toHaveTextContent("Fix the server");
     expect(tile("Up Next")).toHaveTextContent("Portal 2");
@@ -890,7 +890,7 @@ describe("Home", () => {
         return Promise.resolve(found!.tile);
       });
       render(<Home {...routes()} remote={false} />);
-      await screen.findByRole("listitem", { name: "PC Loadout" });
+      await screen.findByRole("listitem", { name: "PC Rig" });
       await waitFor(() => {
         expect(api.getHomeSlot.mock.calls.filter(([m]) => m === "pc_loadout")).toHaveLength(1);
       });

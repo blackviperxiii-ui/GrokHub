@@ -89,7 +89,7 @@ fn a_hard_class_gate_command_must_be_marked_risky() {
     );
     assert_eq!(
         lock_check(&one_command("mkfs.ext4 /dev/sdb1", true)),
-        Err("step \"Clean up\" runs a command Loadout never runs (hard floor: mkfs)".into())
+        Err("step \"Clean up\" runs a command Nyx Agent never runs (hard floor: mkfs)".into())
     );
 }
 

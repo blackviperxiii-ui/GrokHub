@@ -1308,7 +1308,7 @@ fn try_work_branch_commit(
         workspace,
         &[
             "-c",
-            "user.name=Loadout Checkpoint",
+            "user.name=Nyx Agent Checkpoint",
             "-c",
             "user.email=checkpoint@local",
             "commit",
@@ -1356,7 +1356,7 @@ fn try_git_stash_snapshot(
         workspace,
         &[
             "-c",
-            "user.name=Loadout Backup",
+            "user.name=Nyx Agent Backup",
             "-c",
             "user.email=backup@local",
             "-c",

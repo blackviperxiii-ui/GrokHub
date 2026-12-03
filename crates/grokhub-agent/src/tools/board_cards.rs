@@ -735,7 +735,7 @@ mod tests {
         .unwrap();
         let node = grokhub_core::ProjectNode {
             id: "loadout".into(),
-            name: "Loadout".into(),
+            name: "Nyx Agent".into(),
             kind: ProjectKind::Project,
             path: workspace.to_string_lossy().into_owned(),
             ..grokhub_core::ProjectNode::default()

@@ -16,12 +16,12 @@ vi.mock("./scopesApi", () => api);
 
 import { Scopes } from "./Scopes";
 
-const HEAD = "What Loadout can read";
+const HEAD = "What Nyx Agent can read";
 const NOTHING = {
   head: null,
   lines: [],
   more: null,
-  note: "Nothing learned to show. Loadout reads it on a heartbeat, never on battery or in quiet hours.",
+  note: "Nothing learned to show. Nyx Agent reads it on a heartbeat, never on battery or in quiet hours.",
   canForget: false,
 };
 
@@ -165,7 +165,7 @@ describe("Scopes", () => {
     render(<Scopes />);
     const apps = within(await screen.findByRole("listitem", { name: "Installed apps" }));
     expect(
-      apps.getByText("Nothing learned to show. Loadout reads it on a heartbeat, never on battery or in quiet hours."),
+      apps.getByText("Nothing learned to show. Nyx Agent reads it on a heartbeat, never on battery or in quiet hours."),
     ).toBeInTheDocument();
     expect(apps.queryByRole("button", { name: "Forget these" })).toBeNull();
   });

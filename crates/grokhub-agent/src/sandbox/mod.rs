@@ -17,7 +17,7 @@
 //! (`./sudo`) stays in the sandbox, where it fails or was never a raise:
 //! nothing rides along on a dialog that never shows.
 //!
-//! Loadout's config folder stays read-only to commands: it holds the
+//! Nyx Agent's config folder stays read-only to commands: it holds the
 //! permission policy and the consent ledger, so a command that could write it
 //! could loosen its own gate.
 

@@ -315,7 +315,7 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
     };
     assert_eq!(command, "resolvectl flush-caches");
     assert!(
-        prompt.starts_with("Loadout fix, step 1 of 2. Run exactly this one command"),
+        prompt.starts_with("Nyx Agent fix, step 1 of 2. Run exactly this one command"),
         "{prompt}"
     );
     assert!(run.step_finished("ran it\nSTEP_OK"));
