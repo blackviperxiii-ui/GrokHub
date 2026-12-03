@@ -2,7 +2,8 @@ import { call as invoke } from "./transport";
 
 /** The four kinds of agent the person can make. */
 export type AgentKind = "role" | "family" | "staff" | "customer";
-export type AgentAccess = "read_only" | "ask" | "auto";
+/** What an agent may do. An older file's `ask` reads as `auto`: nothing asks any more. */
+export type AgentAccess = "read_only" | "auto";
 
 /** One agent, as `agent-team.json` keeps it. Fields the page doesn't edit
  * (`tools`, `playbooks`) ride along unchanged. */
