@@ -218,6 +218,11 @@ pub fn reply_chips(said: &str, reply: &str, block: &str, failed: bool) -> Vec<Qu
     if grokhub_agent::route::intent::small_talk_turn(said) {
         return Vec::new();
     }
+    // A turn that ends on a "how do you want this" question waits for the
+    // user's own words; a chip would answer for them.
+    if grokhub_core::amr::is_task_question(reply) {
+        return Vec::new();
+    }
     let chips = grokhub_core::parse_chip_trailer(block);
     if !chips.is_empty() {
         return chips;
@@ -995,6 +1000,19 @@ mod tests {
         assert!(hey.iter().all(|chip| chip.label != "feeling better"));
         assert!(hey.is_empty());
         assert!(reply_chips("been sick since friday", "Rough week.", "", true).is_empty());
+    }
+
+    /// A turn that ends on a "how do you want this" question waits for the
+    /// user's own words, so neither the model's block nor the local reading
+    /// grows a chip.
+    #[test]
+    fn a_task_question_gets_no_chips() {
+        let reply = "Renamed the rest.\n\nI was going to tidy your Downloads folder, but I'm not sure how you want me to handle it — want to tell me?";
+        let block = "ask|Delete everything|Delete all";
+        assert!(reply_chips("tidy up my mac", reply, block, false).is_empty());
+        assert!(reply_chips("tidy up my mac", reply, "", false).is_empty());
+        let whether = "Not sure you'd want me to empty the Trash at all — do you want me to?";
+        assert!(reply_chips("clean up", whether, block, false).is_empty());
     }
 
     /// A tap on a reply chip sends its message as the person's own words, and

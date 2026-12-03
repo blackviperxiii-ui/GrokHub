@@ -22,6 +22,7 @@ mod models_check;
 pub(crate) mod mods;
 pub(crate) mod output_budget;
 pub(crate) mod ports;
+pub(crate) mod preference;
 pub(crate) mod ptc;
 pub mod rank;
 mod read_file;

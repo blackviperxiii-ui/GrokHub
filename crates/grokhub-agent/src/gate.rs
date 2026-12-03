@@ -31,6 +31,8 @@ const READONLY: &[&str] = &[
     "todo_write",
     "ask_user_question",
     "report_findings",
+    // Saves only the user's own answer; the gate never reads it.
+    "preference",
     "diagnose",
     "local_ai_status",
     "models_check",
