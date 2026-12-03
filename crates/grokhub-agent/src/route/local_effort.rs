@@ -4,7 +4,7 @@
 //!
 //! - `chat_template_caps.reasoning_effort_levels`: the `reasoning_effort`
 //!   values the model's chat template renders differently from its own
-//!   default, lowest first (b12017).
+//!   default, lowest first (b12017 and newer).
 //! - `chat_template`: the template itself. One that reads `enable_thinking`
 //!   (or a bare `thinking` flag) turns thinking on and off through
 //!   `chat_template_kwargs`, which llama-server takes on every request.

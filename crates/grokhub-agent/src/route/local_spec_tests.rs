@@ -7,7 +7,7 @@ use grokhub_core::local_draft::Verdict;
 use grokhub_core::local_picker::CpuSimd;
 use grokhub_core::local_profile::{Backend, CpuInfo, Gpu, GpuVendor, PowerInfo, Thermal};
 
-/// Lines of llama.cpp b11602's `llama-server --help` (the build pinned before b12017).
+/// Lines of llama.cpp b11602's `llama-server --help` (pinned before b12017).
 const B11602_HELP: &str = "\
 --spec-draft-n-max N                    number of tokens to draft for speculative decoding (default: 3)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N
@@ -16,9 +16,13 @@ const B11602_HELP: &str = "\
 --draft, --draft-n, --draft-max N       the argument has been removed. use --spec-draft-n-max or
 ";
 
-/// The whole `llama-server --help` of the pinned llama.cpp b12017.
+/// The whole `llama-server --help` of llama.cpp b12017 (pinned before b12963).
 const B12017_HELP: &str =
     include_str!("../../../grokhub-core/tests/fixtures/llama_server_help_b12017.txt");
+
+/// The whole `llama-server --help` of the pinned llama.cpp b12963.
+const B12963_HELP: &str =
+    include_str!("../../../grokhub-core/tests/fixtures/llama_server_help_b12963.txt");
 
 fn nvidia(vram_mb: u64, free: u64) -> Gpu {
     Gpu {
@@ -294,7 +298,7 @@ impl Rig {
             meta,
             p,
             a,
-            flags: ld::parse_help(B12017_HELP),
+            flags: ld::parse_help(B12963_HELP),
         }
     }
 
@@ -521,7 +525,13 @@ fn not_live(help: &str, args: &[String]) -> Vec<String> {
 
 #[test]
 fn every_launch_flag_is_live_in_the_pinned_engine() {
-    let flags = ld::parse_help(B12017_HELP);
+    for help in [B12963_HELP, B12017_HELP] {
+        every_launch_flag_is_live_in(help);
+    }
+}
+
+fn every_launch_flag_is_live_in(help: &str) {
+    let flags = ld::parse_help(help);
     let draft = |kind, model: Option<&str>| DraftArgs {
         kind,
         model: model.map(PathBuf::from),
@@ -560,11 +570,7 @@ fn every_launch_flag_is_live_in_the_pinned_engine() {
     let model = Path::new("/m/model.gguf");
     for a in &launches {
         let line = crate::route::local_sidecar::llama_args_with_launch(model, "127.0.0.1", 4711, a);
-        assert_eq!(
-            not_live(B12017_HELP, &line),
-            Vec::<String>::new(),
-            "{line:?}"
-        );
+        assert_eq!(not_live(help, &line), Vec::<String>::new(), "{line:?}");
     }
     assert_eq!(
         crate::route::local_sidecar::llama_args_with_launch(model, "127.0.0.1", 4711, &launches[0])
@@ -589,7 +595,7 @@ fn every_launch_flag_is_live_in_the_pinned_engine() {
         "-m /m/model.gguf --host 127.0.0.1 --port 4711 --reasoning-format deepseek --jinja -ngl 99 --threads 8 -c 8192 \
 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --cache-prompt"
     );
-    assert_eq!(not_live(B12017_HELP, &line), Vec::<String>::new());
+    assert_eq!(not_live(help, &line), Vec::<String>::new());
 }
 
 #[test]
@@ -607,15 +613,19 @@ fn the_flags_b12017_removed_never_go_out() {
     // ...and b12017 would refuse the draft length (`--model-draft` is still
     // an alias there).
     assert_eq!(not_live(B12017_HELP, &legacy.to_args()), ["--draft-max"]);
-    // The names read from b12017's own help are all live there.
-    let pinned = DraftArgs {
-        flags: ld::parse_help(B12017_HELP),
-        ..legacy
-    };
-    assert_eq!(
-        pinned.to_args().join(" "),
-        "--spec-type draft-simple --spec-draft-model d.gguf --spec-draft-ngl 0 --spec-draft-n-max 16"
-    );
+    // So would the pinned b12963.
+    assert_eq!(not_live(B12963_HELP, &legacy.to_args()), ["--draft-max"]);
+    // The names read from each build's own help are all live there.
+    for help in [B12017_HELP, B12963_HELP] {
+        let pinned = DraftArgs {
+            flags: ld::parse_help(help),
+            ..legacy.clone()
+        };
+        assert_eq!(
+            pinned.to_args().join(" "),
+            "--spec-type draft-simple --spec-draft-model d.gguf --spec-draft-ngl 0 --spec-draft-n-max 16"
+        );
+    }
 }
 
 #[test]

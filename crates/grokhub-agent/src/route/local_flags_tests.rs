@@ -80,13 +80,21 @@ fn a_build_without_a_flag_never_gets_it() {
     );
 }
 
-/// The pinned engine's own `--help`.
+/// The pinned engine's own `--help` (b12963), and the build pinned before it.
 const PINNED_HELP: &str =
+    include_str!("../../../grokhub-core/tests/fixtures/llama_server_help_b12963.txt");
+const B12017_HELP: &str =
     include_str!("../../../grokhub-core/tests/fixtures/llama_server_help_b12017.txt");
 
 #[test]
 fn the_pinned_engine_knows_every_slot_and_cache_flag() {
-    let o = parse_options(PINNED_HELP);
+    for help in [PINNED_HELP, B12017_HELP] {
+        the_engine_knows_every_slot_and_cache_flag(help);
+    }
+}
+
+fn the_engine_knows_every_slot_and_cache_flag(help: &str) {
+    let o = parse_options(help);
     for want in [
         "--parallel",
         "--kv-unified",

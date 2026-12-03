@@ -236,6 +236,9 @@ pub fn diagnose(config_dir: &Path) -> Report {
         Some(b) => format!("Engine: {}.", b.display()),
         None => "Engine: llama-server not found in the app's bin folder or on PATH.".into(),
     });
+    if let Some((skipped, why)) = grokhub_core::runtime_download::refused_engine() {
+        facts.push(format!("Skipped engine {}: {why}", skipped.display()));
+    }
     folder_facts(config_dir, &mut facts);
     let added = added_files(config_dir);
     if added > 0 {

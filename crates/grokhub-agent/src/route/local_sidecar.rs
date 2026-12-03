@@ -1154,16 +1154,10 @@ pub fn clear_paths_cache() {
     *PATHS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// `llama-server` from `GROKHUB_LLAMA_SERVER`, `{config}/bin`, then `PATH`.
+/// `llama-server` from `GROKHUB_LLAMA_SERVER`, `{config}/bin`, then `PATH`;
+/// one below llama.cpp b11996 is skipped (see `runtime_download::find_engine`).
 pub fn find_binary(config_dir: &Path) -> Option<PathBuf> {
-    std::env::var_os("GROKHUB_LLAMA_SERVER")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let p = config_dir.join("bin").join(llama_server_name());
-            p.is_file().then_some(p)
-        })
-        .or_else(|| grokhub_core::runtime_download::find_on_path(llama_server_name()))
+    grokhub_core::runtime_download::find_engine(config_dir)
 }
 
 /// The model file the runtime would load (see [`resolve_paths`]).
@@ -5085,15 +5079,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("models")).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
-        std::fs::write(path_dir.join(llama_server_name()), b"x").unwrap();
         std::fs::write(dir.join("models").join("a.gguf"), b"gguf").unwrap();
-        let prev = std::env::var_os("PATH");
+        // PATH comes back even when an assert fails, or later tests break.
+        struct RestorePath(Option<std::ffi::OsString>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("PATH", v) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+            }
+        }
+        let _path = RestorePath(std::env::var_os("PATH"));
         unsafe { std::env::set_var("PATH", &path_dir) };
-        let p = resolve_paths(&dir).expect("paths");
-        assert!(p.binary.ends_with(llama_server_name()));
-        match prev {
-            Some(v) => unsafe { std::env::set_var("PATH", v) },
-            None => unsafe { std::env::remove_var("PATH") },
+        // An engine on PATH that doesn't say its build is skipped.
+        let engine = path_dir.join(llama_server_name());
+        std::fs::write(&engine, b"x").unwrap();
+        clear_paths_cache();
+        assert!(resolve_paths(&dir).is_none());
+        let (skipped, why) = grokhub_core::runtime_download::refused_engine().expect("refused");
+        assert_eq!(skipped, engine);
+        assert_eq!(
+            why,
+            "This llama.cpp build doesn't say its version; the app needs b11996 or newer for safe model loading."
+        );
+        // One that says b12963 is used.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &engine,
+                "#!/bin/sh\necho 'version: 1 (build 12963, commit abc)' >&2\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+            clear_paths_cache();
+            let p = resolve_paths(&dir).expect("paths");
+            assert_eq!(p.binary, engine);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
