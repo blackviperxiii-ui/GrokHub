@@ -6733,24 +6733,13 @@ async fn game_gw2_refresh(state: State<'_, ShellState>) -> Result<games::Gw2View
 }
 
 #[tauri::command]
-async fn game_gw2_start_key(
+async fn game_gw2_save_key(
     state: State<'_, ShellState>,
     key: String,
-) -> Result<games::Gw2KeyCard, String> {
-    capabilities::needs(capabilities::current().library, "Library")?;
-    let dir = state.config_dir.clone();
-    off_main(move || games::gw2_start_key(&dir, key)).await?
-}
-
-#[tauri::command]
-async fn game_gw2_answer_key(
-    state: State<'_, ShellState>,
-    id: String,
-    approve: bool,
 ) -> Result<games::Gw2View, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::gw2_answer_key(&dir, &id, approve, grokhub_core::now_ms())).await?
+    off_main(move || games::gw2_save_key(&dir, &key, grokhub_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -6819,24 +6808,13 @@ async fn game_destiny_refresh(state: State<'_, ShellState>) -> Result<games::Des
 }
 
 #[tauri::command]
-async fn game_destiny_start_key(
+async fn game_destiny_save_key(
     state: State<'_, ShellState>,
     key: String,
-) -> Result<games::DestinyKeyCard, String> {
-    capabilities::needs(capabilities::current().library, "Library")?;
-    let dir = state.config_dir.clone();
-    off_main(move || games::destiny_start_key(&dir, key)).await?
-}
-
-#[tauri::command]
-async fn game_destiny_answer_key(
-    state: State<'_, ShellState>,
-    id: String,
-    approve: bool,
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_answer_key(&dir, &id, approve, grokhub_core::now_ms())).await?
+    off_main(move || games::destiny_save_key(&dir, &key, grokhub_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -11086,8 +11064,7 @@ pub fn run() {
             game_wow_addon,
             game_gw2,
             game_gw2_refresh,
-            game_gw2_start_key,
-            game_gw2_answer_key,
+            game_gw2_save_key,
             game_gw2_remove_key,
             game_eso,
             game_eso_addon,
@@ -11097,8 +11074,7 @@ pub fn run() {
             game_osrs_refresh,
             game_destiny,
             game_destiny_refresh,
-            game_destiny_start_key,
-            game_destiny_answer_key,
+            game_destiny_save_key,
             game_destiny_save_name,
             game_destiny_remove,
             game_poe,

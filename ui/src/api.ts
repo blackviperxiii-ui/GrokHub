@@ -5483,11 +5483,6 @@ export interface Gw2View {
   keyHint: string;
 }
 
-export interface Gw2KeyCard {
-  id: string;
-  action: string;
-}
-
 export interface EsoServerRow {
   dir: string;
   label: string;
@@ -5533,12 +5528,9 @@ export function gameGw2Refresh(): Promise<Gw2View> {
   return invoke<Gw2View>("game_gw2_refresh");
 }
 
-export function gameGw2StartKey(key: string): Promise<Gw2KeyCard> {
-  return invoke<Gw2KeyCard>("game_gw2_start_key", { key });
-}
-
-export function gameGw2AnswerKey(id: string, approve: boolean): Promise<Gw2View> {
-  return invoke<Gw2View>("game_gw2_answer_key", { id, approve });
+/** Saves the key to the keychain at once, then reads the account. */
+export function gameGw2SaveKey(key: string): Promise<Gw2View> {
+  return invoke<Gw2View>("game_gw2_save_key", { key });
 }
 
 export function gameGw2RemoveKey(): Promise<Gw2View> {
@@ -5579,11 +5571,6 @@ export interface DestinyView {
   howTo: string;
   keyHint: string;
   nameHint: string;
-}
-
-export interface DestinyKeyCard {
-  id: string;
-  action: string;
 }
 
 export interface PoeView {
@@ -5640,12 +5627,9 @@ export function gameDestinyRefresh(): Promise<DestinyView> {
   return invoke<DestinyView>("game_destiny_refresh");
 }
 
-export function gameDestinyStartKey(key: string): Promise<DestinyKeyCard> {
-  return invoke<DestinyKeyCard>("game_destiny_start_key", { key });
-}
-
-export function gameDestinyAnswerKey(id: string, approve: boolean): Promise<DestinyView> {
-  return invoke<DestinyView>("game_destiny_answer_key", { id, approve });
+/** Saves the key to the keychain at once. */
+export function gameDestinySaveKey(key: string): Promise<DestinyView> {
+  return invoke<DestinyView>("game_destiny_save_key", { key });
 }
 
 export function gameDestinySaveName(name: string): Promise<DestinyView> {
