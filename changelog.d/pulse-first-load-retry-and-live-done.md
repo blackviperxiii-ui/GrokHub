@@ -1,0 +1,2 @@
+- Pulse: a first look that fails now retries by itself every 5 seconds, and its error line goes away once posts load. Before, the red error stayed above a feed that had loaded.
+- Pulse: the Saved tab shows placeholder rows while it loads, and the finished Live fix dialog makes Done the main button with Undo fix beside it.
