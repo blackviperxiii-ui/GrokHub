@@ -326,4 +326,14 @@ describe("ModelLibrary", () => {
       ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf"],
     ]);
   });
+
+  it("recovers from an initial load failure with Try again", async () => {
+    api.getModelLibrary.mockRejectedValueOnce("Catalog unreadable");
+    api.getModelLibrary.mockResolvedValueOnce(library());
+    render(<ModelLibrary />);
+    expect(await screen.findByText("Catalog unreadable")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("tablist", { name: "Model kinds" })).toBeInTheDocument();
+    expect(api.getModelLibrary).toHaveBeenCalledTimes(2);
+  });
 });

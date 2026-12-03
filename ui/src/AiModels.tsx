@@ -201,20 +201,21 @@ export function AiModels() {
     [ok],
   );
 
-  useEffect(() => {
-    let live = true;
-    getAiModels().then(
+  const load = useCallback(() => {
+    ok(null);
+    return getAiModels().then(
       (next) => {
-        if (live) setView(next);
+        if (!gone.current) setView(next);
       },
       (err) => {
-        if (live) fail(err);
+        if (!gone.current) fail(err);
       },
     );
-    return () => {
-      live = false;
-    };
-  }, [fail]);
+  }, [ok, fail]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   /** True when the step went through. */
   async function run(step: () => Promise<AiModelsView>): Promise<boolean> {
@@ -318,7 +319,14 @@ export function AiModels() {
     return (
       <section className="ai-models" aria-label="AI models">
         {note ? (
-          <StatusLine note={note} />
+          <>
+            <StatusLine note={note} />
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={() => void load()}>
+                Try again
+              </button>
+            </div>
+          </>
         ) : (
           <p className="note settings-loading" role="status">
             Loading AI models…
@@ -411,7 +419,14 @@ export function AiModels() {
           </button>
         </div>
       )}
-      <div className="card-buttons">
+      <form
+        className="card-buttons"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (busy || signIn !== null || !baseUrl.trim() || !key.trim()) return;
+          void startAdd();
+        }}
+      >
         <input
           aria-label="Provider address"
           placeholder="https://openrouter.ai/api/v1"
@@ -426,14 +441,10 @@ export function AiModels() {
           value={key}
           onChange={(e) => setKey(e.target.value)}
         />
-        <button
-          type="button"
-          disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}
-          onClick={() => void startAdd()}
-        >
+        <button type="submit" disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}>
           Add provider
         </button>
-      </div>
+      </form>
 
       <WebSearch search={view.webSearch} busy={busy} run={run} />
 

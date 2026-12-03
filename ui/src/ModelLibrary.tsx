@@ -84,14 +84,33 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
+  const reload = () => {
+    setError(null);
+    void getModelLibrary().then(show, (err: unknown) => setError(String(err)));
+  };
+
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    getModelLibrary().then(show, (err: unknown) => setError(String(err)));
+    getModelLibrary().then(
+      (next) => {
+        if (!dropped) show(next);
+      },
+      (err: unknown) => {
+        if (!dropped) setError(String(err));
+      },
+    );
     void onModelLibraryEvent((next) => {
       setStatus(next);
       // The worker stopped: rows changed on disk, so read them again.
-      if (!next.running) getModelLibrary().then(show, () => undefined);
+      if (!next.running) {
+        getModelLibrary().then(
+          (fresh) => {
+            if (!dropped) show(fresh);
+          },
+          () => undefined,
+        );
+      }
     }).then((un) => {
       if (dropped) un();
       else stop = un;
@@ -107,6 +126,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       <div className="local-library" aria-label="Download models">
         <h3>Download models</h3>
         <p className="note">{error ?? "Checking which models fit this PC…"}</p>
+        {error && (
+          <div className="card-buttons">
+            <button type="button" className="quiet" onClick={reload}>
+              Try again
+            </button>
+          </div>
+        )}
       </div>
     );
   }
