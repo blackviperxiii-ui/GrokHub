@@ -1,0 +1,1 @@
+- Library: Artifacts no longer crashes the list when a chat holds non-ASCII text or links (links with accented characters now show), same-named files in media and attach get separate ids, and the last Play message clears when you pick another game.
