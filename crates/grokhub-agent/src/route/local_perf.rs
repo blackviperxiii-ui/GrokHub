@@ -240,6 +240,8 @@ mod tests {
             vram_mb,
             ram_mb,
             free_disk_mb: 100_000,
+            disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
         }
     }
 

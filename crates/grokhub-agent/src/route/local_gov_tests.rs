@@ -92,7 +92,18 @@ fn the_breaker_stops_starting_a_server_that_keeps_dying_without_leaking_a_reques
     let bin = dir.join("bin").join("llama-server");
     std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(dir.join("models").join("m.gguf"), b"x").unwrap();
+    let mut gguf = b"GGUF".to_vec();
+    gguf.extend(3u32.to_le_bytes());
+    gguf.extend(0u64.to_le_bytes());
+    gguf.extend(1u64.to_le_bytes());
+    let key = "general.architecture";
+    gguf.extend((key.len() as u64).to_le_bytes());
+    gguf.extend(key.as_bytes());
+    gguf.extend(8u32.to_le_bytes());
+    let val = "llama";
+    gguf.extend((val.len() as u64).to_le_bytes());
+    gguf.extend(val.as_bytes());
+    std::fs::write(dir.join("models").join("m.gguf"), gguf).unwrap();
     for _ in 0..3 {
         assert_eq!(
             crate::route::local_sidecar::acquire(&dir).err(),

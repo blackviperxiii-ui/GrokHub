@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use grokhub_agent::route::local_sidecar;
-use grokhub_core::local_picker::{BenchCache, Profile};
+use grokhub_core::local_picker::{BenchCache, Bucket, Profile};
 use grokhub_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
 use grokhub_core::local_skills::TaskKind;
 use grokhub_core::model_download::{self as md, Control, Outcome, Progress, Step};
@@ -35,6 +35,8 @@ pub struct LibraryRow {
     pub use_case: String,
     /// What it is for, and why when the fit isn't clean.
     pub about: String,
+    /// `fast`, `ok`, `slow`, `tooSlow`, or `wontFit`.
+    pub bucket: &'static str,
     /// `download`, `resume`, `queued`, `downloading`, `downloaded`, `inUse`
     /// or `wontRun`.
     pub state: &'static str,
@@ -262,7 +264,7 @@ pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(
     let here = |m: &LocalModel| on_disk(config_dir, m);
     offer_with(config_dir, kind, now_ms, here, || {
         let p = crate::local_ai::read_machine(config_dir).profile();
-        lib::rows(&p, &BenchCache::new(), here)
+        lib::rows(&p, &BenchCache::load(config_dir), here)
     })
 }
 
@@ -351,6 +353,16 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
     })
 }
 
+fn bucket_name(b: Bucket) -> &'static str {
+    match b {
+        Bucket::Fast => "fast",
+        Bucket::Ok => "ok",
+        Bucket::Slow => "slow",
+        Bucket::TooSlow => "tooSlow",
+        Bucket::WontFit => "wontFit",
+    }
+}
+
 /// The page from catalog rows: pure, so the tests drive it.
 fn build(
     rows: &[Row],
@@ -374,7 +386,7 @@ fn build(
             "inUse"
         } else if r.on_disk {
             "downloaded"
-        } else if r.fit == Fit::No {
+        } else if r.bucket == Bucket::WontFit {
             "wontRun"
         } else if queued.contains(&m.id) {
             "queued"
@@ -389,6 +401,7 @@ fn build(
             line: lib::row_line(r),
             use_case: ls::use_case(m.id).label().into(),
             about,
+            bucket: bucket_name(r.bucket),
             state,
         }
     };
@@ -431,7 +444,9 @@ fn in_use_file(config_dir: &Path) -> Option<String> {
 /// The page: reads this PC, so call it off the main thread.
 pub fn view(config_dir: &Path) -> LibraryView {
     let p = crate::local_ai::read_machine(config_dir).profile();
-    let rows = lib::rows(&p, &BenchCache::new(), |m| on_disk(config_dir, m));
+    let rows = lib::rows(&p, &BenchCache::load(config_dir), |m| {
+        on_disk(config_dir, m)
+    });
     let loaded = in_use_file(config_dir);
     let (status, queued) = match state().lock() {
         Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),

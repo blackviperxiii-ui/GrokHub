@@ -3232,10 +3232,13 @@ export interface LocalManual {
   denyApps: string[];
 }
 
+export type LocalBucket = "fast" | "ok" | "slow" | "tooSlow" | "wontFit";
+
 export interface LocalAiConfig {
   pauseForGames: boolean;
   useIdleTime: boolean;
   throttleOnBattery: boolean;
+  autoSwitchTooSlow: boolean;
   manual: LocalManual;
   /** Model files the user added (.gguf paths); Auto loads the first one on
    * disk when no downloaded model is there. */
@@ -3255,7 +3258,7 @@ export interface LocalModelRow {
   badges: string[];
   /** Safety training removed: the tag every 18+ path goes by. */
   uncensored: boolean;
-  bucket: "recommended" | "maySlow" | "hidden";
+  bucket: LocalBucket;
   reason: string;
   preselected: boolean;
   optional: boolean;
@@ -3444,6 +3447,7 @@ export interface LibraryRow {
   /** Catalog job: General chat, Coding, Reasoning, Vision, Image gen, Video gen, or Voice. */
   useCase: string;
   about: string;
+  bucket?: LocalBucket;
   state: LibraryRowState;
 }
 

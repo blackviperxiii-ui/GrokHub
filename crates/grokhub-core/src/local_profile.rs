@@ -129,6 +129,35 @@ pub enum Thermal {
     Critical,
 }
 
+/// Storage class behind the local models folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskKind {
+    Nvme,
+    Ssd,
+    Hdd,
+    #[default]
+    Unknown,
+}
+
+impl DiskKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DiskKind::Nvme => "NVMe",
+            DiskKind::Ssd => "SSD",
+            DiskKind::Hdd => "HDD",
+            DiskKind::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Measured sequential and random read throughput (MB/s) on a model file.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskReadProbe {
+    pub seq_mb_s: f64,
+    pub rand_mb_s: f64,
+}
+
 /// Everything the auto-config, the picker and the governor read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProfile {
@@ -141,6 +170,8 @@ pub struct LocalProfile {
     pub power: PowerInfo,
     pub thermal: Thermal,
     pub free_disk_mb: u64,
+    pub disk_kind: DiskKind,
+    pub ram_speed_mhz: Option<u32>,
 }
 
 pub trait GpuProbe {
@@ -155,6 +186,12 @@ pub trait MemoryProbe {
     fn ram_mb(&self) -> Option<u64>;
     fn free_ram_mb(&self) -> Option<u64>;
     fn free_disk_mb(&self) -> Option<u64>;
+    fn disk_kind(&self) -> DiskKind {
+        DiskKind::Unknown
+    }
+    fn ram_speed_mhz(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub trait PowerProbe {
@@ -201,6 +238,8 @@ pub fn profile(p: &Probes) -> LocalProfile {
         power: p.power.power().unwrap_or_default(),
         thermal: p.thermal.thermal(),
         free_disk_mb: p.memory.free_disk_mb().unwrap_or(0),
+        disk_kind: p.memory.disk_kind(),
+        ram_speed_mhz: p.memory.ram_speed_mhz(),
     }
 }
 
@@ -769,6 +808,226 @@ pub fn thermal_from_zones(zones: &[(String, i64)]) -> Thermal {
         Some(m) if m >= 75_000 => Thermal::Fair,
         Some(_) => Thermal::Nominal,
     }
+}
+
+/// Linux `/sys/block/<dev>/queue/rotational`: `"0\n"` → SSD, `"1\n"` → HDD.
+pub fn parse_rotational(text: &str) -> DiskKind {
+    match text.trim() {
+        "0" => DiskKind::Ssd,
+        "1" => DiskKind::Hdd,
+        _ => DiskKind::Unknown,
+    }
+}
+
+/// Base block device name from a Linux `df -P` source (`/dev/nvme0n1p2` → `nvme0n1`,
+/// `/dev/sda1` → `sda`, `/dev/mmcblk0p1` → `mmcblk0`).
+pub fn linux_block_name(df_source: &str) -> Option<String> {
+    let raw = df_source.trim().strip_prefix("/dev/")?;
+    let name = raw.rsplit('/').next().unwrap_or(raw);
+    if name.starts_with("nvme") || name.starts_with("mmcblk") {
+        // nvme0n1p2 -> nvme0n1; mmcblk0p1 -> mmcblk0
+        if let Some((base, part)) = name.rsplit_once('p') {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(base.to_string());
+            }
+        }
+        return Some(name.to_string());
+    }
+    if name.starts_with("dm-") || name.starts_with("md") {
+        return Some(name.to_string());
+    }
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Linux disk class from the block device name and its `queue/rotational` text.
+pub fn parse_linux_block_disk(dev_name: &str, rotational: Option<&str>) -> DiskKind {
+    let rot = rotational
+        .map(parse_rotational)
+        .unwrap_or(DiskKind::Unknown);
+    if dev_name.trim().starts_with("nvme") && rot != DiskKind::Hdd {
+        return DiskKind::Nvme;
+    }
+    rot
+}
+
+/// Windows `Get-PhysicalDisk | Select-Object MediaType,BusType | ConvertTo-Csv -NoTypeInformation`.
+pub fn parse_windows_physical_disk(csv: &str) -> DiskKind {
+    let mut lines = csv
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("#TYPE"));
+    let Some(header) = lines.next() else {
+        return DiskKind::Unknown;
+    };
+    let cols: Vec<String> = header
+        .split(',')
+        .map(|c| c.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let media_idx = cols.iter().position(|c| c == "mediatype");
+    let bus_idx = cols.iter().position(|c| c == "bustype");
+
+    let mut best = DiskKind::Unknown;
+    let classify = |line: &str, media_idx: Option<usize>, bus_idx: Option<usize>| -> DiskKind {
+        let fields: Vec<&str> = line
+            .split(',')
+            .map(|c| c.trim().trim_matches('"'))
+            .collect();
+        let bus = bus_idx.and_then(|i| fields.get(i)).copied().unwrap_or("");
+        let media = media_idx.and_then(|i| fields.get(i)).copied().unwrap_or("");
+        if bus.eq_ignore_ascii_case("nvme") || bus == "17" {
+            DiskKind::Nvme
+        } else if media.eq_ignore_ascii_case("ssd") || media == "4" {
+            DiskKind::Ssd
+        } else if media.eq_ignore_ascii_case("hdd") || media == "3" {
+            DiskKind::Hdd
+        } else {
+            DiskKind::Unknown
+        }
+    };
+
+    if media_idx.is_none() && bus_idx.is_none() {
+        // Headerless fallback (`"SSD","NVMe"`).
+        return classify(header, Some(0), Some(1));
+    }
+    for line in lines {
+        let k = classify(line, media_idx, bus_idx);
+        match (best, k) {
+            (_, DiskKind::Nvme) => return DiskKind::Nvme,
+            (DiskKind::Unknown | DiskKind::Hdd, DiskKind::Ssd) => best = DiskKind::Ssd,
+            (DiskKind::Unknown, DiskKind::Hdd) => best = DiskKind::Hdd,
+            _ => {}
+        }
+    }
+    best
+}
+
+/// macOS `diskutil info <path>` output.
+pub fn parse_macos_diskutil(text: &str) -> DiskKind {
+    let mut solid_state: Option<bool> = None;
+    let mut nvme_bus = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_ascii_lowercase();
+        if key == "solid state" {
+            if val == "yes" {
+                solid_state = Some(true);
+            } else if val == "no" {
+                solid_state = Some(false);
+            }
+        } else if key == "protocol"
+            && (val.contains("nvme") || val.contains("pci-express") || val.contains("apple fabric"))
+        {
+            nvme_bus = true;
+        }
+    }
+    if solid_state == Some(false) {
+        DiskKind::Hdd
+    } else if nvme_bus {
+        DiskKind::Nvme
+    } else if solid_state == Some(true) {
+        DiskKind::Ssd
+    } else {
+        DiskKind::Unknown
+    }
+}
+
+/// Windows `Get-CimInstance Win32_PhysicalMemory | Select-Object ConfiguredClockSpeed | ConvertTo-Csv -NoTypeInformation`.
+pub fn parse_windows_ram_speed_mhz(csv: &str) -> Option<u32> {
+    csv.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("#TYPE"))
+        .filter_map(|line| {
+            let col = line.split(',').next()?.trim().trim_matches('"');
+            col.parse::<u32>().ok()
+        })
+        .filter(|&mhz| mhz > 0)
+        .max()
+}
+
+/// Two-second read-only probe of a model file (1s sequential + 1s random 4 KiB
+/// reads), opening the file directly without invoking any OS shell handler.
+pub fn probe_model_file_read(path: &std::path::Path) -> Option<DiskReadProbe> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+
+    const SEQ_BUDGET: Duration = Duration::from_secs(1);
+    const RAND_BUDGET: Duration = Duration::from_secs(1);
+    const SEQ_CHUNK: usize = 256 * 1024;
+    const RAND_CHUNK: usize = 4 * 1024;
+
+    let mut seq_buf = vec![0u8; SEQ_CHUNK.min(len as usize).max(1)];
+    let seq_start = Instant::now();
+    let mut seq_bytes = 0u64;
+    while seq_start.elapsed() < SEQ_BUDGET {
+        match file.read(&mut seq_buf) {
+            Ok(0) => {
+                if seq_bytes == 0 {
+                    break;
+                }
+                if file.seek(SeekFrom::Start(0)).is_err() {
+                    break;
+                }
+                // Small file already read end-to-end; avoid spinning unnecessarily.
+                if len < (SEQ_CHUNK as u64) * 4 {
+                    break;
+                }
+            }
+            Ok(n) => seq_bytes += n as u64,
+            Err(_) => break,
+        }
+    }
+    let seq_secs = seq_start.elapsed().as_secs_f64().max(1e-6);
+
+    let rand_size = RAND_CHUNK.min(len as usize).max(1);
+    let mut rand_buf = vec![0u8; rand_size];
+    let max_offset = len.saturating_sub(rand_size as u64);
+    let rand_start = Instant::now();
+    let mut rand_bytes = 0u64;
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let max_iters = if len < (SEQ_CHUNK as u64) * 4 {
+        32
+    } else {
+        u64::MAX
+    };
+    let mut iters = 0u64;
+    while rand_start.elapsed() < RAND_BUDGET && iters < max_iters {
+        iters += 1;
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let offset = if max_offset == 0 {
+            0
+        } else {
+            ((rng >> 16) % (max_offset + 1)) & !4095u64
+        };
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            break;
+        }
+        match file.read(&mut rand_buf) {
+            Ok(0) => break,
+            Ok(n) => rand_bytes += n as u64,
+            Err(_) => break,
+        }
+    }
+    let rand_secs = rand_start.elapsed().as_secs_f64().max(1e-6);
+
+    let mib = 1024.0 * 1024.0;
+    Some(DiskReadProbe {
+        seq_mb_s: (seq_bytes as f64 / mib) / seq_secs,
+        rand_mb_s: (rand_bytes as f64 / mib) / rand_secs,
+    })
 }
 
 #[cfg(test)]
