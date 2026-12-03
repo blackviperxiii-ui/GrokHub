@@ -1761,7 +1761,7 @@ mod tests {
         for name in [
             "episode_answer",
             "pc_tidy_trash",
-            "command_box_approve",
+            "command_box_check",
             "diagnostics_save",
             "start_share",
             "delete_all_chats",

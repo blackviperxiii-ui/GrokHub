@@ -465,15 +465,8 @@ pub enum Effect {
     /// computer (the Yes of the card that offers a better model for a task).
     DownloadModel { id: String, name: String },
     /// `/sh <line>` or `$ <line>`: the Command page's checks on the line. A
-    /// queued line goes to the agent; a confirm asks with its own Yes.
+    /// queued line goes to the agent at once.
     Shell { check: crate::command_box::Verdict },
-    /// `/sync` or `/inhabit` with no standing grant: a card whose Send asks
-    /// the hub on its own call, so typing a line can't stand in for it.
-    HubAsk {
-        send: HubSend,
-        prompt: String,
-        note: String,
-    },
 }
 
 /// What `/sync` and `/inhabit` hand to the computers paired with this hub.
@@ -1996,7 +1989,7 @@ mod tests {
             apply(Action::Hub(HubSend::Sync), std::path::Path::new(".")),
             Err("That needs this computer's hub.".into())
         );
-        // The card's Send names what goes, in the shape the chat sends back.
+        // What goes keeps its wire shape.
         assert_eq!(
             serde_json::to_value(HubSend::Inhabit { peer: "d-1".into() }).unwrap(),
             serde_json::json!({ "what": "inhabit", "peer": "d-1" })

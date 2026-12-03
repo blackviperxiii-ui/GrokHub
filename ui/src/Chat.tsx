@@ -42,8 +42,6 @@ import {
   onTasksChanged,
   readTurn,
   replyPick,
-  commandBoxApprove,
-  hubSendApprove,
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
@@ -56,7 +54,6 @@ import {
   type ChatEvent,
   type ElicitAction,
   type HangoutMode,
-  type HubSend,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
@@ -104,7 +101,6 @@ import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";
 import { PRODUCT_NAME } from "./brand";
 import { isShellLine, isSlashCommand, SlashMenu, useSlashHits } from "./SlashMenu";
-import { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
 import { shownText } from "./shellLine";
 import {
   acceptSuggestion,
@@ -225,12 +221,6 @@ export type Item =
   | { kind: "saved"; saved: SavedFile }
   /** A destructive slash command asks first; Yes runs `yes`. */
   | { kind: "confirm"; command: string; prompt: string; yes: string }
-  /** A `/sh` or `$ ` line asks first. Its Yes is the Command page's, which
-   * runs the checks again; no typed line can stand in for it. */
-  | { kind: "shell"; line: string; destructive: boolean; secret: boolean }
-  /** `/sync` or `/inhabit` asks before anything leaves this computer. Its
-   * Send is the hub's own command, which checks again. */
-  | { kind: "hub"; command: string; send: HubSend; prompt: string; note: string }
   /** A show_panel panel. Dismissed stays in the list, so the same panel
    * sent again stays hidden; a changed one comes back. */
   | (Extract<ChatEvent, { kind: "panel" }> & { dismissed?: boolean })
@@ -393,14 +383,6 @@ function stillBusy(now: string | null) {
 const BESIDE_REPLY = /^\/(bg|background|send|consult)(\s|$)/i;
 /** Every other slash line typed during a reply stays in the box with this. */
 export const SLASH_WAITS = "That command waits for the reply. /stop ends it.";
-/** A `/sh` card's question for a line that asks every time. */
-export const SHELL_ASK = "Run this command?";
-/** Under a `/sh` card: where the line runs, and that it is remembered. */
-export const SHELL_NOTE =
-  "It goes to the agent, which runs it in the project folder with the usual approvals. After a yes, this exact line runs without asking here again.";
-/** Under a `/sh` card for a line with a key or token in it. */
-export const SHELL_SECRET =
-  "This line has a key or token in it. It goes to the model and stays in this chat, so it asks every time.";
 /** The web app has no /stop. */
 export const SLASH_WAITS_REMOTE = "That command waits for the reply.";
 /** Enter again on a slash line whose answer is still out. */
@@ -1299,47 +1281,6 @@ function LogItem({
         <div className="card notice slash-notice" role="status" aria-label={`${item.command} result`}>
           <span className="card-title">{item.command}</span>
           <p className="card-detail-line plain">{item.text}</p>
-        </div>
-      );
-    case "shell":
-      return (
-        <div className="card notice slash-notice" role="group" aria-label="/sh asks first">
-          <span className="card-title">/sh</span>
-          <p className="card-detail-line plain">{item.destructive || item.secret ? SHELL_ASK : COMMAND_FIRST}</p>
-          <pre className="card-detail-line">
-            <code>$ {item.line}</code>
-          </pre>
-          <p className="card-detail-line plain">
-            {item.secret ? SHELL_SECRET : item.destructive ? COMMAND_DESTRUCTIVE : SHELL_NOTE}
-          </p>
-          <div className="card-buttons">
-            <button
-              type="button"
-              className={item.destructive ? "quiet danger" : "quiet"}
-              onClick={() => onConfirm(item, true)}
-            >
-              Run
-            </button>
-            <button type="button" onClick={() => onConfirm(item, false)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      );
-    case "hub":
-      return (
-        <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
-          <span className="card-title">{item.command}</span>
-          <p className="card-detail-line plain">{item.prompt}</p>
-          <p className="card-detail-line plain">{item.note}</p>
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={() => onConfirm(item, true)}>
-              Send
-            </button>
-            <button type="button" onClick={() => onConfirm(item, false)}>
-              Cancel
-            </button>
-          </div>
         </div>
       );
     case "confirm":
@@ -3102,46 +3043,6 @@ export function Chat({
     setNextUp((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, as: "chat", shown: `$ ${line}` }));
   }
 
-  /** Run on a `/sh` card: the checks run again in this chat's folder. */
-  async function settleShell(item: Extract<Item, { kind: "shell" }>, yes: boolean) {
-    if (yes && busyRef.current) {
-      setError(SLASH_WAITS);
-      return;
-    }
-    setItems((now) => now.filter((it) => it !== item));
-    if (!yes) {
-      setItems((now) => [...now, { kind: "slash", command: "/sh", text: "Cancelled. Nothing ran." }]);
-      return;
-    }
-    const from = conversationId;
-    try {
-      sendShell(await commandBoxApprove(item.line, from), item.line, from);
-    } catch (err) {
-      if (openNow.current === from)
-        setItems((now) => [...now, { kind: "slash", command: "/sh", text: String(err) }]);
-    }
-  }
-
-  /** Send on a `/sync` or `/inhabit` card. The reply is not touched, so it
-   * does not wait for one. A chat opened meanwhile still says what happened,
-   * on the line under the box. */
-  async function settleHub(item: Extract<Item, { kind: "hub" }>, yes: boolean) {
-    setItems((now) => now.filter((it) => it !== item));
-    if (!yes) {
-      setItems((now) => [...now, { kind: "slash", command: item.command, text: "Cancelled. Nothing was sent." }]);
-      return;
-    }
-    const from = conversationId;
-    let text: string;
-    try {
-      text = await hubSendApprove(item.send);
-    } catch (err) {
-      text = String(err);
-    }
-    if (openNow.current === from) setItems((now) => [...now, { kind: "slash", command: item.command, text }]);
-    else setAck(`${item.command}: ${text}`);
-  }
-
   /** Runs a slash line and applies what it did. `box` is what the box held
    * when the line was sent, and `files` what was attached to it. */
   async function slash(line: string, box = line, files: typeof attach.files = []) {
@@ -3342,20 +3243,9 @@ export function Chat({
       case "shell": {
         const check = effect.check;
         if (check.verdict === "queue") sendShell(check.prompt, check.command, conversationId);
-        else if (check.verdict === "confirm")
-          setItems((now) => [
-            ...now,
-            { kind: "shell", line: check.command, destructive: check.destructive, secret: check.secret },
-          ]);
         else setItems((now) => [...now, { kind: "slash", command: "/sh", text: check.message }]);
         break;
       }
-      case "hubAsk":
-        setItems((now) => [
-          ...now,
-          { kind: "hub", command, send: effect.send, prompt: effect.prompt, note: effect.note },
-        ]);
-        break;
       default: {
         const _unhandled: never = effect;
         return _unhandled;
@@ -3365,14 +3255,6 @@ export function Chat({
 
   /** Yes runs the command's own `yes` line; Cancel drops the question. */
   function settleConfirm(item: Item, yes: boolean) {
-    if (item.kind === "shell") {
-      void settleShell(item, yes);
-      return;
-    }
-    if (item.kind === "hub") {
-      void settleHub(item, yes);
-      return;
-    }
     if (item.kind !== "confirm") return;
     setItems((now) => now.filter((it) => it !== item));
     if (yes) void slash(item.yes);

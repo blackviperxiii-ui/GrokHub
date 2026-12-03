@@ -22,9 +22,9 @@ export const UNTRUSTED_RULES =
 export const GRANTS_NOTE =
   "Allowed earlier for this project. New ones go in as an Allow rule above.";
 export const HUB_GRANT_NOTE =
-  "/sync and /inhabit share chats and memory with paired computers. Allow every time skips the ask until you choose Ask each time; Ask each time also drops anything already published.";
+  "/sync and /inhabit share chats and memory with paired computers. They send only while this is on Allow every time; Off also drops anything already published.";
 export const ALLOW_EVERY_TIME = "Allow every time";
-export const ASK_EACH_TIME = "Ask each time";
+export const ASK_EACH_TIME = "Off";
 
 // Nothing asks first any more, so a new rule is Allow or Deny. Ask rules
 // saved before still load, show and can be removed.

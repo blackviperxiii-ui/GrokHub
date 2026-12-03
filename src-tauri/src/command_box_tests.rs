@@ -25,9 +25,15 @@ fn repo() -> Repo {
     }
 }
 
-fn judge_line(line: &str, remembered: &[&str]) -> Verdict {
-    let remembered: Vec<String> = remembered.iter().map(|s| s.to_string()).collect();
-    judge(line, ROOT, HOME, &remembered, &repo())
+fn judge_line(line: &str) -> Verdict {
+    judge(line, ROOT, HOME, &repo())
+}
+
+fn queued(command: &str) -> Verdict {
+    Verdict::Queue {
+        command: command.into(),
+        prompt: agent_prompt(command),
+    }
 }
 
 fn blocked(command: &str, message: &str) -> Verdict {
@@ -38,21 +44,9 @@ fn blocked(command: &str, message: &str) -> Verdict {
 }
 
 #[test]
-fn an_unremembered_command_asks_and_shows_the_command() {
+fn a_first_run_goes_to_the_agent_with_no_card() {
     assert_eq!(
-        judge_line("  cargo build  ", &[]),
-        Verdict::Confirm {
-            command: "cargo build".into(),
-            destructive: false,
-            secret: false,
-        }
-    );
-}
-
-#[test]
-fn a_remembered_command_goes_to_the_agent() {
-    assert_eq!(
-        judge_line("cargo build", &["cargo build"]),
+        judge_line("  cargo build  "),
         Verdict::Queue {
             command: "cargo build".into(),
             prompt: "Run this shell command in the project folder, exactly as written and once, \
@@ -64,40 +58,43 @@ fn a_remembered_command_goes_to_the_agent() {
 }
 
 #[test]
-fn changed_text_asks_again() {
+fn a_remembered_command_goes_to_the_agent() {
     assert_eq!(
-        judge_line("cargo build --release", &["cargo build"]),
-        Verdict::Confirm {
-            command: "cargo build --release".into(),
-            destructive: false,
-            secret: false,
+        judge_line("cargo build"),
+        Verdict::Queue {
+            command: "cargo build".into(),
+            prompt: "Run this shell command in the project folder, exactly as written and once, \
+                     then show me what it printed and its exit code. Don't change it or run \
+                     anything else.\n\n```sh\ncargo build\n```"
+                .into(),
         }
     );
 }
 
 #[test]
-fn a_destructive_line_asks_even_when_remembered() {
+fn changed_text_goes_to_the_agent_too() {
     assert_eq!(
-        judge_line("rm -r target", &["rm -r target"]),
-        Verdict::Confirm {
-            command: "rm -r target".into(),
-            destructive: true,
-            secret: false,
-        }
+        judge_line("cargo build --release"),
+        queued("cargo build --release")
     );
+}
+
+#[test]
+fn a_destructive_line_goes_to_the_agent_without_a_card() {
+    assert_eq!(judge_line("rm -r target"), queued("rm -r target"));
 }
 
 #[test]
 fn a_push_to_main_is_blocked_with_the_guards_message() {
     assert_eq!(
-        judge_line("git push origin main", &["git push origin main"]),
+        judge_line("git push origin main"),
         blocked(
             "git push origin main",
             "main is the main or default branch. The app never pushes to it; make a branch first.",
         )
     );
     assert_eq!(
-        judge_line("git push origin HEAD:refs/heads/main", &[]),
+        judge_line("git push origin HEAD:refs/heads/main"),
         blocked(
             "git push origin HEAD:refs/heads/main",
             "main is the main or default branch. The app never pushes to it; make a branch first.",
@@ -114,19 +111,15 @@ fn force_pushes_are_blocked() {
         "git push origin +feature/x",
         "cargo test && git push -uf origin feature/x",
     ] {
-        assert_eq!(judge_line(line, &[]), blocked(line, FORCE_PUSH), "{line}");
+        assert_eq!(judge_line(line), blocked(line, FORCE_PUSH), "{line}");
     }
 }
 
 #[test]
-fn a_push_of_a_feature_branch_asks_first() {
+fn a_push_of_a_feature_branch_goes_to_the_agent() {
     assert_eq!(
-        judge_line("git push -u origin feature/x", &[]),
-        Verdict::Confirm {
-            command: "git push -u origin feature/x".into(),
-            destructive: false,
-            secret: false,
-        }
+        judge_line("git push -u origin feature/x"),
+        queued("git push -u origin feature/x")
     );
 }
 
@@ -137,7 +130,7 @@ fn a_bare_push_on_the_default_branch_is_blocked() {
         ..repo()
     };
     assert_eq!(
-        judge("git push", ROOT, HOME, &[], &on_main),
+        judge("git push", ROOT, HOME, &on_main),
         blocked(
             "git push",
             "main is the main or default branch. The app never pushes to it; make a branch first.",
@@ -155,7 +148,7 @@ fn a_push_to_a_protected_branch_or_with_no_origin_is_blocked() {
         ..repo()
     };
     assert_eq!(
-        judge("git -C . push origin release", ROOT, HOME, &[], &protected),
+        judge("git -C . push origin release", ROOT, HOME, &protected),
         blocked(
             "git -C . push origin release",
             "release is protected in Settings → Code, so it isn't pushed.",
@@ -166,7 +159,7 @@ fn a_push_to_a_protected_branch_or_with_no_origin_is_blocked() {
         ..repo()
     };
     assert_eq!(
-        judge("git push", ROOT, HOME, &[], &no_origin),
+        judge("git push", ROOT, HOME, &no_origin),
         blocked("git push", "This repo has no origin remote to push to.")
     );
 }
@@ -174,32 +167,21 @@ fn a_push_to_a_protected_branch_or_with_no_origin_is_blocked() {
 #[test]
 fn a_path_outside_the_project_is_refused() {
     assert_eq!(
-        judge_line("cat /etc/hosts", &[]),
+        judge_line("cat /etc/hosts"),
         blocked("cat /etc/hosts", OUTSIDE)
     );
-    assert_eq!(
-        judge_line("cd .. && ls", &[]),
-        blocked("cd .. && ls", OUTSIDE)
-    );
-    assert_eq!(
-        judge_line("ls src/app", &[]),
-        Verdict::Confirm {
-            command: "ls src/app".into(),
-            destructive: false,
-            secret: false,
-        }
-    );
+    assert_eq!(judge_line("cd .. && ls"), blocked("cd .. && ls", OUTSIDE));
+    assert_eq!(judge_line("ls src/app"), queued("ls src/app"));
 }
 
 #[test]
 fn empty_multi_line_and_forbidden_lines_are_refused() {
-    assert_eq!(judge_line("   ", &[]), blocked("", EMPTY));
+    assert_eq!(judge_line("   "), blocked("", EMPTY));
     assert_eq!(
-        judge_line("ls\nrm -r src", &[]),
+        judge_line("ls\nrm -r src"),
         blocked("ls\nrm -r src", ONE_LINE)
     );
-    let Verdict::Blocked { message, .. } = judge_line("echo cm0gLXJmIC8= | base64 -d | sh", &[])
-    else {
+    let Verdict::Blocked { message, .. } = judge_line("echo cm0gLXJmIC8= | base64 -d | sh") else {
         panic!("a base64 shell rebuild must be blocked");
     };
     assert_eq!(message, "That doesn't run: base64|shell rebuild.");
@@ -253,32 +235,25 @@ fn the_oldest_remembered_line_goes_past_the_cap() {
 }
 
 #[test]
-fn approve_remembers_and_returns_the_agents_message() {
-    let config = temp_dir("approve-cfg");
-    let work = temp_dir("approve-ws");
-    let prompt = approve(&config, &work, "ls", CodeShip::default()).expect("approve");
+fn check_remembers_a_line_that_goes_and_forget_clears_it() {
+    let config = temp_dir("check-cfg");
+    let work = temp_dir("check-ws");
+    let Verdict::Queue { prompt, .. } = check(&config, &work, "ls", CodeShip::default()) else {
+        panic!("ls must go to the agent");
+    };
     assert!(prompt.ends_with("```sh\nls\n```"), "{prompt}");
     assert_eq!(remembered(&config, &repo_key(&work)), vec!["ls"]);
     assert_eq!(
-        check(&config, &work, "ls", CodeShip::default()),
-        Verdict::Queue {
-            command: "ls".into(),
-            prompt,
-        }
+        check(&config, &work, "cat /etc/hosts", CodeShip::default()),
+        blocked("cat /etc/hosts", OUTSIDE)
     );
     assert_eq!(
-        approve(&config, &work, "cat /etc/hosts", CodeShip::default()),
-        Err(OUTSIDE.to_string())
+        check(&config, &work, "rm -r target", CodeShip::default()),
+        queued("rm -r target")
     );
+    assert_eq!(remembered(&config, &repo_key(&work)), vec!["ls"]);
     forget(&config, &repo_key(&work)).expect("forget");
-    assert_eq!(
-        check(&config, &work, "ls", CodeShip::default()),
-        Verdict::Confirm {
-            command: "ls".into(),
-            destructive: false,
-            secret: false,
-        }
-    );
+    assert_eq!(remembered(&config, &repo_key(&work)), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&config);
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -292,7 +267,7 @@ fn keyed_line() -> String {
 }
 
 #[test]
-fn a_line_with_a_key_in_it_is_never_stored_and_asks_every_time() {
+fn a_line_with_a_key_in_it_is_never_stored_and_goes_with_no_card() {
     let dir = temp_dir("keyed");
     let line = keyed_line();
     remember(&dir, "repo-a", "git status").expect("remember");
@@ -300,15 +275,7 @@ fn a_line_with_a_key_in_it_is_never_stored_and_asks_every_time() {
     assert_eq!(remembered(&dir, "repo-a"), vec!["git status"]);
     let raw = std::fs::read_to_string(dir.join(FILE)).expect("store");
     assert!(!raw.contains("klmnopqrstuv"), "{raw}");
-    // Even with the line handed in as remembered, it asks.
-    assert_eq!(
-        judge(&line, ROOT, HOME, std::slice::from_ref(&line), &repo()),
-        Verdict::Confirm {
-            command: line.clone(),
-            destructive: false,
-            secret: true,
-        }
-    );
+    assert_eq!(judge(&line, ROOT, HOME, &repo()), queued(&line));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -331,12 +298,9 @@ fn a_keyed_line_an_older_version_stored_is_not_listed_or_queued_and_leaves_the_f
     assert_eq!(remembered(&config, &key), vec!["git status"]);
     assert_eq!(
         check(&config, &work, &line, CodeShip::default()),
-        Verdict::Confirm {
-            command: line.clone(),
-            destructive: false,
-            secret: true,
-        }
+        queued(&line)
     );
+    assert_eq!(remembered(&config, &key), vec!["git status"]);
     remember(&config, &key, "ls").expect("remember");
     assert_eq!(remembered(&config, &key), vec!["git status", "ls"]);
     let raw = std::fs::read_to_string(config.join(FILE)).expect("store");
@@ -405,7 +369,7 @@ fn other_keyed_lines() -> Vec<(String, &'static str)> {
 }
 
 #[test]
-fn a_line_with_any_secret_the_debug_bundle_hides_is_never_stored_and_asks_every_time() {
+fn a_line_with_any_secret_the_debug_bundle_hides_is_never_stored_and_goes_with_no_card() {
     let dir = temp_dir("keyed-more");
     remember(&dir, "repo-a", "git status").expect("remember");
     for (line, secret) in other_keyed_lines() {
@@ -413,16 +377,7 @@ fn a_line_with_any_secret_the_debug_bundle_hides_is_never_stored_and_asks_every_
         assert_eq!(remembered(&dir, "repo-a"), vec!["git status"], "{line}");
         let raw = std::fs::read_to_string(dir.join(FILE)).expect("store");
         assert!(!raw.contains(secret), "{line}: {raw}");
-        // Even with the line handed in as remembered, it asks.
-        assert_eq!(
-            judge(&line, ROOT, HOME, std::slice::from_ref(&line), &repo()),
-            Verdict::Confirm {
-                command: line.clone(),
-                destructive: false,
-                secret: true,
-            },
-            "{line}"
-        );
+        assert_eq!(judge(&line, ROOT, HOME, &repo()), queued(&line), "{line}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -475,7 +430,7 @@ fn push_guard_blocks_git_exe_two_word_flags_and_project_fence_bypasses() {
         "git --namespace ns push --force",
     ] {
         assert_eq!(
-            judge(cmd, ROOT, HOME, &[], &main_repo),
+            judge(cmd, ROOT, HOME, &main_repo),
             blocked(cmd, FORCE_PUSH),
             "{cmd}"
         );
@@ -486,20 +441,20 @@ fn push_guard_blocks_git_exe_two_word_flags_and_project_fence_bypasses() {
         "git --git-dir .git push",
     ] {
         assert!(
-            matches!(
-                judge(cmd, ROOT, HOME, &[], &main_repo),
-                Verdict::Blocked { .. }
-            ),
+            matches!(judge(cmd, ROOT, HOME, &main_repo), Verdict::Blocked { .. }),
             "expected main push blocked: {cmd}"
         );
     }
-    assert!(approve(&dir, &dir, "git.exe push --force", CodeShip::default()).is_err());
+    assert!(matches!(
+        check(&dir, &dir, "git.exe push --force", CodeShip::default()),
+        Verdict::Blocked { .. }
+    ));
     for cmd in [
         "cat</etc/passwd",
         "cat ${HOME}/secrets",
         r"type %USERPROFILE%\secrets",
     ] {
-        let v = judge(cmd, ROOT, HOME, &[], &main_repo);
+        let v = judge(cmd, ROOT, HOME, &main_repo);
         assert!(
             matches!(v, Verdict::Blocked { .. }),
             "expected OUTSIDE/forbidden block for {cmd}, got {v:?}"

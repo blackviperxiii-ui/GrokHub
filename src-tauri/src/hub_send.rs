@@ -1,10 +1,9 @@
 //! `/sync` and `/inhabit`: what this computer's hub hands to the computers
 //! paired with it. Both carry your chats or memory off this computer, so both
 //! pass the EgressGuard first. A standing hub grant sends at once and logs
-//! the send; with none, the chat shows a card, and only that card's Send (its
-//! own call, which no typed line reaches) sends, logged as approved once.
-//! While no computer is paired or sharing is off, nothing is asked, sent or
-//! logged.
+//! the send; with none, the send rail keeps it here and says which switch
+//! lets it go. While no computer is paired or sharing is off, nothing is sent
+//! or logged.
 //!
 //! The hub serves what is handed to it only while sharing is on, and only
 //! until the app quits (see [`crate::hub_share`]).
@@ -21,20 +20,19 @@ use crate::slash::{Effect, HubSend};
 
 pub const NO_PEERS: &str = "Nothing is paired yet. Pair a computer on Devices first.";
 pub const SHARE_OFF: &str = "Sharing is off. Start share on Devices first.";
-pub const SYNC_ASK: &str = "Share your chats and memory with your paired computers?";
-pub const SYNC_NOTE: &str = "They can fetch your chats, memory files, skills, automations and board while sharing stays on. Send shares them once; Cancel sends nothing.";
+pub const NO_GRANT: &str = "Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.";
 pub const NOTHING_TO_HAND: &str =
     "There's nothing to hand off yet: SOUL.md, your skills and the goal pin are all empty.";
 const PHONE: &str = "A phone can't pick up a hand-off.";
 
 /// Settings → Permissions → Paired computers: standing hub send grant.
 pub const HUB_GRANT_NOTE: &str =
-    "/sync and /inhabit share chats and memory with paired computers. Allow every time skips the ask until you choose Ask each time; Ask each time also drops anything already published.";
+    "/sync and /inhabit share chats and memory with paired computers. They send only while this is on Allow every time; Off also drops anything already published.";
 pub const ALLOWED_EVERY_TIME: &str =
-    "Allowed every time. /sync and /inhabit go without asking until you choose Ask each time.";
-pub const ASKS_EACH_TIME: &str = "Asks each time. The current share and hand-off were dropped.";
+    "Allowed every time. /sync and /inhabit send until you choose Off.";
+pub const TURNED_OFF: &str = "Off. The current share and hand-off were dropped.";
 pub const ALREADY_EVERY_TIME: &str = "Already allowed every time.";
-pub const ALREADY_EACH_TIME: &str = "Already asks each time.";
+pub const ALREADY_OFF: &str = "Already off.";
 
 /// What Settings → Permissions shows for the standing hub send grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,28 +48,11 @@ pub struct HubGrantRow {
 /// pin say what you work on. No chat goes with it.
 const INHABIT_DATA: &[hx::DataClass] = &[hx::DataClass::Personal];
 
-/// How a send was allowed: your standing hub grant, or Send on the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Basis {
-    Grant,
-    Once,
-}
-
 fn data(send: &HubSend) -> &'static [hx::DataClass] {
     match send {
         HubSend::Sync => hx::HUB_SYNC_DATA,
         HubSend::Inhabit { .. } => INHABIT_DATA,
     }
-}
-
-pub fn inhabit_ask(name: &str) -> String {
-    format!("Hand off to {name}?")
-}
-
-pub fn inhabit_note(name: &str) -> String {
-    format!(
-        "{name} can pick up your SOUL.md, skill names and goal pin once, while sharing stays on. Send hands them over; Cancel sends nothing."
-    )
 }
 
 fn synced(peers: usize) -> String {
@@ -117,7 +98,7 @@ fn target(hub: &HubPeers, send: &HubSend) -> Result<Option<Peer>, String> {
 }
 
 /// A send must be logged to go, and the log is sealed with the private-data
-/// key: while that key can't be had, nothing is asked or sent.
+/// key: while that key can't be had, nothing is sent.
 fn unlocked(config_dir: &Path, ledger: &hx::ConsentLedger) -> Result<(), String> {
     let why = match ledger.locked() {
         Some(why) => why.message(),
@@ -161,7 +142,7 @@ pub fn allow_every_time(config_dir: &Path) -> Result<HubGrantRow, String> {
     Ok(grant_row(config_dir, ALLOWED_EVERY_TIME))
 }
 
-/// Ask each time: revoke the standing grant and drop what is already published.
+/// Off: revoke the standing grant and drop what is already published.
 pub fn ask_each_time(config_dir: &Path, share: &HubShare) -> Result<HubGrantRow, String> {
     if let Some(why) = hx::ConsentLedger::load(config_dir).locked() {
         return Err(why.message());
@@ -176,15 +157,12 @@ pub fn ask_each_time(config_dir: &Path, share: &HubShare) -> Result<HubGrantRow,
     share.drop_published();
     Ok(grant_row(
         config_dir,
-        if had {
-            ASKS_EACH_TIME
-        } else {
-            ALREADY_EACH_TIME
-        },
+        if had { TURNED_OFF } else { ALREADY_OFF },
     ))
 }
 
-/// The slash line: sends at once under a standing grant, else asks on a card.
+/// The slash line: sends at once under a standing grant, else nothing goes
+/// and the line says which switch to turn on.
 pub fn check(config_dir: &Path, share: &HubShare, send: HubSend) -> Result<Effect, String> {
     let hub = share.peers();
     let peer = target(&hub, &send)?;
@@ -197,37 +175,13 @@ pub fn check(config_dir: &Path, share: &HubShare, send: HubSend) -> Result<Effec
     };
     match hx::decide(step) {
         hx::GateOutcome::Allow | hx::GateOutcome::AutoBackup { .. } => Ok(Effect::Notice {
-            text: send_now(config_dir, share, &hub, &send, peer.as_ref(), Basis::Grant)?,
+            text: send_now(config_dir, share, &hub, &send, peer.as_ref())?,
         }),
-        hx::GateOutcome::Park { hard: Some(_), .. } => Ok(match peer {
-            // The card holds the computer's id, so Send goes to the one
-            // asked about even if another one pairs under its name meanwhile.
-            Some(peer) => Effect::HubAsk {
-                send: HubSend::Inhabit {
-                    peer: peer.id.clone(),
-                },
-                prompt: inhabit_ask(&peer.name),
-                note: inhabit_note(&peer.name),
-            },
-            None => Effect::HubAsk {
-                send,
-                prompt: SYNC_ASK.into(),
-                note: SYNC_NOTE.into(),
-            },
-        }),
+        hx::GateOutcome::Park { hard: Some(_), .. } => Err(NO_GRANT.into()),
         hx::GateOutcome::Park { reason, .. } | hx::GateOutcome::Refuse { reason } => {
             Err(format!("Nothing was sent: {reason}"))
         }
     }
-}
-
-/// Send on the card. Checks again who is paired and whether sharing is on,
-/// since the card may have waited.
-pub fn approve(config_dir: &Path, share: &HubShare, send: HubSend) -> Result<String, String> {
-    let hub = share.peers();
-    let peer = target(&hub, &send)?;
-    unlocked(config_dir, &hx::ConsentLedger::load(config_dir))?;
-    send_now(config_dir, share, &hub, &send, peer.as_ref(), Basis::Once)
 }
 
 /// Builds what goes, logs the send (or sends nothing), then hands it to the
@@ -238,19 +192,18 @@ fn send_now(
     hub: &HubPeers,
     send: &HubSend,
     peer: Option<&Peer>,
-    basis: Basis,
 ) -> Result<String, String> {
     let req = hx::EgressReq::new(hx::HUB_DEST, data(send));
     match peer {
         Some(peer) => {
             let bundle = hand_off(config_dir, hub, peer)?;
-            log(config_dir, &req, basis)?;
+            log(config_dir, &req)?;
             share.stage(bundle);
             Ok(handed(&peer.name))
         }
         None => {
             let snap = snapshot(config_dir, hub)?;
-            log(config_dir, &req, basis)?;
+            log(config_dir, &req)?;
             share
                 .publish(snap)
                 .map_err(|why| format!("Nothing was shared: {why}"))?;
@@ -261,16 +214,12 @@ fn send_now(
 
 /// One `egress.jsonl` line, or nothing goes: a grant revoked since the check
 /// stops here, and a log that can't be written sends nothing.
-fn log(config_dir: &Path, req: &hx::EgressReq<'_>, basis: Basis) -> Result<(), String> {
-    match basis {
-        Basis::Grant => match hx::guard_egress(config_dir, req) {
-            hx::GateOutcome::Allow | hx::GateOutcome::AutoBackup { .. } => Ok(()),
-            hx::GateOutcome::Park { reason, .. } | hx::GateOutcome::Refuse { reason } => {
-                Err(format!("Nothing was sent: {reason}"))
-            }
-        },
-        Basis::Once => hx::record_approved_once(config_dir, req)
-            .map_err(|why| format!("Nothing was sent: {why}")),
+fn log(config_dir: &Path, req: &hx::EgressReq<'_>) -> Result<(), String> {
+    match hx::guard_egress(config_dir, req) {
+        hx::GateOutcome::Allow | hx::GateOutcome::AutoBackup { .. } => Ok(()),
+        hx::GateOutcome::Park { reason, .. } | hx::GateOutcome::Refuse { reason } => {
+            Err(format!("Nothing was sent: {reason}"))
+        }
     }
 }
 
@@ -518,6 +467,13 @@ mod tests {
         (on.port, v["token"].as_str().expect("token").to_string())
     }
 
+    /// Settings → Permissions → Paired computers on Allow every time; the
+    /// grant's id.
+    fn allow(hub: &Hub) -> String {
+        allow_every_time(&hub.cfg).expect("allow");
+        standing(&hub.cfg).expect("grant").id
+    }
+
     fn sent(cfg: &Path) -> Vec<(String, String)> {
         hx::read_egress(cfg)
             .into_iter()
@@ -526,19 +482,16 @@ mod tests {
     }
 
     #[test]
-    fn nobody_paired_or_sharing_off_asks_and_sends_nothing() {
+    fn nobody_paired_or_sharing_off_sends_nothing_even_with_the_grant() {
         let hub = hub("nobody");
+        allow(&hub);
         for send in [
             HubSend::Sync,
             HubSend::Inhabit {
                 peer: "desk".into(),
             },
         ] {
-            assert_eq!(
-                check(&hub.cfg, &hub.share, send.clone()),
-                Err(NO_PEERS.into())
-            );
-            assert_eq!(approve(&hub.cfg, &hub.share, send), Err(NO_PEERS.into()));
+            assert_eq!(check(&hub.cfg, &hub.share, send), Err(NO_PEERS.into()));
         }
         let (port, token) = pair(&hub, "d-desk", "Desk");
         hub.share.stop();
@@ -548,11 +501,7 @@ mod tests {
                 peer: "desk".into(),
             },
         ] {
-            assert_eq!(
-                check(&hub.cfg, &hub.share, send.clone()),
-                Err(SHARE_OFF.into())
-            );
-            assert_eq!(approve(&hub.cfg, &hub.share, send), Err(SHARE_OFF.into()));
+            assert_eq!(check(&hub.cfg, &hub.share, send), Err(SHARE_OFF.into()));
         }
         assert_eq!(sent(&hub.cfg), Vec::<(String, String)>::new());
         hub.share.start().expect("start");
@@ -563,32 +512,28 @@ mod tests {
     }
 
     #[test]
-    fn sync_asks_first_and_send_shares_chats_and_memory_once() {
+    fn sync_with_no_grant_sends_nothing_and_with_the_grant_shares_chats_and_memory() {
         let hub = hub("sync");
         let (port, token) = pair(&hub, "d-desk", "Desk");
         assert_eq!(
             check(&hub.cfg, &hub.share, HubSend::Sync),
-            Ok(Effect::HubAsk {
-                send: HubSend::Sync,
-                prompt: SYNC_ASK.into(),
-                note: SYNC_NOTE.into(),
-            })
+            Err("Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.".into())
         );
-        // The card is up: nothing has gone and nothing is logged.
+        // No card: nothing has gone and nothing is logged.
         assert_eq!(sent(&hub.cfg), Vec::<(String, String)>::new());
         assert_eq!(
             call(port, "GET", "/v1/snapshot", &token, "").1["snapshot"],
             Value::Null
         );
 
+        let grant = allow(&hub);
         assert_eq!(
-            approve(&hub.cfg, &hub.share, HubSend::Sync),
-            Ok("Shared chats and memory with your paired computer.".into())
+            check(&hub.cfg, &hub.share, HubSend::Sync),
+            Ok(Effect::Notice {
+                text: "Shared chats and memory with your paired computer.".into()
+            })
         );
-        assert_eq!(
-            sent(&hub.cfg),
-            vec![("hub".to_string(), "approved-once".to_string())]
-        );
+        assert_eq!(sent(&hub.cfg), vec![("hub".to_string(), grant)]);
 
         let (status, got) = call(port, "GET", "/v1/snapshot", &token, "");
         assert_eq!(status, 200);
@@ -669,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_allow_every_time_then_ask_each_time_drops_the_share() {
+    fn settings_allow_every_time_then_off_drops_the_share() {
         let hub = hub("settings-grant");
         let (port, token) = pair(&hub, "d-desk", "Desk");
         assert_eq!(
@@ -681,11 +626,7 @@ mod tests {
         );
         assert_eq!(
             check(&hub.cfg, &hub.share, HubSend::Sync),
-            Ok(Effect::HubAsk {
-                send: HubSend::Sync,
-                prompt: SYNC_ASK.into(),
-                note: SYNC_NOTE.into(),
-            })
+            Err(NO_GRANT.into())
         );
 
         let allowed = allow_every_time(&hub.cfg).expect("allow");
@@ -714,14 +655,10 @@ mod tests {
 
         let asked = ask_each_time(&hub.cfg, &hub.share).expect("ask");
         assert!(!asked.every_time);
-        assert_eq!(asked.status, ASKS_EACH_TIME);
+        assert_eq!(asked.status, TURNED_OFF);
         assert_eq!(
             check(&hub.cfg, &hub.share, HubSend::Sync),
-            Ok(Effect::HubAsk {
-                send: HubSend::Sync,
-                prompt: SYNC_ASK.into(),
-                note: SYNC_NOTE.into(),
-            })
+            Err(NO_GRANT.into())
         );
         assert_eq!(
             call(port, "GET", "/v1/snapshot", &token, ""),
@@ -733,7 +670,7 @@ mod tests {
         );
         assert_eq!(
             ask_each_time(&hub.cfg, &hub.share).expect("again").status,
-            ALREADY_EACH_TIME
+            ALREADY_OFF
         );
         assert_eq!(
             allow_every_time(&hub.cfg).expect("again").status,
@@ -746,7 +683,8 @@ mod tests {
         let hub = hub("locked");
         pair(&hub, "d-desk", "Desk");
         // One send seals the log with this computer's key.
-        approve(&hub.cfg, &hub.share, HubSend::Sync).expect("first send");
+        allow(&hub);
+        check(&hub.cfg, &hub.share, HubSend::Sync).expect("first send");
         assert_eq!(sent(&hub.cfg).len(), 1);
         let log = std::fs::read(hx::egress_path(&hub.cfg)).expect("log");
         hub.keys.forget();
@@ -758,10 +696,9 @@ mod tests {
                 peer: "d-desk".into(),
             },
         ] {
-            let refused = check(&hub.cfg, &hub.share, send.clone()).expect_err("locked");
+            let refused = check(&hub.cfg, &hub.share, send).expect_err("locked");
             assert!(refused.starts_with("Nothing was sent. "), "{refused}");
-            let refused = approve(&hub.cfg, &hub.share, send).expect_err("locked");
-            assert!(refused.starts_with("Nothing was sent. "), "{refused}");
+            assert_ne!(refused, NO_GRANT);
         }
         assert_eq!(std::fs::read(hx::egress_path(&hub.cfg)).expect("log"), log);
     }
@@ -780,7 +717,6 @@ mod tests {
             ),
             Err("No paired computer is named nope.".into())
         );
-        // By name, ignoring case; the card holds the computer's id.
         assert_eq!(
             check(
                 &hub.cfg,
@@ -789,32 +725,27 @@ mod tests {
                     peer: "desk pc".into()
                 }
             ),
-            Ok(Effect::HubAsk {
-                send: HubSend::Inhabit {
-                    peer: "d-desk".into()
-                },
-                prompt: "Hand off to Desk PC?".into(),
-                note: inhabit_note("Desk PC"),
-            })
+            Err(NO_GRANT.into())
         );
         assert_eq!(sent(&hub.cfg), Vec::<(String, String)>::new());
+        let grant = allow(&hub);
         // Only SOUL.md goes, so a MEMORY.md that can't be read doesn't matter.
         std::fs::remove_file(hub.cfg.join("memory/MEMORY.md")).expect("memory");
         std::fs::create_dir(hub.cfg.join("memory/MEMORY.md")).expect("not a file");
+        // By name, ignoring case; it goes to that computer's id.
         assert_eq!(
-            approve(
+            check(
                 &hub.cfg,
                 &hub.share,
                 HubSend::Inhabit {
-                    peer: "d-desk".into()
+                    peer: "desk pc".into()
                 }
             ),
-            Ok("Handed off to Desk PC. It can pick this up once while sharing is on.".into())
+            Ok(Effect::Notice {
+                text: "Handed off to Desk PC. It can pick this up once while sharing is on.".into()
+            })
         );
-        assert_eq!(
-            sent(&hub.cfg),
-            vec![("hub".to_string(), "approved-once".to_string())]
-        );
+        assert_eq!(sent(&hub.cfg), vec![("hub".to_string(), grant)]);
         let (status, got) = call(port, "GET", "/v1/inhabit", &desk, "");
         assert_eq!(status, 200);
         let bundle = &got["bundle"];
@@ -837,8 +768,9 @@ mod tests {
         std::fs::write(hub.cfg.join("memory/SOUL.md"), "").expect("soul");
         std::fs::remove_dir_all(hub.cfg.join("skills")).expect("skills");
         std::fs::write(hub.cfg.join("app.json"), "{}").expect("app");
+        allow(&hub);
         assert_eq!(
-            approve(
+            check(
                 &hub.cfg,
                 &hub.share,
                 HubSend::Inhabit {

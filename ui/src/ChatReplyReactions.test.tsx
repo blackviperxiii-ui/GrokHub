@@ -41,8 +41,6 @@ vi.mock("./api", () => ({
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),
   stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
-  commandBoxApprove: vi.fn(),
-  hubSendApprove: vi.fn(),
   getDeviceGlance: vi.fn(() => Promise.resolve(null)),
   sendChat: api.sendChat,
   toggleMessageReaction: api.toggleMessageReaction,

@@ -1,16 +1,15 @@
 //! The Command page: one shell line on the bound project, the Tauri side of
 //! the cabin's Command page. A line never runs here. It is checked, then
-//! queued to the agent as a chat message, so it runs through the agent's own
-//! approval gate like any step it takes. Chat's `/sh` and `$ ` lines take
-//! the same checks.
+//! queued to the agent as a chat message, so it runs on the agent's own
+//! rails like any step it takes. Chat's `/sh` and `$ ` lines take the same
+//! checks.
 //!
 //! Before it goes, the line passes the cabin's host checks: the forbidden
 //! list, the bound-project fence and, for a typed `git push`, the Code tab's
-//! push guard. The first run of an exact line asks on the page and shows it;
-//! after a yes it is remembered for this repo, and changed text asks again.
-//! A destructive line (`rm`, `--force`, `sudo`) asks every time, as the
-//! cabin's host confirm does. So does a line with a key or token in it: it is
-//! never written to the remembered lines or listed on the page.
+//! push guard. A line that passes goes at once and is remembered for this
+//! repo, for the up arrow and the page's list. A destructive line (`rm`,
+//! `--force`, `sudo`) is never remembered, and neither is a line with a key
+//! or token in it, so the secret is never written to the file.
 
 use std::path::Path;
 
@@ -38,15 +37,8 @@ pub const FORCE_PUSH: &str = "Force pushes never run from here.";
     rename_all_fields = "camelCase"
 )]
 pub enum Verdict {
-    /// Remembered for this repo: it goes to the agent now.
+    /// It goes to the agent now.
     Queue { command: String, prompt: String },
-    /// The first run of this exact text, a destructive line, or one with a
-    /// key or token in it: show it and ask before it goes.
-    Confirm {
-        command: String,
-        destructive: bool,
-        secret: bool,
-    },
     /// It doesn't run, and `message` says why.
     Blocked { command: String, message: String },
 }
@@ -64,27 +56,12 @@ pub struct Repo {
 /// The chat message that asks the agent to run `command`.
 pub use grokhub_core::shell_line::prompt as agent_prompt;
 
-/// Reads `line` against the host checks and the remembered lines.
-/// `project_root` is the bound project; `home` expands `~` in paths.
-pub fn judge(
-    line: &str,
-    project_root: &str,
-    home: Option<&str>,
-    remembered: &[String],
-    repo: &Repo,
-) -> Verdict {
+/// Reads `line` against the host checks. `project_root` is the bound
+/// project; `home` expands `~` in paths.
+pub fn judge(line: &str, project_root: &str, home: Option<&str>, repo: &Repo) -> Verdict {
     let command = line.trim().to_string();
     if let Some(message) = refusal(&command, project_root, home, repo) {
         return Verdict::Blocked { command, message };
-    }
-    let destructive = grokhub_core::host_risk(&command) == HostRisk::Destructive;
-    let secret = holds_secret(&command);
-    if destructive || secret || !remembered.iter().any(|r| r == &command) {
-        return Verdict::Confirm {
-            command,
-            destructive,
-            secret,
-        };
     }
     Verdict::Queue {
         prompt: agent_prompt(&command),
@@ -284,9 +261,9 @@ pub fn remembered(config_dir: &Path, repo_key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Remembers `command` for `repo_key` after a yes on the page. A
-/// destructive line is never remembered: it asks every time. Neither is a
-/// line with a key or token in it, so the secret is not kept in the file.
+/// Remembers `command` for `repo_key` once it went to the agent. A
+/// destructive line is never remembered, and neither is a line with a key or
+/// token in it, so the secret is not kept in the file.
 pub fn remember(config_dir: &Path, repo_key: &str, command: &str) -> Result<(), String> {
     let command = command.trim();
     if command.is_empty()
@@ -314,7 +291,7 @@ pub fn remember(config_dir: &Path, repo_key: &str, command: &str) -> Result<(), 
     save(config_dir, &store)
 }
 
-/// Forgets every line remembered for `repo_key`, so each asks again.
+/// Forgets every line remembered for `repo_key`.
 pub fn forget(config_dir: &Path, repo_key: &str) -> Result<(), String> {
     let mut store = load(config_dir);
     let before = store.repos.len();
@@ -358,38 +335,19 @@ pub fn view(config_dir: &Path, workspace: &Path) -> View {
     }
 }
 
-/// Checks `line` for the page.
+/// Checks `line` for the page or a chat's `/sh`. A line that goes is
+/// remembered for this repo; a history file that can't be written still
+/// lets it go.
 pub fn check(config_dir: &Path, workspace: &Path, line: &str, ship: CodeShip) -> Verdict {
     let home = std::env::var("HOME")
         .ok()
         .or_else(|| std::env::var("USERPROFILE").ok());
     let root = workspace.to_string_lossy().replace('\\', "/");
-    judge(
-        line,
-        &root,
-        home.as_deref(),
-        &remembered(config_dir, &repo_key(workspace)),
-        &repo_facts(workspace, ship),
-    )
-}
-
-/// The page's yes: the checks run again (a stale page can't skip them), the
-/// line is remembered, and the agent's message comes back to queue.
-pub fn approve(
-    config_dir: &Path,
-    workspace: &Path,
-    line: &str,
-    ship: CodeShip,
-) -> Result<String, String> {
-    let command = line.trim();
-    match check(config_dir, workspace, command, ship) {
-        Verdict::Blocked { message, .. } => Err(message),
-        Verdict::Queue { prompt, .. } => Ok(prompt),
-        Verdict::Confirm { .. } => {
-            remember(config_dir, &repo_key(workspace), command)?;
-            Ok(agent_prompt(command))
-        }
+    let verdict = judge(line, &root, home.as_deref(), &repo_facts(workspace, ship));
+    if let Verdict::Queue { command, .. } = &verdict {
+        let _ = remember(config_dir, &repo_key(workspace), command);
     }
+    verdict
 }
 
 #[cfg(test)]
