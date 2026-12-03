@@ -1182,7 +1182,6 @@ mod tests {
 
     #[test]
     fn a_chat_oauth_finish_seals_with_no_credentials_park() {
-        crate::mcp::TEST_CREDENTIALS_REQUIRED.store(true, std::sync::atomic::Ordering::SeqCst);
         let root = crate::harness::test_dir("conn-catalog-oauth-no-park");
         crate::harness::use_key_store_for(
             &root,
@@ -1229,7 +1228,6 @@ mod tests {
             add_catalog(&entry, "connect from chat", &mut ask)
         });
         crate::mcp::detach_elicit("oauth-chat");
-        crate::mcp::TEST_CREDENTIALS_REQUIRED.store(false, std::sync::atomic::Ordering::SeqCst);
         let line = out.expect("chat oauth should finish");
         assert_eq!(
             line,

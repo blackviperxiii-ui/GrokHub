@@ -31,8 +31,6 @@ pub(crate) use elicit::{
 
 #[cfg(test)]
 pub(crate) use oauth::tests::{approving_browser, AuthMcp};
-#[cfg(test)]
-pub(crate) use oauth::TEST_CREDENTIALS_REQUIRED;
 
 pub(crate) use elicit::with_elicit;
 
@@ -965,7 +963,6 @@ pub fn sign_in_until(
         open,
         std::time::Duration::from_secs(oauth::LOOPBACK_SECS),
         stop,
-        oauth::Seal::UserFinished,
         catalog_client_id(&url).as_deref(),
     )?;
     restart(name)?;

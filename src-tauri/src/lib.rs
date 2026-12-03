@@ -3926,20 +3926,15 @@ async fn connect_github_token(
     off_main(move || connectors::connect_github(&workspace, &name, &token)).await?
 }
 
-/// Posts the key's approval card; the page answers it with `answer_connector_key`.
+/// Seals the key in the OS keyring at once; there is no card.
 #[tauri::command]
 async fn save_connector_key(
     state: State<'_, ShellState>,
     name: String,
     key: String,
-) -> Result<connectors::KeyCard, String> {
+) -> Result<connectors::Changed, String> {
     let workspace = workspace(&state);
-    off_main(move || connectors::start_key(&workspace, &name, key)).await?
-}
-
-#[tauri::command]
-async fn answer_connector_key(id: String, approve: bool) -> Result<connectors::Changed, String> {
-    off_main(move || connectors::answer_key(&id, approve)).await?
+    off_main(move || connectors::save_key(&workspace, &name, &key)).await?
 }
 
 /// Host payload for an MCP App iframe's `ui/initialize`.
@@ -10544,7 +10539,6 @@ pub fn run() {
             sign_in_connector,
             connect_github_token,
             save_connector_key,
-            answer_connector_key,
             mcp_app_initialize,
             mcp_app_call_tool,
             code_repo,

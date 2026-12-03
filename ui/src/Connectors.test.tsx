@@ -17,7 +17,6 @@ const api = vi.hoisted(() => ({
   addCatalogConnector: vi.fn(),
   addConnectorConfig: vi.fn(),
   saveConnectorKey: vi.fn(),
-  answerConnectorKey: vi.fn(),
   getHooks: vi.fn<() => Promise<HooksPage>>(),
   setHooksTrust: vi.fn<(trusted: boolean) => Promise<HooksPage>>(),
   getGithub: vi.fn<() => Promise<GithubView>>(),
@@ -172,11 +171,10 @@ describe("Connectors", () => {
     expect(screen.getByRole("listitem", { name: "linear" })).toBeInTheDocument();
   });
 
-  it("gives a token server a token box and its card instead of a dead Sign in", async () => {
+  it("gives a token server a token box that saves at once instead of a dead Sign in", async () => {
     const hint = "Create a fine-grained personal access token.";
     api.listConnectors.mockResolvedValue([row({ name: "exa", detail: "https://mcp.example.com/exa", keyHint: hint })]);
-    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-exa-1", name: "exa", action: "Save its API key (exa)" });
-    api.answerConnectorKey.mockResolvedValue({
+    api.saveConnectorKey.mockResolvedValue({
       status: "Saved exa's key",
       rows: [row({ name: "exa", detail: "https://mcp.example.com/exa" })],
     });
@@ -194,10 +192,8 @@ describe("Connectors", () => {
     await userEvent.type(field, "fake_token_for_tests");
     await userEvent.click(save);
     expect(api.saveConnectorKey).toHaveBeenCalledWith("exa", "fake_token_for_tests");
-    const card = await within(exa).findByRole("group", { name: "Save the exa key?" });
-    expect(api.answerConnectorKey).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
-    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-exa-1", true);
+    expect(api.saveConnectorKey).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("group", { name: "Save the exa key?" })).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Saved exa's key");
     const saved = screen.getByRole("listitem", { name: "exa" });
     expect(saved).not.toHaveTextContent("Needs a token.");

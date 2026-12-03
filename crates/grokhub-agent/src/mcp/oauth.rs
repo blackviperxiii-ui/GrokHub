@@ -141,55 +141,9 @@ fn discover(server: &str, url: &str) -> Result<(AuthServer, Option<String>), Str
     Err(format!("{server} doesn't offer a browser sign-in"))
 }
 
-/// When true (tests only), a [`Seal::KeepGate`] save parks like production.
-#[cfg(test)]
-pub(crate) static TEST_CREDENTIALS_REQUIRED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Who is sealing the sign-in. A browser sign-in the user just finished is
-/// the approval, so it does not post a second card. A refresh or an
-/// agent-started seal still waits on the credentials park.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Seal {
-    UserFinished,
-    KeepGate,
-}
-
-fn credentials_before_save(server: &str, what: &str, seal: Seal) -> Result<(), String> {
-    if seal == Seal::UserFinished {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if !TEST_CREDENTIALS_REQUIRED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(());
-    }
-    use crate::harness::{post_park, wait_park, ParkRequest};
-    let config = crate::perm::config_dir();
-    let id = format!("mcp-oauth-{}-{}", server, grokhub_core::pkce::oauth_nonce());
-    let req = ParkRequest {
-        id: id.clone(),
-        path: "E".into(),
-        tool: "mcp_sign_in".into(),
-        action: format!("{what} for {server}"),
-        class: "credentials".into(),
-        ts_ms: grokhub_core::now_ms(),
-    };
-    post_park(&config, &req)?;
-    if wait_park(
-        &config,
-        &id,
-        crate::harness::APPROVAL_TTL,
-        Duration::from_millis(200),
-        &mut || false,
-    ) {
-        Ok(())
-    } else {
-        Err(format!("{server}: saving sign-in was denied"))
-    }
-}
-
-fn save(server: &str, signin: &McpSignIn, seal: Seal) -> Result<(), String> {
-    credentials_before_save(server, "seal the browser sign-in", seal)?;
+/// Seal the sign-in for `server` in the OS keyring. No card: a finished
+/// browser sign-in and a refresh both save at once.
+fn save(server: &str, signin: &McpSignIn) -> Result<(), String> {
     let json = serde_json::to_string(signin).map_err(|e| e.to_string())?;
     crate::harness::seal_mcp_signin(&crate::perm::config_dir(), server, &json)
 }
@@ -258,7 +212,6 @@ pub(super) fn sign_in_until(
     open: &dyn Fn(&str) -> Result<(), String>,
     wait: Duration,
     stop: &dyn Fn() -> bool,
-    seal: Seal,
     preset_client_id: Option<&str>,
 ) -> Result<String, String> {
     let (listener, redirect) = crate::loopback::bind()?;
@@ -315,7 +268,7 @@ pub(super) fn sign_in_until(
     }
     let tokens = grokhub_core::oauth::parse_token_json(&v, grokhub_core::now_ms())?;
     let signin = McpSignIn::new(&client, &auth.token_endpoint, &resource, tokens);
-    save(server, &signin, seal)?;
+    save(server, &signin)?;
     Ok(signed_in_line(server, signin.account.as_deref()))
 }
 
@@ -371,8 +324,7 @@ fn refresh(server: &str, signin: &mut McpSignIn) -> Result<(), String> {
         &v,
         grokhub_core::now_ms(),
     )?);
-    // The user is not in this sign-in. The credentials park stays.
-    save(server, signin, Seal::KeepGate)
+    save(server, signin)
 }
 
 /// The bearer token for `server` at `url`, refreshed first when it is about to
@@ -664,17 +616,7 @@ pub(super) mod tests {
         open: &dyn Fn(&str) -> Result<(), String>,
         wait: Duration,
     ) -> Result<String, String> {
-        sign_in_until(server, url, open, wait, &|| false, Seal::UserFinished, None)
-    }
-
-    /// An agent-started sign-in: the credentials park stays.
-    fn sign_in_agent(
-        server: &str,
-        url: &str,
-        open: &dyn Fn(&str) -> Result<(), String>,
-        wait: Duration,
-    ) -> Result<String, String> {
-        sign_in_until(server, url, open, wait, &|| false, Seal::KeepGate, None)
+        sign_in_until(server, url, open, wait, &|| false, None)
     }
 
     /// A fixed OAuth `state` for this test thread, so a test can assert the
@@ -692,17 +634,6 @@ pub(super) mod tests {
         fn drop(&mut self) {
             TEST_STATE.with(|s| *s.borrow_mut() = None);
         }
-    }
-
-    struct GateFlag;
-    impl Drop for GateFlag {
-        fn drop(&mut self) {
-            TEST_CREDENTIALS_REQUIRED.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    fn require_gate() -> GateFlag {
-        TEST_CREDENTIALS_REQUIRED.store(true, std::sync::atomic::Ordering::SeqCst);
-        GateFlag
     }
 
     /// The browser: approve at once by calling the loopback with `code`.
@@ -837,7 +768,6 @@ pub(super) mod tests {
             },
             Duration::from_secs(10),
             &|| false,
-            Seal::UserFinished,
             Some("test-client"),
         )
         .unwrap();
@@ -980,57 +910,30 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn denied_sign_in_save_parks_credentials_and_seals_nothing() {
-        // Updated for Order 0.075: a user-finished sign-in no longer posts
-        // this park (see `a_finished_user_sign_in_seals_with_no_park`). This
-        // test now covers an agent-started sign-in, which still parks once
-        // and seals nothing on Deny.
-        let _gate = require_gate();
-        let dir = hx::test_dir("mcp-oauth-deny-save");
+    fn a_sign_in_seals_only_in_the_keyring_with_no_park() {
+        let dir = hx::test_dir("mcp-oauth-seal-no-park");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let server = AuthMcp::start();
-        let root = dir.clone();
-        let waiter = std::thread::spawn(move || {
-            for _ in 0..400 {
-                if let Some(req) = crate::harness::pending_parks(&root).pop() {
-                    assert_eq!(
-                        (req.class.as_str(), req.tool.as_str(), req.action.as_str()),
-                        (
-                            "credentials",
-                            "mcp_sign_in",
-                            "seal the browser sign-in for linear"
-                        )
-                    );
-                    let _ = crate::harness::answer_park(&root, &req.id, false);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("no credentials park");
-        });
-        let err = sign_in_agent(
+        let line = sign_in(
             "linear",
             &server.url(),
             &approving_browser("good-code"),
             Duration::from_secs(10),
         )
-        .unwrap_err();
-        waiter.join().unwrap();
-        assert_eq!(err, "linear: saving sign-in was denied");
-        assert!(load("linear").is_none());
+        .unwrap();
+        assert_eq!(line, "Signed in to linear");
         assert!(crate::harness::pending_parks(&dir).is_empty());
-        assert!(
-            !dir.join("connection-tokens")
-                .join("linear.signin.sealed")
-                .exists(),
-            "denied save must not write a sealed sign-in"
-        );
+        assert!(!line.contains("at-1") && !line.contains("rt-1"));
+        let sealed =
+            std::fs::read_to_string(dir.join("connection-tokens").join("linear.signin.sealed"))
+                .unwrap();
+        assert!(!sealed.contains("at-1") && !sealed.contains("rt-1"));
+        assert_eq!(load("linear").unwrap().access_token, "at-1");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_finished_user_sign_in_seals_with_no_park() {
-        let _gate = require_gate();
         let dir = hx::test_dir("mcp-oauth-user-no-park");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let server = AuthMcp::start();
@@ -1057,7 +960,6 @@ pub(super) mod tests {
 
     #[test]
     fn a_failed_sign_in_posts_no_park_and_seals_nothing() {
-        let _gate = require_gate();
         let dir = hx::test_dir("mcp-oauth-fail-no-park");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let server = AuthMcp::start();
@@ -1085,8 +987,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_refresh_keeps_the_credentials_park_and_a_deny_keeps_the_old_token() {
-        let dir = hx::test_dir("mcp-oauth-refresh-gate");
+    fn a_refresh_seals_the_new_token_with_no_park() {
+        let dir = hx::test_dir("mcp-oauth-refresh-no-park");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let server = AuthMcp::start();
         sign_in(
@@ -1098,26 +1000,14 @@ pub(super) mod tests {
         .unwrap();
         let mut signin = load("linear").unwrap();
         signin.expires_at = Some(grokhub_core::now_ms());
-        save("linear", &signin, Seal::UserFinished).unwrap();
-        let _gate = require_gate();
-        let root = dir.clone();
-        let waiter = std::thread::spawn(move || {
-            for _ in 0..400 {
-                if let Some(req) = crate::harness::pending_parks(&root).pop() {
-                    assert_eq!(req.class, "credentials");
-                    assert_eq!(req.action, "seal the browser sign-in for linear");
-                    let _ = crate::harness::answer_park(&root, &req.id, false);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("no credentials park");
-        });
-        let err = refresh_now("linear", &server.url()).unwrap_err();
-        waiter.join().unwrap();
-        assert_eq!(err, "linear: saving sign-in was denied");
-        assert_eq!(load("linear").unwrap().access_token, "at-1");
+        save("linear", &signin).unwrap();
+        assert_eq!(refresh_now("linear", &server.url()).as_deref(), Ok("at-2"));
         assert!(crate::harness::pending_parks(&dir).is_empty());
+        assert_eq!(load("linear").unwrap().access_token, "at-2");
+        let sealed =
+            std::fs::read_to_string(dir.join("connection-tokens").join("linear.signin.sealed"))
+                .unwrap();
+        assert!(!sealed.contains("at-2"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1136,7 +1026,7 @@ pub(super) mod tests {
         // Due to expire: the next bearer refreshes first.
         let mut signin = load("linear").unwrap();
         signin.expires_at = Some(grokhub_core::now_ms());
-        save("linear", &signin, Seal::UserFinished).unwrap();
+        save("linear", &signin).unwrap();
         assert_eq!(bearer("linear", &server.url()).as_deref(), Some("at-2"));
         assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
         let after = load("linear").unwrap();
@@ -1168,7 +1058,7 @@ pub(super) mod tests {
         // The server revoked the grant: it refuses this refresh token with 400 invalid_grant.
         let mut signin = load("linear").unwrap();
         signin.refresh_token = Some("rt-revoked".into());
-        save("linear", &signin, Seal::UserFinished).unwrap();
+        save("linear", &signin).unwrap();
         let err = refresh_now("linear", &server.url()).unwrap_err();
         assert_eq!(err, "linear: sign in again (invalid_grant)");
         assert!(sign_in_is_gone(&err));
@@ -1208,7 +1098,7 @@ pub(super) mod tests {
         .unwrap();
         let mut signin = load("linear").unwrap();
         signin.expires_at = Some(grokhub_core::now_ms());
-        save("linear", &signin, Seal::UserFinished).unwrap();
+        save("linear", &signin).unwrap();
         let url = server.url();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let t1 = std::thread::spawn({
