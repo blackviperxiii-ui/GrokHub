@@ -1,0 +1,1 @@
+- Fleet usage rings and the Home XP amount now count up or down to their new value instead of jumping, in the same type and colour as before; under Reduce motion (or the OS setting) they show the new value at once.

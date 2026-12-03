@@ -7957,6 +7957,7 @@ button.primary:not(.quick-chip) {
 .xp-amount {
   font-weight: 600;
   color: var(--amber);
+  font-variant-numeric: tabular-nums;
 }
 
 .xp-track {
@@ -9867,7 +9868,7 @@ fieldset.channel label {
 .usage-ring-fill {
   stroke: var(--red);
   stroke-linecap: round;
-  transition: stroke-dashoffset 240ms var(--ease-out, ease-out);
+  transition: stroke-dashoffset 400ms var(--ease-out, ease-out);
 }
 
 .usage-ring--hot .usage-ring-fill {
@@ -9881,6 +9882,7 @@ fieldset.channel label {
   font-weight: 600;
   line-height: 1;
   color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .glow-bar {
