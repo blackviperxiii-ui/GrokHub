@@ -72,7 +72,11 @@ impl Fetch for LiveFetch {
     }
 
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
-        md::sha256_lookup(repo, file, &mut |url| {
+        self.sha256_at(repo, "main", file)
+    }
+
+    fn sha256_at(&self, repo: &str, rev: &str, file: &str) -> Result<String, String> {
+        md::sha256_lookup_at(repo, rev, file, &mut |url| {
             let resp = get(url, None)?;
             let link = resp.header("link").map(str::to_owned);
             let mut body = String::new();
@@ -86,9 +90,9 @@ impl Fetch for LiveFetch {
 }
 
 /// One file's check: `Ok` with what was seen, or the failing step and why.
-fn check(repo: &str, remote: &str, pin: FileCheck) -> Result<String, String> {
+fn check(repo: &str, rev: &str, remote: &str, pin: FileCheck) -> Result<String, String> {
     let listed = match pin {
-        FileCheck::Sha256(want) => match LiveFetch.sha256(repo, remote) {
+        FileCheck::Sha256(want) => match LiveFetch.sha256_at(repo, rev, remote) {
             Ok(got) if got == want => "checksum matches".to_string(),
             Ok(got) => {
                 return Err(format!(
@@ -100,7 +104,7 @@ fn check(repo: &str, remote: &str, pin: FileCheck) -> Result<String, String> {
         FileCheck::GitOid(_) => "small git file, its oid is checked after download".into(),
     };
     let (body, _, total) = LiveFetch
-        .open(&md::resolve_url(repo, remote), 0)
+        .open(&md::resolve_url_at(repo, rev, remote), 0)
         .map_err(|e| format!("download: {e}"))?;
     let mut first = Vec::new();
     body.take(MIB)
@@ -157,10 +161,22 @@ fn free_mb(_dir: &Path) -> Option<u64> {
 fn model_download_live() {
     let mut failed = Vec::new();
     for m in ls::local_models() {
-        let files = std::iter::once((m.repo, m.remote_name(), FileCheck::Sha256(m.sha256)))
-            .chain(m.parts.iter().map(|p| (p.repo, p.remote_file, p.check)));
-        for (repo, remote, pin) in files {
-            match check(repo, remote, pin) {
+        let rev = m.revision_or_main();
+        let mut files: Vec<(&str, &str, &str, FileCheck)> = if m.shards.is_empty() {
+            vec![(m.repo, rev, m.remote_name(), FileCheck::Sha256(m.sha256))]
+        } else {
+            m.shards
+                .iter()
+                .map(|s| (m.repo, rev, s.file, FileCheck::Sha256(s.sha256)))
+                .collect()
+        };
+        files.extend(
+            m.parts
+                .iter()
+                .map(|p| (p.repo, "main", p.remote_file, p.check)),
+        );
+        for (repo, rev, remote, pin) in files {
+            match check(repo, rev, remote, pin) {
                 Ok(seen) => println!("ok      {} {repo}/{remote}: {seen}", m.id),
                 Err(why) => {
                     println!("FAILED  {} {repo}/{remote}: {why}", m.id);

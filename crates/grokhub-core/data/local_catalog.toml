@@ -35,11 +35,17 @@
 # A video row stays kind = "image" so it downloads beside the picture
 # models; the job tag keeps it off the picture picker.
 
-# `kind` says what a row is for: chat (the default), drafter,
-# vision-projector, image, image-guard, speech-to-text, text-to-speech, embed,
-# rerank, ocr or guard. Only chat rows count toward the 26 standard models
-# (`local_setup::STANDARD_MODEL_CAP`). A drafter or projector names its chat
-# model in `pairs_with`.
+# `kind` says what a row is for: chat (the default), big (offloaded MoE chat models
+# outside the 26-row standard cap), drafter, vision-projector, image, image-guard,
+# speech-to-text, text-to-speech, embed, rerank, ocr or guard. Only chat rows
+# count toward the 26 standard models (`local_setup::STANDARD_MODEL_CAP`). A
+# drafter or projector names its chat model in `pairs_with`.
+#
+# Big/sharded rows may also set `revision` (pinned git SHA/ref on Hugging Face,
+# defaulting to `"main"`), `uploader` (allowlisted Hugging Face owner for rows
+# added after `TRUSTED_UPLOADERS` took effect), `evidence` (`"published"` or
+# `"none"`), `mem_mb` / `disk_mb`, `license_url`, and `[[model.shards]]` entries
+# (`file`, `sha256`, `bytes`, `place = "mem" | "disk"`).
 #
 # `abliterated = { by, method }` is required on every chat row: who removed
 # the refusals and how (`abliteration` or `heretic`). `refusal_score` is the

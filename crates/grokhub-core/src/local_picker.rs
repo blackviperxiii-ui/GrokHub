@@ -302,10 +302,15 @@ fn rate(p: &Profile, m: &LocalModel, measured: Option<f64>) -> (Bucket, String) 
             size_label(p.free_disk_mb)
         ));
     }
-    if p.capacity() < m.run_mb {
+    let mem_need = if !m.shards.is_empty() || m.kind == crate::local_setup::ModelKind::Big {
+        m.mem_mb.unwrap_or(m.run_mb)
+    } else {
+        m.run_mb
+    };
+    if p.capacity() < mem_need {
         return hidden(format!(
             "Needs {} of memory; this PC has {}.",
-            size_label(m.run_mb),
+            size_label(mem_need),
             size_label(p.capacity())
         ));
     }

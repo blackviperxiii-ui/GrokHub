@@ -267,7 +267,7 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
             s.note = format!("You already have {STANDARD_MODEL_CAP} chat models.");
             continue;
         }
-        let mb: u64 = want.iter().map(|m| m.download_mb).sum();
+        let mb: u64 = want.iter().map(|m| ls::total_download_mb(m)).sum();
         if let Some(left) = room.as_mut() {
             if *left < mb {
                 s.note = format!(
@@ -300,7 +300,7 @@ pub fn lineup_line(l: &Lineup) -> String {
     let head = if l.queue.is_empty() {
         "This PC has its best lineup.".to_string()
     } else {
-        let mb: u64 = l.queue.iter().map(|m| m.download_mb).sum();
+        let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
         match l.queue.len() {
             1 => format!("1 model, {}.", ls::size_label(mb)),
             n => format!("{n} models, {} in all.", ls::size_label(mb)),
