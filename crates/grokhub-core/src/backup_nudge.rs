@@ -294,7 +294,7 @@ impl Reminder {
         card
     }
 
-    /// Push (through the agent, which asks first), open the backup tool,
+    /// Push (through the agent, on its rails), open the backup tool,
     /// and snooze.
     pub fn chips(&self) -> Vec<QuickChip> {
         let hint = self.body();

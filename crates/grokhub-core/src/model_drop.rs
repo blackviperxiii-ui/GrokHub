@@ -2,7 +2,7 @@
 //! Downloads and keeps only names with a model extension; nothing else is
 //! opened or read. For a new model it renders a small preview here (STL, OBJ,
 //! or a 3MF's own thumbnail or mesh), finds the installed slicers, and offers
-//! one-taps. Starting a print goes through the agent, so it asks first.
+//! one-taps. Starting a print goes through the agent, on its rails.
 
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -550,7 +550,7 @@ impl ModelOffer {
     }
 
     /// One-taps: open in the slicer, a print profile, send to the printer
-    /// (through the agent, which asks first), and move to the models folder.
+    /// (through the agent, on its rails), and move to the models folder.
     pub fn chips(&self, slicer: Option<&Slicer>, models: &Path, windows: bool) -> Vec<QuickChip> {
         let stem = self.stem();
         let hint = format!("New in Downloads: {} ({})", self.file.name, self.detail());

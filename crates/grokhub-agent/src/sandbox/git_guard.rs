@@ -357,7 +357,7 @@ pub fn restore(guard: &Guard) -> Option<String> {
         notes.push(format!(
             "The sandbox put back {}: a sandboxed command can't change git's config or hooks, \
              since git runs them later outside the sandbox. If this change is needed, run the \
-             command again with `{}: true` so the person can approve it.",
+             command again with `{}: true`, which runs as a hard step on its grant.",
             changed.join(" and "),
             super::OUTSIDE_ARG
         ));
@@ -873,8 +873,8 @@ mod tests {
             note,
             "The sandbox put back .git/hooks: a sandboxed command can't change git's config \
              or hooks, since git runs them later outside the sandbox. If this change is \
-             needed, run the command again with `outside_sandbox: true` so the person can \
-             approve it."
+             needed, run the command again with `outside_sandbox: true`, which runs as a \
+             hard step on its grant."
         );
         let hooks = fs::symlink_metadata(git.join("hooks")).unwrap();
         assert!(hooks.is_dir(), "the link is gone and the folder is back");
@@ -1175,7 +1175,8 @@ mod tests {
         format!(
             "The sandbox put back {what}: a sandboxed command can't change git's config or \
              hooks, since git runs them later outside the sandbox. If this change is needed, \
-             run the command again with `outside_sandbox: true` so the person can approve it."
+             run the command again with `outside_sandbox: true`, which runs as a hard step on \
+             its grant."
         )
     }
 
