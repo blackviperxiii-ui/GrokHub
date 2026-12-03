@@ -24,9 +24,14 @@ import {
   type CodePanelState,
   codeTestPlan,
   codeTestRun,
+  codeRangeChanges,
+  codeRangeDiff,
+  codeTurnMark,
   onCodeRun,
   type CodeBuiltin,
+  type CodeChanged,
   type CodeDiff,
+  type CodeRangeChanges,
   type CodeOverriddenBy,
   type CodeRepo,
 } from "./api";
@@ -50,6 +55,8 @@ import { CodeRevert } from "./CodeRevert";
 import { inShell } from "./transport";
 import { useCardFocus } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
+import { DiffView, readDiffLayout, writeDiffLayout } from "./features/diff/DiffView";
+import { DIFF_RANGES, type DiffLayout, type DiffRange } from "./features/diff/diffModel";
 import "./Code.css";
 
 /** Right-column panes (former under-stack panels). */
@@ -116,6 +123,12 @@ const CodeTerminal = lazy(() => import("./CodeTerminal"));
 
 export const CODE_NOT_REPO = "This project isn't a git repo yet. Open another project above, or ask the agent to start one.";
 export const CODE_CLEAN = "No changes since the last commit.";
+/** What each diff range says when it lists no files. */
+export const RANGE_EMPTY: Record<DiffRange, string> = {
+  turn: "The last agent turn changed no files.",
+  uncommitted: CODE_CLEAN,
+  branch: "This branch has no changes against its base.",
+};
 export const AGENT_TITLE = "Agent";
 /** Under the agent window's title: the folder its session works in. */
 export function worksIn(folder: string): string {
@@ -318,6 +331,8 @@ export function Code({
 
   const onBusy = useCallback((now: boolean) => {
     const endedTurn = busyNow.current && !now;
+    // "Last turn" in the diff compares with the files as this turn starts.
+    if (now && !busyNow.current) void codeTurnMark().catch(() => {});
     busyNow.current = now;
     setBusy(now);
     if (!now) setEnded((n) => n + 1);
@@ -667,6 +682,10 @@ function CodeWorkspace({
 }) {
   const [repo, setRepo] = useState<CodeRepo | null>(null);
   const [diff, setDiff] = useState<CodeDiff | null>(null);
+  const [range, setRange] = useState<DiffRange>("uncommitted");
+  // The files of the turn or branch range, or why it can't be shown.
+  const [ranged, setRanged] = useState<CodeRangeChanges | { error: string } | null>(null);
+  const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
   const [builtins, setBuiltins] = useState<CodeBuiltin[] | null>(null);
   const [skillQuery, setSkillQuery] = useState("");
   const [openSkill, setOpenSkill] = useState<CodeBuiltin | null>(null);
@@ -691,17 +710,43 @@ function CodeWorkspace({
   const openPath = useRef<string | null>(null);
   const diffAsk = useRef(0);
   const picked = useRef(0);
+  const rangeNow = useRef<DiffRange>("uncommitted");
+  const rangeAsk = useRef(0);
+
+  const fetchDiff = useCallback((path: string) => {
+    const which = rangeNow.current;
+    return which === "uncommitted" ? codeDiff(path) : codeRangeDiff(path, which);
+  }, []);
+
+  /** The files the range on screen lists: the repo's own, or the turn's or branch's, read again. Null when a newer read took over. */
+  const rangeFiles = useCallback(async (next: CodeRepo): Promise<CodeChanged[] | null> => {
+    const which = rangeNow.current;
+    if (which === "uncommitted") return next.files;
+    const ask = ++rangeAsk.current;
+    const read = await codeRangeChanges(which).catch((err: unknown) => ({ error: String(err) }));
+    if (ask !== rangeAsk.current || which !== rangeNow.current) return null;
+    setRanged(read);
+    return "files" in read ? read.files : [];
+  }, []);
 
   /** Read the open diff again, or close it when its file is no longer changed. */
-  const rereadDiff = useCallback(async (files: CodeRepo["files"]) => {
+  const rereadDiff = useCallback(async (files: CodeChanged[] | null) => {
     const path = openPath.current;
-    if (path === null) return;
+    if (path === null || files === null) return;
     const ask = ++diffAsk.current;
-    const next = files.some((f) => f.path === path) ? await codeDiff(path).catch(() => null) : null;
+    const next = files.some((f) => f.path === path) ? await fetchDiff(path).catch(() => null) : null;
     if (ask !== diffAsk.current) return;
     if (!next) openPath.current = null;
     setDiff(next);
-  }, []);
+  }, [fetchDiff]);
+
+  const showRepo = useCallback(
+    async (next: CodeRepo) => {
+      setRepo(next);
+      await rereadDiff(await rangeFiles(next));
+    },
+    [rangeFiles, rereadDiff],
+  );
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -709,16 +754,15 @@ function CodeWorkspace({
     setRefreshes((n) => n + 1);
     try {
       const [next, skills] = await Promise.all([codeRepo(), codeBuiltins()]);
-      setRepo(next);
       setBuiltins(skills);
       setOpenSkill((open) => (open && skills.some((s) => s.name === open.name) ? skills.find((s) => s.name === open.name) ?? null : null));
-      await rereadDiff(next.files);
+      await showRepo(next);
     } catch (err) {
       setNote(String(err));
     } finally {
       setBusy(false);
     }
-  }, [rereadDiff]);
+  }, [showRepo]);
 
   // Runs each time the tab shows. A command typed over the planned one stays;
   // untouched, the box takes the fresh plan.
@@ -735,20 +779,23 @@ function CodeWorkspace({
   useEffect(() => {
     if (shipped === 0) return;
     codeRepo().then(
-      (next) => {
-        setRepo(next);
-        void rereadDiff(next.files);
-      },
+      (next) => void showRepo(next),
       (err) => setNote(String(err)),
     );
-  }, [shipped, rereadDiff]);
+  }, [shipped, showRepo]);
+
+  // A finished agent turn changed what the turn and branch ranges list.
+  useEffect(() => {
+    if (agentBusy || rangeNow.current === "uncommitted") return;
+    codeRepo().then(
+      (next) => void showRepo(next),
+      (err) => setNote(String(err)),
+    );
+  }, [agentBusy, showRepo]);
 
   useEffect(() => {
     codeRepo().then(
-      (next) => {
-        setRepo(next);
-        void rereadDiff(next.files);
-      },
+      (next) => void showRepo(next),
       (err) => setNote(String(err)),
     );
     codeBuiltins().then(setBuiltins, (err) => setNote(String(err)));
@@ -756,7 +803,7 @@ function CodeWorkspace({
       (plan) => showPlan(plan),
       (err) => setNote(String(err)),
     );
-  }, [rereadDiff]);
+  }, [showRepo]);
 
   useEffect(() => {
     let gone = false;
@@ -781,7 +828,7 @@ function CodeWorkspace({
     setNote(null);
     const pick = ++picked.current;
     try {
-      const next = await codeDiff(path);
+      const next = await fetchDiff(path);
       if (pick !== picked.current) return;
       // Only a file that opened takes the pane: a failed pick leaves the diff
       // on screen, and a re-read of it still out, as they were.
@@ -791,6 +838,23 @@ function CodeWorkspace({
     } catch (err) {
       if (pick === picked.current) setNote(String(err));
     }
+  }
+
+  function pickRange(which: DiffRange) {
+    if (which === rangeNow.current) return;
+    rangeNow.current = which;
+    setRange(which);
+    setRanged(null);
+    openPath.current = null;
+    diffAsk.current += 1;
+    picked.current += 1;
+    setDiff(null);
+    if (repo) void rangeFiles(repo);
+  }
+
+  function pickLayout(next: DiffLayout) {
+    setLayout(next);
+    writeDiffLayout(next);
   }
 
   async function refreshPlan(nextCommand: string) {
@@ -990,6 +1054,10 @@ function CodeWorkspace({
     );
   }
 
+  const listed: { files: CodeChanged[]; more: boolean } | null =
+    range === "uncommitted" ? repo : ranged && "files" in ranged ? ranged : null;
+  const rangeError = range !== "uncommitted" && ranged && "error" in ranged ? ranged.error : null;
+
   return (
     <>
       <header className="code-head">
@@ -1020,11 +1088,37 @@ function CodeWorkspace({
       )}
       {repo === null && !note && <p className="empty">Loading the workspace…</p>}
       {repo && !repo.isRepo && <p className="empty">{CODE_NOT_REPO}</p>}
-      {repo?.isRepo && repo.files.length === 0 && <p className="empty">{CODE_CLEAN}</p>}
-      {repo?.isRepo && repo.files.length > 0 && (
+      {repo?.isRepo && (
+        <div className="card-buttons code-diff-bar">
+          <div className="code-seg" role="group" aria-label="Changes to show">
+            {DIFF_RANGES.map((r) => (
+              <button key={r.id} type="button" className="quiet" aria-pressed={range === r.id} onClick={() => pickRange(r.id)}>
+                {r.label}
+              </button>
+            ))}
+          </div>
+          <div className="code-seg" role="group" aria-label="Diff layout">
+            <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
+              Unified
+            </button>
+            <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
+              Split
+            </button>
+          </div>
+          {range === "branch" && ranged && "base" in ranged && ranged.base && (
+            <span className="note">Against {ranged.base}</span>
+          )}
+        </div>
+      )}
+      {repo?.isRepo && listed === null && range !== "uncommitted" && !rangeError && (
+        <p className="empty">Reading the changes…</p>
+      )}
+      {repo?.isRepo && rangeError && <p className="empty">{rangeError}</p>}
+      {repo?.isRepo && listed?.files.length === 0 && <p className="empty">{RANGE_EMPTY[range]}</p>}
+      {repo?.isRepo && listed && listed.files.length > 0 && (
         <div className="code-split">
           <ul className="rows code-changed" aria-label="Changed files">
-            {repo.files.map((f) => (
+            {listed.files.map((f) => (
               <li key={f.path}>
                 <button
                   type="button"
@@ -1037,14 +1131,9 @@ function CodeWorkspace({
                 </button>
               </li>
             ))}
-            {repo.more && <li className="note">More files changed than this list shows.</li>}
+            {listed.more && <li className="note">More files changed than this list shows.</li>}
           </ul>
-          {diff && (
-            <pre className="code-diff" tabIndex={0} role="region" aria-label={`Diff of ${diff.path}`}>
-              {diff.text || "No text changes (binary or mode change)."}
-              {diff.cut && "\n… cut here; the file's diff is too long to show in full."}
-            </pre>
-          )}
+          {diff && <DiffView diff={diff} layout={layout} />}
         </div>
       )}
       {review && (

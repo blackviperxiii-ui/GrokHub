@@ -252,6 +252,7 @@ pub struct StallTracker {
     rounds_without_todo_progress: u32,
     ladder_rung: u8,
     pending_hint: Option<String>,
+    last_cause: String,
 }
 
 impl StallTracker {
@@ -270,6 +271,7 @@ impl StallTracker {
     fn advance(&mut self, cause: &str, min_rung: u8) -> RecoveryStep {
         let next = self.ladder_rung.saturating_add(1).max(min_rung).min(5);
         self.ladder_rung = next;
+        self.last_cause = cause.to_string();
         let step = match next {
             1 => RecoveryStep::RetryWithHint(format!(
                 "Stall recovery (1/5 retry with hint): {cause}. Adjust parameters or arguments instead of repeating the same call."
@@ -291,6 +293,26 @@ impl StallTracker {
             self.pending_hint = Some(step.message().to_string());
         }
         step
+    }
+
+    /// Step 4 found a stronger route: the rest of the turn runs on `model`.
+    pub fn escalated_to(&mut self, model: &str) -> RecoveryStep {
+        let step = RecoveryStep::EscalateOnline(format!(
+            "Stall recovery (4/5 escalate): {}. Switched to the stronger route `{model}` for the rest of this turn.",
+            self.last_cause
+        ));
+        self.pending_hint = Some(step.message().to_string());
+        step
+    }
+
+    /// Step 4 found nothing stronger than `current`, so it goes straight to step 5.
+    pub fn no_stronger_route(&mut self, current: &str) -> RecoveryStep {
+        self.ladder_rung = 5;
+        self.pending_hint = None;
+        RecoveryStep::Blocked(format!(
+            "Blocked after stall recovery: {}. No stronger route than `{current}` is available here, so step 4 was skipped. Tell the user exactly what is blocked and what is needed to continue.",
+            self.last_cause
+        ))
     }
 
     /// Move up one rung for a stall the run loop saw outside the tracker, such

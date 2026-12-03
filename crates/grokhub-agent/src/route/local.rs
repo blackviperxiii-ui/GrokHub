@@ -1404,14 +1404,14 @@ pub(super) fn serve_request_noting(
     // Code tab sessions also keep MCP connectors (Notion Command Center).
     // Order 0.109: a Command Center ask puts Notion MCP tools first.
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
-        if crate::slim_profile::should_apply(
-            &crate::perm::config_dir(),
-            &req.conversation_id,
-            live_tier(),
-        ) {
+        if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
             super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
-            crate::slim_profile::apply_slim_local_profile(&mut req.input, &text);
+            crate::slim_profile::apply_slim_local_profile_for_model(
+                &mut req.input,
+                &text,
+                live_tier(),
+            );
         } else {
             let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
             crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);

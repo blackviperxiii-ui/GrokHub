@@ -6131,6 +6131,29 @@ export function codeDiff(path: string): Promise<CodeDiff> {
   return invoke<CodeDiff>("code_diff", { path });
 }
 
+/** A Code tab diff range beyond "Uncommitted". */
+export type CodeRange = "turn" | "branch";
+
+/** The files a range changed. `base` names what the branch range compares with. */
+export interface CodeRangeChanges {
+  files: CodeChanged[];
+  more: boolean;
+  base: string | null;
+}
+
+/** Marks the start of an agent turn: "Last turn" compares with this. */
+export function codeTurnMark(): Promise<void> {
+  return invoke<void>("code_turn_mark");
+}
+
+export function codeRangeChanges(range: CodeRange): Promise<CodeRangeChanges> {
+  return invoke<CodeRangeChanges>("code_range_changes", { range });
+}
+
+export function codeRangeDiff(path: string, range: CodeRange): Promise<CodeDiff> {
+  return invoke<CodeDiff>("code_range_diff", { path, range });
+}
+
 /** A same-name project, user, cabin or plugin skill that shadows a built-in. */
 export interface CodeOverriddenBy {
   scope: "project" | "user" | "cabin" | "plugin" | string;
