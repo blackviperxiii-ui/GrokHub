@@ -421,6 +421,17 @@ pub fn llama_args_with_perf(
 }
 
 fn base_args(model: &Path, host: &str, port: u16) -> Vec<String> {
+    base_args_for(
+        model,
+        host,
+        port,
+        autoconfig::catalog_model_for(model),
+        &grokhub_core::paths::config_dir(),
+    )
+    .unwrap_or_else(|_| plain_base_args(model, host, port))
+}
+
+fn plain_base_args(model: &Path, host: &str, port: u16) -> Vec<String> {
     vec![
         "-m".into(),
         model.display().to_string(),
@@ -439,6 +450,28 @@ fn base_args(model: &Path, host: &str, port: u16) -> Vec<String> {
     ]
 }
 
+fn base_args_for(
+    model: &Path,
+    host: &str,
+    port: u16,
+    catalog: Option<&grokhub_core::local_setup::LocalModel>,
+    config_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let mut args = plain_base_args(model, host, port);
+    if let Some(row) = catalog
+        && let Some(file) = row.template_file
+    {
+        let path = grokhub_core::local_setup::resolve_vetted_template(
+            file,
+            row.template_sha256,
+            config_dir,
+        )?;
+        args.push("--chat-template-file".into());
+        args.push(path.display().to_string());
+    }
+    Ok(args)
+}
+
 /// Same as [`llama_args`] with auto-configured flags in place of the defaults.
 pub fn llama_args_with_launch(
     model: &Path,
@@ -449,6 +482,49 @@ pub fn llama_args_with_launch(
     let mut args = base_args(model, host, port);
     args.extend(launch.to_args());
     args
+}
+
+/// Same as [`llama_args_with_launch`] for an explicit catalog row and config
+/// folder (pins `--chat-template-file` when the row names a vetted template).
+pub fn llama_args_with_launch_for(
+    model: &Path,
+    host: &str,
+    port: u16,
+    launch: &LaunchArgs,
+    catalog: Option<&grokhub_core::local_setup::LocalModel>,
+    config_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let mut args = base_args_for(model, host, port, catalog, config_dir)?;
+    args.extend(launch.to_args());
+    Ok(args)
+}
+
+fn verify_model_before_launch(model: &Path) -> Result<(), String> {
+    let catalog = autoconfig::catalog_model_for(model);
+    if catalog.is_none()
+        && model.is_file()
+        && let Err(why) = grokhub_core::gguf_scan::scan_file(model)
+    {
+        let root =
+            grokhub_core::model_registry::store::models_dir(&grokhub_core::paths::config_dir());
+        let qroot = if model.starts_with(&root) {
+            root.as_path()
+        } else {
+            model.parent().unwrap_or(model)
+        };
+        let _ = grokhub_core::gguf_scan::quarantine(model, qroot);
+        return Err(why);
+    }
+    if let Some(row) = catalog
+        && let Some(file) = row.template_file
+    {
+        grokhub_core::local_setup::resolve_vetted_template(
+            file,
+            row.template_sha256,
+            &grokhub_core::paths::config_dir(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Where the server's load log goes, next to the binary (read for out-of-memory).
@@ -559,6 +635,7 @@ fn spawn_llama(
             ));
         }
     }
+    verify_model_before_launch(model)?;
     let help = super::local_flags::help_text(binary);
     let (mut args, use_router, embedding_model) = select_launch_args(
         binary, model, host, port, launch, bare_cpu, router_ok, &help,
@@ -835,6 +912,7 @@ fn start_planned(
             paths.model.display()
         ));
     }
+    verify_model_before_launch(&paths.model)?;
     let host = "127.0.0.1".to_string();
     autoconfig::clear_resident();
     let wait = health_timeout(load_bytes(
@@ -5328,7 +5406,7 @@ mod tests {
         let bin = dir.join("bin").join("llama-server");
         std::fs::write(&bin, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("models").join("m.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("models").join("m.gguf"), tiny_gguf_bytes()).unwrap();
         let load_dir = dir.clone();
         let loading = std::thread::spawn(move || acquire(&load_dir).map(drop));
         // Wait for the cold start itself: a check that only sees the slot
@@ -5399,7 +5477,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("models").join("m.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("models").join("m.gguf"), tiny_gguf_bytes()).unwrap();
         *global_slot().lock().unwrap() = Some(idle_child_sidecar(600, unix_secs()));
         let gpu_pid = global_pid().unwrap();
         local_gov::apply(
@@ -5432,7 +5510,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("models").join("m.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("models").join("m.gguf"), tiny_gguf_bytes()).unwrap();
         let _on = crate::route::local::ForceOn::with(None);
         let _need =
             super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
@@ -5533,8 +5611,12 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("models").join("m.gguf"), b"x").unwrap();
-        std::fs::write(dir.join("models").join("nomic-embed-text.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("models").join("m.gguf"), tiny_gguf_bytes()).unwrap();
+        std::fs::write(
+            dir.join("models").join("nomic-embed-text.gguf"),
+            tiny_gguf_bytes(),
+        )
+        .unwrap();
         assert_eq!(
             acquire(&dir).err().as_deref(),
             Some("local model server stopped before it was ready: it refused how it was started (error: invalid argument: --models-max) (it didn't start on the CPU either)")
@@ -5600,11 +5682,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn tiny_gguf_bytes() -> Vec<u8> {
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"general.architecture");
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"llama");
+        gguf
+    }
+
     #[test]
     fn sidecar_base_url_brackets_ipv6_loopback() {
         let mut side = idle_child_sidecar(600, unix_secs());
         side.host = "::1".into();
         side.port = 8123;
         assert_eq!(side.base_url(), "http://[::1]:8123");
+    }
+
+    #[test]
+    fn pinned_vetted_template_adds_chat_template_file_flag_with_jinja() {
+        let dir = std::env::temp_dir().join(format!("gh-sidecar-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = grokhub_core::local_setup::local_models()[0];
+        let body = grokhub_core::local_setup::vetted_template("chatml.jinja").unwrap();
+        let sha: &'static str = grokhub_core::model_download::sha256_hex(body.as_bytes()).leak();
+        let pinned = grokhub_core::local_setup::LocalModel {
+            template_file: Some("chatml.jinja"),
+            template_sha256: Some(sha),
+            ..base
+        };
+        let args = llama_args_with_launch_for(
+            Path::new("/models/pinned.gguf"),
+            "127.0.0.1",
+            8080,
+            &gpu_launch(),
+            Some(&pinned),
+            &dir,
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--jinja"));
+        let expected = dir
+            .join("templates")
+            .join("chatml.jinja")
+            .display()
+            .to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--chat-template-file", expected.as_str()]),
+            "{args:?}"
+        );
+        assert!(std::path::Path::new(&expected).is_file());
+
+        let unpinned = grokhub_core::local_setup::LocalModel {
+            template_file: None,
+            template_sha256: None,
+            ..base
+        };
+        let args_plain = llama_args_with_launch_for(
+            Path::new("/models/plain.gguf"),
+            "127.0.0.1",
+            8080,
+            &gpu_launch(),
+            Some(&unpinned),
+            &dir,
+        )
+        .unwrap();
+        assert!(!args_plain.iter().any(|a| a == "--chat-template-file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_refuses_and_quarantines_hostile_non_catalog_gguf() {
+        let dir = std::env::temp_dir().join(format!("gh-sidecar-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(llama_server_name());
+        std::fs::write(&bin, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"general.architecture");
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"llama");
+        gguf.extend_from_slice(&[0xAB; 8]);
+        let model = dir.join("evil-non-catalog.gguf");
+        std::fs::write(&model, &gguf).unwrap();
+
+        let err =
+            spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
+        assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+        assert!(!model.exists());
+        assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -425,6 +425,7 @@ fn files_on_this_pc_are_listed_but_never_preselected() {
         bytes: 0,
         source: Source::Ollama,
         sha256: None,
+        blocked: None,
     }];
     let picker = picker(
         &m.profile(),
@@ -455,11 +456,29 @@ fn a_model_file_must_be_a_gguf_that_exists() {
     let dir = std::env::temp_dir().join(format!("grokhub-model-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Mistral-abliterated.Q4_K_M.gguf");
-    std::fs::write(&file, b"gguf").unwrap();
+    let mut gguf = Vec::new();
+    gguf.extend_from_slice(b"GGUF");
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.extend_from_slice(&1u64.to_le_bytes());
+    gguf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+    gguf.extend_from_slice(b"general.architecture");
+    gguf.extend_from_slice(&8u32.to_le_bytes());
+    gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+    gguf.extend_from_slice(b"llama");
+    std::fs::write(&file, &gguf).unwrap();
     let row = model_file(&format!(" {} ", file.display()), &[]).unwrap();
     assert_eq!(
-        (row.source, row.third_party, row.needs_notice),
-        ("Model file", true, true)
+        (row.source, row.third_party, row.needs_notice, row.blocked),
+        ("Model file", true, true, None)
+    );
+    let mut hostile = gguf;
+    hostile.extend_from_slice(&[0xCC; 8]);
+    let bad = dir.join("Hostile.gguf");
+    std::fs::write(&bad, &hostile).unwrap();
+    assert_eq!(
+        model_file(&bad.display().to_string(), &[]),
+        Err("Blocked: 8 bytes sit after the last tensor.".into())
     );
     let _ = std::fs::remove_dir_all(dir);
 }

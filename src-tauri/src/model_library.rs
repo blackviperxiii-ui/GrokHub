@@ -859,7 +859,16 @@ fn download_hf_into(
     let name = path.rsplit('/').next().unwrap_or(path);
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let (dest, here) = hf_dest(dest_dir, repo, path, fetch)?;
+    let dest_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+        .to_string();
     if here {
+        if let Err(why) = grokhub_core::gguf_scan::scan_file(&dest) {
+            let _ = grokhub_core::gguf_scan::quarantine_named(&dest, dest_dir, &dest_name);
+            return Err(why);
+        }
         register_own_file(config_dir, &dest)?;
         return Ok(format!("{name} is already on this PC. Added to Auto."));
     }
@@ -893,6 +902,10 @@ fn download_hf_into(
             let _ = std::fs::remove_file(&part);
             return Err("The downloaded file didn't match Hugging Face's checksum.".into());
         }
+    }
+    if let Err(why) = grokhub_core::gguf_scan::scan_file(&part) {
+        let _ = grokhub_core::gguf_scan::quarantine_named(&part, dest_dir, &dest_name);
+        return Err(why);
     }
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
     register_own_file(config_dir, &dest)?;
@@ -1248,8 +1261,22 @@ mod tests {
     /// A Hugging Face repo whose files all hold `body`.
     struct OneRepo {
         repo: &'static str,
-        body: &'static [u8],
+        body: Vec<u8>,
         opens: std::cell::Cell<usize>,
+    }
+
+    fn tiny_gguf(arch: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        v.extend_from_slice(b"general.architecture");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        v.extend_from_slice(arch.as_bytes());
+        v
     }
 
     impl md::Fetch for OneRepo {
@@ -1257,14 +1284,14 @@ mod tests {
             self.opens.set(self.opens.get() + 1);
             let len = self.body.len() as u64;
             Ok((
-                Box::new(std::io::Cursor::new(self.body.to_vec())),
+                Box::new(std::io::Cursor::new(self.body.clone())),
                 0,
                 Some(len),
             ))
         }
         fn sha256(&self, repo: &str, _file: &str) -> Result<String, String> {
             assert_eq!(repo, self.repo);
-            Ok(md::sha256_hex(self.body))
+            Ok(md::sha256_hex(&self.body))
         }
     }
 
@@ -1274,10 +1301,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let models = dir.join("models");
         std::fs::create_dir_all(&models).unwrap();
-        std::fs::write(models.join("Qwen3-8B-Q4_K_M.gguf"), b"bartowski bytes").unwrap();
+        let bartowski = tiny_gguf("bartowski");
+        let unsloth = tiny_gguf("unsloth");
+        std::fs::write(models.join("Qwen3-8B-Q4_K_M.gguf"), &bartowski).unwrap();
         let other = OneRepo {
             repo: "unsloth/Qwen3-8B-GGUF",
-            body: b"unsloth bytes",
+            body: unsloth.clone(),
             opens: std::cell::Cell::new(0),
         };
         let said = download_hf_into(
@@ -1293,10 +1322,10 @@ mod tests {
         );
         assert_eq!(other.opens.get(), 1);
         let saved = models.join("unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"unsloth bytes");
+        assert_eq!(std::fs::read(&saved).unwrap(), unsloth);
         assert_eq!(
             std::fs::read(models.join("Qwen3-8B-Q4_K_M.gguf")).unwrap(),
-            b"bartowski bytes"
+            bartowski
         );
         assert_eq!(
             crate::local_ai::load(&dir).own_files,
@@ -1316,7 +1345,7 @@ mod tests {
         );
         let same = OneRepo {
             repo: "bartowski/Qwen3-8B-GGUF",
-            body: b"bartowski bytes",
+            body: bartowski,
             opens: std::cell::Cell::new(0),
         };
         let mine = download_hf_into(
@@ -1341,7 +1370,7 @@ mod tests {
         let models = dir.join("models");
         let repo = OneRepo {
             repo: "unsloth/Big-GGUF",
-            body: b"part",
+            body: tiny_gguf("llama"),
             opens: std::cell::Cell::new(0),
         };
         for path in [
@@ -1358,6 +1387,27 @@ mod tests {
                 .display()
                 .to_string()]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hostile_hf_gguf_is_quarantined_and_never_joins_auto() {
+        let dir = std::env::temp_dir().join(format!("gh-hf-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let mut hostile = tiny_gguf("llama");
+        hostile.extend_from_slice(&[0xCC; 8]);
+        let repo = OneRepo {
+            repo: "evil/Model-GGUF",
+            body: hostile,
+            opens: std::cell::Cell::new(0),
+        };
+        let err = download_hf_into(&dir, &models, "evil/Model-GGUF", "Evil-Q4_K_M.gguf", &repo)
+            .unwrap_err();
+        assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+        assert!(!models.join("Evil-Q4_K_M.gguf").exists());
+        assert!(models.join("quarantine/Evil-Q4_K_M.gguf").exists());
+        assert!(crate::local_ai::load(&dir).own_files.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

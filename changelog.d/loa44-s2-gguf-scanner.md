@@ -1,0 +1,1 @@
+- Local AI: add GGUF safety scanner (`gguf_scan`) blocking oversized headers, trailing bytes after the last tensor, and hostile Jinja chat templates on downloads, discovery, manual file adds, and non-catalog launches (moving blocked files to `quarantine/`), and support catalog-pinned vetted templates (`--chat-template-file`).
