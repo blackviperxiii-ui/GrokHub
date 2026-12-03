@@ -1574,7 +1574,6 @@ mod tests {
             "stop_openrouter_sign_in",
             "openrouter_sign_in_status",
             "allow_ai_provider",
-            "answer_ai_models_card",
             "remove_ai_provider",
             "save_ai_spend",
             "bench_ai_model",

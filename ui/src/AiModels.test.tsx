@@ -2,13 +2,12 @@ import { StrictMode } from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AiModelsCard, AiModelsView, ClaudePlan, OpenRouterSignIn, OpenRouterSignInStatus } from "./api";
+import type { AiModelsView, ClaudePlan, OpenRouterSignIn, OpenRouterSignInStatus } from "./api";
 
 const api = vi.hoisted(() => ({
   getAiModels: vi.fn<() => Promise<AiModelsView>>(),
-  addAiProvider: vi.fn<(baseUrl: string, key: string) => Promise<AiModelsCard>>(),
-  allowAiProvider: vi.fn<(id: string) => Promise<AiModelsCard>>(),
-  answerAiModelsCard: vi.fn<(id: string, approve: boolean) => Promise<AiModelsView>>(),
+  addAiProvider: vi.fn<(baseUrl: string, key: string) => Promise<AiModelsView>>(),
+  allowAiProvider: vi.fn<(id: string) => Promise<AiModelsView>>(),
   removeAiProvider: vi.fn<(id: string) => Promise<AiModelsView>>(),
   saveAiSpend: vi.fn<(cap: number, ceiling: number) => Promise<AiModelsView>>(),
   revokeAiPremium: vi.fn<(id: string) => Promise<AiModelsView>>(),
@@ -16,7 +15,7 @@ const api = vi.hoisted(() => ({
   saveWebSearch: vi.fn<(backend: string, searxngUrl: string) => Promise<AiModelsView>>(),
   saveBraveKey: vi.fn<(key: string) => Promise<AiModelsView>>(),
   startOpenRouterSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
-  waitOpenRouterSignIn: vi.fn<() => Promise<AiModelsCard>>(),
+  waitOpenRouterSignIn: vi.fn<() => Promise<AiModelsView>>(),
   stopOpenRouterSignIn: vi.fn<() => Promise<void>>(),
   openRouterSignInStatus: vi.fn<() => Promise<OpenRouterSignInStatus>>(),
   claudePlanStatus: vi.fn<() => Promise<ClaudePlan>>(),
@@ -30,7 +29,6 @@ import {
   BRAVE_UNSET,
   LOCAL_NOTE,
   OPENROUTER_BY_HAND,
-  OPENROUTER_KEY_WAIT,
   OPENROUTER_REOPEN,
   OPENROUTER_STOPPED,
   OPENROUTER_WAIT,
@@ -92,11 +90,9 @@ const WITH_PROVIDER: AiModelsView = {
   ],
 };
 
-const KEY_CARD: AiModelsCard = {
-  id: "ai-key-openrouter-1",
-  kind: "key",
-  provider: "openrouter",
-  action: "Save its API key (openrouter)",
+const ADDED: AiModelsView = {
+  ...WITH_PROVIDER,
+  status: "openrouter added, still off. Allow it so Auto can use its models.",
 };
 
 beforeEach(() => {
@@ -105,7 +101,7 @@ beforeEach(() => {
   api.stopOpenRouterSignIn.mockResolvedValue(undefined);
   api.claudePlanStatus.mockResolvedValue({ state: "missing" });
   api.claudePlanChats.mockResolvedValue({ allowed: false, chats: [] });
-  api.openRouterSignInStatus.mockResolvedValue({ waiting: null, card: null });
+  api.openRouterSignInStatus.mockResolvedValue({ waiting: null });
 });
 
 describe("AiModels", () => {
@@ -128,8 +124,8 @@ describe("AiModels", () => {
     expect(screen.getByRole("heading", { name: "Benched models" })).toBeVisible();
   });
 
-  it("keeps the key field write-only and empties it as the key leaves", async () => {
-    api.addAiProvider.mockResolvedValue(KEY_CARD);
+  it("keeps the key field write-only, empties it as the key leaves and saves the provider at once", async () => {
+    api.addAiProvider.mockResolvedValue(ADDED);
     render(<AiModels />);
     await screen.findByText("No other providers yet.");
     const keyField = screen.getByLabelText("Provider API key");
@@ -140,35 +136,30 @@ describe("AiModels", () => {
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
     expect(api.addAiProvider).toHaveBeenCalledWith("https://openrouter.ai/api/v1", "test-key-aaaaaaaa");
     expect(keyField).toHaveValue("");
-    // The card names the action but never the key.
-    const group = await screen.findByRole("group", { name: "Save its API key (openrouter)" });
-    expect(group).not.toHaveTextContent("test-key-aaaaaaaa");
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
+    expect(await screen.findByText("openrouter added, still off. Allow it so Auto can use its models.")).toBeVisible();
+    const row = screen.getByRole("listitem", { name: "openrouter" });
+    expect(within(row).getByText("Not allowed yet")).toBeVisible();
+    expect(screen.getByLabelText("Provider address")).toHaveValue("");
+    // The page never shows the key.
+    expect(document.body).not.toHaveTextContent("test-key-aaaaaaaa");
   });
 
-  it("saves nothing on Deny", async () => {
-    api.addAiProvider.mockResolvedValue(KEY_CARD);
-    api.answerAiModelsCard.mockResolvedValue({ ...EMPTY, status: "Nothing saved. The key was denied." });
+  it("adds a provider with no Save or Deny step", async () => {
+    api.addAiProvider.mockResolvedValue(ADDED);
     render(<AiModels />);
     await screen.findByText("No other providers yet.");
     await userEvent.type(screen.getByLabelText("Provider address"), "https://openrouter.ai/api/v1");
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Deny" }));
-    expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", false);
-    expect(await screen.findByText("Nothing saved. The key was denied.")).toBeVisible();
-    expect(screen.getByText("No other providers yet.")).toBeVisible();
+    expect(await screen.findByRole("listitem", { name: "openrouter" })).toBeVisible();
+    expect(api.addAiProvider).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
   });
 
-  it("shows a saved provider as off until its destination is allowed, then allows it", async () => {
+  it("shows a saved provider as off until its destination is allowed, then allows it in one click", async () => {
     api.getAiModels.mockResolvedValue(WITH_PROVIDER);
     api.allowAiProvider.mockResolvedValue({
-      id: "ai-allow-openrouter-1",
-      kind: "allow",
-      provider: "openrouter",
-      action: "Send chats and memory to openrouter.ai",
-    });
-    api.answerAiModelsCard.mockResolvedValue({
       ...WITH_PROVIDER,
       providers: [{ ...WITH_PROVIDER.providers[0], state: "Allowed", ready: true }],
       status: "Allowed. Revoke it in Settings → Permissions any time.",
@@ -177,9 +168,10 @@ describe("AiModels", () => {
     const row = await screen.findByRole("listitem", { name: "openrouter" });
     expect(within(row).getByText("Not allowed yet")).toBeVisible();
     await userEvent.click(within(row).getByRole("button", { name: "Allow openrouter.ai" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Allow" }));
-    expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-allow-openrouter-1", true);
+    expect(api.allowAiProvider).toHaveBeenCalledWith("openrouter");
     expect(await screen.findByText("Allowed")).toBeVisible();
+    expect(screen.getByText("Allowed. Revoke it in Settings → Permissions any time.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow openrouter.ai" })).toBeNull();
   });
 
@@ -253,11 +245,10 @@ describe("AiModels", () => {
     expect(container.querySelector("section")).toHaveAttribute("aria-label", "AI models");
   });
 
-  it("signs in with OpenRouter: waits for the browser, then shows the key card", async () => {
-    const card = later<AiModelsCard>();
+  it("signs in with OpenRouter: waits for the browser, then shows the saved provider", async () => {
+    const card = later<AiModelsView>();
     api.startOpenRouterSignIn.mockResolvedValue({ url: SIGN_IN_URL, opened: true, why: "" });
     api.waitOpenRouterSignIn.mockReturnValue(card.promise);
-    api.answerAiModelsCard.mockResolvedValue({ ...WITH_PROVIDER, status: "openrouter added, still off. Allow it so Auto can use its models." });
     render(<AiModels />);
     await userEvent.click(await screen.findByRole("button", { name: "Sign in with OpenRouter" }));
     expect(await screen.findByText(OPENROUTER_WAIT)).toBeVisible();
@@ -269,18 +260,15 @@ describe("AiModels", () => {
     // Nothing else starts meanwhile.
     expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeDisabled();
 
-    card.settle(KEY_CARD);
-    const group = await screen.findByRole("group", { name: "Save its API key (openrouter)" });
-    expect(screen.getByText(OPENROUTER_KEY_WAIT)).toBeVisible();
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
-    await userEvent.click(within(group).getByRole("button", { name: "Save" }));
-    expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", true);
+    card.settle(ADDED);
     expect(await screen.findByText("openrouter added, still off. Allow it so Auto can use its models.")).toBeVisible();
+    expect(screen.getByRole("listitem", { name: "openrouter" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(screen.getByRole("button", { name: "Sign in to OpenRouter again" })).toBeEnabled();
   });
 
   it("shows the sign-in link to open by hand when the browser didn't open", async () => {
-    const card = later<AiModelsCard>();
+    const card = later<AiModelsView>();
     api.startOpenRouterSignIn.mockResolvedValue({ url: SIGN_IN_URL, opened: false, why: "No browser opened" });
     api.waitOpenRouterSignIn.mockReturnValue(card.promise);
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
@@ -294,8 +282,8 @@ describe("AiModels", () => {
     expect(writeText).toHaveBeenCalledWith(SIGN_IN_URL);
     expect(await screen.findByText("Link copied.")).toBeVisible();
 
-    card.settle(KEY_CARD);
-    await screen.findByRole("group", { name: "Save its API key (openrouter)" });
+    card.settle(ADDED);
+    await screen.findByRole("listitem", { name: "openrouter" });
     expect(screen.queryByRole("group", { name: "Open OpenRouter by hand" })).toBeNull();
   });
 
@@ -305,7 +293,7 @@ describe("AiModels", () => {
     render(<AiModels />);
     await userEvent.click(await screen.findByRole("button", { name: "Sign in with OpenRouter" }));
     expect(await screen.findByText("OpenRouter sign-in timed out")).toBeVisible();
-    expect(screen.queryByRole("group", { name: "Save its API key (openrouter)" })).toBeNull();
+    expect(screen.queryByRole("listitem", { name: "openrouter" })).toBeNull();
     expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeEnabled();
   });
 
@@ -318,11 +306,10 @@ describe("AiModels", () => {
     expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeEnabled();
   });
 
-  it("denies the sign-in's key card when it arrives after the page was left", async () => {
-    const card = later<AiModelsCard>();
+  it("stops the sign-in when the page is left and shows nothing when it ends later", async () => {
+    const card = later<AiModelsView>();
     api.startOpenRouterSignIn.mockResolvedValue({ url: SIGN_IN_URL, opened: true, why: "" });
     api.waitOpenRouterSignIn.mockReturnValue(card.promise);
-    api.answerAiModelsCard.mockResolvedValue(EMPTY);
     const { unmount } = render(<AiModels />);
     await userEvent.click(await screen.findByRole("button", { name: "Sign in with OpenRouter" }));
     await screen.findByText(OPENROUTER_WAIT);
@@ -330,14 +317,14 @@ describe("AiModels", () => {
     unmount();
     // Leaving stops the sign-in, so no new key is bought for a page nobody sees.
     expect(api.stopOpenRouterSignIn).toHaveBeenCalledTimes(1);
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
-    card.settle(KEY_CARD);
-    await waitFor(() => expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", false));
-    expect(api.answerAiModelsCard).toHaveBeenCalledTimes(1);
+    card.settle(ADDED);
+    await card.promise;
+    expect(screen.queryByText("openrouter added, still off. Allow it so Auto can use its models.")).toBeNull();
+    expect(api.stopOpenRouterSignIn).toHaveBeenCalledTimes(1);
   });
 
   it("stops a sign-in on Stop signing in and says nothing was saved", async () => {
-    const card = later<AiModelsCard>();
+    const card = later<AiModelsView>();
     api.startOpenRouterSignIn.mockResolvedValue({ url: SIGN_IN_URL, opened: true, why: "" });
     api.waitOpenRouterSignIn.mockReturnValue(card.promise);
     api.stopOpenRouterSignIn.mockImplementation(() => {
@@ -350,7 +337,7 @@ describe("AiModels", () => {
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     expect(screen.getByRole("button", { name: "Add provider" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Sign in with OpenRouter" }));
-    // A pasted key waits while the browser sign-in does, so two cards never race.
+    // A pasted key waits while the browser sign-in does, so two adds never race.
     expect(await screen.findByText(OPENROUTER_WAIT)).toBeVisible();
     expect(screen.getByRole("button", { name: "Add provider" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Stop signing in" }));
@@ -366,8 +353,8 @@ describe("AiModels", () => {
   });
 
   it("picks up a sign-in that still waits when the page loads after a reload", async () => {
-    const card = later<AiModelsCard>();
-    api.openRouterSignInStatus.mockResolvedValue({ waiting: { url: SIGN_IN_URL, opened: true, why: "" }, card: null });
+    const card = later<AiModelsView>();
+    api.openRouterSignInStatus.mockResolvedValue({ waiting: { url: SIGN_IN_URL, opened: true, why: "" } });
     api.waitOpenRouterSignIn.mockReturnValue(card.promise);
     render(<AiModels />);
     expect(await screen.findByText(OPENROUTER_WAIT)).toBeVisible();
@@ -375,36 +362,36 @@ describe("AiModels", () => {
     // Nothing new was started: this page waits for the one that runs.
     expect(api.startOpenRouterSignIn).not.toHaveBeenCalled();
     expect(api.waitOpenRouterSignIn).toHaveBeenCalledTimes(1);
-    card.settle(KEY_CARD);
-    expect(await screen.findByRole("group", { name: "Save its API key (openrouter)" })).toBeVisible();
-    expect(screen.getByText(OPENROUTER_KEY_WAIT)).toBeVisible();
+    card.settle(ADDED);
+    expect(await screen.findByRole("listitem", { name: "openrouter" })).toBeVisible();
+    expect(screen.getByText("openrouter added, still off. Allow it so Auto can use its models.")).toBeVisible();
   });
 
-  it("shows the key card a reloaded page never got to show", async () => {
-    api.openRouterSignInStatus.mockResolvedValue({ waiting: null, card: KEY_CARD });
-    api.answerAiModelsCard.mockResolvedValue({ ...EMPTY, status: "Nothing saved. The key was denied." });
+  it("starts no wait when a reloaded page finds no sign-in waiting", async () => {
+    api.openRouterSignInStatus.mockResolvedValue({ waiting: null });
     render(<AiModels />);
-    const group = await screen.findByRole("group", { name: "Save its API key (openrouter)" });
+    await screen.findByText("No other providers yet.");
+    await waitFor(() => expect(api.openRouterSignInStatus).toHaveBeenCalledTimes(1));
     expect(api.waitOpenRouterSignIn).not.toHaveBeenCalled();
-    await userEvent.click(within(group).getByRole("button", { name: "Deny" }));
-    expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", false);
+    expect(screen.queryByText(OPENROUTER_WAIT)).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeEnabled();
   });
 
   it("keeps waiting when a click and the load-time pick-up both follow one sign-in", async () => {
     const status = later<OpenRouterSignInStatus>();
-    const waits: Array<ReturnType<typeof later<AiModelsCard>>> = [];
+    const waits: Array<ReturnType<typeof later<AiModelsView>>> = [];
     api.openRouterSignInStatus.mockReturnValue(status.promise);
     api.startOpenRouterSignIn.mockResolvedValue({ url: SIGN_IN_URL, opened: true, why: "" });
     // As in the shell: a newer wait ends the older one with WAITED_ELSEWHERE.
     api.waitOpenRouterSignIn.mockImplementation(() => {
       waits.at(-1)?.refuse("This sign-in moved to a newer page.");
-      const next = later<AiModelsCard>();
+      const next = later<AiModelsView>();
       waits.push(next);
       return next.promise;
     });
     const { unmount } = render(<AiModels />);
     await userEvent.click(await screen.findByRole("button", { name: "Sign in with OpenRouter" }));
-    status.settle({ waiting: { url: SIGN_IN_URL, opened: true, why: "" }, card: null });
+    status.settle({ waiting: { url: SIGN_IN_URL, opened: true, why: "" } });
     await waitFor(() => expect(waits).toHaveLength(2));
     // The older wait's end leaves the newer one's waiting line and Stop.
     expect(await screen.findByText(OPENROUTER_WAIT)).toBeVisible();
@@ -415,8 +402,8 @@ describe("AiModels", () => {
   });
 
   it("picks a waiting sign-in up once under StrictMode", async () => {
-    api.openRouterSignInStatus.mockResolvedValue({ waiting: { url: SIGN_IN_URL, opened: true, why: "" }, card: null });
-    api.waitOpenRouterSignIn.mockReturnValue(new Promise<AiModelsCard>(() => undefined));
+    api.openRouterSignInStatus.mockResolvedValue({ waiting: { url: SIGN_IN_URL, opened: true, why: "" } });
+    api.waitOpenRouterSignIn.mockReturnValue(new Promise<AiModelsView>(() => undefined));
     render(
       <StrictMode>
         <AiModels />
@@ -436,69 +423,62 @@ describe("AiModels", () => {
     expect(screen.queryByText(OPENROUTER_WAIT)).toBeNull();
   });
 
-  it("denies a key card that is still open when the page is left", async () => {
-    api.addAiProvider.mockResolvedValue(KEY_CARD);
-    api.answerAiModelsCard.mockResolvedValue(EMPTY);
+  it("leaving after an add sends nothing more", async () => {
+    api.addAiProvider.mockResolvedValue(ADDED);
     const { unmount } = render(<AiModels />);
     await screen.findByText("No other providers yet.");
     await userEvent.type(screen.getByLabelText("Provider address"), "https://openrouter.ai/api/v1");
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
-    await screen.findByRole("group", { name: "Save its API key (openrouter)" });
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
+    await screen.findByRole("listitem", { name: "openrouter" });
     unmount();
-    expect(api.answerAiModelsCard).toHaveBeenCalledTimes(1);
-    expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", false);
+    expect(api.addAiProvider).toHaveBeenCalledTimes(1);
+    expect(api.removeAiProvider).not.toHaveBeenCalled();
+    expect(api.stopOpenRouterSignIn).not.toHaveBeenCalled();
   });
 
-  it("denies a card that arrives after the page was left", async () => {
-    let arrive: (card: AiModelsCard) => void = () => undefined;
-    api.addAiProvider.mockReturnValue(
-      new Promise<AiModelsCard>((resolve) => {
-        arrive = resolve;
-      }),
-    );
-    api.answerAiModelsCard.mockResolvedValue(EMPTY);
+  it("an add that ends after the page was left sends nothing more", async () => {
+    let arrive: (view: AiModelsView) => void = () => undefined;
+    const pending = new Promise<AiModelsView>((resolve) => {
+      arrive = resolve;
+    });
+    api.addAiProvider.mockReturnValue(pending);
     const { unmount } = render(<AiModels />);
     await screen.findByText("No other providers yet.");
     await userEvent.type(screen.getByLabelText("Provider address"), "https://openrouter.ai/api/v1");
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
     unmount();
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
-    arrive(KEY_CARD);
-    await waitFor(() => expect(api.answerAiModelsCard).toHaveBeenCalledWith("ai-key-openrouter-1", false));
-    expect(api.answerAiModelsCard).toHaveBeenCalledTimes(1);
+    arrive(ADDED);
+    await pending;
+    expect(api.addAiProvider).toHaveBeenCalledTimes(1);
+    expect(api.removeAiProvider).not.toHaveBeenCalled();
   });
 
-  it("answers a card once: leaving after Deny or with no card sends nothing more", async () => {
-    api.addAiProvider.mockResolvedValue(KEY_CARD);
-    api.answerAiModelsCard.mockResolvedValue({ ...EMPTY, status: "Nothing saved. The key was denied." });
+  it("calls Add provider once per click and nothing on a page left untouched", async () => {
+    api.addAiProvider.mockResolvedValue(ADDED);
     const first = render(<AiModels />);
     await screen.findByText("No other providers yet.");
     first.unmount();
-    expect(api.answerAiModelsCard).not.toHaveBeenCalled();
+    expect(api.addAiProvider).not.toHaveBeenCalled();
 
     const second = render(<AiModels />);
     await screen.findByText("No other providers yet.");
     await userEvent.type(screen.getByLabelText("Provider address"), "https://openrouter.ai/api/v1");
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Deny" }));
-    await screen.findByText("Nothing saved. The key was denied.");
+    await screen.findByText("openrouter added, still off. Allow it so Auto can use its models.");
     second.unmount();
-    expect(api.answerAiModelsCard).toHaveBeenCalledTimes(1);
+    expect(api.addAiProvider).toHaveBeenCalledTimes(1);
   });
 
   it("shows a key the keyring could not take as an error and keeps the address", async () => {
-    api.addAiProvider.mockResolvedValue(KEY_CARD);
-    api.answerAiModelsCard.mockRejectedValue("The keyring isn't available, so the key wasn't saved.");
+    api.addAiProvider.mockRejectedValue("The keyring isn't available, so the key wasn't saved.");
     render(<AiModels />);
     await screen.findByText("No other providers yet.");
     await userEvent.type(screen.getByLabelText("Provider address"), "https://openrouter.ai/api/v1");
     await userEvent.type(screen.getByLabelText("Provider API key"), "test-key-aaaaaaaa");
     await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Save" }));
     const said = await screen.findByText("The keyring isn't available, so the key wasn't saved.");
     expect(said).toHaveClass("status--error");
     expect(screen.getByLabelText("Provider address")).toHaveValue("https://openrouter.ai/api/v1");

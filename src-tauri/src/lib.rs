@@ -7730,21 +7730,21 @@ async fn set_claude_plan_allowed(
     off_main(move || claude_chat::set_allowed(&dir, on)).await?
 }
 
-/// Posts the key's approval card; nothing is saved until `answer_ai_models_card`.
+/// Saves a new provider (still off) and its key to the keyring.
 #[tauri::command]
 async fn add_ai_provider(
     state: State<'_, ShellState>,
     base_url: String,
     key: String,
-) -> Result<ai_models::Card, String> {
+) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || ai_models::start_add(&dir, &base_url, key)).await?
+    off_main(move || ai_models::add(&dir, &base_url, &key)).await?
 }
 
 /// Opens OpenRouter's sign-in page in the browser, or hands back the link of
-/// the one that waits. The key it brings back lands on a key card
-/// (`wait_openrouter_sign_in`); nothing is saved yet.
+/// the one that waits. The key it brings back is saved like a pasted one
+/// (`wait_openrouter_sign_in`).
 #[tauri::command]
 async fn start_openrouter_sign_in(
     state: State<'_, ShellState>,
@@ -7754,44 +7754,36 @@ async fn start_openrouter_sign_in(
     off_main(move || openrouter_sign_in::start(&dir, opener::open)).await?
 }
 
-/// Waits for the browser sign-in to end: the key card, or why there is none.
+/// Waits for the browser sign-in to end: the page with the key saved, or why
+/// it wasn't.
 #[tauri::command]
-async fn wait_openrouter_sign_in() -> Result<ai_models::Card, String> {
+async fn wait_openrouter_sign_in() -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     off_main(openrouter_sign_in::wait).await?
 }
 
-/// A browser sign-in a page that just loaded picks up: one that waits, or its
-/// unanswered key card.
+/// A browser sign-in a page that just loaded picks up: one that waits.
 #[tauri::command]
 async fn openrouter_sign_in_status() -> Result<openrouter_sign_in::SignInStatus, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     off_main(openrouter_sign_in::status).await
 }
 
-/// Stops a browser sign-in that waits: its port closes and no card is posted.
+/// Stops a browser sign-in that waits: its port closes and nothing is saved.
 #[tauri::command]
 async fn stop_openrouter_sign_in() -> Result<(), String> {
     off_main(openrouter_sign_in::stop).await
 }
 
+/// Allows a provider's destination so Auto can use its models.
 #[tauri::command]
 async fn allow_ai_provider(
     state: State<'_, ShellState>,
     id: String,
-) -> Result<ai_models::Card, String> {
-    capabilities::needs(capabilities::current().local_ai, "AI models")?;
-    let dir = state.config_dir.clone();
-    off_main(move || ai_models::start_allow(&dir, &id)).await?
-}
-
-#[tauri::command]
-async fn answer_ai_models_card(
-    id: String,
-    approve: bool,
 ) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
-    off_main(move || ai_models::answer(&id, approve)).await?
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::allow(&dir, &id)).await?
 }
 
 #[tauri::command]
@@ -10818,7 +10810,6 @@ pub fn run() {
             stop_openrouter_sign_in,
             openrouter_sign_in_status,
             allow_ai_provider,
-            answer_ai_models_card,
             remove_ai_provider,
             save_ai_spend,
             bench_ai_model,

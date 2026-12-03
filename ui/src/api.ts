@@ -6770,14 +6770,6 @@ export interface AiModelsView {
   status: string;
 }
 
-/** A card waiting for Save/Allow or Deny. It never holds a key. */
-export interface AiModelsCard {
-  id: string;
-  kind: "key" | "allow";
-  provider: string;
-  action: string;
-}
-
 export function getAiModels(): Promise<AiModelsView> {
   return invoke<AiModelsView>("get_ai_models");
 }
@@ -6822,12 +6814,12 @@ export function setClaudePlanAllowed(on: boolean): Promise<ClaudeChats> {
 }
 
 
-/** Posts the key's approval card; nothing is saved until `answerAiModelsCard`. */
+/** Saves a new provider (still off) and its key to the keyring. */
 export function addAiProvider(
   baseUrl: string,
   key: string,
-): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("add_ai_provider", { baseUrl, key });
+): Promise<AiModelsView> {
+  return invoke<AiModelsView>("add_ai_provider", { baseUrl, key });
 }
 
 /** OpenRouter's sign-in page reached the browser; `opened` false means open `url` by hand. */
@@ -6837,20 +6829,19 @@ export interface OpenRouterSignIn {
   why: string;
 }
 
-/** Opens OpenRouter's sign-in page, or hands back the one that waits. Nothing is saved; the key comes back on a card. */
+/** Opens OpenRouter's sign-in page, or hands back the one that waits. The key it brings back is saved like a pasted one. */
 export function startOpenRouterSignIn(): Promise<OpenRouterSignIn> {
   return invoke<OpenRouterSignIn>("start_openrouter_sign_in");
 }
 
-/** Waits for the browser sign-in to end: the key card, or why there is none. */
-export function waitOpenRouterSignIn(): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("wait_openrouter_sign_in");
+/** Waits for the browser sign-in to end: the page with the key saved, or why it wasn't. */
+export function waitOpenRouterSignIn(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("wait_openrouter_sign_in");
 }
 
-/** What a page that just loaded picks up: a sign-in that waits, or its unanswered card. */
+/** What a page that just loaded picks up: a sign-in that waits. */
 export interface OpenRouterSignInStatus {
   waiting: OpenRouterSignIn | null;
-  card: AiModelsCard | null;
 }
 
 export function openRouterSignInStatus(): Promise<OpenRouterSignInStatus> {
@@ -6862,15 +6853,9 @@ export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
 }
 
-export function allowAiProvider(id: string): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("allow_ai_provider", { id });
-}
-
-export function answerAiModelsCard(
-  id: string,
-  approve: boolean,
-): Promise<AiModelsView> {
-  return invoke<AiModelsView>("answer_ai_models_card", { id, approve });
+/** Allows a provider's destination so Auto can use its models. */
+export function allowAiProvider(id: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("allow_ai_provider", { id });
 }
 
 export function removeAiProvider(id: string): Promise<AiModelsView> {

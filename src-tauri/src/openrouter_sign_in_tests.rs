@@ -133,7 +133,7 @@ fn only_openrouters_own_sign_in_page_opens() {
 }
 
 #[test]
-fn a_sign_in_ends_on_a_key_card_and_saves_nothing_before_save() {
+fn a_sign_in_saves_the_key_at_once_and_the_provider_stays_off() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, wire) = dir("card");
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -144,22 +144,15 @@ fn a_sign_in_ends_on_a_key_card_and_saves_nothing_before_save() {
     assert!(started.url.starts_with(page), "{}", started.url);
     assert_eq!(*opened.lock().unwrap(), vec![started.url.clone()]);
 
-    let card = wait().expect("card");
-    assert_eq!(card.kind, "key");
-    assert_eq!(card.provider, "openrouter");
-    assert_eq!(card.action, "Save its API key (openrouter)");
+    let v = wait().expect("saved");
     assert_eq!(
         *wire.0.lock().unwrap(),
         vec!["https://openrouter.ai/api/v1/auth/keys".to_string()]
     );
-    // The card waits: no key and no provider until Save.
-    assert_eq!(hx::pending_parks(&config).len(), 1);
-    assert!(!providers::has_key(&config, "openrouter"));
-    assert!(providers::load_providers(&config).is_empty());
-    let wire_json = serde_json::to_string(&card).expect("json");
+    // No card: the key is saved and the page never carries it.
+    assert!(hx::pending_parks(&config).is_empty());
+    let wire_json = serde_json::to_string(&v).expect("json");
     assert!(!wire_json.contains(KEY), "{wire_json}");
-
-    let v = ai_models::answer(&card.id, true).expect("saved");
     assert_eq!(
         v.status,
         "openrouter added, still off. Allow it so Auto can use its models."
@@ -185,11 +178,12 @@ fn a_browser_that_does_not_open_still_signs_in_by_hand() {
     assert_eq!(started.why, "No browser opened");
     assert!(sign_in_page_ok(&started.url), "{}", started.url);
 
-    let card = wait().expect("card");
-    assert_eq!(card.kind, "key");
-    let v = ai_models::answer(&card.id, false).expect("denied");
-    assert_eq!(v.status, "Nothing saved. The key was denied.");
-    assert!(!providers::has_key(&config, "openrouter"));
+    let v = wait().expect("saved");
+    assert_eq!(
+        v.status,
+        "openrouter added, still off. Allow it so Auto can use its models."
+    );
+    assert!(providers::has_key(&config, "openrouter"));
 }
 
 /// Wait for `done`, or fail after 20 s.
@@ -228,7 +222,7 @@ fn a_second_start_picks_up_the_waiting_sign_in_and_an_unanswered_one_times_out()
 }
 
 #[test]
-fn only_the_newest_wait_gets_the_card() {
+fn only_the_newest_wait_gets_the_result() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, _wire) = dir("newest");
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -241,18 +235,17 @@ fn only_the_newest_wait_gets_the_card() {
     let back = std::thread::spawn(wait);
     assert_eq!(left.join().unwrap().unwrap_err(), WAITED_ELSEWHERE);
     approve_in_browser(&started.url, "good-code");
-    let card = back.join().unwrap().expect("card");
-    assert_eq!(card.kind, "key");
-    assert_eq!(hx::pending_parks(&config).len(), 1);
-    let v = ai_models::answer(&card.id, true).expect("saved");
+    let v = back.join().unwrap().expect("saved");
     assert_eq!(
         v.status,
         "openrouter added, still off. Allow it so Auto can use its models."
     );
+    assert!(providers::has_key(&config, "openrouter"));
+    assert!(hx::pending_parks(&config).is_empty());
 }
 
 #[test]
-fn a_stopped_sign_in_closes_its_port_and_posts_no_card() {
+fn a_stopped_sign_in_closes_its_port_and_saves_nothing() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, wire) = dir("stop");
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -271,44 +264,34 @@ fn a_stopped_sign_in_closes_its_port_and_posts_no_card() {
         .to_string();
     assert!(std::net::TcpStream::connect(&port).is_err(), "{port}");
     assert!(wire.0.lock().unwrap().is_empty());
-    assert!(hx::pending_parks(&config).is_empty());
+    assert!(!providers::has_key(&config, "openrouter"));
     // Stopping with nothing running is fine, and a new start opens a new page.
     stop();
     start(&config, approving("good-code", opened.clone())).expect("started again");
     assert_eq!(opened.lock().unwrap().len(), 2);
-    let card = wait().expect("card");
-    ai_models::answer(&card.id, false).expect("denied");
+    wait().expect("saved");
+    assert!(providers::has_key(&config, "openrouter"));
 }
 
 #[test]
-fn a_card_nobody_waited_for_is_denied_by_the_next_start() {
+fn a_key_nobody_waited_for_is_still_saved_and_the_next_start_opens_a_new_page() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, _wire) = dir("orphan");
     let opened = Arc::new(Mutex::new(Vec::new()));
-    // The window closed mid sign-in: the key card is posted, nobody waits.
+    // The window closed mid sign-in: the key is saved, nobody waits.
     start(&config, approving("good-code", opened.clone())).expect("started");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while hx::pending_parks(&config).is_empty() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let orphan = hx::pending_parks(&config);
-    assert_eq!(orphan.len(), 1);
-    // The flow thread ends just after it posts the card.
     until(flow_ended);
+    assert!(providers::has_key(&config, "openrouter"));
     start(&config, silent(opened.clone())).expect("started again");
     assert_eq!(opened.lock().unwrap().len(), 2);
-    let left: Vec<String> = hx::pending_parks(&config)
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    assert!(!left.contains(&orphan[0].id), "{left:?}");
-    assert!(!providers::has_key(&config, "openrouter"));
+    assert!(providers::has_key(&config, "openrouter"));
+    assert!(hx::pending_parks(&config).is_empty());
     stop();
     assert_eq!(wait().unwrap_err(), STOPPED);
 }
 
 #[test]
-fn a_code_openrouter_refuses_posts_no_card() {
+fn a_code_openrouter_refuses_saves_nothing() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, _wire) = dir("refused");
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -341,7 +324,7 @@ fn a_wait_with_no_sign_in_says_to_start_first() {
 }
 
 #[test]
-fn a_page_that_loads_picks_up_a_waiting_sign_in_and_its_unanswered_card() {
+fn a_page_that_loads_picks_up_a_waiting_sign_in_and_not_an_ended_one() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, _wire) = dir("status");
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -349,29 +332,14 @@ fn a_page_that_loads_picks_up_a_waiting_sign_in_and_its_unanswered_card() {
     assert_eq!(
         status(),
         SignInStatus {
-            waiting: Some(started.clone()),
-            card: None
+            waiting: Some(started.clone())
         }
     );
     approve_in_browser(&started.url, "good-code");
-    // The page that waited was reloaded before it showed the card.
-    let card = wait().expect("card");
-    assert_eq!(
-        status(),
-        SignInStatus {
-            waiting: None,
-            card: Some(card.clone())
-        }
-    );
-    // Once answered, the card is gone from what a page picks up.
-    ai_models::answer(&card.id, false).expect("denied");
-    assert_eq!(
-        status(),
-        SignInStatus {
-            waiting: None,
-            card: None
-        }
-    );
+    wait().expect("saved");
+    // The key is saved, so a reloaded page finds the provider in its list.
+    assert_eq!(status(), SignInStatus { waiting: None });
+    assert!(providers::has_key(&config, "openrouter"));
 }
 
 #[test]
@@ -386,15 +354,14 @@ fn a_stopped_sign_in_is_not_picked_up() {
 }
 
 #[test]
-fn a_card_an_older_wait_took_is_handed_to_the_next_wait() {
+fn after_an_older_wait_took_the_result_the_next_wait_says_to_start_first() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, _wire) = dir("handed-again");
     let opened = Arc::new(Mutex::new(Vec::new()));
     start(&config, approving("good-code", opened)).expect("started");
-    // The reloaded page's old wait took the card for a page that is gone.
-    let taken = wait().expect("card");
-    // The new page saw the sign-in waiting a moment before, and waits now.
-    assert_eq!(wait().expect("handed over again"), taken);
-    ai_models::answer(&taken.id, false).expect("denied");
+    // The reloaded page's old wait took the result for a page that is gone.
+    wait().expect("saved");
+    // The key is saved either way; the new page reads it from the list.
     assert_eq!(wait().unwrap_err(), NO_SIGN_IN);
+    assert!(providers::has_key(&config, "openrouter"));
 }
