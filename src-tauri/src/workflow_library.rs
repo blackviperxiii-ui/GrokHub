@@ -1,7 +1,7 @@
 //! Settings → Playbooks → Workflows: build your own workflow, edit a copy of
 //! a shipped one, and share one as a single TOML file. An import shows every
-//! command a gate would run and saves only on your yes; a hard-class command
-//! not marked risky is refused, and a risky one runs behind its rail or not at
+//! command a gate would run and saves it at once; a hard-class command not
+//! marked risky is refused, and a risky one runs behind its rail or not at
 //! all.
 
 use std::path::{Path, PathBuf};
@@ -79,8 +79,8 @@ pub fn preview(text: &str) -> Result<ImportPreview, String> {
         .map_err(|e| format!("Can't import this file: {e}"))
 }
 
-pub fn import(config_dir: &Path, text: &str, approved: bool) -> Result<Page, String> {
-    store::import(config_dir, text, approved).map_err(|e| format!("Not imported: {e}"))?;
+pub fn import(config_dir: &Path, text: &str) -> Result<Page, String> {
+    store::import(config_dir, text).map_err(|e| format!("Not imported: {e}"))?;
     Ok(load(config_dir))
 }
 
@@ -134,10 +134,9 @@ pub(crate) async fn workflow_import_preview(text: String) -> Result<ImportPrevie
 pub(crate) async fn workflow_import(
     state: tauri::State<'_, crate::ShellState>,
     text: String,
-    approved: bool,
 ) -> Result<Page, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || import(&dir, &text, approved)).await?
+    crate::off_main(move || import(&dir, &text)).await?
 }
 
 #[cfg(test)]
@@ -180,11 +179,7 @@ mod tests {
                 risky: false
             }]
         );
-        assert_eq!(
-            import(&there, &text, false).unwrap_err(),
-            "Not imported: Read the commands it runs and say yes before importing it."
-        );
-        let page = import(&there, &text, true).unwrap();
+        let page = import(&there, &text).unwrap();
         assert_eq!(
             row(&page, "skyrim-mod").template,
             row(&load(&here), "skyrim-mod").template
