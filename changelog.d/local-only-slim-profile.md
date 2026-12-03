@@ -1,0 +1,1 @@
+- Code tab: `Local only` turns now get the small-model prompt profile and tool examples. The slim profile follows the routed model, and the on-device path adds the tool examples too (Order 0.129).
