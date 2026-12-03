@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- Local AI engine updated to llama.cpp b12963. An engine from `GROKHUB_LLAMA_SERVER` or `PATH` older than b11996 is skipped with a plain reason ("This llama.cpp build is bNNNNN; the app needs b11996 or newer for safe model loading.") and the app uses its own engine instead; an own engine marked below b11996 is downloaded again.
-
 ## 3.10.0 — YYYY-MM-DD
 
 - Memory: "About you" keeps real facts only. A folder grant writes at most one summary ("Has World of Warcraft installed on D:"), a browsing-history grant at most three ("Often reads PC hardware news", "Uses Firefox"), and system state writes nothing; no path, file name, title, host or URL becomes a fact. A fact said again gains evidence and confidence instead of a new row, the same fact in other words replaces the older one, and habits and games unseen for months leave recall without being deleted. A one-time cleanup removes the old file, history and system lines, with a backup and a 30-day Undo.
