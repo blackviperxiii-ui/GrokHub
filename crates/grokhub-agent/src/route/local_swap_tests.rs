@@ -1843,3 +1843,50 @@ fn overlapping_guards_use_refcounts_and_coding_only_filters_chat_and_vision() {
         "coding_only must reject non-coding vision fallbacks"
     );
 }
+
+#[test]
+fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk() {
+    // The chat's pick is a stock Hermes 4 file from outside the catalog: no
+    // abliterated mark, so it still refuses.
+    let hermes = PathBuf::from("/models/Hermes-4-14B-Q4_K_M.gguf");
+    assert!(!uncensored(&hermes));
+    assert!(uncensored(&file("nous-hermes4-14b-abliterated-q4_k_m")));
+    assert!(uncensored(Path::new("/models/Some-Model-14B-heretic.Q4_K_M.gguf")));
+    assert!(uncensored(Path::new("/models/Other-7B-Uncensored.gguf")));
+    let disk = disk();
+    let adult = Now {
+        loaded: Some((&hermes, None)),
+        task: Some(TaskKind::Adult),
+        ..now(&hermes, &disk)
+    };
+    assert_eq!(
+        plan(adult),
+        Plan::Load {
+            model: PathBuf::from(
+                "/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
+            ),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        },
+        "the best abliterated model at 18+ chat takes the turn"
+    );
+    // Keep loaded and Dynamic off still never leave an 18+ turn on it.
+    let kept = Now {
+        kept_loaded: true,
+        dynamic: false,
+        ..adult
+    };
+    assert_eq!(
+        target_model(&kept),
+        PathBuf::from("/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf")
+    );
+    // A clean turn stays on the pick.
+    let chat = Now {
+        task: Some(TaskKind::Chat),
+        ..adult
+    };
+    assert_eq!(plan(chat), Plan::Keep);
+    // Nothing uncensored on disk: the planner can't help, and the route's
+    // plain notice answers instead (`adult::no_local_notice`).
+    assert!(!uncensored_ready(&hermes, &[]));
+    assert!(uncensored_ready(&file(BIG), &[]));
+}

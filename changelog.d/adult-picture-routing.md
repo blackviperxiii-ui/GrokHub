@@ -1,0 +1,4 @@
+- Fix: an 18+ turn always runs on an abliterated (uncensored) chat model. A pick that still refuses, like a stock Hermes 4 file, hands the turn to the best abliterated model on disk, even with Keep loaded or Dynamic off; with none installed the chat says so plainly and names what to download.
+- Fix: a reply that only repeats the hard limits ("consenting adults only, no minors") is no longer hidden as if it crossed one. Every real mention of minors, non-consent, real people or animals is still hidden.
+- Fix: 18+ pictures take the uncensored picture model on disk (Chroma1-HD first, then Z-Image Turbo), always say "adults only", and draw "cat girls" and other kemonomimi as adult people with animal ears and a tail, not animals.
+- Fix: a picture that fails inside the engine names the real cause instead of "generate failed", and tries once more with lighter graphics memory settings before saying what to do.
