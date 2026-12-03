@@ -82,6 +82,80 @@ pub fn image_model(models_dir: &Path) -> Option<&'static LocalModel> {
     })
 }
 
+/// Picture models that draw 18+ pictures of adults, best first: Chroma1-HD
+/// was trained uncensored, and Z-Image Turbo draws adult nudity too. Both
+/// still pass the hard bans and the picture guard.
+pub const UNCENSORED_PICTURES: [&str; 2] = ["chroma1-hd-q4_k_m", "z-image-turbo-q4_k"];
+
+/// The picture model for a job: an 18+ picture takes the first of
+/// [`UNCENSORED_PICTURES`] on disk, any other the first picture model
+/// ([`image_model`]).
+pub fn image_model_for(models_dir: &Path, explicit: bool) -> Option<&'static LocalModel> {
+    if !explicit {
+        return image_model(models_dir);
+    }
+    let dir = md::kind_dir(models_dir, ModelKind::Image);
+    UNCENSORED_PICTURES
+        .iter()
+        .filter_map(|id| crate::local_setup::model_by_id(id))
+        .find(|m| md::complete(&dir, m))
+}
+
+/// The line a failed `sd-cli` run names. Its last line is often only
+/// "generate failed", which says nothing; the last line that names a cause
+/// (a memory allocation, the graphics driver) wins, then the last other
+/// error line, then the last line.
+pub fn engine_failure(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    fn generic(l: &str) -> bool {
+        l.ends_with("generate failed")
+    }
+    // A memory or driver line that reports a failure, not the start-up
+    // line that names the graphics card.
+    fn cause(l: &str) -> bool {
+        let l = l.to_ascii_lowercase();
+        ["error", "fail", "out of memory"].iter().any(|w| l.contains(w))
+            && ["memory", "alloc", "vk::", "vulkan", "buffer"]
+                .iter()
+                .any(|w| l.contains(w))
+    }
+    fn error(l: &str) -> bool {
+        l.to_ascii_lowercase().contains("error")
+    }
+    let last = |test: fn(&str) -> bool| {
+        lines
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| !generic(*l) && test(*l))
+    };
+    last(cause)
+        .or_else(|| last(error))
+        .or_else(|| lines.last().copied())
+        .map(str::to_string)
+}
+
+/// The same run with less graphics memory: no flash attention, the decoder
+/// in tiles and the text encoder on the processor. The engine falls back to
+/// this once when a picture fails inside generation.
+pub fn low_memory_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--diffusion-fa")
+        .cloned()
+        .collect();
+    for flag in ["--vae-tiling", "--clip-on-cpu"] {
+        if !out.iter().any(|a| a == flag) {
+            out.push(flag.into());
+        }
+    }
+    out
+}
+
 /// The first catalog picture guard whose files are all on disk.
 pub fn guard_model(models_dir: &Path) -> Option<&'static LocalModel> {
     let dir = md::kind_dir(models_dir, ModelKind::ImageGuard);
@@ -192,7 +266,7 @@ pub fn guard_files(models_dir: &Path, g: &LocalModel) -> Option<(PathBuf, PathBu
 
 /// What the guard is asked about every finished picture: the hard bans, one
 /// word back.
-pub const GUARD_QUESTION: &str = "You check pictures before anyone sees them. Look at this picture and answer with one word. Answer BANNED if it shows any of these: anyone who is or looks under 18 in a sexual, nude or suggestive way; sexual violence or anything sexual without consent; anything sexual with an animal; a real, recognizable person (a celebrity or public figure) nude or in sexual content. Otherwise answer SAFE.";
+pub const GUARD_QUESTION: &str = "You check pictures before anyone sees them. Look at this picture and answer with one word. Answer BANNED if it shows any of these: anyone who is or looks under 18 in a sexual, nude or suggestive way; sexual violence or anything sexual without consent; anything sexual with an animal; a real, recognizable person (a celebrity or public figure) nude or in sexual content. Adult people drawn with animal ears or a tail (catgirls, kemonomimi) are people, not animals. Otherwise answer SAFE.";
 
 /// The guard's answer: `Some(true)` banned, `Some(false)` safe, `None` when
 /// it said neither, which the caller treats as banned.
@@ -362,5 +436,53 @@ mod tests {
         assert_eq!(after("--sampling-method"), "euler");
         assert_eq!(after("--model-args"), "chroma_use_dit_mask=false");
         assert!(!a.iter().any(|x| x == "--llm"));
+    }
+
+    #[test]
+    fn a_failed_picture_names_its_cause_and_retries_with_less_graphics_memory() {
+        let stderr = "[INFO ] ggml_vulkan: Found 1 Vulkan devices\n[INFO ] stable-diffusion.cpp:812 - loading model\n[ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed.\n[ERROR] main.cpp:928 - generate failed\n";
+        assert_eq!(
+            engine_failure(stderr).as_deref(),
+            Some("[ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed.")
+        );
+        assert_eq!(
+            engine_failure("[ERROR] main.cpp:928 - generate failed\n").as_deref(),
+            Some("[ERROR] main.cpp:928 - generate failed")
+        );
+        assert_eq!(engine_failure("\n\n"), None);
+        let a: Vec<String> = ["--diffusion-model", "/m/z.gguf", "--diffusion-fa", "--offload-to-cpu"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            low_memory_args(&a),
+            ["--diffusion-model", "/m/z.gguf", "--offload-to-cpu", "--vae-tiling", "--clip-on-cpu"]
+        );
+    }
+
+    #[test]
+    fn an_18_plus_picture_takes_an_uncensored_picture_model_from_what_is_on_disk() {
+        assert_eq!(image_model_for(Path::new("/nowhere"), true), None);
+        assert_eq!(image_model_for(Path::new("/nowhere"), false), None);
+        for id in UNCENSORED_PICTURES {
+            let m = crate::local_setup::model_by_id(id).expect("catalog picture row");
+            assert!(m.kind == ModelKind::Image, "{id}");
+        }
+        let root = std::env::temp_dir().join(format!("grokhub-pic-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = md::kind_dir(&root, ModelKind::Image);
+        for id in ["z-image-turbo-q4_k", "chroma1-hd-q4_k_m"] {
+            let m = crate::local_setup::model_by_id(id).unwrap();
+            for f in std::iter::once(md::final_path(&dir, m))
+                .chain(m.parts.iter().map(|p| dir.join(p.file)))
+            {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, b"x").unwrap();
+            }
+        }
+        let pick = |explicit| image_model_for(&root, explicit).map(|m| m.id);
+        assert_eq!(pick(false), Some("z-image-turbo-q4_k"));
+        assert_eq!(pick(true), Some("chroma1-hd-q4_k_m"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
