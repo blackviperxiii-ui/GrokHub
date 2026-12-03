@@ -409,7 +409,7 @@ jobs:
           echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
       - name: Package picker tests
         run: python3 .github/scripts/test_affected_crates.py
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: nextest
       # Each test runs in its own process (see .config/nextest.toml), so they
@@ -494,7 +494,7 @@ jobs:
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       # The shell's own tests (about 2.5 min warm), when the PR changes
       # something Rust builds; a UI-only PR (rust=false) skips them.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         if: needs.changes.outputs.rust == 'true'
         with:
           tool: nextest
@@ -513,7 +513,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-deny
       - run: cargo deny --locked check
@@ -729,7 +729,7 @@ jobs:
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
         if: runner.os != 'Windows' || matrix.part == 'clippy'
       # Everything below is the build row's: tests, bundles and the smoke test.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         if: matrix.part == 'build'
         with:
           tool: nextest
@@ -874,7 +874,7 @@ jobs:
       # The Gradle and Xcode projects call the CLI back while they build. The
       # npm CLI records a path relative to where it ran, which they can't
       # find, so the phone jobs use cargo's.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: tauri-cli@2.12.4
       - name: Smoke build
@@ -979,7 +979,7 @@ jobs:
       # must be deleted, not allowed. Once, on part 2.
       - run: cargo clippy --workspace --all-targets -- -D warnings
         if: matrix.part == 2
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: nextest
       - run: cargo nextest run --workspace --locked --profile ci --partition count:${{ matrix.part }}/2
