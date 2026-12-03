@@ -1,0 +1,1 @@
+- Chat: a new Activity log setting above the conversation picks how much of the agent's work you see: Show all (default), Hide successful (keeps running and failed tool calls), Hide all (hides tool calls and shows Thinking while a reply runs), or Zen (just your prompts and each final reply). It is a display preference only and is remembered between launches.

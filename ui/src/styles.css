@@ -6453,6 +6453,36 @@ button.primary:not(.quick-chip) {
   color: var(--danger, var(--muted));
 }
 
+/* Activity log density: a quiet row under the tabs, and the Thinking line
+   shown in place of hidden activity. */
+.activity-density {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 2px 8px;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.activity-density select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-caption);
+}
+
+.activity-thinking {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
 .log .earlier {
   align-self: center;
 }
