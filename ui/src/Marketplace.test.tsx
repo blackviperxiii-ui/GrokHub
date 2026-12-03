@@ -39,6 +39,7 @@ import {
   compareVersions,
   entryStatus,
   filterEntries,
+  noteWorked,
 } from "./Marketplace";
 
 function row(over: Partial<PluginRow> = {}): PluginRow {
@@ -510,6 +511,69 @@ describe("Marketplace plugins", () => {
       "https://example.com/ship-kit.git",
       "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f",
     );
+  });
+});
+
+describe("Marketplace plugin notes", () => {
+  it("shows a backend failure as an error and a success as ok", async () => {
+    api.getPlugins.mockResolvedValue(page([row()]));
+    api.pluginAct
+      .mockResolvedValueOnce(page([row()], "trust ship-kit 1.2.0 before enabling"))
+      .mockResolvedValueOnce(page([row({ trusted: true })], "Trusted ship-kit. It stays off until you enable it."));
+    render(<PluginsTab />);
+    await screen.findByRole("list", { name: "Installed plugins" });
+    await userEvent.click(screen.getByRole("button", { name: "Trust" }));
+    expect(screen.getByRole("status")).toHaveTextContent("trust ship-kit 1.2.0 before enabling");
+    expect(screen.getByRole("status")).toHaveClass("status--error");
+    await userEvent.click(screen.getByRole("button", { name: "Trust" }));
+    expect(screen.getByRole("status")).toHaveClass("status--ok");
+  });
+
+  it("treats the fetch and clear notes as ok and a failed fetch as an error", async () => {
+    expect(noteWorked("1 entries. Nothing was installed.")).toBe(true);
+    expect(noteWorked("12 entries. Nothing was installed.")).toBe(true);
+    expect(noteWorked("Marketplace URL cleared.")).toBe(true);
+    expect(noteWorked("Removed ship-kit.")).toBe(true);
+    expect(noteWorked("marketplace index: HTTP status client error (404)")).toBe(false);
+    expect(noteWorked("ship-kit is already installed")).toBe(false);
+  });
+
+  it("leaves a typed bundle source alone when an entry from the list installs", async () => {
+    api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
+    api.fetchPluginMarket.mockResolvedValue({
+      entries: [entry()],
+      page: page([], "1 entries. Nothing was installed.", "https://example.com/index.json"),
+      read: true,
+    });
+    api.installPlugin.mockResolvedValue(page([row()], "Installed ship-kit. It stays off until you trust it."));
+    render(<PluginsTab />);
+    const box = await screen.findByLabelText("Install a bundle");
+    await userEvent.type(box, "/home/user/my-bundle");
+    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Install ship-kit" }));
+    expect(api.installPlugin).toHaveBeenCalledWith("https://example.com/ship-kit.git");
+    expect(box).toHaveValue("/home/user/my-bundle");
+  });
+
+  it("says what a slow install is doing, then reports the result", async () => {
+    api.getPlugins.mockResolvedValue(page([]));
+    let done: (p: PluginPage) => void = () => {};
+    api.installPlugin.mockReturnValue(new Promise((resolve) => (done = resolve)));
+    render(<PluginsTab />);
+    await userEvent.type(await screen.findByLabelText("Install a bundle"), "https://example.com/ship-kit.git{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("Installing the bundle…");
+    await act(async () => done(page([row()], "Installed ship-kit. It stays off until you trust it.")));
+    expect(screen.getByRole("status")).toHaveTextContent("Installed ship-kit. It stays off until you trust it.");
+  });
+
+  it("offers Try again when the plugin list fails to load", async () => {
+    api.getPlugins.mockRejectedValueOnce("Can't read the plugin list.").mockResolvedValueOnce(page([row()]));
+    render(<PluginsTab />);
+    expect(await screen.findByText("Can't read the plugin list.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("list", { name: "Installed plugins" })).toBeVisible();
+    expect(screen.queryByText("Can't read the plugin list.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 });
 

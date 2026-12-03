@@ -8,7 +8,6 @@ const api = vi.hoisted(() => ({
   getPermissions: vi.fn<() => Promise<PermissionPage>>(),
   addPermissionRule: vi.fn<(rule: string, kind: RuleKind) => Promise<PermissionPage>>(),
   removePermissionRule: vi.fn<(index: number, rule: string) => Promise<PermissionPage>>(),
-  rememberGrant: vi.fn<(command: string) => Promise<PermissionPage>>(),
   forgetGrant: vi.fn<(command: string) => Promise<PermissionPage>>(),
   getHubSendGrant: vi.fn<() => Promise<HubSendGrant>>(),
   allowHubSendEveryTime: vi.fn<() => Promise<HubSendGrant>>(),
@@ -87,19 +86,31 @@ describe("Permissions", () => {
     expect(screen.queryByText(new RegExp(UNTRUSTED_RULES))).toBeNull();
   });
 
-  it("remembers a command for this project and forgets it", async () => {
-    api.getPermissions.mockResolvedValue(EMPTY);
-    api.rememberGrant.mockResolvedValue({ ...EMPTY, grants: ["cargo build"] });
+  it("offers Allow and Deny only, and still shows and removes an Ask rule saved before", async () => {
+    const old: PermissionPage = { ...EMPTY, rules: [{ action: "ask", rule: "Bash(git push *)" }] };
+    api.getPermissions.mockResolvedValue(old);
+    api.removePermissionRule.mockResolvedValue(EMPTY);
+    render(<Permissions />);
+    const saved = within(await screen.findByRole("list", { name: "Saved rules" }));
+    const row = saved.getByRole("listitem", { name: "Ask Bash(git push *)" });
+    const kinds = within(screen.getByRole("group", { name: "Rule action" }));
+    expect(kinds.getAllByRole("button").map((b) => b.textContent)).toEqual(["Allow", "Deny"]);
+    await userEvent.click(within(row).getByRole("button", { name: "Remove" }));
+    expect(api.removePermissionRule).toHaveBeenCalledWith(0, "Bash(git push *)");
+    expect(screen.getByText("No saved rules.")).toBeVisible();
+  });
+
+  it("shows remembered commands only while some are left, and removes them", async () => {
+    api.getPermissions.mockResolvedValue({ ...EMPTY, grants: ["cargo build"] });
     api.forgetGrant.mockResolvedValue(EMPTY);
     render(<Permissions />);
-    expect(await screen.findByText("No remembered commands for this project.")).toBeVisible();
-    await userEvent.type(screen.getByLabelText("Command"), "cargo build{Enter}");
-    expect(api.rememberGrant).toHaveBeenCalledWith("cargo build");
-    expect(screen.getByRole("status")).toHaveTextContent("Remembered cargo build for this project.");
-    const grants = within(screen.getByRole("list", { name: "Remembered commands" }));
+    const grants = within(await screen.findByRole("list", { name: "Remembered commands" }));
+    expect(screen.queryByLabelText("Command")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remember" })).toBeNull();
     await userEvent.click(grants.getByRole("button", { name: "Remove" }));
     expect(api.forgetGrant).toHaveBeenCalledWith("cargo build");
-    expect(screen.getByText("No remembered commands for this project.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Forgot cargo build.");
+    expect(screen.queryByRole("heading", { name: "Remembered commands" })).toBeNull();
   });
 
   it("allows every time then asks each time for paired computers", async () => {
