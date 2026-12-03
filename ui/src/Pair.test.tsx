@@ -96,4 +96,18 @@ describe("Pair", () => {
     expect(screen.getByLabelText("Pairing code")).toBeInTheDocument();
     expect(screen.queryByText("The app")).toBeNull();
   });
+
+  it("ignores blank Enter submissions and trims pasted pairing codes", async () => {
+    const onPaired = vi.fn();
+    transport.pair.mockResolvedValue();
+    render(<Pair onPaired={onPaired} />);
+    const input = screen.getByLabelText("Pairing code");
+    await userEvent.type(input, "   {Enter}");
+    expect(transport.pair).not.toHaveBeenCalled();
+
+    await userEvent.clear(input);
+    await userEvent.type(input, "  pair-ok-123  {Enter}");
+    expect(transport.pair).toHaveBeenCalledWith("pair-ok-123");
+    expect(onPaired).toHaveBeenCalledTimes(1);
+  });
 });
