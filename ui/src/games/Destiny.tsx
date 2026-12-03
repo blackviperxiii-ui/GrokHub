@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react";
 import {
   gameDestiny,
-  gameDestinyAnswerKey,
   gameDestinyRefresh,
   gameDestinyRemove,
+  gameDestinySaveKey,
   gameDestinySaveName,
-  gameDestinyStartKey,
   type DestinyView,
 } from "../api";
 
@@ -14,7 +13,6 @@ export function Destiny() {
   const [keyDraft, setKeyDraft] = useState("");
   const [nameDraft, setNameDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cardId, setCardId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -44,18 +42,12 @@ export function Destiny() {
     }
   }
 
-  async function saveKey() {
-    setBusy(true);
-    setErr(null);
-    try {
-      const card = await gameDestinyStartKey(keyDraft);
-      setCardId(card.id);
+  function saveKey() {
+    void wrap(async () => {
+      const v = await gameDestinySaveKey(keyDraft);
       setKeyDraft("");
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
+      return v;
+    });
   }
 
   if (err && !view) {
@@ -95,7 +87,7 @@ export function Destiny() {
                 />
               </label>
               <p className="card-status">{view.keyHint}</p>
-              <button type="button" disabled={busy || !keyDraft.trim()} onClick={() => void saveKey()}>
+              <button type="button" disabled={busy || !keyDraft.trim()} onClick={saveKey}>
                 Save key
               </button>
             </>
@@ -123,37 +115,6 @@ export function Destiny() {
             </>
           )}
         </>
-      )}
-      {cardId && (
-        <div className="game-screen-actions" role="group" aria-label="Save the Bungie.net API key">
-          <p className="card-status">Save the Bungie.net API key?</p>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void wrap(async () => {
-                const v = await gameDestinyAnswerKey(cardId, true);
-                setCardId(null);
-                return v;
-              })
-            }
-          >
-            Save
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void wrap(async () => {
-                const v = await gameDestinyAnswerKey(cardId, false);
-                setCardId(null);
-                return v;
-              })
-            }
-          >
-            Deny
-          </button>
-        </div>
       )}
       {view.note && (
         <p className="note" role="status">

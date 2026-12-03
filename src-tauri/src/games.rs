@@ -4,16 +4,14 @@
 //! gw2_api, eso_addon, osrs_hiscores, battlenet, destiny_api, game_watch_poe,
 //! game_watch_elite, factorio_mod, factorio_state, stardew_saves,
 //! game_watch_minecraft, game_watch_rl}`. View models mirror the cabin's
-//! wording. API keys go through a credentials park into the OS keychain and
-//! never appear in a response or cache file.
+//! wording. A typed API key goes straight into the OS keychain and never
+//! appears in a response or cache file.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use grokhub_agent::harness::{self as hx, ParkRequest};
+use grokhub_agent::harness as hx;
 use grokhub_core::battlenet::{self as bnet, BnetGame, WowFlavor};
 use grokhub_core::brand;
 use grokhub_core::destiny_api::{
@@ -46,9 +44,6 @@ const WOW_EMPTY_SAVED: &str =
     "Log in, then /reload or log out: WoW saves addon data then, and it shows here.";
 const FACTORIO_WARNING: &str = "Any mod moves a save to Factorio's modded achievement track, so Steam achievements stop for saves played with it, and in multiplayer every player needs it. Best for single-player. Factorio asks you to enable it after install.";
 const MINECRAFT_LAUNCHER_APP_ID: u32 = 1672970;
-
-/// How long a GW2 key card waits before it counts as Deny.
-pub const KEY_CARD_WAIT: Duration = hx::APPROVAL_TTL;
 
 // --- WoW -------------------------------------------------------------------
 
@@ -503,109 +498,19 @@ pub fn gw2_refresh_offline_row(config_dir: &Path, now_ms: u64) -> Gw2View {
     v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Gw2KeyCard {
-    pub id: String,
-    pub action: String,
-}
-
-type Gw2Waiter = (PathBuf, JoinHandle<Result<(), String>>);
-static GW2_KEY_WAITERS: Mutex<Option<HashMap<String, Gw2Waiter>>> = Mutex::new(None);
-
-/// Post the credentials card; Approve seals the key into the keychain.
-pub fn gw2_start_key(config_dir: &Path, key: String) -> Result<Gw2KeyCard, String> {
-    let key = key.trim().to_string();
+/// Save a typed GW2 key to the keychain at once, then read the account.
+pub fn gw2_save_key(config_dir: &Path, key: &str, now_ms: u64) -> Result<Gw2View, String> {
+    let key = key.trim();
     if key.is_empty() {
         return Err("Type the Guild Wars 2 API key first.".into());
     }
-    if !gw2::looks_like_key(&key) {
+    if !gw2::looks_like_key(key) {
         return Err("That doesn't look like a Guild Wars 2 API key.".into());
     }
-    let id = format!("gw2-key-{}", grokhub_core::pkce::oauth_nonce());
-    let action = "Save the Guild Wars 2 API key".to_string();
-    hx::post_park(
-        config_dir,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "game_gw2".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, config) = (id.clone(), config_dir.to_path_buf());
-        move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err("Nothing saved. The Guild Wars 2 key was denied.".into());
-            }
-            gw2_store_key(Some(&key))
-        }
-    });
-    GW2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config_dir.to_path_buf(), waiter));
-    Ok(Gw2KeyCard { id, action })
-}
-
-/// Save or Deny on the GW2 credentials card.
-pub fn gw2_answer_key(
-    config_dir: &Path,
-    id: &str,
-    approve: bool,
-    now_ms: u64,
-) -> Result<Gw2View, String> {
-    let (park_dir, waiter) = GW2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&park_dir, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(())) => {
-            if approve {
-                "Key saved. Reading your account...".to_string()
-            } else {
-                "Nothing saved. The Guild Wars 2 key was denied.".to_string()
-            }
-        }
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
-    };
-    let mut view = if approve && gw2_load_key().is_some() {
-        match gw2_refresh(config_dir, now_ms) {
-            Ok(mut v) => {
-                if v.note.is_empty() {
-                    v.note = status;
-                }
-                v
-            }
-            Err(_) => {
-                let mut v = gw2_view(config_dir, now_ms);
-                v.note = status;
-                v
-            }
-        }
-    } else {
-        let mut v = gw2_view(config_dir, now_ms);
-        v.note = status;
-        v
-    };
-    if !approve {
-        view.has_key = gw2_load_key().is_some();
+    gw2_store_key(Some(key))?;
+    let mut view = gw2_refresh(config_dir, now_ms).unwrap_or_else(|_| gw2_view(config_dir, now_ms));
+    if view.note.is_empty() {
+        view.note = "Key saved. Reading your account...".into();
     }
     Ok(view)
 }
@@ -1134,94 +1039,21 @@ pub fn destiny_refresh_offline_row(config_dir: &Path, now_ms: u64) -> DestinyVie
     v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DestinyKeyCard {
-    pub id: String,
-    pub action: String,
-}
-
-type D2Waiter = (PathBuf, JoinHandle<Result<(), String>>);
-static D2_KEY_WAITERS: Mutex<Option<HashMap<String, D2Waiter>>> = Mutex::new(None);
-
-pub fn destiny_start_key(config_dir: &Path, key: String) -> Result<DestinyKeyCard, String> {
-    let key = key.trim().to_string();
+/// Save a typed Bungie.net key to the keychain at once.
+pub fn destiny_save_key(config_dir: &Path, key: &str, now_ms: u64) -> Result<DestinyView, String> {
+    let key = key.trim();
     if key.is_empty() {
         return Err("Type the Bungie.net API key first.".into());
     }
-    if !d2::looks_like_key(&key) {
+    if !d2::looks_like_key(key) {
         return Err(
             "That doesn't look like a Bungie.net API key: it's 32 letters and numbers on your application page."
                 .into(),
         );
     }
-    let id = format!("destiny-key-{}", grokhub_core::pkce::oauth_nonce());
-    let action = "Save the Bungie.net API key".to_string();
-    hx::post_park(
-        config_dir,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "game_destiny".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, config) = (id.clone(), config_dir.to_path_buf());
-        move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err("Nothing saved. The Bungie.net key was denied.".into());
-            }
-            destiny_store_key(Some(&key))
-        }
-    });
-    D2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config_dir.to_path_buf(), waiter));
-    Ok(DestinyKeyCard { id, action })
-}
-
-pub fn destiny_answer_key(
-    config_dir: &Path,
-    id: &str,
-    approve: bool,
-    now_ms: u64,
-) -> Result<DestinyView, String> {
-    let (park_dir, waiter) = D2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&park_dir, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(())) => {
-            if approve {
-                "Key saved.".to_string()
-            } else {
-                "Nothing saved. The Bungie.net key was denied.".to_string()
-            }
-        }
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
-    };
+    destiny_store_key(Some(key))?;
     let mut view = destiny_view(config_dir, now_ms);
-    view.note = status;
-    if !approve {
-        view.has_key = destiny_load_key().is_some();
-    }
+    view.note = "Key saved.".into();
     Ok(view)
 }
 

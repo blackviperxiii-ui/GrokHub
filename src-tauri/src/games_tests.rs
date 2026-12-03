@@ -133,25 +133,26 @@ fn gw2_status_and_offline_row() {
 }
 
 #[test]
-fn gw2_credentials_card_save_and_deny() {
+fn gw2_key_saves_at_once_with_no_card() {
     let dir = temp("gw2-card");
     let _pin = grokhub_agent::perm::ConfigGuard::set(dir.clone());
     *TEST_GW2_KEY.lock().unwrap() = None;
 
-    let bad = gw2_start_key(&dir, "hunter2".into());
-    assert!(bad.unwrap_err().contains("doesn't look like"));
+    let bad = gw2_save_key(&dir, "hunter2", 0);
+    assert_eq!(
+        bad.unwrap_err(),
+        "That doesn't look like a Guild Wars 2 API key."
+    );
+    let empty = gw2_save_key(&dir, "   ", 0);
+    assert_eq!(empty.unwrap_err(), "Type the Guild Wars 2 API key first.");
+    assert!(TEST_GW2_KEY.lock().unwrap().is_none());
+    assert!(hx::pending_parks(&dir).is_empty());
 
     let key = "ABCDEF01-2345-6789-ABCD-EF0123456789ABCDEF01-2345-6789-ABCD-EF0123456789";
-    let card = gw2_start_key(&dir, key.into()).expect("card");
-    assert_eq!(card.action, "Save the Guild Wars 2 API key");
-    let denied = gw2_answer_key(&dir, &card.id, false, 0).expect("deny");
-    assert!(denied.note.contains("denied") || denied.note.contains("Nothing saved"));
-    assert!(!denied.has_key);
-
-    let card = gw2_start_key(&dir, key.into()).expect("card2");
-    let saved = gw2_answer_key(&dir, &card.id, true, 0).expect("save");
+    let saved = gw2_save_key(&dir, &format!("  {key}  "), 0).expect("save");
     assert!(saved.has_key);
-    assert!(TEST_GW2_KEY.lock().unwrap().is_some());
+    assert_eq!(TEST_GW2_KEY.lock().unwrap().as_deref(), Some(key));
+    assert!(hx::pending_parks(&dir).is_empty());
 
     let removed = gw2_remove_key(&dir, 0).expect("remove");
     assert!(!removed.has_key);
@@ -277,25 +278,25 @@ fn destiny_status_key_name_and_offline_row() {
 }
 
 #[test]
-fn destiny_credentials_card_and_name() {
+fn destiny_key_saves_at_once_with_no_card_and_name() {
     let dir = temp("d2-card");
     let _pin = grokhub_agent::perm::ConfigGuard::set(dir.clone());
     *TEST_D2_KEY.lock().unwrap() = None;
 
-    let bad = destiny_start_key(&dir, "hunter2".into());
-    assert!(bad.unwrap_err().contains("doesn't look like"));
+    let bad = destiny_save_key(&dir, "hunter2", 0);
+    assert_eq!(
+        bad.unwrap_err(),
+        "That doesn't look like a Bungie.net API key: it's 32 letters and numbers on your application page."
+    );
+    assert!(TEST_D2_KEY.lock().unwrap().is_none());
+    assert!(hx::pending_parks(&dir).is_empty());
 
     let key = "0123456789abcdef0123456789abcdef";
-    let card = destiny_start_key(&dir, key.into()).expect("card");
-    assert_eq!(card.action, "Save the Bungie.net API key");
-    let denied = destiny_answer_key(&dir, &card.id, false, 0).expect("deny");
-    assert!(denied.note.contains("denied") || denied.note.contains("Nothing saved"));
-    assert!(!denied.has_key);
-
-    let card = destiny_start_key(&dir, key.into()).expect("card2");
-    let saved = destiny_answer_key(&dir, &card.id, true, 0).expect("save");
+    let saved = destiny_save_key(&dir, key, 0).expect("save");
     assert!(saved.has_key);
-    assert!(TEST_D2_KEY.lock().unwrap().is_some());
+    assert_eq!(saved.note, "Key saved.");
+    assert_eq!(TEST_D2_KEY.lock().unwrap().as_deref(), Some(key));
+    assert!(hx::pending_parks(&dir).is_empty());
 
     let named = destiny_save_name(&dir, "Tester#42", 0);
     assert!(named.unwrap_err().contains("four-digit"));
