@@ -75,7 +75,7 @@ pub fn kit_here() -> Option<Kit> {
 /// The tool an on-device turn draws with.
 pub const TOOL: &str = crate::tools::registry::IMAGE_GENERATE;
 /// Told to the device when this computer can draw.
-pub const CAN_DRAW: &str = "[Pictures] You can draw pictures here: for a picture, call image_generate with a prompt you write. Never say you can't make images, and never answer with emoji instead of calling image_generate.";
+pub const CAN_DRAW: &str = "[Pictures] You can draw pictures here: for a picture, call image_generate with a prompt you write. Never say you can't make images, and never answer with emoji instead of calling image_generate. Write the prompt as a plain description of what to draw, never a list of what it must not show.";
 /// Added when the newest ask is for a picture.
 pub const ASKED: &str = "They want one now.";
 /// Told to the device on a picture ask when nothing here can draw yet.
@@ -337,18 +337,21 @@ pub fn make(
         &out,
     )
     .ok_or_else(|| NOT_SET_UP.to_string())?;
-    let mut cmd = Command::new(&kit.cli);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    grokhub_core::proc_util::hide_windows_console(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Couldn't start the picture engine: {e}"))?;
-    if let Err(e) = wait(child, DRAW_TIMEOUT, stop) {
+    if let Err(first) = draw(&kit.cli, &args, stop) {
         let _ = std::fs::remove_file(&out);
-        return Err(e);
+        // A run that stopped inside generation (the model loaded, then
+        // "generate failed") most often ran out of graphics memory: try once
+        // more with lighter settings before saying what to do.
+        if !first.starts_with(ENGINE_STOPPED) {
+            return Err(first);
+        }
+        if let Err(again) = draw(&kit.cli, &ie::low_memory_args(&args), stop) {
+            let _ = std::fs::remove_file(&out);
+            if !again.starts_with(ENGINE_STOPPED) {
+                return Err(again);
+            }
+            return Err(format!("{again} {RETRY_FAILED}"));
+        }
     }
     if !out.is_file() {
         return Err("The picture engine finished without a picture.".into());
@@ -376,6 +379,25 @@ pub fn make(
     Ok(out)
 }
 
+/// How a failed engine run's message opens.
+pub const ENGINE_STOPPED: &str = "The picture engine stopped";
+/// Said after a picture failed twice, the second time with lighter settings.
+pub const RETRY_FAILED: &str = "It failed again with lighter settings, so it most likely ran out of graphics memory: close a game or a big app using the graphics card and ask again. If it keeps failing, update the graphics driver.";
+
+/// One `sd-cli` run with `args`, waited out.
+fn draw(cli: &Path, args: &[String], stop: &dyn Fn() -> bool) -> Result<(), String> {
+    let mut cmd = Command::new(cli);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    grokhub_core::proc_util::hide_windows_console(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn't start the picture engine: {e}"))?;
+    wait(child, DRAW_TIMEOUT, stop)
+}
+
 /// Wait for a child, killing it on `stop` or after `limit`. A failed exit
 /// names the last line it printed.
 fn wait(mut child: Child, limit: Duration, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -401,10 +423,12 @@ fn wait(mut child: Child, limit: Duration, stop: &dyn Fn() -> bool) -> Result<()
                 let err = stderr_reader
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
-                let last = err.lines().rev().find(|l| !l.trim().is_empty());
+                // The line that names the cause, not sd-cli's closing
+                // "generate failed".
+                let cause = ie::engine_failure(&err);
                 return Err(format!(
-                    "The picture engine stopped ({status}){}",
-                    last.map(|l| format!(": {}", l.trim())).unwrap_or_default()
+                    "{ENGINE_STOPPED} ({status}){}",
+                    cause.map(|l| format!(": {l}")).unwrap_or_default()
                 ));
             }
             Ok(None) if stop() => {
@@ -837,5 +861,37 @@ mod tests {
             "{:?}",
             began.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_draw_names_the_memory_error_and_the_lighter_run_draws() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("grokhub-draw-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cli = root.join("sd-cli");
+        // Fails like a card out of memory unless asked for tiled decoding.
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ntiled=0; out=\nwhile [ $# -gt 0 ]; do [ \"$1\" = --vae-tiling ] && tiled=1; [ \"$1\" = -o ] && out=\"$2\"; shift; done\nif [ $tiled = 1 ]; then printf '\\211PNG' > \"$out\"; exit 0; fi\necho '[ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed.' >&2\necho '[ERROR] main.cpp:928 - generate failed' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = root.join("a.png");
+        let args: Vec<String> = ["--diffusion-fa", "-o", &out.display().to_string()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let first = draw(&cli, &args, &|| false).unwrap_err();
+        assert!(first.starts_with(ENGINE_STOPPED), "{first}");
+        assert!(
+            first.ends_with(": [ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed."),
+            "{first}"
+        );
+        assert!(!out.is_file());
+        draw(&cli, &ie::low_memory_args(&args), &|| false).unwrap();
+        assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

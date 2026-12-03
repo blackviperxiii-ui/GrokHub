@@ -2277,6 +2277,17 @@ fn on_disk(config_dir: &Path) -> Vec<(&'static LocalModel, PathBuf)> {
     super::local_swap::with_own(super::local_swap::on_disk(&dirs), &own_files(config_dir))
 }
 
+/// An 18+ turn has an uncensored chat model here: the pick is an
+/// abliterated or Heretic build, or one is on disk for the swap planner to
+/// hand the turn to. No model at all counts as ready here: the "none set
+/// up" line covers that.
+pub fn uncensored_ready(config_dir: &Path) -> bool {
+    let Some(paths) = resolve_paths(config_dir) else {
+        return true;
+    };
+    super::local_swap::uncensored_ready(&paths.model, &on_disk(config_dir))
+}
+
 /// The running server loaded a drafter file beside its model.
 fn loaded_paired(s: &Sidecar) -> bool {
     s.launch
