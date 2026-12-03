@@ -1,0 +1,98 @@
+/* Workboard card drag: a grip button, an amber placeholder where the card
+   was, a red drop line above the spot it lands, and a panel-colored preview. */
+
+.workboard.page-shell .card.board-card {
+  position: relative;
+  cursor: grab;
+}
+
+.workboard.page-shell .card.board-card:has(> .card-grip) .work-head {
+  padding-right: var(--space-24);
+}
+
+.workboard.page-shell .card-grip {
+  position: absolute;
+  top: var(--space-8);
+  right: var(--space-8);
+  display: inline-grid;
+  place-items: center;
+  width: var(--space-24);
+  height: var(--space-24);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-body);
+  line-height: 1;
+  cursor: grab;
+  opacity: 0.6;
+  touch-action: none;
+}
+
+.workboard.page-shell .card-grip:hover:not(:disabled),
+.workboard.page-shell .card-grip:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: var(--red-wash);
+}
+
+.workboard.page-shell .card-grip:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 1px;
+}
+
+.workboard.page-shell .card-grip:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+
+.workboard.page-shell .card.board-card[data-dragging="yes"] {
+  border-style: dashed;
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 8%, var(--panel));
+  box-shadow: none;
+}
+
+.workboard.page-shell .card.board-card[data-dragging="yes"] > * {
+  opacity: 0.3;
+}
+
+.workboard.page-shell .card.board-card[data-drop-above="yes"]::before {
+  content: "";
+  position: absolute;
+  top: calc(var(--space-4) * -1 - 2px);
+  right: 0;
+  left: 0;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--red);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--amber) 45%, transparent);
+  pointer-events: none;
+}
+
+.workboard.page-shell .board-column[data-over="yes"] {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, var(--panel));
+}
+
+.board-card-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  box-sizing: border-box;
+  max-height: calc(var(--space-48) * 2);
+  padding: var(--space-12);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--red) 62%, var(--border));
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--elev-2), var(--amber-glow);
+  color: var(--text);
+  cursor: grabbing;
+}
+
+.board-card-preview .card-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
