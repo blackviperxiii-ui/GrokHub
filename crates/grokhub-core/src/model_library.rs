@@ -364,7 +364,12 @@ mod tests {
         assert_eq!(video.tab(), ModelTab::Image);
         assert_eq!(good_for(video.model), "Makes short videos on this PC.");
         assert!(row_line(video).contains(" · Video gen"));
-        assert!(row_line(by_id(&rows, "qwen2.5-coder-7b-heretic-q4_k_m")).contains(" · Coding"));
+        assert!(
+            row_line(by_id(&rows, "qwen2.5-coder-7b-heretic-q4_k_m")).contains(" · General chat")
+        );
+        assert!(
+            row_line(by_id(&rows, "openai-gpt-oss-20b-heretic-mxfp4_moe")).contains(" · Coding")
+        );
         assert!(empty_tab_line(ModelTab::Image).starts_with("No image models yet"));
     }
 

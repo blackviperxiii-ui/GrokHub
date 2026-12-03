@@ -125,6 +125,7 @@ mod tests {
             .iter()
             .all(|x| local_skills::skill(x, TaskKind::Code) >= 70));
         assert!(!ids(&w).contains(&MID));
+        assert!(!ids(&w).contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
         // Three models code at 74: the lightest of them comes first.
         let at74: Vec<_> = w
             .iter()
