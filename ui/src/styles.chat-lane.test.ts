@@ -38,7 +38,7 @@ describe("styles.css chat lane", () => {
 
   it("leaves .log with its modest base padding only", () => {
     expect(rules(".log")).toContain(
-      "flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 4px 2px 8px;",
+      "flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; padding: 4px 2px 8px;",
     );
   });
 
@@ -60,5 +60,28 @@ describe("styles.css chat lane", () => {
     expect(wide).toContain("width: clamp(320px, 20cqi, 420px);");
     expect(wide).toContain("width: clamp(260px, 16cqi, 360px);");
     expect(wide).toContain("width: clamp(240px, 16cqi, 360px);");
+  });
+
+  it("keeps the Hangout thread from scrolling sideways, with scroll only inside code and tables", () => {
+    expect(rules(".log")[0]).toContain("min-width: 0;");
+    expect(rules(".log")[0]).toContain("overflow-x: hidden;");
+    expect(rules(".nyx-row")[0]).toContain("min-width: 0;");
+    expect(rules(".msg-block")[0]).toContain("min-width: 0;");
+    expect(rules(".msg-row")[0]).toContain("min-width: 0;");
+    expect(rules(".bubble")[0]).toContain("overflow-wrap: anywhere;");
+    expect(rules(".msg-block .bubble")[0]).toContain("min-width: 0;");
+    expect(rules(".md-code")[0]).toContain("min-width: 0;");
+    expect(rules(".md-code")[0]).toContain("max-width: 100%;");
+    expect(rules(".md-code pre")[0]).toContain("overflow-x: auto;");
+    expect(rules(".md-code pre")[0]).toContain("min-width: 0;");
+    expect(rules(".md-table-wrap")[0]).toContain("min-width: 0;");
+    expect(rules(".md-table-wrap")[0]).toContain("overflow-x: auto;");
+    expect(rules(".md-table-wrap")[0]).toContain("max-width: 100%;");
+    const media = rules(".log img, .log video").concat(rules(".log .card-picture, .log .card-video, .log img, .log video"));
+    expect(media.some((body) => body.includes("max-width: 100%;"))).toBe(true);
+    expect(rules(".msg-block.user .msg-actions")[0]).toContain("right: 0;");
+    expect(rules(".msg-block.user .msg-actions")[0]).toContain("left: auto;");
+    expect(rules(".msg-block.assistant .msg-actions")[0]).toContain("left: 0;");
+    expect(rules(".msg-block.assistant .msg-actions")[0]).toContain("right: auto;");
   });
 });
