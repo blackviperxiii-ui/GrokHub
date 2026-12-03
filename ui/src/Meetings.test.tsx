@@ -2,7 +2,16 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeetingsAct, MeetingsPage } from "./api";
-import { MEETINGS_EMPTY, Meetings, REDACT_PII_HINT, REDACT_PII_TITLE } from "./Meetings";
+import {
+  JOIN_NEEDED,
+  MEETINGS_EMPTY,
+  MEETINGS_EMPTY_READY,
+  Meetings,
+  RECORD_NEEDED,
+  REDACT_PII_HINT,
+  REDACT_PII_TITLE,
+  meetingWhen,
+} from "./Meetings";
 
 const api = vi.hoisted(() => ({
   getMeetings: vi.fn<(query?: string) => Promise<MeetingsPage>>(),
@@ -129,8 +138,8 @@ describe("Meetings", () => {
     );
     expect(await screen.findByText("Live · Standup")).toBeInTheDocument();
 
-    await userEvent.type(screen.getByLabelText("Live notes (follow)"), "Ship Friday");
-    await userEvent.click(screen.getByRole("button", { name: "Update notes" }));
+    await userEvent.type(screen.getByLabelText("Live notes"), "Ship Friday");
+    await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     await waitFor(() =>
       expect(api.meetingsAct).toHaveBeenCalledWith(
         { kind: "followNotes", notes: "Ship Friday" },
@@ -225,5 +234,188 @@ describe("Meetings", () => {
       "aria-checked",
       "true",
     );
+  });
+
+  const READY = { join: true, record: true, redactPii: false };
+  function liveMeeting(liveNotes = "", over: Partial<MeetingsPage> = {}): MeetingsPage {
+    return emptyPage({
+      consent: READY,
+      live: {
+        id: "mtg1",
+        title: "Standup",
+        status: "live",
+        startedMs: 1,
+        endedMs: null,
+        liveNotes,
+        transcript: [],
+      },
+      ...over,
+    });
+  }
+
+  it("keeps unsaved live notes when a Talk line is sent", async () => {
+    api.getMeetings.mockResolvedValue(liveMeeting());
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting());
+    render(<Meetings />);
+    const notes = await screen.findByLabelText("Live notes");
+    await userEvent.type(notes, "Draft decision");
+    await userEvent.type(screen.getByLabelText("In-meeting Talk"), "Any blockers?");
+    await userEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "talk", text: "Any blockers?" }, ""),
+    );
+    await waitFor(() => expect(screen.getByLabelText("In-meeting Talk")).toHaveValue(""));
+    expect(screen.getByLabelText("Live notes")).toHaveValue("Draft decision");
+  });
+
+  it("saves unsaved notes before ending the meeting so they are not lost", async () => {
+    api.getMeetings.mockResolvedValue(liveMeeting("Ship Friday"));
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting("Ship Friday\nAction: write docs"));
+    api.meetingsAct.mockResolvedValueOnce(emptyPage({ consent: READY }));
+    render(<Meetings />);
+    const notes = await screen.findByLabelText("Live notes");
+    expect(notes).toHaveValue("Ship Friday");
+    await userEvent.type(notes, "{Enter}Action: write docs");
+    await userEvent.click(screen.getByRole("button", { name: "End meeting" }));
+    await waitFor(() => expect(api.meetingsAct).toHaveBeenCalledTimes(2));
+    expect(api.meetingsAct.mock.calls[0]).toEqual([
+      { kind: "followNotes", notes: "Ship Friday\nAction: write docs" },
+      "",
+    ]);
+    expect(api.meetingsAct.mock.calls[1]).toEqual([{ kind: "end" }, ""]);
+  });
+
+  it("ends without a notes save when the notes are unchanged", async () => {
+    api.getMeetings.mockResolvedValue(liveMeeting("Ship Friday"));
+    api.meetingsAct.mockResolvedValueOnce(emptyPage({ consent: READY }));
+    render(<Meetings />);
+    await screen.findByLabelText("Live notes");
+    await userEvent.click(screen.getByRole("button", { name: "End meeting" }));
+    await waitFor(() => expect(api.meetingsAct).toHaveBeenCalledTimes(1));
+    expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "end" }, "");
+  });
+
+  it("clears the hits when the search box is emptied", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY }));
+    api.meetingsAct.mockResolvedValueOnce(
+      emptyPage({
+        consent: READY,
+        query: "blockers",
+        hits: [
+          {
+            meetingId: "mtg1",
+            meetingTitle: "Standup",
+            lineId: "l2",
+            kind: "talk",
+            speaker: "",
+            text: "Any blockers?",
+            atMs: 3,
+          },
+        ],
+      }),
+    );
+    render(<Meetings />);
+    const box = await screen.findByLabelText("Search transcripts");
+    await userEvent.type(box, "blockers");
+    await userEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText(/Any blockers\?/)).toBeInTheDocument();
+    await userEvent.clear(box);
+    expect(screen.queryByText(/Any blockers\?/)).toBeNull();
+    expect(screen.getByText(MEETINGS_EMPTY_READY)).toBeInTheDocument();
+  });
+
+  it("names the searched phrase in No matches and does not change it while typing", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY }));
+    api.meetingsAct.mockResolvedValueOnce(emptyPage({ consent: READY, query: "zzz" }));
+    render(<Meetings />);
+    const box = await screen.findByLabelText("Search transcripts");
+    expect(screen.queryByText(/No matches/)).toBeNull();
+    await userEvent.type(box, "zzz");
+    expect(screen.queryByText(/No matches/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("No matches for “zzz”.")).toBeInTheDocument();
+    await userEvent.type(box, "q");
+    expect(screen.getByText("No matches for “zzz”.")).toBeInTheDocument();
+  });
+
+  it("says why Start is disabled until Join is allowed, and why Talk is until Record is", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage());
+    const { unmount } = render(<Meetings />);
+    expect(await screen.findByText(JOIN_NEEDED)).toBeInTheDocument();
+    unmount();
+
+    api.getMeetings.mockResolvedValue(
+      liveMeeting("", { consent: { join: true, record: false, redactPii: false } }),
+    );
+    render(<Meetings />);
+    expect(await screen.findByText(RECORD_NEEDED)).toBeInTheDocument();
+    expect(screen.queryByText(JOIN_NEEDED)).toBeNull();
+    expect(screen.getByRole("button", { name: "Save notes" })).toBeDisabled();
+  });
+
+  it("offers a start-one-above empty state once Join and Record are allowed", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY }));
+    render(<Meetings />);
+    expect(await screen.findByText("No past meetings yet. Start one above and it will show up here.")).toBeInTheDocument();
+    expect(screen.queryByText(MEETINGS_EMPTY)).toBeNull();
+  });
+
+  it("shows when a past meeting ran and for how long", async () => {
+    const start = Date.UTC(2026, 11, 1, 12, 0);
+    api.getMeetings.mockResolvedValue(
+      emptyPage({
+        past: [
+          {
+            id: "mtg1",
+            title: "Standup",
+            status: "ended",
+            startedMs: start,
+            endedMs: start + 45 * 60000,
+            liveNotes: "",
+            transcript: [],
+          },
+        ],
+      }),
+    );
+    render(<Meetings />);
+    const line = await screen.findByText(/· 45 min$/);
+    expect(line.textContent).toMatch(/Dec [12], 2026/);
+    expect(meetingWhen(start, start + 20000)).toMatch(/· under a minute$/);
+    expect(meetingWhen(start, null)).not.toMatch(/·/);
+  });
+
+  it("confirms Copy action items, and says so when the clipboard refuses", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const past = {
+      id: "mtg1",
+      title: "Standup",
+      status: "ended",
+      startedMs: 1,
+      endedMs: 2,
+      liveNotes: "",
+      transcript: [],
+      actionItems: [{ owner: "user", action: "file the bug", due: "Friday", sourceQuote: "q" }],
+    };
+    api.getMeetings.mockResolvedValue(emptyPage({ past: [past] }));
+    render(<Meetings />);
+    await userEvent.click(await screen.findByRole("button", { name: "Copy action items" }));
+    expect(writeText).toHaveBeenCalledWith("user: file the bug, due Friday");
+    expect(await screen.findByText("Copied.")).toBeInTheDocument();
+
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    await userEvent.click(screen.getByRole("button", { name: "Copy action items" }));
+    expect(await screen.findByText("Could not copy.")).toBeInTheDocument();
+  });
+
+  it("shows the load error with Try again, and keeps Allow off until it loads", async () => {
+    api.getMeetings.mockRejectedValueOnce("meetings.json: bad").mockResolvedValue(emptyPage());
+    render(<Meetings />);
+    expect(await screen.findByText("meetings.json: bad")).toBeInTheDocument();
+    for (const b of screen.getAllByRole("button", { name: "Allow" })) expect(b).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(MEETINGS_EMPTY)).toBeInTheDocument();
+    expect(screen.queryByText("meetings.json: bad")).toBeNull();
+    expect(api.getMeetings).toHaveBeenCalledTimes(2);
   });
 });
