@@ -1681,6 +1681,12 @@ fn is_coding_model_matches_catalog_coding_models() {
     assert!(is_coding_model(Path::new(
         "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
     )));
+    assert!(is_coding_model(Path::new(
+        "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
+    )));
+    assert!(!is_coding_model(Path::new(
+        "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
+    )));
     assert!(!is_coding_model(Path::new(
         "Qwen3.5-9B-Ultra-Uncensored-Heretic-Q4_K_M.gguf"
     )));

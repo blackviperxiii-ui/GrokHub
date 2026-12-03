@@ -1303,5 +1303,87 @@ fn every_catalog_coding_model_is_abliterated() {
     let ids: Vec<_> = coding.iter().map(|m| m.id).collect();
     assert!(ids.iter().any(|id| id.contains("qwen3-coder")));
     assert!(ids.iter().any(|id| id.contains("devstral")));
+    assert!(ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
+    assert!(!ids.contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
     assert!(!ids.iter().any(|id| id.contains("hermes")));
+}
+
+#[test]
+fn coding_routing_prefers_gpt_oss_heretic_over_stock_and_excludes_qwen25_coder_7b() {
+    use crate::route::local::{best_local_for_heavy, is_coding_local_id};
+
+    // Qwen2.5-Coder-7B cannot reliably emit structured tool calls and is excluded from coding picks.
+    assert!(!is_coding_local_id("qwen2.5-coder-7b-heretic-q4_k_m"));
+    assert!(!is_coding_local_id("local:qwen2.5-coder:7b"));
+    assert!(!is_coding_local_id(
+        "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
+    ));
+
+    // Only the heretic gpt-oss row qualifies as a coding local pick; stock gpt-oss does not.
+    assert!(is_coding_local_id("openai-gpt-oss-20b-heretic-mxfp4_moe"));
+    assert!(is_coding_local_id("local:gpt-oss-20b-heretic"));
+    assert!(is_coding_local_id(
+        "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
+    ));
+    assert!(!is_coding_local_id("local:gpt-oss:20b"));
+
+    let mut reg = Registry::default();
+    reg.entitlement.credential = Credential::ApiKey;
+    let stock = ModelMeta {
+        id: "local:gpt-oss:20b".into(),
+        context_length: Some(32_768),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    let heretic = ModelMeta {
+        id: "openai-gpt-oss-20b-heretic-mxfp4_moe".into(),
+        context_length: Some(32_768),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    };
+    reg.apply_refresh(
+        &[Listing::new(
+            SourceKind::Local,
+            vec![stock.clone(), heretic.clone()],
+        )],
+        &[],
+        1_000,
+    );
+    let profiles = BTreeMap::new();
+    let table = RoutingTable::default();
+
+    // Tie-breaker in best_local_for_heavy prefers the heretic row over stock.
+    assert_eq!(
+        best_local_for_heavy(
+            &["local:gpt-oss:20b", "openai-gpt-oss-20b-heretic-mxfp4_moe"],
+            &profiles,
+            &reg,
+        ),
+        Some("openai-gpt-oss-20b-heretic-mxfp4_moe")
+    );
+
+    // Code local-only routing picks the heretic gpt-oss row, never stock gpt-oss.
+    let gate = LocalGate {
+        enabled: true,
+        tier: "local:gpt-oss:20b".into(),
+        capacity: LocalCapacity {
+            ready: true,
+            level: grokhub_core::local_governor::Level::Normal,
+        },
+        ..LocalGate::default()
+    };
+    let input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.5,
+        needs_tools: true,
+        local: gate,
+        code_local_only: true,
+        text: "fix the build error",
+        ..RouteInput::default()
+    };
+    let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
+    assert!(!route.no_route);
+    assert_eq!(route.model, "openai-gpt-oss-20b-heretic-mxfp4_moe");
 }

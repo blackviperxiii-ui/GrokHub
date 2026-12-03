@@ -565,8 +565,26 @@ pub fn meets_heavy_skill_bar(
         && native_tool_support(profile, meta)
 }
 
+/// True when `id` names a heretic catalog row or carries a heretic build tag.
+pub fn is_heretic_local_id(id: &str) -> bool {
+    let bare = id.trim().strip_prefix(LOCAL_PREFIX).unwrap_or(id.trim());
+    if let Some(m) = grokhub_core::local_setup::model_by_id(bare) {
+        return m.abliterated.is_some_and(|a| a.method == "heretic");
+    }
+    bare.to_ascii_lowercase().contains("heretic")
+}
+
+fn is_abliterated_local_id(id: &str) -> bool {
+    let bare = id.trim().strip_prefix(LOCAL_PREFIX).unwrap_or(id.trim());
+    if let Some(m) = grokhub_core::local_setup::model_by_id(bare) {
+        return m.abliterated.is_some();
+    }
+    grokhub_core::local_setup::file_is_uncensored(bare)
+}
+
 /// Pick the strongest local candidate by capability (`native_tool_support`,
-/// parameter size, context length).
+/// parameter size, context length), preferring coding-tagged and heretic rows
+/// on ties (so the heretic `gpt-oss` row wins over stock `gpt-oss`).
 pub fn best_local_for_heavy<'a>(
     candidates: &[&'a str],
     profiles: &std::collections::BTreeMap<String, ModelProfile>,
@@ -579,6 +597,9 @@ pub fn best_local_for_heavy<'a>(
         let mb = reg.get(b).map(|r| &r.meta);
         local_capability_rank(a, pa, ma)
             .cmp(&local_capability_rank(b, pb, mb))
+            .then_with(|| is_coding_local_id(a).cmp(&is_coding_local_id(b)))
+            .then_with(|| is_heretic_local_id(a).cmp(&is_heretic_local_id(b)))
+            .then_with(|| is_abliterated_local_id(a).cmp(&is_abliterated_local_id(b)))
             .then_with(|| b.cmp(a))
     })
 }
@@ -670,6 +691,11 @@ pub fn is_coding_local_id(id: &str) -> bool {
             let cat = coding_key(m.id);
             let name = coding_key(m.name);
             let file = coding_key(m.file);
+            // Stock gpt-oss builds suffered Harmony tool-call parse failures;
+            // only the heretic/uncensored gpt-oss row qualifies for coding routing.
+            if cat.contains("gptoss") && !grokhub_core::local_setup::file_is_uncensored(bare) {
+                return false;
+            }
             (!needle.is_empty() && (cat.contains(&needle) || name.contains(&needle)))
                 || (!cat.is_empty() && needle.contains(&cat) && cat.len() >= 10)
                 || (!file.is_empty() && (file.contains(&needle) || needle.contains(&file)))
