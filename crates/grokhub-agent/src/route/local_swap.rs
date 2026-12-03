@@ -958,23 +958,15 @@ pub fn mode(stand_in: Option<StandIn>, scale: &Scale, dynamic: bool) -> local_sc
     }
 }
 
-/// What a model file's name says when its safety training was removed.
-pub const UNCENSORED_MARKS: [&str; 4] = ["abliterat", "uncensor", "decensor", "heretic"];
-
-/// `file` is an uncensored build: a catalog row with its `abliterated`
-/// record, or a third-party file whose name carries one of
-/// [`UNCENSORED_MARKS`]. A plain build (say a stock Hermes 4 from LM Studio)
-/// is not, and never takes an 18+ turn.
+/// `file` is an uncensored build, by the one rule the picker and every 18+
+/// path share ([`local_setup::file_is_uncensored`]): a catalog row's
+/// `abliterated` record, or a third-party file name with an uncensored mark.
+/// A plain build (say a stock Hermes 4 from LM Studio) is not, and never takes
+/// an 18+ turn.
 pub fn uncensored(file: &Path) -> bool {
-    if let Some(m) = catalog_for(file) {
-        return m.abliterated.is_some();
-    }
-    let name = file
-        .file_name()
+    file.file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    UNCENSORED_MARKS.iter().any(|w| name.contains(w))
+        .is_some_and(local_setup::file_is_uncensored)
 }
 
 /// The uncensored chat model on disk best at 18+ chat: one that fits the
@@ -993,7 +985,7 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
     let pick = |only_fitting: bool| {
         n.on_disk
             .iter()
-            .filter(|(m, _)| m.abliterated.is_some())
+            .filter(|(m, _)| m.uncensored())
             .filter(|(m, _)| !only_fitting || fits_now(*m))
             .max_by(|(a, _), (b, _)| {
                 local_skills::skill(a, TaskKind::Adult)
@@ -1011,7 +1003,7 @@ pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)])
     uncensored(home)
         || on_disk
             .iter()
-            .any(|(m, p)| m.abliterated.is_some() && p.is_file())
+            .any(|(m, p)| m.uncensored() && p.is_file())
 }
 
 pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {

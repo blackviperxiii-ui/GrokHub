@@ -1284,6 +1284,28 @@ pub(crate) fn turn_kind(class: &str, tokens: u64, text: &str, picture: bool) -> 
     super::local_task::kind(lane, tokens, text)
 }
 
+/// The task kind of a whole chat call. [`turn_kind`] reads only the newest
+/// message, but an 18+ chat stays 18+ on a clean follow-up ("keep going"):
+/// the call was kept on this computer because the chat holds an 18+ voice or
+/// explicit turns, so the model is chosen as an 18+ turn too, and a stock
+/// build that still refuses never answers it.
+pub(crate) fn request_kind(
+    class: &str,
+    tokens: u64,
+    text: &str,
+    picture: bool,
+    input: &[crate::client::InputItem],
+) -> Option<TaskKind> {
+    let kind = turn_kind(class, tokens, text, picture);
+    if kind.is_none() || kind == Some(TaskKind::Adult) {
+        return kind;
+    }
+    if super::adult::voice_on(input) || super::adult::explicit(input) {
+        return Some(TaskKind::Adult);
+    }
+    kind
+}
+
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
 /// agent loop can run them and round-trip results. Background classes stay
 /// text-only via [`serve`].
@@ -1313,7 +1335,7 @@ pub(super) fn serve_request_noting(
     let tokens = (text.len() as u64).div_ceil(4);
     let _need =
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
-    let kind = turn_kind(class_norm, tokens, &text, picture);
+    let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.

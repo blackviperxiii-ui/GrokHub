@@ -388,6 +388,10 @@ pub struct ModelRow {
     pub tok_s: String,
     pub license: String,
     pub badges: Vec<String>,
+    /// Its safety training was removed: the one tag every 18+ path goes by
+    /// (`local_setup::file_is_uncensored`). Hermes 4 14B shows it only as the
+    /// abliterated build.
+    pub uncensored: bool,
     pub bucket: &'static str,
     pub reason: String,
     pub preselected: bool,
@@ -431,14 +435,13 @@ fn row(p: &Profile, x: &Pick, bench: &BenchCache) -> ModelRow {
         tok_s: speed(p, m, bench),
         license: m.license.into(),
         badges: m.badges.iter().map(|b| b.to_string()).collect(),
+        uncensored: m.uncensored(),
         bucket: bucket_name(x.bucket),
         reason: x.reason.clone(),
         preselected: x.preselected,
         optional: m.optional,
     }
 }
-
-const ABLITERATED: [&str; 3] = ["abliterat", "uncensor", "decensor"];
 
 /// A model file the user found or named.
 pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) -> FileRow {
@@ -447,8 +450,7 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let third_party = !ls::local_models().iter().any(|m| m.file == name);
-    let lower = name.to_ascii_lowercase();
-    let abliterated = ABLITERATED.iter().any(|w| lower.contains(w));
+    let abliterated = ls::file_is_uncensored(&name);
     let shown = path.display().to_string();
     FileRow {
         // Every catalog build is abliterated, so a first-time pick of one sees
