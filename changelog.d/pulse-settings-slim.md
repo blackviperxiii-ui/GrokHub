@@ -1,0 +1,1 @@
+- Settings → Pulse: Steam sources share one SteamID row and one Check now instead of one per source, and the two Hobby rows that never changed anything are gone (stored hobby paths still load and are kept as they were).

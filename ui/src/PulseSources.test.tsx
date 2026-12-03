@@ -29,7 +29,7 @@ function view(over: Partial<PulseSourcesView> = {}): PulseSourcesView {
       rss: false,
     },
     askOffersEnabled: true,
-    hobbyPaths: { tips: true, projects: false },
+    hobbyPaths: { rust: true, dailyMax: 2 },
     releaseRadarOn: true,
     ...over,
   };
@@ -69,17 +69,17 @@ describe("PulseSources", () => {
     );
   });
 
-  it("shows an off hobby projects row as off", async () => {
+  it("has no hobby rows and keeps the stored hobby paths when a switch saves", async () => {
     api.getPulseSources.mockResolvedValue(view());
     render(<PulseSources />);
     await screen.findByText(SOURCES_NOTE);
-    expect(row("Hobby projects").getByRole("switch")).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-    expect(row("Hobby tips").getByRole("switch")).toHaveAttribute(
-      "aria-checked",
-      "true",
+    expect(screen.queryByRole("listitem", { name: "Hobby tips" })).toBeNull();
+    expect(screen.queryByRole("listitem", { name: "Hobby projects" })).toBeNull();
+    expect(screen.getAllByRole("switch")).toHaveLength(9);
+
+    await userEvent.click(row("Release radar").getByRole("switch"));
+    expect(api.savePulseSources).toHaveBeenCalledWith(
+      expect.objectContaining({ hobbyPaths: { rust: true, dailyMax: 2 } }),
     );
   });
 });
