@@ -3273,6 +3273,8 @@ export interface LocalModelRow {
   tokS: string;
   license: string;
   badges: string[];
+  /** Safety training removed: the tag every 18+ path goes by. */
+  uncensored: boolean;
   bucket: "recommended" | "maySlow" | "hidden";
   reason: string;
   preselected: boolean;

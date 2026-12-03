@@ -292,6 +292,64 @@ mod tests {
         }
     }
 
+    fn system(text: &str) -> InputItem {
+        InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText(text.into())],
+        }
+    }
+
+    fn assistant(text: &str) -> InputItem {
+        InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(text.into())],
+        }
+    }
+
+    #[test]
+    fn a_clean_follow_up_in_an_18_plus_chat_still_picks_its_model_as_an_18_plus_turn() {
+        use grokhub_core::local_skills::TaskKind;
+        let kind = |input: &[InputItem]| {
+            let (text, _) = super::super::live::last_user_text(input);
+            super::super::local::request_kind("chat:default", 10, &text, false, input)
+        };
+        // The newest message alone is plain chat.
+        assert_eq!(
+            super::super::local::turn_kind("chat:default", 10, "keep going", false),
+            Some(TaskKind::Chat)
+        );
+        // After an explicit ask and its reply it is an 18+ turn.
+        let history = vec![
+            user("lets make sexy nudie pics"),
+            assistant("Sure, here is the first one."),
+            user("keep going"),
+        ];
+        assert_eq!(kind(&history), Some(TaskKind::Adult));
+        // With an 18+ voice in the system prompt, even a first clean ask is.
+        let voiced = vec![
+            system(&format!("You are Muse. {}", adult_guard::ADULT_VOICE)),
+            user("hi there"),
+        ];
+        assert_eq!(kind(&voiced), Some(TaskKind::Adult));
+        // A normal chat stays chat, and the app's own background work stays None.
+        let plain = vec![
+            user("what is the capital of France"),
+            assistant("Paris."),
+            user("thanks"),
+        ];
+        assert_eq!(kind(&plain), Some(TaskKind::Chat));
+        assert_eq!(
+            super::super::local::request_kind(
+                "background:summarize",
+                10,
+                "keep going",
+                false,
+                &history
+            ),
+            None
+        );
+    }
+
     #[test]
     fn banned_user_turns_are_swapped_for_the_held_note_and_others_stay() {
         let mut input = vec![

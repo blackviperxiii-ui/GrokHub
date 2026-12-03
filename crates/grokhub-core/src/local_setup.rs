@@ -534,6 +534,34 @@ impl LocalModel {
     pub fn is_chat(&self) -> bool {
         self.kind == ModelKind::Chat
     }
+
+    /// Its safety training was removed (the catalog's `abliterated` record).
+    pub fn uncensored(&self) -> bool {
+        self.abliterated.is_some()
+    }
+}
+
+/// What a model file's name says when its safety training was removed. The
+/// one list every 18+ path and the picker read.
+pub const UNCENSORED_MARKS: [&str; 4] = ["abliterat", "uncensor", "decensor", "heretic"];
+
+/// A model file name carries an [`UNCENSORED_MARKS`] word. A stock build
+/// (a plain Hermes 4, Qwen or Gemma file) has none, so it is never uncensored.
+pub fn name_says_uncensored(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    UNCENSORED_MARKS.iter().any(|w| lower.contains(w))
+}
+
+/// `file_name` is an uncensored build: a catalog row with its `abliterated`
+/// record (whatever its display name says), or any file whose name carries an
+/// uncensored mark. The single source of truth for what may answer an 18+
+/// turn.
+pub fn file_is_uncensored(file_name: &str) -> bool {
+    local_models()
+        .iter()
+        .find(|m| m.file == file_name)
+        .is_some_and(LocalModel::uncensored)
+        || name_says_uncensored(file_name)
 }
 
 /// A catalog id; an older install (a Qwen 2.5 or stock Gemma 4 id) finds
@@ -715,6 +743,39 @@ mod tests {
             vram_mb,
             ram_mb,
             free_disk_mb,
+        }
+    }
+
+    #[test]
+    fn a_stock_hermes_4_file_is_not_uncensored_and_abliterated_builds_are() {
+        assert!(!file_is_uncensored("Hermes-4-14B-Q4_K_M.gguf"));
+        assert!(!file_is_uncensored("NousResearch-Hermes-4-14B.Q8_0.gguf"));
+        assert!(!file_is_uncensored("gemma-3-12b-it-Q4_K_M.gguf"));
+        assert!(file_is_uncensored(
+            "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf"
+        ));
+        assert!(file_is_uncensored("Qwen3-14B-Uncensored.Q4_K_M.gguf"));
+        assert!(file_is_uncensored("some-model-heretic-Q4_K_M.gguf"));
+        assert!(file_is_uncensored("Llama-3-8B-decensored.gguf"));
+    }
+
+    #[test]
+    fn the_catalog_row_named_hermes_4_14b_is_the_abliterated_build() {
+        let m = model_by_id("nous-hermes4-14b-abliterated-q4_k_m").expect("catalog row");
+        assert_eq!(m.file, "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf");
+        assert!(m.uncensored());
+        assert!(file_is_uncensored(m.file));
+        assert!(
+            m.name.to_ascii_lowercase().contains("abliterated"),
+            "the display name must say it is the abliterated build: {}",
+            m.name
+        );
+    }
+
+    #[test]
+    fn every_catalog_chat_model_counts_as_uncensored() {
+        for m in standard_models() {
+            assert!(file_is_uncensored(m.file), "{}", m.id);
         }
     }
 

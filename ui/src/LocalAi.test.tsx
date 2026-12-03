@@ -105,6 +105,7 @@ function model(
     tokS: "about 40 tok/s",
     license: "Apache-2.0",
     badges: [],
+    uncensored: true,
     bucket,
     reason,
     preselected: false,

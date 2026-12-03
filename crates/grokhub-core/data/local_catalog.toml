@@ -389,7 +389,7 @@ gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
-name = "NousResearch Hermes 4 14B"
+name = "NousResearch Hermes 4 14B (abliterated)"
 repo = "mradermacher/Hermes-4-14B-BF16-abliterated-GGUF"
 file = "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf"
 sha256 = "99a393acafc4620ab4e8284f63692ef6ab49a54130fcdacf0e6705fa8d1f9827"
