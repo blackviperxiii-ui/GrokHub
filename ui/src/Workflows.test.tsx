@@ -137,8 +137,9 @@ describe("Workflows", () => {
     const box = within(screen.getByRole("region", { name: "Import a workflow" }));
     await userEvent.click(box.getByLabelText("Shared workflow file"));
     await userEvent.paste(text);
-    await userEvent.click(box.getByRole("button", { name: "Check file" }));
+    expect(box.queryByRole("button", { name: "Check file" })).toBeNull();
     const commands = within(await box.findByRole("list", { name: "Commands it runs" }));
+    expect(api.previewWorkflowImport).toHaveBeenCalledWith(text);
     expect(commands.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       "Update: {update} (risky: asks you every run)",
       "Launch check: {launch}",

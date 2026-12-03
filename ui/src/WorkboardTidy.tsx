@@ -4,7 +4,7 @@ import { StatusLine, useNote } from "./ui";
 import "./Workboard.css";
 
 export const TIDY_NOTE =
-  "A card with no activity for 30 days is archived, and an agent's finished card you never opened goes after a day.";
+  "Cards are archived on their own: after 30 days with no activity, or after a day for an agent's finished card you never opened.";
 export const AUTO_DELETE_CHOICES = [
   { days: 0, label: "Off" },
   { days: 30, label: "After 30 days" },
@@ -43,7 +43,6 @@ export function WorkboardTidy() {
       )}
       {tidy && (
         <div className="pulse-auto-item">
-          <p className="note">Auto-archive after {tidy.autoArchiveDays} days</p>
           <label>
             Auto-delete archived
             <select value={tidy.autoDeleteDays} onChange={(e) => void choose(Number(e.target.value))}>
