@@ -36,6 +36,11 @@ export const PLUGINS_NOTE =
 export const PLUGINS_EMPTY =
   "No plugins yet. Install a bundle above. It stays off until you trust it and turn it on.";
 
+/** What a good outcome reads like. The backend returns failures in the same note, so anything else is shown as an error. */
+const GOOD_NOTE =
+  /^(Installed |Trusted |Enabled |Disabled |Removed |\d+ entries?\. Nothing was installed\.$|Marketplace URL cleared\.$)/;
+export const noteWorked = (note: string): boolean => GOOD_NOTE.test(note);
+
 type Tab = "plugins" | "skills" | "connectors";
 const TABS: { id: Tab; label: string }[] = [
   { id: "plugins", label: "Plugins" },
@@ -158,8 +163,10 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   const [fetched, setFetched] = useState(false);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
+  /** What a running action is doing, so a slow clone or fetch doesn't look stuck. */
+  const [working, setWorking] = useState("");
 
   // Runs each time the tab shows; a market address typed here and not used stays.
   const refresh = useEffectEvent((loaded: PluginPage) => {
@@ -179,26 +186,41 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   );
   const shown = filterEntries(entries, query, category);
 
-  async function run(work: () => Promise<PluginPage>) {
+  function reload() {
+    clear();
+    getPlugins().then((loaded) => {
+      setPage(loaded);
+      setMarketUrl((typed) => typed || loaded.marketUrl);
+    }, fail);
+  }
+
+  async function run(work: () => Promise<PluginPage>, doing: string) {
     setBusy(true);
+    setWorking(doing);
     try {
       const done = await work();
       setPage(done);
-      ok(done.note || null);
+      if (done.note && !noteWorked(done.note)) fail(done.note);
+      else ok(done.note || null);
       return done;
     } catch (err) {
       fail(err);
       return null;
     } finally {
       setBusy(false);
+      setWorking("");
     }
   }
 
-  async function install(event: { preventDefault(): void }, from: string, sha?: string) {
+  async function install(event: { preventDefault(): void }, from: string, sha?: string, name?: string) {
     event.preventDefault();
     if (!from.trim() || busy) return;
-    const done = await run(() => (sha ? installPlugin(from, sha) : installPlugin(from)));
-    if (done?.note.startsWith("Installed")) setSource("");
+    const done = await run(
+      () => (sha ? installPlugin(from, sha) : installPlugin(from)),
+      `Installing ${name ?? "the bundle"}…`,
+    );
+    // An install from the list leaves what the user typed in the box alone.
+    if (done?.note.startsWith("Installed") && from === source) setSource("");
   }
 
   async function fetchList(event: FormEvent, url = marketUrl) {
@@ -210,7 +232,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       setFetched(market.read);
       setMarketUrl(market.page.marketUrl);
       return market.page;
-    });
+    }, "Fetching the list…");
     // A fetch that fails reads nothing, so it never keeps an earlier
     // "empty" or that list's entries. The list stays up while one runs.
     if (done === null) {
@@ -256,8 +278,19 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
         </button>
       </form>
       <p className="note">{INSTALL_HINT}</p>
-      <StatusLine note={note} className="note" />
+      {busy && working ? (
+        <p className="note status--ok" role="status">
+          {working}
+        </p>
+      ) : (
+        <StatusLine note={note} className="note" />
+      )}
       {page === null && !note && <p className="empty">Loading plugins…</p>}
+      {page === null && note?.error && (
+        <button type="button" onClick={reload}>
+          Try again
+        </button>
+      )}
       {page && page.rows.length === 0 && <p className="empty">{PLUGINS_EMPTY}</p>}
       {page && page.rows.length > 0 && (
         <ul className="rows" aria-label="Installed plugins">
@@ -288,7 +321,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
                 </dl>
               )}
               <div className="card-buttons">
-                <button type="button" disabled={busy} onClick={() => void run(() => pluginAct(row.name, next(row).act))}>
+                <button type="button" disabled={busy} onClick={() => void run(() => pluginAct(row.name, next(row).act), `${next(row).label} ${row.name}…`)}>
                   {next(row).label}
                 </button>
                 {row.installed && (
@@ -296,7 +329,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
                     type="button"
                     className="quiet"
                     disabled={busy}
-                    onClick={() => void run(() => pluginAct(row.name, "remove"))}
+                    onClick={() => void run(() => pluginAct(row.name, "remove"), `Removing ${row.name}…`)}
                   >
                     Remove
                   </button>
@@ -356,7 +389,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
           {shown.map((entry) => {
             const status = page ? entryStatus(entry, page.rows) : "new";
             return (
-              <li key={entry.source} className="card" aria-label={entry.name}>
+              <li key={`${entry.name}\n${entry.source}`} className="card" aria-label={entry.name}>
                 <div className="card-title">
                   {entry.name} {entry.version}{" "}
                   {entry.category && <span className="badge">{entry.category}</span>}{" "}
@@ -373,7 +406,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
                       type="button"
                       disabled={busy}
                       aria-label={`Install ${entry.name}`}
-                      onClick={(e) => void install(e, entry.source, entry.sha)}
+                      onClick={(e) => void install(e, entry.source, entry.sha, entry.name)}
                     >
                       Install
                     </button>

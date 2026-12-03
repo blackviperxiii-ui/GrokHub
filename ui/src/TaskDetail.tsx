@@ -4,16 +4,27 @@ import { useModalFocus } from "./ui";
 
 export const NO_STEPS = "No steps yet.";
 export const NO_RESULT = "No result yet.";
+export const LOADING_DETAIL = "Loading…";
 
-/** A helper's steps and result, read once when the window opens. Both are
- * the helper's own output, so they show as plain text, never as Markdown. */
+/** How often a running task's window reads its steps and result again. */
+export const DETAIL_POLL_MS = 2000;
+
+/** A task's steps and result, read when the window opens and, while the task
+ * still runs, every {@link DETAIL_POLL_MS}. Both are the task's own output,
+ * so they show as plain text, never as Markdown. */
 export function TaskDetailWindow({
   conversationId,
   taskId,
+  label = `Helper ${taskId}`,
+  live = false,
   onClose,
 }: {
   conversationId: string;
   taskId: string;
+  /** The window's name; a helper by default. */
+  label?: string;
+  /** The task still runs, so what it wrote so far is read again. */
+  live?: boolean;
   onClose: () => void;
 }) {
   const [detail, setDetail] = useState<TaskDetail | null>(null);
@@ -24,18 +35,25 @@ export function TaskDetailWindow({
 
   useEffect(() => {
     let gone = false;
-    getTaskDetail(conversationId, taskId).then(
-      (next) => {
-        if (!gone) setDetail(next);
-      },
-      (err) => {
-        if (!gone) setNote(String(err));
-      },
-    );
+    function read() {
+      getTaskDetail(conversationId, taskId).then(
+        (next) => {
+          if (gone) return;
+          setDetail(next);
+          setNote(null);
+        },
+        (err) => {
+          if (!gone) setNote(String(err));
+        },
+      );
+    }
+    read();
+    const timer = live ? window.setInterval(read, DETAIL_POLL_MS) : undefined;
     return () => {
       gone = true;
+      if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [conversationId, taskId]);
+  }, [conversationId, taskId, live]);
 
   useEffect(() => {
     close.current?.focus();
@@ -49,7 +67,6 @@ export function TaskDetailWindow({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const label = `Helper ${taskId}`;
   return (
     <div className="fix-backdrop" onClick={onClose}>
       <div
@@ -66,8 +83,13 @@ export function TaskDetailWindow({
             Close
           </button>
         </div>
-        {note && (
+        {!detail && !note && (
           <p className="status" role="status">
+            {LOADING_DETAIL}
+          </p>
+        )}
+        {note && (
+          <p className="error" role="alert">
             {note}
           </p>
         )}

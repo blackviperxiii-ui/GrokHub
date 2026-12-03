@@ -33,8 +33,9 @@ describe("Background", () => {
     expect(await screen.findByText("Next due: Build check · Next check in 12m")).toBeInTheDocument();
     expect(screen.getByText(RUNNER)).toBeInTheDocument();
     expect(
-      screen.getByText("Quiet hours 22:00–07:00 · Limits: Server-governed (no app-side token cap)"),
+      screen.getByText("Quiet hours 22:00–07:00"),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/Server-governed/)).toBeNull();
     expect(screen.getByText("Paused · Last ran 2h ago")).toBeInTheDocument();
     expect(screen.getByText("Last run failed")).toHaveClass("warn");
     expect(screen.queryByRole("button")).toBeNull();
