@@ -3,7 +3,8 @@
 //! (`grokhub_core::catalog_update`). Nothing unsigned is used: the catalog
 //! and its `SHA256SUMS` are checked against the release key before anything
 //! is written, and again every time the app starts. A saved catalog is used
-//! from the next start.
+//! from the next start. Every hour it also works through the models that
+//! update replaced or dropped (`crate::model_lifecycle`).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,9 @@ pub fn tick(dir: &Path, now: u64) {
         Ok(None) => {}
         Err(why) => eprintln!("model catalog: not updated: {why}"),
     }
+    for note in crate::model_lifecycle::run(dir, now) {
+        eprintln!("model catalog: {note}");
+    }
     RUNNING.store(false, Ordering::SeqCst);
 }
 
@@ -66,12 +70,7 @@ pub(crate) fn run(dir: &Path, now: u64, find: Find, get: cu::Get) -> Result<Opti
     };
     let channel = crate::shell_update::channel(dir);
     let rel = find(dir, channel)?;
-    let models_dir = crate::local_ai::models_dir().unwrap_or_else(|| dir.join("models"));
-    let (saved, revoked) =
-        cu::refresh_and_revoke(pubkey, &rel, dir, &models_dir, channel.as_str(), get)?;
-    for r in &revoked {
-        eprintln!("model catalog: {} ({})", r.id, r.note);
-    }
+    let saved = cu::refresh(pubkey, &rel, dir, channel.as_str(), get)?;
     // Switched channel while it downloaded: that switch's catalog wins.
     if saved.is_some() && crate::shell_update::channel(dir) != channel {
         cu::forget(dir);
