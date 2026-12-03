@@ -42,6 +42,8 @@ function row(name: string): ConnectorRow {
     detail: "",
     account: "",
     needsSignIn: false,
+    tokenSignIn: false,
+    browserSignIn: true,
     keyHint: null,
     canDisconnect: true,
     enabled: true,
