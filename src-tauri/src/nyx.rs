@@ -1,14 +1,14 @@
 //! Nyx in the shell window: which of her pictures the chat's face and dock
 //! show for the voice in use and what the chat is doing. The pictures are
-//! the cabin's (`grokhub_core::companion::wardrobe`), bundled with the UI;
+//! the cabin's (`nyx_core::companion::wardrobe`), bundled with the UI;
 //! this only names them. Explicit art comes back only while Settings →
 //! Personality → Adults-only personalities is on.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use grokhub_core::companion::{wardrobe, Mood};
-use grokhub_core::personality as presets;
+use nyx_core::companion::{wardrobe, Mood};
+use nyx_core::personality as presets;
 use serde::Serialize;
 
 use crate::personality;
@@ -77,7 +77,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-nyx-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir

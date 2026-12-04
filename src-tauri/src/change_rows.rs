@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::ChangeKind;
+use nyx_agent::harness::ChangeKind;
 use serde::Serialize;
 use tauri::State;
 
@@ -40,14 +40,14 @@ const KINDS: [(ChangeKind, &str); 3] = [
 pub fn heading() -> String {
     format!(
         "What {} changed on its own",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
 pub fn empty_line() -> String {
     format!(
         "Nothing to undo. When {} changes a skill, connection or automation on its own, it shows here with Undo and Keep.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -101,14 +101,14 @@ pub struct Answer {
 
 fn answer(config_dir: &Path, done: Result<String, String>) -> Answer {
     Answer {
-        view: view(config_dir, grokhub_core::now_ms()),
+        view: view(config_dir, nyx_core::now_ms()),
         status: done.unwrap_or_else(|e| e),
     }
 }
 
 #[tauri::command]
 pub(crate) fn get_change_rows(state: State<'_, ShellState>) -> ChangeRowsView {
-    view(&state.config_dir, grokhub_core::now_ms())
+    view(&state.config_dir, nyx_core::now_ms())
 }
 
 #[tauri::command]

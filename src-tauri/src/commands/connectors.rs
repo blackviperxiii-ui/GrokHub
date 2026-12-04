@@ -134,7 +134,7 @@ pub(crate) async fn save_connector_key(
 /// Host payload for an MCP App iframe's `ui/initialize`.
 #[tauri::command]
 pub(crate) fn mcp_app_initialize() -> serde_json::Value {
-    grokhub_agent::app_host_initialize()
+    nyx_agent::app_host_initialize()
 }
 
 /// Proxy an app-visible `tools/call` from an MCP App iframe. Rejects tools
@@ -146,7 +146,7 @@ pub(crate) async fn mcp_app_call_tool(
     #[allow(non_snake_case)] arguments: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     let args = arguments.unwrap_or_else(|| serde_json::json!({}));
-    off_main(move || grokhub_agent::app_call_tool(&server, &name, &args)).await?
+    off_main(move || nyx_agent::app_call_tool(&server, &name, &args)).await?
 }
 
 /// What this platform runs; the UI hides the rest.

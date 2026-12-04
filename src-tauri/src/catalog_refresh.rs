@@ -1,6 +1,6 @@
 //! Newer local models without an app update: once a day, save a newer signed
 //! `local_catalog.toml` from this channel's newest release
-//! (`grokhub_core::catalog_update`). Nothing unsigned is used: the catalog
+//! (`nyx_core::catalog_update`). Nothing unsigned is used: the catalog
 //! and its `SHA256SUMS` are checked against the release key before anything
 //! is written, and again every time the app starts. A saved catalog is used
 //! from the next start. Every hour it also works through the models that
@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use grokhub_agent::harness as hx;
-use grokhub_core::catalog_update as cu;
-use grokhub_core::release_verify::{Release, RELEASE_PUBKEY};
-use grokhub_core::Channel;
+use nyx_agent::harness as hx;
+use nyx_core::catalog_update as cu;
+use nyx_core::release_verify::{Release, RELEASE_PUBKEY};
+use nyx_core::Channel;
 
 /// How often the clock wakes; [`cu::due`] says whether a day has passed.
 const TICK: Duration = Duration::from_secs(60 * 60);
@@ -31,7 +31,7 @@ pub fn start(config_dir: PathBuf) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(120));
         loop {
-            tick(&config_dir, grokhub_core::now_ms());
+            tick(&config_dir, nyx_core::now_ms());
             std::thread::sleep(TICK);
         }
     });
@@ -59,7 +59,7 @@ pub fn tick(dir: &Path, now: u64) {
 /// saved.
 pub(crate) fn run(dir: &Path, now: u64, find: Find, get: cu::Get) -> Result<Option<u32>, String> {
     // Offline only: no look, and none counted, so it runs once that's off.
-    if !cu::due(dir, now) || grokhub_core::offline::refuse().is_err() {
+    if !cu::due(dir, now) || nyx_core::offline::refuse().is_err() {
         return Ok(None);
     }
     // Stamped before any request, so a failed look also waits a day.
@@ -90,7 +90,7 @@ pub fn tidy(dir: &Path) {
 /// One release file: HTTPS to GitHub's release hosts only, behind the egress
 /// guard on every hop, and no more than `cap` bytes.
 fn download(dir: &Path, url: &str, cap: u64) -> Result<Vec<u8>, String> {
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(20),
         overall: Some(Duration::from_secs(60)),
         redirects: 0,
@@ -98,14 +98,14 @@ fn download(dir: &Path, url: &str, cap: u64) -> Result<Vec<u8>, String> {
         ..Default::default()
     });
     let check = |hop: &str| {
-        grokhub_core::ssrf::github_download_url_ok(hop, "model catalog download")?;
+        nyx_core::ssrf::github_download_url_ok(hop, "model catalog download")?;
         hx::guard_quiet(dir, &hx::EgressReq::new(hop, &[]))
     };
     let name = url.rsplit('/').next().unwrap_or(url);
-    let resp = grokhub_core::http::get_following(
+    let resp = nyx_core::http::get_following(
         &agent,
         url,
-        &[("user-agent", grokhub_agent::USER_AGENT)],
+        &[("user-agent", nyx_agent::USER_AGENT)],
         REDIRECTS_MAX,
         "while downloading the model catalog",
         &check,

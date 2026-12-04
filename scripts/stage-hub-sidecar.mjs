@@ -1,6 +1,6 @@
-// Stages grokhub-hub as the shell's Tauri sidecar on Windows and macOS
+// Stages nyx-hub as the shell's Tauri sidecar on Windows and macOS
 // (bundle.externalBin in src-tauri/tauri.windows.conf.json and
-// tauri.macos.conf.json). Tauri wants src-tauri/grokhub-hub-<target-triple>
+// tauri.macos.conf.json). Tauri wants src-tauri/nyx-hub-<target-triple>
 // (.exe on Windows) before any cargo step in src-tauri: its build script
 // checks that the path exists. The bundle puts it next to the app, where
 // src-tauri/src/episode.rs finds it. Linux ships the hub through the deb and
@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 
 const force = process.argv.includes("--force");
 if (process.platform === "linux" && !force) {
-  console.log("stage-hub-sidecar: Linux bundles ship grokhub-hub as a package file; nothing to stage");
+  console.log("stage-hub-sidecar: Linux bundles ship nyx-hub as a package file; nothing to stage");
   process.exit(0);
 }
 
@@ -54,14 +54,14 @@ const dev = profile === "dev";
 const exe = host.includes("windows") ? ".exe" : "";
 const targetDir = dev ? path.join(root, "target") : path.join(root, "src-tauri", "target");
 const from = dev
-  ? path.join(targetDir, "debug", `grokhub-hub${exe}`)
-  : path.join(targetDir, "release", `grokhub-hub${exe}`);
+  ? path.join(targetDir, "debug", `nyx-hub${exe}`)
+  : path.join(targetDir, "release", `nyx-hub${exe}`);
 const cargoArgs = dev
-  ? ["build", "--locked", "-p", "grokhub-hub", "--target-dir", targetDir]
+  ? ["build", "--locked", "-p", "nyx-hub", "--target-dir", targetDir]
   : [
       "build", "--release", "--locked",
       "--manifest-path", path.join(root, "src-tauri", "Cargo.toml"),
-      "-p", "grokhub-hub", "--bin", "grokhub-hub",
+      "-p", "nyx-hub", "--bin", "nyx-hub",
       "--target-dir", targetDir,
     ];
 if (!dev) {
@@ -69,7 +69,7 @@ if (!dev) {
 }
 execFileSync("cargo", cargoArgs, { cwd: root, stdio: "inherit" });
 
-const to = path.join(root, "src-tauri", `grokhub-hub-${host}${exe}`);
+const to = path.join(root, "src-tauri", `nyx-hub-${host}${exe}`);
 copyFileSync(from, to);
 if (!exe) {
   chmodSync(to, 0o755);

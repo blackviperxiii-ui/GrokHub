@@ -451,15 +451,15 @@ describe("Code tab", () => {
     const box = await screen.findByLabelText("Test command");
     await waitFor(() => expect(box).toHaveValue("cargo test"));
     await userEvent.clear(box);
-    await userEvent.type(box, "cargo test -p grokhub-core --lib perm");
+    await userEvent.type(box, "cargo test -p nyx-core --lib perm");
     view.rerender(<Tab shown={false} />);
     view.rerender(<Tab shown />);
     await waitFor(() => expect(api.codeTestPlan).toHaveBeenCalledTimes(2));
     await settle();
-    expect(screen.getByLabelText("Test command")).toHaveValue("cargo test -p grokhub-core --lib perm");
+    expect(screen.getByLabelText("Test command")).toHaveValue("cargo test -p nyx-core --lib perm");
     await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
     await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
-    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test -p grokhub-core --lib perm");
+    expect(api.codeTestRun).toHaveBeenCalledWith("cargo test -p nyx-core --lib perm");
   });
 
   it("an untouched test command takes the fresh one when the tab shows again", async () => {

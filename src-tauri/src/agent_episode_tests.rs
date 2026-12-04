@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::episode::JUDGE_SYSTEM;
-use grokhub_agent::{
+use nyx_agent::episode::JUDGE_SYSTEM;
+use nyx_agent::{
     CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem, ModelClient,
     PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
 };
@@ -63,7 +63,7 @@ impl ModelClient for Model {
     ) -> Result<TurnOutput, ClientError> {
         if first_text(req) == *JUDGE_SYSTEM {
             JUDGED.lock().expect("judged").push(
-                serde_json::to_string(&grokhub_agent::responses_body(req)).unwrap_or_default(),
+                serde_json::to_string(&nyx_agent::responses_body(req)).unwrap_or_default(),
             );
             return Ok(TurnOutput {
                 text: "VERIFY_OK".into(),
@@ -160,7 +160,7 @@ fn config(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-episode-run-{label}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("config dir");
@@ -213,7 +213,7 @@ fn panel_of(cfg: &std::path::Path, open: &crate::episode::Open) -> crate::episod
 fn markers(cfg: &std::path::Path, id: &str) -> Vec<(String, String)> {
     spans(cfg, id)
         .into_iter()
-        .filter(|s| s.tool == grokhub_agent::episode::EPISODE_TOOL)
+        .filter(|s| s.tool == nyx_agent::episode::EPISODE_TOOL)
         .filter(|s| matches!(s.decision.as_str(), "begin" | "end"))
         .map(|s| (s.decision, s.result))
         .collect()
@@ -225,10 +225,10 @@ fn goal_steps(cfg: &std::path::Path, id: &str) -> Vec<(String, String, String)> 
         .into_iter()
         .filter(|s| matches!(s.decision.as_str(), "allow" | "park" | "approve" | "deny"))
         .filter(|s| {
-            use grokhub_agent::harness::{RECOVERY_TOOL, REPLY_TOOL, VERIFY_TOOL};
+            use nyx_agent::harness::{RECOVERY_TOOL, REPLY_TOOL, VERIFY_TOOL};
             !matches!(
                 s.tool.as_str(),
-                grokhub_agent::episode::EPISODE_TOOL | VERIFY_TOOL | REPLY_TOOL | RECOVERY_TOOL
+                nyx_agent::episode::EPISODE_TOOL | VERIFY_TOOL | REPLY_TOOL | RECOVERY_TOOL
             )
         })
         .map(|s| (s.tool, s.decision, s.goal_step))
@@ -237,7 +237,7 @@ fn goal_steps(cfg: &std::path::Path, id: &str) -> Vec<(String, String, String)> 
 
 /// The id of the chat's first episode, read from its spans.
 fn episode_id(cfg: &std::path::Path) -> String {
-    grokhub_agent::harness::read_spans(cfg, CHAT)
+    nyx_agent::harness::read_spans(cfg, CHAT)
         .expect("spans")
         .into_iter()
         .find(|s| !s.episode.is_empty())
@@ -260,8 +260,8 @@ fn park_files(cfg: &std::path::Path) -> Vec<String> {
 /// The tests share the fixture's statics, so they run one at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn spans(config: &std::path::Path, id: &str) -> Vec<grokhub_agent::harness::Span> {
-    grokhub_agent::harness::read_spans(config, CHAT)
+fn spans(config: &std::path::Path, id: &str) -> Vec<nyx_agent::harness::Span> {
+    nyx_agent::harness::read_spans(config, CHAT)
         .expect("spans")
         .into_iter()
         .filter(|s| s.episode == id)
@@ -294,7 +294,7 @@ fn an_episode_runs_observe_act_verify_for_two_steps_and_closes_verified() {
     );
     // The episode closed with the verified end; the panel reads two steps.
     assert!(session.episode().is_none());
-    let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+    let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
     let id = all
         .iter()
         .find(|s| !s.episode.is_empty())
@@ -339,7 +339,7 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
         "nothing was sent by click Send: {:?}",
         desk_calls()
     );
-    let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+    let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
     let id = all
         .iter()
         .find(|s| !s.episode.is_empty())
@@ -398,7 +398,7 @@ fn halt_mid_episode_stops_before_the_next_step_and_closes_it() {
         .count();
     assert_eq!(clicks, 1, "{:?}", desk_calls());
     assert!(session.episode().is_none());
-    let last = grokhub_agent::harness::read_spans(&cfg, CHAT)
+    let last = nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .into_iter()
         .last()
@@ -485,7 +485,7 @@ fn desktop_control_off_runs_a_plain_turn_with_no_episode() {
     assert_eq!(stop, Ok("end_turn".to_string()));
     assert!(session.episode().is_none());
     assert!(desk_calls().is_empty());
-    assert!(grokhub_agent::harness::read_spans(&cfg, CHAT)
+    assert!(nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .iter()
         .all(|s| s.episode.is_empty()));
@@ -555,7 +555,7 @@ fn a_hard_step_is_refused_with_no_card_and_the_goal_is_kept() {
         .collect();
     assert_eq!(
         refused,
-        vec![grokhub_agent::harness::BACKUP_RAIL.to_string()]
+        vec![nyx_agent::harness::BACKUP_RAIL.to_string()]
     );
     assert_eq!(
         markers(&cfg, &id),
@@ -592,7 +592,7 @@ fn after_a_refused_step_the_next_message_is_its_own_goal() {
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let steps: Vec<(String, String)> = grokhub_agent::harness::read_spans(&cfg, CHAT)
+    let steps: Vec<(String, String)> = nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .into_iter()
         .filter(|s| s.tool == "click" && matches!(s.decision.as_str(), "allow" | "deny"))
@@ -688,7 +688,7 @@ fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
         refused,
         vec![(
             "click".to_string(),
-            grokhub_agent::harness::BACKUP_RAIL.to_string()
+            nyx_agent::harness::BACKUP_RAIL.to_string()
         )]
     );
 }
@@ -800,7 +800,7 @@ fn a_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
         vec![(
             "click".to_string(),
             "delete".to_string(),
-            grokhub_agent::harness::BACKUP_RAIL.to_string()
+            nyx_agent::harness::BACKUP_RAIL.to_string()
         )]
     );
     assert!(
@@ -1019,7 +1019,7 @@ fn a_stop_from_the_composer_after_a_pause_ends_the_session() {
             Box::new(|_| {}),
         );
         assert_eq!(stop, Ok("cancelled".to_string()), "{label}");
-        let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+        let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
         let end = all.last().expect("a span");
         assert_eq!(
             (

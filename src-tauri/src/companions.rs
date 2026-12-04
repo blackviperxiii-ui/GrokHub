@@ -12,9 +12,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use grokhub_agent::mcp;
-use grokhub_core::companion_nodes as nodes;
-use grokhub_hub::node_host::{CompanionView, NodeHost};
+use nyx_agent::mcp;
+use nyx_core::companion_nodes as nodes;
+use nyx_hub::node_host::{CompanionView, NodeHost};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::State;
@@ -147,7 +147,7 @@ impl Companions {
                 &crate::remote_devices::computer_name(),
             )
             .map_err(|e| {
-                if grokhub_core::pair::lan_bind_in_use(&e) {
+                if nyx_core::pair::lan_bind_in_use(&e) {
                     format!(
                         "Port {} is already in use. Close the other app using it, then try again.",
                         self.port
@@ -174,9 +174,9 @@ impl Companions {
     fn key(&self) -> String {
         let book = nodes::Book::load(&self.config.join(nodes::FILE));
         let saved = book.companions.iter().filter(|c| c.approved).find_map(|c| {
-            grokhub_agent::harness::open_connection_token(&self.config, &connection(&c.id))
+            nyx_agent::harness::open_connection_token(&self.config, &connection(&c.id))
         });
-        saved.unwrap_or_else(grokhub_core::pkce::oauth_nonce)
+        saved.unwrap_or_else(nyx_core::pkce::oauth_nonce)
     }
 
     /// Stop: no companion can reach this app until Start again.
@@ -284,7 +284,7 @@ impl Companions {
         let name = connection(id);
         mcp::install(&name, &json!({ "url": h.mcp_url(id) }))?;
         let key = h.local_key();
-        if grokhub_agent::harness::open_connection_token(&self.config, &name).as_deref()
+        if nyx_agent::harness::open_connection_token(&self.config, &name).as_deref()
             != Some(key)
         {
             mcp::save_key(&name, key)?;
@@ -444,13 +444,13 @@ pub(crate) async fn remove_companion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
+    use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
     use serde_json::Value;
     use std::time::Duration;
 
     struct Dirs {
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     impl Drop for Dirs {
@@ -462,9 +462,9 @@ mod tests {
     }
 
     fn dirs() -> Dirs {
-        let config = std::env::temp_dir().join(grokhub_core::uid("shell-companions"));
+        let config = std::env::temp_dir().join(nyx_core::uid("shell-companions"));
         std::fs::create_dir_all(&config).expect("cfg");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         use_key_store_for(&config, Arc::new(MemoryKeyStore::new()));
         mcp::shutdown_all();
         mcp::invalidate();
@@ -483,7 +483,7 @@ mod tests {
     }
 
     fn call(port: u16, method: &str, path: &str, token: &str, body: Value) -> (u16, Value) {
-        let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: Duration::from_secs(5),
             read: Some(Duration::from_secs(40)),
             ..Default::default()
@@ -556,7 +556,7 @@ mod tests {
             entry,
             json!({ "url": format!("http://127.0.0.1:{port}/node/v1/mcp/pixel"), "tokenRef": "companion-pixel" })
         );
-        let sealed = grokhub_agent::harness::open_connection_token(&d.config, "companion-pixel");
+        let sealed = nyx_agent::harness::open_connection_token(&d.config, "companion-pixel");
         let key = lock(&c.host)
             .as_ref()
             .expect("host")
@@ -573,7 +573,7 @@ mod tests {
         c.remove("pixel").expect("remove");
         assert!(mcp_entry(&d.config, "companion-pixel").is_none());
         assert_eq!(
-            grokhub_agent::harness::open_connection_token(&d.config, "companion-pixel"),
+            nyx_agent::harness::open_connection_token(&d.config, "companion-pixel"),
             None
         );
         let (status, _) = call(port, "GET", "/next", &token, Value::Null);

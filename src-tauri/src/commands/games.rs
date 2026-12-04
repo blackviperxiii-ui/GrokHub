@@ -15,7 +15,7 @@ use crate::{
 #[tauri::command]
 pub(crate) async fn get_library() -> Result<library::Page, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(|| library::page(grokhub_core::steam::detect_root().as_deref())).await
+    off_main(|| library::page(nyx_core::steam::detect_root().as_deref())).await
 }
 
 #[tauri::command]
@@ -27,11 +27,11 @@ pub(crate) async fn library_cover(
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
     off_main(move || {
-        let root = grokhub_core::steam::detect_root();
+        let root = nyx_core::steam::detect_root();
         let net = library::LiveNet {
             config_dir: dir.clone(),
         };
-        let now = grokhub_core::now_ms() / 1000;
+        let now = nyx_core::now_ms() / 1000;
         library::cover(&dir, root.as_deref(), app_id, shape, &net, now)
     })
     .await
@@ -40,7 +40,7 @@ pub(crate) async fn library_cover(
 #[tauri::command]
 pub(crate) async fn library_play(app_id: u32) -> Result<String, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || library::play(grokhub_core::steam::detect_root().as_deref(), app_id)).await?
+    off_main(move || library::play(nyx_core::steam::detect_root().as_deref(), app_id)).await?
 }
 
 #[tauri::command]
@@ -53,7 +53,7 @@ pub(crate) async fn get_battlenet() -> Result<battlenet::Page, String> {
 pub(crate) async fn battlenet_play(product: String) -> Result<String, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     off_main(move || {
-        let games = grokhub_core::battlenet::detect();
+        let games = nyx_core::battlenet::detect();
         battlenet::play(&games, &product)
     })
     .await?
@@ -63,7 +63,7 @@ pub(crate) async fn battlenet_play(product: String) -> Result<String, String> {
 pub(crate) async fn battlenet_open_folder(product: String) -> Result<String, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     off_main(move || {
-        let games = grokhub_core::battlenet::detect();
+        let games = nyx_core::battlenet::detect();
         battlenet::open_folder(&games, &product)
     })
     .await?
@@ -120,8 +120,8 @@ pub(crate) async fn companion_note(
     let session = game_companion::lock(&state.game_session).clone();
     off_main(move || {
         game_companion::note_for(&dir, &session, app_id, || {
-            grokhub_core::steam::detect_root()
-                .map(|r| grokhub_core::steam::read_library(&r))
+            nyx_core::steam::detect_root()
+                .map(|r| nyx_core::steam::read_library(&r))
                 .unwrap_or_default()
         })
     })
@@ -211,7 +211,7 @@ pub(crate) async fn set_game_watch(
     on: bool,
 ) -> Result<game_watch::GameWatch, String> {
     let dir = state.config_dir.clone();
-    off_main(move || game_watch::set(&dir, on, None, grokhub_core::game_watch_gsi::GSI_PORT))
+    off_main(move || game_watch::set(&dir, on, None, nyx_core::game_watch_gsi::GSI_PORT))
         .await?
 }
 
@@ -430,7 +430,7 @@ pub(crate) async fn game_wow_addon(
 pub(crate) async fn game_gw2(state: State<'_, ShellState>) -> Result<games::Gw2View, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::gw2_view(&dir, grokhub_core::now_ms())).await
+    off_main(move || games::gw2_view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
@@ -439,7 +439,7 @@ pub(crate) async fn game_gw2_refresh(
 ) -> Result<games::Gw2View, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::gw2_refresh(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::gw2_refresh(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -449,7 +449,7 @@ pub(crate) async fn game_gw2_save_key(
 ) -> Result<games::Gw2View, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::gw2_save_key(&dir, &key, grokhub_core::now_ms())).await?
+    off_main(move || games::gw2_save_key(&dir, &key, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -458,13 +458,13 @@ pub(crate) async fn game_gw2_remove_key(
 ) -> Result<games::Gw2View, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::gw2_remove_key(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::gw2_remove_key(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
 pub(crate) async fn game_eso() -> Result<games::EsoView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(|| games::eso_view(grokhub_core::steam::detect_root().as_deref())).await
+    off_main(|| games::eso_view(nyx_core::steam::detect_root().as_deref())).await
 }
 
 #[tauri::command]
@@ -477,7 +477,7 @@ pub(crate) async fn game_eso_addon(dir: String, install: bool) -> Result<games::
 pub(crate) async fn game_osrs(state: State<'_, ShellState>) -> Result<games::OsrsView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::osrs_view(&dir, grokhub_core::now_ms())).await
+    off_main(move || games::osrs_view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
@@ -488,7 +488,7 @@ pub(crate) async fn game_osrs_save(
 ) -> Result<games::OsrsView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::osrs_save(&dir, &name, &kind, grokhub_core::now_ms())).await?
+    off_main(move || games::osrs_save(&dir, &name, &kind, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -497,7 +497,7 @@ pub(crate) async fn game_osrs_forget(
 ) -> Result<games::OsrsView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::osrs_forget(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::osrs_forget(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -506,7 +506,7 @@ pub(crate) async fn game_osrs_refresh(
 ) -> Result<games::OsrsView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::osrs_refresh(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::osrs_refresh(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -515,7 +515,7 @@ pub(crate) async fn game_destiny(
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_view(&dir, grokhub_core::now_ms())).await
+    off_main(move || games::destiny_view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
@@ -524,7 +524,7 @@ pub(crate) async fn game_destiny_refresh(
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_refresh(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::destiny_refresh(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -534,7 +534,7 @@ pub(crate) async fn game_destiny_save_key(
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_save_key(&dir, &key, grokhub_core::now_ms())).await?
+    off_main(move || games::destiny_save_key(&dir, &key, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -544,7 +544,7 @@ pub(crate) async fn game_destiny_save_name(
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_save_name(&dir, &name, grokhub_core::now_ms())).await?
+    off_main(move || games::destiny_save_name(&dir, &name, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -553,7 +553,7 @@ pub(crate) async fn game_destiny_remove(
 ) -> Result<games::DestinyView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     let dir = state.config_dir.clone();
-    off_main(move || games::destiny_remove(&dir, grokhub_core::now_ms())).await?
+    off_main(move || games::destiny_remove(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -604,14 +604,14 @@ pub(crate) async fn game_rl() -> Result<games::RocketLeagueView, String> {
 #[tauri::command]
 pub(crate) async fn library_friends() -> Result<(), String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || library::open_friends(grokhub_core::steam::detect_root().as_deref())).await?
+    off_main(move || library::open_friends(nyx_core::steam::detect_root().as_deref())).await?
 }
 
 /// Home's Clips tile: Steam's Settings, where Game Recording turns on.
 #[tauri::command]
 pub(crate) async fn library_steam_settings() -> Result<(), String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || library::open_settings(grokhub_core::steam::detect_root().as_deref())).await?
+    off_main(move || library::open_settings(nyx_core::steam::detect_root().as_deref())).await?
 }
 
 /// The Mods rail. Starts a discovery sweep and For you's due fetches in the
@@ -622,16 +622,16 @@ pub(crate) async fn mods_games(state: State<'_, ShellState>) -> Result<mods::Gam
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
     off_main(move || {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         let rail = mods::rail_now(now_ms);
-        let offline = grokhub_core::offline::enabled();
+        let offline = nyx_core::offline::enabled();
         if !offline {
             let client = mods::client(&dir);
             mods::sweep_if_due(dir.clone(), client.clone(), &rail, now_ms);
             mods::refresh_pools(dir.clone(), client, &rail, now_ms);
         }
-        let store = grokhub_core::mods::discover::Store::load(&dir);
-        let prefs = grokhub_core::mods::suggest::Prefs::load(&dir);
+        let store = nyx_core::mods::discover::Store::load(&dir);
+        let prefs = nyx_core::mods::suggest::Prefs::load(&dir);
         mods::games_view(
             &rail,
             &store,
@@ -658,11 +658,11 @@ pub(crate) async fn mods_browse(
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
     off_main(move || {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         let (_, src) = mods::game_source(&mods::rail_now(now_ms), &game, &source)?;
-        let mut q = grokhub_core::mods::Query::browse(mods::browse_of(&list)?);
+        let mut q = nyx_core::mods::Query::browse(mods::browse_of(&list)?);
         q.page = page;
-        let offline = grokhub_core::offline::enabled();
+        let offline = nyx_core::offline::enabled();
         Ok(mods::search(
             &mods::client(&dir),
             &game,
@@ -689,11 +689,11 @@ pub(crate) async fn mods_search(
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
     off_main(move || {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         let (_, src) = mods::game_source(&mods::rail_now(now_ms), &game, &source)?;
-        let mut q = grokhub_core::mods::Query::search(text.trim());
+        let mut q = nyx_core::mods::Query::search(text.trim());
         q.page = page;
-        let offline = grokhub_core::offline::enabled();
+        let offline = nyx_core::offline::enabled();
         Ok(mods::search(
             &mods::client(&dir),
             &game,
@@ -719,7 +719,7 @@ pub(crate) async fn mods_new_finds(
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
     off_main(move || {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         let (_, src) = mods::game_source(&mods::rail_now(now_ms), &game, &source)?;
         Ok(mods::new_finds(
             &dir,
@@ -742,9 +742,9 @@ pub(crate) async fn mods_for_you(
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
     off_main(move || {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         let rail = mods::rail_now(now_ms);
-        let root = grokhub_core::steam::detect_root();
+        let root = nyx_core::steam::detect_root();
         let client = mods::client(&dir);
         let picked = mods::for_you(
             &dir,
@@ -769,11 +769,11 @@ pub(crate) async fn mods_not_for_me(
     capabilities::needs(capabilities::current().mods, "Mods")?;
     let dir = state.config_dir.clone();
     off_main(move || {
-        let src = grokhub_core::mods::Source::from_id(&source)
+        let src = nyx_core::mods::Source::from_id(&source)
             .ok_or_else(|| format!("No source {source}."))?;
         mods::change_prefs(&dir, |p| {
             p.not_interested
-                .insert(grokhub_core::mods::suggest::key(src, &id));
+                .insert(nyx_core::mods::suggest::key(src, &id));
         })
     })
     .await?

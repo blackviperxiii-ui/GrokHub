@@ -1,4 +1,4 @@
-//! Runs [`grokhub_core::model_lifecycle`] in the app: after a catalog update
+//! Runs [`nyx_core::model_lifecycle`] in the app: after a catalog update
 //! replaces or drops a model, install its successor when the old one is
 //! installed here, and remove a dropped model nothing uses. The work and its
 //! rules are in the core module; this file only says what this app has in
@@ -6,10 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::route::local_sidecar;
-use grokhub_core::local_setup::LocalModel;
-use grokhub_core::model_download::Fetch;
-use grokhub_core::model_lifecycle::{self as ml, Dirs, Env, Folder};
+use nyx_agent::route::local_sidecar;
+use nyx_core::local_setup::LocalModel;
+use nyx_core::model_download::Fetch;
+use nyx_core::model_lifecycle::{self as ml, Dirs, Env, Folder};
 
 use crate::local_engine::{self, HfFetch};
 
@@ -78,7 +78,7 @@ impl Env for App<'_> {
     }
 
     fn online(&self) -> bool {
-        grokhub_core::offline::refuse().is_ok()
+        nyx_core::offline::refuse().is_ok()
     }
 }
 

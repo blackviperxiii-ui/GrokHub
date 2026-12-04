@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use grokhub_agent::PermAnswer;
+use nyx_agent::PermAnswer;
 use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
@@ -173,7 +173,7 @@ pub fn unread_count() -> usize {
 
 /// Tray tooltip string reflecting unread background notification count.
 pub fn tray_tooltip(unread: usize) -> String {
-    let product = grokhub_core::brand::product_name();
+    let product = nyx_core::brand::product_name();
     if unread == 0 {
         product.to_string()
     } else {
@@ -355,7 +355,7 @@ pub fn plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args([AUTOSTART_ARG])
-                .app_name(grokhub_core::brand::AUTOSTART_NAME)
+                .app_name(nyx_core::brand::AUTOSTART_NAME)
                 .build(),
         )
 }
@@ -447,8 +447,8 @@ fn deliver(
     let enabled = settings.notifications && capabilities::current().notifications;
     let remote_owned =
         conversation_id.is_some_and(|cid| app.state::<Arc<crate::remote::WebAccess>>().owns(cid));
-    let quiet = quiet_now(&state.config_dir, grokhub_core::now_ms());
-    let gaming = grokhub_desktop::game_guard::peek().gaming;
+    let quiet = quiet_now(&state.config_dir, nyx_core::now_ms());
+    let gaming = nyx_desktop::game_guard::peek().gaming;
     let decision = decide_delivery(DeliveryInput {
         kind,
         enabled,
@@ -482,7 +482,7 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
         UiEvent::Permission {
             id, title, action, ..
         } => {
-            let product = grokhub_core::brand::product_name();
+            let product = nyx_core::brand::product_name();
             deliver(
                 app,
                 NotificationKind::PermissionAsk,
@@ -569,7 +569,7 @@ fn quiet_now(config_dir: &std::path::Path, now: u64) -> bool {
 
 /// A game launch card went up with the ping on: one quiet notification with
 /// the card's title and body, and the same line in the bell.
-pub fn game_launch(app: &AppHandle, card: &grokhub_core::UpdateCard) {
+pub fn game_launch(app: &AppHandle, card: &nyx_core::UpdateCard) {
     let body = card.body.clone().unwrap_or_default();
     if !deliver(
         app,
@@ -600,9 +600,9 @@ static REMINDERS: Mutex<()> = Mutex::new(());
 pub fn proactive_reminder(app: &AppHandle, title: &str) {
     let state = app.state::<ShellState>();
     let settings = crate::current(&state);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let quiet = quiet_now(&state.config_dir, now);
-    let gaming = grokhub_desktop::game_guard::peek().gaming;
+    let gaming = nyx_desktop::game_guard::peek().gaming;
     let preview = decide_delivery(DeliveryInput {
         kind: NotificationKind::ProactiveReminder,
         enabled: settings.notifications && capabilities::current().notifications,
@@ -616,7 +616,7 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         return;
     }
     let day = crate::nudges::local_day(now, crate::scheduler::utc_offset().unwrap_or(0));
-    let ask = grokhub_core::pulse::PingAsk {
+    let ask = nyx_core::pulse::PingAsk {
         time_sensitive: true,
         game_running: gaming,
         quiet_hours: quiet,
@@ -624,7 +624,7 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
     };
     {
         let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gate = grokhub_core::pulse::PingGate::load(&state.config_dir);
+        let mut gate = nyx_core::pulse::PingGate::load(&state.config_dir);
         if !gate.take(&ask) {
             return;
         }
@@ -700,7 +700,7 @@ pub(crate) fn migrate_linux_autostart_in(
 ) -> Result<bool, String> {
     let mut migrated = false;
     for legacy_name in [
-        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        nyx_core::brand::LEGACY_AUTOSTART_NAME,
         LEGACY_WIN_OLD_AUTOSTART_NAME,
     ] {
         let path = autostart_dir.join(format!("{legacy_name}.desktop"));
@@ -722,7 +722,7 @@ pub(crate) fn migrate_linux_autostart_in(
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn remove_legacy_linux_autostart_in(autostart_dir: &std::path::Path) {
     for legacy_name in [
-        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        nyx_core::brand::LEGACY_AUTOSTART_NAME,
         LEGACY_WIN_OLD_AUTOSTART_NAME,
     ] {
         let path = autostart_dir.join(format!("{legacy_name}.desktop"));
@@ -742,7 +742,7 @@ fn linux_autostart_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = xdg {
         return Some(dir.join("autostart"));
     }
-    grokhub_core::paths::user_home().map(|h| h.join(".config").join("autostart"))
+    nyx_core::paths::user_home().map(|h| h.join(".config").join("autostart"))
 }
 
 #[cfg(target_os = "macos")]
@@ -752,7 +752,7 @@ pub(crate) fn migrate_macos_autostart_in(
 ) -> Result<bool, String> {
     let mut migrated = false;
     for legacy_name in [
-        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        nyx_core::brand::LEGACY_AUTOSTART_NAME,
         LEGACY_WIN_OLD_AUTOSTART_NAME,
     ] {
         let path = launch_agents_dir.join(format!("{legacy_name}.plist"));
@@ -773,7 +773,7 @@ pub(crate) fn migrate_macos_autostart_in(
 fn windows_reg_run_command(args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new("reg");
     cmd.args(args);
-    grokhub_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(2), 16 * 1024)
+    nyx_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(2), 16 * 1024)
 }
 
 #[cfg(windows)]
@@ -781,7 +781,7 @@ fn migrate_windows_autostart(enable_new: impl FnMut() -> Result<(), String>) {
     let mut enable_new = enable_new;
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     for legacy_name in [
-        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        nyx_core::brand::LEGACY_AUTOSTART_NAME,
         LEGACY_WIN_OLD_AUTOSTART_NAME,
     ] {
         let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
@@ -800,7 +800,7 @@ fn migrate_windows_autostart(enable_new: impl FnMut() -> Result<(), String>) {
 fn remove_legacy_windows_autostart() {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     for legacy_name in [
-        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        nyx_core::brand::LEGACY_AUTOSTART_NAME,
         LEGACY_WIN_OLD_AUTOSTART_NAME,
     ] {
         let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
@@ -828,7 +828,7 @@ fn migrate_autostart(app: &AppHandle) {
         let _ = migrate_linux_autostart_in(&dir, ensure_enabled);
     }
     #[cfg(target_os = "macos")]
-    if let Some(dir) = grokhub_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
+    if let Some(dir) = nyx_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
         let _ = migrate_macos_autostart_in(&dir, ensure_enabled);
     }
     #[cfg(windows)]
@@ -845,9 +845,9 @@ fn cleanup_legacy_autostart() {
     #[cfg(windows)]
     remove_legacy_windows_autostart();
     #[cfg(target_os = "macos")]
-    if let Some(dir) = grokhub_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
+    if let Some(dir) = nyx_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
         for legacy_name in [
-            grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+            nyx_core::brand::LEGACY_AUTOSTART_NAME,
             LEGACY_WIN_OLD_AUTOSTART_NAME,
         ] {
             let path = dir.join(format!("{legacy_name}.plist"));
@@ -932,12 +932,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-reminders-{}-{}",
             std::process::id(),
-            grokhub_core::new_token()
+            nyx_core::new_token()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let day = "2026-11-18";
-        let ask = grokhub_core::pulse::PingAsk {
+        let ask = nyx_core::pulse::PingAsk {
             time_sensitive: true,
             game_running: false,
             quiet_hours: false,
@@ -945,15 +945,15 @@ mod tests {
         };
         {
             let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
-            let mut gate = grokhub_core::pulse::PingGate::load(&dir);
+            let mut gate = nyx_core::pulse::PingGate::load(&dir);
             assert!(gate.take(&ask));
             assert!(gate.take(&ask));
             assert!(gate.take(&ask));
             assert!(!gate.take(&ask));
             gate.save(&dir).expect("save");
         }
-        assert!(dir.join(grokhub_core::pulse::PING_GATE_FILE).is_file());
-        let again = grokhub_core::pulse::PingGate::load(&dir);
+        assert!(dir.join(nyx_core::pulse::PING_GATE_FILE).is_file());
+        let again = nyx_core::pulse::PingGate::load(&dir);
         assert_eq!(again.sent_on(day), 3);
         assert!(!again.may_ping(&ask));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn tray_tooltip_shows_unread_count_only_when_nonzero() {
-        let product = grokhub_core::brand::product_name();
+        let product = nyx_core::brand::product_name();
         assert_eq!(tray_tooltip(0), product);
         assert_eq!(tray_tooltip(3), format!("{product} • 3 unread"));
         UNREAD_COUNT.store(2, Ordering::Relaxed);
@@ -1270,7 +1270,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         let old_desktop = root.join("Loadout.desktop");
-        let new_desktop = root.join(format!("{}.desktop", grokhub_core::brand::AUTOSTART_NAME));
+        let new_desktop = root.join(format!("{}.desktop", nyx_core::brand::AUTOSTART_NAME));
         std::fs::write(
             &old_desktop,
             "[Desktop Entry]\nName=Loadout\nExec=/usr/bin/grokhub-shell --autostart\n",
@@ -1280,7 +1280,7 @@ mod tests {
         let migrated = migrate_linux_autostart_in(&root, || {
             std::fs::write(
                 &new_desktop,
-                "[Desktop Entry]\nName=Nyx Agent\nExec=/usr/bin/grokhub-shell --autostart\n",
+                "[Desktop Entry]\nName=Nyx Agent\nExec=/usr/bin/nyx-agent --autostart\n",
             )
             .map_err(|e| e.to_string())
         })

@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
-use grokhub_core::{ImagineWall, WALL_GIF_EVERY_MS, WALL_SEEDS};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_core::{ImagineWall, WALL_GIF_EVERY_MS, WALL_SEEDS};
 
 use super::*;
 
@@ -29,7 +29,7 @@ fn dir(name: &str) -> Dir {
     let root = std::env::temp_dir().join(format!(
         "shell-living-wall-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -170,7 +170,7 @@ fn the_first_look_paints_a_fresh_seed_and_pins_it() {
 fn a_title_already_on_the_wall_is_not_painted_again() {
     let config = dir("fresh");
     wall_on(&config);
-    let roll = grokhub_core::pick_fresh_seed(NOON, &[]);
+    let roll = nyx_core::pick_fresh_seed(NOON, &[]);
     let wdir = crate::imagine::wall_dir(&config);
     std::fs::create_dir_all(&wdir).unwrap();
     let mut old = cover(1, &wdir);
@@ -251,13 +251,13 @@ fn each_hold_paints_nothing() {
     );
 
     let mut settings = crate::settings::load(&config);
-    settings.last_chat = grokhub_agent::scratch::shell_id(true, "1");
+    settings.last_chat = nyx_agent::scratch::shell_id(true, "1");
     crate::settings::save(&config, &settings).unwrap();
     assert_eq!(held(&cx(&config, NOON)), Look::Held(Hold::Scratch));
-    settings.last_chat = grokhub_agent::scratch::shell_id(false, "1");
+    settings.last_chat = nyx_agent::scratch::shell_id(false, "1");
     crate::settings::save(&config, &settings).unwrap();
 
-    let halt = config.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE);
+    let halt = config.join(nyx_core::desktop_mcp::HALT_STAMP_FILE);
     std::fs::write(&halt, (NOON - 60_000).to_string()).unwrap();
     assert_eq!(held(&cx(&config, NOON)), Look::Held(Hold::Halted));
     std::fs::remove_file(&halt).unwrap();
@@ -272,7 +272,7 @@ fn each_hold_paints_nothing() {
     )
     .unwrap();
     assert_eq!(held(&cx(&config, NOON)), Look::Held(Hold::CabinOpen));
-    std::fs::remove_file(config.join(grokhub_core::scheduler_lease::LEASE_FILE)).unwrap();
+    std::fs::remove_file(config.join(nyx_core::scheduler_lease::LEASE_FILE)).unwrap();
 
     {
         let _making = crate::imagine::start().unwrap();

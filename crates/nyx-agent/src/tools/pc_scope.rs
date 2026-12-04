@@ -1,0 +1,187 @@
+//! The shell in normal Chat is for the user's own PC: installing and
+//! uninstalling apps, settings, local actions. Repository and coding work
+//! stays in the Code tab, so a coding command is turned back here and a Chat
+//! command never starts inside a repository. The gate, the sandbox and the
+//! backup rails still decide first for everything that does run.
+
+use std::path::{Path, PathBuf};
+
+use super::set::CHAT_CODE_TOOL_REFUSED;
+use super::shell::program_heads;
+
+/// Programs that mean repository, build or coding work.
+const CODING_PROGRAMS: &[&str] = &[
+    "git", "gh", "cargo", "rustc", "rustup", "rustfmt", "npm", "npx", "pnpm", "yarn", "bun",
+    "deno", "node", "tsc", "make", "cmake", "ninja", "gradle", "gradlew", "mvn", "go", "dotnet",
+    "javac", "gcc", "g++", "clang", "clang++", "pytest", "python", "python3", "py", "pip",
+    "pip3", "poetry", "uv", "ruby", "gem", "bundle", "rake", "php", "composer", "docker",
+    "kubectl", "vim", "nvim", "nano", "emacs",
+];
+
+/// File names that mark a repository or its agent rules.
+const REPO_MARKERS: &[&str] = &[
+    "agents.md",
+    "claude.md",
+    "cargo.toml",
+    "package.json",
+    "tsconfig.json",
+    "pyproject.toml",
+];
+
+/// Shell wrappers whose script argument is read for coding programs too.
+const WRAPPERS: &[&str] = &["powershell", "pwsh", "cmd"];
+
+/// What the Chat shell tool says it is for.
+pub const PC_SHELL_DESCRIPTION: &str = "Run a command on the user's own PC: install or uninstall apps (winget or the Microsoft Store on Windows, brew on a Mac, apt, dnf, pacman, snap or flatpak on Linux), change settings, start, stop or inspect local apps and services. Bash on Linux and macOS, PowerShell on Windows. Not for repository or code work (that is the Code tab). timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it. A command that changes the whole machine (installing or removing an app) sets outside_sandbox true; it is backed up first or refused with the reason.";
+
+/// The refusal for a command that is repository or coding work, or `None`
+/// when it is a plain PC command.
+pub fn refusal(command: &str) -> Option<String> {
+    coding_word(command, 0).map(|word| {
+        format!(
+            "{CHAT_CODE_TOOL_REFUSED}: `{word}` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
+        )
+    })
+}
+
+fn coding_word(command: &str, depth: u8) -> Option<String> {
+    if let Some(word) = raw_scan(command) {
+        return Some(word);
+    }
+    for (program, args) in program_heads(command) {
+        if CODING_PROGRAMS.contains(&program.as_str()) {
+            return Some(program);
+        }
+        if depth < 2 && WRAPPERS.contains(&program.as_str()) {
+            let script = args
+                .iter()
+                .position(|w| {
+                    matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "-command" | "-c" | "/c" | "/k"
+                    )
+                })
+                .and_then(|i| args.get(i + 1..))
+                .map(|rest| rest.join(" "));
+            if let Some(word) = script.and_then(|s| coding_word(&s, depth + 1)) {
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// Paths in the raw text, read with `\` as a folder separator: a `.git`
+/// folder, a repo marker file, or a coding program's `.exe` by path. The
+/// word splitter treats `\` as an escape, so Windows paths need this pass.
+fn raw_scan(command: &str) -> Option<String> {
+    let text = command.replace('\\', "/").to_ascii_lowercase();
+    for token in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+        if token.split('/').any(|part| part == ".git") {
+            return Some(".git".into());
+        }
+        let leaf = token.rsplit('/').next().unwrap_or(token);
+        if REPO_MARKERS.contains(&leaf) {
+            return Some(leaf.to_string());
+        }
+        if token.contains('/') {
+            let stem = [".exe", ".cmd", ".bat"]
+                .iter()
+                .find_map(|ext| leaf.strip_suffix(ext));
+            if let Some(stem) = stem.filter(|s| CODING_PROGRAMS.contains(s)) {
+                return Some(stem.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// True when `dir` or a parent holds a `.git` entry.
+fn inside_repo(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
+/// Where a Chat command starts: the chat's folder, unless that folder is
+/// inside a repository, which Chat never works in; then `fallback`.
+pub fn workdir(workspace: &Path, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
+    if inside_repo(workspace) {
+        fallback()
+    } else {
+        workspace.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(command: &str) -> bool {
+        refusal(command).is_some()
+    }
+
+    #[test]
+    fn pc_commands_for_every_os_package_manager_are_not_refused() {
+        for command in [
+            "winget uninstall --id Raycast.Raycast --silent",
+            "winget list raycast",
+            "Get-AppxPackage *raycast* | Remove-AppxPackage",
+            "powershell -NoProfile -Command \"winget uninstall Raycast\"",
+            "brew uninstall --cask raycast",
+            "brew install --cask firefox",
+            "sudo apt remove -y raycast",
+            "sudo dnf install -y vlc",
+            "sudo pacman -Rns --noconfirm raycast",
+            "flatpak uninstall -y org.videolan.VLC",
+            "snap remove spotify",
+            "systemctl --user status bluetooth",
+            "defaults write com.apple.dock autohide -bool true",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn coding_and_repo_commands_are_refused_with_the_named_prefix() {
+        for command in [
+            "git status",
+            "cargo test",
+            "npm run build",
+            "cd app && npm install",
+            "sudo git pull",
+            "FOO=1 make all",
+            "bash -c 'cargo build'",
+            "powershell -Command \"git log\"",
+            "pwsh -c \"cargo check\"",
+            "cat .git/config",
+            "type C:\\work\\repo\\.git\\HEAD",
+            "cat AGENTS.md",
+            "python3 build.py",
+            "C:\\Program Files\\Git\\cmd\\git.exe status",
+        ] {
+            assert!(refused(command), "{command}");
+        }
+        assert_eq!(
+            refusal("git status").unwrap(),
+            format!(
+                "{CHAT_CODE_TOOL_REFUSED}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
+            )
+        );
+    }
+
+    #[test]
+    fn a_chat_folder_inside_a_repo_falls_back_and_a_plain_folder_stays() {
+        let root = std::env::temp_dir().join(format!("pc-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let sub = repo.join("src");
+        let plain = root.join("plain");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let fallback = || root.join("chat-work");
+        assert_eq!(workdir(&repo, fallback), root.join("chat-work"));
+        assert_eq!(workdir(&sub, fallback), root.join("chat-work"));
+        assert_eq!(workdir(&plain, fallback), plain);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

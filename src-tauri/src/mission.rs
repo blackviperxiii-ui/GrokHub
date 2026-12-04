@@ -6,8 +6,8 @@
 
 use std::path::Path;
 
-use grokhub_core::outcome::TaskOutcome;
-use grokhub_core::{BoardCard, BoardStatus, MissionSeed, MissionView, StepStatus};
+use nyx_core::outcome::TaskOutcome;
+use nyx_core::{BoardCard, BoardStatus, MissionSeed, MissionView, StepStatus};
 
 /// The `todo_write` word for a step, which is what the projection speaks.
 fn todo_word(status: StepStatus) -> &'static str {
@@ -37,7 +37,7 @@ impl<'a> Outcomes<'a> {
 
     fn all(&self) -> &[TaskOutcome] {
         self.read
-            .get_or_init(|| grokhub_core::outcome::read_outcomes(self.config_dir))
+            .get_or_init(|| nyx_core::outcome::read_outcomes(self.config_dir))
     }
 }
 
@@ -61,9 +61,9 @@ fn seed_with(card: &BoardCard, outcomes: &[TaskOutcome]) -> MissionSeed {
     let (outcome_result, outcome_reasons, outcome_span_ids) = match outcome {
         Some(o) => (
             match o.result {
-                grokhub_core::outcome::OutcomeResult::Success => "success",
-                grokhub_core::outcome::OutcomeResult::Failure => "failure",
-                grokhub_core::outcome::OutcomeResult::Pending => "pending",
+                nyx_core::outcome::OutcomeResult::Success => "success",
+                nyx_core::outcome::OutcomeResult::Failure => "failure",
+                nyx_core::outcome::OutcomeResult::Pending => "pending",
             }
             .to_string(),
             o.reasons.clone(),
@@ -125,8 +125,8 @@ pub fn project(card: &BoardCard, outcomes: &Outcomes) -> Option<MissionView> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::outcome::{append_outcome, outcomes_path, OutcomeResult};
-    use grokhub_core::{Checkpoint, MissionStatus, WorkStep};
+    use nyx_core::outcome::{append_outcome, outcomes_path, OutcomeResult};
+    use nyx_core::{Checkpoint, MissionStatus, WorkStep};
 
     /// A test's scratch folder, removed when the test ends, pass or fail.
     struct Scratch(std::path::PathBuf);
@@ -148,7 +148,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-mission-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -304,7 +304,7 @@ mod tests {
         let mut waiting = running_card();
         waiting.id = "w1".into();
         waiting.status = BoardStatus::Todo;
-        grokhub_core::work_file::write_board(
+        nyx_core::work_file::write_board(
             &crate::workboard::path(&dir),
             &[running_card(), waiting],
         )

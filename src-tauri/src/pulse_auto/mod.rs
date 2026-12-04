@@ -1,4 +1,4 @@
-//! Runs [`grokhub_core::pulse_auto`] against the files it steers: the feed box in
+//! Runs [`nyx_core::pulse_auto`] against the files it steers: the feed box in
 //! the writer state and the source lists under `pulseSources` in `app.json`.
 //! No command, no card, no setting: every Pulse check calls [`run`] and the
 //! sources and the box keep up with what Pulse has learned.
@@ -6,11 +6,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use grokhub_core::app_json;
-use grokhub_core::interests::InterestProfile;
-use grokhub_core::pulse::FEED_INSTRUCTIONS_CAP;
-use grokhub_core::pulse_auto::{self as pa, AutoState, Change, Inputs};
-use grokhub_core::pulse_sources::{SourceKind, SourceSettings};
+use nyx_core::app_json;
+use nyx_core::interests::InterestProfile;
+use nyx_core::pulse::FEED_INSTRUCTIONS_CAP;
+use nyx_core::pulse_auto::{self as pa, AutoState, Change, Inputs};
+use nyx_core::pulse_sources::{SourceKind, SourceSettings};
 use serde_json::{Map, Value};
 
 const SOURCES_KEY: &str = "pulseSources";

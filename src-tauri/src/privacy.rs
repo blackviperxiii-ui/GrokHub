@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use grokhub_agent::harness::{self as hx, Locked};
-use grokhub_core::offline;
+use nyx_agent::harness::{self as hx, Locked};
+use nyx_core::offline;
 use serde::Serialize;
 
 const DAY_MS: u64 = 86_400_000;
@@ -120,14 +120,14 @@ pub fn page(config_dir: &Path, lock: Option<Option<Locked>>, now_ms: u64) -> Pag
     let (encrypted, encrypted_note) = sealed(lock);
     Page {
         offline_only: offline::enabled(),
-        local_ready: grokhub_agent::route::local::ready_for_offline(),
+        local_ready: nyx_agent::route::local::ready_for_offline(),
         sent: sent_line(calls),
         sent_calls: calls,
         hosts,
         encrypted,
         encrypted_note,
         data_folder: config_dir.display().to_string(),
-        files_folder: grokhub_core::user_files::files_root(config_dir)
+        files_folder: nyx_core::user_files::files_root(config_dir)
             .display()
             .to_string(),
         can_open_folder: cfg!(desktop),
@@ -138,7 +138,7 @@ pub fn page(config_dir: &Path, lock: Option<Option<Locked>>, now_ms: u64) -> Pag
 /// process, then reloads the connector slots so online ones pause or return.
 pub fn set_offline(config_dir: &Path, on: bool) -> Result<(), String> {
     offline::set_in(config_dir, on)?;
-    grokhub_agent::mcp::invalidate();
+    nyx_agent::mcp::invalidate();
     Ok(())
 }
 
@@ -151,13 +151,13 @@ pub fn open_data_folder(config_dir: &Path) -> Result<(), String> {
 /// Opens your files folder (`Documents/Loadout`), making it first if needed.
 pub fn open_files_folder(config_dir: &Path) -> Result<(), String> {
     crate::capabilities::needs(cfg!(desktop), "Opening your files folder")?;
-    open_folder(&grokhub_core::user_files::files_root(config_dir))
+    open_folder(&nyx_core::user_files::files_root(config_dir))
 }
 
 /// Change… on Your files: the folder picked, checked before it's used. The
 /// cabin reads the same setting, so both save to the new folder from now on.
 pub fn set_files_folder(config_dir: &Path, picked: &Path) -> Result<(), String> {
-    grokhub_core::user_files::set_files_root(config_dir, picked)
+    nyx_core::user_files::set_files_root(config_dir, picked)
         .map_err(|why| format!("Can't use that folder: {why}"))
 }
 
@@ -195,7 +195,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-privacy-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir

@@ -8,9 +8,9 @@
 //! and onto the recording's Pulse card. The stills stay in their folder.
 
 use crate::slash::Effect;
-use grokhub_agent::CancelToken;
-use grokhub_core::fix_plan;
-use grokhub_core::screen_record as sr;
+use nyx_agent::CancelToken;
+use nyx_core::fix_plan;
+use nyx_core::screen_record as sr;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -314,14 +314,14 @@ fn now_ms() -> u64 {
 
 /// `2026-11-10-1768000000`: the day, then the second it started.
 fn stamp(now_ms: u64) -> String {
-    let at = grokhub_core::oauth::unix_ms_to_rfc3339(now_ms);
+    let at = nyx_core::oauth::unix_ms_to_rfc3339(now_ms);
     format!("{}-{}", at.get(..10).unwrap_or("recording"), now_ms / 1000)
 }
 
 /// The phone has no screen to grab from the app: recording is a desktop job.
 #[cfg(desktop)]
 fn grabber() -> impl FnMut() -> Result<Still, String> {
-    grokhub_desktop::screen_grabber()
+    nyx_desktop::screen_grabber()
 }
 
 #[cfg(not(desktop))]
@@ -332,8 +332,8 @@ fn grabber() -> impl FnMut() -> Result<Still, String> {
 /// The game guard's reason, when an anti-cheat holds screen recording.
 #[cfg(desktop)]
 fn held_reason() -> Option<String> {
-    grokhub_desktop::game_guard::current()
-        .blocks(grokhub_desktop::game_guard::Guarded::ScreenRecording)
+    nyx_desktop::game_guard::current()
+        .blocks(nyx_desktop::game_guard::Guarded::ScreenRecording)
 }
 
 #[cfg(not(desktop))]
@@ -405,8 +405,8 @@ pub fn slash(
     chat: Option<&str>,
     reporter: impl FnOnce() -> Reporter,
 ) -> Option<Result<Effect, String>> {
-    use grokhub_core::Slash;
-    let parsed = grokhub_core::parse_slash(line)?;
+    use nyx_core::Slash;
+    let parsed = nyx_core::parse_slash(line)?;
     let result = match parsed {
         Slash::Record(note) => match crate::screen_skill::parse(&note) {
             Some(ask) => {
@@ -500,11 +500,11 @@ fn start<G: FnMut() -> Result<Still, String>>(
     if let Some(why) = guard() {
         return Err(why);
     }
-    let recordings = grokhub_core::user_files::folder(
+    let recordings = nyx_core::user_files::folder(
         config_dir,
-        grokhub_core::user_files::UserFolder::Recordings,
+        nyx_core::user_files::UserFolder::Recordings,
     )
-    .map_err(|e| grokhub_core::user_files::plain_io_error(&e))?;
+    .map_err(|e| nyx_core::user_files::plain_io_error(&e))?;
     // Two recordings in the same second get their own folders.
     let at = stamp(now_ms());
     let mut dir = sr::recording_dir(&recordings, &at);
@@ -532,7 +532,7 @@ fn start<G: FnMut() -> Result<Still, String>>(
     let chat = chat.trim().to_string();
     let config_dir = config_dir.to_path_buf();
     std::thread::spawn(move || {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&config_dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
         let held = || held_reason().is_some();
         let done = record_loop(&into, &stop, make_grabber(), held, now_ms, || {
             std::thread::sleep(Duration::from_millis(250))
@@ -582,7 +582,7 @@ fn report(
         reporter.client,
         &cancel,
     );
-    let mut card = grokhub_core::screen_recording_card(
+    let mut card = nyx_core::screen_recording_card(
         &done.dir.display().to_string(),
         &title,
         &found.summary,
@@ -626,7 +626,7 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::ModelClient;
+    use nyx_agent::ModelClient;
     use std::sync::Mutex as TestLock;
 
     /// Tests share the one recording hub.
@@ -637,7 +637,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("cfg")).unwrap();
         std::fs::create_dir_all(dir.join("files")).unwrap();
-        grokhub_core::user_files::set_files_root(&dir.join("cfg"), &dir.join("files")).unwrap();
+        nyx_core::user_files::set_files_root(&dir.join("cfg"), &dir.join("files")).unwrap();
         dir
     }
 
@@ -858,26 +858,26 @@ mod tests {
     impl ModelClient for Held {
         fn stream(
             &self,
-            req: &grokhub_agent::ResponsesRequest,
+            req: &nyx_agent::ResponsesRequest,
             cancel: &CancelToken,
-            _sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
             assert_eq!(req.conversation_id, "screen-record");
             self.asked.fetch_add(1, Ordering::SeqCst);
             let go = self.go.lock().unwrap();
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(10) {
                 if cancel.is_cancelled() {
-                    return Err(grokhub_agent::ClientError::Cancelled);
+                    return Err(nyx_agent::ClientError::Cancelled);
                 }
                 if go.recv_timeout(Duration::from_millis(20)).is_ok() {
-                    return Ok(grokhub_agent::TurnOutput {
+                    return Ok(nyx_agent::TurnOutput {
                         text: REPLY.into(),
                         ..Default::default()
                     });
                 }
             }
-            Err(grokhub_agent::ClientError::Protocol(
+            Err(nyx_agent::ClientError::Protocol(
                 "test timed out".into(),
             ))
         }
@@ -1020,7 +1020,7 @@ mod tests {
         );
         assert_eq!(
             cards[0].action,
-            Some(grokhub_core::UpdateAction::OpenSession {
+            Some(nyx_core::UpdateAction::OpenSession {
                 thread_id: "chat-1".into()
             })
         );
@@ -1178,11 +1178,11 @@ mod tests {
     impl ModelClient for Says {
         fn stream(
             &self,
-            _req: &grokhub_agent::ResponsesRequest,
+            _req: &nyx_agent::ResponsesRequest,
             _cancel: &CancelToken,
-            _sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
-            Ok(grokhub_agent::TurnOutput {
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
+            Ok(nyx_agent::TurnOutput {
                 text: self.0.into(),
                 ..Default::default()
             })
@@ -1275,7 +1275,7 @@ mod tests {
         );
         crate::changes::undo(
             &cfg,
-            grokhub_agent::harness::ChangeKind::Skill,
+            nyx_agent::harness::ChangeKind::Skill,
             "export-the-report",
             false,
         )

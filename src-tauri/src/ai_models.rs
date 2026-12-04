@@ -13,9 +13,9 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::harness::{self as hx, ConsentLedger, UserClick};
-use grokhub_agent::route::providers::{self, Provider, ProviderState};
-use grokhub_agent::route::spend::{self, PREMIUM_PREFIX};
+use nyx_agent::harness::{self as hx, ConsentLedger, UserClick};
+use nyx_agent::route::providers::{self, Provider, ProviderState};
+use nyx_agent::route::spend::{self, PREMIUM_PREFIX};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -123,10 +123,10 @@ pub struct WebSearchView {
 }
 
 fn web_search_view(config_dir: &Path) -> WebSearchView {
-    let s = grokhub_agent::WebSearchSettings::load(config_dir);
+    let s = nyx_agent::WebSearchSettings::load(config_dir);
     WebSearchView {
         backend: s.backend.as_str().to_string(),
-        backends: grokhub_agent::WEB_SEARCH_BACKENDS
+        backends: nyx_agent::WEB_SEARCH_BACKENDS
             .iter()
             .map(|(b, label)| BackendChoice {
                 id: b.as_str().to_string(),
@@ -134,15 +134,15 @@ fn web_search_view(config_dir: &Path) -> WebSearchView {
             })
             .collect(),
         searxng_problem: match s.backend {
-            grokhub_agent::WebSearchBackend::Searxng if !s.searxng_url.is_empty() => {
-                grokhub_agent::searxng_url_problem(&s.searxng_url)
+            nyx_agent::WebSearchBackend::Searxng if !s.searxng_url.is_empty() => {
+                nyx_agent::searxng_url_problem(&s.searxng_url)
                     .unwrap_or("")
                     .to_string()
             }
             _ => String::new(),
         },
         searxng_url: s.searxng_url,
-        brave_key_set: grokhub_agent::brave_key_present(config_dir),
+        brave_key_set: nyx_agent::brave_key_present(config_dir),
     }
 }
 
@@ -152,9 +152,9 @@ pub fn save_web_search(
     backend: &str,
     searxng_url: &str,
 ) -> Result<AiModelsView, String> {
-    let backend = grokhub_agent::WebSearchBackend::from_id(backend)
+    let backend = nyx_agent::WebSearchBackend::from_id(backend)
         .ok_or("Pick one of the search backends listed.")?;
-    grokhub_agent::WebSearchSettings {
+    nyx_agent::WebSearchSettings {
         backend,
         searxng_url: searxng_url.trim().to_string(),
     }
@@ -165,8 +165,8 @@ pub fn save_web_search(
 /// Save a Brave Search API key to the keyring; empty removes it. The key is
 /// never returned or logged.
 pub fn save_brave_key(config_dir: &Path, key: &str) -> Result<AiModelsView, String> {
-    grokhub_agent::seal_brave_key(config_dir, key)?;
-    let status = if grokhub_agent::brave_key_present(config_dir) {
+    nyx_agent::seal_brave_key(config_dir, key)?;
+    let status = if nyx_agent::brave_key_present(config_dir) {
         "Brave search key saved."
     } else {
         "Brave search key cleared."
@@ -251,12 +251,12 @@ pub fn save_spend(config_dir: &Path, _cap: u32, _ceiling: u32) -> Result<Spend, 
     let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    spend::set_spend(grokhub_agent::route::host::read(config_dir).spend);
+    spend::set_spend(nyx_agent::route::host::read(config_dir).spend);
     Ok(Spend::default())
 }
 
 fn table_view(config_dir: &Path) -> (Vec<ClassView>, u64) {
-    let table = grokhub_agent::route::live::table_snapshot(config_dir);
+    let table = nyx_agent::route::live::table_snapshot(config_dir);
     let classes = table
         .classes
         .iter()
@@ -297,7 +297,7 @@ pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
         })
         .collect();
     let (table, table_built_at) = table_view(config_dir);
-    let benched = grokhub_agent::route::user_bench::load(config_dir)
+    let benched = nyx_agent::route::user_bench::load(config_dir)
         .entries
         .into_iter()
         .map(|e| BenchedRow {
@@ -325,14 +325,14 @@ pub fn bench_model(config_dir: &Path, target: &str) -> Result<AiModelsView, Stri
     if trimmed.is_empty() {
         return Err("Name a model or provider to bench.".into());
     }
-    let (reg, _) = grokhub_agent::route::live::snapshot(config_dir);
+    let (reg, _) = nyx_agent::route::live::snapshot(config_dir);
     let known: Vec<&str> = reg.models.keys().map(String::as_str).collect();
-    let (id, label) = grokhub_agent::route::user_bench::normalize_target(trimmed, &known)
+    let (id, label) = nyx_agent::route::user_bench::normalize_target(trimmed, &known)
         .unwrap_or_else(|| (trimmed.to_ascii_lowercase(), trimmed.to_string()));
-    let outcome = grokhub_agent::route::user_bench::apply_and_save(
+    let outcome = nyx_agent::route::user_bench::apply_and_save(
         config_dir,
-        grokhub_agent::route::user_bench::BenchAction::Bench { id, label },
-        grokhub_core::now_ms(),
+        nyx_agent::route::user_bench::BenchAction::Bench { id, label },
+        nyx_core::now_ms(),
     )?;
     Ok(view(config_dir, &outcome.message))
 }
@@ -343,13 +343,13 @@ pub fn unbench_model(config_dir: &Path, id: &str) -> Result<AiModelsView, String
     if trimmed.is_empty() {
         return Err("Pick a benched model to unbench.".into());
     }
-    let outcome = grokhub_agent::route::user_bench::apply_and_save(
+    let outcome = nyx_agent::route::user_bench::apply_and_save(
         config_dir,
-        grokhub_agent::route::user_bench::BenchAction::Unbench {
+        nyx_agent::route::user_bench::BenchAction::Unbench {
             id: trimmed.to_string(),
             label: trimmed.to_string(),
         },
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     Ok(view(config_dir, &outcome.message))
 }
@@ -390,7 +390,7 @@ pub fn added_line(id: &str) -> String {
 /// partial key, an address that isn't a public https URL, or no keyring saves
 /// nothing and says why. The key is never returned or logged.
 pub fn add(config_dir: &Path, base_url: &str, key: &str) -> Result<AiModelsView, String> {
-    let p = providers::add_provider(config_dir, base_url, key, grokhub_core::now_ms())?;
+    let p = providers::add_provider(config_dir, base_url, key, nyx_core::now_ms())?;
     Ok(view(config_dir, &added_line(&p.id)))
 }
 
@@ -416,8 +416,8 @@ pub fn allow(config_dir: &Path, provider_id: &str) -> Result<AiModelsView, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
-    use grokhub_agent::route::providers::{use_vault_for, MemoryVault};
+    use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
+    use nyx_agent::route::providers::{use_vault_for, MemoryVault};
     use std::sync::Arc;
 
     /// A config folder for one test, removed when the test ends.
@@ -441,7 +441,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "grokhub-ai-models-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("dir");
@@ -565,7 +565,7 @@ mod tests {
         .expect("write");
         assert_eq!(load_spend(&config), Spend::default());
         assert_eq!(
-            grokhub_agent::route::host::read(&config).spend,
+            nyx_agent::route::host::read(&config).spend,
             spend::SpendSettings::default()
         );
 
@@ -686,8 +686,8 @@ mod tests {
         assert!(!kept.exists());
     }
 
-    const VAULT: &str = "grokhub_agent::route::providers::use_os_vault();";
-    const LEARNED: &str = "grokhub_agent::harness::use_os_keyring();";
+    const VAULT: &str = "nyx_agent::route::providers::use_os_vault();";
+    const LEARNED: &str = "nyx_agent::harness::use_os_keyring();";
 
     /// Whether `setup` (the body of the app's start) calls the keyring
     /// install as a statement of its own, before the state is managed.
@@ -721,7 +721,7 @@ mod tests {
         ));
         // The check reads code, not words: a call that is commented out, sits
         // in a string or comes after the state is not an install.
-        let call = "grokhub_agent::route::providers::use_os_vault();";
+        let call = "nyx_agent::route::providers::use_os_vault();";
         let state = "app.manage(ShellState::new());";
         assert!(installs_keyring_first(&format!(
             "    {call}\n    {state}\n"

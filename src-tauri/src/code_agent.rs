@@ -5,15 +5,15 @@
 //!   for the skill tool. They can't be switched off and still don't show on
 //!   the Skills tab.
 //! - The agent's own `git push` goes through the Code tab's push guard
-//!   (`grokhub_code::chat_push`, on `ship::guard`): never main, the default
+//!   (`nyx_code::chat_push`, on `ship::guard`): never main, the default
 //!   branch or a force-push. A push it lets through runs with no card.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grokhub_agent::code_guard;
-use grokhub_agent::code_guard::Decision;
-use grokhub_code::chat_push::{self, Verdict};
+use nyx_agent::code_guard;
+use nyx_agent::code_guard::Decision;
+use nyx_code::chat_push::{self, Verdict};
 
 /// The tools that run a shell command the agent wrote.
 const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
@@ -29,7 +29,7 @@ pub const BOARD_MCP_NOTE: &str = "When the ask is about the Notion Command Cente
 /// Code tab identity: the companion's name, so Assigned-to-you cards are yours.
 /// Chat personality tone stays out; only who you are goes in (Order 0.109).
 pub fn code_identity_block() -> String {
-    let name = grokhub_core::brand::companion_name();
+    let name = nyx_core::brand::companion_name();
     format!(
         "You are {name}. Cards and board work assigned to {name} are yours. {DO_THE_WORK_NOTE} {BOARD_MCP_NOTE}"
     )
@@ -74,14 +74,14 @@ fn user_only(text: &str) -> bool {
 /// A skill upstream marks user-only still loads when the user names it.
 pub fn skills_block() -> String {
     let mut out = format!("{SKILLS_HEAD}\n\n{SKILLS_NOTE}\n\n{PUSH_NOTE}");
-    let always = grokhub_agent::active_always_on();
+    let always = nyx_agent::active_always_on();
     for name in &always {
-        if let Some(text) = grokhub_agent::builtin_text(name) {
+        if let Some(text) = nyx_agent::builtin_text(name) {
             out.push_str(&format!("\n\n### {name}\n\n{}", body(&text)));
         }
     }
     out.push_str(&format!("\n\n{MORE_HEAD}\n\n{MORE_NOTE}\n"));
-    for (name, text) in grokhub_agent::active_builtin_bodies() {
+    for (name, text) in nyx_agent::active_builtin_bodies() {
         if !always.contains(&name.as_str()) && !user_only(&text) {
             out.push_str(&format!("\n- {name}: {}", description(&text)));
         }
@@ -101,7 +101,7 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
         return None;
     }
     let command = command_of(arguments)?;
-    let cfg = grokhub_code::ship::load_from_shell_json(config_dir);
+    let cfg = nyx_code::ship::load_from_shell_json(config_dir);
     Some(
         match chat_push::decide(config_dir, workspace, &cfg, &command)? {
             Verdict::Run => Decision::Run,

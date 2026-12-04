@@ -1,9 +1,9 @@
 //! The shell's shared-model tiles say what the data says.
 
 use super::*;
-use grokhub_core::disk::DiskUse;
-use grokhub_core::game_guard::GameGuard;
-use grokhub_core::home::TileState;
+use nyx_core::disk::DiskUse;
+use nyx_core::game_guard::GameGuard;
+use nyx_core::home::TileState;
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -30,14 +30,14 @@ fn storage_lists_the_fullest_drive_first_with_a_free_up_button() {
 
 #[test]
 fn speeds_is_off_until_the_internet_log_is_on() {
-    let mut log = grokhub_core::net_log::NetLog::default();
+    let mut log = nyx_core::net_log::NetLog::default();
     let off = speeds_view(&log, NOW);
     assert_eq!(off.state, TileState::Off);
     log.on = true;
     let quiet = speeds_view(&log, NOW);
     assert_eq!(quiet.text.big, "Online");
     assert_eq!(quiet.text.detail.as_deref(), Some("No drops this week"));
-    log.speed.push(grokhub_core::net_log::SpeedTest {
+    log.speed.push(nyx_core::net_log::SpeedTest {
         at_ms: NOW - 120_000,
         mbps: 512.4,
     });
@@ -50,7 +50,7 @@ fn speeds_is_off_until_the_internet_log_is_on() {
 
 #[test]
 fn speeds_shows_ping_and_jitter_from_the_probe() {
-    let mut log = grokhub_core::net_log::NetLog {
+    let mut log = nyx_core::net_log::NetLog {
         on: true,
         ..Default::default()
     };
@@ -132,7 +132,7 @@ fn disk_scanning_tiles_are_kept_for_their_refresh_time_only() {
 
 #[test]
 fn frame_rate_reads_the_os_count_and_never_the_game() {
-    use grokhub_core::home::text::FpsRead;
+    use nyx_core::home::text::FpsRead;
     let live = frame_rate_view(Some(FpsRead::Rate(143.6)), false, None, false);
     assert_eq!(live.text.big, "144 FPS");
     assert_eq!(live.tag.as_deref(), Some("LIVE"));
@@ -149,7 +149,7 @@ fn frame_rate_reads_the_os_count_and_never_the_game() {
 
 #[test]
 fn frame_rate_setup_is_one_tap_with_the_steps_beside_it() {
-    use grokhub_core::home::text::{FpsRead, FpsSetup};
+    use nyx_core::home::text::{FpsRead, FpsSetup};
     let run = TileAction::setup("frame_rate", false);
     let copy = TileAction::copy_setup("frame_rate");
     let need = frame_rate_view(Some(FpsRead::NeedsSetup), false, None, false);
@@ -187,7 +187,7 @@ fn feed_tiles_read_their_pulse_cards_and_turn_on_in_place() {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-feed-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     // Achievements and Deals turn on right here, no other app needed.
@@ -231,7 +231,7 @@ fn feed_tiles_read_their_pulse_cards_and_turn_on_in_place() {
     let fresh = std::env::temp_dir().join(format!(
         "grokhub-shell-feed-legacy-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&fresh).unwrap();
     std::fs::write(
@@ -239,7 +239,7 @@ fn feed_tiles_read_their_pulse_cards_and_turn_on_in_place() {
         r#"{"gameCompanion":true,"theme":"dark"}"#,
     )
     .unwrap();
-    let mut card = grokhub_core::update_feed::digest_card(
+    let mut card = nyx_core::update_feed::digest_card(
         "source:game-companion:570",
         "Back to Dota 2",
         "",
@@ -272,9 +272,9 @@ fn pc_loadout_shows_temps_and_what_starts_with_the_pc() {
         unified: false,
         ram_mb: Some(32 * 1024),
         free_disk_mb: None,
-        simd: grokhub_core::local_picker::CpuSimd::Avx2,
+        simd: nyx_core::local_picker::CpuSimd::Avx2,
         llama_build: None,
-        disk_kind: grokhub_core::local_profile::DiskKind::Unknown,
+        disk_kind: nyx_core::local_profile::DiskKind::Unknown,
         ram_speed_mhz: None,
     };
     let extras = PcExtras {
@@ -395,7 +395,7 @@ fn an_on_feed_tile_says_what_its_check_found_and_can_turn_off() {
 
 #[test]
 fn updates_opens_its_page_and_shows_what_the_page_last_found() {
-    use grokhub_core::home::updates::{Found, Sources, UpdateItem};
+    use nyx_core::home::updates::{Found, Sources, UpdateItem};
     let fresh = updates_view("3.5.0", None);
     assert_eq!(fresh.text.caption, "Tap to see what's waiting to update");
     assert_eq!(fresh.tap, Some(TileAction::nav("updates")));
@@ -416,7 +416,7 @@ fn updates_opens_its_page_and_shows_what_the_page_last_found() {
     assert_eq!(v.text.caption, "Hades II · 2 system packages");
     assert_eq!(v.text.detail.as_deref(), Some("GPU driver 560.35"));
     assert_eq!(
-        grokhub_core::home::updates::page(&read).headline,
+        nyx_core::home::updates::page(&read).headline,
         v.text.big
     );
 
@@ -534,7 +534,7 @@ fn the_local_ai_tile_says_off_when_the_switch_is_off() {
 fn cold_start_layout_page_is_fast_warming_and_spawns_zero_probes() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_snapshots_for_test();
-    grokhub_agent::device::reset_probe_spawn_count();
+    nyx_agent::device::reset_probe_spawn_count();
 
     let d = std::env::temp_dir().join(format!("shell-cold-home-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -545,7 +545,7 @@ fn cold_start_layout_page_is_fast_warming_and_spawns_zero_probes() {
         workspace: &d,
         settings: &settings,
         caps: crate::capabilities::current(),
-        clock: grokhub_core::LocalClock {
+        clock: nyx_core::LocalClock {
             now_ms: NOW,
             weekday: 1,
             hour: 9,
@@ -570,7 +570,7 @@ fn cold_start_layout_page_is_fast_warming_and_spawns_zero_probes() {
         other => panic!("expected view tile for pc_loadout, got {other:?}"),
     }
     assert_eq!(
-        grokhub_agent::device::probe_spawn_count(),
+        nyx_agent::device::probe_spawn_count(),
         0,
         "cold-start layout_page must start 0 child processes"
     );
@@ -594,7 +594,7 @@ fn blocked_warmer_probe_never_stalls_slot_reads_and_is_single_flight() {
         workspace: &d,
         settings: &settings,
         caps: crate::capabilities::current(),
-        clock: grokhub_core::LocalClock {
+        clock: nyx_core::LocalClock {
             now_ms: NOW,
             weekday: 1,
             hour: 9,
@@ -687,7 +687,7 @@ fn home_reads_never_hit_network_with_closed_loopback_env() {
         workspace: &d,
         settings: &settings,
         caps: crate::capabilities::current(),
-        clock: grokhub_core::LocalClock {
+        clock: nyx_core::LocalClock {
             now_ms: NOW,
             weekday: 1,
             hour: 9,
@@ -700,7 +700,7 @@ fn home_reads_never_hit_network_with_closed_loopback_env() {
     let t0 = std::time::Instant::now();
     let page = crate::home::layout_page(&src);
     assert_eq!(page.slots.len(), 3);
-    for m in grokhub_core::home::REGISTRY {
+    for m in nyx_core::home::REGISTRY {
         let _ = crate::home::slot_tile(m.id, &src);
     }
     let elapsed = t0.elapsed();

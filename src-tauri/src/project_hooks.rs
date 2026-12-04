@@ -2,13 +2,13 @@
 //! project's) and this folder's trust. A project's hooks come from the
 //! repository, so they run only after you trust its folder; the chat reads the
 //! same `trusted_folders.json` at the start of every turn
-//! (`grokhub_agent::hooks::attach`). Trust also lets this project's
+//! (`nyx_agent::hooks::attach`). Trust also lets this project's
 //! `.claude/settings.json` allow rules apply.
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{HookInfo, HookRun};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{HookInfo, HookRun};
 use serde::Serialize;
 
 /// Trusting the home folder or the filesystem root would trust every
@@ -77,10 +77,10 @@ fn row(info: HookInfo, run: HookRun) -> Row {
 /// Call with the config pinned: trust lives in its `trusted_folders.json`.
 /// `plugins` are the enabled plugins' hook files, as a turn finds them.
 fn page(workspace: &Path, home: Option<&Path>, status: String, plugins: &[PathBuf]) -> Page {
-    let trusted = grokhub_agent::folder_trusted(workspace);
+    let trusted = nyx_agent::folder_trusted(workspace);
     // The same merge a turn makes, so a row never says a hook waits while
     // a plugin's copy of it runs.
-    let rows: Vec<Row> = grokhub_agent::hooks_by_trust(workspace, home, plugins)
+    let rows: Vec<Row> = nyx_agent::hooks_by_trust(workspace, home, plugins)
         .into_iter()
         .map(|(info, run)| row(info, run))
         .collect();
@@ -96,7 +96,7 @@ fn page(workspace: &Path, home: Option<&Path>, status: String, plugins: &[PathBu
 /// The hooks for `workspace`. `home` is where your own hooks live.
 pub fn load(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Page {
     let _config = ConfigGuard::set(config_dir);
-    let plugins = grokhub_agent::plugins::hook_paths(workspace);
+    let plugins = nyx_agent::plugins::hook_paths(workspace);
     page(workspace, home, String::new(), &plugins)
 }
 
@@ -109,7 +109,7 @@ pub fn set_trust(
     trusted: bool,
 ) -> Result<Page, String> {
     let _config = ConfigGuard::set(config_dir);
-    grokhub_agent::set_folder_trust(workspace, trusted).map_err(|err| {
+    nyx_agent::set_folder_trust(workspace, trusted).map_err(|err| {
         if err.starts_with("refusing to trust") {
             HOME_REFUSED.to_string()
         } else {
@@ -122,7 +122,7 @@ pub fn set_trust(
     } else {
         format!("Stopped trusting {folder}. Its hooks don't run from your next message.")
     };
-    let plugins = grokhub_agent::plugins::hook_paths(workspace);
+    let plugins = nyx_agent::plugins::hook_paths(workspace);
     Ok(page(workspace, home, status, &plugins))
 }
 

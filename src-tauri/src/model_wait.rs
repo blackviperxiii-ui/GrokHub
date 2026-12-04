@@ -1,4 +1,4 @@
-//! Router: a no-route pause heals itself ([`grokhub_agent::route::wait`]).
+//! Router: a no-route pause heals itself ([`nyx_agent::route::wait`]).
 //! A chat turn that hit "no model in your plan is answering" waits. A
 //! background thread re-checks the models on the router's backoff and, once
 //! one answers, the paused chat sends its ask again on its own with one
@@ -11,10 +11,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use grokhub_agent::route::live::NO_ROUTE_MSG;
-use grokhub_agent::route::local::OFFLINE_NO_LOCAL_MSG;
-use grokhub_agent::route::wait::{self, NoRouteWait};
-use grokhub_core::model_registry::ModelMeta;
+use nyx_agent::route::live::NO_ROUTE_MSG;
+use nyx_agent::route::local::OFFLINE_NO_LOCAL_MSG;
+use nyx_agent::route::wait::{self, NoRouteWait};
+use nyx_core::model_registry::ModelMeta;
 use serde::Serialize;
 
 /// Tells the window a paused chat can send its ask again.
@@ -106,7 +106,7 @@ pub fn turn_failed(config_dir: &Path, chat: &str, ask: &str, err: &str, now: u64
 
 /// Take the router's newest pause and start the wait on it.
 pub fn observe(config_dir: &Path, now: u64, since: &str) {
-    if let Some((class, model, _)) = grokhub_agent::route::live::take_no_route() {
+    if let Some((class, model, _)) = nyx_agent::route::live::take_no_route() {
         start(config_dir, &class, &model, now, since);
     }
 }
@@ -131,8 +131,8 @@ pub fn start(config_dir: &Path, class: &str, model: &str, now: u64, since: &str)
     let id = card.id.clone();
     let posted = crate::pulse::edit_cards(config_dir, &mut |cards| {
         // One waiting card at a time: an older one left behind goes first.
-        cards.retain(|c| !grokhub_core::is_model_wait_card(c));
-        usize::from(grokhub_core::post_update(cards, card.clone()))
+        cards.retain(|c| !nyx_core::is_model_wait_card(c));
+        usize::from(nyx_core::post_update(cards, card.clone()))
     });
     w.card = matches!(posted, Ok(n) if n > 0).then_some(id);
     w.wait = Some(NoRouteWait::new(class, model, &step, now, attempts));
@@ -230,10 +230,10 @@ pub fn tick(
 }
 
 /// The waiting card. It names the provider, never the model.
-pub fn wait_card(model: &str, since: &str, step: &str, now: u64) -> grokhub_core::UpdateCard {
+pub fn wait_card(model: &str, since: &str, step: &str, now: u64) -> nyx_core::UpdateCard {
     let (title, text) = wait::waiting_card(model, since, step);
-    grokhub_core::router_update_card(
-        &format!("{}{model}", grokhub_core::MODEL_WAIT_SOURCE_PREFIX),
+    nyx_core::router_update_card(
+        &format!("{}{model}", nyx_core::MODEL_WAIT_SOURCE_PREFIX),
         &title,
         &text,
         now,
@@ -246,15 +246,15 @@ fn since_label(now: u64) -> String {
     let offset = crate::scheduler::utc_offset().unwrap_or(0);
     #[cfg(not(desktop))]
     let offset = 0;
-    let clock = grokhub_core::LocalClock::at_offset(now, offset);
-    grokhub_core::automation::format_ampm(clock.hour * 60 + clock.minute)
+    let clock = nyx_core::LocalClock::at_offset(now, offset);
+    nyx_core::automation::format_ampm(clock.hour * 60 + clock.minute)
 }
 
 /// Retry now is on this card: a no-route wait's own.
 pub fn is_wait_card(config_dir: &Path, id: &str) -> Result<bool, String> {
     Ok(crate::pulse::cards(config_dir)?
         .iter()
-        .any(|c| c.id == id && grokhub_core::is_model_wait_card(c)))
+        .any(|c| c.id == id && nyx_core::is_model_wait_card(c)))
 }
 
 /// The background thread: the router's pauses, the backoff checks, and the
@@ -262,7 +262,7 @@ pub fn is_wait_card(config_dir: &Path, id: &str) -> Result<bool, String> {
 pub fn start_watch(config_dir: std::path::PathBuf, mut told: impl FnMut(&Resume) + Send + 'static) {
     std::thread::spawn(move || loop {
         std::thread::sleep(LOOK_EVERY);
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let dir = config_dir.clone();
         // Pings go on the plan sign-in only: an included call, never money.
         // The keychain is read only when a resting model is pinged.
@@ -271,7 +271,7 @@ pub fn start_watch(config_dir: std::path::PathBuf, mut told: impl FnMut(&Resume)
             bearer
                 .get_or_insert_with(|| crate::oauth::bearer(&crate::oauth::Keychain).ok().flatten())
                 .as_deref()
-                .is_some_and(|b| grokhub_agent::route::sources::ping_model(&dir, b, m))
+                .is_some_and(|b| nyx_agent::route::sources::ping_model(&dir, b, m))
         };
         if let Some(resume) = tick(&config_dir, now, &since_label(now), &mut ping) {
             told(&resume);

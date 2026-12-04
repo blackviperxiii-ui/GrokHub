@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
-use grokhub_core::{BoardCard, BoardStatus};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_core::{BoardCard, BoardStatus};
 
 use super::*;
 use crate::workboard::{load, Lane};
@@ -10,7 +10,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-card-chat-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -174,7 +174,7 @@ fn the_queue_leaves_queued_cards_to_an_open_cabin() {
     let mut a = todo("a", "Clean the cache");
     a.queued_ms = 1;
     write(&dir, &[a]);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let lease = SchedulerLease {
         owner: LeaseOwner::Cabin,
         pid: 1,

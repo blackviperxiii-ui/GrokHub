@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use grokhub_agent::route::local_sidecar;
-use grokhub_core::local_draft as ld;
-use grokhub_core::local_setup::{self as ls, LocalModel};
-use grokhub_core::model_download::{self as md, Control, Progress};
-use grokhub_core::runtime_download::{self as rd, Manifest, Outcome as EngineOutcome};
-use grokhub_core::ssrf::runtime_download_url_ok;
+use nyx_agent::route::local_sidecar;
+use nyx_core::local_draft as ld;
+use nyx_core::local_setup::{self as ls, LocalModel};
+use nyx_core::model_download::{self as md, Control, Progress};
+use nyx_core::runtime_download::{self as rd, Manifest, Outcome as EngineOutcome};
+use nyx_core::ssrf::runtime_download_url_ok;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -188,7 +188,7 @@ fn offer_for_dirs(config_dir: &Path, dirs: &[PathBuf], m: &LocalModel) -> Option
             "{} makes {}'s replies come faster. {} keeps it on only where the speed test finds it helps.",
             d.name,
             m.name,
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ),
         button,
         target_id: m.id.into(),
@@ -214,7 +214,7 @@ fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
     static SELECTED: OnceLock<(Option<Manifest>, Option<&'static str>)> = OnceLock::new();
     SELECTED
         .get_or_init(|| {
-            let gpus = grokhub_agent::route::local_autoconfig::profile()
+            let gpus = nyx_agent::route::local_autoconfig::profile()
                 .map(|p| p.gpus)
                 .unwrap_or_else(|| crate::local_ai::read_gpus().0);
             rd::selected_manifest_for_host(&gpus)
@@ -355,9 +355,9 @@ pub fn draft_progress() -> Option<DraftProgress> {
 /// The engine archive download; `download_engine` names each asset's URL.
 pub(crate) struct HttpEngineFetch;
 
-fn runtime_agent() -> grokhub_core::http::Agent {
+fn runtime_agent() -> nyx_core::http::Agent {
     // Redirects are followed by hand so every hop is checked; public IPs only.
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(20),
         read: Some(Duration::from_secs(120)),
         redirects: 0,
@@ -369,11 +369,11 @@ fn runtime_agent() -> grokhub_core::http::Agent {
 impl rd::Fetch for HttpEngineFetch {
     fn open(&self, url: &str, offset: u64) -> Result<md::Opened, String> {
         let range = format!("bytes={offset}-");
-        let mut headers = vec![("user-agent", grokhub_agent::USER_AGENT)];
+        let mut headers = vec![("user-agent", nyx_agent::USER_AGENT)];
         if offset > 0 {
             headers.push(("range", range.as_str()));
         }
-        let resp = grokhub_core::http::get_following(
+        let resp = nyx_core::http::get_following(
             &runtime_agent(),
             url,
             &headers,
@@ -419,7 +419,7 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
     let name = host.trim_end_matches('.').to_ascii_lowercase();
-    if grokhub_core::ssrf::host_name_blocked(&name) {
+    if nyx_core::ssrf::host_name_blocked(&name) {
         return Err(format!("model download host {host} is not allowed"));
     }
     let allowed = MODEL_DOWNLOAD_HOSTS
@@ -436,8 +436,8 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
 /// Like [`runtime_agent`]: no automatic redirects, public addresses only.
 /// A public-only agent never dials an env proxy (the proxy, not the Hub,
 /// would reach the public-only resolver).
-fn hf_agent() -> grokhub_core::http::Agent {
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+fn hf_agent() -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(15),
         read: Some(Duration::from_secs(60)),
         redirects: 0,
@@ -448,12 +448,12 @@ fn hf_agent() -> grokhub_core::http::Agent {
 
 /// GET `url`, following redirects by hand so every hop passes
 /// [`model_download_url_ok`]. A `range` goes to every hop, the CDN too.
-fn hf_get(url: &str, range: Option<&str>) -> Result<grokhub_core::http::Response, String> {
-    let mut headers = vec![("user-agent", grokhub_agent::USER_AGENT)];
+fn hf_get(url: &str, range: Option<&str>) -> Result<nyx_core::http::Response, String> {
+    let mut headers = vec![("user-agent", nyx_agent::USER_AGENT)];
     if let Some(range) = range {
         headers.push(("range", range));
     }
-    grokhub_core::http::get_following(
+    nyx_core::http::get_following(
         &hf_agent(),
         url,
         &headers,
@@ -993,7 +993,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "gh-shell-drafter-resume-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

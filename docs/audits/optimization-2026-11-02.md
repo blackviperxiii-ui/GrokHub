@@ -16,7 +16,7 @@ Base: `beta` @ `901ccdd0`. Numbers come from this machine (4 CPUs, Linux, debug 
 
 | What | Measured |
 |---|---|
-| Clean debug build of `grokhub` and `grokhub-hub` | 184 s wall, 519 units, 568 s of CPU in total. The critical path runs serially: `grokhub-core` 40 s → `grokhub-agent` 26 s → `grokhub-app` 33 s. |
+| Clean debug build of `grokhub` and `grokhub-hub` | 184 s wall, 519 units, 568 s of CPU in total. The critical path runs serially: `nyx-core` 40 s → `nyx-agent` 26 s → `grokhub-app` 33 s. |
 | Slowest dependency units | naga 17 s, zbus 17 s, x11rb-protocol 15 s, ash 15 s, wgpu-core 13 s, egui 12 s |
 | Dependencies built twice | 20 crates (getrandom ×3; thiserror, syn, serde, hashbrown, rustix, …) |
 | CI wall time on a PR | shell 12.5 min, windows 8.8 min, phone (android) 7.8 min, linux 5.7 min |
@@ -80,7 +80,7 @@ Base: `beta` @ `901ccdd0`. Numbers come from this machine (4 CPUs, Linux, debug 
 7. **Providers get a new HTTP client per step** (agent-2), with a fresh TLS handshake each time (60–160 ms per step).
 8. **`note_title` parses the whole session on every turn,** and `scrub` checks every user message on every call.
 9. **`dock_texture` decodes a full-size JPEG on the UI thread** when the pose changes. It can use the thumbnail worker.
-10. **Splitting `grokhub-core`** would save about 7 s of clean build (repo-9).
+10. **Splitting `nyx-core`** would save about 7 s of clean build (repo-9).
 11. **Cleanup:**
     - About 1,300 dead lines (the Grok Build ACP client, plus 13 public functions with no callers).
     - Three URL openers in the shell (which would also fix the iOS sign-in button).

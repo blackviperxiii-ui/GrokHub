@@ -8,7 +8,7 @@ fn shell(command: &str) -> String {
 fn the_skills_block_carries_every_bundled_skill_in_full() {
     // follow-through writes its closeout script under the config dir.
     let cfg = std::env::temp_dir().join(format!("code-agent-cfg-{}", std::process::id()));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let block = skills_block();
     assert!(block.starts_with("## Coding skills (always on in the Code tab)\n\n"));
     for name in [
@@ -21,7 +21,7 @@ fn the_skills_block_carries_every_bundled_skill_in_full() {
         assert!(block.contains(&format!("\n### {name}\n")), "{name}");
     }
     assert_eq!(
-        grokhub_agent::BUILTIN_ALWAYS_ON.len(),
+        nyx_agent::BUILTIN_ALWAYS_ON.len(),
         5,
         "a new always-on skill joins the block"
     );
@@ -44,9 +44,9 @@ fn the_skills_block_carries_every_bundled_skill_in_full() {
     // Skills upstream marks user-only stay out of the list the model picks from.
     assert!(!more.contains("\n- swarm:"), "{more}");
     assert!(!more.contains("\n- unslop:"), "{more}");
-    let listed = grokhub_agent::BUILTIN_SKILL_BODIES
+    let listed = nyx_agent::BUILTIN_SKILL_BODIES
         .iter()
-        .filter(|(n, t)| !grokhub_agent::BUILTIN_ALWAYS_ON.contains(n) && !user_only(t))
+        .filter(|(n, t)| !nyx_agent::BUILTIN_ALWAYS_ON.contains(n) && !user_only(t))
         .count();
     assert_eq!(more.matches("\n- ").count(), listed);
     assert!(listed > 20, "{listed}");
@@ -99,7 +99,7 @@ fn only_shell_tools_with_a_push_reach_the_guard() {
             &shell("git push --force origin main"),
             &dir
         ),
-        Some(Decision::Refuse(grokhub_code::chat_push::FORCE.into()))
+        Some(Decision::Refuse(nyx_code::chat_push::FORCE.into()))
     );
     assert_eq!(
         check(&dir, "monitor", &shell("git push -f origin code/x"), &dir),
@@ -126,7 +126,7 @@ fn a_code_session_gets_the_guard_and_a_plain_chat_does_not() {
             None,
             Decision::Run
         ),
-        Decision::Refuse(grokhub_code::chat_push::FORCE.into())
+        Decision::Refuse(nyx_code::chat_push::FORCE.into())
     );
     bind(&dir, "code-agent-bind", false);
     assert!(!code_guard::is_set("code-agent-bind"));
@@ -149,7 +149,7 @@ fn a_code_session_gets_the_guard_and_a_plain_chat_does_not() {
 fn only_a_code_session_prompt_carries_the_skills() {
     // follow-through writes its closeout script under the config dir.
     let cfg = std::env::temp_dir().join(format!("code-agent-prompt-cfg-{}", std::process::id()));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let dir = std::env::temp_dir();
     bind(&dir, "code-agent-prompt", true);
     let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-prompt", false);
@@ -166,7 +166,7 @@ fn only_a_code_session_prompt_carries_the_skills() {
 #[test]
 fn a_code_session_prompt_drops_chat_personality() {
     let cfg = std::env::temp_dir().join(format!("code-agent-voice-cfg-{}", std::process::id()));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let dir = std::env::temp_dir();
     let voice = "Personality: Sarcastic Sidekick. Be snarky.";
     bind(&dir, "code-agent-no-voice", true);
@@ -186,9 +186,9 @@ fn a_code_session_prompt_drops_chat_personality() {
 #[test]
 fn a_code_session_prompt_names_nyx_as_identity() {
     let cfg = std::env::temp_dir().join(format!("code-agent-nyx-cfg-{}", std::process::id()));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let dir = std::env::temp_dir();
-    let name = grokhub_core::brand::companion_name();
+    let name = nyx_core::brand::companion_name();
     bind(&dir, "code-agent-nyx", true);
     let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-nyx", false);
     assert!(
@@ -216,7 +216,7 @@ fn a_code_session_prompt_names_nyx_as_identity() {
 #[test]
 fn a_code_session_prompt_tells_the_agent_to_do_the_work_and_never_to_ask_first() {
     let cfg = std::env::temp_dir().join(format!("code-agent-dowork-cfg-{}", std::process::id()));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let dir = std::env::temp_dir();
     bind(&dir, "code-agent-dowork", true);
     let coding = crate::agent::system_prompt_for(&dir, false, "", "code-agent-dowork", false);

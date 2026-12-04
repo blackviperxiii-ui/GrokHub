@@ -131,13 +131,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      # Windows and macOS bundle grokhub-hub as a sidecar
+      # Windows and macOS bundle nyx-hub as a sidecar
       # (src-tauri/tauri.{windows,macos}.conf.json); it must exist before the
       # src-tauri build. Linux ships it as a package file instead. The script
       # builds it in src-tauri's workspace and target folder, so Bundles
       # reuses the crates it shares with the app (still no cache: each run
       # starts clean).
-      - name: Stage the grokhub-hub sidecar
+      - name: Stage the nyx-hub sidecar
         if: runner.os != 'Linux'
         run: node scripts/stage-hub-sidecar.mjs
       - run: npm ci --prefix ui
@@ -221,11 +221,11 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/minisign.key"
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          files=("dist-release/grokhub-shell-v$ver-linux-amd64.AppImage" "dist-release/grokhub-shell-v$ver-linux-amd64.deb" "dist-release/GrokHub-Shell-Setup-$ver.exe")
-          mac="dist-release/grokhub-shell-v$ver-macos-arm64.app.tar.gz"
+          files=("dist-release/nyx-agent-v$ver-linux-amd64.AppImage" "dist-release/nyx-agent-v$ver-linux-amd64.deb" "dist-release/Nyx-Agent-Setup-$ver.exe")
+          mac="dist-release/nyx-agent-v$ver-macos-arm64.app.tar.gz"
           if [ -e "$mac" ]; then files+=("$mac"); fi
           for f in "${files[@]}"; do
-            minisign -S -s "$key" -m "$f" -t "loadout shell $TAG"
+            minisign -S -s "$key" -m "$f" -t "nyx agent $TAG"
             minisign -V -p packaging/minisign.pub -m "$f"
           done
           rm -f "$key"
@@ -233,7 +233,7 @@ jobs:
       # The model catalog ships with every release, covered by the signed
       # SHA256SUMS, so older apps pick up new models (catalog_update.rs).
       - name: Ship the model catalog
-        run: cp crates/grokhub-core/data/local_catalog.toml dist-release/local_catalog.toml
+        run: cp crates/nyx-core/data/local_catalog.toml dist-release/local_catalog.toml
       - name: Write SHA256SUMS
         working-directory: dist-release
         run: |
@@ -276,13 +276,13 @@ jobs:
             Nyx Agent is built with Tauri.
 
             ## Install
-            **Linux:** `grokhub-shell-v*-linux-amd64.AppImage` or `.deb`, or
+            **Linux:** `nyx-agent-v*-linux-amd64.AppImage` or `.deb`, or
             `curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash`,
             which checks the signature first (`--from-source` builds a clone instead).
 
-            **Windows:** run `GrokHub-Shell-Setup-*.exe`.
+            **Windows:** run `Nyx-Agent-Setup-*.exe`.
 
-            **macOS (Apple silicon):** `grokhub-shell-v*-macos-arm64.dmg` (tagged and
+            **macOS (Apple silicon):** `nyx-agent-v*-macos-arm64.dmg` (tagged and
             nightly releases; per-merge beta builds skip it). The .dmg isn't
             signed yet, so right-click the app and choose Open the first time.
 

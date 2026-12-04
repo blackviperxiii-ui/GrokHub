@@ -1,0 +1,1514 @@
+use crate::a2a_route::{self, A2aDoor};
+use nyx_core::inhabit::InhabitBundle;
+use nyx_core::{HubState, HUB_KIND};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+pub(crate) const PAIR_MAX_BODY: usize = 4 * 1024;
+const FLEET_MAX_BODY: usize = 16 * 1024;
+const INHABIT_MAX_BODY: usize = 256 * 1024;
+const FRAME_MAX_BODY: usize = 2 * 1024 * 1024;
+/// Requests handled at once. Past this a LAN flood gets a 503, not one more thread each.
+const MAX_IN_FLIGHT: usize = 64;
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PairRequest {
+    #[serde(default)]
+    code: String,
+    #[serde(rename = "deviceId", default)]
+    device_id: String,
+    #[serde(rename = "deviceName", default)]
+    device_name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FrameRequest {
+    #[serde(rename = "dataUrl", default)]
+    data_url: Option<String>,
+    #[serde(default)]
+    jpeg: Option<String>,
+}
+
+/// The standalone hub: it holds no model sign-in, so it has no agent door.
+pub fn serve(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = Server::http(("0.0.0.0", port))?;
+    accept_loop(state, server, None);
+    Ok(())
+}
+
+/// Loopback bind for tests. Returns the bound port.
+pub fn serve_background(state: Arc<Mutex<HubState>>, port: u16) -> Result<u16, String> {
+    serve_bind(state, "127.0.0.1", port, None)
+}
+
+/// [`serve_background`] with the agent door at `/a2a/v1`.
+pub fn serve_background_with(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+) -> Result<u16, String> {
+    serve_bind(state, "127.0.0.1", port, door)
+}
+
+/// LAN bind for the native cabin. Other computers pair against this.
+pub fn serve_lan(state: Arc<Mutex<HubState>>, port: u16) -> Result<u16, String> {
+    serve_bind(state, "0.0.0.0", port, None)
+}
+
+/// [`serve_lan`] with the agent door at `/a2a/v1`, for the app that answers
+/// paired computers' messages to its shared agents.
+pub fn serve_lan_with(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+) -> Result<u16, String> {
+    serve_bind(state, "0.0.0.0", port, door)
+}
+
+fn serve_bind(
+    state: Arc<Mutex<HubState>>,
+    host: &str,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+) -> Result<u16, String> {
+    let server = Server::http((host, port)).map_err(|e| e.to_string())?;
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .unwrap_or(port);
+    std::thread::spawn(move || {
+        accept_loop(state, server, door);
+    });
+    Ok(bound)
+}
+
+fn accept_loop(state: Arc<Mutex<HubState>>, server: Server, door: Option<Arc<A2aDoor>>) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    for req in server.incoming_requests() {
+        let Some(slot) = InFlight::enter(&in_flight, MAX_IN_FLIGHT) else {
+            let _ = send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "Hub is busy. Try again." }),
+            );
+            continue;
+        };
+        let state = state.clone();
+        let door = door.clone();
+        std::thread::spawn(move || {
+            let _slot = slot;
+            let _ = handle(&state, door.as_ref(), req);
+        });
+    }
+}
+
+/// One request being handled. The slot frees when the handler ends, even on a panic.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn enter(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut now = count.load(Ordering::SeqCst);
+        loop {
+            if now >= max {
+                return None;
+            }
+            match count.compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(count.clone())),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a paired computer hears while this hub isn't sharing.
+const SHARING_OFF: &str = "Sharing is off on this computer.";
+
+fn handle(
+    state: &Arc<Mutex<HubState>>,
+    door: Option<&Arc<A2aDoor>>,
+    mut req: Request,
+) -> Result<(), ()> {
+    let method = req.method().clone();
+    let url = req.url().to_string();
+    let path = url_path(&url);
+    // No auth, so it says only that this is a hub: the computer's name is for paired callers.
+    if method == Method::Get && (path == "/v1/health" || path == "/health") {
+        return send_json(req, 200, json!({ "ok": true, "kind": HUB_KIND }));
+    }
+    if method == Method::Post && path == "/v1/pair" {
+        if from_web_page(&req) {
+            return reject_web_page(req);
+        }
+        let body = match read_json_capped(&mut req, PAIR_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let pair: PairRequest = match serde_json::from_value(body) {
+            Ok(pair) => pair,
+            Err(_) => return reject_body(req, "Invalid pairing request."),
+        };
+        let mut st = lock(state);
+        let device_name = pair.device_name.as_deref().unwrap_or("Computer");
+        let result = st.pair_with(&pair.code, &pair.device_id, device_name);
+        let hub_id = st.device_id.clone();
+        let hub_name = st.device_name.clone();
+        drop(st);
+        // A computer that pairs again gets a new token; its old turns stop.
+        if let (Ok(_), Some(door)) = (&result, door) {
+            door.recheck(state);
+        }
+        return match result {
+            Ok(peer) => send_json(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "token": peer.token,
+                    "deviceId": peer.id,
+                    "hub": { "id": hub_id, "name": hub_name }
+                }),
+            ),
+            Err(nyx_core::state::PairError::NoCode) => send_json(
+                req,
+                400,
+                json!({ "ok": false, "error": "No active pairing code — generate one on the host." }),
+            ),
+            Err(nyx_core::state::PairError::Mismatch) => send_json(
+                req,
+                403,
+                json!({ "ok": false, "error": "Pairing code does not match." }),
+            ),
+            Err(nyx_core::state::PairError::ReservedId) => send_json(
+                req,
+                403,
+                json!({ "ok": false, "error": "That device id is reserved by the hub." }),
+            ),
+            Err(nyx_core::state::PairError::Phone) => send_json(
+                req,
+                403,
+                json!({
+                    "ok": false,
+                    "error": format!("Phones can't pair with a {} hub.", nyx_core::brand::product_name()),
+                }),
+            ),
+        };
+    }
+
+    // A signed webhook proves itself with its HMAC, not a pairing token.
+    if method == Method::Post
+        && let Some(name) = path.strip_prefix("/v1/hook/")
+    {
+        return hook(req, name);
+    }
+
+    let token = bearer(&req);
+    let mut st = lock(state);
+    if st.peer_for_token(&token).is_none() {
+        drop(st);
+        return send_json(
+            req,
+            401,
+            json!({ "ok": false, "error": "Pair this computer first (Settings → Devices)." }),
+        );
+    }
+    // Stop share keeps the listener bound, so a paired computer's token
+    // still reaches here: while sharing is off it gets nothing, not even
+    // the paired list, and the call doesn't count as a use.
+    if !st.sharing {
+        drop(st);
+        return send_json(req, 403, json!({ "ok": false, "error": SHARING_OFF }));
+    }
+    if let Some(p) = st.peer_for_token_mut(&token) {
+        p.last_seen = nyx_core::now_ms();
+    }
+    let peer = st.peer_for_token(&token).cloned().ok_or(())?;
+
+    if let Some(door) = door.filter(|_| path == a2a_route::A2A_PATH || path.starts_with("/a2a/v1/"))
+    {
+        let port = st.port;
+        drop(st);
+        return a2a_route::handle(door, req, &path, &peer, state, port);
+    }
+
+    if method == Method::Get && path == "/v1/status" {
+        let peers: Vec<Value> = std::iter::once(json!({
+            "id": st.device_id, "name": st.device_name, "role": "hub"
+        }))
+        .chain(
+            st.peers
+                .iter()
+                .map(|p| json!({ "id": p.id, "name": p.name, "role": "peer" })),
+        )
+        .collect();
+        let body = json!({
+            "ok": true,
+            "hub": { "id": st.device_id, "name": st.device_name },
+            "you": { "id": peer.id, "name": peer.name },
+            "peers": peers
+        });
+        drop(st);
+        return send_json(req, 200, body);
+    }
+
+    if method == Method::Get && path == "/v1/snapshot" {
+        let snapshot = st.snapshot.clone();
+        drop(st);
+        #[derive(Serialize)]
+        struct Body<'a> {
+            ok: bool,
+            snapshot: Option<&'a Value>,
+        }
+        return send_json(
+            req,
+            200,
+            Body {
+                ok: true,
+                snapshot: snapshot.as_deref(),
+            },
+        );
+    }
+    if method == Method::Put && path == "/v1/snapshot" {
+        drop(st);
+        let body = match read_json(&mut req) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let snap = body.get("snapshot").cloned().unwrap_or(body);
+        // A /sync from this computer landing meanwhile is merged, not lost.
+        match nyx_core::swap_hub_snapshot(state, |local| {
+            nyx_core::merge_put_snapshot(local, snap.clone())
+        }) {
+            Ok(()) => {
+                lock(state).last_incoming_at = nyx_core::now_ms();
+                return send_json(req, 200, json!({ "ok": true }));
+            }
+            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e })),
+        }
+    }
+
+    if method == Method::Post && path == "/v1/inhabit" {
+        drop(st);
+        let body = match read_json_capped(&mut req, INHABIT_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let raw = body.get("bundle").cloned().unwrap_or(body);
+        let bundle: InhabitBundle = match serde_json::from_value(raw) {
+            Ok(b) if nyx_core::inhabit_bundle_usable(&b) => b,
+            _ => {
+                return send_json(
+                    req,
+                    400,
+                    json!({ "ok": false, "error": "invalid inhabit bundle" }),
+                );
+            }
+        };
+        let mut st = lock(state);
+        st.store_inhabit(bundle, &peer);
+        drop(st);
+        return send_json(req, 200, json!({ "ok": true }));
+    }
+    if method == Method::Get && path == "/v1/inhabit" {
+        if nyx_core::is_phone_name(&peer.name) {
+            drop(st);
+            return send_json(
+                req,
+                403,
+                json!({ "ok": false, "error": "Phones can't inhabit." }),
+            );
+        }
+        let bundle = st.claim_inhabit(&peer);
+        drop(st);
+        return send_json(req, 200, json!({ "ok": true, "bundle": bundle }));
+    }
+
+    if method == Method::Post && path == "/v1/fleet" {
+        drop(st);
+        let body = match read_json_capped(&mut req, FLEET_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let card = match nyx_core::fleet::card_from_peer(&body, &peer, nyx_core::now_ms()) {
+            Ok(card) => card,
+            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e })),
+        };
+        nyx_core::fleet::keep_card(&mut lock(state).fleet, card);
+        return send_json(req, 200, json!({ "ok": true }));
+    }
+    if method == Method::Get && path == "/v1/fleet" {
+        let machines = st.fleet.clone();
+        drop(st);
+        return send_json(req, 200, json!({ "ok": true, "machines": machines }));
+    }
+
+    if method == Method::Post && path == "/v1/frame" {
+        drop(st);
+        let body = match read_json_capped(&mut req, FRAME_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let frame_req: FrameRequest = match serde_json::from_value(body) {
+            Ok(frame_req) => frame_req,
+            Err(_) => return reject_body(req, "Invalid frame request."),
+        };
+        let url = frame_req.data_url.or(frame_req.jpeg).unwrap_or_default();
+        let frame = nyx_core::store_frame(&url, nyx_core::now_ms());
+        let mut st = lock(state);
+        if let Some(f) = frame {
+            st.install_frame(f);
+        }
+        drop(st);
+        return send_json(req, 200, json!({ "ok": true }));
+    }
+    if method == Method::Get && path == "/v1/frame" {
+        let frame = st.last_frame.clone();
+        drop(st);
+        #[derive(Serialize)]
+        struct Body<'a> {
+            ok: bool,
+            frame: Option<&'a nyx_core::PresenceFrame>,
+        }
+        return send_json(
+            req,
+            200,
+            Body {
+                ok: true,
+                frame: frame.as_deref(),
+            },
+        );
+    }
+    drop(st);
+    not_found(req)
+}
+
+/// The 404 for a route this hub doesn't have, or an agent a paired computer
+/// may not reach.
+pub(crate) fn not_found(req: Request) -> Result<(), ()> {
+    send_json(
+        req,
+        404,
+        json!({ "ok": false, "error": "unknown hub route" }),
+    )
+}
+
+pub(crate) fn url_path(url: &str) -> String {
+    let raw = url.split('#').next().unwrap_or(url);
+    let p = raw.split_once('?').map_or(raw, |(p, _)| p);
+    let path = p.trim_end_matches('/').to_string();
+    if path.is_empty() {
+        "/".into()
+    } else {
+        path
+    }
+}
+
+pub(crate) fn bearer(req: &Request) -> String {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| h.value.as_str().to_string())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn header(req: &Request, name: &'static str) -> String {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// `POST /v1/hook/<name>`: an inbound webhook the user set up. It must be
+/// signed (`X-Webhook-Signature: sha256=<hex>` over `"{X-Webhook-Timestamp}.{body}"`),
+/// pass its filters, and is then queued for the app. A web page can't send one.
+fn hook(mut req: Request, name: &str) -> Result<(), ()> {
+    use nyx_core::msg_channels::{self as mc, Received};
+    if from_web_page(&req) {
+        return send_json(
+            req,
+            403,
+            json!({ "ok": false, "error": "Webhooks come from servers, not web pages." }),
+        );
+    }
+    let mut body = Vec::new();
+    if req
+        .as_reader()
+        .take(mc::WEBHOOK_MAX_BODY as u64 + 1)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return reject_body(req, "Couldn't read the request body.");
+    }
+    let got = mc::receive(
+        &nyx_core::paths::config_dir(),
+        name,
+        &header(&req, "X-Webhook-Signature"),
+        &header(&req, "X-Webhook-Timestamp"),
+        &body,
+        nyx_core::now_ms(),
+    );
+    let status = got.status();
+    let reply = match got {
+        Received::Queued(_) => json!({ "ok": true, "queued": true }),
+        Received::Filtered => json!({ "ok": true, "queued": false }),
+        Received::Unknown => json!({ "ok": false, "error": "unknown webhook" }),
+        Received::TooBig => json!({ "ok": false, "error": "Request body is too large." }),
+        Received::Refused(why) => json!({ "ok": false, "error": why }),
+    };
+    send_json(req, status, reply)
+}
+
+/// The hub state, even after a handler panicked holding it: one bad request must not
+/// turn every later one into a dropped connection.
+fn lock(state: &Mutex<HubState>) -> std::sync::MutexGuard<'_, HubState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The body as JSON, capped at [`MAX_BODY`]. An empty body reads as `{}`;
+/// anything else that isn't JSON is a 400.
+pub(crate) fn read_json(req: &mut Request) -> Result<Value, &'static str> {
+    read_json_capped(req, MAX_BODY)
+}
+
+/// The body as JSON, capped at `max_body` bytes. An empty body reads as `{}`;
+/// anything else that isn't JSON is a 400.
+pub(crate) fn read_json_capped(req: &mut Request, max_body: usize) -> Result<Value, &'static str> {
+    let mut buf = Vec::new();
+    if req
+        .as_reader()
+        .take(max_body as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Err("Couldn't read the request body.");
+    }
+    if buf.len() > max_body {
+        return Err("Request body is too large.");
+    }
+    if buf.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&buf).map_err(|_| "Request body isn't valid JSON.")
+}
+
+/// The 400 for a body `read_json` refused. Sent before the handler takes the hub lock.
+fn reject_body(req: Request, error: &str) -> Result<(), ()> {
+    send_json(req, 400, json!({ "ok": false, "error": error }))
+}
+
+/// A browser sends `Origin` with every POST a page makes; the app's own client never does.
+pub(crate) fn from_web_page(req: &Request) -> bool {
+    req.headers().iter().any(|h| h.field.equiv("Origin"))
+}
+
+/// The 403 for a pairing request a web page sent. Sent before the code is looked at, so a
+/// page cannot burn the code with wrong guesses.
+fn reject_web_page(req: Request) -> Result<(), ()> {
+    send_json(
+        req,
+        403,
+        json!({ "ok": false, "error": "Pairing is for the app on another computer, not a web page." }),
+    )
+}
+
+/// Every reply's headers. No `access-control-*`: no browser client exists for this API,
+/// so no web page is invited to read a reply.
+fn base_headers() -> Vec<Header> {
+    Header::from_bytes(&b"cache-control"[..], &b"no-store"[..])
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn send_json(req: Request, status: u16, body: impl Serialize) -> Result<(), ()> {
+    let s = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    send(req, status, "application/json; charset=utf-8", &s)
+}
+
+pub(crate) fn send(req: Request, status: u16, ctype: &str, body: &[u8]) -> Result<(), ()> {
+    let mut headers = base_headers();
+    if let Ok(h) = Header::from_bytes(&b"content-type"[..], ctype.as_bytes()) {
+        headers.push(h);
+    }
+    let resp = Response::new(StatusCode(status), headers, body, Some(body.len()), None);
+    req.respond(resp).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_core::HubState;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+
+    fn http(port: u16, req: &str) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.take(MAX_BODY as u64 + 1).read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = if let Some(i) = text.find("\r\n\r\n") {
+            buf[i + 4..].to_vec()
+        } else {
+            buf
+        };
+        (status, text, body)
+    }
+
+    fn http_json(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let agent = nyx_core::http::agent(nyx_core::http::Opts::default());
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let mut req = match method {
+            "GET" => agent.get(&url),
+            "POST" => agent.post(&url),
+            "PUT" => agent.put(&url),
+            other => panic!("unsupported test method {other}"),
+        }
+        .any_status();
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = match body {
+            Some(raw) => req
+                .header("Content-Type", "application/json")
+                .send_string(raw)
+                .expect("http_json send"),
+            None => req.call().expect("http_json call"),
+        };
+        let status = resp.status();
+        let json = resp.into_json::<Value>().unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[test]
+    fn pair_frame_contract() {
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let port = serve_background(state.clone(), 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let (st_h, _, body) = http(port, "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(st_h, 200);
+        assert!(String::from_utf8_lossy(&body).contains(HUB_KIND));
+
+        let pair_body =
+            format!(r#"{{"code":"{code}","deviceId":"d-test","deviceName":"cabin-2"}}"#);
+        let (st_p, v) = http_json(port, "POST", "/v1/pair", None, Some(&pair_body));
+        assert_eq!(st_p, 200, "{v}");
+        let token = v["token"].as_str().unwrap();
+        let hub_id = v["hub"]["id"].as_str().unwrap();
+
+        let png = r#"{"dataUrl":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}"#;
+        assert_eq!(
+            http_json(port, "POST", "/v1/frame", Some(token), Some(png)).0,
+            200
+        );
+        let (st_f, frame) = http_json(port, "GET", "/v1/frame", Some(token), None);
+        assert_eq!(st_f, 200, "{frame}");
+        assert_eq!(frame["ok"], true);
+        assert!(frame["frame"].is_object(), "{frame}");
+        assert_eq!(hub_id, state.lock().unwrap().device_id);
+    }
+
+    /// No browser client exists for this API, so no reply invites a web page to read it.
+    #[test]
+    fn no_response_carries_access_control_headers() {
+        let (state, port) = hub();
+        let code = lock(&state).rotate_pair().code;
+        let origin = "Origin: https://evil.example\r\n";
+        let (status, head, _) = http(
+            port,
+            &format!("GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n{origin}\r\n"),
+        );
+        assert_eq!(status, 200);
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("access-control-"), "{head}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+
+        let (status, head, _) = http(
+            port,
+            &format!("GET /v1/status HTTP/1.0\r\nHost: 127.0.0.1\r\n{origin}\r\n"),
+        );
+        assert_eq!(status, 401);
+        assert!(
+            !head.to_ascii_lowercase().contains("access-control-"),
+            "{head}"
+        );
+
+        let body = format!(r#"{{"code":"{code}","deviceId":"d-cabin","deviceName":"cabin-2"}}"#);
+        let (status, head, _) = http(
+            port,
+            &format!(
+                "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+        assert!(
+            !head.to_ascii_lowercase().contains("access-control-"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn options_is_not_answered_204() {
+        let (_state, port) = hub();
+        let (status, head, body) = http(
+            port,
+            "OPTIONS /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+        );
+        assert_eq!(status, 401, "{head}");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            r#"{"error":"Pair this computer first (Settings → Devices).","ok":false}"#
+        );
+    }
+
+    #[test]
+    fn health_does_not_name_the_computer() {
+        let (state, port) = hub();
+        lock(&state).device_name = "study-pc".into();
+        for path in ["/v1/health", "/health"] {
+            let (status, _, body) = http(
+                port,
+                &format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                r#"{"kind":"grokhub-hub-v1","ok":true}"#,
+                "{path}"
+            );
+        }
+    }
+
+    /// A web page's POST always carries `Origin`; the app's own client never does.
+    /// Refused before the code is looked at, so a page cannot burn it with wrong guesses.
+    #[test]
+    fn a_web_page_cannot_pair_or_burn_the_code() {
+        let (state, port) = hub();
+        let code = lock(&state).rotate_pair().code;
+        let from_page = |code: &str| {
+            let body = format!(r#"{{"code":"{code}","deviceId":"d-page","deviceName":"Laptop"}}"#);
+            http(
+                port,
+                &format!(
+                    "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        for _ in 0..nyx_core::pair::PAIR_MAX_TRIES {
+            let (status, _, body) = from_page("ZZZ-999");
+            assert_eq!(status, 403);
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                r#"{"error":"Pairing is for the app on another computer, not a web page.","ok":false}"#
+            );
+        }
+        assert_eq!(from_page(&code).0, 403);
+        assert!(lock(&state).peers.is_empty());
+        assert_eq!(lock(&state).pair.as_ref().map(|p| p.tries), Some(0));
+
+        // The other computer, with no Origin, still pairs with the same code.
+        let body = format!(r#"{{"code":"{code}","deviceId":"d-cabin","deviceName":"cabin-2"}}"#);
+        let (status, _, _) = http(
+            port,
+            &format!(
+                "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+    }
+
+    /// The phone routes are gone. A paired caller gets the unknown-route 404 for each.
+    #[test]
+    fn phone_routes_are_gone() {
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let port = serve_background(state, 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let pair_body =
+            format!(r#"{{"code":"{code}","deviceId":"d-cabin","deviceName":"cabin-2"}}"#);
+        let (_, v) = http_json(port, "POST", "/v1/pair", None, Some(&pair_body));
+        let token = v["token"].as_str().unwrap();
+        for (method, path) in [
+            ("POST", "/v1/task"),
+            ("GET", "/v1/task/task-1"),
+            ("POST", "/v1/task/task-1/complete"),
+            ("GET", "/v1/inbox"),
+            ("POST", "/v1/inbox/task-1/ack"),
+            ("GET", "/v1/results"),
+            ("GET", "/v1/frame.jpg"),
+            ("POST", "/v1/voice/client-secret"),
+        ] {
+            let req = format!(
+                "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let (status, _, body) = http(port, &req);
+            assert_eq!(
+                status,
+                404,
+                "{method} {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                r#"{"error":"unknown hub route","ok":false}"#,
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// A signed webhook reaches the hub with no pairing token and is queued;
+    /// a bad signature, a filtered body and a web page are not.
+    #[test]
+    fn a_signed_webhook_is_queued_without_a_pairing_token() {
+        use nyx_core::msg_channels as mc;
+        let dir = std::env::temp_dir().join(format!("grokhub-hub-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("channels")).unwrap();
+        let secret = "whsec-abcdefghijklmnopqrstuv";
+        std::fs::write(
+            mc::webhooks_path(&dir),
+            format!(
+                r#"[{{"name":"deploys","secret":"{secret}","filters":[{{"path":"status","op":"equals","value":"failed"}}]}}]"#
+            ),
+        )
+        .unwrap();
+        // The hub reads the config folder from here, as the app sets it.
+        unsafe { std::env::set_var("GROKHUB_CONFIG", &dir) };
+        let state = Arc::new(Mutex::new(HubState::empty()));
+        let port = serve_background(state, 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let ts = (nyx_core::now_ms() / 1000).to_string();
+        let post = |body: &str, sig_body: &str, extra: &str| {
+            let mut signed = format!("{ts}.").into_bytes();
+            signed.extend_from_slice(sig_body.as_bytes());
+            let sig: String = mc::hmac_sha256(secret.as_bytes(), &signed)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            http(
+                port,
+                &format!(
+                    "POST /v1/hook/deploys HTTP/1.0\r\nHost: 127.0.0.1\r\nX-Webhook-Signature: sha256={sig}\r\nX-Webhook-Timestamp: {ts}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let failed = r#"{"status":"failed"}"#;
+        let (status, _, body) = post(failed, failed, "");
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).to_string()),
+            (202, r#"{"ok":true,"queued":true}"#.into())
+        );
+        let (status, _, _) = post(r#"{"status":"passed"}"#, r#"{"status":"passed"}"#, "");
+        assert_eq!(status, 204);
+        let (status, _, body) = post(failed, r#"{"status":"passed"}"#, "");
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).to_string()),
+            (
+                401,
+                r#"{"error":"the webhook signature doesn't match","ok":false}"#.into()
+            )
+        );
+        let (status, _, _) = post(failed, failed, "Origin: https://example.com\r\n");
+        assert_eq!(status, 403);
+        assert_eq!(std::fs::read_dir(mc::inbox_dir(&dir)).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_pair_code_is_forbidden() {
+        let mut st = HubState::empty();
+        let _code = st.rotate_pair();
+        let state = Arc::new(Mutex::new(st));
+        let port = serve_background(state, 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let pair_body = r#"{"code":"ZZZ-999","deviceId":"d-bad","deviceName":"Laptop"}"#;
+        let req = format!(
+            "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pair_body}",
+            pair_body.len()
+        );
+        let (st_p, _, body) = http(port, &req);
+        assert_eq!(st_p, 403, "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[test]
+    fn pair_cannot_claim_the_hub_id() {
+        let mut st = HubState::empty();
+        let hub_id = st.device_id.clone();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let port = serve_background(state.clone(), 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        // `/v1/pair` returns the hub id and `/v1/status` lists it, so a caller holding the
+        // code knows it. Claiming it would let them pose as the hub to every other peer.
+        let body = format!(r#"{{"code":"{code}","deviceId":"{hub_id}","deviceName":"Impostor"}}"#);
+        let req = format!(
+            "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, _, out) = http(port, &req);
+        assert_eq!(status, 403, "{}", String::from_utf8_lossy(&out));
+        assert!(
+            !String::from_utf8_lossy(&out).contains("\"token\""),
+            "a rejected pair must not hand back a token: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            state.lock().unwrap().peers.is_empty(),
+            "the impostor must not be registered as a peer"
+        );
+
+        // The code is still good for an honest device.
+        let body = format!(r#"{{"code":"{code}","deviceId":"d-cabin","deviceName":"cabin-2"}}"#);
+        let req = format!(
+            "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(http(port, &req).0, 200);
+    }
+
+    #[test]
+    fn paired_computer_claims_inhabit() {
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let port = serve_background(state, 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let pair_body =
+            format!(r#"{{"code":"{code}","deviceId":"d-cabin","deviceName":"cabin-2"}}"#);
+        let (_, v) = http_json(port, "POST", "/v1/pair", None, Some(&pair_body));
+        let cabin = v["token"].as_str().unwrap();
+        let inhabit = r#"{"bundle":{"soul":"stay kind","toId":"d-cabin","toName":"cabin-2"}}"#;
+        assert_eq!(
+            http_json(port, "POST", "/v1/inhabit", Some(cabin), Some(inhabit)).0,
+            200
+        );
+        let (st_ok, got) = http_json(port, "GET", "/v1/inhabit", Some(cabin), None);
+        assert_eq!(st_ok, 200, "{got}");
+        assert_eq!(got["bundle"]["soul"], "stay kind");
+    }
+
+    /// Stop share keeps the listener: a paired computer's token then gets
+    /// no share, hand-off, frame or paired list, and isn't marked as used.
+    #[test]
+    fn a_paired_computer_gets_nothing_while_sharing_is_off() {
+        let (state, port) = hub();
+        let (_, token) = pair_as(&state, port, "d-desk", "desk");
+        let token = token.expect("paired");
+        {
+            let mut st = lock(&state);
+            st.snapshot = Some(Arc::new(serde_json::json!({ "threads": ["old chat"] })));
+            st.sharing = false;
+        }
+        stage(&state, Some("d-desk"), Some("desk"));
+        let seen = lock(&state).peers[0].last_seen;
+        let off = serde_json::json!({ "ok": false, "error": "Sharing is off on this computer." });
+        for (method, path, body) in [
+            ("GET", "/v1/status", ""),
+            ("GET", "/v1/snapshot", ""),
+            ("PUT", "/v1/snapshot", r#"{"snapshot":{}}"#),
+            ("GET", "/v1/inhabit", ""),
+            (
+                "POST",
+                "/v1/inhabit",
+                r#"{"bundle":{"soul":"x","toId":"d-desk"}}"#,
+            ),
+            ("GET", "/v1/frame", ""),
+            (
+                "POST",
+                "/v1/frame",
+                r#"{"dataUrl":"data:image/png;base64,iVBORw0KGgo="}"#,
+            ),
+        ] {
+            let payload = (!body.is_empty()).then_some(body);
+            let (status, got) = http_json(port, method, path, Some(&token), payload);
+            assert_eq!((status, got), (403, off.clone()), "{method} {path}");
+        }
+        // A wrong token still hears it must pair first.
+        let (status, _, _) = http(
+            port,
+            "GET /v1/snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\n\r\n",
+        );
+        assert_eq!(status, 401);
+        let st = lock(&state);
+        assert_eq!(st.peers[0].last_seen, seen, "an answer refused is no use");
+        assert_eq!(
+            st.inhabit.as_ref().map(|b| b.soul.as_str()),
+            Some("stay kind"),
+            "nothing claimed"
+        );
+        assert!(st.last_frame.is_none(), "no frame stored");
+        assert_eq!(
+            st.snapshot.as_deref(),
+            Some(&serde_json::json!({ "threads": ["old chat"] })),
+            "nothing merged in"
+        );
+        drop(st);
+        lock(&state).sharing = true;
+        assert_eq!(claim(port, &token).1["bundle"]["soul"], "stay kind");
+    }
+
+    /// Pair `name` under `id` on a fresh code; the status and the token, if any.
+    fn pair_as(
+        state: &Arc<Mutex<HubState>>,
+        port: u16,
+        id: &str,
+        name: &str,
+    ) -> (u16, Option<String>) {
+        let (status, v) = pair_reply(state, port, id, name);
+        (status, v["token"].as_str().map(str::to_string))
+    }
+
+    fn pair_reply(state: &Arc<Mutex<HubState>>, port: u16, id: &str, name: &str) -> (u16, Value) {
+        let code = lock(state).rotate_pair().code;
+        let body = format!(r#"{{"code":"{code}","deviceId":"{id}","deviceName":"{name}"}}"#);
+        http_json(port, "POST", "/v1/pair", None, Some(&body))
+    }
+
+    fn claim(port: u16, token: &str) -> (u16, Value) {
+        http_json(port, "GET", "/v1/inhabit", Some(token), None)
+    }
+
+    fn stage(state: &Arc<Mutex<HubState>>, to_id: Option<&str>, to_name: Option<&str>) {
+        state.lock().unwrap().inhabit = Some(InhabitBundle {
+            soul: "stay kind".into(),
+            to_id: to_id.map(str::to_string),
+            to_name: to_name.map(str::to_string),
+            ..Default::default()
+        });
+    }
+
+    /// A hub that is sharing, as Start share or `grokhub-hub` leaves it.
+    fn sharing() -> HubState {
+        let mut st = HubState::empty();
+        st.sharing = true;
+        st
+    }
+
+    fn hub() -> (Arc<Mutex<HubState>>, u16) {
+        let state = Arc::new(Mutex::new(sharing()));
+        let port = serve_background(state.clone(), 0).expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        (state, port)
+    }
+
+    #[test]
+    fn a_phone_named_device_cannot_pair() {
+        let (state, port) = hub();
+        for name in ["Pixel phone", "my-android", "user's iPhone"] {
+            let (status, token) = pair_as(&state, port, "d-phone", name);
+            assert_eq!((status, token), (403, None), "{name}");
+        }
+        let (_, reply) = pair_reply(&state, port, "d-phone", "Pixel phone");
+        assert_eq!(reply["error"], "Phones can't pair with a Nyx Agent hub.");
+        assert!(
+            state.lock().unwrap().peers.is_empty(),
+            "no phone may be registered"
+        );
+        // Not a whole word: still a computer.
+        assert_eq!(pair_as(&state, port, "d-mac", "Megaphone Mac").0, 200);
+    }
+
+    #[test]
+    fn a_phone_paired_before_the_fix_cannot_claim_inhabit() {
+        let (state, port) = hub();
+        // Paired live by an older build: `drop_phone_peers` only runs at load.
+        state.lock().unwrap().peers.push(nyx_core::state::Peer {
+            id: "d-phone".into(),
+            name: "Pixel Phone".into(),
+            token: "phone-token-abcdefghijklmnop".into(),
+            last_seen: 0,
+        });
+        stage(&state, Some("d-phone"), Some("Pixel Phone"));
+        let (status, body) = claim(port, "phone-token-abcdefghijklmnop");
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["bundle"], Value::Null);
+        assert!(
+            state.lock().unwrap().inhabit.is_some(),
+            "the bundle stays staged"
+        );
+    }
+
+    #[test]
+    fn a_peer_copying_the_target_name_gets_nothing() {
+        let (state, port) = hub();
+        let target = pair_as(&state, port, "d-target", "studio-pc")
+            .1
+            .expect("target pairs");
+        let copycat = pair_as(&state, port, "d-copycat", "STUDIO-PC")
+            .1
+            .expect("copycat pairs");
+        stage(&state, Some("d-target"), Some("studio-pc"));
+        assert_eq!(
+            claim(port, &copycat),
+            (200, json!({ "ok": true, "bundle": null }))
+        );
+        assert!(state.lock().unwrap().inhabit.is_some());
+        // A bundle naming only a name (an older sender) goes to nobody, the target included.
+        stage(&state, None, Some("studio-pc"));
+        assert_eq!(claim(port, &copycat).1["bundle"], Value::Null);
+        assert_eq!(claim(port, &target).1["bundle"], Value::Null);
+        stage(&state, Some("d-target"), Some("studio-pc"));
+        let (status, body) = claim(port, &target);
+        assert_eq!(
+            (status, body["bundle"]["soul"].as_str()),
+            (200, Some("stay kind"))
+        );
+        assert!(state.lock().unwrap().inhabit.is_none(), "claimed once");
+    }
+
+    #[test]
+    fn a_bundle_with_no_destination_goes_to_nobody() {
+        let (state, port) = hub();
+        let a = pair_as(&state, port, "d-a", "cabin-a").1.expect("a pairs");
+        let b = pair_as(&state, port, "d-b", "cabin-b").1.expect("b pairs");
+        stage(&state, None, None);
+        assert_eq!(
+            claim(port, &a),
+            (200, json!({ "ok": true, "bundle": null }))
+        );
+        assert_eq!(
+            claim(port, &b),
+            (200, json!({ "ok": true, "bundle": null }))
+        );
+        stage(&state, Some(""), None);
+        assert_eq!(
+            claim(port, &a).1["bundle"],
+            Value::Null,
+            "an empty id names nobody"
+        );
+        assert!(state.lock().unwrap().inhabit.is_some());
+    }
+
+    #[test]
+    fn snapshot_and_frame_drop_hub_lock_before_io() {
+        let src = include_str!("server.rs");
+        let get_snap = src
+            .split("Method::Get && path == \"/v1/snapshot\"")
+            .nth(1)
+            .and_then(|s| s.split("Method::Put && path == \"/v1/snapshot\"").next())
+            .expect("GET /v1/snapshot");
+        assert!(
+            get_snap.contains("drop(st)"),
+            "GET snapshot must release the hub lock before send_json or persist freezes: {get_snap}"
+        );
+        assert!(
+            get_snap.contains("snapshot.clone()"),
+            "GET snapshot must clone before drop: {get_snap}"
+        );
+        assert!(
+            get_snap.contains("as_deref()"),
+            "GET snapshot must serialize the Arc after drop, not deep-clone Value under hub.lock(): {get_snap}"
+        );
+        let put_snap = src
+            .split("Method::Put && path == \"/v1/snapshot\"")
+            .nth(1)
+            .and_then(|s| s.split("Method::Post && path == \"/v1/inhabit\"").next())
+            .expect("PUT /v1/snapshot");
+        let drop_at = put_snap
+            .find("drop(st)")
+            .expect("PUT snapshot must drop before read_json");
+        let read_at = put_snap
+            .find("read_json")
+            .expect("PUT snapshot reads a body");
+        assert!(
+            drop_at < read_at,
+            "PUT snapshot must not read the body while holding the hub lock: {put_snap}"
+        );
+        // swap_hub_snapshot clones the Arc and merges off the lock; its own
+        // tests lock the hub from inside the merge, which would deadlock
+        // under it.
+        let swap_at = put_snap
+            .find("swap_hub_snapshot")
+            .expect("PUT merges off lock");
+        let merge_at = put_snap
+            .find("merge_put_snapshot")
+            .expect("PUT merges a hub snapshot");
+        assert!(
+            read_at < swap_at && swap_at < merge_at && !put_snap.contains(".put_snapshot("),
+            "PUT snapshot must not from_value 8MB under hub.lock(): {put_snap}"
+        );
+        let get_frame = src
+            .split("Method::Get && path == \"/v1/frame\"")
+            .nth(1)
+            .and_then(|s| s.split("unknown hub route").next())
+            .expect("GET /v1/frame");
+        assert!(
+            get_frame.contains("drop(st)"),
+            "GET frame must release the hub lock before send_json: {get_frame}"
+        );
+        assert!(
+            get_frame.contains("as_deref()"),
+            "GET frame must serialize the Arc after drop, not clone a 400KB JPEG under hub.lock(): {get_frame}"
+        );
+        let post_frame = src
+            .split("Method::Post && path == \"/v1/frame\"")
+            .nth(1)
+            .and_then(|s| s.split("Method::Get && path == \"/v1/frame\"").next())
+            .expect("POST /v1/frame");
+        let drop_at = post_frame
+            .find("drop(st)")
+            .expect("POST frame must drop before read_json");
+        let read_at = post_frame
+            .find("read_json")
+            .expect("POST frame reads a body");
+        assert!(
+            drop_at < read_at,
+            "POST frame must not read a JPEG while holding the hub lock: {post_frame}"
+        );
+        let parse = post_frame
+            .find("store_frame")
+            .expect("POST parses the JPEG");
+        let relock = post_frame
+            .rfind("lock(state)")
+            .expect("POST re-locks to install");
+        assert!(
+            read_at < parse && parse < relock && post_frame.contains("install_frame"),
+            "POST frame must not decode a 400KB JPEG under hub.lock(): {post_frame}"
+        );
+        let inhabit = src
+            .split("Method::Post && path == \"/v1/inhabit\"")
+            .nth(1)
+            .and_then(|s| s.split("Method::Get && path == \"/v1/inhabit\"").next())
+            .expect("POST /v1/inhabit");
+        let drop_at = inhabit
+            .find("drop(st)")
+            .expect("POST inhabit must drop before read_json");
+        let read_at = inhabit
+            .find("read_json")
+            .expect("POST inhabit reads a body");
+        assert!(
+            drop_at < read_at,
+            "POST inhabit must not read the bundle while holding the hub lock: {inhabit}"
+        );
+        let get_inhabit = src
+            .split("Method::Get && path == \"/v1/inhabit\"")
+            .nth(1)
+            .and_then(|s| s.split("Method::Post && path == \"/v1/frame\"").next())
+            .expect("GET /v1/inhabit");
+        assert!(
+            get_inhabit.contains("drop(st)"),
+            "GET inhabit must release the hub lock before send_json: {get_inhabit}"
+        );
+        let status = src
+            .split("path == \"/v1/status\"")
+            .nth(1)
+            .and_then(|s| s.split("path == \"/v1/snapshot\"").next())
+            .expect("GET /v1/status");
+        assert!(
+            status.contains("drop(st)"),
+            "GET status must release the hub lock before send_json: {status}"
+        );
+        let pair = src
+            .split("path == \"/v1/pair\"")
+            .nth(1)
+            .and_then(|s| {
+                s.split("fn bearer")
+                    .next()
+                    .or_else(|| s.split("let token = bearer").next())
+            })
+            .expect("POST /v1/pair");
+        let drop_at = pair
+            .find("drop(st)")
+            .expect("POST pair must drop before send_json");
+        let send_at = pair.find("send_json").expect("POST pair sends");
+        assert!(
+            drop_at < send_at,
+            "POST pair must not send while holding the hub lock: {pair}"
+        );
+        let unknown = src
+            .split("frame: frame.as_deref(),")
+            .nth(1)
+            .and_then(|s| s.split("fn url_path").next())
+            .expect("unknown hub route");
+        let drop_at = unknown
+            .find("drop(st)")
+            .expect("unknown route must drop before send_json");
+        let send_at = unknown.find("send_json").expect("unknown route sends");
+        assert!(
+            drop_at < send_at,
+            "unknown route must not send while holding the hub lock: {unknown}"
+        );
+        let accept = src
+            .split("fn accept_loop(")
+            .nth(1)
+            .and_then(|s| s.split("fn handle(").next())
+            .expect("accept_loop");
+        let spawn = accept.find("thread::spawn").expect("per-request spawn");
+        let handle_at = accept.find("handle(").expect("handle");
+        assert!(
+            spawn < handle_at,
+            "a slow request must not stall pair or sync on the accept thread: {accept}"
+        );
+        let serve = src
+            .split("pub fn serve(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn serve_background(").next())
+            .expect("serve");
+        assert!(
+            serve.contains("accept_loop") && !serve.contains("handle("),
+            "LAN serve must not handle on the accept thread: {serve}"
+        );
+    }
+
+    /// Garbage from the LAN gets a 4xx and a JSON error, never a panic or a dropped
+    /// connection, and a bad snapshot PUT leaves the stored snapshot alone.
+    #[test]
+    fn malformed_requests_get_a_4xx_not_a_panic() {
+        let (state, port) = hub();
+        let token = pair_as(&state, port, "d-cabin", "cabin-2")
+            .1
+            .expect("pairs");
+        state.lock().unwrap().snapshot = Some(Arc::new(json!({ "kept": true })));
+        let bodies: [&[u8]; 6] = [
+            b"{",
+            b"not json at all",
+            b"{\"code\":",
+            b"[1,2,",
+            b"\xff\xfe\x00garbage",
+            b"{\"snapshot\": {\"a\": 1}} trailing",
+        ];
+        for (method, path) in [
+            ("POST", "/v1/pair"),
+            ("PUT", "/v1/snapshot"),
+            ("POST", "/v1/inhabit"),
+            ("POST", "/v1/frame"),
+        ] {
+            for body in bodies {
+                let mut req = format!(
+                    "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                req.extend_from_slice(body);
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(&req).unwrap();
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).unwrap();
+                let text = String::from_utf8_lossy(&out);
+                assert!(
+                    text.starts_with("HTTP/1.0 400") || text.starts_with("HTTP/1.1 400"),
+                    "{method} {path} {:?}: {text}",
+                    String::from_utf8_lossy(body)
+                );
+                assert!(
+                    text.ends_with(r#"{"error":"Request body isn't valid JSON.","ok":false}"#),
+                    "{method} {path}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            state.lock().unwrap().snapshot.as_deref(),
+            Some(&json!({ "kept": true })),
+            "a bad PUT must not replace the snapshot"
+        );
+        assert_eq!(
+            state.lock().unwrap().peers.len(),
+            1,
+            "a bad pair registers nobody"
+        );
+        // A bare request line with no headers and an unknown method still gets an answer.
+        let (status, _, _) = http(port, "BREW /v1/pair HTTP/1.0\r\n\r\n");
+        assert!((400..500).contains(&status), "{status}");
+    }
+
+    /// A handler that panicked holding the hub lock poisons it; later requests still answer.
+    #[test]
+    fn a_poisoned_hub_lock_still_answers() {
+        let (state, port) = hub();
+        let held = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("handler blew up holding the lock");
+        })
+        .join();
+        assert!(state.is_poisoned());
+        let (status, _, body) = http(port, "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let token = pair_as(&state, port, "d-cabin", "cabin-2");
+        assert_eq!(token.0, 200);
+        let (status, _, _) = http(
+            port,
+            &format!(
+                "GET /v1/status HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                token.1.unwrap()
+            ),
+        );
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn in_flight_slots_cap_and_free() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = InFlight::enter(&count, 2).expect("first");
+        let b = InFlight::enter(&count, 2).expect("second");
+        assert!(
+            InFlight::enter(&count, 2).is_none(),
+            "a third waits for a free slot"
+        );
+        drop(a);
+        let c = InFlight::enter(&count, 2).expect("a freed slot is reused");
+        let panicked = std::thread::spawn(move || {
+            let _slot = c;
+            panic!("handler blew up");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a panic still frees its slot"
+        );
+        drop(b);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn fleet_call(port: u16, method: &str, token: &str, body: &str) -> (u16, Value) {
+        let payload = (!body.is_empty()).then_some(body);
+        http_json(port, method, "/v1/fleet", Some(token), payload)
+    }
+
+    #[test]
+    fn a_paired_computers_card_is_kept_under_its_own_name_and_strangers_are_refused() {
+        let (state, port) = hub();
+        let (_, desk) = pair_as(&state, port, "d-desk", "Desk");
+        let desk = desk.expect("paired");
+        let card =
+            r#"{"name":"Not me","cpuPct":41,"ramMb":16000,"freeRamMb":6000,"appVersion":"3.6.0"}"#;
+        assert_eq!(
+            fleet_call(port, "POST", "t-stranger", card).0,
+            401,
+            "no pairing, no card"
+        );
+        assert_eq!(
+            fleet_call(port, "POST", &desk, card),
+            (200, json!({ "ok": true }))
+        );
+        assert_eq!(
+            fleet_call(port, "POST", &desk, r#"{"cpuPct":3}"#),
+            (
+                400,
+                json!({ "ok": false, "error": "appVersion is missing" })
+            )
+        );
+        let (status, got) = fleet_call(port, "GET", &desk, "");
+        assert_eq!(status, 200);
+        let mut machines = got["machines"].clone();
+        let at = machines[0]["atMs"].take();
+        assert!(at.as_u64().unwrap_or(0) > 0, "{at}");
+        assert_eq!(
+            machines,
+            json!([{
+                "id": "d-desk", "name": "Desk", "cpuPct": 41, "ramMb": 16000,
+                "freeRamMb": 6000, "appVersion": "3.6.0", "atMs": null
+            }])
+        );
+        lock(&state).sharing = false;
+        assert_eq!(
+            fleet_call(port, "GET", &desk, "").0,
+            403,
+            "sharing off hands out no cards"
+        );
+    }
+
+    #[test]
+    fn oversized_and_malformed_typed_bodies_are_rejected() {
+        let (state, port) = hub();
+        let code = lock(&state).rotate_pair().code;
+        let (_, token) = pair_as(&state, port, "d-bounds", "Bounds");
+        let token = token.expect("paired");
+
+        let big_pair = format!(
+            r#"{{"code":"{code}","deviceId":"d-big","deviceName":"{}"}}"#,
+            "a".repeat(PAIR_MAX_BODY + 64)
+        );
+        assert_eq!(
+            http_json(port, "POST", "/v1/pair", None, Some(&big_pair)),
+            (
+                400,
+                json!({ "ok": false, "error": "Request body is too large." })
+            )
+        );
+
+        let unknown_pair = format!(r#"{{"code":"{code}","deviceId":"d-x","extra":true}}"#);
+        assert_eq!(
+            http_json(port, "POST", "/v1/pair", None, Some(&unknown_pair)),
+            (
+                400,
+                json!({ "ok": false, "error": "Invalid pairing request." })
+            )
+        );
+
+        assert_eq!(
+            http_json(port, "POST", "/v1/pair", None, Some(r#"{"code":12345}"#)),
+            (
+                400,
+                json!({ "ok": false, "error": "Invalid pairing request." })
+            )
+        );
+
+        let unknown_frame = r#"{"dataUrl":"data:image/png;base64,iVBORw0KGgo=","extra":1}"#;
+        assert_eq!(
+            http_json(port, "POST", "/v1/frame", Some(&token), Some(unknown_frame)),
+            (
+                400,
+                json!({ "ok": false, "error": "Invalid frame request." })
+            )
+        );
+
+        let big_fleet = format!(
+            r#"{{"appVersion":"3.6.0","pad":"{}"}}"#,
+            "x".repeat(FLEET_MAX_BODY + 64)
+        );
+        assert_eq!(
+            fleet_call(port, "POST", &token, &big_fleet),
+            (
+                400,
+                json!({ "ok": false, "error": "Request body is too large." })
+            )
+        );
+    }
+}

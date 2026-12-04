@@ -74,7 +74,7 @@ fn no_app_side_budget_card_or_pause_ask_even_at_100_percent() {
         NOW + 1_000,
     );
     assert_eq!(cards().card, None);
-    assert!(!grokhub_agent::route::live::take_budget_ask());
+    assert!(!nyx_agent::route::live::take_budget_ask());
     assert_eq!(current(), None);
 }
 
@@ -83,7 +83,7 @@ fn current_never_promotes_take_budget_ask() {
     let (_g, dir) = fresh("ask");
     std::fs::write(dir.0.join("app.json"), r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true}"#).unwrap();
     tally(&dir.0, OPEN, NOW);
-    assert!(!grokhub_agent::route::live::take_budget_ask());
+    assert!(!nyx_agent::route::live::take_budget_ask());
     assert_eq!(current(), None);
 }
 
@@ -156,7 +156,7 @@ fn account_says_only_recent_plan_refusal_never_supergrok_room_meter() {
 
 #[test]
 fn billing_note_only_shows_returned_team_or_blocked_fields() {
-    use grokhub_core::model_registry::quota::XaiQuota;
+    use nyx_core::model_registry::quota::XaiQuota;
 
     let empty = XaiQuota::default();
     assert_eq!(billing_note_for(&empty, true, false), None);

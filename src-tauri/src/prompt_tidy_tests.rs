@@ -4,7 +4,7 @@ fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-tidy-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("temp dir");
@@ -126,10 +126,10 @@ fn turning_it_on_reaches_the_router_at_once_and_keeps_other_settings() {
     );
     let saved: serde_json::Value = serde_json::from_str(&app_json(&d)).unwrap();
     assert_eq!(saved, json!({ "focusHelp": true, "promptCleanup": true }));
-    assert!(grokhub_agent::route::host::read(&d).prompt_cleanup);
-    assert!(grokhub_agent::route::local::prompt_cleanup(), "applied now");
+    assert!(nyx_agent::route::host::read(&d).prompt_cleanup);
+    assert!(nyx_agent::route::local::prompt_cleanup(), "applied now");
     assert_eq!(set_with(&d, false, true).map(|v| v.on), Ok(false));
-    assert!(!grokhub_agent::route::local::prompt_cleanup());
+    assert!(!nyx_agent::route::local::prompt_cleanup());
 }
 
 #[test]
@@ -146,5 +146,5 @@ fn a_file_with_a_byte_order_mark_still_turns_off() {
     std::fs::write(d.join("app.json"), "\u{feff}{\"promptCleanup\":true}").unwrap();
     assert!(view_with(&d, true).on);
     assert_eq!(set_with(&d, false, true).map(|v| v.on), Ok(false));
-    assert!(!grokhub_agent::route::host::read(&d).prompt_cleanup);
+    assert!(!nyx_agent::route::host::read(&d).prompt_cleanup);
 }

@@ -1,8 +1,8 @@
 //! Pulse (cross-platform recode, Phase 3f): the cabin's Feed and Ideas from
-//! the same `updates.json`, ranked by the same rules in `grokhub_core::pulse`.
+//! the same `updates.json`, ranked by the same rules in `nyx_core::pulse`.
 //! Not this, Love and Accept write the same MEMORY.md ledger line the cabin
 //! writes, so the next ranking learns from them. Like (Love) and Not interested
-//! also train card taste (`grokhub_core::card_taste`) and the learning engine;
+//! also train card taste (`nyx_core::card_taste`) and the learning engine;
 //! Pulse orders the feed from trait beliefs (`rank_live`) and the writer
 //! still reads the taste summary (`pulse_feed`). Dismiss and Delete only
 //! remove: they carry no weight.
@@ -13,17 +13,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::card_chips::{card_chips, remind_later, ChipAct, DayShape};
-use grokhub_core::card_report::{card_context, card_headline, card_summary, report_more};
-use grokhub_core::card_taste::{self, Reaction};
-use grokhub_core::interests::InterestSignal;
-use grokhub_core::pc_health_advice as advice;
-use grokhub_core::pulse::{self as pc, LedgerReason};
-use grokhub_core::pulse_sources::{self as ps, SavedFind};
-use grokhub_core::pulse_writer::TasteKind;
-use grokhub_core::reactions::{self, Outcome};
-use grokhub_core::update_feed::UpdateStatus;
-use grokhub_core::{CardReaction, UpdateCard, UpdateKind};
+use nyx_core::card_chips::{card_chips, remind_later, ChipAct, DayShape};
+use nyx_core::card_report::{card_context, card_headline, card_summary, report_more};
+use nyx_core::card_taste::{self, Reaction};
+use nyx_core::interests::InterestSignal;
+use nyx_core::pc_health_advice as advice;
+use nyx_core::pulse::{self as pc, LedgerReason};
+use nyx_core::pulse_sources::{self as ps, SavedFind};
+use nyx_core::pulse_writer::TasteKind;
+use nyx_core::reactions::{self, Outcome};
+use nyx_core::update_feed::UpdateStatus;
+use nyx_core::{CardReaction, UpdateCard, UpdateKind};
 
 use crate::pulse_feed;
 use serde::{Deserialize, Serialize};
@@ -176,7 +176,7 @@ pub struct Chip {
 }
 
 fn offer_mode(card: &UpdateCard, index: usize) -> &'static str {
-    use grokhub_core::action_mode::{action_mode, offer_shape, ActionMode};
+    use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
     match card
         .pulse
         .report
@@ -399,14 +399,14 @@ fn save(config_dir: &Path, cards: &[UpdateCard]) -> Result<(), String> {
 
 /// The Pulse ledger's own file beside MEMORY.md, shared with the cabin.
 fn ledger_path() -> PathBuf {
-    grokhub_agent::global_memory_path().with_file_name(pc::LEDGER_FILE)
+    nyx_agent::global_memory_path().with_file_name(pc::LEDGER_FILE)
 }
 
 /// The ledger file, with any lines an older build left in MEMORY.md in front.
 /// The cabin moves those over; the shell only reads them.
 fn ledger() -> Vec<pc::LedgerEntry> {
     let own = std::fs::read_to_string(ledger_path()).unwrap_or_default();
-    let notes = std::fs::read_to_string(grokhub_agent::global_memory_path()).unwrap_or_default();
+    let notes = std::fs::read_to_string(nyx_agent::global_memory_path()).unwrap_or_default();
     let (_, older) = pc::split_ledger(&notes);
     pc::parse_ledger(&pc::merge_ledger(&own, &older))
 }
@@ -416,14 +416,14 @@ fn ledger() -> Vec<pc::LedgerEntry> {
 /// out, as the cabin's `append_memory` does; the card action still goes on.
 fn note(title: &str, reason: LedgerReason, date: &str) -> Result<(), String> {
     let line = pc::ledger_line(date, title, reason);
-    if !grokhub_core::is_plain_text(&line) {
+    if !nyx_core::is_plain_text(&line) {
         return Ok(());
     }
     let path = ledger_path();
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!(
             "The Pulse ledger is a link to another file. {} does not follow it.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ));
     }
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > NOTES_CAP) {
@@ -467,7 +467,7 @@ pub fn stored_cards(config_dir: &Path) -> Result<Vec<UpdateCard>, String> {
 pub fn add_post(config_dir: &Path, card: UpdateCard) -> Result<bool, String> {
     let _store = store();
     let mut cards = load_unlocked(config_dir)?;
-    let added = grokhub_core::post_update(&mut cards, card);
+    let added = nyx_core::post_update(&mut cards, card);
     if added {
         save(config_dir, &cards)?;
     }
@@ -496,7 +496,7 @@ pub fn post_digest(
             || c.status == UpdateStatus::Dismissed
             || c.source_id == source
     });
-    let added = grokhub_core::post_update(&mut cards, card);
+    let added = nyx_core::post_update(&mut cards, card);
     if added {
         save(config_dir, &cards)?;
     }
@@ -522,12 +522,12 @@ pub fn edit_cards(
 /// Add one idea run's ideas. Returns how many landed.
 pub fn add_ideas(
     config_dir: &Path,
-    ideas: &[grokhub_core::pulse_ideas::MuseIdea],
+    ideas: &[nyx_core::pulse_ideas::MuseIdea],
     now_ms: u64,
 ) -> Result<usize, String> {
     let _store = store();
     let mut cards = load_unlocked(config_dir)?;
-    let added = grokhub_core::pulse_ideas::post_ideas(&mut cards, ideas, now_ms);
+    let added = nyx_core::pulse_ideas::post_ideas(&mut cards, ideas, now_ms);
     if added > 0 {
         save(config_dir, &cards)?;
     }
@@ -547,7 +547,7 @@ fn post(
             .citations
             .first()
             .is_some_and(|url| ps::is_saved(saved, url));
-    let offers = grokhub_core::card_offers::offers(card, shown, now_ms);
+    let offers = nyx_core::card_offers::offers(card, shown, now_ms);
     let images = pulse_feed::images_dir(config_dir);
     let source = card
         .pulse
@@ -574,7 +574,7 @@ fn post(
         link: card
             .citations
             .iter()
-            .find(|url| grokhub_core::public_http_url(url))
+            .find(|url| nyx_core::public_http_url(url))
             .cloned()
             .unwrap_or_default(),
         model: upgrade_model(card).unwrap_or_default().to_string(),
@@ -599,7 +599,7 @@ fn post(
         delete: offers.delete,
         save,
         saved,
-        review: if grokhub_core::is_model_wait_card(card) {
+        review: if nyx_core::is_model_wait_card(card) {
             crate::model_wait::RETRY_LABEL.to_string()
         } else {
             crate::review_cards::label(card).to_string()
@@ -614,9 +614,9 @@ fn post(
 /// The catalog model a Local models upgrade card offers. Only an id this
 /// app's catalog knows, so the page never focuses a made-up row.
 fn upgrade_model(card: &UpdateCard) -> Option<&str> {
-    use grokhub_core::local_model_news as lm;
+    use nyx_core::local_model_news as lm;
     match &card.action {
-        Some(grokhub_core::UpdateAction::DeepLink { href }) if lm::is_upgrade_card(card) => {
+        Some(nyx_core::UpdateAction::DeepLink { href }) if lm::is_upgrade_card(card) => {
             lm::picker_link_id(href)
         }
         _ => None,
@@ -705,7 +705,7 @@ fn build(
 ) -> Page {
     let ledger = ledger();
     let memory = pc::PulseMemoryContext::from_store(
-        &grokhub_core::amr::AmrStore::at(config_dir.join("amr")),
+        &nyx_core::amr::AmrStore::at(config_dir.join("amr")),
         now_ms,
     );
     let inputs = pc::PulseInputs {
@@ -718,7 +718,7 @@ fn build(
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
     let (today, older) = pc::feed_day(cards, &inputs);
     let profile =
-        grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
+        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let taste = card_taste::load(config_dir);
     let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
     let signals = card_taste::PulseSignals::from_stores(
@@ -763,15 +763,15 @@ pub fn load(config_dir: &Path, day: Option<&Day>, now_ms: u64) -> Result<Page, S
     pulse_feed::with_state(config_dir, |s| {
         s.note_engaged(now_ms);
         if let Some(day) = day {
-            let offset = grokhub_core::pulse_writer::utc_offset_min(day.hour, day.minute, now_ms);
-            grokhub_core::learn::hub::set_utc_offset_min(offset);
+            let offset = nyx_core::pulse_writer::utc_offset_min(day.hour, day.minute, now_ms);
+            nyx_core::learn::hub::set_utc_offset_min(offset);
             s.utc_offset_min = Some(offset);
         }
     })?;
     let _store = store();
     let mut cards = load_unlocked(config_dir)?;
-    let collapsed = grokhub_core::collapse_feed(&mut cards);
-    if grokhub_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed {
+    let collapsed = nyx_core::collapse_feed(&mut cards);
+    if nyx_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed {
         save(config_dir, &cards)?;
     }
     Ok(page(config_dir, &cards, now_ms))
@@ -864,9 +864,9 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     };
     let remove = |cards: &mut Vec<UpdateCard>| {
         if card.kind == UpdateKind::Idea {
-            grokhub_core::dismiss_idea(cards, id)
+            nyx_core::dismiss_idea(cards, id)
         } else {
-            grokhub_core::dismiss_update_at(cards, id, now_ms)
+            nyx_core::dismiss_update_at(cards, id, now_ms)
         }
     };
     // Save keeps the post on the Saved page (its own file), then counts as a Like.
@@ -881,7 +881,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     }
     let drop_card = |cards: &mut Vec<UpdateCard>| {
         if card.kind == UpdateKind::Idea {
-            grokhub_core::dismiss_idea(cards, id)
+            nyx_core::dismiss_idea(cards, id)
         } else {
             let before = cards.len();
             cards.retain(|c| c.id != id);
@@ -891,8 +891,8 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     let changed = match act {
         Act::Dismiss => drop_card(&mut cards),
         Act::Delete => {
-            let housekeeping = grokhub_core::card_offers::stale(&card, now_ms)
-                || grokhub_core::card_offers::one_off(&card);
+            let housekeeping = nyx_core::card_offers::stale(&card, now_ms)
+                || nyx_core::card_offers::one_off(&card);
             if card.kind != UpdateKind::Idea && !housekeeping {
                 learn_taste(config_dir, &card, Some(Reaction::Delete), None, now_ms)?;
             }
@@ -974,26 +974,26 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         }
         Act::Opened => {
             engaged(config_dir, &card, now_ms)?;
-            grokhub_core::mark_update_opened(&mut cards, id)
+            nyx_core::mark_update_opened(&mut cards, id)
         }
         Act::Ignore => remove(&mut cards),
         Act::Accept => {
             note(&card.title, LedgerReason::Accepted, &day.date)?;
-            grokhub_core::mark_update_opened(&mut cards, id)
+            nyx_core::mark_update_opened(&mut cards, id)
         }
         Act::AddSkill => {
             // Checked before the ledger note, so a refusal changes nothing.
             let (md, write) = skill_to_add(config_dir, &card)?;
             note(&card.title, LedgerReason::Accepted, &day.date)?;
             if write {
-                grokhub_agent::skill_write::save_skill_logged(
+                nyx_agent::skill_write::save_skill_logged(
                     config_dir,
                     &md,
-                    grokhub_agent::harness::Origin::User,
+                    nyx_agent::harness::Origin::User,
                     "added from Suggested",
                 )?;
             }
-            grokhub_core::dismiss_idea(&mut cards, id)
+            nyx_core::dismiss_idea(&mut cards, id)
         }
         Act::MoreLike => {
             if card.reaction == Some(CardReaction::Up) {
@@ -1064,7 +1064,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
 fn skill_to_add(
     config_dir: &Path,
     card: &UpdateCard,
-) -> Result<(grokhub_core::SkillMd, bool), String> {
+) -> Result<(nyx_core::SkillMd, bool), String> {
     let mut skill = card
         .skill
         .clone()
@@ -1073,14 +1073,14 @@ fn skill_to_add(
     if !steps.is_empty() {
         skill.instructions = Some(steps);
     }
-    let md = grokhub_core::skill_from_suggestion(&skill)
+    let md = nyx_core::skill_from_suggestion(&skill)
         .ok_or_else(|| "Need a real skill name and steps.".to_string())?;
-    let path = grokhub_agent::skill_write::skill_folder(config_dir, &md.name).join("SKILL.md");
+    let path = nyx_agent::skill_write::skill_folder(config_dir, &md.name).join("SKILL.md");
     if !path.exists() {
         return Ok((md, true));
     }
     match std::fs::read_to_string(&path) {
-        Ok(saved) if saved == grokhub_core::render_skill_md(&md) => Ok((md, false)),
+        Ok(saved) if saved == nyx_core::render_skill_md(&md) => Ok((md, false)),
         _ => Err(format!("You already have a skill called {}.", md.name)),
     }
 }
@@ -1275,7 +1275,7 @@ pub fn discuss(config_dir: &Path, id: &str, now_ms: u64) -> Result<Seed, String>
     let text = if carry.is_some() {
         DISCUSS_ASK.to_string()
     } else {
-        grokhub_core::pulse_writer::discuss_seed(&card)
+        nyx_core::pulse_writer::discuss_seed(&card)
     };
     Ok(Seed {
         conversation_id: card_chat_id(&card.id),
@@ -1288,7 +1288,7 @@ pub fn discuss(config_dir: &Path, id: &str, now_ms: u64) -> Result<Seed, String>
 /// Nothing runs until the person sends it. Live offers open the checklist
 /// dialog instead (`pulse_live::open`).
 pub fn offer(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<Seed, String> {
-    use grokhub_core::action_mode::{action_mode, offer_shape, ActionMode};
+    use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
     let card = find(config_dir, id)?;
     let offer = card
         .pulse
@@ -1333,7 +1333,7 @@ fn wind_down_hour(config_dir: &Path) -> Option<u32> {
     if start.is_empty() || start == end {
         return None;
     }
-    grokhub_core::organs::hm_min(&start).map(|m| m / 60)
+    nyx_core::organs::hm_min(&start).map(|m| m / 60)
 }
 
 /// Remind me later: the card hides until tonight before wind-down when there
@@ -1384,11 +1384,11 @@ pub fn remind(config_dir: &Path, id: &str, day: &Day, now_ms: u64) -> Result<Rem
 /// ledger the desktop app writes; nothing here changes the PC.
 pub fn fix(config_dir: &Path, id: &str) -> Result<FixView, String> {
     let card = find(config_dir, id)?;
-    if !grokhub_core::is_pc_health_card(&card) {
+    if !nyx_core::is_pc_health_card(&card) {
         return Err("That card has no options.".into());
     }
-    let ledger: grokhub_core::PcHealthLedger =
-        std::fs::read_to_string(config_dir.join(grokhub_core::pc_health::LEDGER_FILE))
+    let ledger: nyx_core::PcHealthLedger =
+        std::fs::read_to_string(config_dir.join(nyx_core::pc_health::LEDGER_FILE))
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
@@ -1423,7 +1423,7 @@ pub fn why(config_dir: &Path, id: &str) -> Result<String, String> {
     let because = card
         .why
         .clone()
-        .or_else(|| grokhub_core::pulse::plain_why(&card).map(|w| format!("{w}.")))
+        .or_else(|| nyx_core::pulse::plain_why(&card).map(|w| format!("{w}.")))
         .or_else(|| {
             card.pulse
                 .because
@@ -1488,24 +1488,24 @@ pub fn image(config_dir: &Path, name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::{automation_done_card, idea_card};
+    use nyx_core::{automation_done_card, idea_card};
 
     const NOW: u64 = 1_800_000_000_000;
 
     struct Dirs {
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     fn dirs(name: &str, cards: &[UpdateCard]) -> Dirs {
         let config = std::env::temp_dir().join(format!(
             "grokhub-shell-pulse-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(&config).expect("cfg");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         std::fs::write(
             config.join(FILE),
             serde_json::to_string(cards).expect("json"),
@@ -1532,7 +1532,7 @@ mod tests {
 
     /// MEMORY.md itself.
     fn notes() -> String {
-        std::fs::read_to_string(grokhub_agent::global_memory_path()).unwrap_or_default()
+        std::fs::read_to_string(nyx_agent::global_memory_path()).unwrap_or_default()
     }
 
     fn sample() -> Vec<UpdateCard> {
@@ -1553,7 +1553,7 @@ mod tests {
 
     /// A crash card with a report: two fixes, the facts behind it.
     fn reported() -> UpdateCard {
-        use grokhub_core::card_report::{CardReport, FixOffer, OfferKind};
+        use nyx_core::card_report::{CardReport, FixOffer, OfferKind};
         let mut card = automation_done_card(
             "watch-bt",
             "Crash watch",
@@ -1645,7 +1645,7 @@ mod tests {
     /// A Downloads tidy card's Discuss carry includes the flagged paths.
     #[test]
     fn a_tidy_card_discuss_carries_its_file_list() {
-        use grokhub_core::downloads_tidy::{self as dt, FileInfo, Finding, Kind};
+        use nyx_core::downloads_tidy::{self as dt, FileInfo, Finding, Kind};
         const MB: u64 = 1024 * 1024;
         let found = vec![
             Finding {
@@ -1754,18 +1754,18 @@ mod tests {
     }
 
     fn rust_topic(config: &Path) {
-        let mut profile = grokhub_core::interests::InterestProfile::default();
+        let mut profile = nyx_core::interests::InterestProfile::default();
         profile.add(
             "workboard",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
-        grokhub_core::interests::save(&config.join(grokhub_core::interests::FILE_NAME), &profile)
+        nyx_core::interests::save(&config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("interests");
     }
 
     fn weight(config: &Path) -> u8 {
-        grokhub_core::interests::load(&config.join(grokhub_core::interests::FILE_NAME))
+        nyx_core::interests::load(&config.join(nyx_core::interests::FILE_NAME))
             .find("workboard")
             .expect("topic")
             .weight
@@ -2174,10 +2174,10 @@ mod tests {
         let mut cards = sample();
         cards[1].title = "Rotated sk-abcdefghijklmnopqrstuv".into();
         let d = dirs("secret", &cards);
-        std::fs::create_dir_all(grokhub_agent::global_memory_path().parent().unwrap())
+        std::fs::create_dir_all(nyx_agent::global_memory_path().parent().unwrap())
             .expect("memory dir");
         std::fs::write(
-            grokhub_agent::global_memory_path(),
+            nyx_agent::global_memory_path(),
             "- earlier note\n- [2026-10-24] pulse: liked \"Old board\" reason=liked\n",
         )
         .expect("seed");
@@ -2201,7 +2201,7 @@ mod tests {
             ["Old board", "Tidy the workboard"],
             "a line still in MEMORY.md reads in front"
         );
-        let dir = grokhub_agent::global_memory_path()
+        let dir = nyx_agent::global_memory_path()
             .parent()
             .unwrap()
             .to_path_buf();
@@ -2406,13 +2406,13 @@ mod tests {
     #[test]
     fn a_pc_health_card_shows_its_verdict_and_opens_its_options() {
         let at = NOW - 60_000;
-        let mut card = grokhub_core::suggestion_card(
+        let mut card = nyx_core::suggestion_card(
             &format!("pchealth:hades:{at}"),
             "PC health after Hades",
             "Max GPU 88°C.",
             at,
         );
-        card.pulse.verdict = Some(grokhub_core::pulse::PulseVerdict {
+        card.pulse.verdict = Some(nyx_core::pulse::PulseVerdict {
             tone: pc::VerdictTone::Watch,
             line: "Warmer than usual: GPU peaked at 88°C.".into(),
         });
@@ -2428,12 +2428,12 @@ mod tests {
             bound: "gpu".into(),
             ..Default::default()
         };
-        let ledger = grokhub_core::PcHealthLedger {
+        let ledger = nyx_core::PcHealthLedger {
             history: vec![stat(at - 3_600_000, 78), stat(at, 88)],
             ..Default::default()
         };
         std::fs::write(
-            d.config.join(grokhub_core::pc_health::LEDGER_FILE),
+            d.config.join(nyx_core::pc_health::LEDGER_FILE),
             serde_json::to_string(&ledger).expect("json"),
         )
         .expect("ledger");
@@ -2520,8 +2520,8 @@ mod tests {
 
     #[test]
     fn an_upgrade_card_names_its_model_and_a_release_card_only_links_out() {
-        use grokhub_core::local_model_news::{self as lm, Suggestion};
-        use grokhub_core::local_picker::{BenchCache, CpuSimd, Memory, Profile};
+        use nyx_core::local_model_news::{self as lm, Suggestion};
+        use nyx_core::local_picker::{BenchCache, CpuSimd, Memory, Profile};
         let d = dirs("local-model-post", &[]);
         let gpu24 = Profile {
             gpus_vram_mb: vec![24_576],
@@ -2561,7 +2561,7 @@ mod tests {
 
         // A hand-edited card naming a model this app doesn't ship.
         let mut edited = up.clone();
-        edited.action = Some(grokhub_core::UpdateAction::DeepLink {
+        edited.action = Some(nyx_core::UpdateAction::DeepLink {
             href: "grokhub://local-model/not-a-model".into(),
         });
         assert_eq!(post(&d.config, &edited, &[], &[], NOW).model, "");
@@ -2587,41 +2587,41 @@ mod tests {
         cards.push(second);
 
         let d = dirs("writer-feedback", &cards);
-        let mut profile = grokhub_core::interests::InterestProfile::default();
+        let mut profile = nyx_core::interests::InterestProfile::default();
         profile.add(
             "Rust",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
         profile.add(
             "async",
-            grokhub_core::interests::InterestSource::Memory,
+            nyx_core::interests::InterestSource::Memory,
             NOW,
         );
         profile
             .graph
             .edges
-            .push(grokhub_core::interests::InterestEdge {
+            .push(nyx_core::interests::InterestEdge {
                 from: "Rust".into(),
                 to: "async".into(),
-                kind: grokhub_core::interests::EdgeKind::Related,
-                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                kind: nyx_core::interests::EdgeKind::Related,
+                weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
                 chat_ids: vec!["c1".into(), "c2".into()],
                 closed: false,
                 last_seen_ms: NOW,
             });
-        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+        nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("interests");
 
         let before =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME))
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME))
                 .find("Rust")
                 .unwrap()
                 .weight;
 
         act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
         let after_love =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(after_love.find("Rust").unwrap().weight > before);
         let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
         assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(1));
@@ -2630,7 +2630,7 @@ mod tests {
 
         act(&d.config, "post-1", Act::Dislike, &day(), NOW + 1).expect("dislike");
         let after_dislike =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(
             after_dislike.find("Rust").unwrap().weight < after_love.find("Rust").unwrap().weight
         );
@@ -2644,7 +2644,7 @@ mod tests {
 
     #[test]
     fn build_ranks_feed_from_unified_signals_and_dismiss_remains_zero_penalty() {
-        let mut plain = grokhub_core::update_feed::digest_card(
+        let mut plain = nyx_core::update_feed::digest_card(
             "pulse:writer:plain",
             "Routine update",
             "Daily summary",
@@ -2652,7 +2652,7 @@ mod tests {
         );
         plain.id = "plain".into();
 
-        let mut preferred = grokhub_core::update_feed::digest_card(
+        let mut preferred = nyx_core::update_feed::digest_card(
             "pulse:writer:pref",
             "Deep dive into woodshop joinery",
             "Mortise and tenon guide",
@@ -2662,7 +2662,7 @@ mod tests {
         preferred.pulse.source_name = Some("Woodshop".into());
         preferred.pulse.traits = vec!["topic:woodworking".into()];
 
-        let mut muted = grokhub_core::update_feed::digest_card(
+        let mut muted = nyx_core::update_feed::digest_card(
             "pulse:writer:muted",
             "Crypto pump alert",
             "Token rally",
@@ -2675,20 +2675,20 @@ mod tests {
             &[plain.clone(), preferred.clone(), muted.clone()],
         );
 
-        let mut profile = grokhub_core::interests::InterestProfile::default();
+        let mut profile = nyx_core::interests::InterestProfile::default();
         profile.add(
             "woodworking",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
         profile.set_pinned("woodworking", true);
         profile.add(
             "crypto",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
         profile.set_muted("crypto", true);
-        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+        nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("save profile");
 
         let mut taste = card_taste::Taste::default();
@@ -2717,12 +2717,12 @@ mod tests {
         // Dismissing remains strictly zero-penalty across all signal stores.
         let before_taste = card_taste::load(&d.config);
         let before_interests =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         let before_cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
         act(&d.config, "plain", Act::Dismiss, &day(), NOW + 1).expect("dismiss");
         assert_eq!(card_taste::load(&d.config), before_taste);
         assert_eq!(
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME)),
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME)),
             before_interests
         );
         assert_eq!(
@@ -2733,16 +2733,16 @@ mod tests {
 
     #[test]
     fn pulse_page_boosts_continue_learning_goals_and_ignores_noise_nodes() {
-        use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeDraft, NodeType};
+        use nyx_core::amr::{remember_context, AmrStore, ContextCard, NodeDraft, NodeType};
 
-        let mut matching = grokhub_core::update_feed::idea_card(
+        let mut matching = nyx_core::update_feed::idea_card(
             "pulse:idea-rust",
             "Check Rust 1.99 async closures migration",
             "I can audit async closures in your crates.",
             NOW - 10_000,
         );
         matching.id = "idea-match".into();
-        let mut other = grokhub_core::update_feed::idea_card(
+        let mut other = nyx_core::update_feed::idea_card(
             "pulse:idea-other",
             "Organize desktop screenshots",
             "I can tidy your screenshots folder.",

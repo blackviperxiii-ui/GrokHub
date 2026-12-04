@@ -161,7 +161,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-voice-live-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -219,15 +219,15 @@ fn a_tiny_answer_is_not_speech() {
 
 #[test]
 fn offline_refuses_speech_before_anything_leaves() {
-    let _off = grokhub_core::offline::force_for_thread(true);
+    let _off = nyx_core::offline::force_for_thread(true);
     let config = temp_dir("offline");
     let to = TtsTarget {
-        url: grokhub_core::tts_url(),
+        url: nyx_core::tts_url(),
         bearer: "sk-abcdefghijklmnopqrstuv".into(),
     };
     assert_eq!(
         speak_xai(&config, &to, "ara", "Hello."),
-        Err(grokhub_core::offline::OFFLINE_MSG.to_string())
+        Err(nyx_core::offline::OFFLINE_MSG.to_string())
     );
 }
 
@@ -244,16 +244,16 @@ fn without_the_on_device_engine_there_is_no_local_voice() {
 /// models folder. The speaking program is an empty file: it can't run, so
 /// any answer but "didn't start" came before it would have.
 fn fake_voice(config: &std::path::Path) -> std::path::PathBuf {
-    use grokhub_core::local_setup::ModelKind;
-    use grokhub_core::model_download as md;
+    use nyx_core::local_setup::ModelKind;
+    use nyx_core::model_download as md;
     let models = config.join("models");
-    let sherpa = &grokhub_core::voice_engine::SHERPA;
+    let sherpa = &nyx_core::voice_engine::SHERPA;
     std::fs::create_dir_all(sherpa.program_path(config).parent().unwrap()).unwrap();
     std::fs::write(sherpa.program_path(config), b"").unwrap();
     std::fs::write(sherpa.dir(config).join("version.txt"), sherpa.version).unwrap();
     std::fs::create_dir_all(ve::tts_path(config).parent().unwrap()).unwrap();
     std::fs::write(ve::tts_path(config), b"").unwrap();
-    let voice = grokhub_core::local_setup::local_models()
+    let voice = nyx_core::local_setup::local_models()
         .iter()
         .find(|m| m.kind == ModelKind::TextToSpeech)
         .unwrap();
@@ -271,7 +271,7 @@ fn fake_voice(config: &std::path::Path) -> std::path::PathBuf {
 
 #[test]
 fn without_room_beside_the_chat_model_the_voice_declines_before_it_starts() {
-    use grokhub_agent::route::local_scale::{set_room, Room};
+    use nyx_agent::route::local_scale::{set_room, Room};
     let config = temp_dir("no-room");
     let models = fake_voice(&config);
     assert_eq!(ve::voice_model(&models).map(|m| m.run_mb), Some(1_024));
@@ -283,7 +283,7 @@ fn without_room_beside_the_chat_model_the_voice_declines_before_it_starts() {
         on_battery: false,
         unified: false,
     };
-    set_room(room, grokhub_core::now_ms());
+    set_room(room, nyx_core::now_ms());
     let said = speak_on_device(&config, &models, "ara", "Hello.", hushes());
     // A stale reading: later tests see no reading at all.
     set_room(room, 0);
@@ -294,7 +294,7 @@ fn without_room_beside_the_chat_model_the_voice_declines_before_it_starts() {
                 .to_string()
         ))
     );
-    assert!(!grokhub_agent::route::local_resident::held());
+    assert!(!nyx_agent::route::local_resident::held());
 }
 
 #[test]
@@ -964,7 +964,7 @@ fn local_only_and_offline_modes_fail_over_cleanly_in_tts() {
     assert_eq!(out, Err("The on-device voice didn't start.".to_string()));
     assert!(voice_route::xai_in_cooldown(
         StageKind::Tts,
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     voice_route::clear_failures();
 }
@@ -1053,7 +1053,7 @@ fn a_chat_that_runs_here_speaks_on_device_and_never_tries_xai() {
     assert_eq!(out, Err("The on-device voice didn't start.".to_string()));
     assert!(!voice_route::xai_in_cooldown(
         StageKind::Tts,
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
 }
 

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use grokhub_agent::SideEvent;
+use nyx_agent::SideEvent;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -35,7 +35,7 @@ fn pending() -> &'static Pending {
 /// question to the page, with a desktop notice like the chat's own.
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || loop {
-        for (chat, event) in pending().take(grokhub_agent::drain_side_events()) {
+        for (chat, event) in pending().take(nyx_agent::drain_side_events()) {
             // A helper's question turns its task to "Needs you".
             crate::task_feed::touch(&chat);
             #[cfg(desktop)]
@@ -260,7 +260,7 @@ fn ask_event(event: SideEvent) -> Option<UiEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::wire::PermissionAsk;
+    use nyx_core::wire::PermissionAsk;
 
     fn permission(chat: &str, id: &str) -> SideEvent {
         SideEvent::Permission(PermissionAsk {

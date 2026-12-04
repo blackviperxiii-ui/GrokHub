@@ -4,12 +4,12 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::harness::Origin;
-use grokhub_core::learn_skill::{
+use nyx_agent::harness::Origin;
+use nyx_core::learn_skill::{
     chat_body_from_pairs, draft_from_gathered, origin_for, parse_learn_rest, write_learned_skill,
     LearnDraft, LearnSource,
 };
-use grokhub_core::learn_skill_usage;
+use nyx_core::learn_skill_usage;
 
 use crate::slash::Effect;
 
@@ -106,8 +106,8 @@ fn save(config_dir: &Path, n: u64) -> Result<Effect, String> {
         let (_, draft, reason) = d.kept.remove(at);
         (draft, reason)
     };
-    let skills_dir = grokhub_agent::skill_write::skills_dir(config_dir);
-    grokhub_agent::harness::record_skill_change(
+    let skills_dir = nyx_agent::skill_write::skills_dir(config_dir);
+    nyx_agent::harness::record_skill_change(
         config_dir,
         &skills_dir,
         &draft.skill.name,
@@ -115,7 +115,7 @@ fn save(config_dir: &Path, n: u64) -> Result<Effect, String> {
         &reason,
         || write_learned_skill(&skills_dir, &draft).map(|_| ()),
     )?;
-    grokhub_agent::invalidate_discover_cache();
+    nyx_agent::invalidate_discover_cache();
     Ok(Effect::Notice {
         text: format!(
             "Saved the skill {}. /skills undo {} takes it back.",
@@ -138,7 +138,7 @@ fn gather(
             })?;
             let info = crate::history::saved(config_dir, id)
                 .map_err(|_| "Send a message first. This chat isn't saved yet.".to_string())?;
-            let pairs = grokhub_agent::transcript_pairs(&info);
+            let pairs = nyx_agent::transcript_pairs(&info);
             let body = chat_body_from_pairs(&pairs);
             if body.trim().is_empty() {
                 return Err("Nothing to learn from — this chat has no turns yet.".into());
@@ -151,7 +151,7 @@ fn gather(
             Ok((title, body))
         }
         LearnSource::Url(url) => {
-            let text = grokhub_agent::fetch_public_markdown(url)?;
+            let text = nyx_agent::fetch_public_markdown(url)?;
             let title = url
                 .trim_end_matches('/')
                 .rsplit('/')
@@ -161,9 +161,9 @@ fn gather(
             Ok((title, text))
         }
         LearnSource::Path(raw) => {
-            let confined = grokhub_agent::confine_workspace(workspace, &raw.to_string_lossy())?;
+            let confined = nyx_agent::confine_workspace(workspace, &raw.to_string_lossy())?;
             let (title, body) =
-                grokhub_core::gather_path_text(&confined).map_err(|e| e.to_string())?;
+                nyx_core::gather_path_text(&confined).map_err(|e| e.to_string())?;
             Ok((title, body))
         }
         LearnSource::Reflect | LearnSource::Save(_) => Err(learn_skill_usage().into()),
@@ -173,7 +173,7 @@ fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::SkillMd;
+    use nyx_core::SkillMd;
 
     #[test]
     fn only_newest_drafts_wait_for_yes() {

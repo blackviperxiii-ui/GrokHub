@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use grokhub_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
+use nyx_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
 
 const SYSTEM: &str =
     "Complete the user's partial chat message. Reply with only the continuation (no quotes, no preamble). One short line only. Do not repeat text they already typed.";
@@ -43,7 +43,7 @@ fn ask(
     let req = ResponsesRequest {
         text_format: None,
         model: model.to_string(),
-        effort: Some(grokhub_core::BACKGROUND_EFFORT.to_string()),
+        effort: Some(nyx_core::BACKGROUND_EFFORT.to_string()),
         input: messages
             .iter()
             .map(|(role, text)| InputItem::Message {

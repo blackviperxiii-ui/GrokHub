@@ -40,7 +40,7 @@ The hard card is white on dark and offers Approve / Deny only: no Always button,
 
 The pre-check runs on four paths:
 
-- **A:** the shipped `grokhub-desktop` MCP dispatch. This is the desktop tool path on Linux and Windows.
+- **A:** the shipped `nyx-desktop` MCP dispatch. This is the desktop tool path on Linux and Windows.
 - **B:** ACP `session/request_permission`.
 - **C:** headless `grok -p` on Auto / Always. The cabin appends `--deny` rules. When one stops a hard-class call, a card parks, and Approve re-runs that one step on ACP Ask under Grok's own Allow.
 - **E:** the native Lab engine.

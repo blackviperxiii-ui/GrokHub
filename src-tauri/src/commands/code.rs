@@ -56,7 +56,7 @@ fn open_code_project(state: &ShellState, folder: &str) -> Result<projects::CodeP
     let _ = (old_dir, keep);
     // Local open: pick up origin URL and preferred branch; never check out.
     // Do not overwrite a user branch override (`force: false`).
-    let linked = grokhub_code::link::inspect_local(Path::new(&path), None);
+    let linked = nyx_code::link::inspect_local(Path::new(&path), None);
     let _ = projects::apply_link(
         &state.config_dir,
         &path,
@@ -133,18 +133,18 @@ pub(crate) async fn code_project_link_remote(
 ) -> Result<projects::CodeProjects, String> {
     off_main(move || {
         let state = app.state::<ShellState>();
-        let token = grokhub_agent::route::providers::named_key(
+        let token = nyx_agent::route::providers::named_key(
             &state.config_dir,
-            grokhub_agent::route::providers::NamedKey::GithubToken,
+            nyx_agent::route::providers::NamedKey::GithubToken,
         )
         .ok()
         .flatten();
-        let work_root = PathBuf::from(grokhub_core::cabin_work_root(
+        let work_root = PathBuf::from(nyx_core::cabin_work_root(
             cfg!(windows),
             std::env::var("HOME").ok().as_deref(),
             std::env::var("USERPROFILE").ok().as_deref(),
         ));
-        let linked = grokhub_code::link::link_remote(
+        let linked = nyx_code::link::link_remote(
             &url,
             &work_root,
             token.as_deref().map(String::as_str),
@@ -185,7 +185,7 @@ pub(crate) async fn code_project_set_branch(
 #[tauri::command]
 pub(crate) async fn code_project_rules(
     state: State<'_, ShellState>,
-) -> Result<grokhub_agent::RepoRulesBundle, String> {
+) -> Result<nyx_agent::RepoRulesBundle, String> {
     let (dir, bound) = (state.config_dir.clone(), current(&state).workspace);
     off_main(move || {
         if bound.trim().is_empty() {
@@ -194,26 +194,26 @@ pub(crate) async fn code_project_rules(
         let path = PathBuf::from(&bound);
         let nodes = projects::load(&dir).unwrap_or_default();
         let node = nodes.iter().find(|n| {
-            n.kind == grokhub_core::ProjectKind::Project && projects::is_open(&n.path, &bound)
+            n.kind == nyx_core::ProjectKind::Project && projects::is_open(&n.path, &bound)
         });
         let project_id = node.map(|n| n.id.as_str()).unwrap_or("");
         let override_branch = node.and_then(|n| n.preferred_branch.as_deref());
         let remote = node
             .and_then(|n| n.remote_url.clone())
-            .or_else(|| grokhub_code::link::remote_url(&path));
-        let has_beta = grokhub_code::link::has_beta(&path);
-        let default_branch = grokhub_code::ship::default_branch(&path);
-        let repo = grokhub_code::repo::repo(&path);
-        Ok(grokhub_agent::discover_repo_rules(
+            .or_else(|| nyx_code::link::remote_url(&path));
+        let has_beta = nyx_code::link::has_beta(&path);
+        let default_branch = nyx_code::ship::default_branch(&path);
+        let repo = nyx_code::repo::repo(&path);
+        Ok(nyx_agent::discover_repo_rules(
             &path,
-            grokhub_agent::RepoRulesInput {
+            nyx_agent::RepoRulesInput {
                 project_id,
                 remote_url: remote.as_deref(),
                 preferred_branch: override_branch,
                 active_branch: repo.branch.as_deref(),
                 default_branch: default_branch.as_deref(),
                 has_beta,
-                sync: repo.is_repo.then_some(grokhub_agent::RepoSync {
+                sync: repo.is_repo.then_some(nyx_agent::RepoSync {
                     ahead: repo.ahead,
                     behind: repo.behind,
                     upstream: repo.upstream.clone(),
@@ -228,14 +228,14 @@ pub(crate) async fn code_project_rules(
 #[tauri::command]
 pub(crate) async fn claude_sessions_list(
     state: State<'_, ShellState>,
-) -> Result<Vec<grokhub_code::claude_import::ClaudeSessionRow>, String> {
+) -> Result<Vec<nyx_code::claude_import::ClaudeSessionRow>, String> {
     let workspace = current(&state).workspace;
     // off_main wraps T; return the Vec directly (same shape as list_connectors).
     off_main(move || {
         let Some(dir) = fleet::claude_dir() else {
             return Vec::new();
         };
-        grokhub_code::claude_import::list_sessions(&dir, &workspace, false)
+        nyx_code::claude_import::list_sessions(&dir, &workspace, false)
     })
     .await
 }
@@ -244,12 +244,12 @@ pub(crate) async fn claude_sessions_list(
 #[tauri::command]
 pub(crate) async fn claude_session_import(
     path: String,
-) -> Result<grokhub_code::claude_import::ClaudeImport, String> {
+) -> Result<nyx_code::claude_import::ClaudeImport, String> {
     off_main(move || {
         let Some(dir) = fleet::claude_dir() else {
             return Err("Claude Code isn't on this computer.".into());
         };
-        grokhub_code::claude_import::import_session(Path::new(&path), &dir)
+        nyx_code::claude_import::import_session(Path::new(&path), &dir)
     })
     .await?
 }
@@ -258,7 +258,7 @@ pub(crate) async fn claude_session_import(
 #[tauri::command]
 pub(crate) async fn claude_session_pick(
     app: AppHandle,
-) -> Result<Option<grokhub_code::claude_import::ClaudeImport>, String> {
+) -> Result<Option<nyx_code::claude_import::ClaudeImport>, String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
@@ -277,7 +277,7 @@ pub(crate) async fn claude_session_pick(
             }
             let picked = picker.blocking_pick_file().and_then(|p| p.into_path().ok());
             match picked {
-                Some(path) => grokhub_code::claude_import::import_session(&path, &dir).map(Some),
+                Some(path) => nyx_code::claude_import::import_session(&path, &dir).map(Some),
                 None => Ok(None),
             }
         })
@@ -352,7 +352,7 @@ pub(crate) fn code_resume_noted(
         config_dir,
         conversation_id,
         &prompt,
-        &grokhub_core::Typed::nothing(),
+        &nyx_core::Typed::nothing(),
     )?;
     Ok(prompt)
 }
@@ -412,7 +412,7 @@ pub(crate) async fn code_builtins(
 ) -> Result<Vec<code::Builtin>, String> {
     let dir = workspace(&state);
     let config = state.config_dir.clone();
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || code::builtins(&dir, home.as_deref(), &config)).await
 }
 
@@ -834,14 +834,14 @@ pub(crate) fn save_code_ship(
 #[tauri::command]
 pub(crate) fn vstack_sync_status(
     state: State<'_, ShellState>,
-) -> grokhub_core::vstack_sync::VstackStatus {
+) -> nyx_core::vstack_sync::VstackStatus {
     vstack_sync::status(&state.config_dir)
 }
 
 #[tauri::command]
 pub(crate) async fn vstack_sync_now(
     state: State<'_, ShellState>,
-) -> Result<grokhub_core::vstack_sync::VstackStatus, String> {
+) -> Result<nyx_core::vstack_sync::VstackStatus, String> {
     let dir = state.config_dir.clone();
     off_main(move || vstack_sync::sync_now(&dir)).await?
 }

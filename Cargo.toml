@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/grokhub-proto",
-    "crates/grokhub-core",
-    "crates/grokhub-hub",
-    "crates/grokhub-agent",
-    "crates/grokhub-code",
-    "crates/grokhub-desktop",
-    "crates/grokhub-fps-probe",
+    "crates/nyx-proto",
+    "crates/nyx-core",
+    "crates/nyx-hub",
+    "crates/nyx-agent",
+    "crates/nyx-code",
+    "crates/nyx-desktop",
+    "crates/nyx-fps-probe",
     "xtask",
 ]
 
@@ -23,7 +23,7 @@ serde_json = "1"
 getrandom = "0.4"
 hex = "0.4"
 sha2 = "0.11"
-# The one HTTP client, behind `grokhub_core::http` (LU-12). `~3.5`: the facade
+# The one HTTP client, behind `nyx_core::http` (LU-12). `~3.5`: the facade
 # implements ureq's resolver and connector traits, which ureq exempts from semver.
 # `rustls` = rustls with the ring provider and webpki roots (no aws-lc-rs).
 ureq = { version = "~3.5", default-features = false, features = ["rustls"] }

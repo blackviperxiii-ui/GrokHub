@@ -4,8 +4,8 @@
 //! `nyx-desk.html`; click-through uses `set_ignore_cursor_events` so empty
 //! pixels pass through and the figure stays clickable.
 
-use grokhub_core::brand;
-use grokhub_core::companion::{self, Mood};
+use nyx_core::brand;
+use nyx_core::companion::{self, Mood};
 use serde::{Deserialize, Serialize};
 
 /// Webview label and HTML entry (must match Vite's `nyx-desk` page).
@@ -445,8 +445,8 @@ pub fn show_window(
     }
     // Opened mid-game she starts hidden; the desk watch takes it from there.
     let gaming = gaming_now(
-        &grokhub_desktop::game_guard::peek(),
-        grokhub_desktop::signals::fullscreen_other_app(),
+        &nyx_desktop::game_guard::peek(),
+        nyx_desktop::signals::fullscreen_other_app(),
     );
     let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title(brand::companion_name())
@@ -612,7 +612,7 @@ pub const RETURN_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
 /// A game or another app's fullscreen window is up: the game guard (any
 /// anti-cheat, a game process, Steam, exclusive fullscreen) or a fullscreen
 /// reader where this PC has one.
-pub fn gaming_now(guard: &grokhub_core::game_guard::GameGuard, fullscreen: Option<bool>) -> bool {
+pub fn gaming_now(guard: &nyx_core::game_guard::GameGuard, fullscreen: Option<bool>) -> bool {
     !guard.is_clear() || fullscreen == Some(true)
 }
 
@@ -798,8 +798,8 @@ pub fn tick(app: &tauri::AppHandle) -> Frame {
     };
     let now = std::time::Instant::now();
     let gaming = gaming_now(
-        &grokhub_desktop::game_guard::peek(),
-        grokhub_desktop::signals::fullscreen_other_app(),
+        &nyx_desktop::game_guard::peek(),
+        nyx_desktop::signals::fullscreen_other_app(),
     );
     // A window call, so read with the lock released (a `desk()` guard in
     // the same statement would hold it); only a new window needs it.
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[test]
     fn a_game_an_anticheat_or_a_fullscreen_app_counts_as_gaming() {
-        use grokhub_core::game_guard::GameGuard;
+        use nyx_core::game_guard::GameGuard;
         let clear = GameGuard::default();
         assert!(!gaming_now(&clear, None));
         assert!(!gaming_now(&clear, Some(false)));

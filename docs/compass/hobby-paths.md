@@ -6,13 +6,13 @@
 - Shell Pulse tick in `src-tauri/src/pulse_digests.rs`; ledger in `hobby-paths.json`.
 
 ## Quick commands
-- `cargo test -p grokhub-core hobby_paths --locked -- --test-threads=1`
+- `cargo test -p nyx-core hobby_paths --locked -- --test-threads=1`
 - `cargo test --manifest-path src-tauri/Cargo.toml hobby --locked -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/hobby_paths.rs`: tags → hobbies, catalog, feedback, `tick`.
-- `crates/grokhub-core/src/know_me.rs`: fixture tags via `load_tags`.
-- `crates/grokhub-core/src/focus_app.rs`: last app prefers a matching hobby tip.
+- `crates/nyx-core/src/hobby_paths.rs`: tags → hobbies, catalog, feedback, `tick`.
+- `crates/nyx-core/src/know_me.rs`: fixture tags via `load_tags`.
+- `crates/nyx-core/src/focus_app.rs`: last app prefers a matching hobby tip.
 - the retired cabin's hobby_paths_ui.rs: Settings UI, tick, Done/Skip feedback.
 - the retired cabin's config.rs: `hobby_paths` in `app.json`.
 
@@ -32,4 +32,4 @@
 - Focus preference maps FocusApp display names back to process fragments.
 
 ## See also
-- [nudge-watchers](nudge-watchers.md), [grokhub-core](grokhub-core.md), app-module
+- [nudge-watchers](nudge-watchers.md), [nyx-core](nyx-core.md), app-module

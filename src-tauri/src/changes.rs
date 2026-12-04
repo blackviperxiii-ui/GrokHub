@@ -1,14 +1,14 @@
 //! The change ledger for skills, connections and automations: what the app
 //! changed on its own, with undo and restore. The reports and result lines
 //! read the same as the cabin's, and an undo or restore goes through
-//! `grokhub_agent::harness` only, so a ledger line is written and the other
+//! `nyx_agent::harness` only, so a ledger line is written and the other
 //! app sees the change. Nothing here edits a skill, connection or automation
 //! file directly.
 
 use std::path::Path;
 
-use grokhub_agent::harness::{self as hx, ChangeKind, ChangeOp, Origin};
-use grokhub_core::Automation;
+use nyx_agent::harness::{self as hx, ChangeKind, ChangeOp, Origin};
+use nyx_core::Automation;
 use serde::Serialize;
 
 /// Ledger lines a report lists.
@@ -21,7 +21,7 @@ const REASON_SHOWN: usize = 72;
 fn who(origin: Origin) -> &'static str {
     match origin {
         Origin::User => "you",
-        _ => grokhub_core::brand::product_name(),
+        _ => nyx_core::brand::product_name(),
     }
 }
 
@@ -45,7 +45,7 @@ fn short(text: &str) -> String {
 }
 
 fn head(kind: ChangeKind) -> String {
-    let product = grokhub_core::brand::product_name();
+    let product = nyx_core::brand::product_name();
     match kind {
         ChangeKind::Skill => format!("/skills changes — what {product} changed in your skills"),
         ChangeKind::Connection => {
@@ -64,7 +64,7 @@ pub fn report(config_dir: &Path, kind: ChangeKind, now_ms: u64) -> String {
 
 fn report_of(ledger: &hx::ChangeLedger, now_ms: u64) -> String {
     let kind = ledger.kind();
-    let product = grokhub_core::brand::product_name();
+    let product = nyx_core::brand::product_name();
     let mut out = vec![head(kind), String::new()];
     let recent = ledger.recent(SHOWN);
     if recent.is_empty() {
@@ -96,7 +96,7 @@ fn report_of(ledger: &hx::ChangeLedger, now_ms: u64) -> String {
             "- {name} · {} by {}{why} · {}",
             what(c.op),
             who(c.origin),
-            grokhub_core::pulse::ago_label(c.at, now_ms)
+            nyx_core::pulse::ago_label(c.at, now_ms)
         ));
     }
     out.push(String::new());
@@ -143,7 +143,7 @@ pub struct Row {
 /// One row per id with something to undo (or, for skills, restore), newest first.
 pub fn rows(config_dir: &Path, kind: ChangeKind, now_ms: u64) -> Vec<Row> {
     let ledger = hx::ChangeLedger::load_kind(config_dir, kind);
-    let ago = |at: u64| grokhub_core::pulse::ago_label(at, now_ms);
+    let ago = |at: u64| nyx_core::pulse::ago_label(at, now_ms);
     let mut seen: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for c in ledger.all().iter().rev() {
@@ -183,7 +183,7 @@ pub fn rows(config_dir: &Path, kind: ChangeKind, now_ms: u64) -> Vec<Row> {
 /// The result line after an undo or restore.
 fn revert_line(kind: ChangeKind, id: &str, done: &hx::Reverted) -> String {
     if kind != ChangeKind::Skill {
-        let product = grokhub_core::brand::product_name();
+        let product = nyx_core::brand::product_name();
         return match &done.now {
             None => format!(
                 "Removed the {} {id}: {product} had added it.",
@@ -233,12 +233,12 @@ pub fn undo(config_dir: &Path, kind: ChangeKind, id: &str, click: bool) -> Resul
         ChangeKind::Skill => {
             let done = hx::undo_skill_change(config_dir, &config_dir.join("skills"), id, ask)?;
             // The skill's runs from the day before count as failures now.
-            crate::chat_trials::skill_undone(config_dir, id, grokhub_core::now_ms());
+            crate::chat_trials::skill_undone(config_dir, id, nyx_core::now_ms());
             done
         }
         ChangeKind::Connection => {
-            let done = hx::undo_connection(config_dir, &grokhub_agent::mcp::config_file(), id, ask);
-            grokhub_agent::mcp::invalidate();
+            let done = hx::undo_connection(config_dir, &nyx_agent::mcp::config_file(), id, ask);
+            nyx_agent::mcp::invalidate();
             done?
         }
         ChangeKind::Automation => {
@@ -288,8 +288,8 @@ fn undo_pause_as(
     ask: hx::UndoAsk,
 ) -> Result<Automation, String> {
     let path = crate::automations::path(config_dir);
-    let now = grokhub_core::now_ms();
-    let clock = grokhub_core::LocalClock::at_offset(now, crate::done_for_you::utc_offset());
+    let now = nyx_core::now_ms();
+    let clock = nyx_core::LocalClock::at_offset(now, crate::done_for_you::utc_offset());
     let mut back = None;
     crate::automations::with_store(config_dir, |_| {
         let target = hx::AutomationsFile { path: &path, id };
@@ -297,7 +297,7 @@ fn undo_pause_as(
             let now = now.ok_or_else(|| "That automation is gone.".to_string())?;
             let mut job: Automation = serde_json::from_slice(&now).map_err(|e| e.to_string())?;
             job.enabled = true;
-            let job = grokhub_core::ensure_automation_schedule(job, clock);
+            let job = nyx_core::ensure_automation_schedule(job, clock);
             let bytes = serde_json::to_vec_pretty(&job).map_err(|e| e.to_string())?;
             back = Some(job);
             Ok(Some(bytes))
@@ -342,7 +342,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-changes-{label}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("skills")).expect("skills dir");
@@ -393,10 +393,10 @@ mod tests {
         write_skill(&root, V1);
         record(&root, V2);
 
-        let text = report(&root, ChangeKind::Skill, grokhub_core::now_ms());
+        let text = report(&root, ChangeKind::Skill, nyx_core::now_ms());
         assert!(text.contains("weekly-report · changed by "), "{text}");
         assert!(text.contains("· tightened the steps"), "{text}");
-        let listed = rows(&root, ChangeKind::Skill, grokhub_core::now_ms());
+        let listed = rows(&root, ChangeKind::Skill, nyx_core::now_ms());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "weekly-report");
         assert_eq!(listed[0].act, Act::Undo);
@@ -408,7 +408,7 @@ mod tests {
             "Undid the newest change to weekly-report. The version before it is back."
         );
         assert_eq!(read_skill(&root).as_deref(), Some(V1));
-        let after = report(&root, ChangeKind::Skill, grokhub_core::now_ms());
+        let after = report(&root, ChangeKind::Skill, nyx_core::now_ms());
         assert!(after.contains("weekly-report · undone by you"), "{after}");
         assert_eq!(
             undo(&root, ChangeKind::Skill, "weekly-report", false)
@@ -420,11 +420,11 @@ mod tests {
 
     #[test]
     fn a_skill_undo_fails_that_skills_runs_from_the_day_before() {
-        use grokhub_core::outcome::{self as oc, OutcomeResult, OutcomeSignals, TaskOutcome};
+        use nyx_core::outcome::{self as oc, OutcomeResult, OutcomeSignals, TaskOutcome};
         let root = dir("undo-runs");
         write_skill(&root, V1);
         record(&root, V2);
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let ran = TaskOutcome::finished(
             "shell-r:1",
             "skill:weekly-report",
@@ -454,7 +454,7 @@ mod tests {
             "Removed weekly-report: it was new. Its text is kept, and /skills restore weekly-report brings it back."
         );
         assert_eq!(read_skill(&root), None);
-        let listed = rows(&root, ChangeKind::Skill, grokhub_core::now_ms());
+        let listed = rows(&root, ChangeKind::Skill, nyx_core::now_ms());
         assert_eq!(listed[0].act, Act::Restore);
 
         let line = restore_skill(&root, "weekly-report", false).expect("restore");

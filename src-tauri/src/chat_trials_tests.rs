@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use grokhub_agent::harness::{append_span, fixture_span};
-use grokhub_core::outcome::{self as oc, OutcomeResult};
-use grokhub_core::run_metrics;
+use nyx_agent::harness::{append_span, fixture_span};
+use nyx_core::outcome::{self as oc, OutcomeResult};
+use nyx_core::run_metrics;
 
 use super::*;
 
@@ -24,7 +24,7 @@ fn step(d: &std::path::Path, chat: &str, turn: u32, at: u64) {
 }
 
 fn skill(d: &std::path::Path, name: &str, slash: &str) {
-    let md = grokhub_core::render_skill_md(&grokhub_core::SkillMd {
+    let md = nyx_core::render_skill_md(&nyx_core::SkillMd {
         name: name.into(),
         slash: slash.into(),
         trigger: slash.into(),

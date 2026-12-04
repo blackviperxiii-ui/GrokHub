@@ -12,12 +12,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use grokhub_agent::{CancelToken, ModelClient};
+use nyx_agent::{CancelToken, ModelClient};
 
 use crate::unattended::RunGate;
-pub use grokhub_agent::web_origin::RunOrigin;
-use grokhub_agent::web_origin::{CardPart, JobWords};
-use grokhub_core::{Automation, LocalClock};
+pub use nyx_agent::web_origin::RunOrigin;
+use nyx_agent::web_origin::{CardPart, JobWords};
+use nyx_core::{Automation, LocalClock};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "automations.json";
@@ -83,16 +83,16 @@ pub fn rows(list: &[Automation], clock: LocalClock) -> Vec<Row> {
             name: a.name.clone(),
             instructions: a.instructions.clone(),
             enabled: a.enabled,
-            summary: grokhub_core::automation_summary_line(a, clock),
-            health: grokhub_core::automation_health_line(a),
-            describe: grokhub_core::describe_automation(a),
+            summary: nyx_core::automation_summary_line(a, clock),
+            health: nyx_core::automation_health_line(a),
+            describe: nyx_core::describe_automation(a),
             check_command: a.check_command.clone(),
             gate: RowGate {
                 on_change: a.gate.on_change,
                 no_agent: a.gate.no_agent,
             },
-            wait: grokhub_core::wait_line(&a.wait).unwrap_or_default(),
-            lifecycle: grokhub_core::lifecycle_line(&a.lifecycle).unwrap_or_default(),
+            wait: nyx_core::wait_line(&a.wait).unwrap_or_default(),
+            lifecycle: nyx_core::lifecycle_line(&a.lifecycle).unwrap_or_default(),
         })
         .collect()
 }
@@ -147,7 +147,7 @@ fn load_unlocked(config_dir: &Path) -> Result<Vec<Automation>, String> {
     let mut minted = false;
     for a in &mut list {
         if a.id.is_empty() {
-            a.id = grokhub_core::uid("auto");
+            a.id = nyx_core::uid("auto");
             minted = true;
         }
     }
@@ -175,7 +175,7 @@ fn save(config_dir: &Path, list: &[Automation]) -> Result<(), String> {
 /// can't change whose they are, and what a check or a wait adds to the
 /// prompt never does.
 pub fn gate_for(config_dir: &Path, job: &Automation, gate: RunGate) -> RunGate {
-    gate.with_origin(grokhub_agent::web_origin::job_origin(
+    gate.with_origin(nyx_agent::web_origin::job_origin(
         config_dir,
         &job.id,
         &JobWords::of(job),
@@ -193,7 +193,7 @@ pub fn card_job_origin(config_dir: &Path, id: &str) -> RunOrigin {
         .and_then(|raw| serde_json::from_str::<Vec<Automation>>(&raw).ok())
         .and_then(|list| list.into_iter().find(|a| a.id == id))
         .map_or_else(JobWords::gone, |a| JobWords::of(&a));
-    grokhub_agent::web_origin::job_origin(config_dir, id, &words)
+    nyx_agent::web_origin::job_origin(config_dir, id, &words)
 }
 
 pub const ADD_HINT: &str =
@@ -210,11 +210,11 @@ pub fn add_by(
     clock: LocalClock,
     by: RunOrigin,
 ) -> Result<Vec<Automation>, String> {
-    let mut a = grokhub_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
+    let mut a = nyx_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
     if a.name.trim().is_empty() {
         return Err(ADD_HINT.into());
     }
-    if let Some(words) = grokhub_core::automation_check::script_words(text) {
+    if let Some(words) = nyx_core::automation_check::script_words(text) {
         a.check_command = words.command;
         a.gate = words.gate;
     }
@@ -232,11 +232,11 @@ pub fn add_parsed(
 ) -> Result<Vec<Automation>, String> {
     let _store = store();
     let mut list = load_unlocked(config_dir)?;
-    a.id = grokhub_core::uid("auto");
+    a.id = nyx_core::uid("auto");
     if by == RunOrigin::Browser {
         mark_browser_words(config_dir, &a.id, !a.check_command.trim().is_empty())?;
     }
-    list.push(grokhub_core::ensure_automation_schedule(a, clock));
+    list.push(nyx_core::ensure_automation_schedule(a, clock));
     save(config_dir, &list)?;
     Ok(list)
 }
@@ -266,12 +266,12 @@ pub fn set_enabled(
     let out = change(config_dir, id, |list, at| {
         let mut a = list[at].clone();
         a.enabled = enabled;
-        list[at] = grokhub_core::ensure_automation_schedule(a, clock);
+        list[at] = nyx_core::ensure_automation_schedule(a, clock);
     })?;
-    grokhub_core::learn::hub::note_all(grokhub_core::learn::sources::automation_toggle(
+    nyx_core::learn::hub::note_all(nyx_core::learn::sources::automation_toggle(
         id,
         enabled,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     ));
     // Turning a job back on by hand answers a Done for you pause of it.
     if enabled {
@@ -306,11 +306,11 @@ pub fn edit_by(
     clock: LocalClock,
     by: RunOrigin,
 ) -> Result<Vec<Automation>, String> {
-    let parsed = grokhub_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
+    let parsed = nyx_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
     if parsed.name.trim().is_empty() {
         return Err(ADD_HINT.into());
     }
-    let words = grokhub_core::automation_check::script_words(text);
+    let words = nyx_core::automation_check::script_words(text);
     let check_said = words.is_some();
     if by == RunOrigin::Browser {
         mark_browser_words(config_dir, id, check_said)?;
@@ -322,7 +322,7 @@ pub fn edit_by(
             // Same command: keep what it printed last, for the next diff.
             Some(w) if w.command == old.check_command => (
                 w.command,
-                grokhub_core::automation_check::CheckGate {
+                nyx_core::automation_check::CheckGate {
                     last_hash: old.gate.last_hash.clone(),
                     last_output: old.gate.last_output.clone(),
                     ..w.gate
@@ -344,12 +344,12 @@ pub fn edit_by(
             lifecycle: old.lifecycle.clone(),
             ..parsed
         };
-        list[at] = grokhub_core::ensure_automation_schedule(next, clock);
+        list[at] = nyx_core::ensure_automation_schedule(next, clock);
         saved = Some(JobWords::of(&list[at]));
     })?;
     if let (RunOrigin::Window, Some(saved)) = (by, saved) {
         // A failed save of the mark leaves the job without the desktop: the safe side.
-        let _ = grokhub_agent::web_origin::job_saved_here(config_dir, id, &saved, check_said);
+        let _ = nyx_agent::web_origin::job_saved_here(config_dir, id, &saved, check_said);
     }
     Ok(list)
 }
@@ -358,9 +358,9 @@ pub fn edit_by(
 /// they set its check command too.
 fn mark_browser_words(config_dir: &Path, id: &str, check: bool) -> Result<(), String> {
     if check {
-        grokhub_agent::web_origin::mark_job_check(config_dir, id)
+        nyx_agent::web_origin::mark_job_check(config_dir, id)
     } else {
-        grokhub_agent::web_origin::mark_job(config_dir, id)
+        nyx_agent::web_origin::mark_job(config_dir, id)
     }
 }
 
@@ -379,7 +379,7 @@ pub struct RunResult {
     /// Whether the place the result goes (the job's board card) took it, or
     /// that the run had nowhere to hand it on.
     #[serde(skip)]
-    pub delivery: grokhub_core::Delivery,
+    pub delivery: nyx_core::Delivery,
 }
 
 /// Jobs a Run now or a scheduled run is working on. A second run of the same
@@ -483,9 +483,9 @@ fn run_on_board(
     gate: RunGate,
     why: &str,
 ) -> RunResult {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let gate = gate_for(config_dir, job, gate);
-    let started = grokhub_core::now_ms();
+    let started = nyx_core::now_ms();
     let session_id = format!("shell-auto-{}-{started}", job.id);
     let card = board_run_start(config_dir, job, &session_id, model, gate, started, why);
     let done = crate::unattended::run(crate::unattended::Job {
@@ -503,7 +503,7 @@ fn run_on_board(
         text: done.text,
         error: done.error,
         stop: done.stop_reason,
-        delivery: grokhub_core::Delivery::Lost,
+        delivery: nyx_core::Delivery::Lost,
     };
     let ran = BoardRun {
         job,
@@ -522,9 +522,9 @@ impl RunResult {
 
 fn settle(a: Automation, result: &RunResult) -> Automation {
     if result.failed() {
-        grokhub_core::mark_automation_failed(a, &result.error)
+        nyx_core::mark_automation_failed(a, &result.error)
     } else {
-        grokhub_core::mark_automation_ok(a, result.delivery)
+        nyx_core::mark_automation_ok(a, result.delivery)
     }
 }
 
@@ -558,23 +558,23 @@ pub fn run_now_preflight(
     if let Some(why) = run_now_preflight_line(config_dir, &job, &workspace, route_ready) {
         // Run now is not a scheduled claim: mark health only, leave next_run.
         let _ = change(config_dir, id, |list, at| {
-            list[at] = grokhub_core::mark_automation_failed(list[at].clone(), &why);
+            list[at] = nyx_core::mark_automation_failed(list[at].clone(), &why);
         });
         return Ok(RunResult {
             text: String::new(),
             error: why,
-            stop: grokhub_core::PREFLIGHT_STOP.into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            stop: nyx_core::PREFLIGHT_STOP.into(),
+            delivery: nyx_core::Delivery::NoDestination,
         });
     }
     let _running = Running::claim(id)?;
-    let started = grokhub_core::now_ms();
+    let started = nyx_core::now_ms();
     let asked = &job.instructions;
     let result = run_on_board(
         config_dir, &job, asked, client, model, workspace, gate, "run now",
     );
     change(config_dir, id, |list, at| {
-        let ran = grokhub_core::mark_automation_ran(list[at].clone(), started);
+        let ran = nyx_core::mark_automation_ran(list[at].clone(), started);
         list[at] = settle(ran, &result);
     })?;
     Ok(result)
@@ -598,15 +598,15 @@ fn run_now_preflight_line(
             None => ready.push(row.name.clone()),
         }
     }
-    let home = grokhub_core::user_home()
+    let home = nyx_core::user_home()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let route_error = if route_ready {
         ""
     } else {
-        grokhub_core::XAI_NEED_SIGNIN
+        nyx_core::XAI_NEED_SIGNIN
     };
-    let ctx = grokhub_core::PreflightCtx {
+    let ctx = nyx_core::PreflightCtx {
         route_ready,
         route_error,
         ready_connectors: &ready,
@@ -615,7 +615,7 @@ fn run_now_preflight_line(
         path_env: None,
         home: &home,
     };
-    grokhub_core::preflight(job, script_only, &ctx).map(|b| b.line())
+    nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
 }
 
 /// The scheduler's claim: takes the first due job the shell may fire and
@@ -632,18 +632,18 @@ pub fn claim_due(
     let _store = store();
     let mut list = load_unlocked(config_dir)?;
     let before = list.clone();
-    let pick = grokhub_core::due_automations(&list, clock.now_ms)
+    let pick = nyx_core::due_automations(&list, clock.now_ms)
         .into_iter()
         .find(|a| !skip.contains(&a.id) && !Running::holds(&a.id))
         .map(|a| a.id);
     let mut claimed = None;
     for a in &mut list {
         if pick.as_deref() == Some(a.id.as_str()) {
-            let ran = grokhub_core::mark_automation_ran(a.clone(), clock.now_ms);
-            *a = grokhub_core::ensure_automation_schedule(ran, clock);
+            let ran = nyx_core::mark_automation_ran(a.clone(), clock.now_ms);
+            *a = nyx_core::ensure_automation_schedule(ran, clock);
             claimed = Some(a.clone());
         } else if a.enabled && a.next_run.is_none() {
-            *a = grokhub_core::ensure_automation_schedule(a.clone(), clock);
+            *a = nyx_core::ensure_automation_schedule(a.clone(), clock);
         }
     }
     if list != before {
@@ -659,7 +659,7 @@ pub fn move_back_to_slots(config_dir: &Path, clock: LocalClock) -> Result<(), St
     let mut list = load_unlocked(config_dir)?;
     let mut moved = false;
     for a in &mut list {
-        if let Some(at) = grokhub_core::automation::slot_moved_earlier(a, clock) {
+        if let Some(at) = nyx_core::automation::slot_moved_earlier(a, clock) {
             a.next_run = Some(at);
             moved = true;
         }
@@ -678,7 +678,7 @@ pub fn next_due(
 ) -> Result<Option<Automation>, String> {
     let _store = store();
     let list = load_unlocked(config_dir)?;
-    Ok(grokhub_core::due_automations(&list, clock.now_ms)
+    Ok(nyx_core::due_automations(&list, clock.now_ms)
         .into_iter()
         .find(|a| !skip.contains(&a.id) && !Running::holds(&a.id)))
 }
@@ -687,7 +687,7 @@ pub fn next_due(
 /// successful fire.
 pub fn settle_skip(config_dir: &Path, id: &str, clock: LocalClock) -> Result<(), String> {
     change(config_dir, id, |list, at| {
-        list[at] = grokhub_core::mark_automation_skipped(list[at].clone(), clock.now_ms, clock);
+        list[at] = nyx_core::mark_automation_skipped(list[at].clone(), clock.now_ms, clock);
     })
     .map(drop)
 }
@@ -695,7 +695,7 @@ pub fn settle_skip(config_dir: &Path, id: &str, clock: LocalClock) -> Result<(),
 /// A condition / event-stream wait is not ready: poll again soon, no run count.
 pub fn settle_wait(config_dir: &Path, id: &str, clock: LocalClock) -> Result<(), String> {
     change(config_dir, id, |list, at| {
-        list[at] = grokhub_core::mark_automation_waiting(list[at].clone(), clock.now_ms);
+        list[at] = nyx_core::mark_automation_waiting(list[at].clone(), clock.now_ms);
     })
     .map(drop)
 }
@@ -720,7 +720,7 @@ pub fn settle_preflight(
     clock: LocalClock,
 ) -> Result<(), String> {
     change(config_dir, id, |list, at| {
-        list[at] = grokhub_core::mark_automation_preflight_failed(
+        list[at] = nyx_core::mark_automation_preflight_failed(
             list[at].clone(),
             why,
             clock.now_ms,
@@ -758,7 +758,7 @@ fn board_run_start(
     now: u64,
     why: &str,
 ) -> Option<String> {
-    use grokhub_core::{work_resume as res, work_run as wr};
+    use nyx_core::{work_resume as res, work_run as wr};
     let id = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
         let had = cards.len();
         let id = wr::begin_automation_card(cards, &job.id, &job.name, session, model, now);
@@ -766,7 +766,7 @@ fn board_run_start(
         // as the browser's before it is written, or files none.
         if cards.len() > had
             && gate.origin == RunOrigin::Browser
-            && grokhub_agent::web_origin::mark_card(config_dir, &id, &[CardPart::Words]).is_err()
+            && nyx_agent::web_origin::mark_card(config_dir, &id, &[CardPart::Words]).is_err()
         {
             cards.retain(|c| c.id != id);
             return None;
@@ -779,7 +779,7 @@ fn board_run_start(
         Some(id)
     })
     .ok()??;
-    let _ = grokhub_core::work_item::append_work_log(
+    let _ = nyx_core::work_item::append_work_log(
         &wr::work_dir(config_dir),
         &id,
         now,
@@ -811,22 +811,22 @@ pub(crate) fn board_run_end(
     ran: BoardRun<'_>,
     card: Option<&str>,
     done: &RunResult,
-) -> grokhub_core::Delivery {
-    use grokhub_agent::web_origin::{card_saved_here, card_seen, mark_card};
-    use grokhub_core::work_resume as res;
-    use grokhub_core::work_run::{self as wr, RunEnd};
+) -> nyx_core::Delivery {
+    use nyx_agent::web_origin::{card_saved_here, card_seen, mark_card};
+    use nyx_core::work_resume as res;
+    use nyx_core::work_run::{self as wr, RunEnd};
     let Some(card) = card else {
-        return grokhub_core::Delivery::Lost;
+        return nyx_core::Delivery::Lost;
     };
     let job = ran.job;
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let failed = done.failed();
     let end = if failed {
         RunEnd::Failed(done.error.clone())
     } else {
         RunEnd::Done
     };
-    let report = !failed && grokhub_core::automation_needs_follow_up(ran.asked, &done.text);
+    let report = !failed && nyx_core::automation_needs_follow_up(ran.asked, &done.text);
     let title = if job.name.trim().is_empty() {
         &job.instructions
     } else {
@@ -840,7 +840,7 @@ pub(crate) fn board_run_end(
             .rev()
             .find(|c| {
                 c.automation.as_deref() == Some(job.id.as_str())
-                    && c.status == grokhub_core::BoardStatus::InProgress
+                    && c.status == nyx_core::BoardStatus::InProgress
             })
             .is_some_and(|c| res::interrupt_failed(c, &end, now));
         let mut replaced = None;
@@ -850,7 +850,7 @@ pub(crate) fn board_run_end(
             filed = wr::finish_automation_card(cards, &job.id, &end, report, now).is_some();
             if report {
                 let before = cards.clone();
-                let (id, _) = grokhub_core::file_follow_up(cards, &job.id, title, &done.text, now);
+                let (id, _) = nyx_core::file_follow_up(cards, &job.id, title, &done.text, now);
                 match ran.origin {
                     RunOrigin::Browser => {
                         let parts = [CardPart::Words, CardPart::Report];
@@ -868,9 +868,9 @@ pub(crate) fn board_run_end(
         (cut, replaced, filed)
     });
     let delivered = if matches!(landed, Ok((_, _, true))) {
-        grokhub_core::Delivery::Landed
+        nyx_core::Delivery::Landed
     } else {
-        grokhub_core::Delivery::Lost
+        nyx_core::Delivery::Lost
     };
     let (cut, replaced, _) = landed.unwrap_or((false, None, false));
     if let Some((id, seen)) = replaced {
@@ -882,7 +882,7 @@ pub(crate) fn board_run_end(
     } else {
         end.log_text()
     };
-    let _ = grokhub_core::work_item::append_work_log(
+    let _ = nyx_core::work_item::append_work_log(
         &wr::work_dir(config_dir),
         card,
         now,
@@ -895,14 +895,14 @@ pub(crate) fn board_run_end(
 /// KB-03: at shell startup no shell run is live, so every Doing card a shell
 /// run left behind is Interrupted, with a log line. Cabin runs are left alone.
 pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
-    use grokhub_core::{work_resume as res, work_run as wr};
-    let now = grokhub_core::now_ms();
+    use nyx_core::{work_resume as res, work_run as wr};
+    let now = nyx_core::now_ms();
     let cut = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
         res::interrupt_orphans(cards, res::HOST_SHELL, &[], now)
     })
     .unwrap_or_default();
     for id in &cut {
-        let _ = grokhub_core::work_item::append_work_log(
+        let _ = nyx_core::work_item::append_work_log(
             &wr::work_dir(config_dir),
             id,
             now,
@@ -916,7 +916,7 @@ pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{
+    use nyx_agent::{
         ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
     };
 
@@ -927,7 +927,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-auto-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1054,8 +1054,8 @@ mod tests {
         let list = add(&dir, "every day at 7am water the plants", tuesday_8am()).expect("a");
         let id = list[0].id.clone();
         change(&dir, &id, |list, at| {
-            let ran = grokhub_core::mark_automation_ran(list[at].clone(), 5_000);
-            list[at] = grokhub_core::mark_automation_failed(ran, "API key rejected");
+            let ran = nyx_core::mark_automation_ran(list[at].clone(), 5_000);
+            list[at] = nyx_core::mark_automation_failed(ran, "API key rejected");
         })
         .expect("ran");
         set_enabled(&dir, &id, false, tuesday_8am()).expect("pause");
@@ -1089,7 +1089,7 @@ mod tests {
             (false, 1, Some(5_000), None)
         );
         assert_eq!(
-            grokhub_core::automation_health_line(a).as_deref(),
+            nyx_core::automation_health_line(a).as_deref(),
             Some("Last run failed — API key rejected")
         );
         assert_eq!(load(&dir).expect("reload"), edited);
@@ -1201,7 +1201,7 @@ mod tests {
         assert_eq!(moved[0].check_command, "uptime");
         assert_eq!(
             moved[0].gate,
-            grokhub_core::automation_check::CheckGate::default()
+            nyx_core::automation_check::CheckGate::default()
         );
     }
 
@@ -1323,18 +1323,18 @@ mod tests {
         assert_eq!(refusal(&client).as_deref(), Some(REFUSED));
         let row = &load(&dir).expect("reload")[0];
         assert_eq!(row.run_count, 1);
-        assert_eq!(row.health.outcome, grokhub_core::AutoOutcome::Ok);
+        assert_eq!(row.health.outcome, nyx_core::AutoOutcome::Ok);
         assert!(row.last_run.is_some());
         // KB-02: the run checkpointed one automation card, with start and end lines.
         let board =
-            grokhub_core::work_run::read_board_file(&dir.join("workboard.json")).expect("board");
+            nyx_core::work_run::read_board_file(&dir.join("workboard.json")).expect("board");
         let card = board
             .iter()
             .find(|c| c.automation.as_deref() == Some(row.id.as_str()))
             .expect("automation card");
-        assert_eq!(card.kind, grokhub_core::WorkKind::Automation);
+        assert_eq!(card.kind, nyx_core::WorkKind::Automation);
         assert_eq!(card.checkpoint.as_ref().map(|c| c.attempt), Some(1));
-        let log: Vec<String> = grokhub_core::work_item::read_work_log(&dir.join("work"), &card.id)
+        let log: Vec<String> = nyx_core::work_item::read_work_log(&dir.join("work"), &card.id)
             .into_iter()
             .map(|e| e.text)
             .collect();
@@ -1357,9 +1357,9 @@ mod tests {
     /// restart interrupts the shell's orphaned Doing cards but not the cabin's.
     #[test]
     fn a_failed_run_and_a_shell_restart_interrupt_the_shells_cards_only() {
-        use grokhub_core::work_resume::{InterruptCause, HOST_CABIN, HOST_SHELL};
-        use grokhub_core::work_run as wr;
-        use grokhub_core::BoardStatus;
+        use nyx_core::work_resume::{InterruptCause, HOST_CABIN, HOST_SHELL};
+        use nyx_core::work_run as wr;
+        use nyx_core::BoardStatus;
         let (dir, workspace) = (temp_dir("cut-cfg"), temp_dir("cut-ws"));
         let id = add(&dir, "every day at 7am check the build", tuesday_8am()).expect("a")[0]
             .id
@@ -1388,7 +1388,7 @@ mod tests {
         let cut = card.run_state.interrupted.as_ref().expect("interrupted");
         assert_eq!(cut.cause, InterruptCause::from_failure(&result.error));
         let log: Vec<String> =
-            grokhub_core::work_item::read_work_log(&wr::work_dir(&dir), &card.id)
+            nyx_core::work_item::read_work_log(&wr::work_dir(&dir), &card.id)
                 .into_iter()
                 .map(|e| e.text)
                 .collect();
@@ -1398,11 +1398,11 @@ mod tests {
         // The shell quit with one of its runs and one of the cabin's in Doing.
         let mut board = board;
         for (host, title) in [(HOST_SHELL, "shell run"), (HOST_CABIN, "cabin run")] {
-            let mut c = grokhub_core::BoardCard::new(title, "", "");
+            let mut c = nyx_core::BoardCard::new(title, "", "");
             c.status = BoardStatus::InProgress;
             wr::begin_run(
                 &mut c,
-                grokhub_core::WorkKind::Automation,
+                nyx_core::WorkKind::Automation,
                 "s",
                 "grok-4.7",
                 1,
@@ -1464,7 +1464,7 @@ mod tests {
     #[test]
     fn a_job_a_browser_wrote_runs_without_the_desktop() {
         let dir = temp_dir("web-job");
-        let on = RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         // A browser's run: no desktop, whatever the switch says.
         let browser = RunGate {
             origin: RunOrigin::Browser,
@@ -1503,7 +1503,7 @@ mod tests {
             InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
             _ => None,
         });
-        assert_eq!(shot.as_deref(), Some(*grokhub_core::desktop_mcp::OFF_MSG));
+        assert_eq!(shot.as_deref(), Some(*nyx_core::desktop_mcp::OFF_MSG));
         drop(requests);
 
         // A browser's edit of the job made here takes the desktop away, and
@@ -1531,7 +1531,7 @@ mod tests {
         // them as the browser's.
         assert_eq!(gate_for(&dir, &web_words, on), browser);
         let marks: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(grokhub_agent::web_origin::JOBS_FILE))
+            &std::fs::read_to_string(dir.join(nyx_agent::web_origin::JOBS_FILE))
                 .expect("web file"),
         )
         .expect("marks");
@@ -1544,7 +1544,7 @@ mod tests {
             })
         );
         // A file that can't be read leaves every job without the desktop.
-        std::fs::write(dir.join(grokhub_agent::web_origin::JOBS_FILE), "[not json")
+        std::fs::write(dir.join(nyx_agent::web_origin::JOBS_FILE), "[not json")
             .expect("broken");
         assert_eq!(gate_for(&dir, &job_of(&here), on), browser);
     }
@@ -1556,14 +1556,14 @@ mod tests {
     #[test]
     fn a_save_here_racing_a_browsers_edit_never_gives_its_words_the_desktop() {
         let dir = temp_dir("web-race");
-        let on = RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let id = add(&dir, "every day at 9am summarize my inbox", tuesday_8am()).expect("job")[0]
             .id
             .clone();
         let gate = || gate_for(&dir, &load(&dir).expect("jobs")[0], on);
         // One at a time, in the order that lost the mark before: the
         // browser's mark, the person's whole save, then the browser's save.
-        grokhub_agent::web_origin::mark_job(&dir, &id).expect("mark");
+        nyx_agent::web_origin::mark_job(&dir, &id).expect("mark");
         edit(
             &dir,
             &id,
@@ -1630,7 +1630,7 @@ mod tests {
     #[test]
     fn a_check_command_a_browsers_words_set_is_its_until_a_persons_words_say_it() {
         let dir = temp_dir("unsaid-check");
-        let on = RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let checked = "every day at 9am check `df -h` and tell me if a disk is nearly full";
         let unsaid = "every day at 10am tell me if a disk is nearly full";
         let web = add_by(&dir, checked, tuesday_8am(), RunOrigin::Browser).expect("web")[0]
@@ -1699,7 +1699,7 @@ mod tests {
     /// result went nowhere.
     #[test]
     fn a_run_is_delivered_only_when_its_card_takes_the_result() {
-        use grokhub_core::{work_run as wr, AutoOutcome, LifePhase};
+        use nyx_core::{work_run as wr, AutoOutcome, LifePhase};
         let run = |dir: &Path| {
             let id = add(dir, "every day at 7am summarize the board", tuesday_8am()).expect("job")
                 [0]
@@ -1735,10 +1735,10 @@ mod tests {
     /// with no mark.
     #[test]
     fn a_follow_up_a_browser_jobs_run_files_holds_the_browsers_words() {
-        use grokhub_agent::web_origin::{card_origin, CARDS_FILE};
-        use grokhub_core::{work_run as wr, BoardStatus};
+        use nyx_agent::web_origin::{card_origin, CARDS_FILE};
+        use nyx_core::{work_run as wr, BoardStatus};
         let dir = temp_dir("follow-web");
-        let on = RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let words = "every day at 9am summarize my inbox";
         let web = add_by(&dir, words, tuesday_8am(), RunOrigin::Browser).expect("web job")[0]
             .id

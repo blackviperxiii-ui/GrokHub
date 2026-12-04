@@ -14,7 +14,7 @@ Grok Build owns: coding tools, sandbox, permissions, plan mode, skills/plugins/M
 
 Transport: spawn `grok.exe --no-auto-update agent stdio`. Do not vendor grok-build crates. Do not wrap the cabin in Electron or Tauri.
 
-**Addendum (2026-10-06, Spike-0 harness).** Windows gets no new cabin-native computer use (no UIA backend). The shipped `grokhub-desktop` MCP (xcap + SendInput) is the Windows desktop tool path, the same as on Linux. Its dispatch runs the same cabin pre-check (`desktop_mcp::harness_gate` → `harness::desk_decide`):
+**Addendum (2026-10-06, Spike-0 harness).** Windows gets no new cabin-native computer use (no UIA backend). The shipped `nyx-desktop` MCP (xcap + SendInput) is the Windows desktop tool path, the same as on Linux. Its dispatch runs the same cabin pre-check (`desktop_mcp::harness_gate` → `harness::desk_decide`):
 
 - The switch off refuses.
 - A hard floor hit refuses.
@@ -31,7 +31,7 @@ GB's own computer use is gated the same way through ACP asks and the headless `-
 
 ## Architecture
 
-Same workspace crates: `grokhub-app` (`grokhub.exe`), `grokhub-hub` (`grokhub-hub.exe`), `grokhub-core`, `grokhub-acp`, `grokhub-ffi`.
+Same workspace crates: `grokhub-app` (`grokhub.exe`), `grokhub-hub` (`grokhub-hub.exe`), `nyx-core`, `grokhub-acp`, `grokhub-ffi`.
 
 | Area | Linux today | Windows |
 |------|-------------|---------|
@@ -75,7 +75,7 @@ Hub: same process model as Linux (cabin can spawn hub). No systemd. A Windows sc
 GitHub Actions `windows-latest`:
 
 1. `cargo test --workspace --locked`
-2. `cargo build --release --locked -p grokhub-app -p grokhub-hub`
+2. `cargo build --release --locked -p grokhub-app -p nyx-hub`
 3. Attempt Grok Windows artifact download into the stage dir
 4. Build Inno Setup `GrokHub-Setup-<version>.exe` and a portable zip of the same files
 5. Upload artifacts; attach them to a git tag release

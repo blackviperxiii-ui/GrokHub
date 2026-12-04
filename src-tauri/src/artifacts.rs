@@ -321,7 +321,7 @@ fn resolve_file(config_dir: &Path, path: &str) -> Result<(PathBuf, Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::perm::ConfigGuard;
+    use nyx_agent::perm::ConfigGuard;
 
     struct Dirs {
         config: PathBuf,
@@ -338,7 +338,7 @@ mod tests {
         let config = std::env::temp_dir().join(format!(
             "grokhub-shell-artifacts-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(&config).expect("cfg");

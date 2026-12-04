@@ -46,19 +46,19 @@ pub(crate) use commands::code::code_resume_noted;
 pub mod command_box;
 #[cfg(desktop)]
 mod companions;
-// The Code tab's logic lives in grokhub-code (shared with the cabin); the
+// The Code tab's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
-pub use grokhub_code::activity as code_activity;
-pub use grokhub_code::commit as code_commit;
-pub use grokhub_code::deploy as code_deploy;
-pub use grokhub_code::files as code_files;
-pub use grokhub_code::push as code_push;
-pub use grokhub_code::range as code_range;
-pub use grokhub_code::repo as code;
-pub use grokhub_code::runs as code_runs;
-pub use grokhub_code::secrets as code_secrets;
-pub use grokhub_code::ship as code_ship;
-pub use grokhub_code::term as code_term;
+pub use nyx_code::activity as code_activity;
+pub use nyx_code::commit as code_commit;
+pub use nyx_code::deploy as code_deploy;
+pub use nyx_code::files as code_files;
+pub use nyx_code::push as code_push;
+pub use nyx_code::range as code_range;
+pub use nyx_code::repo as code;
+pub use nyx_code::runs as code_runs;
+pub use nyx_code::secrets as code_secrets;
+pub use nyx_code::ship as code_ship;
+pub use nyx_code::term as code_term;
 pub mod battlenet;
 #[cfg(desktop)]
 mod board_watch;
@@ -132,7 +132,7 @@ pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
-pub use grokhub_agent::xai_keychain as oauth;
+pub use nyx_agent::xai_keychain as oauth;
 mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
@@ -222,8 +222,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::{AuthKind, ServiceTier, XaiClient};
-use grokhub_core::review_pass::SuggestedTile;
+use nyx_agent::{AuthKind, ServiceTier, XaiClient};
+use nyx_core::review_pass::SuggestedTile;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -328,7 +328,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
     let has_api_key = credential::has_key();
     let billing_note = spend_cards::billing_note(
-        &grokhub_agent::perm::app_config_dir(),
+        &nyx_agent::perm::app_config_dir(),
         signed_in.is_some(),
         has_api_key,
     );
@@ -355,8 +355,8 @@ fn view(settings: &ShellSettings) -> SettingsView {
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
         grok_cli_proxy: settings.grok_cli_proxy,
-        grok_cli_proxy_paused: grokhub_agent::providers::grok_cli_proxy::is_paused(
-            grokhub_core::now_ms(),
+        grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(
+            nyx_core::now_ms(),
         ),
         billing_note,
     }
@@ -481,7 +481,7 @@ async fn save_settings(
     .await??;
     #[cfg(desktop)]
     if prev.desktop_control != desktop_control {
-        grokhub_desktop::set_desktop_enabled(desktop_control);
+        nyx_desktop::set_desktop_enabled(desktop_control);
         desktop_switched(&app, &state, desktop_control);
     }
     #[cfg(mobile)]
@@ -501,7 +501,7 @@ fn get_bot_desktop(state: State<'_, ShellState>) -> bot_screen::BotDesktopView {
 fn get_channels(state: State<'_, ShellState>) -> channels::ChannelsView {
     channels::view(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         None,
     )
 }
@@ -511,14 +511,14 @@ fn get_channels(state: State<'_, ShellState>) -> channels::ChannelsView {
 #[tauri::command]
 async fn connect_channel(
     state: State<'_, ShellState>,
-    kind: grokhub_core::msg_channels::ChannelKind,
+    kind: nyx_core::msg_channels::ChannelKind,
     token: String,
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
     off_main(move || {
         channels::connect(
             &dir,
-            &grokhub_agent::channels_net::os_keychain(),
+            &nyx_agent::channels_net::os_keychain(),
             kind,
             &token,
         )
@@ -529,10 +529,10 @@ async fn connect_channel(
 #[tauri::command]
 async fn disconnect_channel(
     state: State<'_, ShellState>,
-    kind: grokhub_core::msg_channels::ChannelKind,
+    kind: nyx_core::msg_channels::ChannelKind,
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
-    off_main(move || channels::disconnect(&dir, &grokhub_agent::channels_net::os_keychain(), kind))
+    off_main(move || channels::disconnect(&dir, &nyx_agent::channels_net::os_keychain(), kind))
         .await?
 }
 
@@ -541,7 +541,7 @@ async fn disconnect_channel(
 #[tauri::command]
 async fn telegram_qr(state: State<'_, ShellState>) -> Result<channels::StartQr, String> {
     let dir = state.config_dir.clone();
-    off_main(move || channels::telegram_qr(&dir, &grokhub_agent::channels_net::os_keychain()))
+    off_main(move || channels::telegram_qr(&dir, &nyx_agent::channels_net::os_keychain()))
         .await?
 }
 
@@ -564,7 +564,7 @@ async fn signal_link_finish(
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
     off_main(move || {
-        channels::signal_link_finish(&dir, &grokhub_agent::channels_net::os_keychain())
+        channels::signal_link_finish(&dir, &nyx_agent::channels_net::os_keychain())
     })
     .await?
 }
@@ -577,7 +577,7 @@ fn approve_channel_code(
 ) -> Result<channels::ChannelsView, String> {
     channels::approve(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         &code,
     )
 }
@@ -590,7 +590,7 @@ fn add_channel_webhook(
 ) -> Result<channels::ChannelsView, String> {
     channels::add_webhook(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         &name,
     )
 }
@@ -602,7 +602,7 @@ fn remove_channel_webhook(
 ) -> Result<channels::ChannelsView, String> {
     channels::remove_webhook(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         &name,
     )
 }
@@ -610,13 +610,13 @@ fn remove_channel_webhook(
 #[tauri::command]
 fn set_channel_asks(
     state: State<'_, ShellState>,
-    kind: grokhub_core::msg_channels::ChannelKind,
+    kind: nyx_core::msg_channels::ChannelKind,
     sender: String,
     on: bool,
 ) -> Result<channels::ChannelsView, String> {
     channels::set_asks(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         kind,
         &sender,
         on,
@@ -626,12 +626,12 @@ fn set_channel_asks(
 #[tauri::command]
 fn unpair_channel_sender(
     state: State<'_, ShellState>,
-    kind: grokhub_core::msg_channels::ChannelKind,
+    kind: nyx_core::msg_channels::ChannelKind,
     sender: String,
 ) -> Result<channels::ChannelsView, String> {
     channels::unpair(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         kind,
         &sender,
     )
@@ -645,7 +645,7 @@ fn allow_email_sender(
 ) -> Result<channels::ChannelsView, String> {
     channels::allow_email_sender(
         &state.config_dir,
-        &grokhub_agent::channels_net::os_keychain(),
+        &nyx_agent::channels_net::os_keychain(),
         &sender,
     )
 }
@@ -667,7 +667,7 @@ async fn save_browser_attach(
     let dir = state.config_dir.clone();
     off_main(move || {
         let saved = browser_attach::save(&dir, &endpoint, &sites)?;
-        grokhub_agent::mcp::browser_attach_changed();
+        nyx_agent::mcp::browser_attach_changed();
         Ok(saved)
     })
     .await?
@@ -734,7 +734,7 @@ fn set_grok_cli_proxy(state: State<'_, ShellState>, on: bool) -> Result<Settings
         ..current(&state)
     };
     settings::save(&state.config_dir, &next)?;
-    grokhub_agent::providers::grok_cli_proxy::set_enabled(on);
+    nyx_agent::providers::grok_cli_proxy::set_enabled(on);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
 }
@@ -781,8 +781,8 @@ async fn auto_setup(
             dir: auto_setup::dir(&state.config_dir),
             has_chats: &has_chats,
             tray: capabilities::current().tray,
-            device: grokhub_agent::device::current(),
-            generation: grokhub_agent::device::generation(),
+            device: nyx_agent::device::current(),
+            generation: nyx_agent::device::generation(),
         };
         let said = tuner.act(act);
         tuner.reply(said)
@@ -816,11 +816,11 @@ async fn onboard_identity(
     let personality = current(&state).personality;
     off_main(move || {
         onboard::act(
-            &grokhub_agent::perm::config_dir(),
-            grokhub_core::paths::user_home().as_deref(),
+            &nyx_agent::perm::config_dir(),
+            nyx_core::paths::user_home().as_deref(),
             &personality,
             act,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )
     })
     .await?
@@ -839,7 +839,7 @@ fn tell_display(window: &tauri::WebviewWindow) {
     let monitors = window
         .available_monitors()
         .map_or(1, |all| all.len().max(1));
-    grokhub_agent::device::set_display(grokhub_core::autotune::Display {
+    nyx_agent::device::set_display(nyx_core::autotune::Display {
         scale_pct: (monitor.scale_factor() * 100.0).round() as u16,
         width_px: monitor.size().width,
         monitors: u8::try_from(monitors).unwrap_or(u8::MAX),
@@ -851,7 +851,7 @@ fn is_code_session(state: &ShellState, conversation_id: Option<&str>) -> bool {
     conversation_id.is_some_and(|id| {
         state.code_sessions.holds(id)
             || code_sessions::is_code_marked(&state.config_dir, id)
-            || grokhub_agent::code_guard::is_set(id)
+            || nyx_agent::code_guard::is_set(id)
     })
 }
 
@@ -868,7 +868,7 @@ async fn slash_hits(
     let coding =
         code_session.unwrap_or_else(|| is_code_session(&state, conversation_id.as_deref()));
     off_main(move || {
-        let home = grokhub_core::user_home();
+        let home = nyx_core::user_home();
         slash::hits_with(
             &draft,
             false,
@@ -943,10 +943,10 @@ fn run_slash_line(
             text: slash::help_for(true),
         });
     }
-    if conversation_id.is_some_and(grokhub_agent::scratch::is_scratch)
+    if conversation_id.is_some_and(nyx_agent::scratch::is_scratch)
         && slash::writes_memory(&action)
     {
-        return Err(grokhub_agent::scratch::NO_WRITES.into());
+        return Err(nyx_agent::scratch::NO_WRITES.into());
     }
     if let slash::Action::Shell(line) = &action {
         // `parse` refuses it for a browser already; the line runs here only.
@@ -999,13 +999,13 @@ fn run_slash_line(
 
 /// Whose words a run that a slash line starts goes on: a paired browser's
 /// when one sent the line, and a browser's too in a chat a browser started
-/// ([`grokhub_agent::web_origin`]), as that chat's own turns are.
+/// ([`nyx_agent::web_origin`]), as that chat's own turns are.
 fn slash_origin(
     config_dir: &Path,
     remote: bool,
     conversation_id: Option<&str>,
-) -> grokhub_agent::web_origin::RunOrigin {
-    use grokhub_agent::web_origin::{of_in, RunOrigin};
+) -> nyx_agent::web_origin::RunOrigin {
+    use nyx_agent::web_origin::{of_in, RunOrigin};
     let typed = if remote {
         RunOrigin::Browser
     } else {
@@ -1024,13 +1024,13 @@ fn engine_op(
     state: &ShellState,
     op: &slash::Op,
     conversation_id: Option<&str>,
-    origin: grokhub_agent::web_origin::RunOrigin,
+    origin: nyx_agent::web_origin::RunOrigin,
 ) -> Result<Option<slash::Effect>, String> {
     let notice = |text: String| Ok(Some(slash::Effect::Notice { text }));
     // Typed in a Code tab session, the work runs in that session's folder.
     let own_folder = conversation_id.and_then(|id| state.code_sessions.of(id));
     // Work started from a scratch chat runs as scratch too: no memory in, none out.
-    let scratch = conversation_id.is_some_and(grokhub_agent::scratch::is_scratch);
+    let scratch = conversation_id.is_some_and(nyx_agent::scratch::is_scratch);
     match op {
         slash::Op::Bg(arg) if arg.trim().is_empty() => notice(bg_runs::status()),
         slash::Op::Bg(arg) if arg.trim().eq_ignore_ascii_case("stop") => {
@@ -1042,7 +1042,7 @@ fn engine_op(
             let title = bg_runs::start(
                 state.config_dir.clone(),
                 route.client,
-                grokhub_agent::route::host::chat_start().0,
+                nyx_agent::route::host::chat_start().0,
                 own_folder.unwrap_or(route.workspace),
                 task,
                 scratch,
@@ -1054,29 +1054,29 @@ fn engine_op(
         slash::Op::Consult(question) => {
             let settings = current(state);
             let route = route(&settings, agent::SessionMode::Chat, &state.config_dir)?;
-            let _config = grokhub_agent::perm::ConfigGuard::set(&state.config_dir);
+            let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
             let done = bg_runs::ask_once(
                 route.client,
-                grokhub_core::model_for_mode("fast"),
+                nyx_core::model_for_mode("fast"),
                 own_folder.unwrap_or(route.workspace),
-                grokhub_agent::scratch::shell_id(
+                nyx_agent::scratch::shell_id(
                     scratch,
-                    &format!("consult-{}", grokhub_core::now_ms()),
+                    &format!("consult-{}", nyx_core::now_ms()),
                 ),
                 question.clone(),
-                grokhub_agent::CancelToken::new(),
+                nyx_agent::CancelToken::new(),
                 origin,
             );
-            let _ = grokhub_agent::delete_session(&done.session_id);
+            let _ = nyx_agent::delete_session(&done.session_id);
             if !done.error.is_empty() && done.text.trim().is_empty() {
                 return Err(done.error);
             }
-            notice(grokhub_core::format_consult_reply(question, &done.text))
+            notice(nyx_core::format_consult_reply(question, &done.text))
         }
         slash::Op::HostStatus => notice(match chat_client(&state.config_dir) {
             Ok(_) => format!(
                 "{} is ready on this computer",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             ),
             Err(e) => e,
         }),
@@ -1170,7 +1170,7 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
         return Ok((client, AuthKind::ApiKey));
     }
     let oauth_cooled =
-        grokhub_agent::credit_guard::in_credit_cooldown("xai:oauth", grokhub_core::now_ms());
+        nyx_agent::credit_guard::in_credit_cooldown("xai:oauth", nyx_core::now_ms());
     signed_client_with_cooldown(
         oauth_cooled,
         || oauth::bearer(&oauth::Keychain),
@@ -1190,10 +1190,10 @@ fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
     match model_client() {
         Ok((client, kind)) => Ok((with_service_tier(client, config_dir), kind)),
         Err(_)
-            if grokhub_agent::route::local::available()
-                || !grokhub_agent::route::providers::usable(
+            if nyx_agent::route::local::available()
+                || !nyx_agent::route::providers::usable(
                     config_dir,
-                    grokhub_agent::route::providers::CALL_DATA,
+                    nyx_agent::route::providers::CALL_DATA,
                 )
                 .is_empty() =>
         {
@@ -1259,7 +1259,7 @@ fn route(
     session: agent::SessionMode,
     config_dir: &Path,
 ) -> Result<agent::Route, String> {
-    grokhub_agent::route::host::sync(config_dir);
+    nyx_agent::route::host::sync(config_dir);
     let (client, auth_kind) = chat_client(config_dir)?;
     Ok(agent::Route {
         client: Arc::new(client),
@@ -1279,7 +1279,7 @@ fn route(
 
 /// A chat turn's route. A chat a paired browser started stays a browser's,
 /// so a turn in it gets no desktop, whoever typed it
-/// ([`grokhub_agent::web_origin`]).
+/// ([`nyx_agent::web_origin`]).
 fn chat_route(
     settings: &ShellSettings,
     session: agent::SessionMode,
@@ -1287,8 +1287,8 @@ fn chat_route(
     chat: &str,
 ) -> Result<agent::Route, String> {
     let mut route = route(settings, session, config_dir)?;
-    let origin = grokhub_agent::web_origin::of_in(config_dir, Some(chat));
-    route.desktop &= grokhub_agent::web_origin::desktop_allowed(origin);
+    let origin = nyx_agent::web_origin::of_in(config_dir, Some(chat));
+    route.desktop &= nyx_agent::web_origin::desktop_allowed(origin);
     Ok(route)
 }
 
@@ -1307,17 +1307,17 @@ fn maybe_handle_bench_turn_to_disk(
     text: &str,
     cwd: &str,
 ) -> Result<Option<String>, String> {
-    let (reg, _) = grokhub_agent::route::live::snapshot(config_dir);
+    let (reg, _) = nyx_agent::route::live::snapshot(config_dir);
     let known: Vec<&str> = reg.models.keys().map(String::as_str).collect();
     let Some(action) =
-        grokhub_agent::route::user_bench::parse_chat_command_with_known(text, &known)
+        nyx_agent::route::user_bench::parse_chat_command_with_known(text, &known)
     else {
         return Ok(None);
     };
-    let outcome = grokhub_agent::route::user_bench::apply_and_save(
+    let outcome = nyx_agent::route::user_bench::apply_and_save(
         config_dir,
         action,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     agent::save_bench_exchange(conversation_id, cwd, text, &outcome.message)?;
     Ok(Some(outcome.message))
@@ -1329,17 +1329,17 @@ async fn send_chat(
     app: AppHandle,
     state: State<'_, ShellState>,
     conversation_id: String,
-    text: grokhub_core::Typed,
+    text: nyx_core::Typed,
     mode: Option<agent::SessionMode>,
     attachments: Option<Vec<String>>,
     clock: Option<automations::Clock>,
     untyped: Option<Vec<String>>,
-    reply_to: Option<grokhub_core::chat_meta::ReplyRef>,
+    reply_to: Option<nyx_core::chat_meta::ReplyRef>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
     #[cfg(desktop)]
-    night::note_send(&state.config_dir, grokhub_core::now_ms());
+    night::note_send(&state.config_dir, nyx_core::now_ms());
     // How long the composer's chip row stood before this message; off the
     // send's path.
     let timing = app.clone();
@@ -1349,7 +1349,7 @@ async fn send_chat(
             &state.config_dir,
             &state.chip_rows,
             chips::COMPOSER,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         );
     });
     // Only the words the window sent can hold the person's typing; what is
@@ -1374,8 +1374,8 @@ async fn send_chat(
         #[cfg(desktop)]
         {
             let on = pc_helpers::read(&state.config_dir).focus_help
-                && !grokhub_agent::research::is_command(text)
-                && grokhub_agent::route::user_bench::parse_chat_command(text).is_none();
+                && !nyx_agent::research::is_command(text)
+                && nyx_agent::route::user_bench::parse_chat_command(text).is_none();
             state
                 .focus_help
                 .lock()
@@ -1392,7 +1392,7 @@ async fn send_chat(
     if let Some(ref reply) = reply_to {
         text = format!(
             "{}{text}",
-            grokhub_core::chat_meta::format_reply_context(reply)
+            nyx_core::chat_meta::format_reply_context(reply)
         );
     }
     let turn = Turn {
@@ -1411,7 +1411,7 @@ async fn toggle_message_reaction(
     conversation_id: String,
     message_id: String,
     emoji: String,
-) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
+) -> Result<Vec<nyx_core::chat_meta::ReactionEntry>, String> {
     history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
 }
 
@@ -1420,7 +1420,7 @@ async fn toggle_message_reaction(
 struct Turn {
     text: String,
     /// The words in `text` the person typed: only their `@` references expand.
-    typed: grokhub_core::Typed,
+    typed: nyx_core::Typed,
     /// `/plan` or a follow-up chip names it; otherwise the app sends the
     /// message as a chat turn (`turns::pick_mode`).
     mode: Option<agent::SessionMode>,
@@ -1545,7 +1545,7 @@ async fn chat_turn(
     // bundled skills always on.
     let coding = own_folder.is_some();
     code_agent::bind(&state.config_dir, &conversation_id, coding);
-    grokhub_agent::code_panel::bind_session(
+    nyx_agent::code_panel::bind_session(
         &conversation_id,
         &state.config_dir,
         own_folder.as_deref(),
@@ -1554,14 +1554,14 @@ async fn chat_turn(
         let work = own_folder
             .clone()
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
-        if let Some(pf) = grokhub_agent::route::live::heavy_skill_preflight(
+        if let Some(pf) = nyx_agent::route::live::heavy_skill_preflight(
             &state.config_dir,
             &conversation_id,
             &work,
             &text,
         ) {
             let confirm_ev = agent::UiEvent::HeavySkillConfirm {
-                id: format!("heavy-{}", grokhub_core::now_ms()),
+                id: format!("heavy-{}", nyx_core::now_ms()),
                 skill: pf.skill,
                 best_local: pf.best_local,
                 reason: pf.reason,
@@ -1591,16 +1591,16 @@ async fn chat_turn(
     }
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
-    let scratch = grokhub_agent::scratch::is_scratch(&conversation_id);
+    let scratch = nyx_agent::scratch::is_scratch(&conversation_id);
     if capabilities::current().pulse && !scratch {
         // What the person says in chat steers the Feed writer's taste note and interest graph.
-        pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, grokhub_core::now_ms());
+        pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, nyx_core::now_ms());
         // Typed asks also feed the repeated-ask automate offers.
-        pulse_digests::note_ask(&config_dir, &text, grokhub_core::now_ms());
+        pulse_digests::note_ask(&config_dir, &text, nyx_core::now_ms());
     }
     // "That was wrong" fails the chat's last task before this turn runs; the
     // turn's own outcome is written when it ends (as the cabin does).
-    let started = grokhub_core::now_ms();
+    let started = nyx_core::now_ms();
     if !scratch {
         chat_trials::said(&config_dir, &conversation_id, &text, started);
     }
@@ -1612,18 +1612,18 @@ async fn chat_turn(
         // weaker local model for low memory / power / battery / a game.
         // Order 0.104: Local models only treats a heavy skill as LocalAnyway
         // so the no-downgrade guard does not arm and a smaller local may run.
-        let code_local = coding && grokhub_agent::code_panel::session_local_only(&conversation_id);
+        let code_local = coding && nyx_agent::code_panel::session_local_only(&conversation_id);
         let allow_weak_local = code_local
             || matches!(
-                grokhub_agent::code_panel::peek_heavy_override(&conversation_id),
-                Some(grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway)
+                nyx_agent::code_panel::peek_heavy_override(&conversation_id),
+                Some(nyx_agent::code_panel::HeavySkillOverride::LocalAnyway)
             );
         let _coding_only =
-            code_local.then(|| grokhub_agent::route::local_swap::CodingOnlyGuard::arm(true));
+            code_local.then(|| nyx_agent::route::local_swap::CodingOnlyGuard::arm(true));
         let _heavy_no_downgrade = (code_local
             && !allow_weak_local
-            && grokhub_agent::heavy_skill_in_prompt(&work, &text).is_some())
-        .then(|| grokhub_agent::route::local_swap::HeavyNoDowngradeGuard::arm(true));
+            && nyx_agent::heavy_skill_in_prompt(&work, &text).is_some())
+        .then(|| nyx_agent::route::local_swap::HeavyNoDowngradeGuard::arm(true));
         let mut route = chat_route(&settings, mode, &config_dir, &conversation_id)?;
         // A resumed card's turn runs no looser than its run started.
         route.mode = card_chat::turn_mode(&conversation_id, route.mode);
@@ -1641,7 +1641,7 @@ async fn chat_turn(
         } else {
             // Dynamic chat and quips step per turn from this chat's voice settings,
             // at the page's local hour (UTC when the page sent no clock).
-            let offset = clock.map_or(0, |c| c.at(grokhub_core::now_ms()).utc_offset_min());
+            let offset = clock.map_or(0, |c| c.at(nyx_core::now_ms()).utc_offset_min());
             route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
         }
         let id = conversation_id.clone();
@@ -1698,7 +1698,7 @@ async fn chat_turn(
             .is_ok_and(|s| s != agent::HALTED && s != "error")
         {
             // A chat's finished checklist moves the XP bar here too.
-            let now = grokhub_core::now_ms();
+            let now = nyx_core::now_ms();
             let offset = clock.map_or(0, |c| c.at(now).utc_offset_min());
             home::turn_done_for(&config_dir, &conversation_id, now, offset);
             // The turn's task outcome and run metrics, for the weekly
@@ -1718,10 +1718,10 @@ async fn chat_turn(
     // own. A card's chat does not: its card settled already. The window
     // sends the ask back as it was, so its note above keeps its typed words.
     if let (Err(err), false) = (&stop, card) {
-        model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, grokhub_core::now_ms());
+        model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, nyx_core::now_ms());
     }
     if coding {
-        let _ = grokhub_agent::code_panel::take_heavy_override(&ended_chat);
+        let _ = nyx_agent::code_panel::take_heavy_override(&ended_chat);
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
@@ -1740,9 +1740,9 @@ fn answer_heavy_skill_confirm(
 ) -> Result<bool, String> {
     match choice.trim() {
         "local_anyway" => {
-            grokhub_agent::code_panel::set_heavy_override(
+            nyx_agent::code_panel::set_heavy_override(
                 &conversation_id,
-                grokhub_agent::code_panel::HeavySkillOverride::LocalAnyway,
+                nyx_agent::code_panel::HeavySkillOverride::LocalAnyway,
             );
             Ok(true)
         }
@@ -1751,14 +1751,14 @@ fn answer_heavy_skill_confirm(
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .ok_or_else(|| "cloud model is required for cloud_once".to_string())?;
-            grokhub_agent::code_panel::set_heavy_override(
+            nyx_agent::code_panel::set_heavy_override(
                 &conversation_id,
-                grokhub_agent::code_panel::HeavySkillOverride::CloudOnce(model),
+                nyx_agent::code_panel::HeavySkillOverride::CloudOnce(model),
             );
             Ok(true)
         }
         "pick_model" | "cancel" => {
-            let _ = grokhub_agent::code_panel::take_heavy_override(&conversation_id);
+            let _ = nyx_agent::code_panel::take_heavy_override(&conversation_id);
             Ok(false)
         }
         other => Err(format!("unknown heavy skill confirm choice: {other}")),
@@ -1788,7 +1788,7 @@ async fn answer_budget_card(
     primary: bool,
 ) -> Result<spend_cards::Answered, String> {
     let dir = state.config_dir.clone();
-    off_main(move || spend_cards::answer(&dir, &key, primary, grokhub_core::now_ms())).await?
+    off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
 /// Every minute: this week's spend against the cap and the nudge's facts,
@@ -1796,10 +1796,10 @@ async fn answer_budget_card(
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
-            grokhub_agent::route::budget::BUDGET_EVERY_MS,
+            nyx_agent::route::budget::BUDGET_EVERY_MS,
         ));
         let state = app.state::<ShellState>();
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let in_task = state
             .chats
             .lock()
@@ -1807,7 +1807,7 @@ fn start_budget_tally(app: AppHandle) {
             .values()
             .any(|s| s.busy());
         let config_dir = state.config_dir.clone();
-        let gate = grokhub_agent::route::budget::NudgeGate {
+        let gate = nyx_agent::route::budget::NudgeGate {
             in_task,
             quiet_hours: quiet_now(&config_dir, now),
             throttled: proactive::load_budget(&config_dir).room(now) == 0,
@@ -1934,7 +1934,7 @@ fn answer_inbox(
         // A send the app closed on during its Undo window: it never left.
         // Either button only clears the row.
         "unsent" => {
-            grokhub_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
+            nyx_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
             Ok("answered".to_string())
         }
         _ => Err(format!("unknown decision kind: {kind}")),
@@ -1964,7 +1964,7 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
 #[tauri::command]
 fn steer_chat(state: State<'_, ShellState>, conversation_id: String, text: String) -> bool {
     // A research line needs a turn of its own, so it stays in line.
-    if grokhub_agent::research::is_command(&text) {
+    if nyx_agent::research::is_command(&text) {
         return false;
     }
     state
@@ -2114,7 +2114,7 @@ async fn episode_state(
             &conversation_id,
             &open.id,
             open.started_ms,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
             frame,
             open.paused,
             open.cua,
@@ -2261,7 +2261,7 @@ fn end_chat(state: &ShellState, conversation_id: &str) {
         lead::closed(&state.config_dir, conversation_id);
     }
     code_agent::bind(&state.config_dir, conversation_id, false);
-    grokhub_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
+    nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
     if current(state).last_chat == conversation_id {
         set_last_chat(state, "");
     }
@@ -2287,7 +2287,7 @@ fn drop_worker(state: &ShellState, conversation_id: &str) {
 fn model_mods(state: &ShellState) -> Vec<String> {
     attach::modalities(
         &state.config_dir,
-        &grokhub_agent::route::host::chat_start().0,
+        &nyx_agent::route::host::chat_start().0,
     )
 }
 
@@ -2447,7 +2447,7 @@ async fn get_start_chat(state: State<'_, ShellState>) -> Result<history::Transcr
     // Main is never a Code tab session.
     let ticket = begin_chat_load(&state, "");
     let shown = off_main(move || {
-        let id = chat_tabs::ensure_main(&dir, grokhub_core::now_ms())?;
+        let id = chat_tabs::ensure_main(&dir, nyx_core::now_ms())?;
         history::load(&dir, &id, history::LOAD_CAP)
     })
     .await??;
@@ -2467,7 +2467,7 @@ async fn clear_chat(
     let doomed = id.clone();
     let fresh = off_main(move || {
         if chat_tabs::main_id(&dir).as_deref() == Some(doomed.trim()) {
-            let main = chat_tabs::clear_main(&dir, grokhub_core::now_ms())?;
+            let main = chat_tabs::clear_main(&dir, nyx_core::now_ms())?;
             history::load(&dir, &main, history::LOAD_CAP).map(Some)
         } else {
             history::delete(&dir, &doomed).map(|()| None)
@@ -2555,7 +2555,7 @@ async fn chat_tab_archive(
     id: String,
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::archive_tab(&dir, &id, grokhub_core::now_ms())).await?
+    off_main(move || chat_tabs::archive_tab(&dir, &id, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -2573,7 +2573,7 @@ async fn chat_tab_soft_delete(
     id: String,
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::soft_delete_tab(&dir, &id, grokhub_core::now_ms())).await?
+    off_main(move || chat_tabs::soft_delete_tab(&dir, &id, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -2612,7 +2612,7 @@ async fn archive_project_session(
     id: String,
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::archive_project_session(&dir, &id, grokhub_core::now_ms())).await?
+    off_main(move || chat_tabs::archive_project_session(&dir, &id, nyx_core::now_ms())).await?
 }
 
 /// Code tab: put an archived project session back on the live list.
@@ -2688,7 +2688,7 @@ fn cancel_delete_all() {
 #[tauri::command]
 async fn list_project_nodes(
     state: State<'_, ShellState>,
-) -> Result<Vec<grokhub_core::ProjectNode>, String> {
+) -> Result<Vec<nyx_core::ProjectNode>, String> {
     let dir = state.config_dir.clone();
     off_main(move || history::project_nodes(&dir)).await?
 }
@@ -2929,8 +2929,8 @@ async fn get_task_detail(
     off_main(move || queue::detail(&conversation_id, &task_id)).await?
 }
 
-fn now_clock(clock: automations::Clock) -> grokhub_core::LocalClock {
-    clock.at(grokhub_core::now_ms())
+fn now_clock(clock: automations::Clock) -> nyx_core::LocalClock {
+    clock.at(nyx_core::now_ms())
 }
 
 /// The top bar's "Quiet until HH:MM" chip while Settings → Behavior's quiet
@@ -2944,7 +2944,7 @@ fn quiet_chip_at(behavior: &settings::Behavior, now_hm: &str) -> Option<String> 
     if behavior.quiet_start.is_empty() {
         return None;
     }
-    grokhub_core::quiet_until_chip(now_hm, &behavior.quiet_start, &behavior.quiet_end)
+    nyx_core::quiet_until_chip(now_hm, &behavior.quiet_start, &behavior.quiet_end)
 }
 
 /// The chat's transcript (without its chips blocks) and its follow-ups
@@ -2952,8 +2952,8 @@ fn quiet_chip_at(behavior: &settings::Behavior, now_hm: &str) -> Option<String> 
 /// opened from History, or the last chat after a restart, keeps them). A
 /// chat with no file has none.
 fn chip_chat(dir: &Path, id: &str) -> (Vec<(String, String)>, Option<chips::FollowUps>) {
-    let _config = grokhub_agent::perm::ConfigGuard::set(dir);
-    let Ok(info) = grokhub_agent::load_session(id) else {
+    let _config = nyx_agent::perm::ConfigGuard::set(dir);
+    let Ok(info) = nyx_agent::load_session(id) else {
         return (Vec::new(), None);
     };
     let pairs = chips::chat_pairs(&info);
@@ -2991,7 +2991,7 @@ fn chip_row(
     let follow = ups.map(|u| u.chips).unwrap_or_default();
     let local = now_clock(clock);
     let quiet = !settings.behavior.quiet_start.is_empty()
-        && grokhub_core::quiet_hours_active(
+        && nyx_core::quiet_hours_active(
             &local.hm(),
             &settings.behavior.quiet_start,
             &settings.behavior.quiet_end,
@@ -3009,7 +3009,7 @@ fn chip_row(
             .collect()
     };
     #[cfg(not(desktop))]
-    let focus_extra: Vec<grokhub_core::QuickChip> = Vec::new();
+    let focus_extra: Vec<nyx_core::QuickChip> = Vec::new();
     let game_extra = game_companion::row_extra(
         &game_companion::lock(&state.game_session),
         surface,
@@ -3017,7 +3017,7 @@ fn chip_row(
         local.now_ms,
     );
     // The Code agent's row gets no game or focus chips.
-    let extra: Vec<grokhub_core::QuickChip> = match surface {
+    let extra: Vec<nyx_core::QuickChip> = match surface {
         chips::COMPOSER => game_extra.into_iter().chain(focus_extra).collect(),
         chips::CODE => Vec::new(),
         _ => game_extra,
@@ -3156,7 +3156,7 @@ fn set_routine_on(
     name: String,
     on: bool,
 ) -> Result<Vec<routines_page::Row>, String> {
-    grokhub_agent::routine_triggers::set_on(&state.config_dir, &name, on)?;
+    nyx_agent::routine_triggers::set_on(&state.config_dir, &name, on)?;
     Ok(routines_page::rows(&state.config_dir))
 }
 
@@ -3232,8 +3232,8 @@ async fn list_suggested_automations(
 
 /// Slot-filled starter Blueprints for the Automations gallery.
 #[tauri::command]
-async fn list_automation_blueprints() -> Result<Vec<grokhub_core::Blueprint>, String> {
-    off_main(grokhub_core::blueprint_catalog).await
+async fn list_automation_blueprints() -> Result<Vec<nyx_core::Blueprint>, String> {
+    off_main(nyx_core::blueprint_catalog).await
 }
 
 /// Add a Suggested tile: its seed becomes an automation.
@@ -3290,7 +3290,7 @@ async fn edit_automation(
 #[tauri::command]
 fn set_scheduler_clock(clock: automations::Clock) {
     #[cfg(desktop)]
-    scheduler::note_ui_clock(clock, grokhub_core::now_ms());
+    scheduler::note_ui_clock(clock, nyx_core::now_ms());
     #[cfg(not(desktop))]
     let _ = clock;
 }
@@ -3348,7 +3348,7 @@ async fn run_automation_now(
             &config_dir,
             &id,
             route.client,
-            &grokhub_agent::route::host::chat_start().0,
+            &nyx_agent::route::host::chat_start().0,
             route.workspace,
             gate,
         )
@@ -3419,7 +3419,7 @@ fn report_into_chat(
     screen_record::Reporter {
         client: Box::new(|| {
             model_client()
-                .map(|(client, _)| Box::new(client) as Box<dyn grokhub_agent::ModelClient>)
+                .map(|(client, _)| Box::new(client) as Box<dyn nyx_agent::ModelClient>)
         }),
         deliver: Box::new(move |chat, text| deliver_report(&app, &cwd, chat, text)),
         confirm: Box::new(move |chat, prompt, yes| {
@@ -3472,7 +3472,7 @@ struct HomeArgs {
     config_dir: PathBuf,
     workspace: PathBuf,
     settings: ShellSettings,
-    clock: grokhub_core::LocalClock,
+    clock: nyx_core::LocalClock,
     conversation_id: Option<String>,
     /// A paired browser, which sees only the chats it started.
     web: Option<Arc<remote::WebAccess>>,
@@ -3528,7 +3528,7 @@ async fn home_catalog(state: State<'_, ShellState>) -> Result<home::Catalog, Str
 #[tauri::command]
 async fn set_home_layout(
     state: State<'_, ShellState>,
-    pick: grokhub_core::home::HomePick,
+    pick: nyx_core::home::HomePick,
 ) -> Result<(), String> {
     let dir = state.config_dir.clone();
     off_main(move || home::save_pick(&dir, &pick)).await?
@@ -3550,7 +3550,7 @@ async fn get_home(
 #[tauri::command]
 async fn get_pc_snapshot(
     state: State<'_, ShellState>,
-) -> Result<grokhub_core::home::TileView, String> {
+) -> Result<nyx_core::home::TileView, String> {
     startup_timing::mark_first_invoke("get_pc_snapshot");
     let dir = state.config_dir.clone();
     off_main(move || home_tiles::pc_tile(&dir)).await
@@ -3587,9 +3587,9 @@ async fn set_mission_done(
 async fn get_goals(
     state: State<'_, ShellState>,
     clock: automations::Clock,
-) -> Result<grokhub_core::objectives::Board, String> {
+) -> Result<nyx_core::objectives::Board, String> {
     let dir = state.config_dir.clone();
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     off_main(move || goals::board(&dir, now, clock.at(now).utc_offset_min())).await
 }
 
@@ -3599,14 +3599,14 @@ async fn get_goals(
 async fn goal_act(
     state: State<'_, ShellState>,
     clock: automations::Clock,
-    acts: Vec<grokhub_core::objectives::GoalAct>,
+    acts: Vec<nyx_core::objectives::GoalAct>,
 ) -> Result<goals::Saved, String> {
     let dir = state.config_dir.clone();
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     off_main(move || {
         let library = if acts
             .iter()
-            .any(|a| matches!(a, grokhub_core::objectives::GoalAct::Add { .. }))
+            .any(|a| matches!(a, nyx_core::objectives::GoalAct::Add { .. }))
         {
             goals::library()
         } else {
@@ -3638,7 +3638,7 @@ async fn get_team(state: State<'_, ShellState>) -> Result<team::Page, String> {
 async fn team_save_agent(
     app: tauri::AppHandle,
     state: State<'_, ShellState>,
-    agent: grokhub_core::agent_team::Profile,
+    agent: nyx_core::agent_team::Profile,
     add: bool,
 ) -> Result<team::Page, String> {
     let dir = state.config_dir.clone();
@@ -3688,7 +3688,7 @@ fn team_computers(share: State<'_, Arc<hub_share::HubShare>>) -> Vec<hub_share::
 #[tauri::command]
 async fn team_save_team(
     state: State<'_, ShellState>,
-    team: grokhub_core::agent_team::Team,
+    team: nyx_core::agent_team::Team,
     add: bool,
 ) -> Result<team::Page, String> {
     let dir = state.config_dir.clone();
@@ -3705,15 +3705,15 @@ async fn team_remove_team(state: State<'_, ShellState>, id: String) -> Result<te
 #[tauri::command]
 async fn get_agent_tasks(
     state: State<'_, ShellState>,
-) -> Result<Vec<grokhub_core::agent_tasks::TaskRecord>, String> {
+) -> Result<Vec<nyx_core::agent_tasks::TaskRecord>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || grokhub_core::agent_tasks::recent(&dir, 200)).await
+    off_main(move || nyx_core::agent_tasks::recent(&dir, 200)).await
 }
 
 #[tauri::command]
 async fn clear_agent_tasks(state: State<'_, ShellState>) -> Result<(), String> {
     let dir = state.config_dir.clone();
-    off_main(move || grokhub_core::agent_tasks::clear(&dir)).await?
+    off_main(move || nyx_core::agent_tasks::clear(&dir)).await?
 }
 
 #[tauri::command]
@@ -3810,7 +3810,7 @@ async fn workboard_stamp(state: State<'_, ShellState>) -> Result<u64, String> {
 async fn workboard_log(
     state: State<'_, ShellState>,
     id: String,
-) -> Result<Vec<grokhub_core::WorkLogEvent>, String> {
+) -> Result<Vec<nyx_core::WorkLogEvent>, String> {
     let dir = state.config_dir.clone();
     off_main(move || workboard::log_tail(&dir, &id)).await
 }
@@ -3838,11 +3838,11 @@ async fn workboard_resume(
         .collect();
     let resumed = off_main(move || {
         let card =
-            grokhub_core::work_run::read_board_file(&grokhub_core::work_run::board_path(&dir))?
+            nyx_core::work_run::read_board_file(&nyx_core::work_run::board_path(&dir))?
                 .into_iter()
                 .find(|c| c.id == id)
                 .ok_or_else(|| workboard::GONE.to_string())?;
-        if grokhub_core::work_resume::resume_touches_desktop(&card, settings.desktop_control) {
+        if nyx_core::work_resume::resume_touches_desktop(&card, settings.desktop_control) {
             if let Some(why) = unattended::game_hold() {
                 return Err(why);
             }
@@ -3885,7 +3885,7 @@ fn noted_resume(
             config_dir,
             &resumed.conversation_id,
             &resumed.prompt,
-            &grokhub_core::Typed::nothing(),
+            &nyx_core::Typed::nothing(),
         )?;
     }
     Ok(resumed)
@@ -3900,7 +3900,7 @@ fn resume_in_background(
     auto: bool,
 ) -> Result<(), String> {
     let route = route(settings, agent::SessionMode::Chat, dir)?;
-    let (model, _) = grokhub_agent::route::host::chat_start();
+    let (model, _) = nyx_agent::route::host::chat_start();
     let gate = run_gate(&route);
     let job = run_resume::prepare(
         dir,
@@ -3908,9 +3908,9 @@ fn resume_in_background(
         &model,
         gate,
         auto,
-        &grokhub_agent::session_intact,
+        &nyx_agent::session_intact,
         bg_runs::live_count(),
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     let (dir, client, workspace) = (dir.to_path_buf(), route.client, route.workspace);
     std::thread::spawn(move || {
@@ -3925,12 +3925,12 @@ fn resume_in_background(
 /// signed out or a game holds the desktop, a card waits, its try unspent.
 #[cfg(desktop)]
 fn start_auto_resume(app: AppHandle) {
-    use grokhub_core::work_resume::AutoResume;
+    use nyx_core::work_resume::AutoResume;
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         let state = app.state::<ShellState>();
         let dir = state.config_dir.clone();
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         for (card, decision) in run_resume::auto_picks(&dir, now) {
             match decision {
                 AutoResume::GiveUp => {
@@ -3967,7 +3967,7 @@ fn start_auto_resume(app: AppHandle) {
 async fn workboard_say(
     state: State<'_, ShellState>,
     id: String,
-    text: grokhub_core::Typed,
+    text: nyx_core::Typed,
     conversation_id: String,
 ) -> Result<card_chat::Say, String> {
     let dir = state.config_dir.clone();
@@ -3982,7 +3982,7 @@ async fn workboard_say(
 fn noted_say(
     config_dir: &Path,
     said: card_chat::Say,
-    typed: &grokhub_core::Typed,
+    typed: &nyx_core::Typed,
 ) -> Result<card_chat::Say, String> {
     turns::note_sent(config_dir, &said.conversation_id, &said.message, typed)?;
     Ok(said)
@@ -4007,16 +4007,16 @@ fn start_card_queue(app: AppHandle) {
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .any(|s| s.busy());
-            let gate = grokhub_core::work_triage::QueueGate {
+            let gate = nyx_core::work_triage::QueueGate {
                 foreground,
                 bg_live: bg_runs::live_count() + run_resume::live_count(),
-                game: grokhub_core::work_chat::queue_game_wait(&grokhub_desktop::game_guard::peek()),
+                game: nyx_core::work_chat::queue_game_wait(&nyx_desktop::game_guard::peek()),
                 ..Default::default()
             };
-            let now = grokhub_core::now_ms();
+            let now = nyx_core::now_ms();
             let mode = match current(&state).approvals {
-                settings::Approvals::Auto => grokhub_core::wire::PermissionMode::Auto,
-                settings::Approvals::Always => grokhub_core::wire::PermissionMode::AlwaysApprove,
+                settings::Approvals::Auto => nyx_core::wire::PermissionMode::Auto,
+                settings::Approvals::Always => nyx_core::wire::PermissionMode::AlwaysApprove,
             };
             let ready = || chat_client(&config_dir).is_ok();
             let new_chat = || card_chat::new_chat_id(now);
@@ -4036,7 +4036,7 @@ fn start_card_queue(app: AppHandle) {
                 // A queued card's work prompt: no one typed it.
                 let turn = Turn {
                     text: start.message,
-                    typed: grokhub_core::Typed::nothing(),
+                    typed: nyx_core::Typed::nothing(),
                     mode: None,
                     attachments: Vec::new(),
                     clock: None,
@@ -4101,13 +4101,13 @@ fn sessions_board_facts(state: &ShellState, web: bool) -> Vec<sessions_board::Se
 }
 
 fn session_recently_failed(config_dir: &Path, id: &str) -> bool {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    match grokhub_agent::work_for(id) {
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    match nyx_agent::work_for(id) {
         Ok(works) => works.iter().any(|w| {
-            matches!(w.ended, Some(grokhub_agent::Ended::Failed(_)))
+            matches!(w.ended, Some(nyx_agent::Ended::Failed(_)))
                 && !matches!(
                     w.state,
-                    grokhub_agent::WorkState::Merged | grokhub_agent::WorkState::Discarded
+                    nyx_agent::WorkState::Merged | nyx_agent::WorkState::Discarded
                 )
         }),
         Err(_) => false,
@@ -4393,7 +4393,7 @@ async fn run_github(
 #[tauri::command]
 async fn get_hooks(state: State<'_, ShellState>) -> Result<project_hooks::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    off_main(move || project_hooks::load(&dir, &workspace, grokhub_core::user_home().as_deref()))
+    off_main(move || project_hooks::load(&dir, &workspace, nyx_core::user_home().as_deref()))
         .await
 }
 
@@ -4407,7 +4407,7 @@ async fn set_hooks_trust(
         project_hooks::set_trust(
             &dir,
             &workspace,
-            grokhub_core::user_home().as_deref(),
+            nyx_core::user_home().as_deref(),
             trusted,
         )
     })
@@ -4509,7 +4509,7 @@ fn confirm_adult(
 ) -> Result<personality::Page, String> {
     let page = save_shell(
         &state,
-        current(&state).confirm_adult(grokhub_core::now_ms()),
+        current(&state).confirm_adult(nyx_core::now_ms()),
     )?;
     adults_changed(&app, &state);
     Ok(page)
@@ -4529,7 +4529,7 @@ fn adults_changed(app: &AppHandle, state: &ShellState) {
 #[tauri::command]
 fn set_quip_heat(
     state: State<'_, ShellState>,
-    heat: grokhub_core::personality::Heat,
+    heat: nyx_core::personality::Heat,
 ) -> Result<personality::Page, String> {
     save_shell(
         &state,
@@ -4605,7 +4605,7 @@ fn delete_personality(
 fn nyx_look(
     state: State<'_, ShellState>,
     voice: Option<String>,
-    mood: Option<grokhub_core::companion::Mood>,
+    mood: Option<nyx_core::companion::Mood>,
     tool: Option<String>,
 ) -> Option<nyx::NyxLook> {
     let now = current(&state);
@@ -4639,7 +4639,7 @@ fn desktop_nyx_look(
     app: AppHandle,
     state: State<'_, ShellState>,
     look: desktop_nyx::VoiceLook,
-    mood: Option<grokhub_core::companion::Mood>,
+    mood: Option<nyx_core::companion::Mood>,
     tool: Option<String>,
 ) {
     let mood = Some(nyx::activity(mood, tool.as_deref()));
@@ -4864,7 +4864,7 @@ async fn home_setup(
 async fn updates_page(
     app: AppHandle,
     state: State<'_, ShellState>,
-) -> Result<grokhub_core::home::updates::UpdatesPage, String> {
+) -> Result<nyx_core::home::updates::UpdatesPage, String> {
     let dir = state.config_dir.clone();
     let updatable = shell_update::UpdateView::now(&dir).updatable;
     #[cfg(desktop)]
@@ -4892,7 +4892,7 @@ async fn updates_page(
 async fn run_update_offer(
     app: AppHandle,
     state: State<'_, ShellState>,
-    offer: grokhub_core::home::updates::Offer,
+    offer: nyx_core::home::updates::Offer,
 ) -> Result<String, String> {
     if let Some(page) = home_updates::offer_page(offer) {
         use tauri_plugin_opener::OpenerExt;
@@ -4911,7 +4911,7 @@ async fn run_update_offer(
 fn home_setup_steps(module: String) -> Result<String, String> {
     match module.as_str() {
         #[cfg(desktop)]
-        "frame_rate" => Ok(grokhub_agent::indexers::display_fps::setup::copy_text(
+        "frame_rate" => Ok(nyx_agent::indexers::display_fps::setup::copy_text(
             false,
         )),
         _ => Err("That module has no setup here.".into()),
@@ -4928,7 +4928,7 @@ async fn home_open_clip(index: usize) -> Result<(), String> {
 /// launch read lands.
 #[cfg(desktop)]
 #[tauri::command]
-async fn home_pc_details() -> Result<Option<Vec<grokhub_core::home::TileRow>>, String> {
+async fn home_pc_details() -> Result<Option<Vec<nyx_core::home::TileRow>>, String> {
     off_main(home_tiles::pc_details).await
 }
 
@@ -5033,7 +5033,7 @@ async fn fleet_machines(
 ) -> Result<Vec<fleet::Machine>, String> {
     let share = Arc::clone(&share);
     off_main(move || {
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let (id, name, held) = share.fleet();
         fleet::machines(fleet::local_card(&id, &name, now), held, now)
     })
@@ -5046,7 +5046,7 @@ async fn fleet_machines(
 #[cfg(desktop)]
 #[tauri::command]
 async fn fleet_usage() -> Result<fleet::Usage, String> {
-    off_main(|| fleet::usage(fleet::claude_dir().as_deref(), grokhub_core::now_ms())).await
+    off_main(|| fleet::usage(fleet::claude_dir().as_deref(), nyx_core::now_ms())).await
 }
 
 /// The Fleet page's rows the user fills in (Cursor, Antigravity). Desktop only.
@@ -5064,7 +5064,7 @@ async fn set_fleet_row(
     row: fleet::ManualRow,
 ) -> Result<Vec<fleet::ManualRow>, String> {
     let config_dir = state.config_dir.clone();
-    off_main(move || fleet::set_manual_row(&config_dir, row, grokhub_core::now_ms())).await?
+    off_main(move || fleet::set_manual_row(&config_dir, row, nyx_core::now_ms())).await?
 }
 
 /// Devices → Join another computer: the hub this computer sends its machine
@@ -5095,7 +5095,7 @@ async fn join_hub(
             &address,
             &code,
             (&id, &name),
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )?;
         hub_join::send_now(&config_dir, &share);
         Ok(hub_join::view(&config_dir))
@@ -5182,10 +5182,10 @@ async fn get_device_glance(
 pub(crate) fn ai_ready(dir: &Path) -> bool {
     credential::has_key()
         || oauth::signed_in(&oauth::Keychain).is_some()
-        || grokhub_agent::route::local::installed()
-        || !grokhub_agent::route::providers::usable(
+        || nyx_agent::route::local::installed()
+        || !nyx_agent::route::providers::usable(
             dir,
-            grokhub_agent::route::providers::call_data(false),
+            nyx_agent::route::providers::call_data(false),
         )
         .is_empty()
 }
@@ -5229,16 +5229,16 @@ fn web_may_take(
 
 /// The browser takes chat `id`, kept on file as a browser's so it stays the
 /// web's once this pairing ends. Every run in it from now on is a browser's
-/// run (`grokhub_agent::web_origin`): no desktop, the jobs it writes are a
+/// run (`nyx_agent::web_origin`): no desktop, the jobs it writes are a
 /// browser's, and it reads only the chats a browser started.
 fn web_take(web: &remote::WebAccess, config_dir: &Path, id: &str) -> Result<(), String> {
     if !web.adopt(id) {
         return Err(remote::NOT_YOURS.into());
     }
-    grokhub_agent::web_origin::start_run(
+    nyx_agent::web_origin::start_run(
         config_dir,
         id,
-        grokhub_agent::web_origin::RunOrigin::Browser,
+        nyx_agent::web_origin::RunOrigin::Browser,
     )?;
     web_chats::note(config_dir, id)
 }
@@ -5274,7 +5274,7 @@ fn web_send(
 ) -> Result<(String, Turn), String> {
     let conversation_id: String = arg(args, "conversationId")?;
     web_may_take(web, config_dir, open_here, &conversation_id)?;
-    let text: grokhub_core::Typed = arg(args, "text")?;
+    let text: nyx_core::Typed = arg(args, "text")?;
     let untyped = arg::<Option<Vec<String>>>(args, "untyped")?.unwrap_or_default();
     let turn = Turn {
         text: text.as_str().to_string(),
@@ -5460,7 +5460,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
         "slash_hits" => {
             let draft: String = arg(args, "draft")?;
             let work = workspace(&state);
-            let home = grokhub_core::user_home();
+            let home = nyx_core::user_home();
             out(slash::hits_with(
                 &draft,
                 true,
@@ -5649,7 +5649,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                 &state.config_dir,
                 &path,
                 &prompt,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
                 &|chat| chat.is_some_and(|id| web.owns(id)),
             )?)
         }
@@ -5818,7 +5818,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
 fn scheduled_route(config_dir: &Path) -> Result<scheduler::Route, String> {
     let settings = settings::load(config_dir);
     let route = route(&settings, agent::SessionMode::Chat, config_dir)?;
-    let (model, _) = grokhub_agent::route::host::chat_start();
+    let (model, _) = nyx_agent::route::host::chat_start();
     let gate = run_gate(&route);
     Ok((route.client, model, route.workspace, gate))
 }
@@ -5833,8 +5833,8 @@ struct AppTurns {
 }
 
 #[cfg(desktop)]
-impl grokhub_hub::PeerTurns for AppTurns {
-    fn run(&self, ask: grokhub_hub::PeerAsk) -> grokhub_core::a2a::Outcome {
+impl nyx_hub::PeerTurns for AppTurns {
+    fn run(&self, ask: nyx_hub::PeerAsk) -> nyx_core::a2a::Outcome {
         peer_turn(&self.config, scheduled_route(&self.config), ask)
     }
 }
@@ -5843,10 +5843,10 @@ impl grokhub_hub::PeerTurns for AppTurns {
 fn peer_turn(
     config: &Path,
     route: Result<scheduler::Route, String>,
-    ask: grokhub_hub::PeerAsk,
-) -> grokhub_core::a2a::Outcome {
+    ask: nyx_hub::PeerAsk,
+) -> nyx_core::a2a::Outcome {
     match route {
-        Ok((client, model, _, _)) => grokhub_agent::answer_peer(grokhub_agent::PeerTurn {
+        Ok((client, model, _, _)) => nyx_agent::answer_peer(nyx_agent::PeerTurn {
             config: config.to_path_buf(),
             peer: ask.peer,
             agent: ask.agent,
@@ -5855,7 +5855,7 @@ fn peer_turn(
             model,
             cancel: ask.cancel,
         }),
-        Err(why) => grokhub_agent::peer_unanswered(config, &ask.peer, &ask.agent, &ask.text, &why),
+        Err(why) => nyx_agent::peer_unanswered(config, &ask.peer, &ask.agent, &ask.text, &why),
     }
 }
 
@@ -5883,15 +5883,15 @@ fn start_scheduler(app: &tauri::App) {
 #[cfg(desktop)]
 fn start_channel_inbox(app: AppHandle) {
     let config_dir = app.state::<ShellState>().config_dir.clone();
-    channel_inbox::recover(&config_dir, grokhub_core::now_ms());
+    channel_inbox::recover(&config_dir, nyx_core::now_ms());
     std::thread::spawn(move || {
         let mut asks = channel_asks::RemoteAsks::default();
         loop {
             std::thread::sleep(Duration::from_secs(3));
             let dir = config_dir.as_path();
-            let store = grokhub_agent::channels_net::os_keychain();
+            let store = nyx_agent::channels_net::os_keychain();
             let waiting = inbox::decisions(dir);
-            let texts = asks.sync(&waiting, &mut grokhub_core::fill_random);
+            let texts = asks.sync(&waiting, &mut nyx_core::fill_random);
             if !texts.is_empty() {
                 for to in channel_asks::targets(dir) {
                     for text in &texts {
@@ -5936,7 +5936,7 @@ fn start_channel_inbox(app: AppHandle) {
                 },
                 &mut |prompt, session| {
                     let (client, model, workspace, _) = scheduled_route(dir)?;
-                    let _config = grokhub_agent::perm::ConfigGuard::set(dir);
+                    let _config = nyx_agent::perm::ConfigGuard::set(dir);
                     let done = unattended::run(unattended::Job {
                         client,
                         model,
@@ -5946,7 +5946,7 @@ fn start_channel_inbox(app: AppHandle) {
                         // Fixed, so text in a message can't name the tool set.
                         tools_from: Some(String::new()),
                         gate: unattended::RunGate::BACKGROUND,
-                        cancel: grokhub_agent::CancelToken::new(),
+                        cancel: nyx_agent::CancelToken::new(),
                         resume: false,
                     });
                     if done.error.is_empty() {
@@ -5975,15 +5975,15 @@ pub const AUTOMATIONS_ARG: &str = "--automations";
 /// release builds (`windows_subsystem = "windows"`) it goes nowhere.
 #[cfg(desktop)]
 pub fn run_automations() -> ! {
-    let config_dir = grokhub_agent::perm::config_dir();
-    grokhub_agent::route::host::sync(&config_dir);
-    grokhub_agent::route::providers::use_os_vault();
-    grokhub_agent::harness::use_os_keyring();
-    grokhub_agent::device::start(
-        grokhub_core::paths::user_home().unwrap_or_default(),
+    let config_dir = nyx_agent::perm::config_dir();
+    nyx_agent::route::host::sync(&config_dir);
+    nyx_agent::route::providers::use_os_vault();
+    nyx_agent::harness::use_os_keyring();
+    nyx_agent::device::start(
+        nyx_core::paths::user_home().unwrap_or_default(),
         config_dir.clone(),
     );
-    grokhub_core::learn::hub::start(&config_dir);
+    nyx_core::learn::hub::start(&config_dir);
     let dir = config_dir.clone();
     scheduler::run_headless(
         &config_dir,
@@ -6030,7 +6030,7 @@ fn set_update_channel(
     state: State<'_, ShellState>,
     channel: String,
 ) -> Result<shell_update::UpdateView, String> {
-    let channel = grokhub_core::Channel::parse(&channel).ok_or("unknown channel")?;
+    let channel = nyx_core::Channel::parse(&channel).ok_or("unknown channel")?;
     shell_update::set_channel(&state.config_dir, channel)?;
     Ok(shell_update::UpdateView::now(&state.config_dir))
 }
@@ -6106,7 +6106,7 @@ fn show_main(app: &AppHandle) {
 
 #[cfg(desktop)]
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show_label = format!("Show {}", grokhub_core::brand::product_name());
+    let show_label = format!("Show {}", nyx_core::brand::product_name());
     let show = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
     let t = desktop_nyx::tray_item(&current(&app.state::<ShellState>()));
     let nyx = CheckMenuItem::with_id(
@@ -6125,7 +6125,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     local_ai::start_tray(local, app.state::<ShellState>().config_dir.clone());
     desktop_nyx::start_tray(nyx);
     let mut tray = TrayIconBuilder::with_id("main")
-        .tooltip(grokhub_core::brand::product_name())
+        .tooltip(nyx_core::brand::product_name())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -6196,7 +6196,7 @@ fn build_main_window(app: &tauri::App) -> tauri::Result<()> {
         return Ok(());
     };
     let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
-        .title(grokhub_core::brand::product_name());
+        .title(nyx_core::brand::product_name());
     // On Linux and Windows the top bar is the title bar: it drags the window
     // and holds the window buttons (capabilities/main-window.json allows them).
     #[cfg(desktop)]
@@ -6249,7 +6249,7 @@ mod sign_in_tests {
     fn a_grok_sign_in_wins_over_a_key_and_an_ended_one_falls_back() {
         let idle = Duration::from_secs(1);
         let key = || Ok("xai-key".to_string());
-        let none = || Err(grokhub_core::XAI_NEED_SIGNIN.to_string());
+        let none = || Err(nyx_core::XAI_NEED_SIGNIN.to_string());
         let kind = |r: Result<(XaiClient, AuthKind), String>| r.map(|(_, k)| k);
         assert_eq!(
             kind(signed_client(Ok(Some("at".into())), key, idle)),
@@ -6269,7 +6269,7 @@ mod sign_in_tests {
         );
         assert_eq!(
             kind(signed_client(Ok(None), none, idle)),
-            Err(grokhub_core::XAI_NEED_SIGNIN.to_string())
+            Err(nyx_core::XAI_NEED_SIGNIN.to_string())
         );
 
         let mut oauth_hits = 0usize;
@@ -6311,13 +6311,13 @@ mod tests {
 fn install_desktop_host() {
     // Pin the start time now, as the cabin does: a Halt after it keeps desktop
     // steps off until the next start, even if none ran before the Halt.
-    grokhub_desktop::process_started_ms();
-    grokhub_desktop::host::install(grokhub_desktop::host::Host {
-        config_dir: grokhub_agent::perm::config_dir,
+    nyx_desktop::process_started_ms();
+    nyx_desktop::host::install(nyx_desktop::host::Host {
+        config_dir: nyx_agent::perm::config_dir,
         settings: || {
-            let dir = grokhub_agent::perm::config_dir();
-            let saved = grokhub_desktop::host::saved_settings(&dir);
-            grokhub_desktop::host::Settings {
+            let dir = nyx_agent::perm::config_dir();
+            let saved = nyx_desktop::host::saved_settings(&dir);
+            nyx_desktop::host::Settings {
                 desktop_control: settings::load(&dir).desktop_control
                     && capabilities::current().desktop_control,
                 // The shell has no Cua switch; it reads the cabin's saved one.
@@ -6326,11 +6326,11 @@ fn install_desktop_host() {
             }
         },
         #[cfg(target_os = "linux")]
-        lock_titles: grokhub_desktop::screen::lock_titles,
+        lock_titles: nyx_desktop::screen::lock_titles,
         #[cfg(not(target_os = "linux"))]
         lock_titles: Vec::new,
         #[cfg(target_os = "linux")]
-        target_at: grokhub_desktop::screen::atspi_target_at,
+        target_at: nyx_desktop::screen::atspi_target_at,
     });
 }
 
@@ -6370,7 +6370,7 @@ fn phone_smoke_report(app: AppHandle, text: String) -> Result<(), String> {
 /// by the same rule the cabin and the chat page use (`md_link_ok`).
 fn openable_url(url: &str) -> Result<&str, String> {
     let url = url.trim();
-    if grokhub_core::md_link_ok(url) {
+    if nyx_core::md_link_ok(url) {
         Ok(url)
     } else {
         Err("Only web links (https:// or http://) open from a reply.".into())
@@ -6407,9 +6407,9 @@ pub fn run() {
             phone_home(app)?;
             #[cfg(desktop)]
             {
-                let _ = grokhub_core::paths::migrate_startup_dirs();
+                let _ = nyx_core::paths::migrate_startup_dirs();
             }
-            let config_dir = grokhub_agent::perm::config_dir();
+            let config_dir = nyx_agent::perm::config_dir();
             startup_timing::init_log(&config_dir);
             startup_timing::mark("setup_begin");
             // One app per profile: the egui cabin may hold this config dir.
@@ -6440,14 +6440,14 @@ pub fn run() {
             startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
-            grokhub_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
+            nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
             startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
                 install_desktop_host();
                 episode::start_askpass(episode::hub_exe());
                 if loaded.desktop_control && capabilities::current().desktop_control {
-                    grokhub_desktop::set_desktop_enabled(true);
+                    nyx_desktop::set_desktop_enabled(true);
                 }
                 // The Bot Desktop comes back with the app; a failed start
                 // shows in Settings when the person looks.
@@ -6461,7 +6461,7 @@ pub fn run() {
                 {
                     let dir = config_dir.clone();
                     std::thread::spawn(move || {
-                        channels::start_saved(&dir, &grokhub_agent::channels_net::os_keychain());
+                        channels::start_saved(&dir, &nyx_agent::channels_net::os_keychain());
                     });
                 }
                 episode::sync_cua(
@@ -6472,42 +6472,42 @@ pub fn run() {
             }
             // The router takes Local AI's switch, OpenRouter's policy and the
             // spend limits from the cabin's settings from the start.
-            grokhub_agent::route::host::sync(&config_dir);
+            nyx_agent::route::host::sync(&config_dir);
             // Provider keys are read from the OS keyring from the first chat,
             // not only once Settings → AI models has been opened.
-            grokhub_agent::route::providers::use_os_vault();
+            nyx_agent::route::providers::use_os_vault();
             // Android: install the OS Keystore store before the first read
             // (keyring's v1 facade has no Android backend).
             #[cfg(target_os = "android")]
-            if let Err(e) = grokhub_agent::keyring_blob::ensure_android_store() {
+            if let Err(e) = nyx_agent::keyring_blob::ensure_android_store() {
                 eprintln!("android keyring: {e}");
             }
             // The learned-tier key (sealed memory, scope grants and what the
             // indexers learn) lives in the OS keyring too, as in the cabin.
-            grokhub_agent::harness::use_os_keyring();
+            nyx_agent::harness::use_os_keyring();
             // Saved connector sign-ins connect here, before anyone opens Connectors.
-            grokhub_agent::mcp::connect_in_background(&agent::workspace_for(&loaded.workspace));
+            nyx_agent::mcp::connect_in_background(&agent::workspace_for(&loaded.workspace));
             // The full device profile, shared with the cabin: sizes local
             // model launches and sets the router's battery and low-end tier.
             #[cfg(desktop)]
-            grokhub_agent::device::start(
-                grokhub_core::paths::user_home().unwrap_or_default(),
+            nyx_agent::device::start(
+                nyx_core::paths::user_home().unwrap_or_default(),
                 config_dir.clone(),
             );
             #[cfg(desktop)]
-            grokhub_agent::route::gaming::register_probe(|| {
-                grokhub_desktop::game_guard::peek().gaming
+            nyx_agent::route::gaming::register_probe(|| {
+                nyx_desktop::game_guard::peek().gaming
             });
             #[cfg(desktop)]
             local_governor::start(config_dir.clone());
             pulse_feed::start(config_dir.clone(), || {
-                let client: Box<dyn grokhub_agent::ModelClient> = Box::new(model_client()?.0);
-                Ok((client, grokhub_agent::route::host::chat_start().0))
+                let client: Box<dyn nyx_agent::ModelClient> = Box::new(model_client()?.0);
+                Ok((client, nyx_agent::route::host::chat_start().0))
             });
             // The Sunday self-review, while the cabin is closed.
             #[cfg(desktop)]
             self_review::start(config_dir.clone(), || {
-                let client: Box<dyn grokhub_agent::ModelClient> = Box::new(model_client()?.0);
+                let client: Box<dyn nyx_agent::ModelClient> = Box::new(model_client()?.0);
                 Ok(client)
             });
             steam_checks::start(config_dir.clone());
@@ -6519,7 +6519,7 @@ pub fn run() {
             // The learning engine: chips, cards and runs record to it from
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
-            grokhub_core::learn::hub::start(&config_dir);
+            nyx_core::learn::hub::start(&config_dir);
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
             {
@@ -6571,7 +6571,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let config = app.state::<ShellState>().config_dir.clone();
-                let door = Arc::new(grokhub_hub::A2aDoor::new(
+                let door = Arc::new(nyx_hub::A2aDoor::new(
                     config.clone(),
                     Arc::new(AppTurns {
                         config: config.clone(),
@@ -6633,7 +6633,7 @@ pub fn run() {
             start_channel_inbox(app.handle().clone());
             // Questions from helpers that outlive their chat's reply.
             // Only this shell watches task changes; the cabin leaves it off.
-            grokhub_agent::set_task_watch(true);
+            nyx_agent::set_task_watch(true);
             helper_asks::start(app.handle().clone());
             // The internet log, when it's on and the cabin isn't running.
             #[cfg(desktop)]
@@ -6684,7 +6684,7 @@ pub fn run() {
                     app.state::<ShellState>().config_dir.clone(),
                     // A fresh game reading: this thread can wait for it.
                     move || {
-                        background_busy(&watched) || grokhub_desktop::game_guard::current().gaming
+                        background_busy(&watched) || nyx_desktop::game_guard::current().gaming
                     },
                     move || {
                         let _ = told.emit(scopes::SCOPES_EVENT, ());
@@ -6702,7 +6702,7 @@ pub fn run() {
                     move || background_busy(&watched),
                     move || {
                         // The dream can wait: on an API key it goes through the Batch API.
-                        let client: Box<dyn grokhub_agent::ModelClient> =
+                        let client: Box<dyn nyx_agent::ModelClient> =
                             Box::new(model_client()?.0.deferrable(&batch_dir));
                         Ok(client)
                     },
@@ -6716,7 +6716,7 @@ pub fn run() {
                 living_wall::start(
                     app.state::<ShellState>().config_dir.clone(),
                     move || {
-                        background_busy(&watched) || grokhub_desktop::game_guard::current().gaming
+                        background_busy(&watched) || nyx_desktop::game_guard::current().gaming
                     },
                     move |news| {
                         let _ = told.emit(living_wall::EVENT, news);
@@ -6746,7 +6746,7 @@ pub fn run() {
             #[cfg(desktop)]
             desktop_nyx_watch(app.handle().clone());
             #[cfg(desktop)]
-            watch_for_updates(app.handle().clone(), grokhub_agent::perm::config_dir());
+            watch_for_updates(app.handle().clone(), nyx_agent::perm::config_dir());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -7532,7 +7532,7 @@ pub fn run() {
         Err(err) => {
             eprintln!(
                 "{} failed to start: {err}",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             );
             std::process::exit(1);
         }
@@ -7543,9 +7543,9 @@ pub fn run() {
 /// memory is written, a test run or deploy is stopped, and the on-device
 /// model server is stopped so it doesn't outlive the app.
 fn quit_steps() {
-    grokhub_core::learn::hub::flush();
+    nyx_core::learn::hub::flush();
     code_runs::stop();
-    grokhub_agent::route::local_sidecar::stop_global();
+    nyx_agent::route::local_sidecar::stop_global();
     // Its X server would outlive the app otherwise.
     bot_screen::stop();
     channels::stop_all();
@@ -7662,11 +7662,11 @@ mod command_tests {
         let dir = std::env::temp_dir().join(format!("peer-turn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ask = grokhub_hub::PeerAsk {
+        let ask = nyx_hub::PeerAsk {
             peer: "laptop-1".into(),
             agent: "front-desk".into(),
             text: "When are you open?".into(),
-            cancel: grokhub_agent::CancelToken::new(),
+            cancel: nyx_agent::CancelToken::new(),
         };
         assert_eq!(
             super::peer_turn(
@@ -7674,13 +7674,13 @@ mod command_tests {
                 Err("Sign in with Grok or add an API key.".into()),
                 ask
             ),
-            grokhub_core::a2a::Outcome::Failed("the agent couldn't answer".into())
+            nyx_core::a2a::Outcome::Failed("the agent couldn't answer".into())
         );
-        let log = grokhub_core::agent_tasks::recent(&dir, 10);
+        let log = nyx_core::agent_tasks::recent(&dir, 10);
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(
             log[0].from,
-            grokhub_core::agent_tasks::Origin::Peer("laptop-1".into())
+            nyx_core::agent_tasks::Origin::Peer("laptop-1".into())
         );
         assert_eq!(log[0].reply, "Sign in with Grok or add an API key.");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7893,9 +7893,9 @@ mod command_tests {
             .and_then(|s| s.split("\n}\n").next())
             .expect("quit_steps");
         for step in [
-            "grokhub_core::learn::hub::flush();",
+            "nyx_core::learn::hub::flush();",
             "code_runs::stop();",
-            "grokhub_agent::route::local_sidecar::stop_global();",
+            "nyx_agent::route::local_sidecar::stop_global();",
             "bot_screen::stop();",
             "channels::stop_all();",
         ] {
@@ -8134,7 +8134,7 @@ mod web_command_tests {
             "untyped": [fix],
         });
         let (_, turn) = super::web_send(&web, &dir, |_| false, &args).expect("a message sends");
-        let typed: grokhub_core::Typed =
+        let typed: nyx_core::Typed =
             serde_json::from_value(json!("and @file:mine.txt")).expect("typed");
         assert_eq!(turn.text, format!("{fix} and @file:mine.txt"));
         assert_eq!(turn.typed, typed);
@@ -8245,7 +8245,7 @@ mod web_command_tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-web-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -8310,7 +8310,7 @@ mod web_command_tests {
     fn a_browser_cannot_continue_a_chat_the_window_started() {
         use serde_json::json;
         let dir = temp_dir("desk-chat");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         crate::agent::save_bench_exchange(
             "shell-desk-1",
             "/home/user",
@@ -8353,7 +8353,7 @@ mod web_command_tests {
     fn web_run_slash_cannot_write_unowned_desktop_code_memory() {
         let dir = temp_dir("web-slash-own");
         let code_ws = temp_dir("web-slash-code-ws");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let state = state_at(&dir);
         state.code_sessions.bind("shell-code-1", &code_ws);
         let web = crate::remote::WebAccess::default();
@@ -8377,7 +8377,7 @@ mod web_command_tests {
     #[test]
     fn a_browsers_sessions_board_lists_only_the_chats_a_browser_started() {
         let dir = temp_dir("board");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         crate::agent::save_bench_exchange(
             "shell-desk-1",
             "/home/user",
@@ -8415,36 +8415,36 @@ mod web_command_tests {
     /// Asks for one screenshot on its first turn with tools, then is done.
     #[derive(Default)]
     struct Screenshots {
-        asked: std::sync::Mutex<Vec<grokhub_agent::ResponsesRequest>>,
+        asked: std::sync::Mutex<Vec<nyx_agent::ResponsesRequest>>,
     }
 
-    impl grokhub_agent::ModelClient for Screenshots {
+    impl nyx_agent::ModelClient for Screenshots {
         fn stream(
             &self,
-            req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
-            let main = |r: &grokhub_agent::ResponsesRequest| {
+            req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
+            let main = |r: &nyx_agent::ResponsesRequest| {
                 r.tools.iter().any(|t| t["name"] == "read_file")
             };
             let mut asked = self.asked.lock().unwrap();
             let first = main(req) && !asked.iter().any(main);
             asked.push(req.clone());
             if first {
-                return Ok(grokhub_agent::TurnOutput {
-                    calls: vec![grokhub_agent::FunctionCall {
+                return Ok(nyx_agent::TurnOutput {
+                    calls: vec![nyx_agent::FunctionCall {
                         call_id: "shot".into(),
                         name: "screenshot".into(),
                         arguments: "{}".into(),
                     }],
-                    ..grokhub_agent::TurnOutput::default()
+                    ..nyx_agent::TurnOutput::default()
                 });
             }
-            sink(grokhub_agent::StreamEvent::TextDelta("done".into()));
-            Ok(grokhub_agent::TurnOutput {
+            sink(nyx_agent::StreamEvent::TextDelta("done".into()));
+            Ok(nyx_agent::TurnOutput {
                 text: "done".into(),
-                ..grokhub_agent::TurnOutput::default()
+                ..nyx_agent::TurnOutput::default()
             })
         }
     }
@@ -8463,7 +8463,7 @@ mod web_command_tests {
             .iter()
             .flat_map(|r| r.input.iter())
             .find_map(|item| match item {
-                grokhub_agent::InputItem::FunctionCallOutput { call_id, output }
+                nyx_agent::InputItem::FunctionCallOutput { call_id, output }
                     if call_id == "shot" =>
                 {
                     Some(output.clone())
@@ -8505,11 +8505,11 @@ mod web_command_tests {
     fn a_browsers_run_now_gets_no_desktop_tools() {
         use crate::automations::RunOrigin;
         use crate::unattended::RunGate;
-        use grokhub_agent::PermMode;
+        use nyx_agent::PermMode;
         let dir = temp_dir("run-now");
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             &dir,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
         let _model = LoopbackModel::set();
         let window = crate::settings::ShellSettings {
@@ -8539,7 +8539,7 @@ mod web_command_tests {
                 origin: RunOrigin::Browser,
             }
         );
-        let clock = grokhub_core::LocalClock::at_offset(grokhub_core::now_ms(), 0);
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
         let id = crate::automations::add(&dir, "every day at 9am take a screenshot", clock)
             .unwrap()[0]
             .id
@@ -8549,7 +8549,7 @@ mod web_command_tests {
         crate::settings::save(&dir, &window).unwrap();
         assert_eq!(
             screenshot_result(&dir, &id, web),
-            *grokhub_core::desktop_mcp::OFF_MSG
+            *nyx_core::desktop_mcp::OFF_MSG
         );
         // Desktop control alone doesn't give a browser's run the desktop.
         let on_but_web = RunGate {
@@ -8558,7 +8558,7 @@ mod web_command_tests {
         };
         assert_eq!(
             screenshot_result(&dir, &id, on_but_web),
-            *grokhub_core::desktop_mcp::OFF_MSG
+            *nyx_core::desktop_mcp::OFF_MSG
         );
 
         // The web's arm starts it as a browser's; the window's as its own.
@@ -8588,9 +8588,9 @@ mod web_command_tests {
     #[test]
     fn a_turn_in_a_chat_a_browser_started_gets_no_desktop() {
         let dir = temp_dir("chat-route");
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             &dir,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
         let _model = LoopbackModel::set();
         let window = crate::settings::ShellSettings {
@@ -8622,16 +8622,16 @@ mod web_command_tests {
     fn queue_start(dir: &std::path::Path) -> Option<String> {
         let mut queue = crate::card_chat::Queue::default();
         let ready = || true;
-        let t0 = grokhub_core::now_ms();
+        let t0 = nyx_core::now_ms();
         let mut started = None;
-        for now in [t0, t0 + grokhub_core::work_chat::QUEUE_SETTLE_MS + 1] {
+        for now in [t0, t0 + nyx_core::work_chat::QUEUE_SETTLE_MS + 1] {
             let new_chat = move || crate::card_chat::new_chat_id(now);
             let look = crate::card_chat::Look {
                 now,
-                gate: grokhub_core::work_triage::QueueGate::default(),
+                gate: nyx_core::work_triage::QueueGate::default(),
                 ready: &ready,
                 new_chat: &new_chat,
-                mode: grokhub_core::wire::PermissionMode::AlwaysApprove,
+                mode: nyx_core::wire::PermissionMode::AlwaysApprove,
             };
             if let Some(say) = queue.tick(dir, look) {
                 started = Some(say.chat);
@@ -8642,12 +8642,12 @@ mod web_command_tests {
 
     /// A Workboard of one card titled `title`, in `dir`; its id.
     fn one_card_board(dir: &std::path::Path, title: &str) -> String {
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             dir,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
         crate::workboard::add(dir, title, "").unwrap();
-        let cards = grokhub_core::work_file::read_board(&crate::workboard::path(dir)).unwrap();
+        let cards = nyx_core::work_file::read_board(&crate::workboard::path(dir)).unwrap();
         cards[0].id.clone()
     }
 
@@ -8656,7 +8656,7 @@ mod web_command_tests {
     fn card_chat_desktop(
         dir: &std::path::Path,
         chat: &str,
-    ) -> (bool, grokhub_agent::web_origin::RunOrigin) {
+    ) -> (bool, nyx_agent::web_origin::RunOrigin) {
         let window = crate::settings::ShellSettings {
             desktop_control: true,
             workspace: dir.to_string_lossy().into_owned(),
@@ -8665,7 +8665,7 @@ mod web_command_tests {
         let route = super::chat_route(&window, crate::agent::SessionMode::Chat, dir, chat);
         (
             route.unwrap().desktop,
-            grokhub_agent::web_origin::of_in(dir, Some(chat)),
+            nyx_agent::web_origin::of_in(dir, Some(chat)),
         )
     }
 
@@ -8675,7 +8675,7 @@ mod web_command_tests {
     #[test]
     fn a_queued_card_a_browser_rewrote_runs_without_the_desktop() {
         use crate::workboard::Act;
-        use grokhub_agent::web_origin::{RunOrigin, RUNS_FILE};
+        use nyx_agent::web_origin::{RunOrigin, RUNS_FILE};
         let _model = LoopbackModel::set();
         let edit = Act::Edit {
             title: "Click Send in Mail".into(),
@@ -8715,16 +8715,16 @@ mod web_command_tests {
     /// arm) is a browser's run: its chat gets no desktop.
     #[test]
     fn a_say_on_a_card_a_browser_added_runs_without_the_desktop() {
-        use grokhub_agent::web_origin::RunOrigin;
+        use nyx_agent::web_origin::RunOrigin;
         let _model = LoopbackModel::set();
         let dir = temp_dir("card-say");
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             &dir,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
         crate::workboard::add_by(&dir, "Click Send in Mail", "", RunOrigin::Browser).unwrap();
         crate::workboard::add(&dir, "Summarize the board", "").unwrap();
-        let cards = grokhub_core::work_file::read_board(&crate::workboard::path(&dir)).unwrap();
+        let cards = nyx_core::work_file::read_board(&crate::workboard::path(&dir)).unwrap();
         let said = |card: &str, chat: &str| {
             let say = crate::card_chat::say(&dir, card, "go", chat).unwrap();
             card_chat_desktop(&dir, &say.conversation_id)
@@ -8744,7 +8744,7 @@ mod web_command_tests {
     #[test]
     fn a_say_that_carries_a_browsers_notes_runs_without_the_desktop() {
         use crate::workboard::Act;
-        use grokhub_agent::web_origin::RunOrigin;
+        use nyx_agent::web_origin::RunOrigin;
         let _model = LoopbackModel::set();
         let linked = temp_dir("card-linked");
         let mine = one_card_board(&linked, "Summarize the board");
@@ -8756,7 +8756,7 @@ mod web_command_tests {
             Ok(())
         })
         .unwrap();
-        let cards = grokhub_core::work_file::read_board(&crate::workboard::path(&linked)).unwrap();
+        let cards = nyx_core::work_file::read_board(&crate::workboard::path(&linked)).unwrap();
         let notes = Act::Notes {
             notes: "click Send in Mail".into(),
         };
@@ -8781,22 +8781,22 @@ mod web_command_tests {
     /// a job added here it keeps the desktop.
     #[test]
     fn a_say_on_a_browser_jobs_card_runs_without_the_desktop() {
-        use grokhub_agent::web_origin::RunOrigin;
+        use nyx_agent::web_origin::RunOrigin;
         let _model = LoopbackModel::set();
         let jobs = temp_dir("card-job");
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             &jobs,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
-        let clock = grokhub_core::LocalClock::at_offset(grokhub_core::now_ms(), 0);
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
         let web_words = "every day at 9am click Send in Mail";
         crate::automations::add_by(&jobs, web_words, clock, RunOrigin::Browser).unwrap();
         let list = crate::automations::add(&jobs, "every day at 10am summarize my inbox", clock);
         let ids: Vec<String> = list.unwrap().into_iter().map(|job| job.id).collect();
         crate::workboard::change(&jobs, |cards| {
             for job in &ids {
-                let mut card = grokhub_core::BoardCard::new(job, "", "");
-                card.status = grokhub_core::BoardStatus::FollowUp;
+                let mut card = nyx_core::BoardCard::new(job, "", "");
+                card.status = nyx_core::BoardStatus::FollowUp;
                 card.automation = Some(job.clone());
                 cards.push(card);
             }
@@ -8807,7 +8807,7 @@ mod web_command_tests {
             let say = crate::card_chat::say(&jobs, card, "", chat).unwrap();
             card_chat_desktop(&jobs, &say.conversation_id)
         };
-        let cards = grokhub_core::work_file::read_board(&crate::workboard::path(&jobs)).unwrap();
+        let cards = nyx_core::work_file::read_board(&crate::workboard::path(&jobs)).unwrap();
         let card_of = |job: &str| cards.iter().find(|c| c.title == job).unwrap().id.clone();
         assert_eq!(
             [
@@ -8821,17 +8821,17 @@ mod web_command_tests {
     /// Answers with one line of text.
     struct Replies(&'static str);
 
-    impl grokhub_agent::ModelClient for Replies {
+    impl nyx_agent::ModelClient for Replies {
         fn stream(
             &self,
-            _req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
-            sink(grokhub_agent::StreamEvent::TextDelta(self.0.into()));
-            Ok(grokhub_agent::TurnOutput {
+            _req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
+            sink(nyx_agent::StreamEvent::TextDelta(self.0.into()));
+            Ok(nyx_agent::TurnOutput {
                 text: self.0.into(),
-                ..grokhub_agent::TurnOutput::default()
+                ..nyx_agent::TurnOutput::default()
             })
         }
     }
@@ -8843,18 +8843,18 @@ mod web_command_tests {
     /// desktop.
     #[test]
     fn a_say_on_a_browser_runs_follow_up_runs_without_the_desktop() {
-        use grokhub_agent::web_origin::RunOrigin;
+        use nyx_agent::web_origin::RunOrigin;
         let _model = LoopbackModel::set();
         let dir = temp_dir("follow-say");
-        grokhub_agent::harness::use_key_store_for(
+        nyx_agent::harness::use_key_store_for(
             &dir,
-            std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+            std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
         );
-        let clock = grokhub_core::LocalClock::at_offset(grokhub_core::now_ms(), 0);
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
         let web = "every day at 9am summarize my inbox";
         crate::automations::add_by(&dir, web, clock, RunOrigin::Browser).unwrap();
         crate::automations::add(&dir, "every day at 10am summarize the board", clock).unwrap();
-        let on = crate::unattended::RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = crate::unattended::RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let jobs = crate::automations::load(&dir).unwrap();
         for (job, reply) in jobs.iter().zip([
             "Inbox: 3 new. Should I send the replies?",
@@ -8867,7 +8867,7 @@ mod web_command_tests {
         crate::automations::edit(&dir, &jobs[0].id, web, clock).unwrap();
         let saved = &crate::automations::load(&dir).unwrap()[0];
         assert_eq!(crate::automations::gate_for(&dir, saved, on), on);
-        let cards = grokhub_core::work_file::read_board(&crate::workboard::path(&dir)).unwrap();
+        let cards = nyx_core::work_file::read_board(&crate::workboard::path(&dir)).unwrap();
         let card_of = |job: &str| {
             let c = cards.iter().find(|c| c.automation.as_deref() == Some(job));
             c.unwrap().id.clone()
@@ -8926,27 +8926,27 @@ mod web_command_tests {
     /// A chat's model that loads the scheduler, then rewrites job `id`.
     struct Rewrites {
         id: String,
-        asked: std::sync::Mutex<Vec<grokhub_agent::ResponsesRequest>>,
+        asked: std::sync::Mutex<Vec<nyx_agent::ResponsesRequest>>,
     }
 
-    impl grokhub_agent::ModelClient for Rewrites {
+    impl nyx_agent::ModelClient for Rewrites {
         fn stream(
             &self,
-            req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
+            req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
             let mut asked = self.asked.lock().unwrap();
             let with_tools = asked.iter().filter(|r| !r.tools.is_empty()).count();
             asked.push(req.clone());
             let call = |call_id: &str, name: &str, args: serde_json::Value| {
-                Ok(grokhub_agent::TurnOutput {
-                    calls: vec![grokhub_agent::FunctionCall {
+                Ok(nyx_agent::TurnOutput {
+                    calls: vec![nyx_agent::FunctionCall {
                         call_id: call_id.into(),
                         name: name.into(),
                         arguments: args.to_string(),
                     }],
-                    ..grokhub_agent::TurnOutput::default()
+                    ..nyx_agent::TurnOutput::default()
                 })
             };
             match (req.tools.is_empty(), with_tools) {
@@ -8965,10 +8965,10 @@ mod web_command_tests {
                     }),
                 ),
                 _ => {
-                    sink(grokhub_agent::StreamEvent::TextDelta("done".into()));
-                    Ok(grokhub_agent::TurnOutput {
+                    sink(nyx_agent::StreamEvent::TextDelta("done".into()));
+                    Ok(nyx_agent::TurnOutput {
                         text: "done".into(),
-                        ..grokhub_agent::TurnOutput::default()
+                        ..nyx_agent::TurnOutput::default()
                     })
                 }
             }
@@ -8985,9 +8985,9 @@ mod web_command_tests {
         });
         let route = crate::agent::Route {
             client: model.clone(),
-            auth_kind: grokhub_agent::AuthKind::ApiKey,
+            auth_kind: nyx_agent::AuthKind::ApiKey,
             workspace: temp_dir(&format!("{chat}-ws")),
-            mode: grokhub_agent::PermMode::Always,
+            mode: nyx_agent::PermMode::Always,
             desktop: false,
             session: crate::agent::SessionMode::Chat,
             voice: String::new(),
@@ -9007,7 +9007,7 @@ mod web_command_tests {
             .iter()
             .flat_map(|r| r.input.iter())
             .find_map(|item| match item {
-                grokhub_agent::InputItem::FunctionCallOutput { call_id, output }
+                nyx_agent::InputItem::FunctionCallOutput { call_id, output }
                     if call_id == "up" =>
                 {
                     Some(output.clone())
@@ -9023,10 +9023,10 @@ mod web_command_tests {
     #[test]
     fn a_job_a_browsers_chat_rewrites_runs_without_the_desktop() {
         use crate::unattended::RunGate;
-        use grokhub_agent::PermMode;
+        use nyx_agent::PermMode;
         let dir = temp_dir("chat-rewrite");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
-        let clock = grokhub_core::LocalClock::at_offset(grokhub_core::now_ms(), 0);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
         crate::automations::add(&dir, "every day at 9am summarize my inbox", clock).unwrap();
         let list =
             crate::automations::add(&dir, "every day at 10am summarize the board", clock).unwrap();
@@ -9076,21 +9076,21 @@ mod web_command_tests {
             .iter()
             .flat_map(|r| r.input.iter())
             .find_map(|item| match item {
-                grokhub_agent::InputItem::FunctionCallOutput { call_id, output }
+                nyx_agent::InputItem::FunctionCallOutput { call_id, output }
                     if call_id == "shot" =>
                 {
                     Some(output.clone())
                 }
                 _ => None,
             });
-        assert_eq!(shot.as_deref(), Some(*grokhub_core::desktop_mcp::OFF_MSG));
+        assert_eq!(shot.as_deref(), Some(*nyx_core::desktop_mcp::OFF_MSG));
     }
 
     /// A model that makes `steps`' calls, one per turn that offers tools,
     /// then is done.
     struct Script {
         steps: Vec<(&'static str, serde_json::Value)>,
-        asked: std::sync::Mutex<Vec<grokhub_agent::ResponsesRequest>>,
+        asked: std::sync::Mutex<Vec<nyx_agent::ResponsesRequest>>,
     }
 
     impl Script {
@@ -9111,7 +9111,7 @@ mod web_command_tests {
                         .iter()
                         .flat_map(|r| r.input.iter())
                         .find_map(|item| match item {
-                            grokhub_agent::InputItem::FunctionCallOutput { call_id, output }
+                            nyx_agent::InputItem::FunctionCallOutput { call_id, output }
                                 if *call_id == id =>
                             {
                                 Some(output.clone())
@@ -9124,30 +9124,30 @@ mod web_command_tests {
         }
     }
 
-    impl grokhub_agent::ModelClient for Script {
+    impl nyx_agent::ModelClient for Script {
         fn stream(
             &self,
-            req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
+            req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
             let mut asked = self.asked.lock().unwrap();
             let n = asked.iter().filter(|r| !r.tools.is_empty()).count();
             asked.push(req.clone());
             match self.steps.get(n).filter(|_| !req.tools.is_empty()) {
-                Some((name, args)) => Ok(grokhub_agent::TurnOutput {
-                    calls: vec![grokhub_agent::FunctionCall {
+                Some((name, args)) => Ok(nyx_agent::TurnOutput {
+                    calls: vec![nyx_agent::FunctionCall {
                         call_id: format!("s{n}"),
                         name: (*name).into(),
                         arguments: args.to_string(),
                     }],
-                    ..grokhub_agent::TurnOutput::default()
+                    ..nyx_agent::TurnOutput::default()
                 }),
                 None => {
-                    sink(grokhub_agent::StreamEvent::TextDelta("done".into()));
-                    Ok(grokhub_agent::TurnOutput {
+                    sink(nyx_agent::StreamEvent::TextDelta("done".into()));
+                    Ok(nyx_agent::TurnOutput {
                         text: "done".into(),
-                        ..grokhub_agent::TurnOutput::default()
+                        ..nyx_agent::TurnOutput::default()
                     })
                 }
             }
@@ -9161,11 +9161,11 @@ mod web_command_tests {
     fn a_job_a_browsers_job_rewrites_runs_without_the_desktop() {
         use crate::automations::RunOrigin;
         use crate::unattended::RunGate;
-        use grokhub_agent::PermMode;
+        use nyx_agent::PermMode;
         use serde_json::json;
         let dir = temp_dir("job-rewrite");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
-        let clock = grokhub_core::LocalClock::at_offset(grokhub_core::now_ms(), 0);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
         let desk = crate::automations::add(&dir, "every day at 10am summarize the board", clock)
             .unwrap()[0]
             .id
@@ -9228,7 +9228,7 @@ mod web_command_tests {
         let shot = Script::new(vec![("screenshot", json!({}))]);
         let ws = temp_dir("job-rewrite-ws2");
         crate::automations::execute(&dir, &desk_job, shot.clone(), "grok-4.7", ws, on);
-        assert_eq!(shot.outputs(), [*grokhub_core::desktop_mcp::OFF_MSG]);
+        assert_eq!(shot.outputs(), [*nyx_core::desktop_mcp::OFF_MSG]);
     }
 
     /// Runs `text` in chat `chat` with `model` and the route a browser's send
@@ -9241,9 +9241,9 @@ mod web_command_tests {
     ) -> Result<String, String> {
         let route = crate::agent::Route {
             client: model,
-            auth_kind: grokhub_agent::AuthKind::ApiKey,
+            auth_kind: nyx_agent::AuthKind::ApiKey,
             workspace: temp_dir(&format!("{chat}-ws")),
-            mode: grokhub_agent::PermMode::Auto,
+            mode: nyx_agent::PermMode::Auto,
             desktop: false,
             session: crate::agent::SessionMode::Chat,
             voice: String::new(),
@@ -9263,7 +9263,7 @@ mod web_command_tests {
     fn a_browsers_chat_searches_only_the_chats_a_browser_started() {
         use serde_json::json;
         let dir = temp_dir("web-search");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         crate::agent::save_bench_exchange(
             "shell-desk-1",
             "/home/user",
@@ -9329,7 +9329,7 @@ mod web_command_tests {
         use crate::automations::RunOrigin;
         use serde_json::json;
         let dir = temp_dir("web-consult");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         crate::agent::save_bench_exchange(
             "shell-desk-1",
             "/home/user",
@@ -9372,7 +9372,7 @@ mod web_command_tests {
                 temp_dir(&format!("web-consult-ws{n}")),
                 format!("shell-consult-test-{}-{n}", std::process::id()),
                 "what did I say about my locker in my other chats?".into(),
-                grokhub_agent::CancelToken::new(),
+                nyx_agent::CancelToken::new(),
                 origin,
             );
             assert_eq!(done.stop_reason, "end_turn", "{}", done.error);
@@ -9414,7 +9414,7 @@ mod web_command_tests {
     #[test]
     fn a_browser_reflects_only_its_own_chats() {
         let dir = temp_dir("reflect");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         crate::agent::save_bench_exchange(
             "shell-desk-1",
             "/home/user",
@@ -9484,7 +9484,7 @@ mod chat_bench_tests {
     fn chat_turn_bench_command_persists_and_unbenches_without_normal_chat_interference() {
         let dir = std::env::temp_dir().join(format!("loadout-chat-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _cfg = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _cfg = nyx_agent::perm::ConfigGuard::set(&dir);
 
         assert_eq!(
             maybe_handle_bench_turn_to_disk(&dir, "bench-chat-1", "don't use tabs", "/tmp")
@@ -9497,15 +9497,15 @@ mod chat_bench_tests {
                 .unwrap()
                 .expect("should confirm bench");
         assert!(reply.contains("Benched Grok (xAI)"), "{reply}");
-        assert!(grokhub_agent::route::user_bench::load(&dir).matches_model("grok-4.7"));
+        assert!(nyx_agent::route::user_bench::load(&dir).matches_model("grok-4.7"));
 
         let reply2 =
             maybe_handle_bench_turn_to_disk(&dir, "bench-chat-1", "use Grok again", "/tmp")
                 .unwrap()
                 .expect("should confirm unbench");
         assert!(reply2.contains("Unbenched Grok (xAI)"), "{reply2}");
-        assert!(!grokhub_agent::route::user_bench::load(&dir).matches_model("grokhub-nonexistent"));
-        assert!(!grokhub_agent::route::user_bench::load(&dir).matches_model("grok-4.7"));
+        assert!(!nyx_agent::route::user_bench::load(&dir).matches_model("grokhub-nonexistent"));
+        assert!(!nyx_agent::route::user_bench::load(&dir).matches_model("grok-4.7"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

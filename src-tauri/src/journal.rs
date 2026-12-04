@@ -1,12 +1,12 @@
 //! Journal (shell parity): the cabin's decision journal from the same
-//! `decisions.json`, changed through the same `grokhub_core::journal` rules,
+//! `decisions.json`, changed through the same `nyx_core::journal` rules,
 //! so a question added in either shows in both. To mission links a chat to
 //! the question and drafts its first message; nothing is sent for you.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::{JournalEntry, JournalStatus};
+use nyx_core::{JournalEntry, JournalStatus};
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "decisions.json";
@@ -169,7 +169,7 @@ pub fn load(config_dir: &Path) -> Result<Page, String> {
 pub fn add(config_dir: &Path, text: &str) -> Result<Page, String> {
     let _held = store();
     let mut entries = load_unlocked(config_dir)?;
-    grokhub_core::create_entry(&mut entries, text).ok_or("Type the question first.")?;
+    nyx_core::create_entry(&mut entries, text).ok_or("Type the question first.")?;
     save(config_dir, &entries)?;
     Ok(page(&entries))
 }
@@ -200,24 +200,24 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
             {
                 return Err("That option is already there.".into());
             }
-            grokhub_core::add_option(&mut entries, id, label).is_some()
+            nyx_core::add_option(&mut entries, id, label).is_some()
         }
         Act::Lean { option_id } if active => {
             if !has_option(&option_id) {
                 return Err("That option is gone. The page now shows what is left.".into());
             }
-            grokhub_core::set_leaning(&mut entries, id, &option_id, "")
+            nyx_core::set_leaning(&mut entries, id, &option_id, "")
         }
-        Act::Defer if active => grokhub_core::defer_entry(&mut entries, id),
-        Act::Abandon if active => grokhub_core::abandon_entry(&mut entries, id),
+        Act::Defer if active => nyx_core::defer_entry(&mut entries, id),
+        Act::Abandon if active => nyx_core::abandon_entry(&mut entries, id),
         Act::Reopen if reopenable => {
-            grokhub_core::set_status(&mut entries, id, JournalStatus::Open)
+            nyx_core::set_status(&mut entries, id, JournalStatus::Open)
         }
         Act::Decide { option_id } if active => {
             if option_id.as_deref().is_some_and(|o| !has_option(o)) {
                 return Err("That option is gone. The page now shows what is left.".into());
             }
-            grokhub_core::decide_entry(&mut entries, id, option_id.as_deref(), "")
+            nyx_core::decide_entry(&mut entries, id, option_id.as_deref(), "")
         }
         _ => false,
     };
@@ -242,7 +242,7 @@ pub fn to_mission(config_dir: &Path, id: &str, new_conversation: &str) -> Result
         .mission_thread
         .clone()
         .unwrap_or_else(|| new_conversation.trim().to_string());
-    let start = grokhub_core::promote_to_mission(&mut entries, id, &conversation)
+    let start = nyx_core::promote_to_mission(&mut entries, id, &conversation)
         .ok_or("Only an open question can become a mission.")?;
     save(config_dir, &entries)?;
     Ok(Mission {
@@ -260,7 +260,7 @@ mod tests {
         let config = std::env::temp_dir().join(format!(
             "grokhub-shell-journal-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(&config).expect("cfg");

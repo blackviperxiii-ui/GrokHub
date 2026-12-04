@@ -1,4 +1,4 @@
-//! The game launch companion (`grokhub_core::game_companion`) on the shell,
+//! The game launch companion (`nyx_core::game_companion`) on the shell,
 //! so Home's Patch Notes tile turns on in place. Every ten seconds, while
 //! switched on, it asks what Steam says is running. A launch of a library
 //! game reads that game's news and posts one Pulse card: what changed since
@@ -9,10 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_core::game_companion::{self as gc, Companion, Launch};
-use grokhub_core::pulse_sources::{self as ps, Fetched, SourceKind, SourceReq};
-use grokhub_core::steam::SteamGame;
-use grokhub_core::QuickChip;
+use nyx_core::game_companion::{self as gc, Companion, Launch};
+use nyx_core::pulse_sources::{self as ps, Fetched, SourceKind, SourceReq};
+use nyx_core::steam::SteamGame;
+use nyx_core::QuickChip;
 use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::time::Duration;
@@ -52,7 +52,7 @@ pub fn is_on(dir: &Path) -> bool {
 
 fn save(dir: &Path, switch: Switch) -> Result<(), String> {
     let text = serde_json::to_string(&switch).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&dir.join(FILE), &text)
+    nyx_core::pulse_writer::write_atomic(&dir.join(FILE), &text)
 }
 
 /// Home's Turn on or Turn off for Patch Notes, and Settings → Behavior.
@@ -219,7 +219,7 @@ pub fn row_extra(session: &Session, surface: &str, remote: bool, now: u64) -> Ve
 /// Posts a launch card, replacing that game's earlier one, so relaunching
 /// never stacks "Back to …" cards. One the user put away or kept (loved,
 /// saved, pinned, edited or discussed) stays.
-pub fn post_card(dir: &Path, card: grokhub_core::UpdateCard) -> Result<bool, String> {
+pub fn post_card(dir: &Path, card: nyx_core::UpdateCard) -> Result<bool, String> {
     let source = card.source_id.clone();
     let mut card = Some(card);
     crate::pulse::edit_cards(dir, &mut |cards| {
@@ -229,11 +229,11 @@ pub fn post_card(dir: &Path, card: grokhub_core::UpdateCard) -> Result<bool, Str
         // A dismissed card stays, so the store still knows it was put away.
         cards.retain(|c| {
             c.source_id != source
-                || c.status == grokhub_core::UpdateStatus::Dismissed
-                || grokhub_core::pulse::card_kept(c)
+                || c.status == nyx_core::UpdateStatus::Dismissed
+                || nyx_core::pulse::card_kept(c)
         });
         // The body quotes the user's note, so their words are not judged.
-        usize::from(grokhub_core::post_user_worded(cards, card))
+        usize::from(nyx_core::post_user_worded(cards, card))
     })
     .map(|added| added > 0)
 }
@@ -269,7 +269,7 @@ pub fn launch_cards(
     dir: &Path,
     news: ReadNews<'_>,
     now: u64,
-) -> Vec<grokhub_core::UpdateCard> {
+) -> Vec<nyx_core::UpdateCard> {
     let notes = gc::load_notes(dir);
     events
         .iter()
@@ -302,7 +302,7 @@ pub fn on_launch(
     news: ReadNews<'_>,
     now: u64,
     changed: &mut dyn FnMut(),
-) -> Vec<grokhub_core::UpdateCard> {
+) -> Vec<nyx_core::UpdateCard> {
     // Turn off saves the switch before it clears the session under this
     // lock, so reading the switch here can't refill a cleared session.
     let moved = {
@@ -352,15 +352,15 @@ pub fn start(app: tauri::AppHandle) {
                 }
                 continue;
             }
-            if lock(&state.game_session).expire(grokhub_core::now_ms()) {
+            if lock(&state.game_session).expire(nyx_core::now_ms()) {
                 let _ = app.emit(EVENT, ());
             }
-            let events = watch.note(grokhub_desktop::game_guard::steam_app_now());
+            let events = watch.note(nyx_desktop::game_guard::steam_app_now());
             if events.is_empty() {
                 continue;
             }
-            let library = grokhub_core::steam::detect_root()
-                .map(|r| grokhub_core::steam::read_library(&r))
+            let library = nyx_core::steam::detect_root()
+                .map(|r| nyx_core::steam::read_library(&r))
                 .unwrap_or_default();
             let pings = on_launch(
                 &dir,
@@ -368,7 +368,7 @@ pub fn start(app: tauri::AppHandle) {
                 &events,
                 &library,
                 &read_news,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
                 &mut || {
                     let _ = app.emit(EVENT, ());
                 },
@@ -472,8 +472,8 @@ pub fn get_note(dir: &Path, app_id: u32) -> String {
 
 /// News for a Steam library game since it was last played.
 pub fn steam_news(app_id: u32, last_played: u64) -> Option<Vec<(String, String)>> {
-    let root = grokhub_core::steam::detect_root()?;
-    let game = grokhub_core::steam::read_library(&root)
+    let root = nyx_core::steam::detect_root()?;
+    let game = nyx_core::steam::read_library(&root)
         .into_iter()
         .find(|g| g.app_id == app_id)?;
     let mut game = game;
@@ -484,7 +484,7 @@ pub fn steam_news(app_id: u32, last_played: u64) -> Option<Vec<(String, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::game_companion::LaunchWatch;
+    use nyx_core::game_companion::LaunchWatch;
 
     #[test]
     fn a_library_launch_posts_one_card_with_its_news_and_note() {
@@ -525,7 +525,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "shell-companion-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -701,7 +701,7 @@ mod tests {
             |_: &SteamGame| Some(vec![("Patch 7.38".into(), "https://example.com/p".into())]);
         assert!(post(1_000, &quiet));
         assert!(post(2_000, &patched));
-        let shown = |dir: &Path| -> Vec<(String, grokhub_core::UpdateStatus, u64)> {
+        let shown = |dir: &Path| -> Vec<(String, nyx_core::UpdateStatus, u64)> {
             let mut cards: Vec<_> = crate::pulse::cards(dir)
                 .unwrap()
                 .into_iter()
@@ -711,7 +711,7 @@ mod tests {
             cards.sort_by_key(|c| c.2);
             cards
         };
-        let open = grokhub_core::UpdateStatus::Unread;
+        let open = nyx_core::UpdateStatus::Unread;
         assert_eq!(
             shown(&dir),
             [(
@@ -723,7 +723,7 @@ mod tests {
         // A card the user put away stays put away; the next launch adds one.
         crate::pulse::edit_cards(&dir, &mut |cards| {
             for c in cards.iter_mut() {
-                c.status = grokhub_core::UpdateStatus::Dismissed;
+                c.status = nyx_core::UpdateStatus::Dismissed;
             }
             1
         })
@@ -734,7 +734,7 @@ mod tests {
             [
                 (
                     "What changed since you last played: Patch 7.38.".to_string(),
-                    grokhub_core::UpdateStatus::Dismissed,
+                    nyx_core::UpdateStatus::Dismissed,
                     2_000
                 ),
                 ("No news since you last played.".to_string(), open, 3_000),
@@ -743,7 +743,7 @@ mod tests {
         // A card the user saved stays too, beside the next launch's.
         crate::pulse::edit_cards(&dir, &mut |cards| {
             for c in cards.iter_mut().filter(|c| c.created_at == 3_000) {
-                c.reaction = Some(grokhub_core::CardReaction::Up);
+                c.reaction = Some(nyx_core::CardReaction::Up);
             }
             1
         })
@@ -754,7 +754,7 @@ mod tests {
             [
                 (
                     "What changed since you last played: Patch 7.38.".to_string(),
-                    grokhub_core::UpdateStatus::Dismissed,
+                    nyx_core::UpdateStatus::Dismissed,
                     2_000
                 ),
                 ("No news since you last played.".to_string(), open, 3_000),

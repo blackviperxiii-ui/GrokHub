@@ -1,7 +1,7 @@
 //! Composer attachments (LO-17i): files and pictures added with the + button,
 //! a drop or a paste wait on the composer until the message is sent.
 //!
-//! Each one is checked with the cabin's rules (`grokhub_core::attach`) and
+//! Each one is checked with the cabin's rules (`nyx_core::attach`) and
 //! copied into `{config}/sessions/<id>/attach/`, readable only by this user.
 //! On send, the first picture goes to the model as image input; every other
 //! file goes in as a line that names its path, for the agent to read.
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use grokhub_core::attach::{
+use nyx_core::attach::{
     append_composer, attach_kind, attach_name, attach_send_line, image_pixels_ok,
     pending_item_user_message, pending_item_with_model, png_ihdr_size, validate_pending_path,
     AttachKind, PendingFileRole, PendingItemStatus, PendingValidateIssue, IMAGE_FILE_CAP,
@@ -108,7 +108,7 @@ fn unsupported(name: &str) -> String {
 /// The input kinds the model lists, or text and image when the registry
 /// doesn't know it (the cabin's default).
 pub fn modalities(config_dir: &Path, model: &str) -> Vec<String> {
-    let reg = grokhub_core::model_registry::store::load_registry(config_dir);
+    let reg = nyx_core::model_registry::store::load_registry(config_dir);
     reg.models
         .get(model)
         .and_then(|m| m.meta.input_modalities.clone())
@@ -236,7 +236,7 @@ fn label(kind: Kind, name: &str) -> String {
         Kind::Text => AttachKind::Text,
         Kind::Document => AttachKind::Doc,
     };
-    grokhub_core::attach::attach_chip_label(core, name)
+    nyx_core::attach::attach_chip_label(core, name)
 }
 
 fn role(kind: Kind) -> PendingFileRole {
@@ -289,7 +289,7 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     private_dir(dir).map_err(|e| format!("Couldn't save {name}: {e}"))?;
-    let stamp = grokhub_core::now_ms();
+    let stamp = nyx_core::now_ms();
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("{stamp}-{n}-{}", safe_name(name)));
     let mut file = private_file(&path).map_err(|e| format!("Couldn't save {name}: {e}"))?;
@@ -510,7 +510,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-attach-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");

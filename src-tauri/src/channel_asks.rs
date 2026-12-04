@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use grokhub_core::msg_channels::{ChannelKind, DmTrust};
+use nyx_core::msg_channels::{ChannelKind, DmTrust};
 
 use crate::channel_inbox::ReplyTo;
 use crate::inbox::Decision;
@@ -42,7 +42,7 @@ fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
 
 fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(path, &text).map_err(|e| e.to_string())
+    nyx_core::pulse_writer::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 /// Senders the user turned asks on for, per channel.
@@ -146,7 +146,7 @@ pub struct RemoteAsks {
 }
 
 fn ask_text(ask: &Ask) -> String {
-    let app = grokhub_core::brand::product_name();
+    let app = nyx_core::brand::product_name();
     let code = &ask.code;
     if ask.hard {
         format!(
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn each_waiting_ask_goes_out_once_with_its_own_code() {
-        let app = grokhub_core::brand::product_name();
+        let app = nyx_core::brand::product_name();
         let mut asks = RemoteAsks::default();
         let mut random = counting();
         let waiting = vec![

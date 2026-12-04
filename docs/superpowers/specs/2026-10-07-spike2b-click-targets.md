@@ -4,7 +4,7 @@ Status: built and unit-tested. Not run against a live desktop, a live Cua Driver
 
 ## What a click will do
 
-`click_target_class(effect, label, role)` in `crates/grokhub-agent/src/harness/hard.rs`. A declared hard `effect` (Cua tool metadata) beats the label; a declared soft effect never makes a hard label soft (stricter only, D1). Labels match as whole words, any case, like `credential_field`. Unknown or empty labels are soft. The rule id (`send:Send`) is all a span keeps.
+`click_target_class(effect, label, role)` in `crates/nyx-agent/src/harness/hard.rs`. A declared hard `effect` (Cua tool metadata) beats the label; a declared soft effect never makes a hard label soft (stricter only, D1). Labels match as whole words, any case, like `credential_field`. Unknown or empty labels are soft. The rule id (`send:Send`) is all a span keeps.
 
 | Class | Label words | Stays soft |
 |---|---|---|

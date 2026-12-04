@@ -5,13 +5,13 @@
 - The generic free starter list (`PACKS`) and the file of what Pulse did, `{config}/pulse-auto.json` (`AutoState`).
 
 ## Quick commands
-- `GROKHUB_CONFIG=$(mktemp -d) cargo test -p grokhub-core pulse_auto pulse_starter -- --test-threads=1`
+- `GROKHUB_CONFIG=$(mktemp -d) cargo test -p nyx-core pulse_auto pulse_starter -- --test-threads=1`
 - `GROKHUB_CONFIG=$(mktemp -d) cargo test --manifest-path src-tauri/Cargo.toml pulse_auto -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/pulse_auto.rs`: `reconcile`, `learned_topics`, the box line sync, `AutoState`.
-- `crates/grokhub-core/src/pulse_starter.rs`: `PACKS`, each area's keywords and sources; the first source is its lead.
-- `crates/grokhub-core/src/pulse_sources.rs`: `source_name`, `LIST_PER_RUN` rotation in `requests_for`.
+- `crates/nyx-core/src/pulse_auto.rs`: `reconcile`, `learned_topics`, the box line sync, `AutoState`.
+- `crates/nyx-core/src/pulse_starter.rs`: `PACKS`, each area's keywords and sources; the first source is its lead.
+- `crates/nyx-core/src/pulse_sources.rs`: `source_name`, `LIST_PER_RUN` rotation in `requests_for`.
 - `src-tauri/src/pulse_auto/mod.rs`: `run` (called from `write_post`) and `follow_place`.
 
 ## Change recipe
@@ -31,4 +31,4 @@
 - Long lists are read in turns of `LIST_PER_RUN`, and seeding interleaves areas so the first turn already mixes them.
 
 ## See also
-- [grokhub-core](grokhub-core.md), [nudge-watchers](nudge-watchers.md)
+- [nyx-core](nyx-core.md), [nudge-watchers](nudge-watchers.md)

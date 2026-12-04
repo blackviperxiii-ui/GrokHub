@@ -1,6 +1,6 @@
 use super::*;
-use grokhub_core::interests::{Interest, InterestSource};
-use grokhub_core::pulse_starter;
+use nyx_core::interests::{Interest, InterestSource};
+use nyx_core::pulse_starter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 

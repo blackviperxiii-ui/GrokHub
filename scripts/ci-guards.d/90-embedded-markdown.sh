@@ -12,8 +12,8 @@
 # crates/ or xtask/ may embed a file from there. src-tauri/ may: shell-lint
 # runs for every ui/ change.
 # The last two entries are docs that tests read from disk when they run:
-# crates/grokhub-core/tests/compass_paths.rs reads docs/compass/ and
-# crates/grokhub-agent/tests/eval_r6.rs reads docs/eval/. The scan below only
+# crates/nyx-core/tests/compass_paths.rs reads docs/compass/ and
+# crates/nyx-agent/tests/eval_r6.rs reads docs/eval/. The scan below only
 # finds include_str! and include_bytes!, so a test that opens another skipped
 # file when it runs needs its path added here and in ci.yml by hand.
 embedded_yml=.github/workflows/ci.yml

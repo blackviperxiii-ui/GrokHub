@@ -125,7 +125,7 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "SHA256SUMS isn't signed by the release key; nothing was installed" }
 
     $line = Get-Content -LiteralPath $sums |
-        Where-Object { $_ -match '^[0-9a-f]{64}  GrokHub-Shell-Setup-[^ ]+\.exe$' } |
+        Where-Object { $_ -match '^[0-9a-f]{64}  (Nyx-Agent-Setup|GrokHub-Shell-Setup)-[^ ]+\.exe$' } |
         Select-Object -First 1
     if (-not $line) { Fail "that release has no Windows installer" }
     $want, $asset = $line -split '  ', 2

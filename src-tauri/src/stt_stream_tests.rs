@@ -20,7 +20,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-stt-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -256,7 +256,7 @@ fn no_final_words_in_time_means_upload() {
 #[test]
 fn offline_only_opens_no_stream() {
     static G: Gate = Gate::new();
-    let _off = grokhub_core::offline::force_for_thread(true);
+    let _off = nyx_core::offline::force_for_thread(true);
     let dir = temp_dir("offline");
     assert!(open_at(&dir, "wss://api.x.ai/v1/stt", KEY, &G, online).is_none());
 }
@@ -422,7 +422,7 @@ fn a_stream_nobody_talks_into_closes_after_the_idle_cap() {
 
 #[test]
 fn local_only_voice_route_skips_xai_stream_target() {
-    use grokhub_agent::route::voice_route::{self, VoiceRouteConfig, VoiceRouteMode};
+    use nyx_agent::route::voice_route::{self, VoiceRouteConfig, VoiceRouteMode};
     let dir = temp_dir("local-only-target");
     voice_route::write(
         &dir,

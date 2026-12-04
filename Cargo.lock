@@ -1245,136 +1245,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grokhub-agent"
-version = "3.10.0"
-dependencies = [
- "android-native-keyring-store",
- "apple-native-keyring-store",
- "base64 0.23.1",
- "globset",
- "grokhub-core",
- "grokhub-fps-probe",
- "ignore",
- "image",
- "keyring",
- "keyring-core",
- "libc",
- "mxc-sdk",
- "rcgen",
- "regex",
- "ring",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "tungstenite",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "grokhub-code"
-version = "3.10.0"
-dependencies = [
- "grokhub-agent",
- "grokhub-core",
- "keyring",
- "portable-pty",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "grokhub-core"
-version = "3.10.0"
-dependencies = [
- "bzip2",
- "dirs",
- "flate2",
- "getrandom 0.4.3",
- "grokhub-proto",
- "hex",
- "libc",
- "minisign-verify",
- "qrcode",
- "quick-xml 0.42.0",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tar",
- "toml",
- "ureq",
- "url",
- "windows",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "grokhub-desktop"
-version = "3.10.0"
-dependencies = [
- "ashpd 0.13.13",
- "evdev",
- "grokhub-agent",
- "grokhub-core",
- "image",
- "keyring",
- "reis",
- "rustix 1.1.6",
- "serde_json",
- "tokio",
- "windows",
- "windows-sys 0.61.2",
- "x11rb",
- "xcap",
- "zbus 5.19.0",
-]
-
-[[package]]
-name = "grokhub-fps-probe"
-version = "3.10.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "grokhub-hub"
-version = "3.10.0"
-dependencies = [
- "base64 0.23.1",
- "grokhub-agent",
- "grokhub-core",
- "grokhub-desktop",
- "image",
- "keyring",
- "serde",
- "serde_json",
- "tiny_http",
- "winresource",
-]
-
-[[package]]
-name = "grokhub-proto"
-version = "3.10.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2149,6 +2019,136 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "nyx-agent"
+version = "3.10.0"
+dependencies = [
+ "android-native-keyring-store",
+ "apple-native-keyring-store",
+ "base64 0.23.1",
+ "globset",
+ "ignore",
+ "image",
+ "keyring",
+ "keyring-core",
+ "libc",
+ "mxc-sdk",
+ "nyx-core",
+ "nyx-fps-probe",
+ "rcgen",
+ "regex",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "tungstenite",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "nyx-code"
+version = "3.10.0"
+dependencies = [
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "portable-pty",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nyx-core"
+version = "3.10.0"
+dependencies = [
+ "bzip2",
+ "dirs",
+ "flate2",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "minisign-verify",
+ "nyx-proto",
+ "qrcode",
+ "quick-xml 0.42.0",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+ "toml",
+ "ureq",
+ "url",
+ "windows",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "nyx-desktop"
+version = "3.10.0"
+dependencies = [
+ "ashpd 0.13.13",
+ "evdev",
+ "image",
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "reis",
+ "rustix 1.1.6",
+ "serde_json",
+ "tokio",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "xcap",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "nyx-fps-probe"
+version = "3.10.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "nyx-hub"
+version = "3.10.0"
+dependencies = [
+ "base64 0.23.1",
+ "image",
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "nyx-desktop",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "winresource",
+]
+
+[[package]]
+name = "nyx-proto"
+version = "3.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

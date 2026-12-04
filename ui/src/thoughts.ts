@@ -1,5 +1,5 @@
 // How the model's thinking folds in a chat, as the cabin drew it
-// (grokhub_core::chat_view). A thought starts open unless Always collapse is
+// (nyx_core::chat_view). A thought starts open unless Always collapse is
 // on or this chat already folded its thoughts. Collapse folds every thought
 // in the chat and keeps new ones folded; Expand opens just the one.
 import type { Item } from "./Chat";

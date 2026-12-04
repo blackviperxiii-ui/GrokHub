@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_core::app_lock::Owner;
+use nyx_core::app_lock::Owner;
 
 fn held_by(app: AppKind) -> Held {
     Held {

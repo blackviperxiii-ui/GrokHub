@@ -1,4 +1,4 @@
-/** Structured Code tab review output. Mirrors crates/grokhub-code/src/review.rs. */
+/** Structured Code tab review output. Mirrors crates/nyx-code/src/review.rs. */
 
 export const CODE_REVIEW_JSON_SCHEMA =
   '{"verdict":"approve"|"needs-attention","summary":string,"findings":[{"severity":"high"|"medium"|"low"|"info","title":string,"body":string,"file":string,"line_start":number,"line_end":number,"confidence":number,"recommendation":string,"next_steps":string[]}]}';

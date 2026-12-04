@@ -27,7 +27,7 @@ one; the next pose comes on the next time that mode does.
 ## Personality outfits (`defaults/`)
 
 Every other built-in personality is Nyx in that voice's outfit: the folder
-name is the preset id in `crates/grokhub-core/assets/personalities.toml`. The
+name is the preset id in `crates/nyx-core/assets/personalities.toml`. The
 corner box shows that set in every mode, and the picker tile shows pose 1.
 
 | Folder | Preset |

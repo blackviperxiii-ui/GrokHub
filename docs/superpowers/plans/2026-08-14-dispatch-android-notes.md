@@ -2,7 +2,7 @@
 
 # Android dispatch consume API (Linux hub)
 
-The Android app is a sibling repo. This is the live HTTP contract on GrokHub 2.0 (`crates/grokhub-hub`). No Android code lives here.
+The Android app is a sibling repo. This is the live HTTP contract on GrokHub 2.0 (`crates/nyx-hub`). No Android code lives here.
 
 Base URL: `http://<lan-ip>:18766` (default port). Kind: `grokhub-hub-v1`.
 Android 9+ must allow **cleartext HTTP** for that LAN origin.

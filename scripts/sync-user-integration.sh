@@ -18,30 +18,30 @@ for arg in "$@"; do
   esac
 done
 
-if [[ ! -x "$PREFIX/bin/grokhub-shell" ]]; then
-  echo "error: $PREFIX/bin/grokhub-shell missing — run ./scripts/install.sh --user" >&2
+if [[ ! -x "$PREFIX/bin/nyx-agent" ]]; then
+  echo "error: $PREFIX/bin/nyx-agent missing — run ./scripts/install.sh --user" >&2
   exit 1
 fi
 
-sed -e "s|^Exec=grokhub-shell\\( %u\\)\\?\$|Exec=$PREFIX/bin/grokhub-shell %u|" \
-    -e "s|^TryExec=grokhub-shell\$|TryExec=$PREFIX/bin/grokhub-shell|" \
-    "$ROOT/packaging/grokhub-shell.desktop" \
-  | install -Dm644 /dev/stdin "$PREFIX/share/applications/grokhub-shell.desktop"
-# Drop the retired cabin menu entry if a prior sync left it behind.
-rm -f "$PREFIX/share/applications/grokhub.desktop"
+sed -e "s|^Exec=nyx-agent\\( %u\\)\\?\$|Exec=$PREFIX/bin/nyx-agent %u|" \
+    -e "s|^TryExec=nyx-agent\$|TryExec=$PREFIX/bin/nyx-agent|" \
+    "$ROOT/packaging/nyx-agent.desktop" \
+  | install -Dm644 /dev/stdin "$PREFIX/share/applications/nyx-agent.desktop"
+# Drop retired menu entries if a prior sync left them behind.
+rm -f "$PREFIX/share/applications/grokhub.desktop" "$PREFIX/share/applications/grokhub-shell.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
 fi
 
 if [[ "$AGENT" -eq 1 ]]; then
-  install -Dm644 "$ROOT/packaging/systemd/grokhub-hub.service" \
-    "$HOME/.config/systemd/user/grokhub-hub.service"
+  install -Dm644 "$ROOT/packaging/systemd/nyx-hub.service" \
+    "$HOME/.config/systemd/user/nyx-hub.service"
   systemctl --user daemon-reload
   if [[ "$NOW" -eq 1 ]]; then
-    systemctl --user enable --now grokhub-hub.service
+    systemctl --user enable --now nyx-hub.service
   else
-    systemctl --user enable grokhub-hub.service
+    systemctl --user enable nyx-hub.service
   fi
 fi
 
-echo "desktop entry: $PREFIX/share/applications/grokhub-shell.desktop"
+echo "desktop entry: $PREFIX/share/applications/nyx-agent.desktop"
