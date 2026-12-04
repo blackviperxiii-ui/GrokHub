@@ -1,0 +1,1 @@
+- Local AI: a draft model no longer starts before its speed test on a computer where it would share the processor with the model (CPU-only launches and Gaming mode) or that has 8 GB of memory or less; the idle speed test still times it and turns it on only when it helps. Draft-model results are now kept per engine build, so a new engine re-tests once.
