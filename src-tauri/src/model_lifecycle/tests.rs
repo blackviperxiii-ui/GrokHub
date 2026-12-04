@@ -88,7 +88,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
     // Main model, drafter, or mmproj path triggers unload of the main model.
     for path in [&model, &drafter, &mmproj] {
         let mut unloaded = Vec::new();
-        assert!(release_with(&resident, &[path.clone()], |m| {
+        assert!(release_with(&resident, std::slice::from_ref(path), |m| {
             unloaded.push(m.to_path_buf());
             true
         }));

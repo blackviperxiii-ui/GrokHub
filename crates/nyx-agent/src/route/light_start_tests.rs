@@ -1,10 +1,8 @@
 use super::*;
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The turn log is process-wide: tests that read it take turns and start empty.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     reset_turns();
     g
 }
@@ -342,7 +340,7 @@ fn a_decision_line_names_the_class_and_the_machine_but_not_the_words() {
     };
     assert_eq!(
         d.line(),
-        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light","weak":false}"#
+        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light","triaged":false,"weak":false}"#
     );
 }
 
@@ -505,4 +503,63 @@ fn a_weak_answer_steps_a_light_start_up_and_says_why() {
     assert_eq!((s.tier, s.escalated, s.weak), (Tier::Heavy, false, false), "already at the top");
     let starved = start_for(casual, Pressure::Starved, false, true, 0, 9);
     assert_eq!(starved.tier, Tier::Standard, "a starved machine stops at standard");
+}
+
+#[test]
+fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
+    let start = |pressure, grace_secs| Start {
+        pressure,
+        grace_secs,
+        ..start_for(
+            Classified { class: TaskClass::Coding, ambiguous: false },
+            pressure,
+            false,
+            false,
+            grace_secs,
+            1,
+        )
+    };
+    let calm = start(Pressure::Normal, 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Idle), 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Normal), 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Busy), 120);
+    assert_eq!(swap_back_after(&calm, Pressure::Starved), 0);
+    let busy = start(Pressure::Busy, 120);
+    assert_eq!(swap_back_after(&busy, Pressure::Busy), 120, "already halved at the start");
+    assert_eq!(swap_back_after(&busy, Pressure::Idle), 120);
+}
+
+#[test]
+fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
+    assert!(quiet_unload_due(true, false, 0, 120));
+    assert!(quiet_unload_due(true, false, 0, 3_600));
+    assert!(!quiet_unload_due(true, false, 0, 119), "inside the window");
+    assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
+    assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
+    assert!(!quiet_unload_due(true, false, 1, 3_600), "a request is running");
+}
+
+#[test]
+fn only_an_ambiguous_text_turn_with_room_is_worth_a_triage() {
+    let ambiguous = Classified { class: TaskClass::General, ambiguous: true };
+    let sure = Classified { class: TaskClass::General, ambiguous: false };
+    assert!(triage_wanted(ambiguous, Pressure::Idle, true, false));
+    assert!(triage_wanted(ambiguous, Pressure::Normal, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Busy, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Starved, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Idle, false, false), "a tool step");
+    assert!(!triage_wanted(ambiguous, Pressure::Idle, true, true), "a picture");
+    assert!(!triage_wanted(sure, Pressure::Idle, true, false), "the rules were sure");
+}
+
+#[test]
+fn triage_changes_the_class_only_with_an_answer() {
+    let c = Classified { class: TaskClass::General, ambiguous: true };
+    assert_eq!(after_triage(c, None), c, "no answer is the classifier's result");
+    assert_eq!(
+        after_triage(c, Some(TaskClass::Coding)),
+        Classified { class: TaskClass::Coding, ambiguous: true }
+    );
+    let sure = Classified { class: TaskClass::Casual, ambiguous: false };
+    assert_eq!(after_triage(sure, Some(TaskClass::Coding)), sure, "a sure turn is never re-placed");
 }

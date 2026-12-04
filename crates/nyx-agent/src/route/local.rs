@@ -1417,7 +1417,12 @@ fn start_for_turn(
     let own_cpu = super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
     let load = ls::Load::from_scale(&super::local_scale::scale_now(now_ms), own_cpu);
     let pressure = ls::pressure(&load);
-    let start = ls::start_for(
+    let wants_triage = ls::triage_wanted(classified, pressure, own == Own::NewTurn, picture);
+    let answer = wants_triage
+        .then(|| super::local_triage::triage(&crate::perm::app_config_dir(), text))
+        .flatten();
+    let classified = ls::after_triage(classified, answer);
+    let mut start = ls::start_for(
         classified,
         pressure,
         info.retry,
@@ -1425,6 +1430,7 @@ fn start_for_turn(
         ls::grace_secs(info.last_kind, info.recent_turns, pressure),
         info.turn,
     );
+    start.triaged = answer.is_some();
     if own == Own::NewTurn {
         ls::remember(start);
     }

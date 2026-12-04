@@ -276,6 +276,7 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
     let found =
         nyx_agent::discover_all_skills(workspace, home, &plugins::skill_dirs(workspace));
     let skills_dir = config_dir.join("skills");
+    let removed_chat = nyx_agent::chat_skills::removed_in(&skills_dir);
     for skill in found {
         // The cabin rows above read the same folder with its trigger.
         if skill.source == SkillSource::Cabin {
@@ -284,7 +285,7 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
         let source = Source::of(skill.source);
         let dir = (!matches!(source, Source::Builtin | Source::Chat)).then_some(skill.dir.clone());
         let removed = source == Source::Chat
-            && nyx_agent::chat_skills::is_removed_in(&skills_dir, &skill.name);
+            && removed_chat.contains(&nyx_agent::skill_name_key(&skill.name));
         let quarantined = nyx_agent::skill_quarantine_in(&skills_dir, &skill);
         let meta = read_capped(&skill.path)
             .map(|raw| nyx_core::parse_skill_meta(&raw))

@@ -35,6 +35,21 @@ pub fn set_gpu_probe(probe: GpuProbe) {
     *GPU_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
 }
 
+/// Reads whether Behavior's quiet hours are on at the window's clock.
+type QuietProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+static QUIET_PROBE: Mutex<Option<QuietProbe>> = Mutex::new(None);
+
+/// A shell's quiet-hours reader, read on the slow tick.
+pub fn set_quiet_probe(probe: QuietProbe) {
+    *QUIET_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+}
+
+fn quiet_hours_now() -> bool {
+    let probe = QUIET_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    probe.is_some_and(|p| p())
+}
+
 fn gpu_pct() -> Option<u8> {
     let probe = GPU_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     probe.and_then(|p| p())
@@ -143,7 +158,12 @@ impl Sampler {
             local_scale::set_room(room, now);
         }
         self.tick_game_reload(config_dir, s, room, slow, now);
+        if slow {
+            local_sidecar::set_quiet_hours(quiet_hours_now());
+        }
         local_sidecar::tick_scale(config_dir);
+        local_sidecar::tick_swap_back(config_dir);
+        local_sidecar::tick_quiet_unload();
         local_sidecar::tick_keep_warm(config_dir, local::warm_wanted());
         local_sidecar::tick_idle_unload();
         if slow {

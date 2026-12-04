@@ -1076,12 +1076,19 @@ pub fn apply_no_tool_prompt(input: &mut [InputItem]) {
             let ContentPart::InputText(text) = part else {
                 continue;
             };
-            if text.starts_with(none_trim) && !text.contains(TOOLS_OPEN) {
+            let drop_lookup = format!("\n\n{lookup}");
+            if let Some(rest) = text.strip_prefix(full_trim) {
+                let rest = rest.replacen(&drop_lookup, "", 1);
+                *text = format!("{none_trim}{rest}");
                 return;
             }
-            if let Some(rest) = text.strip_prefix(full_trim) {
-                let rest = rest.replacen(&format!("\n\n{lookup}"), "", 1);
-                *text = format!("{none_trim}{rest}");
+            // A Chat prompt (`system_prompt_chat_parts`, lean or not) already
+            // opens without `<tools>` but still carries the lookup rules.
+            if text.contains(&drop_lookup) {
+                *text = text.replacen(&drop_lookup, "", 1);
+                return;
+            }
+            if text.starts_with(none_trim) && !text.contains(TOOLS_OPEN) {
                 return;
             }
         }
@@ -1881,6 +1888,38 @@ mod tests {
         assert!(!text.contains(lookup), "{text}");
         assert!(text.contains("Cabin rule."));
         assert!(text.contains("<agents>\nrules\n</agents>"));
+        apply_no_tool_prompt(&mut input);
+        let again = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert_eq!(again, text);
+    }
+
+    #[test]
+    fn apply_no_tool_prompt_drops_the_lookup_rules_from_a_chat_prompt() {
+        let lookup = nyx_core::cabin_rules::LOOKUP_RULES;
+        let chat = system_prompt_chat_parts("Cabin rule.", "");
+        assert!(chat.contains(lookup), "{chat}");
+        let mut input = vec![InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText(chat)],
+        }];
+        apply_no_tool_prompt(&mut input);
+        let text = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert!(!text.contains(lookup), "{text}");
+        assert!(!text.contains("Look things up with web_search"), "{text}");
+        assert!(text.contains("Cabin rule."), "{text}");
+        assert!(text.contains(nyx_core::conversation::CORE), "{text}");
         apply_no_tool_prompt(&mut input);
         let again = match &input[0] {
             InputItem::Message { content, .. } => match &content[0] {

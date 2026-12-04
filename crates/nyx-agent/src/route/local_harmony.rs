@@ -15,6 +15,13 @@ use serde_json::{json, Value};
 /// Retry instruction appended once when a local server fails to parse a tool call.
 pub(crate) const PARSE_RETRY_PROMPT: &str = "Your previous tool call could not be parsed. Call one available tool with valid JSON arguments matching its schema, or reply in plain text without raw tool markup.";
 
+/// The nudge when the request makes a tool call mandatory (`tool_choice:
+/// "required"`): a plain-text reply would be refused, so it isn't offered.
+pub(crate) const PARSE_RETRY_PROMPT_REQUIRED: &str = "Your previous tool call could not be parsed. Call one available tool with valid JSON arguments matching its schema, without raw tool markup.";
+
+/// What the caller reports when the retry also came back as unreadable markup.
+pub(crate) const UNREADABLE_TOOL_CALL: &str = "the on-device model produced an unreadable tool call";
+
 const MAX_RETRY_TEMPERATURE: f64 = 0.2;
 
 /// Outcome of inspecting a local reply for raw Harmony tool calls.
@@ -92,14 +99,19 @@ pub(crate) fn is_tool_parse_error(msg: &str) -> bool {
 /// so the retry samples more deterministically.
 pub(crate) fn retry_body_for_parse_failure(body: &Value) -> Value {
     let mut next = body.clone();
+    let nudge = if body.get("tool_choice").and_then(Value::as_str) == Some("required") {
+        PARSE_RETRY_PROMPT_REQUIRED
+    } else {
+        PARSE_RETRY_PROMPT
+    };
     if let Some(messages) = next.get_mut("messages").and_then(Value::as_array_mut) {
         let merged = match messages.last_mut() {
             Some(last) if last.get("role").and_then(Value::as_str) == Some("user") => {
                 if let Some(content) = last.get("content").and_then(Value::as_str) {
                     let updated = if content.trim().is_empty() {
-                        PARSE_RETRY_PROMPT.to_string()
+                        nudge.to_string()
                     } else {
-                        format!("{content}\n\n{PARSE_RETRY_PROMPT}")
+                        format!("{content}\n\n{nudge}")
                     };
                     last["content"] = json!(updated);
                     true
@@ -112,7 +124,7 @@ pub(crate) fn retry_body_for_parse_failure(body: &Value) -> Value {
         if !merged {
             messages.push(json!({
                 "role": "user",
-                "content": PARSE_RETRY_PROMPT,
+                "content": nudge,
             }));
         }
     }
@@ -513,6 +525,18 @@ mod tests {
             format!("fix the bug\n\n{PARSE_RETRY_PROMPT}")
         );
         assert_eq!(retried["temperature"], json!(0.2));
+
+        let required = json!({
+            "model": "local",
+            "tool_choice": "required",
+            "messages": [{"role": "user", "content": "fix the bug"}]
+        });
+        let retried_required = retry_body_for_parse_failure(&required);
+        assert_eq!(
+            retried_required["messages"][0]["content"],
+            format!("fix the bug\n\n{PARSE_RETRY_PROMPT_REQUIRED}")
+        );
+        assert!(!PARSE_RETRY_PROMPT_REQUIRED.contains("plain text"));
 
         let tool_last = json!({
             "model": "local",
