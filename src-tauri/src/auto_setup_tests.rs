@@ -179,9 +179,9 @@ fn first_run_on_a_surface_asks_sets_it_up_and_undo_puts_text_back() {
     let mut t = tuner(&mut settings, &mut session, &dir, surface());
     assert!(t.first_run());
     // Launch passes wait for the first run.
-    t.act(Act::Pass { back: false });
+    t.act(Act::Pass { back: false }).unwrap();
     assert_eq!(t.settings.text_size, 100);
-    t.act(Act::Start { pace: Pace::Quick });
+    t.act(Act::Start { pace: Pace::Quick }).unwrap();
     let mut asked = 0;
     while let Some(q) = t.reply(None).question {
         asked += 1;
@@ -189,7 +189,8 @@ fn first_run_on_a_surface_asks_sets_it_up_and_undo_puts_text_back() {
         t.act(Act::Answer {
             id: q.id,
             value: Some(first),
-        });
+        })
+        .unwrap();
         assert!(asked <= 3, "a quick setup asks three at most");
     }
     let r = t.reply(None);
@@ -201,14 +202,14 @@ fn first_run_on_a_surface_asks_sets_it_up_and_undo_puts_text_back() {
         "{:?}",
         r.made
     );
-    t.act(Act::Undo { key: Key::TextSize });
+    t.act(Act::Undo { key: Key::TextSize }).unwrap();
     assert_eq!(t.settings.text_size, 100);
     assert!(!t.reply(None).made.iter().any(|l| l.key == Key::TextSize));
-    t.act(Act::Finish);
+    t.act(Act::Finish).unwrap();
     assert!(!t.first_run());
     // The undone setting is the person's: the next pass leaves it alone.
     t.generation = 2;
-    t.act(Act::Pass { back: false });
+    t.act(Act::Pass { back: false }).unwrap();
     assert_eq!(t.settings.text_size, 100);
     let r = t.reply(None);
     let row = r.rows.iter().find(|r| r.key == Key::TextSize).expect("row");
@@ -232,14 +233,53 @@ fn get_started_sets_the_pc_up_with_no_questions_and_finish_ends_the_first_run() 
     assert!(t.first_run());
     t.act(Act::Start {
         pace: Pace::Instant,
-    });
+    })
+    .unwrap();
     let r = t.reply(None);
     assert!(r.question.is_none(), "Get started never asks");
     assert!(r.summary && r.first_run);
     assert_eq!(r.text_size, 150);
-    t.act(Act::Finish);
+    // The changes and the end of the first run were saved together: an app
+    // closed before Finish doesn't open the first-run window again.
+    assert!(auto_store::load(&dir).setup_done);
+    let mut next_launch = Session::default();
+    let mut fresh = ShellSettings::default();
+    assert!(!tuner(&mut fresh, &mut next_launch, &dir, surface()).first_run());
+    t.act(Act::Finish).unwrap();
     assert!(!t.first_run());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_record_that_cant_be_saved_is_an_error_and_the_first_run_stays_open() {
+    let parent = temp_dir("unwritable");
+    std::fs::create_dir_all(&parent).unwrap();
+    // A file where the folder should be: no write under it can succeed.
+    let blocker = parent.join("not-a-folder");
+    std::fs::write(&blocker, b"x").unwrap();
+    let dir = blocker.join("desktop-auto-setup");
+    let (mut settings, mut session) = (ShellSettings::default(), Session::default());
+    let mut t = tuner(&mut settings, &mut session, &dir, surface());
+    assert!(t.first_run());
+    let err = t
+        .act(Act::Finish)
+        .expect_err("the record could not be saved");
+    assert!(
+        err.starts_with("Auto setup couldn't save its changes: "),
+        "{err}"
+    );
+    assert!(t.first_run(), "a failed save doesn't end the first run");
+    let err = t
+        .act(Act::Start {
+            pace: Pace::Instant,
+        })
+        .expect_err("the first-run pass could not be saved");
+    assert!(
+        err.starts_with("Auto setup couldn't save its changes: "),
+        "{err}"
+    );
+    assert!(t.first_run());
+    let _ = std::fs::remove_dir_all(&parent);
 }
 
 #[test]
@@ -249,7 +289,7 @@ fn a_profile_with_chats_skips_the_first_run_and_is_tuned_at_launch() {
     let mut t = tuner(&mut settings, &mut session, &dir, surface());
     t.has_chats = &some_chats;
     assert!(!t.first_run());
-    t.act(Act::Pass { back: false });
+    t.act(Act::Pass { back: false }).unwrap();
     assert_eq!(t.settings.text_size, 150);
     let note = t.reply(None).note.expect("a note");
     assert!(!note.offer);
@@ -265,7 +305,7 @@ fn chat_asks_change_text_size_undo_it_and_say_why() {
     let (mut settings, mut session) = (ShellSettings::default(), Session::default());
     let mut t = tuner(&mut settings, &mut session, &dir, beast());
     t.has_chats = &some_chats;
-    let mut say = |text: &str| t.act(Act::Chat { text: text.into() });
+    let mut say = |text: &str| t.act(Act::Chat { text: text.into() }).unwrap();
     assert_eq!(
         say("make the text bigger").as_deref(),
         Some("Text size is 115% now.")
@@ -287,6 +327,7 @@ fn chat_asks_change_text_size_undo_it_and_say_why() {
             key: Key::TextSize,
             value: Value::Pct(130),
         })
+        .unwrap()
         .as_deref(),
         Some("Text size is 130% now.")
     );

@@ -767,7 +767,8 @@ fn save_dock_layout(
 
 /// Auto setup: the first-run window, the corner note, Settings → Auto setup
 /// and chat asks for a setting. Saves `shell.json` when a setting changed and
-/// zooms the window to the text size.
+/// zooms the window to the text size. When auto setup's own record can't be
+/// saved (a full disk, a read-only folder) nothing is saved and it errs.
 #[tauri::command]
 async fn auto_setup(
     state: State<'_, ShellState>,
@@ -794,7 +795,7 @@ async fn auto_setup(
             device: nyx_agent::device::current(),
             generation: nyx_agent::device::generation(),
         };
-        let said = tuner.act(act);
+        let said = tuner.act(act)?;
         tuner.reply(said)
     };
     if settings != before {
@@ -1098,16 +1099,13 @@ fn engine_op(
 /// host and no login (`user:pass@host` is how a link hides where it goes); no
 /// link may carry whitespace, control characters or quotes.
 fn external_url_ok(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("obsidian://open?") {
-        return !rest.is_empty()
-            && !url
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'));
+    if opener::note_ok(url) {
+        return true;
     }
-    if !nyx_core::md_link_ok(url) {
+    if !opener::url_ok(url) || !nyx_core::md_link_ok(url) {
         return false;
     }
+    let lower = url.to_ascii_lowercase();
     let after_scheme = lower.split_once("://").map_or("", |(_, rest)| rest);
     let authority = after_scheme
         .split(['/', '?', '#'])
@@ -1153,6 +1151,25 @@ mod external_url_tests {
         assert!(!super::external_url_ok("obsidian://open?path=a b"));
         assert!(!super::external_url_ok("obsidian://open?path=\"x"));
     }
+
+    #[test]
+    fn every_link_it_lets_through_is_one_the_opener_launches() {
+        for url in [
+            "https://example.com/a",
+            "http://example.com:8080/a?b=c@d#e",
+            "obsidian://open?path=%2Fa.md",
+            "https://example.com/|x",
+            "https://example.com/a`b",
+            "https://example.com/{x}",
+            "https://:80/",
+            "mailto:user@example.com",
+        ] {
+            let opens = crate::opener::url_ok(url) || crate::opener::note_ok(url);
+            assert!(!super::external_url_ok(url) || opens, "{url}");
+        }
+        assert!(!super::external_url_ok("https://example.com/|x"));
+        assert!(super::external_url_ok("obsidian://open?path=%2Fa.md"));
+    }
 }
 
 #[tauri::command]
@@ -1175,7 +1192,7 @@ async fn poll_grok_sign_in(state: State<'_, ShellState>) -> Result<oauth::Poll, 
     let flow = Arc::clone(&state.sign_in);
     let poll = off_main(move || flow.poll(&oauth::Keychain)).await??;
     if matches!(poll, oauth::Poll::Ready { .. }) {
-        nyx_agent::route::grok_skip::clear(&state.config_dir);
+        nyx_agent::route::grok_skip::clear(&nyx_agent::perm::app_config_dir());
     }
     Ok(poll)
 }
@@ -1184,7 +1201,7 @@ async fn poll_grok_sign_in(state: State<'_, ShellState>) -> Result<oauth::Poll, 
 fn grok_sign_out(state: State<'_, ShellState>) -> Result<SettingsView, String> {
     state.sign_in.cancel();
     oauth::sign_out(&oauth::Keychain)?;
-    nyx_agent::route::grok_skip::clear(&state.config_dir);
+    nyx_agent::route::grok_skip::clear(&nyx_agent::perm::app_config_dir());
     Ok(view(&current(&state)))
 }
 
@@ -1206,7 +1223,9 @@ fn session(state: &ShellState, conversation_id: &str) -> Arc<agent::Session> {
 }
 
 /// The model client: the loopback mock in tests, else Grok sign-in first,
-/// else the saved API key. The kind says which meter the turn uses.
+/// else the saved API key. The kind says which meter the turn uses. A Grok
+/// sign-in that sits out ([`oauth_sits_out`]) with no key is an error, so a
+/// background caller skips xAI quietly instead of failing against it.
 fn model_client() -> Result<(XaiClient, AuthKind), String> {
     let idle = Duration::from_secs(120);
     if let Some(url) = credential::test_responses_url() {
@@ -1215,18 +1234,38 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
         return Ok((client, AuthKind::ApiKey));
     }
     let now = nyx_core::now_ms();
-    // A skipped Grok account hands the turn to the saved API key when there is
-    // one; with none, the router passes it over for a provider or Local AI.
-    let oauth_cooled = nyx_agent::credit_guard::in_credit_cooldown("xai:oauth", now)
-        || (nyx_agent::route::grok_skip::active(&nyx_agent::perm::app_config_dir(), now)
-            .is_some()
-            && credential::load_key().is_ok());
+    let dir = nyx_agent::perm::app_config_dir();
+    let oauth_cooled = oauth_sits_out(
+        nyx_agent::credit_guard::in_credit_cooldown("xai:oauth", now),
+        nyx_agent::route::grok_skip::active(&dir, now).is_some(),
+        || {
+            credential::load_key().is_ok()
+                || nyx_agent::route::local::available()
+                || !nyx_agent::route::providers::usable(
+                    &dir,
+                    nyx_agent::route::providers::CALL_DATA,
+                )
+                .is_empty()
+        },
+    );
     signed_client_with_cooldown(
         oauth_cooled,
         || oauth::bearer(&oauth::Keychain),
         credential::load_key,
         idle,
     )
+}
+
+/// Whether the Grok sign-in sits a call out: its credit is cooling down, or
+/// the account is skipped (no subscription, no usage) and a key, a provider
+/// or Local AI can take the call. With nothing else the call still goes to
+/// Grok, so the real reason reaches the person (as `grok_skip::demote`).
+fn oauth_sits_out(
+    credit_cooled: bool,
+    grok_skipped: bool,
+    other_route: impl FnOnce() -> bool,
+) -> bool {
+    credit_cooled || (grok_skipped && other_route())
 }
 
 fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
@@ -1270,7 +1309,7 @@ fn signed_client_with_cooldown(
 ) -> Result<(XaiClient, AuthKind), String> {
     if oauth_cooled {
         return signed_client(
-            Err("Your Grok account credit is cooling down and no API key is set.".into()),
+            Err("Your Grok account can't answer right now and no API key is set.".into()),
             key,
             idle,
         );
@@ -5551,10 +5590,6 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             state,
             arg(args, "id")?,
         )?),
-        "reject_memory_row" => out(commands::memory::reject_memory_row(
-            state,
-            arg(args, "id")?,
-        )?),
         "set_memory_writes" => out(commands::memory::set_memory_writes(
             state,
             arg(args, "on")?,
@@ -6336,6 +6371,28 @@ mod sign_in_tests {
         assert_eq!(kind(cooled_res), Ok(AuthKind::ApiKey));
         assert_eq!(oauth_hits, 0);
     }
+
+    #[test]
+    fn a_skipped_grok_account_sits_out_only_when_something_else_can_answer() {
+        let mut asked = 0usize;
+        let mut other = |there: bool| {
+            asked += 1;
+            there
+        };
+        assert!(oauth_sits_out(false, true, || other(true)));
+        assert!(!oauth_sits_out(false, true, || other(false)));
+        assert!(!oauth_sits_out(false, false, || other(true)));
+        assert!(oauth_sits_out(true, false, || other(false)));
+        assert_eq!(asked, 2, "the other routes are read only for a skip");
+
+        let idle = Duration::from_secs(1);
+        let no_key = || Err(nyx_core::XAI_NEED_SIGNIN.to_string());
+        let sat_out = signed_client_with_cooldown(true, || Ok(Some("at".into())), no_key, idle);
+        assert_eq!(
+            sat_out.map(|(_, k)| k),
+            Err("Your Grok account can't answer right now and no API key is set.".to_string())
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -6413,7 +6470,6 @@ fn phone_smoke_report(app: AppHandle, text: String) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("phone-smoke.txt"), &text).map_err(|e| e.to_string())?;
-    println!("phone smoke: {text}");
     Ok(())
 }
 
@@ -6555,12 +6611,18 @@ pub fn run() {
                 let client: Box<dyn nyx_agent::ModelClient> = Box::new(model_client()?.0);
                 Ok((client, nyx_agent::route::host::chat_start().0))
             });
-            // The Sunday self-review, while the cabin is closed.
+            // The Sunday self-review, while the cabin is closed. Its weekly
+            // call goes through the router, so with no xAI bearer a provider
+            // or Local AI answers it.
             #[cfg(desktop)]
-            self_review::start(config_dir.clone(), || {
-                let client: Box<dyn nyx_agent::ModelClient> = Box::new(model_client()?.0);
-                Ok(client)
-            });
+            {
+                let review_dir = config_dir.clone();
+                self_review::start(config_dir.clone(), move || {
+                    let client: Box<dyn nyx_agent::ModelClient> =
+                        Box::new(chat_client(&review_dir)?.0);
+                    Ok(client)
+                });
+            }
             steam_checks::start(config_dir.clone());
             catalog_refresh::start(config_dir.clone());
             router_upkeep::start(config_dir.clone());
@@ -6996,7 +7058,6 @@ pub fn run() {
             commands::memory::edit_memory_row,
             commands::memory::forget_memory_row,
             commands::memory::approve_memory_row,
-            commands::memory::reject_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
             commands::memory::add_personal_fact,
@@ -7054,7 +7115,6 @@ pub fn run() {
             code_rollback::code_revert_run,
             code_panel_cmd::code_panel_state,
             code_panel_cmd::code_panel_settings_save,
-            code_panel_cmd::code_panel_backups,
             code_panel_cmd::code_panel_backup_restore,
             answer_heavy_skill_confirm,
             board_watch_cmd::board_watch_view,
