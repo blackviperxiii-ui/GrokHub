@@ -701,7 +701,7 @@ export function Memory() {
               window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { firstRunV2: true } }))
             }
           >
-            First-run setup
+            Finish setting up
           </button>
         </div>
       )}

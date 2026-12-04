@@ -107,6 +107,8 @@ pub fn question(id: Qid) -> &'static Question {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Pace {
+    /// First run's Get started: no questions, the device alone sets it up.
+    Instant,
     /// Picked "Just set it up", skipped, or answers in a flash: 3 at most.
     Quick,
     /// Reads and answers: 8 at most.
@@ -117,6 +119,7 @@ pub enum Pace {
 impl Pace {
     pub fn limit(self) -> usize {
         match self {
+            Pace::Instant => 0,
             Pace::Quick => 3,
             Pace::Detailed => 8,
         }
@@ -171,6 +174,19 @@ mod tests {
         assert_eq!(Pace::from_first(6_000, false), Pace::Detailed);
         assert_eq!(Pace::Quick.limit(), 3);
         assert_eq!(Pace::Detailed.limit(), 8);
+        assert_eq!(Pace::Instant.limit(), 0);
+    }
+
+    #[test]
+    fn instant_pace_is_the_word_the_page_sends() {
+        assert_eq!(
+            serde_json::to_string(&Pace::Instant).unwrap(),
+            "\"instant\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Pace>("\"instant\"").unwrap(),
+            Pace::Instant
+        );
     }
 
     #[test]

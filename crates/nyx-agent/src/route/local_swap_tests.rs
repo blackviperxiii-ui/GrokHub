@@ -1,3 +1,4 @@
+use super::super::light_start::{Pressure, TaskClass};
 use super::super::local_scale;
 use super::*;
 
@@ -52,6 +53,8 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         marks: &NO_MARKS,
         chat: None,
         explicit_pick: false,
+        start: None,
+        secs_since_use: u64::MAX,
     }
 }
 
@@ -2095,4 +2098,192 @@ fn explicit_ladder_pick_hot_swaps_past_cooldown_and_guards_are_thread_local() {
         .join()
         .unwrap();
     assert_eq!(seen_on_worker, (false, false));
+}
+
+fn light(grace_secs: u64) -> Start {
+    Start {
+        class: TaskClass::Casual,
+        tier: Tier::Light,
+        pressure: Pressure::Busy,
+        escalated: false,
+        ambiguous: false,
+        grace_secs,
+        turn: 1,
+    }
+}
+
+fn start_at(class: TaskClass, tier: Tier, pressure: Pressure) -> Start {
+    Start {
+        class,
+        tier,
+        pressure,
+        escalated: false,
+        ambiguous: false,
+        grace_secs: 120,
+        turn: 1,
+    }
+}
+
+#[test]
+fn a_light_start_picks_the_lightest_model_where_the_pick_would_have_loaded() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let baseline = plan(now(&big, &disk));
+    assert_eq!(
+        baseline,
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None
+        },
+        "before: a chat hello starts the big pick"
+    );
+    assert_eq!(
+        plan(Now {
+            start: Some(light(60)),
+            ..now(&big, &disk)
+        }),
+        Plan::Load {
+            model: small.clone(),
+            stand_in: Some(StandIn::StartLight)
+        },
+        "after: it starts on the lightest model"
+    );
+}
+
+#[test]
+fn a_light_start_does_nothing_with_dynamic_off_or_a_chat_ladder_or_no_start() {
+    let disk = disk();
+    let big = file(BIG);
+    let want_big = Plan::Load {
+        model: big.clone(),
+        stand_in: None,
+    };
+    assert_eq!(
+        plan(Now {
+            start: Some(light(60)),
+            dynamic: false,
+            ..now(&big, &disk)
+        }),
+        want_big
+    );
+    assert_eq!(
+        plan(Now {
+            start: Some(light(60)),
+            forced: true,
+            ..now(&big, &disk)
+        }),
+        want_big,
+        "a forced model is not second-guessed"
+    );
+    assert_eq!(plan(Now { start: None, ..now(&big, &disk) }), want_big);
+}
+
+#[test]
+fn a_warm_big_model_stays_through_the_grace_window_then_steps_down() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let warm = |secs_since_use: u64| Now {
+        loaded: Some((&big, None)),
+        start: Some(light(60)),
+        secs_since_use,
+        ..now(&big, &disk)
+    };
+    assert_eq!(plan(warm(59)), Plan::Keep, "inside the window: keep it warm");
+    assert_eq!(
+        plan(warm(60)),
+        Plan::Load {
+            model: small.clone(),
+            stand_in: Some(StandIn::StartLight)
+        },
+        "window over: the lighter model loads while nothing is running"
+    );
+    assert_eq!(
+        plan(Now {
+            start: Some(light(0)),
+            ..warm(0)
+        }),
+        Plan::Load {
+            model: small.clone(),
+            stand_in: Some(StandIn::StartLight)
+        },
+        "no grace on a starved machine"
+    );
+}
+
+#[test]
+fn a_lighter_warm_model_stays_for_a_light_turn() {
+    let disk = disk();
+    let big = file(BIG);
+    let mid = file(MID);
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&mid, None)),
+            start: Some(light(0)),
+            secs_since_use: 10_000,
+            ..now(&big, &disk)
+        }),
+        Plan::Keep,
+        "the e4b is warm and lighter than the pick: no swap for a hello"
+    );
+}
+
+#[test]
+fn a_turn_that_needs_more_leaves_the_light_model_at_once() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let on_light = Now {
+        loaded: Some((&small, Some(StandIn::StartLight))),
+        secs_since_swap: 5,
+        ..now(&big, &disk)
+    };
+    assert_eq!(
+        plan(Now {
+            start: Some(start_at(TaskClass::Coding, Tier::Standard, Pressure::Normal)),
+            ..on_light
+        }),
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None
+        },
+        "a coding turn doesn't wait out the swap cooldown or answer on the light model"
+    );
+    assert_eq!(
+        plan(Now {
+            start: Some(light(60)),
+            ..on_light
+        }),
+        Plan::Keep,
+        "another quick turn stays on it"
+    );
+}
+
+#[test]
+fn standard_and_heavy_tiers_change_nothing_from_before() {
+    let disk = disk();
+    let big = file(BIG);
+    for tier in [Tier::Standard, Tier::Heavy] {
+        let start = Some(start_at(TaskClass::Coding, tier, Pressure::Normal));
+        assert_eq!(
+            plan(Now { start, ..now(&big, &disk) }),
+            plan(now(&big, &disk)),
+            "{tier:?}: nothing loaded"
+        );
+        assert_eq!(
+            plan(Now {
+                loaded: Some((&big, None)),
+                start,
+                ..now(&big, &disk)
+            }),
+            Plan::Keep,
+            "{tier:?}: the warm pick stays"
+        );
+    }
+}
+
+#[test]
+fn a_start_light_stand_in_is_not_a_capacity_downgrade() {
+    assert!(!StandIn::StartLight.is_capacity_downgrade());
 }

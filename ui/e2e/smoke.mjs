@@ -2128,7 +2128,7 @@ async function noSidewaysScroll(s, when) {
  * pass may leave over the composer. */
 const FIRST_RUN_SKIP =
   "//div[contains(@class,'first-run-backdrop')]//div[@role='dialog']" +
-  "//button[normalize-space()='Skip setup' or normalize-space()='Skip for now']";
+  "//button[normalize-space()='Not now' or normalize-space()='Skip setup' or normalize-space()='Skip for now']";
 
 async function skipFirstRun(s) {
   // The windows open one after another, so give the first one time to land.

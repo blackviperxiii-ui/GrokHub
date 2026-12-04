@@ -224,6 +224,56 @@ fn throttle_halves_the_budget_and_offloads_part_of_the_layers() {
 }
 
 #[test]
+fn a_cpu_only_launch_uses_every_core_up_to_four_and_most_of_the_rest() {
+    let threads = |phys: u32, state| {
+        let p = machine(
+            vec![],
+            16_384,
+            None,
+            CpuInfo::new(phys * 2, phys, 0, CpuSimd::Avx2),
+        );
+        autoconfig(
+            &p,
+            &dense_4b(),
+            Backend::Cpu,
+            state,
+            &Overrides::default(),
+            None,
+        )
+        .threads
+    };
+    let normal: Vec<u32> = [2, 4, 8, 16]
+        .iter()
+        .map(|&c| threads(c, GovState::Normal))
+        .collect();
+    assert_eq!(normal, [2, 4, 6, 12]);
+    let throttle: Vec<u32> = [2, 4, 8, 16]
+        .iter()
+        .map(|&c| threads(c, GovState::Throttle))
+        .collect();
+    assert_eq!(throttle, [1, 2, 3, 6]);
+    assert_eq!(threads(8, GovState::RampUp), 8);
+}
+
+#[test]
+fn a_gpu_launch_keeps_half_the_cores() {
+    let threads = |state| {
+        autoconfig(
+            &rtx_4070_laptop(),
+            &dense_4b(),
+            Backend::Cuda,
+            state,
+            &Overrides::default(),
+            None,
+        )
+        .threads
+    };
+    assert_eq!(threads(GovState::Normal), 4);
+    assert_eq!(threads(GovState::Throttle), 2);
+    assert_eq!(launch_threads(1, GovState::Normal, false), 1);
+}
+
+#[test]
 fn cpu_only_runs_no_gpu_layers_and_keeps_context_short() {
     let p = machine(vec![], 16_384, None, CpuInfo::new(8, 4, 0, CpuSimd::Avx2));
     let a = autoconfig(
@@ -236,7 +286,7 @@ fn cpu_only_runs_no_gpu_layers_and_keeps_context_short() {
     );
     assert_eq!(
         (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.mlock),
-        (0, 8_192, KvType::Q8, 2, true, false)
+        (0, 8_192, KvType::Q8, 4, true, false)
     );
     // A q8_0 V cache needs flash attention on, or llama-server won't load.
     assert!(a.to_args().windows(2).any(|w| w == ["--flash-attn", "on"]));

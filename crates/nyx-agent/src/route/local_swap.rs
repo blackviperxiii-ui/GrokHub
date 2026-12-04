@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nyx_core::local_setup::{self, LocalModel};
 use nyx_core::local_skills::{self, TaskKind};
 
+use super::light_start::{Start, Tier};
 use super::local_autoconfig::{FreeNow, GovState, PairRefusal, Pool};
 use super::local_scale::{self, ChatTier, Need, Room, Scale, Source, SpeedQuality};
 use super::local_task::Marks;
@@ -243,6 +244,9 @@ pub enum StandIn {
     /// A chat's newest message carries a picture, and the pick can't load
     /// its vision projector here: a model that can runs ([`vision_plan`]).
     Vision,
+    /// The turn is casual or a quick question: the router starts on a light
+    /// model and works up only when a turn needs more.
+    StartLight,
 }
 
 /// The word a tier goes by in the chat and in Settings.
@@ -298,6 +302,7 @@ impl StandIn {
                 return format!("{how} because {why} {}", tier_word(tier));
             }
             StandIn::Vision => "a model that can see the picture your pick can't",
+            StandIn::StartLight => "a light model for a quick turn",
         };
         why.to_string()
     }
@@ -314,6 +319,7 @@ impl StandIn {
             StandIn::BestFor(_) => "Turn off Dynamic to always use your pick.",
             StandIn::Asked(..) => "Other chats get your pick again.",
             StandIn::Vision => "Your pick comes back once the chat is quiet.",
+            StandIn::StartLight => "A turn that needs more gets your pick.",
         };
         format!("Running {}. {then}", self.reason())
     }
@@ -394,6 +400,12 @@ pub struct Now<'a> {
     /// hot-swaps immediately past swap cooldown and quiet-chat deferral while
     /// still enforcing hardware, refusal, and surface constraints.
     pub explicit_pick: bool,
+    /// What the router decided to start this turn with (see
+    /// [`super::light_start`]); `None` for work that isn't a reply someone
+    /// reads.
+    pub start: Option<Start>,
+    /// Seconds since the local model last answered anything.
+    pub secs_since_use: u64,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -512,7 +524,11 @@ pub fn plan(n: Now<'_>) -> Plan {
     let entering_adult = stand_in == Some(StandIn::BestFor(TaskKind::Adult))
         && why != Some(StandIn::BestFor(TaskKind::Adult));
     let adult_boundary = leaving_adult || entering_adult;
-    let immediate_swap = asked || adult_boundary || n.explicit_pick || running_forbidden;
+    let leaving_light = why == Some(StandIn::StartLight)
+        && stand_in != Some(StandIn::StartLight)
+        && n.start.is_some_and(|s| s.tier > Tier::Light);
+    let immediate_swap =
+        asked || adult_boundary || n.explicit_pick || running_forbidden || leaving_light;
     let busy = if asked || n.explicit_pick || running_forbidden {
         replies_in_flight(&n)
     } else {
@@ -803,6 +819,11 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             }
         }
     }
+    if auto && n.dynamic {
+        if let Some(p) = start_light(n, home, &smallest) {
+            return (p, Some(StandIn::StartLight));
+        }
+    }
     if let Some(room) = n.scale.room {
         if auto
             && n.dynamic
@@ -863,6 +884,31 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         }
     }
     (home_path, None)
+}
+
+/// The model a Light-tier turn runs on: a model already warm and lighter
+/// than the pick, else the pick itself while it is still inside its grace
+/// window (a swap down and back up would cost two loads), else the lightest
+/// model on disk. `None` for any other tier, so the pick and the
+/// Performance step-up decide as before.
+fn start_light(
+    n: &Now<'_>,
+    home: &LocalModel,
+    smallest: &dyn Fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let start = n.start.filter(|s| s.tier == Tier::Light)?;
+    if let Some((running, _)) = n.loaded {
+        let lighter_warm = catalog_for(running).is_some_and(|m| {
+            m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(&running.to_path_buf())
+        });
+        if lighter_warm {
+            return Some(running.to_path_buf());
+        }
+        if n.secs_since_use < start.grace_secs {
+            return None;
+        }
+    }
+    smallest()
 }
 
 /// The model a chat's tier runs on, when it isn't the walk's to decide:
