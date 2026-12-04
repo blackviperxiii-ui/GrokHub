@@ -59,7 +59,6 @@ Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap,
 
 ## Not in PR 1 (next PRs)
 
-- Time-capped light-model triage for ambiguous or likely-hard turns.
 - A heavier model pre-loading in the background with a handoff.
 - Measured warm-up, swap, first-token and handoff figures.
 
@@ -82,3 +81,11 @@ The quiet-hours rule already existed for automations: Settings → Behavior hold
 The shell gives the sampler a reader (`local_sampler::set_quiet_probe`, set in `src-tauri/src/local_governor.rs`), read on the slow tick (about every 10 s). While the window is on, `local_sidecar::tick_quiet_unload` stops a model that has sat idle for the base grace window (120 s, `light_start::quiet_unload_due`), whatever its size, unless Keep loaded is on, a request is running, or the model is covering for the cloud. The swap-back load and the habit warm-up stay off while quiet, so nothing re-loads the model overnight. The first request after the unload (or after the window) goes through the normal start-light path, which loads the lightest model for a quick turn; that is the re-warm on first activity. A quiet unload does not teach the learned idle timer, since the window, not the person, ended the session.
 
 Not done here: a window auto-detected from usage patterns. With no saved window there are no quiet hours and nothing changes. A model that is not loaded at the first request pays one cold load of the light model (an estimate, not measured here).
+
+## Step 4: time-capped triage for ambiguous turns
+
+`light_start::classify` already flagged a long message it could not sort as `ambiguous`; nothing used the flag. Now `start_for_turn` (`local.rs`) asks `light_start::triage_wanted`: a person's new message, text only, with the machine Idle or Normal (never Busy or Starved). If so, `local_triage::triage` sends one question to the already-warm server: a 600-character slice of the message, "one word out of casual, quick, summarize, coding, reasoning, general", 4 tokens, temperature 0, thinking off, over loopback with a 1.5 s hard cap (`local_triage::CAP`, enforced both by the HTTP timeouts and by a thread with a channel deadline).
+
+Deterministic fallback: triage only runs when a server is up, idle and not starting or paused (`local_sidecar::idle_endpoint`, `try_lock`, never waits) and the warm model is the lightest on disk. It never loads, swaps or waits for a model. A late reply, an error, an empty reply, a first word that is not exactly one of the six labels, or any of the gates failing leaves the classifier's result untouched (`light_start::after_triage`), so the turn starts as it did before this step. The answer can place a turn in a class but cannot mark it Agentic (that comes from the route class). The decision line gains `"triaged": true|false`; it never holds the user's words.
+
+Not measured: how often the label agrees with a bigger model, and the real latency of the one-word call (the cap is a ceiling, not a measurement).

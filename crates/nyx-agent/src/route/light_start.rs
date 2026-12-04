@@ -536,6 +536,8 @@ pub struct Start {
     pub weak: bool,
     /// The turn the rules could not place on their own.
     pub ambiguous: bool,
+    /// A time-capped triage placed the turn (see `local_triage`).
+    pub triaged: bool,
     /// How long a model above Light stays for this turn (see [`grace_secs`]).
     pub grace_secs: u64,
     /// This turn's number in the process, for the log.
@@ -565,8 +567,25 @@ pub fn start_for(
         escalated: tier != base,
         weak: weak && !retry && tier != base,
         ambiguous: c.ambiguous,
+        triaged: false,
         grace_secs,
         turn,
+    }
+}
+
+/// Whether an ambiguous turn is worth a time-capped triage: a person's new
+/// message, text only, on a machine with room (never busy or starved).
+pub fn triage_wanted(c: Classified, pressure: Pressure, new_turn: bool, picture: bool) -> bool {
+    new_turn && c.ambiguous && !picture && matches!(pressure, Pressure::Idle | Pressure::Normal)
+}
+
+/// The classifier's result with triage's answer applied. No answer (late,
+/// failed or unusable) is the classifier's result unchanged. The turn stays
+/// flagged ambiguous for the log.
+pub fn after_triage(c: Classified, answer: Option<TaskClass>) -> Classified {
+    match answer {
+        Some(class) if c.ambiguous => Classified { class, ..c },
+        _ => c,
     }
 }
 
@@ -822,6 +841,7 @@ impl Decision<'_> {
             "escalated": self.start.escalated,
             "weak": self.start.weak,
             "ambiguous": self.start.ambiguous,
+            "triaged": self.start.triaged,
         })
         .to_string()
     }

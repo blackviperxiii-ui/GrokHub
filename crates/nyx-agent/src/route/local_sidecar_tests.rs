@@ -2562,6 +2562,7 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
         escalated: false,
         weak: false,
         ambiguous: false,
+        triaged: false,
         grace_secs: 120,
         turn: 1,
     });
@@ -2632,4 +2633,29 @@ fn quiet_hours_unload_an_idle_warm_model() {
 
     set_quiet_hours(false);
     stop_global();
+}
+
+#[test]
+fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("triage-endpoint");
+    assert!(idle_endpoint().is_none(), "nothing is loaded");
+    assert_eq!(super::super::local_triage::triage(&dir, "a long message"), None);
+    assert!(global_slot().lock().unwrap().is_none(), "triage never loads a model");
+
+    let planted = idle_child_sidecar(600, unix_secs());
+    let model = planted.model.clone();
+    let token = planted.token.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    let (url, tok, m) = idle_endpoint().expect("a warm idle server");
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert_eq!((tok, m), (token, model));
+
+    let _busy = global_slot().lock().unwrap().as_ref().unwrap().busy();
+    assert!(idle_endpoint().is_none(), "a request is running");
+    drop(_busy);
+
+    stop_global();
+    let _ = std::fs::remove_dir_all(&dir);
 }
