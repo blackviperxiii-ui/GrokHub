@@ -563,6 +563,9 @@ pub fn plan(n: Now<'_>) -> Plan {
     let entering_adult = stand_in == Some(StandIn::BestFor(TaskKind::Adult))
         && why != Some(StandIn::BestFor(TaskKind::Adult));
     let adult_boundary = leaving_adult || entering_adult;
+    // A turn that needs more than Light — including an early step-up after a
+    // light model refused or called no tool on a task-class turn — leaves the
+    // light stand-in at once, without the swap cooldown.
     let leaving_light = why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
         && n.start.is_some_and(|s| s.tier > Tier::Light);
