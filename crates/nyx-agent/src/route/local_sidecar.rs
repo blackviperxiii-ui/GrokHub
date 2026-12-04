@@ -215,6 +215,23 @@ pub fn clear_holder() {
     HOLDER.store(0, Ordering::SeqCst);
 }
 
+/// When a reply someone reads last finished (unix ms); 0 before the first.
+/// The app's own background requests don't move it, so they never keep a
+/// big model warm.
+static LAST_REPLY_DONE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds since a reply someone reads last finished: 0 while one is in
+/// flight, `u64::MAX` before the first.
+pub fn secs_since_reply(now_ms: u64) -> u64 {
+    if in_flight().saturating_sub(background_in_flight()) > 0 {
+        return 0;
+    }
+    match LAST_REPLY_DONE_MS.load(Ordering::SeqCst) {
+        0 => u64::MAX,
+        at => now_ms.saturating_sub(at) / 1_000,
+    }
+}
+
 /// Held for the length of one request (see [`busy`]). Counts toward the
 /// server it was taken on, so a warm relaunch retires the old server only
 /// once its own requests are done.
@@ -239,6 +256,8 @@ impl Drop for Busy {
         LAST_DONE_SECS.store(unix_secs(), Ordering::SeqCst);
         if self.background {
             BACKGROUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            LAST_REPLY_DONE_MS.store(unix_ms(), Ordering::SeqCst);
         }
         if IN_FLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 && STOP_PENDING.load(Ordering::SeqCst) {
             // Never block a request's teardown on the slot; if it's busy, the
@@ -2871,6 +2890,11 @@ fn swap_plan_for(
         *LAST_TASK_KIND.lock().expect("last task kind") = Some(k);
     }
     let marks = super::local_task::marks(config_dir);
+    let start = if unprompted(want) {
+        None
+    } else {
+        super::light_start::current()
+    };
     let now = super::local_swap::Now {
         home: &home,
         loaded,
@@ -2892,6 +2916,8 @@ fn swap_plan_for(
         marks: &marks,
         chat: want_chat(want),
         explicit_pick,
+        start,
+        secs_since_use: secs_since_reply(now_ms),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -2961,7 +2987,58 @@ fn swap_plan_for(
             }
         }
     }
-    (super::local_swap::plan(now), false, home)
+    let plan = super::local_swap::plan(now);
+    if let Some(start) = start {
+        log_start(config_dir, start, &plan, loaded, &home, &now, now_ms);
+    }
+    (plan, false, home)
+}
+
+/// One line in the local routing log for this turn: the class, what was
+/// free, and the model that answers with the reason.
+fn log_start(
+    config_dir: &Path,
+    start: super::light_start::Start,
+    plan: &Plan,
+    loaded: Option<(&Path, Option<super::local_swap::StandIn>)>,
+    home: &Path,
+    now: &super::local_swap::Now<'_>,
+    now_ms: u64,
+) {
+    let (model, why) = match plan {
+        Plan::Load { model, stand_in } => (Some(model.as_path()), *stand_in),
+        Plan::Keep | Plan::Later { .. } => match loaded {
+            Some((p, why)) => (Some(p), why),
+            None => (Some(home), None),
+        },
+    };
+    let Some(model) = model else {
+        return;
+    };
+    let id = super::local_swap::catalog_for(model).map_or_else(
+        || {
+            model
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("local")
+                .to_string()
+        },
+        |m| m.id.to_string(),
+    );
+    let reason = why.map_or_else(|| "the Settings pick".to_string(), |w| w.reason());
+    let room = now.scale.room;
+    super::light_start::log_decision(
+        &config_dir.join("local"),
+        &super::light_start::Decision {
+            at_ms: now_ms,
+            start,
+            model: &id,
+            reason: &reason,
+            free_mb: room.map(|r| super::local_scale::usable_mb(&r, 0)),
+            cpu_pct: room.and_then(|r| r.cpu_busy_pct),
+            on_battery: room.is_some_and(|r| r.on_battery),
+        },
+    );
 }
 
 thread_local! {
@@ -3013,6 +3090,8 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         marks: &marks,
         chat: None,
         explicit_pick: false,
+        start: None,
+        secs_since_use: u64::MAX,
     }) {
         Plan::Load {
             model,
@@ -3224,6 +3303,7 @@ fn swap_note(model: &Path, why: Option<super::local_swap::StandIn>) -> String {
             )
         }
         Some(super::local_swap::StandIn::Vision) => format!("{name} to see a picture"),
+        Some(super::local_swap::StandIn::StartLight) => format!("{name} for a quick turn"),
         None => format!("{name}, the Settings pick"),
     }
 }

@@ -675,7 +675,7 @@ fn run_turn(
                 turn,
                 last_assistant,
                 turn_request,
-            } => (turn, last_assistant, turn_request),
+            } => (*turn, last_assistant, turn_request),
             stream::StepOutcome::RetryStep => continue,
             stream::StepOutcome::Stop(stop) => {
                 return finish(input, stop, state.usage, state.compacted_once, true);

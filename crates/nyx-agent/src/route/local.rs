@@ -1383,6 +1383,47 @@ pub(crate) fn request_kind(
     kind
 }
 
+/// What the router starts this turn with: the lightest model that handles
+/// it well, from the words and from what the machine has free right now.
+fn start_for_turn(
+    class: &str,
+    text: &str,
+    ctx_tokens: u64,
+    picture: bool,
+    conversation_id: &str,
+    new_turn: bool,
+) -> super::light_start::Start {
+    use super::light_start as ls;
+    if !new_turn {
+        if let Some(start) = ls::continuing() {
+            return start;
+        }
+    }
+    let now_ms = super::local_sidecar::unix_ms();
+    let info = ls::begin_turn(now_ms, text);
+    let coding = crate::tools::coding::wants_on_device(conversation_id)
+        || crate::code_guard::is_set(conversation_id);
+    let classified = ls::classify(&ls::Turn {
+        class,
+        text,
+        ctx_tokens,
+        coding,
+        picture,
+    });
+    let own_cpu = super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
+    let load = ls::Load::from_scale(&super::local_scale::scale_now(now_ms), own_cpu);
+    let pressure = ls::pressure(&load);
+    let start = ls::start_for(
+        classified,
+        pressure,
+        info.retry,
+        ls::grace_secs(info.last_kind, info.recent_turns, pressure),
+        info.turn,
+    );
+    ls::remember(start);
+    start
+}
+
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
 /// agent loop can run them and round-trip results. Background classes stay
 /// text-only via [`serve`].
@@ -1414,6 +1455,18 @@ pub(super) fn serve_request_noting(
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
     let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
+    let new_turn = matches!(
+        req.input.last(),
+        Some(crate::client::InputItem::Message { role, .. }) if role == "user"
+    );
+    let _start = super::light_start::StartGuard::set(Some(start_for_turn(
+        class_norm,
+        &text,
+        tokens,
+        picture,
+        &req.conversation_id,
+        new_turn,
+    )));
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.
     let config_dir = crate::perm::app_config_dir();

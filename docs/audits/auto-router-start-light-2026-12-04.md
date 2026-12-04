@@ -1,0 +1,67 @@
+# Auto router: start light, work up (audit, 2026-12-04)
+
+Base: `beta` @ `864ded5fd`. This note was written before the change, then updated with the table of what the change does.
+
+## What the router did before
+
+| piece | where | what it covers |
+|---|---|---|
+| Hosted route | `route/mod.rs` `Router::choose`, `ladder.rs` | model, effort and cost class per call. Pure, no machine load. |
+| Which local model loads | `route/local_swap.rs` `target` / `plan` | the Settings pick, then step-downs for a low battery, a game, memory that no longer fits, a light task kind, a chat tier (Speed or Performance), a task the pick is bad at. |
+| Machine load | `route/local_scale.rs` (`Scale`, `Room`, `Need`), `local_sampler.rs` | free VRAM and RAM, system CPU %, battery, governor (`saving`), a game (`gaming`). |
+| Swap safety | `local_swap::plan` | cooldown (`SWAP_COOLDOWN_SECS` 120), never swap while a reply runs, a bigger model loads after the reply (`Plan::Later`). |
+| Logs | `local_gov.rs` `governor.jsonl`, health log | governor events and loads. Not the routing decision. |
+
+## What was solid
+
+- A pure swap plan with literal tests, a cooldown, an in-flight guard and a record of why a stand-in is loaded.
+- Memory, battery and game pressure already step the pick down. Nothing here was rebuilt.
+
+## What was missing (the gaps this change closes)
+
+1. **No start-light.** Balanced chat with dynamic on stays on the Settings pick: the need is Normal and `best_for` ignores chat turns. A "hey" loads or keeps the biggest pick.
+2. **No task classifier for chat.** Only task kinds (code, vision and so on) existed. A quick question and a long proof looked the same.
+3. **Other apps' CPU load never lightened a turn.** Only the governor's `saving` or a game did.
+4. **No adaptive grace window.** A swap back down was either never or after the idle timer.
+5. **No escalation on a retry.** "That's wrong" or the same message again changed nothing about the model.
+6. **No routing log** and **no (class x resources) tests.**
+
+## What this change adds (PR 1)
+
+- `route/light_start.rs`: a pure policy. Rules sort the turn into a class (casual, quick Q&A, summarize, coding, agentic, hard reasoning, general), the load into a pressure (idle, normal, busy, starved) and the pair into a tier (light, standard, heavy). No model runs to classify. A turn the rules can't place is marked ambiguous, for the time-capped triage that comes next.
+- `local_swap::start_light`: only the light tier changes the pick. It picks the lightest model on disk, keeps a warm lighter model, and keeps a warm big model through the adaptive grace window. A turn above the light tier leaves a light stand-in at once. Standard and heavy tiers fall through to the existing logic.
+- Retry escalation: a retry or "try again" starts one tier up, and a starved machine stops at standard.
+- The steps of one turn after a tool result reuse the turn's start, so no swap happens between them.
+- `{config}/local/routing.jsonl`: one local-only line per turn and model with class, pressure, free MB, CPU, battery, tier, model, reason and escalated. It holds no words from the turn. 7 days kept.
+- Literal-value tests for every (class x pressure) cell, the grace figures, the classifier and the plan.
+
+## Before / after (from the plan tests, a 12B pick with 8,399 MB run size and a 2B at 3,888 MB on disk)
+
+"Before" is `local_swap::plan` with no start (what beta does). "After" is the same plan with the turn's start.
+
+| class | pressure | tier | before | after | heavy loaded? |
+|---|---|---|---|---|---|
+| casual / quick Q&A | idle | light | pick (12B) | 2B | no |
+| casual / quick Q&A | normal | light | pick | 2B | no |
+| casual / quick Q&A | busy | light | pick | 2B | no |
+| casual / quick Q&A | starved | light | pick | 2B | no |
+| summarize / general | idle, normal | standard | pick | pick | yes (as before) |
+| summarize / general | busy, starved | light | pick | 2B | no |
+| coding / agentic / hard | idle | heavy | pick | pick (then Performance step-up as before) | yes |
+| coding / agentic / hard | normal, busy | standard | pick | pick | yes |
+| coding / agentic / hard | starved | light | pick | 2B | no |
+
+A casual turn with a 12B warm stays on it for the grace window (120 s default, 240 s after a question, 20 s after a thanks, 60 s after a rhetorical line, a half on a busy machine, none on a starved one), then steps down. A coding turn on the 2B loads the 12B at once, ignoring the swap cooldown.
+
+## Measured figures
+
+Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap, first-token and handoff times could not be taken. Catalog-derived estimates only: loading the pick costs about 8.4 GB of memory traffic against about 3.9 GB for the lightest, so a start on the lightest model should load in roughly 45% of the time and a swap up costs one full load of the pick. The thresholds (`BUSY_CPU_PCT` 60, `STARVED_CPU_PCT` 90, `BUSY_FREE_MB` 6,144, `STARVED_FREE_MB` 3,072, the grace figures) are starting values and are not yet tuned from hardware. They are constants with tests, so a measured change is a one-line edit.
+
+## Not in PR 1 (next PRs)
+
+- Time-capped light-model triage for ambiguous or likely-hard turns.
+- A heavier model pre-loading in the background with a handoff.
+- Mid-conversation escalation on a weak answer, not only a retry.
+- Quiet-hours unload and re-warm.
+- Enforcing the grace window on the idle swap-back timer.
+- Measured warm-up, swap, first-token and handoff figures.
