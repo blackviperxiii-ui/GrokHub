@@ -277,12 +277,20 @@ fn every_fix_card_has_what_why_undo_and_risk() {
             ("I'll finish setting up the apps that were left half-installed.", "soft"),
             ("I'll reinstall the apps with missing files: gtk3, firefox.", "soft"),
             ("I'll turn your network connection off and on again.", "soft"),
-            // A Windows admin prompt asks in the app first: on an admin
-            // account UAC is one click, not a password.
-            ("I'll restart the background service that stopped: Spooler.", "hard"),
+            // Raw Start-Service; the elevated flag (not a RunAs wrapper) shows UAC.
+            ("I'll restart the background service that stopped: Spooler.", "soft"),
             ("I'll delete files your computer doesn't need to run anything, to free up space.", "hard"),
             ("I'll restart your computer to finish installing Windows updates.", "hard"),
         ]
+    );
+    let spooler = plans
+        .iter()
+        .find(|p| p.what.contains("Spooler"))
+        .expect("windows service plan");
+    assert!(spooler.steps[0].elevated);
+    assert_eq!(
+        spooler.steps[0].command,
+        "Start-Service -Name Spooler"
     );
 }
 
@@ -310,7 +318,7 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
         ),
     ]);
     let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Supervised, &none), p).unwrap();
-    let Action::Gb { prompt, command } = run.next_action() else {
+    let Action::Gb { prompt, command, .. } = run.next_action() else {
         panic!("first step goes to Grok Build")
     };
     assert_eq!(command, "resolvectl flush-caches");
@@ -400,7 +408,7 @@ fn a_hard_step_runs_after_the_restore_point_with_no_card_under_always_and_full()
     let Action::Gb { command, .. } = run.next_action() else {
         panic!("a hard step goes to Grok Build")
     };
-    assert_eq!(command, "pkexec apt-get clean");
+    assert_eq!(command, "apt-get clean");
     assert_eq!(
         tools(&dir),
         vec![
@@ -600,7 +608,7 @@ fn a_snapshot_is_the_first_step_and_its_guidance_names_it() {
     };
     assert_eq!(
         command,
-        format!("pkexec snapper create --description {label}")
+        format!("snapper create --description {label}")
     );
     assert!(
         prompt.contains("Never type into it; the user types the password."),
@@ -619,29 +627,14 @@ fn a_snapshot_is_the_first_step_and_its_guidance_names_it() {
         label: "grokhub-repair-1".into(),
     };
     let step = cp.create_step().unwrap();
-    assert!(
-        step.starts_with("$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -Command "),
-        "{step}"
+    assert_eq!(
+        step,
+        "Checkpoint-Computer -Description grokhub-repair-1 -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
     );
-    assert!(step.contains(
-        "Checkpoint-Computer -Description grokhub-repair-1 -RestorePointType MODIFY_SETTINGS"
-    ));
-    // It says what Windows did, and never turns System Restore on.
-    assert!(step.contains("Windows skipped the restore point"), "{step}");
-    assert!(step.contains("System Restore is off"), "{step}");
     assert!(
         !step.to_ascii_lowercase().contains("enable-computerrestore"),
         "{step}"
     );
-    // The elevated window's script stays inside its single quotes.
-    let inner = step
-        .split("-Command ")
-        .nth(1)
-        .unwrap()
-        .split("'; switch")
-        .next()
-        .unwrap();
-    assert!(!inner.contains('\''), "{inner}");
     assert_eq!(
         detect_backends(Os::Linux, &none),
         Vec::<SnapshotBackend>::new()
@@ -882,5 +875,116 @@ fn the_live_checklist_shows_each_step_as_it_runs() {
     assert_eq!(
         marks(&run),
         vec![line("Clear the list.", Done), line(CHECK_LINE, Done)]
+    );
+}
+
+#[test]
+fn drive_applies_a_fixture_plan_and_undo_restores_it() {
+    use crate::elevate::Elevated;
+
+    let dir = test_dir("fix-drive-undo");
+    let etc = dir.join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    let conf = etc.join("resolved.conf");
+    let before: &[u8] = b"[Resolve]\nDNS=9.9.9.9\n";
+    std::fs::write(&conf, before).unwrap();
+    let p = plan(vec![
+        DraftStep::new("true", "Clear the list.").touching(&[&conf]),
+        DraftStep::new("apt-get clean", "Delete old copies of app installers kept after updates.")
+            .elevated(),
+    ]);
+    let elevate = |_os: Os, cmd: &str| {
+        assert_eq!(cmd, "apt-get clean");
+        Elevated::Done
+    };
+    let soft = |_os: Os, cmd: &str| {
+        assert_eq!(cmd, "true");
+        std::fs::write(&conf, b"[Resolve]\nDNS=1.1.1.1\n").unwrap();
+        STEP_OK.to_string()
+    };
+    let verify = |_probe: ProbeId| {
+        report(
+            vec![finding(
+                ProbeId::Dns,
+                Severity::Ok,
+                "Looking up website names works.",
+                "",
+            )],
+            vec![ProbeId::Dns],
+        )
+    };
+    let (run, text) = ApplyRun::drive(
+        &ctx(&dir, true, AccessMode::Supervised, &none),
+        p,
+        &elevate,
+        &soft,
+        &verify,
+    )
+    .unwrap();
+    assert!(text.contains("1. Clear the list. [done]"), "{text}");
+    assert!(
+        text.contains(
+            "2. Delete old copies of app installers kept after updates. [done]"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("3. Check it worked. [done]"), "{text}");
+    assert!(
+        text.contains(
+            "Fixed. I checked again: Looking up website names works. If anything seems off, press Undo fix."
+        ),
+        "{text}"
+    );
+    assert!(text.contains(&format!("run_id: {}", run.id)), "{text}");
+    assert_eq!(std::fs::read(&conf).unwrap(), b"[Resolve]\nDNS=1.1.1.1\n");
+
+    let mut stored = get_run(&run.id).expect("run stored for undo");
+    let undo = stored.undo(UndoAsk::from_click());
+    assert_eq!(
+        undo,
+        "Undone. I put back the one file this fix changed, exactly as it was."
+    );
+    assert_eq!(std::fs::read(&conf).unwrap(), before);
+}
+
+#[test]
+fn elevated_dismissed_maps_to_skipped_and_stops() {
+    use crate::elevate::Elevated;
+
+    let dir = test_dir("fix-elev-dismiss");
+    let p = plan(vec![DraftStep::new(
+        "apt-get clean",
+        "Delete old copies of app installers kept after updates.",
+    )
+    .elevated()]);
+    let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Supervised, &none), p).unwrap();
+    let Action::Gb {
+        command,
+        elevated,
+        ..
+    } = run.next_action()
+    else {
+        panic!("elevated step")
+    };
+    assert_eq!(command, "apt-get clean");
+    assert!(elevated);
+    assert!(!run.step_elevated_finished(&Elevated::Dismissed));
+    assert_eq!(
+        run.result_text(),
+        "You closed the admin prompt for \"Delete old copies of app installers kept after updates\", so I stopped there. Undo fix puts back what I changed."
+    );
+    assert_eq!(run.next_action(), Action::Done);
+    assert_eq!(
+        run.checklist()
+            .iter()
+            .map(|l| (l.plain.as_str(), l.mark))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "Delete old copies of app installers kept after updates.",
+                StepMark::Skipped
+            ),
+            (CHECK_LINE, StepMark::Skipped),
+        ]
     );
 }
