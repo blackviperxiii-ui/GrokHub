@@ -1,0 +1,1 @@
+- CI: the test-portability and unbounded-command guards now keep baselines without line numbers, so edits above a known hit no longer fail them. Backup git restore steps and the llama-server `--help` / `--list-devices` probes now run with a timeout.

@@ -1919,7 +1919,8 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
 fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
     let mut a = whole_gpu_12b();
     a.mlock = true;
-    a.ple = Some(PathBuf::from("/tmp/models/big-ple.gguf"));
+    let ple = nyx_core::test_support::shell::tmp_path("big-ple", "big-ple.gguf");
+    a.ple = Some(ple.clone());
     let flags = a.to_args();
     assert_eq!(
         flags,
@@ -1943,7 +1944,7 @@ fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
             "--lazy-mode",
             "on",
             "--ple",
-            "/tmp/models/big-ple.gguf",
+            ple.display().to_string().as_str(),
             "--cache-prompt",
         ]
     );

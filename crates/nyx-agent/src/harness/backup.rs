@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1679,22 +1679,24 @@ fn restore_manifest_git(
     };
     let repo_root = Path::new(&git.repo_root);
     let out = match git.branch_name.as_deref().filter(|b| !b.is_empty()) {
-        Some(branch) => Command::new("git")
-            .args(["checkout", "-f", "-B", branch, &git.head_oid])
-            .current_dir(repo_root)
-            .output()
-            .map_err(|e| format!("git checkout -f -B {branch} {} failed: {e}", git.head_oid))?,
-        None => Command::new("git")
-            .args(["reset", "--hard", &git.head_oid])
-            .current_dir(repo_root)
-            .output()
-            .map_err(|e| format!("git reset --hard {} failed: {e}", git.head_oid))?,
+        Some(branch) => git_within(
+            repo_root,
+            &["checkout", "-f", "-B", branch, &git.head_oid],
+            GIT_RESTORE_TIMEOUT,
+        )
+        .map_err(|e| format!("git checkout -f -B {branch} {} failed: {e}", git.head_oid))?,
+        None => git_within(
+            repo_root,
+            &["reset", "--hard", &git.head_oid],
+            GIT_RESTORE_TIMEOUT,
+        )
+        .map_err(|e| format!("git reset --hard {} failed: {e}", git.head_oid))?,
     };
-    if !out.status.success() {
+    if !out.success {
         return Err(format!(
             "git restore {} failed: {}",
             git.head_oid,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         ));
     }
     if let Some(rel) = &git.patch_rel {
@@ -1703,16 +1705,17 @@ fn restore_manifest_git(
             .join(PAYLOAD_DIR)
             .join(rel);
         if patch_path.is_file() && fs::metadata(&patch_path).is_ok_and(|m| m.len() > 0) {
-            let apply_out = Command::new("git")
-                .args(["apply", &patch_path.to_string_lossy()])
-                .current_dir(repo_root)
-                .output()
-                .map_err(|e| format!("git apply {} failed: {e}", patch_path.display()))?;
-            if !apply_out.status.success() {
+            let apply_out = git_within(
+                repo_root,
+                &["apply", &patch_path.to_string_lossy()],
+                GIT_RESTORE_TIMEOUT,
+            )
+            .map_err(|e| format!("git apply {} failed: {e}", patch_path.display()))?;
+            if !apply_out.success {
                 return Err(format!(
                     "git apply {} failed: {}",
                     patch_path.display(),
-                    String::from_utf8_lossy(&apply_out.stderr).trim()
+                    apply_out.stderr.trim()
                 ));
             }
         }
@@ -1722,11 +1725,35 @@ fn restore_manifest_git(
 
 fn cleanup_git_backup_ref(manifest: &BackupManifest) {
     if let Some(git) = &manifest.git_backup {
-        let _ = Command::new("git")
-            .args(["update-ref", "-d", &git.backup_ref])
-            .current_dir(Path::new(&git.repo_root))
-            .output();
+        let _ = git_within(
+            Path::new(&git.repo_root),
+            &["update-ref", "-d", &git.backup_ref],
+            GIT_REF_TIMEOUT,
+        );
     }
+}
+
+/// How long a git restore step (checkout, reset, apply) may run.
+const GIT_RESTORE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long deleting the backup ref may run.
+const GIT_REF_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on each stream kept from a restore step.
+const GIT_RESTORE_CAP: u64 = 1024 * 1024;
+
+/// Runs `git` in `dir` with a deadline; an error names why it gave no output.
+fn git_within(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<nyx_core::proc_util::Captured, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(dir);
+    nyx_core::proc_util::capture_within(&mut cmd, timeout, GIT_RESTORE_CAP).ok_or_else(|| {
+        format!(
+            "git did not start or did not finish in {} seconds",
+            timeout.as_secs()
+        )
+    })
 }
 
 fn mark_restored(config_dir: &Path, action_id: &str) -> Result<(), String> {

@@ -1,39 +1,36 @@
 # Baseline for scripts/ci-guards.d/27-unbounded-commands.sh
-# One hit per line: path:line:unbounded-command:snippet
+# One hit per line: path:kind:snippet (no line numbers; a repeated line is counted)
 # Only new hits fail CI. Shrink this file when a hit is cleaned up.
-crates/nyx-agent/src/claude_plan/engine.rs:553:unbounded-command:let _ = tree.status();
-crates/nyx-agent/src/elevate.rs:36:unbounded-command:.output();
-crates/nyx-agent/src/elevate.rs:69:unbounded-command:match cmd.output() {
-crates/nyx-agent/src/eval/mod.rs:1524:unbounded-command:let Ok(output) = cmd.current_dir(dir).output() else {
-crates/nyx-agent/src/harness/backup.rs:1006:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:1073:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:1501:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:1516:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:1545:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:1625:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:591:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:608:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:619:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:632:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:651:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:789:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:796:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:933:unbounded-command:.output()
-crates/nyx-agent/src/route/local_flags.rs:62:unbounded-command:.output()
-crates/nyx-agent/src/sandbox/netns.rs:109:unbounded-command:cmd.status().is_ok_and(|s| s.success())
-crates/nyx-agent/src/tools/lsp.rs:296:unbounded-command:.output()
-crates/nyx-agent/src/tools/lsp.rs:473:unbounded-command:.status()
-crates/nyx-agent/src/work.rs:696:unbounded-command:let _ = tree.status();
-crates/nyx-agent/src/workflow_gate.rs:277:unbounded-command:.status();
-crates/nyx-agent/src/workflow_gate.rs:289:unbounded-command:let _ = c.status();
-crates/nyx-core/src/at_context.rs:586:unbounded-command:.output()
-crates/nyx-core/src/at_context.rs:750:unbounded-command:let out = cmd.output().map_err(|err| format!("git failed: {err}"))?;
-crates/nyx-core/src/at_context.rs:785:unbounded-command:.output()
-crates/nyx-core/src/at_context.rs:848:unbounded-command:.output()
-crates/nyx-desktop/src/foreground.rs:108:unbounded-command:.output()
-crates/nyx-desktop/src/signals.rs:314:unbounded-command:match Command::new(cmd).args(args).stdin(Stdio::null()).status() {
-crates/nyx-desktop/src/signals.rs:327:unbounded-command:.output()
-crates/nyx-desktop/src/wayland.rs:586:unbounded-command:let _ = Command::new("kill").arg(pid.to_string()).status();
-src-tauri/src/audio_check.rs:177:unbounded-command:let out = cmd.output().ok()?;
-src-tauri/src/headless_service.rs:216:unbounded-command:.output()
-src-tauri/src/pc_files_run.rs:249:unbounded-command:let out = cmd.output().ok()?;
+crates/nyx-agent/src/claude_plan/engine.rs:unbounded-command:let _ = tree.status();
+crates/nyx-agent/src/elevate.rs:unbounded-command:.output();
+crates/nyx-agent/src/elevate.rs:unbounded-command:match cmd.output() {
+crates/nyx-agent/src/eval/mod.rs:unbounded-command:let Ok(output) = cmd.current_dir(dir).output() else {
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
+crates/nyx-agent/src/sandbox/netns.rs:unbounded-command:cmd.status().is_ok_and(|s| s.success())
+crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.output()
+crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.status()
+crates/nyx-agent/src/work.rs:unbounded-command:let _ = tree.status();
+crates/nyx-agent/src/workflow_gate.rs:unbounded-command:.status();
+crates/nyx-agent/src/workflow_gate.rs:unbounded-command:let _ = c.status();
+crates/nyx-core/src/at_context.rs:unbounded-command:.output()
+crates/nyx-core/src/at_context.rs:unbounded-command:let out = cmd.output().map_err(|err| format!("git failed: {err}"))?;
+crates/nyx-core/src/at_context.rs:unbounded-command:.output()
+crates/nyx-core/src/at_context.rs:unbounded-command:.output()
+crates/nyx-desktop/src/foreground.rs:unbounded-command:.output()
+crates/nyx-desktop/src/signals.rs:unbounded-command:match Command::new(cmd).args(args).stdin(Stdio::null()).status() {
+crates/nyx-desktop/src/signals.rs:unbounded-command:.output()
+src-tauri/src/audio_check.rs:unbounded-command:let out = cmd.output().ok()?;
+src-tauri/src/headless_service.rs:unbounded-command:.output()
+src-tauri/src/pc_files_run.rs:unbounded-command:let out = cmd.output().ok()?;
