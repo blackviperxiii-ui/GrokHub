@@ -25,7 +25,7 @@ export type Value =
   | { t: "hours"; v: [number, number] }
   | { t: "pick"; v: string };
 
-export type Pace = "quick" | "detailed";
+export type Pace = "quick" | "detailed" | "instant";
 
 export interface Line {
   key: Key;

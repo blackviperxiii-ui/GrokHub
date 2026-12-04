@@ -225,6 +225,24 @@ fn first_run_on_a_surface_asks_sets_it_up_and_undo_puts_text_back() {
 }
 
 #[test]
+fn get_started_sets_the_pc_up_with_no_questions_and_finish_ends_the_first_run() {
+    let dir = temp_dir("instant");
+    let (mut settings, mut session) = (ShellSettings::default(), Session::default());
+    let mut t = tuner(&mut settings, &mut session, &dir, surface());
+    assert!(t.first_run());
+    t.act(Act::Start {
+        pace: Pace::Instant,
+    });
+    let r = t.reply(None);
+    assert!(r.question.is_none(), "Get started never asks");
+    assert!(r.summary && r.first_run);
+    assert_eq!(r.text_size, 150);
+    t.act(Act::Finish);
+    assert!(!t.first_run());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_profile_with_chats_skips_the_first_run_and_is_tuned_at_launch() {
     let dir = temp_dir("chats");
     let (mut settings, mut session) = (ShellSettings::default(), Session::default());

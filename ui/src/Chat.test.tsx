@@ -7,6 +7,7 @@ import type {
   ChatEnvelope,
   ChatEvent,
   ElicitAction,
+  LocalAiView,
   QuickChip,
   SessionMode,
   Settings,
@@ -27,6 +28,7 @@ const api = vi.hoisted(() => ({
       (id: string, callId: string, action: ElicitAction, field?: string | null, value?: string) => Promise<void>
     >(),
   getSettings: vi.fn<() => Promise<Settings>>(),
+  getLocalAi: vi.fn<() => Promise<LocalAiView>>(() => Promise.reject(new Error("no local AI here"))),
   getBehavior: vi.fn(() =>
     Promise.resolve({
       closeToTray: true,
@@ -121,6 +123,7 @@ vi.mock("./api", () => ({
   companionSetNote: api.companionSetNote,
   answerElicit: api.answerElicit,
   getSettings: api.getSettings,
+  getLocalAi: api.getLocalAi,
   getBehavior: api.getBehavior,
   composerGhostSuggest: api.composerGhostSuggest,
   saveSettings: api.saveSettings,
@@ -198,6 +201,8 @@ import {
   type Item,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
+import { PRODUCT_NAME } from "./brand";
+import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
 const SAVED: Transcript = {
   id: "shell-saved",
@@ -278,9 +283,27 @@ function question(id: string, message: string, labels: string[]): ChatEvent {
   };
 }
 
+/** Only what the signed-out card reads: the router switch, the status word and the picked model. */
+function localAi(state: string, on: boolean): LocalAiView {
+  return {
+    localUse: { on, hint: "" },
+    status: { state },
+    picker: {
+      selected: "qwen-small",
+      onThisPc: [],
+      models: [
+        { id: "big", name: "Big Model", size: "40 GB", bucket: "wontFit", preselected: false },
+        { id: "qwen-small", name: "Qwen Small", size: "2.1 GB", bucket: "fast", preselected: true },
+      ],
+    },
+  } as unknown as LocalAiView;
+}
+
 describe("Chat", () => {
   beforeEach(() => {
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
+    api.getLocalAi.mockReset().mockRejectedValue(new Error("no local AI here"));
+    localStorage.removeItem(DISMISSED_KEY);
     for (const fn of [
       api.sendChat,
       api.cancelChat,
@@ -2449,6 +2472,68 @@ describe("applyEvent", () => {
     render(<Chat onOpenSettings={() => {}} grokSignIn />);
     expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
     expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+  });
+
+  it("signed out with a local model set up, nothing asks for a sign-in", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Normal", true));
+    render(<Chat onOpenSettings={() => {}} grokSignIn />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalled());
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+  });
+
+  it("signed out with no local model yet, one calm card offers the picked model first", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Not set up", true));
+    const onSignIn = vi.fn();
+    const onOpenSection = vi.fn();
+    render(
+      <Chat onOpenSettings={() => {}} onSignIn={onSignIn} onOpenSection={onOpenSection} grokSignIn />,
+    );
+    const card = await screen.findByRole("region", { name: "Get started" });
+    expect(card).toHaveTextContent("Chat with a model on this computer");
+    expect(card).toHaveTextContent(
+      `${PRODUCT_NAME} can set up Qwen Small (2.1 GB), picked to fit this computer. ` +
+        "No account needed. It runs on this computer and stays private.",
+    );
+    expect(within(card).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Set up a local model",
+      "sign in with Grok",
+      "add an API key",
+      "Not now",
+    ]);
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    await userEvent.click(within(card).getByRole("button", { name: "Set up a local model" }));
+    expect(onOpenSection).toHaveBeenCalledWith("localAi");
+    await userEvent.click(within(card).getByRole("button", { name: "sign in with Grok" }));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("Not now dismisses the suggestion for good, and a new chat does not bring it back", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Off", false));
+    const { unmount } = render(<Chat onOpenSettings={() => {}} />);
+    const card = await screen.findByRole("region", { name: "Get started" });
+    await userEvent.click(within(card).getByRole("button", { name: "Not now" }));
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+    expect(localStorage.getItem(DISMISSED_KEY)).toBe("1");
+    unmount();
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+  });
+
+  it("while the local model is still being read, the chat shows no sign-in nag", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockReturnValue(new Promise(() => {}));
+    render(<Chat onOpenSettings={() => {}} grokSignIn />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
   });
 
   it("signed out on the web app, it says to sign in on the computer", async () => {

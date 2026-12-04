@@ -1,0 +1,2 @@
+- Chat: the coding-command guard now sees through command substitution (`$(…)`, backticks), `xargs`, `find -exec`, `eval`, and launcher options (`timeout -s KILL 5`, `sudo -u user`, `nice`, `env -i`), so repository work stays in the Code tab. PC admin commands (winget, brew, apt) stay allowed.
+- Fix: two clippy errors in `nyx-core` (`adult_guard`, `image_engine`) that failed `cargo clippy` on beta.

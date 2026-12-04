@@ -133,7 +133,7 @@ pub fn engine_failure(stderr: &str) -> Option<String> {
             .iter()
             .rev()
             .copied()
-            .find(|l| !generic(*l) && test(*l))
+            .find(|l| !generic(l) && test(l))
     };
     last(cause)
         .or_else(|| last(error))

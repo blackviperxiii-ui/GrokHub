@@ -100,6 +100,8 @@ import {
 import { AutoNote, FirstRun, useAutoSetup } from "./AutoSetup";
 import { FirstRunV2 } from "./FirstRunV2";
 import { OnboardStage } from "./GetToKnowYou";
+import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
+import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { WindowControls } from "./WindowControls";
 
 const Agents = lazy(VIEW_LOADERS.agents);
@@ -276,6 +278,10 @@ export function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [haltNote, setHaltNote] = useState<string>();
   const auto = useAutoSetup();
+  const helper = useLocalSetup({
+    enabled: Boolean(caps.autoSetup && caps.localAi),
+    firstRun: auto.reply?.firstRun === true,
+  });
   // Halt is the computer's own: phones and the web app have no desktop control.
   const canHalt = caps.desktopControl && !caps.remote;
   /** No system title bar: the top bar drags the window and holds its buttons. */
@@ -1123,10 +1129,17 @@ export function App() {
         />
         <main className="views">
           {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
-          {caps.autoSetup && auto.reply?.firstRun && <FirstRun reply={auto.reply} act={auto.act} />}
-          {caps.autoSetup && <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} onSaved={readProfile} />}
+          {caps.autoSetup && auto.reply?.firstRun && (
+            <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+          )}
           {caps.autoSetup && (
-            <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} onAsk={askNow} />
+            <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+          )}
+          {caps.autoSetup && (
+            <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+          )}
+          {caps.autoSetup && caps.localAi && !auto.reply?.firstRun && (
+            <LocalSetupNote phase={helper.phase} onStop={helper.stop} onResume={helper.resume} onClose={helper.dismiss} />
           )}
           {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
             <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />

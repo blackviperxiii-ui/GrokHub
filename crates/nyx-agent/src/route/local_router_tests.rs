@@ -658,3 +658,85 @@ fn coding_first_tries_local_then_escalates_to_frontier_with_reason_and_usage_log
     );
     local::note_local_verify_failed(false);
 }
+
+#[test]
+fn a_grok_sign_in_without_a_plan_is_skipped_for_the_device_with_no_failed_call() {
+    use crate::client::ClientError;
+    use super::{grok_skip, live};
+
+    let dir = crate::harness::test_dir("grok-skip-route");
+    grok_skip::forget_for_test(&dir);
+    let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = || {
+        let mut gate = LocalGate::now(false, false, false);
+        gate.offline = false;
+        gate
+    };
+    let reg = Arc::new(fleet());
+    let pick = |view: &Registry| Router::choose(&ask("chat:default", gate()), view, &profiles, &table, 10);
+    let _on = ForceOn::with(Some(Arc::new(FakeRt)));
+    local::note_local_verify_failed(false);
+
+    let before = live::paced(&dir, reg.clone(), 5);
+    assert_eq!(before.entitlement.credential, Credential::Plan);
+    assert_eq!(pick(&before).model, "grok-4.7");
+
+    let refused = ClientError::KeyOffer {
+        status: 403,
+        message: "You have either run out of available resources or do not have an active Grok subscription.".into(),
+    };
+    grok_skip::note_failure(&dir, &refused, true, 10);
+
+    let after = live::paced(&dir, reg.clone(), 20);
+    assert_eq!(after.entitlement.credential, Credential::None);
+    let r = pick(&after);
+    assert_eq!(r.model, "local:small");
+    assert!(
+        r.rule_ids.contains(&"local:no_keys".into()),
+        "{:?}",
+        r.rule_ids
+    );
+    let other = crate::harness::test_dir("grok-skip-route-other");
+    assert_eq!(
+        live::paced(&other, reg.clone(), 20).entitlement.credential,
+        Credential::Plan,
+        "another config folder is not skipped"
+    );
+    assert_eq!(
+        live::paced(&dir, reg.clone(), 10 + grok_skip::NO_SUBSCRIPTION_MS)
+            .entitlement
+            .credential,
+        Credential::Plan,
+        "Grok is tried again once the window ends"
+    );
+    grok_skip::clear(&dir);
+    assert_eq!(
+        live::paced(&dir, reg, 20).entitlement.credential,
+        Credential::Plan,
+        "a fresh sign-in clears the skip"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
+fn a_skipped_grok_account_with_no_other_route_is_still_tried() {
+    use crate::client::ClientError;
+    use super::{grok_skip, live};
+
+    let dir = crate::harness::test_dir("grok-skip-alone");
+    grok_skip::forget_for_test(&dir);
+    let refused = ClientError::KeyOffer {
+        status: 403,
+        message: "do not have an active Grok subscription".into(),
+    };
+    grok_skip::note_failure(&dir, &refused, true, 10);
+    let view = live::paced(&dir, Arc::new(fleet()), 20);
+    assert_eq!(
+        view.entitlement.credential,
+        Credential::Plan,
+        "with no device model or provider, the real reason must reach the person"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

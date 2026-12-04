@@ -44,7 +44,7 @@ pub enum Act {
     },
     /// First run: one text-size step up.
     Bigger,
-    /// First run: "Just set it up" or "Tailor it".
+    /// First run: Get started, or the older "Just set it up" and "Tailor it".
     Start {
         pace: Pace,
     },

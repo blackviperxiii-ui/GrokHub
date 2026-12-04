@@ -133,6 +133,7 @@ import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
 import { BudgetCard } from "./BudgetCard";
 import { DeviceGlanceRow } from "./DeviceGlance";
+import { useSignedOutCard } from "./features/signed-out/SignedOutCard";
 import { PanelCard, panelActionText } from "./PanelCard";
 import { McpAppHost } from "./McpAppHost";
 import { ChatFindBar } from "./ChatFindBar";
@@ -307,39 +308,6 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-export const SIGNED_OUT =
-  `${PRODUCT_NAME} chats with your xAI API key. It's kept in this device's keychain, never in a file.`;
-export const SIGNED_OUT_GROK =
-  `Sign in with your Grok account, or add an xAI API key. Either one is kept in this device's keychain, never in a file.`;
-export const SIGNED_OUT_KEY_HINT = "No key yet? Make one at console.x.ai.";
-export const SIGNED_OUT_REMOTE =
-  `${PRODUCT_NAME} on your computer isn't signed in yet. Sign in there, then chat here.`;
-
-/** One primary sign-in button and one hint, on every platform. The web app
- * signs in on the computer, so it only says so. */
-function SignedOut({
-  remote,
-  grok,
-  onSignIn,
-}: {
-  remote: boolean;
-  /** This device offers Sign in with Grok. */
-  grok: boolean;
-  onSignIn: () => void;
-}) {
-  if (remote) return <p className="empty">{SIGNED_OUT_REMOTE}</p>;
-  return (
-    <div className="signed-out" role="region" aria-label="Sign in">
-      <h2>Sign in to start</h2>
-      <p>{grok ? SIGNED_OUT_GROK : SIGNED_OUT}</p>
-      <button type="button" onClick={onSignIn}>
-        {grok ? "Sign in with Grok" : "Add your API key"}
-      </button>
-      <p className="note">{SIGNED_OUT_KEY_HINT}</p>
-    </div>
-  );
-}
-
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
   return transcript.lines.map((line): Item => {
@@ -1842,6 +1810,13 @@ export function Chat({
     turn: followed,
     busy,
     active,
+  });
+  const signedOutCard = useSignedOutCard({
+    active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn,
+    remote,
+    grok: grokSignIn,
+    onSignIn,
+    onOpenLocalAi: () => (onOpenSection ? onOpenSection("localAi") : onOpenSettings()),
   });
   // Nyx's pose follows what the chat does, not each chunk of text.
   const activity = activityOf(items, busy);
@@ -3656,11 +3631,8 @@ export function Chat({
           logAtEnd.current = atLogEnd(el);
         }}
       >
-        {items.length === 0 && !busy && settings && !settings.hasApiKey && !settings.signedIn ? (
-          <SignedOut remote={remote} grok={grokSignIn} onSignIn={onSignIn} />
-        ) : (
-          items.length === 0 &&
-          !busy && (
+        {signedOutCard ??
+          (items.length === 0 && !busy && (
             <div className="nyx-empty">
               {nyx && <NyxFace url={nyx.url} size={96} />}
               <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
@@ -3673,8 +3645,7 @@ export function Chat({
                 <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
               )}
             </div>
-          )
-        )}
+          ))}
         {earlier > 0 && (
           <button
             type="button"

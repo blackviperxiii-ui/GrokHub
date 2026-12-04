@@ -533,6 +533,11 @@ mod tests {
             None,
             "Coding: the folders said"
         );
+        assert_eq!(
+            next_question(&s, &[], Pace::Instant).map(|q| q.id),
+            None,
+            "Get started asks nothing, even on a PC with questions to ask"
+        );
     }
 
     #[test]

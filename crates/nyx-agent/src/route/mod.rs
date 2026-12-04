@@ -27,6 +27,7 @@ pub mod feedback;
 pub mod frontier_usage;
 pub mod gaming;
 pub mod goal;
+pub mod grok_skip;
 pub mod guard;
 pub mod handoff;
 pub mod heal;
