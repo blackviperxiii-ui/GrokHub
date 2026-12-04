@@ -4295,6 +4295,9 @@ fn note_grounding_result(
             && output.text.trim() != crate::scratch::NO_READS
             && !output
                 .text
+                .starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED)
+            && !output
+                .text
                 .contains(crate::grounding::FAILED_READ_NUDGE.trim())
         {
             output.text.push_str(crate::grounding::FAILED_READ_NUDGE);

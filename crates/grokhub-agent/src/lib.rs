@@ -235,8 +235,8 @@ pub use session_tools::{
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills, heavy_skill_in_prompt,
-    invalidate_discover_cache, set_skill_off_in, skill_is_off_in, skill_name_key,
-    skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
+    invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
+    skill_name_key, skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
     BUILTIN_SKILL_BODIES,
 };
 pub use sse::SseParser;

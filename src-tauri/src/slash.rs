@@ -637,7 +637,7 @@ pub fn is_code_only_skill(row: &crate::skills::Row) -> bool {
         crate::skills::Source::Builtin
             | crate::skills::Source::Project
             | crate::skills::Source::Plugin
-    ) || grokhub_agent::skills::is_vstack_skill_name(&row.name)
+    ) || grokhub_agent::is_vstack_skill_name(&row.name)
 }
 
 /// Whether a skill bundle belongs to vstack / coding skills (Code sessions only).
@@ -646,7 +646,7 @@ pub fn is_code_only_bundle(bundle: &grokhub_core::SkillBundle) -> bool {
         || bundle
             .skills
             .iter()
-            .any(|s| grokhub_agent::skills::is_vstack_skill_name(s))
+            .any(|s| grokhub_agent::is_vstack_skill_name(s))
 }
 
 /// Like [`hits`], and when `skills` is set includes every enabled loaded
@@ -2263,11 +2263,27 @@ mod tests {
                 "normal Chat must not list {forbidden}: {chat_all_cmds:?}"
             );
         }
-        assert_eq!(cmds(&hits_with("/vstack", false, Some(chat_ctx))), Vec::<&str>::new());
-        assert_eq!(cmds(&hits_with("/qa", false, Some(chat_ctx))), Vec::<&str>::new());
-        assert_eq!(cmds(&hits_with("/backend", false, Some(chat_ctx))), Vec::<&str>::new());
+        assert_eq!(
+            cmds(&hits_with("/vstack", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/qa", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/backend", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
         // Non-coding commands stay available in Chat.
-        for kept in ["/help", "/new", "/clear", "/remember", "/memory", "/imagine"] {
+        for kept in [
+            "/help",
+            "/new",
+            "/clear",
+            "/remember",
+            "/memory",
+            "/imagine",
+        ] {
             assert!(
                 chat_all_cmds.contains(&kept),
                 "normal Chat must keep {kept}: {chat_all_cmds:?}"

@@ -252,7 +252,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let home = grokhub_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
             let want = name.trim().trim_start_matches('/');
-            if !cx.code_session && grokhub_agent::skills::is_vstack_skill_name(want) {
+            if !cx.code_session && grokhub_agent::is_vstack_skill_name(want) {
                 return Err(format!("/{want} is only available in Code."));
             }
             let row = page.rows.iter().find(|r| {
@@ -295,7 +295,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         Op::SkillBundle { slug, args } => {
             let _config = ConfigGuard::set(cx.config_dir);
             let want = slug.trim().trim_start_matches('/');
-            if !cx.code_session && grokhub_agent::skills::is_vstack_skill_name(want) {
+            if !cx.code_session && grokhub_agent::is_vstack_skill_name(want) {
                 return Err(format!("/{want} is only available in Code."));
             }
             // (1) skill bundle, (2) loaded skill (respect on), (3) Unknown command.
