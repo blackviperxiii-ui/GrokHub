@@ -3706,6 +3706,19 @@ pub fn tick_idle_unload() {
     }
 }
 
+/// A warm server nothing is using, for a one-word side question: its URL,
+/// token and model file. `None` when none is up, a request runs, one is
+/// starting, the governor paused it, or the slot is busy: this never waits
+/// and never loads.
+pub(super) fn idle_endpoint() -> Option<(String, String, PathBuf)> {
+    if in_flight() > 0 || STARTING.load(Ordering::SeqCst) || local_gov::paused() {
+        return None;
+    }
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref().filter(|s| s.alive())?;
+    Some((side.base_url(), side.token.clone(), side.model.clone()))
+}
+
 /// When this model last served a request, finished a reply or covered for
 /// the cloud (unix seconds).
 fn last_active_secs(side: &Sidecar) -> u64 {

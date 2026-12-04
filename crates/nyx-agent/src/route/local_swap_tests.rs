@@ -2108,6 +2108,7 @@ fn light(grace_secs: u64) -> Start {
         escalated: false,
         weak: false,
         ambiguous: false,
+        triaged: false,
         grace_secs,
         turn: 1,
     }
@@ -2121,6 +2122,7 @@ fn start_at(class: TaskClass, tier: Tier, pressure: Pressure) -> Start {
         escalated: false,
         weak: false,
         ambiguous: false,
+        triaged: false,
         grace_secs: 120,
         turn: 1,
     }

@@ -340,7 +340,7 @@ fn a_decision_line_names_the_class_and_the_machine_but_not_the_words() {
     };
     assert_eq!(
         d.line(),
-        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light","weak":false}"#
+        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light","triaged":false,"weak":false}"#
     );
 }
 
@@ -537,4 +537,29 @@ fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
     assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
     assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
     assert!(!quiet_unload_due(true, false, 1, 3_600), "a request is running");
+}
+
+#[test]
+fn only_an_ambiguous_text_turn_with_room_is_worth_a_triage() {
+    let ambiguous = Classified { class: TaskClass::General, ambiguous: true };
+    let sure = Classified { class: TaskClass::General, ambiguous: false };
+    assert!(triage_wanted(ambiguous, Pressure::Idle, true, false));
+    assert!(triage_wanted(ambiguous, Pressure::Normal, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Busy, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Starved, true, false));
+    assert!(!triage_wanted(ambiguous, Pressure::Idle, false, false), "a tool step");
+    assert!(!triage_wanted(ambiguous, Pressure::Idle, true, true), "a picture");
+    assert!(!triage_wanted(sure, Pressure::Idle, true, false), "the rules were sure");
+}
+
+#[test]
+fn triage_changes_the_class_only_with_an_answer() {
+    let c = Classified { class: TaskClass::General, ambiguous: true };
+    assert_eq!(after_triage(c, None), c, "no answer is the classifier's result");
+    assert_eq!(
+        after_triage(c, Some(TaskClass::Coding)),
+        Classified { class: TaskClass::Coding, ambiguous: true }
+    );
+    let sure = Classified { class: TaskClass::Casual, ambiguous: false };
+    assert_eq!(after_triage(sure, Some(TaskClass::Coding)), sure, "a sure turn is never re-placed");
 }
