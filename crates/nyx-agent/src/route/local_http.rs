@@ -627,13 +627,9 @@ impl LocalRuntime for HttpLocalRuntime {
                     super::local_harmony::HarmonyOutcome::Malformed => {
                         let mut retry_body =
                             super::local_harmony::retry_body_for_parse_failure(&body);
-                        let mut retried =
+                        let retried =
                             self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
-                        if retried.calls.is_empty() {
-                            let _ =
-                                super::local_harmony::recover_harmony_turn(&mut retried, &offered);
-                        }
-                        Ok(retried)
+                        retry_outcome(retried, &offered)
                     }
                 }
             }
@@ -646,15 +642,25 @@ impl LocalRuntime for HttpLocalRuntime {
                     return Err(err);
                 }
                 let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let mut retried =
+                let retried =
                     self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
-                if retried.calls.is_empty() {
-                    let _ = super::local_harmony::recover_harmony_turn(&mut retried, &offered);
-                }
-                Ok(retried)
+                retry_outcome(retried, &offered)
             }
         }
     }
+}
+
+/// The turn a parse-failure retry produced: its calls (recovered from Harmony
+/// markup when need be), or its plain reply. Markup that still can't be read
+/// is an error, so it never reaches the chat as the model's words.
+fn retry_outcome(mut retried: TurnOutput, offered: &[&str]) -> Result<TurnOutput, String> {
+    if retried.calls.is_empty()
+        && super::local_harmony::recover_harmony_turn(&mut retried, offered)
+            == super::local_harmony::HarmonyOutcome::Malformed
+    {
+        return Err(super::local_harmony::UNREADABLE_TOOL_CALL.to_string());
+    }
+    Ok(retried)
 }
 
 impl HttpLocalRuntime {
@@ -2188,6 +2194,24 @@ mod tests {
         assert!(posts[1]
             .1
             .contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
+    }
+
+    #[test]
+    fn chat_tools_errors_when_the_retry_is_still_unreadable_tool_markup() {
+        let markup = "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":";
+        let reply = json!({"choices": [{"message": {"role": "assistant", "content": markup}}]})
+            .to_string();
+        let (base, server) = http_hits(2, move |_, _| (200, reply.clone()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
+        assert_eq!(err, "the on-device model produced an unreadable tool call");
+        let hits = server.join().unwrap();
+        let posts: Vec<_> = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .collect();
+        assert_eq!(posts.len(), 2);
     }
 
     #[test]

@@ -2531,3 +2531,105 @@ fn unified_ladder_selection_and_loading_note_share_one_path() {
     clear_paths_cache();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_window() {
+    use super::super::light_start as ls;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _turns = ls::TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("sidecar-swap-back");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let big_path = nyx_core::model_download::final_path(&models, big);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&big_path, b"big").unwrap();
+    nyx_core::model_download::activate(&models, big).unwrap();
+    clear_paths_cache();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    ls::reset_turns();
+    ls::remember(ls::Start {
+        class: ls::TaskClass::Coding,
+        tier: ls::Tier::Heavy,
+        pressure: ls::Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        grace_secs: 120,
+        turn: 1,
+    });
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = big_path.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    LAST_SWAP_SECS.store(0, Ordering::SeqCst);
+
+    LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(10_000), Ordering::SeqCst);
+    tick_swap_back(&dir);
+    assert_eq!(
+        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        Some(big_path.clone()),
+        "ten seconds after the reply the big model stays"
+    );
+
+    LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(3_600_000), Ordering::SeqCst);
+    set_quiet_hours(true);
+    tick_swap_back(&dir);
+    assert_eq!(
+        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        Some(big_path.clone()),
+        "inside quiet hours the swap-back never loads the light model"
+    );
+    set_quiet_hours(false);
+    tick_swap_back(&dir);
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "an hour after the reply the big model is stopped for the light one"
+    );
+
+    ls::reset_turns();
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quiet_hours_unload_an_idle_warm_model() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    LAST_DONE_SECS.store(0, Ordering::SeqCst);
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    let long_ago = unix_secs().saturating_sub(3_600);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+
+    set_quiet_hours(false);
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "outside quiet hours the idle model stays (its own idle timer is 100000 s)"
+    );
+
+    set_quiet_hours(true);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, unix_secs()));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "a model used just now stays through the base grace window"
+    );
+
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "an hour idle inside quiet hours unloads it"
+    );
+
+    set_quiet_hours(false);
+    stop_global();
+}

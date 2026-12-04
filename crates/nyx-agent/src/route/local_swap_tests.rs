@@ -2289,3 +2289,64 @@ fn standard_and_heavy_tiers_change_nothing_from_before() {
 fn a_start_light_stand_in_is_not_a_capacity_downgrade() {
     assert!(!StandIn::StartLight.is_capacity_downgrade());
 }
+
+fn back<'a>(
+    running: &'a Path,
+    disk: &'a [(&'static LocalModel, PathBuf)],
+    secs_since_use: u64,
+    grace_secs: u64,
+) -> SwapBack<'a> {
+    SwapBack {
+        running,
+        on_disk: disk,
+        refused: &[],
+        dynamic: true,
+        forced: false,
+        kept_loaded: false,
+        in_flight: 0,
+        secs_since_swap: u64::MAX,
+        secs_since_use,
+        grace_secs,
+    }
+}
+
+#[test]
+fn the_idle_timer_steps_a_big_model_back_only_after_its_grace_window() {
+    let disk = disk();
+    let big = file(BIG);
+    assert_eq!(swap_back(&back(&big, &disk, 119, 120)), None, "inside the window");
+    assert_eq!(
+        swap_back(&back(&big, &disk, 120, 120)),
+        Some(file(SMALL)),
+        "at the window"
+    );
+    assert_eq!(
+        swap_back(&back(&big, &disk, 20, 20)),
+        Some(file(SMALL)),
+        "a closing's short window"
+    );
+    assert_eq!(swap_back(&back(&big, &disk, 20, 240)), None, "a question's long one");
+    assert_eq!(
+        swap_back(&back(&file(MID), &disk, 600, 120)),
+        Some(file(SMALL)),
+        "a middle model steps back too"
+    );
+}
+
+#[test]
+fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
+    let disk = disk();
+    let small = file(SMALL);
+    let big = file(BIG);
+    assert_eq!(swap_back(&back(&small, &disk, 9_999, 0)), None, "already the lightest");
+    for (what, s) in [
+        ("settings off", SwapBack { dynamic: false, ..back(&big, &disk, 999, 120) }),
+        ("forced", SwapBack { forced: true, ..back(&big, &disk, 999, 120) }),
+        ("kept loaded", SwapBack { kept_loaded: true, ..back(&big, &disk, 999, 120) }),
+        ("a reply runs", SwapBack { in_flight: 1, ..back(&big, &disk, 999, 120) }),
+        ("just swapped", SwapBack { secs_since_swap: 119, ..back(&big, &disk, 999, 120) }),
+        ("refused", SwapBack { refused: &[file(SMALL), file(MID)], ..back(&big, &disk, 999, 120) }),
+    ] {
+        assert_eq!(swap_back(&s), None, "{what}");
+    }
+}

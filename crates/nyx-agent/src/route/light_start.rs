@@ -504,6 +504,26 @@ pub fn grace_secs(last: MessageKind, recent_turns: usize, pressure: Pressure) ->
     }
 }
 
+/// Quiet hours (Behavior's window) are on and the model has sat idle for the
+/// base grace window: unload it entirely, whatever its size. Nothing loads it
+/// again until the next request, which starts light as usual. A kept-loaded
+/// model, a request in flight, or an idle spell shorter than the window leaves
+/// it be.
+pub fn quiet_unload_due(quiet: bool, kept_loaded: bool, in_flight: usize, idle_secs: u64) -> bool {
+    quiet && !kept_loaded && in_flight == 0 && idle_secs >= GRACE_BASE_SECS
+}
+
+/// How long a model above Light may sit idle after a turn's last reply before
+/// the timer steps back down: the turn's grace window, none once the machine
+/// is Starved, halved once it turned Busy since the turn began.
+pub fn swap_back_after(start: &Start, live: Pressure) -> u64 {
+    match (live, start.pressure) {
+        (Pressure::Starved, _) => 0,
+        (Pressure::Busy, Pressure::Idle | Pressure::Normal) => start.grace_secs / 2,
+        _ => start.grace_secs,
+    }
+}
+
 /// What the router decided to start a turn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Start {
@@ -722,6 +742,10 @@ pub fn begin_turn(now_ms: u64, text: &str) -> TurnInfo {
     log.last_fp = Some(fp);
     info
 }
+
+/// Tests that read or write the process-wide turn log take this first.
+#[cfg(test)]
+pub(super) static TURN_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(super) fn reset_turns() {

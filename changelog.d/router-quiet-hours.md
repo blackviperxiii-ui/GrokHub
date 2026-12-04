@@ -1,0 +1,1 @@
+- Local AI: during Settings → Behavior quiet hours, an idle local model is unloaded after a couple of minutes and not re-loaded until the next request, which starts on the light model.

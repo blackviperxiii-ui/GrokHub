@@ -1895,6 +1895,11 @@ fn load_for(
             running if matches!(want, Want::CoRun(_)) => {
                 (co_run_plan(running.is_some()), false, paths.model.clone())
             }
+            None if matches!(want, Want::Warm(_)) && swap_back_pick().is_some() => {
+                let model = swap_back_pick().expect("swap-back pick");
+                let stand_in = Some(super::local_swap::StandIn::StartLight);
+                (Plan::Load { model, stand_in }, false, paths.model.clone())
+            }
             running => swap_plan_for(config_dir, &paths.model, running, want, requested_model),
         };
         // A step up waits for a quiet chat, so a reply never sits through a
@@ -2629,6 +2634,20 @@ static LAST_TASK_KIND: Mutex<Option<TaskKind>> = Mutex::new(None);
 static WARM_NEED: Mutex<super::local_scale::Need> = Mutex::new(super::local_scale::Need::Normal);
 
 /// When the running model was last swapped for another.
+/// Behavior's quiet hours are on now, as the shell's clock reads them. Set by
+/// the sampler; the habit warm-up and the swap-back load stay off while it is
+/// set, and an idle model is unloaded.
+static QUIET_HOURS: AtomicBool = AtomicBool::new(false);
+
+/// The sampler's reading of the quiet-hours window.
+pub fn set_quiet_hours(on: bool) {
+    QUIET_HOURS.store(on, Ordering::SeqCst);
+}
+
+fn quiet_hours() -> bool {
+    QUIET_HOURS.load(Ordering::SeqCst)
+}
+
 static LAST_SWAP_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// The model the idle timer last unloaded, and when.
@@ -3150,6 +3169,7 @@ pub fn tick_prewarm(config_dir: &Path) {
     }
     let now = unix_secs();
     if !super::local::switched_on()
+        || quiet_hours()
         || super::local_prewarm::busy()
         || local_gov::paused()
         || super::local_resident::held()
@@ -3286,6 +3306,93 @@ pub fn tick_scale(config_dir: &Path) {
         }
         *WARM_NEED.lock().expect("warm need") = super::local_scale::Need::Normal;
         *WARM_KIND.lock().expect("warm kind") = None;
+    });
+}
+
+/// The light model [`tick_swap_back`] asked its warm-up to load.
+static SWAP_BACK_PICK: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn swap_back_pick() -> Option<PathBuf> {
+    SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The cabin sampler's tick for stepping back down: a model above the
+/// lightest that has sat idle past its turn's grace window (see
+/// `light_start::swap_back_after`) is stopped, and the lightest model loads
+/// in the background so the next quick turn finds it warm.
+pub fn tick_swap_back(config_dir: &Path) {
+    use super::light_start as ls;
+    let now_ms = unix_ms();
+    let secs_since_use = secs_since_reply(now_ms);
+    if secs_since_use == u64::MAX
+        || in_flight() > 0
+        || local_gov::paused()
+        || STARTING.load(Ordering::SeqCst)
+        || keep_loaded()
+        || !super::local::toggle_on()
+        || super::gaming::is_active()
+        || quiet_hours()
+    {
+        return;
+    }
+    let Some(start) = ls::continuing() else {
+        return;
+    };
+    let scale = super::local_scale::scale_now(now_ms);
+    let pressure = ls::pressure(&ls::Load::from_scale(&scale, false));
+    let grace_secs = ls::swap_back_after(&start, pressure);
+    if secs_since_use < grace_secs {
+        return;
+    }
+    let mut slot = global_slot().lock().expect("sidecar global");
+    let Some(side) = slot.as_ref().filter(|s| s.alive()) else {
+        return;
+    };
+    let on_disk = on_disk(config_dir);
+    let (_, refused) = running_view(Some(side), super::local_scale::room_at(now_ms));
+    let Some(model) = super::local_swap::swap_back(&super::local_swap::SwapBack {
+        running: &side.model,
+        on_disk: &on_disk,
+        refused: &refused,
+        dynamic: super::local_task::dynamic(config_dir),
+        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
+            .is_some(),
+        kept_loaded: keep_loaded(),
+        in_flight: in_flight(),
+        secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),
+        secs_since_use,
+        grace_secs,
+    }) else {
+        return;
+    };
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let warming = WarmingGuard;
+    *SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
+    if let Some(side) = slot.take() {
+        health::log_to(
+            config_dir,
+            "swap",
+            Some(&format!(
+                "{}, back after the grace window",
+                swap_note(&model, Some(super::local_swap::StandIn::StartLight))
+            )),
+            None,
+        );
+        LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
+        save_kv(&side);
+        retire(side);
+    }
+    drop(slot);
+    let dir = config_dir.to_path_buf();
+    let generation = WARM_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let _warming = warming;
+        if load(&dir, Want::Warm(generation)).is_ok() {
+            health::log_to(&dir, "warm", Some("the light model, after the grace window"), None);
+        }
+        SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
     });
 }
 
@@ -3587,11 +3694,7 @@ pub fn tick_idle_unload() {
     if in_flight() > 0 || keep_loaded() {
         return;
     }
-    let last = side
-        .last_used_secs
-        .load(Ordering::SeqCst)
-        .max(LAST_DONE_SECS.load(Ordering::SeqCst))
-        .max(LAST_NEEDED_SECS.load(Ordering::SeqCst));
+    let last = last_active_secs(side);
     if super::local_perf::idle_unload_due(last, unix_secs(), idle_limit(side.idle_unload_secs)) {
         if let Some(side) = slot.take() {
             *LAST_IDLE_UNLOAD.lock().expect("last idle unload") =
@@ -3600,6 +3703,43 @@ pub fn tick_idle_unload() {
             retire(side);
             health::log("stop", Some("idle"));
         }
+    }
+}
+
+/// When this model last served a request, finished a reply or covered for
+/// the cloud (unix seconds).
+fn last_active_secs(side: &Sidecar) -> u64 {
+    side.last_used_secs
+        .load(Ordering::SeqCst)
+        .max(LAST_DONE_SECS.load(Ordering::SeqCst))
+        .max(LAST_NEEDED_SECS.load(Ordering::SeqCst))
+}
+
+/// The cabin sampler's tick for quiet hours: while Behavior's window is on, a
+/// model idle past the base grace window is unloaded entirely. The next
+/// request loads the light model as usual; nothing re-loads it before then
+/// (see `light_start::quiet_unload_due`). Unlike the idle rule this does not
+/// teach the learned idle timer, since the window, not the person, ended the
+/// session.
+pub fn tick_quiet_unload() {
+    if !quiet_hours() || in_flight() > 0 {
+        return;
+    }
+    let mut slot = global_slot().lock().expect("sidecar global");
+    if stop_pending_locked(&mut slot) {
+        return;
+    }
+    let Some(side) = slot.as_ref() else {
+        return;
+    };
+    let idle = unix_secs().saturating_sub(last_active_secs(side));
+    if !super::light_start::quiet_unload_due(true, keep_loaded(), in_flight(), idle) {
+        return;
+    }
+    if let Some(side) = slot.take() {
+        save_kv(&side);
+        retire(side);
+        health::log("stop", Some("quiet hours"));
     }
 }
 

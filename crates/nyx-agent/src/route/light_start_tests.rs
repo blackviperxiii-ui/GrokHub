@@ -1,10 +1,8 @@
 use super::*;
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The turn log is process-wide: tests that read it take turns and start empty.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     reset_turns();
     g
 }
@@ -505,4 +503,38 @@ fn a_weak_answer_steps_a_light_start_up_and_says_why() {
     assert_eq!((s.tier, s.escalated, s.weak), (Tier::Heavy, false, false), "already at the top");
     let starved = start_for(casual, Pressure::Starved, false, true, 0, 9);
     assert_eq!(starved.tier, Tier::Standard, "a starved machine stops at standard");
+}
+
+#[test]
+fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
+    let start = |pressure, grace_secs| Start {
+        pressure,
+        grace_secs,
+        ..start_for(
+            Classified { class: TaskClass::Coding, ambiguous: false },
+            pressure,
+            false,
+            false,
+            grace_secs,
+            1,
+        )
+    };
+    let calm = start(Pressure::Normal, 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Idle), 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Normal), 240);
+    assert_eq!(swap_back_after(&calm, Pressure::Busy), 120);
+    assert_eq!(swap_back_after(&calm, Pressure::Starved), 0);
+    let busy = start(Pressure::Busy, 120);
+    assert_eq!(swap_back_after(&busy, Pressure::Busy), 120, "already halved at the start");
+    assert_eq!(swap_back_after(&busy, Pressure::Idle), 120);
+}
+
+#[test]
+fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
+    assert!(quiet_unload_due(true, false, 0, 120));
+    assert!(quiet_unload_due(true, false, 0, 3_600));
+    assert!(!quiet_unload_due(true, false, 0, 119), "inside the window");
+    assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
+    assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
+    assert!(!quiet_unload_due(true, false, 1, 3_600), "a request is running");
 }
