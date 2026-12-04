@@ -61,6 +61,7 @@ const WRAPPED: &[(&str, usize, &str)] = &[
     ("nyx-agent/src/route/providers.rs", 1, "ProviderSource::fetch / call_model: guard_provider (your grant, else the send rail refuses)"),
     ("nyx-agent/src/route/local.rs", 1, "probe_ollama_num_ctx: guard_quiet (a model name, no user data) before each /api/tags and /api/show read; loopback unless OLLAMA_HOST names another host"),
     ("nyx-agent/src/route/local_http.rs", 2, "HttpLocalRuntime: loopback-only chat/completions and the /props window lookup; no egress line (on-device)"),
+    ("nyx-agent/src/route/local_triage.rs", 1, "router triage: one capped chat/completions call to the idle on-device llama-server via idle_endpoint (loopback, bearer token); no egress line"),
     ("nyx-agent/src/route/local_sidecar.rs", 1, "Sidecar health_ok: loopback /health with bearer token; no egress line"),
     ("nyx-agent/src/route/local_effort.rs", 1, "fetch_thinking: loopback-only /props with bearer token; no egress line"),
     ("nyx-agent/src/route/local_image.rs", 1, "ask_guard: the picture guard's loopback chat/completions to the llama-server it just started for one picture; no egress line (on-device)"),

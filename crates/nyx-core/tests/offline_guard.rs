@@ -117,6 +117,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/route/local_http.rs", 2, "llama-server chat and the /props context-window read, both loopback only"),
     ("crates/nyx-agent/src/route/local.rs", 1, "Ollama context-window probe: guard_quiet (a model name, no user data) before each /api/tags and /api/show read; loopback unless OLLAMA_HOST names another host"),
     ("crates/nyx-agent/src/route/local_sidecar.rs", 1, "llama-server /health on loopback"),
+    ("crates/nyx-agent/src/route/local_triage.rs", 1, "router triage: one capped chat/completions call to the idle on-device llama-server (loopback, bearer token)"),
     ("crates/nyx-agent/src/route/local_kv.rs", 2, "llama-server slot save/restore and a one-token warm-up, on its own loopback sidecar"),
     ("crates/nyx-agent/src/route/local_effort.rs", 1, "llama-server /props on loopback (refuses any other host)"),
     ("crates/nyx-agent/src/route/local_image.rs", 1, "picture guard against its own loopback llama-server"),
