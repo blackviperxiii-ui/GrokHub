@@ -691,7 +691,8 @@ pub fn system_prompt_parts(stable_rules: &str, volatile_tail: &str, workspace: &
 
 /// Cache-friendly system prompt for normal Chat sessions isolated from repo
 /// context: omits `<tools>` coding instructions, `AGENTS.md`/`CLAUDE.md`, repo
-/// `<facts>`, and workspace skills/plugins while keeping safety rules, lookup
+/// `<facts>`, and workspace skills/plugins (it lists only the preloaded Chat
+/// skills) while keeping safety rules, lookup
 /// rules, conversational core, personality, and volatile tail intact.
 pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> String {
     let mut prefix = fixed_prompt(false);
@@ -704,6 +705,11 @@ pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> Stri
     prefix.push_str(nyx_core::cabin_rules::LOOKUP_RULES);
     prefix.push_str("\n\n");
     prefix.push_str(nyx_core::conversation::CORE);
+    let chat_skills = crate::skills::chat_reminder();
+    if !chat_skills.is_empty() {
+        prefix.push_str("\n\n");
+        prefix.push_str(&chat_skills);
+    }
     let suffix = DynamicTail {
         volatile: volatile_tail.to_string(),
         ..DynamicTail::default()
@@ -2101,6 +2107,32 @@ mod tests {
         assert!(code_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{code_full}");
         assert!(code_full.contains("<agents>"), "{code_full}");
         assert!(code_full.contains("repo-only-skill"), "{code_full}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_prompt_lists_chat_skills_and_code_prompt_does_not() {
+        let dir = crate::harness::test_dir("prompt-chat-skills");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let repo = dir.join("my-app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let chat = system_prompt_chat_parts("", "");
+        assert!(chat.contains("<chat_skills>"), "{chat}");
+        assert!(chat.contains("- write-and-edit: "), "{chat}");
+        assert!(chat.contains("- game-master: "), "{chat}");
+        assert!(!chat.contains("- tdd"), "{chat}");
+        assert!(!chat.contains("- how:"), "{chat}");
+
+        let code = system_prompt_parts("", "", &repo);
+        assert!(!code.contains("<chat_skills>"), "{code}");
+        assert!(!code.contains("write-and-edit"), "{code}");
+
+        crate::chat_skills::set_removed_in(&dir.join("skills"), "game-master", true).unwrap();
+        let chat = system_prompt_chat_parts("", "");
+        assert!(!chat.contains("game-master"), "{chat}");
+        assert!(chat.contains("- summarize: "), "{chat}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

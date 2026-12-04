@@ -270,6 +270,26 @@ pub(crate) async fn archive_skill(
 }
 
 #[tauri::command]
+pub(crate) async fn remove_chat_skill(
+    state: State<'_, ShellState>,
+    name: String,
+) -> Result<skills::Page, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || skills::remove_chat(&dir, &workspace, home.as_deref(), &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn restore_chat_skill(
+    state: State<'_, ShellState>,
+    name: String,
+) -> Result<skills::Page, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || skills::restore_chat(&dir, &workspace, home.as_deref(), &name)).await?
+}
+
+#[tauri::command]
 pub(crate) async fn restore_skill(
     state: State<'_, ShellState>,
     name: String,

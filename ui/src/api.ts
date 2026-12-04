@@ -4617,7 +4617,7 @@ export function onUpdateAvailable(
 }
 
 /** The Skills page (src-tauri/src/skills.rs), including read-only built-in vstack skills. */
-export type SkillSource = "cabin" | "project" | "user" | "plugin" | "builtin";
+export type SkillSource = "cabin" | "project" | "user" | "plugin" | "builtin" | "chat";
 
 export interface SkillRow {
   name: string;
@@ -4629,6 +4629,8 @@ export interface SkillRow {
   folder: string;
   /** False when it's switched off: it stays listed but chat won't use it. */
   on: boolean;
+  /** A preloaded Chat skill the user removed; it stays listed so it can be restored. */
+  removed?: boolean;
   quarantined?: string;
   category?: string;
   tags?: string[];
@@ -4703,6 +4705,16 @@ export function archiveSkill(name: string): Promise<SkillPage> {
 /** Restore an archived cabin skill in one click. Desktop only. */
 export function restoreSkill(name: string): Promise<SkillPage> {
   return invoke<SkillPage>("restore_skill", { name });
+}
+
+/** Remove one preloaded Chat skill (no confirm; restore brings it back). Desktop only. */
+export function removeChatSkill(name: string): Promise<SkillPage> {
+  return invoke<SkillPage>("remove_chat_skill", { name });
+}
+
+/** Restore one removed Chat skill. Desktop only. */
+export function restoreChatSkill(name: string): Promise<SkillPage> {
+  return invoke<SkillPage>("restore_chat_skill", { name });
 }
 
 export function setSkillPinned(name: string, pinned: boolean): Promise<SkillPage> {

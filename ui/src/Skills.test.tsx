@@ -23,6 +23,8 @@ const api = vi.hoisted(() => ({
   setSkillOn: vi.fn<(name: string, on: boolean) => Promise<SkillPage>>(),
   archiveSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
   restoreSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
+  removeChatSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
+  restoreChatSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
   createSkill: vi.fn<(name: string, what: string) => Promise<SkillPage>>(),
   getSkillDetail: vi.fn<(name: string) => Promise<SkillDetail>>(),
   editSkill: vi.fn<
@@ -773,6 +775,43 @@ describe("Skills", () => {
     expect(api.restoreSkill).toHaveBeenCalledWith("deploy-site");
     await screen.findByRole("listitem", { name: "deploy-site" });
     expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull();
+  });
+
+  it("removes one Chat skill with no confirm, lists it under Removed, and restores just that one", async () => {
+    const chatRows = [
+      row({ name: "summarize", description: "Summarize: short.", trigger: "/summarize", source: "chat", folder: "" }),
+      row({ name: "brainstorm", description: "Brainstorm: ideas.", trigger: "/brainstorm", source: "chat", folder: "" }),
+    ];
+    const afterRemove = [{ ...chatRows[0], on: false, removed: true }, chatRows[1]];
+    api.getSkills.mockResolvedValue({ rows: chatRows });
+    api.removeChatSkill.mockResolvedValue({ rows: afterRemove });
+    api.restoreChatSkill.mockResolvedValue({ rows: chatRows });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const summarize = await screen.findByRole("listitem", { name: "summarize" });
+    expect(within(summarize).queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: /remove all|restore all/i })).toBeNull();
+    await userEvent.click(within(summarize).getByRole("button", { name: "Remove" }));
+    expect(api.removeChatSkill).toHaveBeenCalledWith("summarize");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    const removed = await screen.findByRole("list", { name: "Removed Chat skills" });
+    expect(within(removed).getAllByRole("listitem").map((i) => i.getAttribute("aria-label"))).toEqual(["summarize"]);
+    expect(screen.getAllByRole("listitem", { name: "brainstorm" })).toHaveLength(1);
+    await userEvent.click(within(removed).getByRole("button", { name: "Restore" }));
+    expect(api.restoreChatSkill).toHaveBeenCalledWith("summarize");
+    expect(api.restoreSkill).not.toHaveBeenCalled();
+    expect(await screen.findByRole("listitem", { name: "summarize" })).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Removed Chat skills" })).toBeNull();
+  });
+
+  it("hides Remove on Chat skills in remote web mode", async () => {
+    api.getSkills.mockResolvedValue({
+      rows: [row({ name: "summarize", source: "chat", folder: "", trigger: "/summarize" })],
+    });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
+    await screen.findByRole("listitem", { name: "summarize" });
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   });
 
   it("hides Skills Library in remote web mode", async () => {
