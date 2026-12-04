@@ -865,7 +865,7 @@ describe("Home", () => {
     api.getHome.mockResolvedValue({
       ...PAGE,
       slots: PAGE.slots.map((s) =>
-        s.module === "pc_loadout" ? { ...s, tile: { kind: "view", view: { ...PC, buttons: [...PC.buttons, retry] } } } : s,
+        s.module === "pc_loadout" ? { ...s, tile: { kind: "view", view: { ...PC, buttons: [retry, ...PC.buttons] } } } : s,
       ),
     });
     const user = userEvent.setup();

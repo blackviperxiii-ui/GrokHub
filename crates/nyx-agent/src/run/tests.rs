@@ -2725,14 +2725,14 @@ fn a_helper_whose_check_failed_hands_back_without_the_note() {
         .filter(|r| r.name == "run_terminal_command")
         .map(|r| (r.command.as_str(), r.ended()))
         .collect();
-    // Windows PowerShell 5.1 ends with exit 1 when a native command fails.
-    let exit = if cfg!(windows) { "exit 1" } else { "exit 101" };
+    assert_eq!(ended.len(), 1, "{ended:?}");
     assert_eq!(
-        ended,
-        [(
-            "cargo check --offline --color never --target-dir target",
-            exit.to_string()
-        )]
+        ended[0].0,
+        "cargo check --offline --color never --target-dir target"
+    );
+    assert!(
+        ended[0].1 == "exit 101" || (cfg!(windows) && ended[0].1 == "exit 1"),
+        "{ended:?}"
     );
     assert!(
         out.kept
@@ -4318,15 +4318,15 @@ fn three_denied_replies_in_a_row_end_the_turn_with_a_dont_work_around_note() {
 #[test]
 fn a_hard_class_delete_runs_on_its_backup_with_no_card_event() {
     let dir = workspace("hard-ask");
+    #[cfg(windows)]
+    let delete_cmd = r#"{"command":"Remove-Item -Recurse -Force old"}"#;
+    #[cfg(not(windows))]
+    let delete_cmd = r#"{"command":"rm -rf old"}"#;
     let script = Script {
         turns: Mutex::new(vec![
             ScriptTurn {
                 text: String::new(),
-                calls: vec![call(
-                    "d1",
-                    "run_terminal_command",
-                    r#"{"command":"rm -rf old"}"#,
-                )],
+                calls: vec![call("d1", "run_terminal_command", delete_cmd)],
                 usage: Usage::default(),
                 truncated: false,
             },

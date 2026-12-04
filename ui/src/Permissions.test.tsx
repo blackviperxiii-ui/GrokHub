@@ -147,7 +147,8 @@ describe("Permissions", () => {
     api.getPermissions.mockResolvedValue(EMPTY);
     api.getHubSendGrant.mockRejectedValue(new Error("That works on your computer."));
     render(<Permissions />);
-    expect(await screen.findByText("No remembered commands for this project.")).toBeVisible();
+    expect(await screen.findByText("No saved rules.")).toBeVisible();
+    expect(api.getHubSendGrant).toHaveBeenCalled();
     expect(screen.queryByText(HUB_GRANT_NOTE)).toBeNull();
     expect(screen.queryByRole("button", { name: ALLOW_EVERY_TIME })).toBeNull();
   });

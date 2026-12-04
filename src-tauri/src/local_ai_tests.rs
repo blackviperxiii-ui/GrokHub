@@ -680,14 +680,14 @@ fn saving_the_local_ai_page_keeps_a_file_the_library_just_added_to_auto() {
     )
     .unwrap();
     // The page opens and reads one added file.
-    let page = view(&dir).config;
+    let page = view_isolated(&dir).config;
     assert_eq!(page.own_files, std::slice::from_ref(&mine));
     // While it is open, a library download adds its file to Auto.
     let mut now = load(&dir);
     now.own_files.push(pulled.clone());
     save(&dir, &now).unwrap();
     // The page saves an unrelated switch with the list it read.
-    let saved = save_view(
+    let saved = save_view_isolated(
         &dir,
         LocalAiConfig {
             pause_for_games: false,
@@ -699,7 +699,7 @@ fn saving_the_local_ai_page_keeps_a_file_the_library_just_added_to_auto() {
     assert_eq!(saved.config.own_files, [mine.clone(), pulled.clone()]);
     assert!(!load(&dir).pause_for_games);
     // A file the page showed and the user removed stays removed.
-    let after = save_view(
+    let after = save_view_isolated(
         &dir,
         LocalAiConfig {
             own_files: vec![pulled.clone()],

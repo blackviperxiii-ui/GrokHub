@@ -203,6 +203,9 @@ describe("Chat quoted replies and emoji reactions", () => {
     render(<Chat onOpenSettings={() => {}} />);
 
     const targetBubble = await screen.findByText("First answer from Grok");
+    await act(async () => {
+      await Promise.resolve();
+    });
     const targetBlock = targetBubble.closest("[data-msg-id='m-1']") as HTMLElement;
     expect(targetBlock).not.toBeNull();
     const scrollSpy = vi.fn();
@@ -285,6 +288,9 @@ describe("Chat quoted replies and emoji reactions", () => {
     render(<Chat embedded open={{ id: "shell-code-1", n: 1 }} onOpenSettings={() => {}} />);
 
     const agentMsg = await screen.findByText("First answer from Grok");
+    await act(async () => {
+      await Promise.resolve();
+    });
     const agentBlock = agentMsg.closest("[data-msg-id='m-1']") as HTMLElement;
 
     fireEvent.click(within(agentBlock).getByRole("button", { name: "React ❤️" }));
@@ -441,6 +447,9 @@ describe("Chat quoted replies and emoji reactions", () => {
 
     render(<Chat onOpenSettings={() => {}} />);
     const agentMsg = await screen.findByText("First answer from Grok");
+    await act(async () => {
+      await Promise.resolve();
+    });
     const agentBlock = agentMsg.closest("[data-msg-id='m-1']") as HTMLElement;
     fireEvent.click(within(agentBlock).getByRole("button", { name: "Reply to message" }));
     expect(screen.getByRole("region", { name: "Replying to message" })).toBeInTheDocument();
