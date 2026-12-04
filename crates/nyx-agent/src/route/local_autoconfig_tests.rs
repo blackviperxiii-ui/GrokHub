@@ -1992,3 +1992,84 @@ fn s4_ac5_planned_as_pins_vulkan_dgpu_only_when_igpu_also_present() {
     forget_profile();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_backend_is_skipped_on_the_next_launch_until_it_expires() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-backend-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let bin = dir.join("llama-server");
+    std::fs::write(&bin, b"").unwrap();
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    std::fs::write(dir.join("libggml-cuda.so"), b"").unwrap();
+    let p = rtx_4070_laptop();
+    set_profile(p.clone(), dir.join("local"));
+
+    assert_eq!(backend_for(&p, &bin), Backend::Cuda);
+    note_backend_failed(&p, Backend::Cuda, "the CUDA GPU backend failed");
+    assert_eq!(backend_for(&p, &bin), Backend::Vulkan);
+    note_backend_failed(
+        &p,
+        Backend::Vulkan,
+        "Vulkan measured 3.0 tok/s, under half the CPU's 20",
+    );
+    assert_eq!(backend_for(&p, &bin), Backend::Cpu);
+
+    let verdicts = super::super::local_backend::load(&dir.join("local"));
+    assert_eq!(verdicts.len(), 2);
+    let mut newer_driver = p.clone();
+    newer_driver.gpus[0].driver = "581.10".into();
+    assert_eq!(backend_for(&newer_driver, &bin), Backend::Cuda);
+
+    note_backend_failed(&p, Backend::Cpu, "never stored");
+    assert_eq!(
+        super::super::local_backend::load(&dir.join("local")).len(),
+        2
+    );
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_whole_gpu_run_far_slower_than_the_cpu_marks_its_backend_failed() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-backend-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    set_profile(rtx_4070_laptop(), dir.join("local"));
+    let m = local_setup::local_models()
+        .iter()
+        .find(|m| !m.file.is_empty() && m.tok_s.cpu >= 4)
+        .expect("a catalog model with a CPU estimate");
+    let model = std::path::PathBuf::from(m.file);
+    let mut l = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_4b(),
+        Backend::Vulkan,
+        GovState::default(),
+        &Overrides::default(),
+        None,
+    );
+    l.placement = Placement::Gpu;
+    note_started(&l);
+
+    let fast = f64::from(m.tok_s.cpu);
+    assert_eq!(note_slow_gpu(&model, fast), None);
+    let slow = fast / 2.0 - 0.1;
+    assert!(note_slow_gpu(&model, slow).is_some_and(|w| w.starts_with("Vulkan measured")));
+    assert_eq!(
+        super::super::local_backend::load(&dir.join("local")).len(),
+        1
+    );
+
+    l.placement = Placement::Split;
+    note_started(&l);
+    assert_eq!(note_slow_gpu(&model, 0.1), None);
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
+}
