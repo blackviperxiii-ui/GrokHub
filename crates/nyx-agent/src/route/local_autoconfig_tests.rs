@@ -191,6 +191,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
             ctx: 8_192,
             kv: KvType::Q4,
             threads: 4,
+            cpu_threads: 6,
             threads_batch: None,
             flash_attn: true,
             mlock: true,
@@ -869,6 +870,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         ctx: 16_384,
         kv: KvType::Q8,
         threads: 8,
+        cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
         mlock: false,
@@ -2168,4 +2170,51 @@ fn a_launch_that_cannot_fit_is_refused_instead_of_started_at_4096_q4() {
     );
     forget_profile();
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_cpu_retry_after_a_gpu_crash_takes_the_cpu_plans_threads_not_the_gpus() {
+    let p = rtx_4070_laptop();
+    let gpu = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        (gpu.threads, gpu.cpu_threads),
+        (4, 6),
+        "8 cores feed the GPU with 4 and run the CPU with 6"
+    );
+    let retry = on_cpu(&gpu);
+    assert_eq!((retry.cpu_only, retry.threads), (true, 6));
+    let planned_cpu = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cpu,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(planned_cpu.threads, retry.threads);
+    let gaming = gaming_launch(&gpu);
+    assert_eq!(
+        gaming.threads, 3,
+        "half of the CPU plan's 6, not of the GPU's 4"
+    );
+    let set = Overrides {
+        threads: Some(5),
+        ..Overrides::default()
+    };
+    let pinned = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &set,
+        None,
+    );
+    assert_eq!(on_cpu(&pinned).threads, 5, "a threads setting still wins");
 }

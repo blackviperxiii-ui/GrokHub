@@ -1,0 +1,1 @@
+- Local AI: when a model that crashed on the GPU restarts on the CPU, and when Gaming mode moves it to the CPU, the restart now uses the thread count planned for a CPU-only run (more cores) instead of the GPU launch's smaller count, so it no longer comes back slower than a plain CPU start.

@@ -44,6 +44,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
         ctx: 4096,
         kv: KvType::Q8,
         threads: 4,
+        cpu_threads: 4,
         threads_batch: None,
         flash_attn: false,
         mlock: false,

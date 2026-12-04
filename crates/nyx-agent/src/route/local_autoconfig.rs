@@ -110,6 +110,9 @@ pub struct LaunchArgs {
     pub ctx: u32,
     pub kv: KvType,
     pub threads: u32,
+    /// The threads a CPU-only run of this model takes, which a GPU launch
+    /// does not: the CPU is the compute there, not the feeder.
+    pub cpu_threads: u32,
     pub threads_batch: Option<u32>,
     pub flash_attn: bool,
     pub mlock: bool,
@@ -331,6 +334,7 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
             })
         }),
         cpu_only: true,
+        threads: prev.cpu_threads,
         run: run_with_slots(1),
         ..prev.clone()
     }
@@ -376,7 +380,7 @@ fn gaming_test() -> bool {
 /// [`on_cpu`] for Gaming mode: half the threads (at least two), so the
 /// game keeps the GPU and most of the CPU.
 pub fn gaming_launch(prev: &LaunchArgs) -> LaunchArgs {
-    let threads = (prev.threads / 2).max(2).min(prev.threads.max(1));
+    let threads = (prev.cpu_threads / 2).max(2).min(prev.cpu_threads.max(1));
     LaunchArgs {
         threads,
         threads_batch: prev.threads_batch.map(|t| (t / 2).max(threads)),
@@ -727,10 +731,14 @@ fn autoconfig_beside(
     };
     let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
     let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
-    let threads = launch_threads(p.cpu.p_cores, state, placement == Placement::Cpu);
-    let threads = o
-        .threads
-        .map_or(threads, |t| t.clamp(1, p.cpu.logical.max(1)));
+    let pick = |cpu_only: bool| {
+        o.threads
+            .map_or(launch_threads(p.cpu.p_cores, state, cpu_only), |t| {
+                t.clamp(1, p.cpu.logical.max(1))
+            })
+    };
+    let threads = pick(placement == Placement::Cpu);
+    let cpu_threads = pick(true);
     LaunchArgs {
         backend,
         fit,
@@ -743,6 +751,7 @@ fn autoconfig_beside(
         ctx,
         kv,
         threads,
+        cpu_threads,
         threads_batch: (state == GovState::RampUp).then_some(p.cpu.logical.max(1)),
         // llama.cpp refuses a quantized V cache without flash attention, and
         // the CPU backend runs it too.
