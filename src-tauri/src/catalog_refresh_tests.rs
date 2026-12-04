@@ -149,3 +149,21 @@ fn at_start_a_catalog_from_another_channel_is_dropped() {
     assert!(!cu::dir(&dir).join(cu::FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn running_guard_resets_running_even_when_tick_panics() {
+    RUNNING.store(false, Ordering::SeqCst);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tick_with(|| panic!("simulated panic in catalog_refresh::tick"));
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !RUNNING.load(Ordering::SeqCst),
+        "RunningGuard must reset RUNNING on panic"
+    );
+
+    let mut ran_after = false;
+    tick_with(|| ran_after = true);
+    assert!(ran_after, "tick must run again after a panicked tick");
+    assert!(!RUNNING.load(Ordering::SeqCst));
+}

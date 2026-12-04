@@ -2412,3 +2412,41 @@ fn user_models_dir_prefers_nyxagent_and_falls_back_to_legacy_grokhub() {
     std::fs::create_dir_all(&new_dir).unwrap();
     assert_eq!(user_models_dir_in(&root), new_dir);
 }
+
+#[test]
+fn warming_guard_resets_on_panic_and_failed_co_run_reports_failure() {
+    let _gov = super::local_gov::test_lock();
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    super::local_gov::reset_for_test();
+    let _ = take_co_run_failed();
+
+    assert!(!WARMING.swap(true, Ordering::SeqCst));
+    let dir = crate::harness::test_dir("sidecar-warming-guard");
+    let model = dir.join("models").join("tiny.gguf");
+    assert!(
+        !reload_beside_game(&dir, model.clone(), SidecarHolder::Chat),
+        "must refuse when WARMING is already held"
+    );
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = WarmingGuard;
+        panic!("simulated panic while warming");
+    }));
+    assert!(res.is_err());
+    assert!(
+        !WARMING.load(Ordering::SeqCst),
+        "WarmingGuard must reset WARMING on panic"
+    );
+
+    assert!(reload_beside_game(&dir, model, SidecarHolder::Chat));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while WARMING.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!WARMING.load(Ordering::SeqCst));
+    assert!(take_co_run_failed());
+    assert!(!take_co_run_failed());
+    assert!(CO_RUN_PICK.lock().unwrap().is_none());
+    super::local_gov::reset_for_test();
+}
