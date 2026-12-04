@@ -321,6 +321,9 @@ fn draft_fact(drafter: &str, decision: ld::Decision) -> String {
         ld::Decision::On => format!("Draft model {drafter}: on."),
         ld::Decision::Off(why) => format!("Draft model {drafter}: off, because {why}."),
         ld::Decision::NeedsTest => format!("Draft model {drafter}: on; speed test pending."),
+        ld::Decision::Held(why) => {
+            format!("Draft model {drafter}: held back until its speed test passes, because {why}.")
+        }
         ld::Decision::NoRoom => {
             format!("Draft model {drafter}: no room beside the model, so a smaller model runs.")
         }

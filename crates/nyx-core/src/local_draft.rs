@@ -454,6 +454,10 @@ pub enum Decision {
     NoRoom,
     /// The pair loads, and the speed test hasn't run on this device yet.
     NeedsTest,
+    /// The pair could load, but this launch runs the model alone until the
+    /// speed test says the drafter helps here: a drafter that competes for
+    /// the same cores or a small memory costs more than a wrong guess saves.
+    Held(&'static str),
     On,
 }
 
