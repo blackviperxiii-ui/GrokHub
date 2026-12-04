@@ -334,6 +334,45 @@ pub const BEST_MARGIN: u8 = 8;
 /// that flips back and forth doesn't reload the model each time.
 pub const SWAP_COOLDOWN_SECS: u64 = 120;
 
+/// What the idle timer needs to know to step a warm model back down.
+pub struct SwapBack<'a> {
+    pub running: &'a Path,
+    pub on_disk: &'a [(&'static LocalModel, PathBuf)],
+    pub refused: &'a [PathBuf],
+    pub dynamic: bool,
+    pub forced: bool,
+    pub kept_loaded: bool,
+    pub in_flight: usize,
+    pub secs_since_swap: u64,
+    /// Whole seconds since the last reply finished.
+    pub secs_since_use: u64,
+    /// The grace window (see `light_start::swap_back_after`).
+    pub grace_secs: u64,
+}
+
+/// The lightest model on disk, once the running one is heavier than it and
+/// has sat idle past its grace window; `None` while the window runs, while a
+/// reply is in flight, inside the swap cooldown, or when Settings or a
+/// forced model fixed the pick.
+pub fn swap_back(s: &SwapBack<'_>) -> Option<PathBuf> {
+    if !s.dynamic
+        || s.forced
+        || s.kept_loaded
+        || s.in_flight > 0
+        || s.secs_since_swap < SWAP_COOLDOWN_SECS
+        || s.secs_since_use < s.grace_secs
+    {
+        return None;
+    }
+    let running = catalog_for(s.running)?;
+    let (light, path) = s
+        .on_disk
+        .iter()
+        .filter(|(m, p)| coding_ok(m) && !s.refused.contains(p))
+        .min_by_key(|(m, _)| m.run_mb)?;
+    (light.run_mb < running.run_mb).then(|| path.clone())
+}
+
 /// What the next load does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {

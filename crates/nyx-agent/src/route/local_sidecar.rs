@@ -1884,6 +1884,11 @@ fn load_for(
             running if matches!(want, Want::CoRun(_)) => {
                 (co_run_plan(running.is_some()), false, paths.model.clone())
             }
+            None if matches!(want, Want::Warm(_)) && swap_back_pick().is_some() => {
+                let model = swap_back_pick().expect("swap-back pick");
+                let stand_in = Some(super::local_swap::StandIn::StartLight);
+                (Plan::Load { model, stand_in }, false, paths.model.clone())
+            }
             running => swap_plan_for(config_dir, &paths.model, running, want, requested_model),
         };
         // A step up waits for a quiet chat, so a reply never sits through a
@@ -3275,6 +3280,92 @@ pub fn tick_scale(config_dir: &Path) {
         }
         *WARM_NEED.lock().expect("warm need") = super::local_scale::Need::Normal;
         *WARM_KIND.lock().expect("warm kind") = None;
+    });
+}
+
+/// The light model [`tick_swap_back`] asked its warm-up to load.
+static SWAP_BACK_PICK: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn swap_back_pick() -> Option<PathBuf> {
+    SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The cabin sampler's tick for stepping back down: a model above the
+/// lightest that has sat idle past its turn's grace window (see
+/// `light_start::swap_back_after`) is stopped, and the lightest model loads
+/// in the background so the next quick turn finds it warm.
+pub fn tick_swap_back(config_dir: &Path) {
+    use super::light_start as ls;
+    let now_ms = unix_ms();
+    let secs_since_use = secs_since_reply(now_ms);
+    if secs_since_use == u64::MAX
+        || in_flight() > 0
+        || local_gov::paused()
+        || STARTING.load(Ordering::SeqCst)
+        || keep_loaded()
+        || !super::local::toggle_on()
+        || super::gaming::is_active()
+    {
+        return;
+    }
+    let Some(start) = ls::continuing() else {
+        return;
+    };
+    let scale = super::local_scale::scale_now(now_ms);
+    let pressure = ls::pressure(&ls::Load::from_scale(&scale, false));
+    let grace_secs = ls::swap_back_after(&start, pressure);
+    if secs_since_use < grace_secs {
+        return;
+    }
+    let mut slot = global_slot().lock().expect("sidecar global");
+    let Some(side) = slot.as_ref().filter(|s| s.alive()) else {
+        return;
+    };
+    let on_disk = on_disk(config_dir);
+    let (_, refused) = running_view(Some(side), super::local_scale::room_at(now_ms));
+    let Some(model) = super::local_swap::swap_back(&super::local_swap::SwapBack {
+        running: &side.model,
+        on_disk: &on_disk,
+        refused: &refused,
+        dynamic: super::local_task::dynamic(config_dir),
+        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
+            .is_some(),
+        kept_loaded: keep_loaded(),
+        in_flight: in_flight(),
+        secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),
+        secs_since_use,
+        grace_secs,
+    }) else {
+        return;
+    };
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let warming = WarmingGuard;
+    *SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
+    if let Some(side) = slot.take() {
+        health::log_to(
+            config_dir,
+            "swap",
+            Some(&format!(
+                "{}, back after the grace window",
+                swap_note(&model, Some(super::local_swap::StandIn::StartLight))
+            )),
+            None,
+        );
+        LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
+        save_kv(&side);
+        retire(side);
+    }
+    drop(slot);
+    let dir = config_dir.to_path_buf();
+    let generation = WARM_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let _warming = warming;
+        if load(&dir, Want::Warm(generation)).is_ok() {
+            health::log_to(&dir, "warm", Some("the light model, after the grace window"), None);
+        }
+        SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
     });
 }
 

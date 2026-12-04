@@ -62,7 +62,6 @@ Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap,
 - Time-capped light-model triage for ambiguous or likely-hard turns.
 - A heavier model pre-loading in the background with a handoff.
 - Quiet-hours unload and re-warm.
-- Enforcing the grace window on the idle swap-back timer.
 - Measured warm-up, swap, first-token and handoff figures.
 
 ## Step 1: escalation on a weak answer
@@ -70,3 +69,9 @@ Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap,
 After each final reply (no tool calls left) `light_start::weak_answer` judges it with rules only, no model: empty, cut off by the token budget, a refusal (`nyx_core::local_refusal::is_refusal`), a short "I don't know" / "I'm unable" opener (160 characters or fewer), under 12 characters to a 120-character ask, or a loop (four or more sentences, a quarter or fewer unique). `note_reply` records the time; the next new person turn within `WEAK_WINDOW_MS` (10 minutes) starts one tier up through the same `step_up` a retry uses, and the decision line carries `"weak": true` with `escalated`. The mark is used once. A good short reply, or one that made tool calls, is never weak. Helper turns (titles, summaries) read the log without bumping the turn counter, so they neither use up nor reset the mark.
 
 Not measured: the share of real replies the detector flags. The opener list and the length limits are starting values with literal tests.
+
+## Step 2: the grace window on the idle swap-back timer
+
+Before, the grace window was only read when the next turn arrived. A big model that finished its work then sat until the idle unload (600 s by default). Now `local_sidecar::tick_swap_back`, called from the sampler tick beside `tick_scale`, reads the last turn's start: once the time since the last reply reaches `light_start::swap_back_after` (the turn's grace window; none when the machine is now starved; halved when it turned busy since), and `local_swap::swap_back` finds a lighter model on disk, it stops the big one and loads the lightest in the background (`StandIn::StartLight`), so the next quick turn finds a warm light model. It does nothing while a reply runs, inside the 120 s swap cooldown, with Keep loaded on, with a forced model, with dynamic routing off, or during a game (the game path owns that).
+
+Not measured: the warm-up of the light model after a swap back and whether the window lengths feel right on real hardware (starting values).

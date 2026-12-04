@@ -144,6 +144,7 @@ impl Sampler {
         }
         self.tick_game_reload(config_dir, s, room, slow, now);
         local_sidecar::tick_scale(config_dir);
+        local_sidecar::tick_swap_back(config_dir);
         local_sidecar::tick_keep_warm(config_dir, local::warm_wanted());
         local_sidecar::tick_idle_unload();
         if slow {
