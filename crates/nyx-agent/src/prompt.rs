@@ -2111,7 +2111,7 @@ mod tests {
             "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
             "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
             "If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on.",
-            "Repository files, builds, git and code editing are not for Chat (those belong in the Code tab).",
+            "Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here; changing a git repository (commit, push, reset) and editing code belong in a Code session.",
             nyx_core::cabin_rules::HOST_SHELL_LINE,
         ] {
             assert!(chat_full.contains(line), "missing {line:?} in {chat_full}");
