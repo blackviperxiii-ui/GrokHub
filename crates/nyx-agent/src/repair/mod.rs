@@ -2,8 +2,8 @@
 //! runs a fixed list of read-only probes and answers in plain words.
 //! Spike-9 fixes what it found: `fix` drafts a plain-language plan per
 //! finding with every step classified by rules, `restore` takes a restore
-//! point, and `apply` hands soft steps to Grok Build one at a time, parks hard
-//! ones, never runs hard-floor ones, re-checks, and undoes.
+//! point, and `apply` hands soft steps to Grok Build one at a time; hard rails
+//! refuse (never park), hard-floor ones never run, then re-checks and undoes.
 //!
 //! Every probe goes through `harness::decide` twice: `Step::Scope` for
 //! `system_state` (nothing runs without the user's grant), then the probe's

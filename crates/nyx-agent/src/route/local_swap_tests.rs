@@ -1,4 +1,4 @@
-use super::super::light_start::{Pressure, TaskClass};
+use super::super::light_start::{self, Pressure, TaskClass, Tier};
 use super::super::local_scale;
 use super::*;
 
@@ -2261,6 +2261,35 @@ fn a_turn_that_needs_more_leaves_the_light_model_at_once() {
         }),
         Plan::Keep,
         "another quick turn stays on it"
+    );
+}
+
+#[test]
+fn an_early_light_task_step_up_leaves_the_light_model_at_once() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let light_coding = start_at(TaskClass::Coding, Tier::Light, Pressure::Starved);
+    let miss = light_start::Reply {
+        text: "I'll patch main.rs now.",
+        has_calls: false,
+        out_of_budget: false,
+    };
+    let stepped = light_start::early_step_up(light_coding, &miss).expect("no-tool miss steps up");
+    assert_eq!(stepped.tier, Tier::Standard);
+    assert_eq!(stepped.escalated, true);
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&small, Some(StandIn::StartLight))),
+            start: Some(stepped),
+            secs_since_swap: 5,
+            ..now(&big, &disk)
+        }),
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None
+        },
+        "after an early step-up the pick loads now, not after stall step 4"
     );
 }
 

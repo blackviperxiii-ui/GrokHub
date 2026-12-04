@@ -1633,14 +1633,12 @@ pub(super) fn serve_request_noting(
         if let (Ok(o), false) = (&out, cancel.is_cancelled()) {
             super::light_start::note_reply(
                 super::local_sidecar::unix_ms(),
-                super::light_start::weak_answer(
-                    &text,
-                    &super::light_start::Reply {
-                        text: &o.text,
-                        has_calls: !o.calls.is_empty(),
-                        out_of_budget: o.out_of_budget(),
-                    },
-                ),
+                &text,
+                &super::light_start::Reply {
+                    text: &o.text,
+                    has_calls: !o.calls.is_empty(),
+                    out_of_budget: o.out_of_budget(),
+                },
             );
         }
     }
