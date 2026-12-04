@@ -1524,8 +1524,61 @@ fn backend_for(p: &LocalProfile, binary: &Path) -> Backend {
     let files = engine_files(binary);
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let available = local_profile::engine_backends(&files);
-    // The speed test gates backends once card 5.3 caches it; until then the engine decides.
-    local_profile::choose_backend(p, &available, &|_| true)
+    let dir = tune_dir();
+    let build = dir
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(nyx_core::runtime_download::installed_build);
+    let now = nyx_core::now_ms();
+    // A backend that crashed or tested far slower than the CPU is skipped
+    // (see `local_backend`), so the next one the engine carries is chosen.
+    local_profile::choose_backend(p, &available, &|b| {
+        dir.as_deref().is_none_or(|d| {
+            !super::local_backend::failed(d, &super::local_backend::key(p, build, b), now)
+        })
+    })
+}
+
+/// The backend and placement of the start that is running now.
+static LAST_START: Mutex<Option<(Backend, Placement)>> = Mutex::new(None);
+
+/// Record the launch that just came up, for [`note_slow_gpu`].
+pub fn note_started(l: &LaunchArgs) {
+    if let Ok(mut last) = LAST_START.lock() {
+        *last = Some((l.backend, l.placement));
+    }
+}
+
+/// After the first-load bench: when the model ran wholly on a GPU backend and
+/// decoded under half of what the catalog says the CPU does, remember that
+/// backend as failed so the next start plans on the next one, then the CPU.
+/// Returns the reason it recorded.
+pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
+    let (backend, placement) = (*LAST_START.lock().ok()?)?;
+    if placement != Placement::Gpu {
+        return None;
+    }
+    let cpu_est = catalog_model_for(model)?.tok_s.cpu;
+    let why = super::local_backend::too_slow_for_a_gpu(backend, decode_tok_s, cpu_est)?;
+    let p = profile()?;
+    note_backend_failed(&p, backend, &why);
+    Some(why)
+}
+
+/// Remember that `backend` failed on this machine and engine, so the next
+/// launch plans on the next backend. `Cpu` has no verdict. Best effort.
+pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
+    if backend == Backend::Cpu {
+        return;
+    }
+    let Some(dir) = tune_dir() else {
+        return;
+    };
+    let build = dir
+        .parent()
+        .and_then(nyx_core::runtime_download::installed_build);
+    let key = super::local_backend::key(p, build, backend);
+    let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
 }
 
 /// The hardware read, and where `autotune.json` lives.

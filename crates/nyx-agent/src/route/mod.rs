@@ -42,6 +42,7 @@ pub mod light_start;
 pub mod live;
 pub mod local;
 pub mod local_autoconfig;
+pub mod local_backend;
 pub mod local_bench;
 pub mod local_doctor;
 pub mod local_effort;
