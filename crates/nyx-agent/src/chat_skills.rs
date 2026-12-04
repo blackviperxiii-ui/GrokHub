@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `(folder, SKILL.md)` for every preloaded Chat skill, wave 1 first.
+/// `(folder, SKILL.md)` for every preloaded Chat skill: wave 1, then wave 2.
 pub const CHAT_SKILLS: &[(&str, &str)] = &[
     (
         "write-and-edit",
@@ -46,12 +46,92 @@ pub const CHAT_SKILLS: &[(&str, &str)] = &[
         "game-master",
         include_str!("../assets/chat-skills/game-master/SKILL.md"),
     ),
+    (
+        "decision-helper",
+        include_str!("../assets/chat-skills/decision-helper/SKILL.md"),
+    ),
+    (
+        "shopping-comparison",
+        include_str!("../assets/chat-skills/shopping-comparison/SKILL.md"),
+    ),
+    (
+        "draft-a-message",
+        include_str!("../assets/chat-skills/draft-a-message/SKILL.md"),
+    ),
+    (
+        "study-buddy",
+        include_str!("../assets/chat-skills/study-buddy/SKILL.md"),
+    ),
+    (
+        "language-practice",
+        include_str!("../assets/chat-skills/language-practice/SKILL.md"),
+    ),
+    (
+        "quiz-and-flashcards",
+        include_str!("../assets/chat-skills/quiz-and-flashcards/SKILL.md"),
+    ),
+    (
+        "steelman-and-debate",
+        include_str!("../assets/chat-skills/steelman-and-debate/SKILL.md"),
+    ),
+    (
+        "story-partner",
+        include_str!("../assets/chat-skills/story-partner/SKILL.md"),
+    ),
+    (
+        "writing-coach",
+        include_str!("../assets/chat-skills/writing-coach/SKILL.md"),
+    ),
+    (
+        "name-and-tagline",
+        include_str!("../assets/chat-skills/name-and-tagline/SKILL.md"),
+    ),
+    (
+        "outline-anything",
+        include_str!("../assets/chat-skills/outline-anything/SKILL.md"),
+    ),
+    (
+        "trivia-night",
+        include_str!("../assets/chat-skills/trivia-night/SKILL.md"),
+    ),
+    (
+        "twenty-questions-and-word-games",
+        include_str!("../assets/chat-skills/twenty-questions-and-word-games/SKILL.md"),
+    ),
+    (
+        "roast-and-banter",
+        include_str!("../assets/chat-skills/roast-and-banter/SKILL.md"),
+    ),
+    (
+        "scene-partner",
+        include_str!("../assets/chat-skills/scene-partner/SKILL.md"),
+    ),
+    (
+        "workout-planner",
+        include_str!("../assets/chat-skills/workout-planner/SKILL.md"),
+    ),
+    (
+        "trip-planner",
+        include_str!("../assets/chat-skills/trip-planner/SKILL.md"),
+    ),
+    (
+        "money-literacy",
+        include_str!("../assets/chat-skills/money-literacy/SKILL.md"),
+    ),
+    (
+        "journal-and-reflect",
+        include_str!("../assets/chat-skills/journal-and-reflect/SKILL.md"),
+    ),
+    (
+        "habit-and-goal-coach",
+        include_str!("../assets/chat-skills/habit-and-goal-coach/SKILL.md"),
+    ),
 ];
 
 pub const CHAT_SKILL_REFUSED: &str = "chat skills are only available in Chat";
 
 const REMOVED_FILE: &str = ".chat-removed";
-const REMINDER_DESC_CAP: usize = 110;
+const REMINDER_DESC_CAP: usize = 80;
 
 fn removed_file(skills_dir: &Path) -> PathBuf {
     skills_dir.join(REMOVED_FILE)
@@ -151,11 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn wave_one_ships_exactly_these_eight_skills_in_order() {
+    fn all_twenty_eight_skills_ship_wave_one_first() {
         let names: Vec<&str> = CHAT_SKILLS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), 28);
         assert_eq!(
-            names,
-            vec![
+            names[..8],
+            [
                 "write-and-edit",
                 "summarize",
                 "cited-research",
@@ -164,6 +245,31 @@ mod tests {
                 "brainstorm",
                 "recipe-and-meals",
                 "game-master",
+            ]
+        );
+        assert_eq!(
+            names[8..],
+            [
+                "decision-helper",
+                "shopping-comparison",
+                "draft-a-message",
+                "study-buddy",
+                "language-practice",
+                "quiz-and-flashcards",
+                "steelman-and-debate",
+                "story-partner",
+                "writing-coach",
+                "name-and-tagline",
+                "outline-anything",
+                "trivia-night",
+                "twenty-questions-and-word-games",
+                "roast-and-banter",
+                "scene-partner",
+                "workout-planner",
+                "trip-planner",
+                "money-literacy",
+                "journal-and-reflect",
+                "habit-and-goal-coach",
             ]
         );
     }
@@ -185,10 +291,14 @@ mod tests {
     }
 
     #[test]
-    fn web_skill_degrades_honestly_offline() {
-        let text = body("cited-research").unwrap();
-        assert!(text.contains("say you are offline"));
-        assert!(text.contains("Never present a guess as fact"));
+    fn every_web_skill_degrades_honestly_offline() {
+        for name in ["cited-research", "shopping-comparison", "trip-planner"] {
+            let text = body(name).unwrap();
+            assert!(text.contains("say you are offline"), "{name}");
+            assert!(text.contains("Never present a guess as fact"), "{name}");
+        }
+        assert!(body("shopping-comparison").unwrap().contains("unchecked"));
+        assert!(body("trip-planner").unwrap().contains("unchecked"));
     }
 
     #[test]
@@ -196,6 +306,27 @@ mod tests {
         assert!(body("explain-clearly").unwrap().contains("Then wait for the user"));
         assert!(body("brainstorm").unwrap().contains("Stop and ask"));
         assert!(body("write-and-edit").unwrap().contains("at most three short bullets"));
+        for (name, line) in [
+            ("study-buddy", "Stop and wait for the answer."),
+            ("quiz-and-flashcards", "Stop and wait for the answer."),
+            ("trivia-night", "Stop and wait for the answer."),
+            ("scene-partner", "stop and wait."),
+            ("twenty-questions-and-word-games", "then stop and wait for the reply."),
+            ("story-partner", "about 100 to 150 words, then stop"),
+            ("outline-anything", "Stop and ask what to move, cut, or expand."),
+            ("writing-coach", "Stop and wait."),
+        ] {
+            assert!(body(name).unwrap().contains(line), "{name}");
+        }
+    }
+
+    #[test]
+    fn care_skills_keep_their_safety_lines() {
+        assert!(body("workout-planner").unwrap().contains("check with a clinician first"));
+        assert!(body("money-literacy").unwrap().contains("education, not financial, tax, or legal advice"));
+        assert!(body("journal-and-reflect").unwrap().contains("local emergency or crisis services"));
+        assert!(body("roast-and-banter").unwrap().contains("never at body, health, family, race, religion, gender"));
+        assert!(body("story-partner").unwrap().contains("involving minors"));
     }
 
     #[test]
@@ -232,13 +363,13 @@ mod tests {
         let d = dir("chat-skills-reminder");
         let all = reminder(&d);
         assert!(all.starts_with("<chat_skills>"));
-        assert_eq!(all.matches("\n- ").count(), 8, "{all}");
+        assert_eq!(all.matches("\n- ").count(), 28, "{all}");
         assert!(all.contains("- game-master: "));
         set_removed_in(&d, "game-master", true).unwrap();
         let fewer = reminder(&d);
-        assert_eq!(fewer.matches("\n- ").count(), 7, "{fewer}");
+        assert_eq!(fewer.matches("\n- ").count(), 27, "{fewer}");
         assert!(!fewer.contains("game-master"));
-        assert!(all.len() < 2_500, "reminder is {} bytes", all.len());
+        assert!(all.len() < 3_400, "reminder is {} bytes", all.len());
         let _ = fs::remove_dir_all(&d);
     }
 

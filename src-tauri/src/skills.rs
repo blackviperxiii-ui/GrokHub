@@ -1167,11 +1167,31 @@ mod tests {
                 "brainstorm",
                 "cited-research",
                 "day-and-week-planner",
+                "decision-helper",
+                "draft-a-message",
                 "explain-clearly",
                 "game-master",
+                "habit-and-goal-coach",
+                "journal-and-reflect",
+                "language-practice",
+                "money-literacy",
+                "name-and-tagline",
+                "outline-anything",
+                "quiz-and-flashcards",
                 "recipe-and-meals",
+                "roast-and-banter",
+                "scene-partner",
+                "shopping-comparison",
+                "steelman-and-debate",
+                "story-partner",
+                "study-buddy",
                 "summarize",
+                "trip-planner",
+                "trivia-night",
+                "twenty-questions-and-word-games",
+                "workout-planner",
                 "write-and-edit",
+                "writing-coach",
             ]
         );
         let row = find(&page, "summarize");
@@ -1181,7 +1201,7 @@ mod tests {
 
         let page = remove_chat(&cfg, &ws, Some(&home), "summarize").expect("remove");
         assert_eq!(chat_names(&page, true), ["summarize"]);
-        assert_eq!(chat_names(&page, false).len(), 7);
+        assert_eq!(chat_names(&page, false).len(), 27);
         assert!(!find(&page, "summarize").on);
 
         // A later load, as after an update or a fresh default-pack install,

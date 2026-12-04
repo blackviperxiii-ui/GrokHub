@@ -2257,6 +2257,18 @@ mod tests {
             cmds(&hits_with("/summ", false, Some(chat_ctx))),
             vec!["/summarize"]
         );
+        assert_eq!(
+            cmds(&hits_with("/trip", false, Some(chat_ctx))),
+            vec!["/trip-planner"]
+        );
+        assert_eq!(
+            cmds(&hits_with("/trip", false, Some(code_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/roast", false, Some(chat_ctx))),
+            vec!["/roast-and-banter"]
+        );
         crate::skills::remove_chat(&config, &ws, None, "game-master").expect("remove");
         assert_eq!(
             cmds(&hits_with("/game", false, Some(chat_ctx))),
