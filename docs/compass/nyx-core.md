@@ -17,7 +17,7 @@
 - `crates/nyx-core/src/model_lifecycle.rs`: what happens to installed local models when the signed catalog changes. `catalog_update.rs` `adopt` only writes a ledger (`retire` then `record`, `local/retired_models.json`); the shell's hourly pass (`src-tauri/src/model_lifecycle/mod.rs`, called from `src-tauri/src/catalog_refresh.rs`) runs `run`. A changed row that is installed is downloaded into `.replacing/<id>`, verified (size and pinned SHA-256), swapped in and only then is the old file deleted; a failed download keeps the old model, tells once and retries. A dropped row that nothing uses is removed with its files, parts, staging and references (`Env::in_use`, `ownFiles` and files a live row still uses are never touched). Notices go to `local/model_notices.json` and the Models page. Tests: `model_lifecycle_tests.rs`.
 ## Change recipe
 - New helper: write it in its module with a literal-value test, then add it to that module's `pub use` block in `lib.rs`; nyx-shell and the other crates import flat names (`use nyx_core::{...}`).
-- New module: `pub mod x;` in `lib.rs` plus its re-exports. Keep it free of egui; an HTTP call goes through `http.rs`, and any network exit is listed in `offline_guard.rs`.
+- New module: `pub mod x;` in `lib.rs` plus its re-exports. An HTTP call goes through `http.rs`, and any network exit is listed in `offline_guard.rs`.
 ## What breaks it
 - Renaming a re-exported item: it breaks nyx-shell, nyx-hub, and nyx-agent in one go. Grep the workspace first.
 - Editing scripts or packaging: `hands.rs`, `desktop_entry.rs`, and `channel.rs` tests read `scripts/` and `packaging/` and assert on their text.

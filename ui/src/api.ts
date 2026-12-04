@@ -31,8 +31,9 @@ export interface Settings {
   /** The folder the agent actually works in. */
   workspacePath: string;
   approvals: Approvals;
-  /** Settings → Defaults → Always collapse: thoughts start folded in every
-   * chat. Missing from a desktop older than the setting. */
+  /** Legacy stored value only: the Always collapse toggle left Settings in
+   * settings-slim-1, but an older saved value still reads here. Missing from a
+   * desktop older than the setting. */
   alwaysCollapseThoughts?: boolean;
   /** Settings → Defaults → Show thinking. Off hides Hangout thought cards.
    * Missing from a desktop older than the setting, which reads as off. */
