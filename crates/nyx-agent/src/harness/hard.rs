@@ -38,11 +38,12 @@ pub enum HardClass {
     /// or the firewall.
     SystemAdmin,
     /// A new scheduled job (`automation_create`, `scheduler_create` with no
-    /// `task_id`): it runs on its own later, so it is only ever offered.
+    /// `task_id`): it runs on its own later, so it runs behind a change
+    /// ledger record the person can undo.
     Automation,
     /// A lead's request to merge a helper's work into the project folder
-    /// (`merge_subagent_work`): the person's files change, so it is only
-    /// ever offered.
+    /// (`merge_subagent_work`): the person's files change, so it runs behind
+    /// a git restore point.
     MergeWork,
     /// An agent's own `git push` or `send-pack`, or `gh pr create`,
     /// `gh pr merge` or a `gh api` call that is not plainly a GET

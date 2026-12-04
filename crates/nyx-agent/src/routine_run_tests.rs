@@ -78,6 +78,26 @@ fn a_read_only_routine_runs_unattended_with_no_model_call() {
 }
 
 #[test]
+fn a_routine_run_from_normal_chat_cannot_use_coding_tools() {
+    let dir = temp("chat-scope");
+    let r = disk_usage(&dir);
+    let stop = || false;
+    let session = format!("chat-routine-scope-{}", std::process::id());
+    crate::code_guard::set_chat_only(&session, true);
+    let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
+    assert_eq!(
+        report.ended,
+        Ended::Stopped {
+            at: "read".into(),
+            why: crate::tools::chat_code_tool_refusal("read_file")
+        }
+    );
+    crate::code_guard::set_chat_only(&session, false);
+    let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
+    assert_eq!(report.ended, Ended::Finished);
+}
+
+#[test]
 fn a_change_step_is_refused_unattended_and_asks_when_someone_is_there() {
     let dir = temp("change");
     let r = routine(json!({
@@ -318,6 +338,7 @@ fn a_script_step_reaches_the_sandbox_with_its_args() {
             desktop: false,
         },
         policy: &policy,
+        session: None,
     };
     let values = Values {
         inputs: json!({ "mount": "/srv" }).as_object().unwrap().clone(),

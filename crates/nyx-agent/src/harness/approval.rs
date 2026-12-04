@@ -133,7 +133,8 @@ pub enum Step<'a> {
     /// A call to a provider you added with your own key (Router R3b): its
     /// destination key and the data the call carries. Unlike [`Step::Egress`]
     /// chat alone is not enough: it goes only under your destination grant
-    /// that covers every class, else it is hard class send, even under Always.
+    /// that covers every class, else it is refused with the Settings switch
+    /// that allows it, even under Always. Nothing waits for an answer.
     Provider {
         dest: &'a str,
         data: &'a [DataClass],
@@ -225,7 +226,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             }
             let classes: Vec<&str> = data.iter().map(|c| c.as_str()).collect();
             let class = HardClass::Send;
-            return GateOutcome::Park {
+            return GateOutcome::Refuse {
                 reason: format!(
                     "hard-class {}: {} to {dest} ({}) with no grant: allow it in Settings > AI models. Nothing was sent.",
                     class.as_str(),
@@ -236,8 +237,6 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
                         classes.join(", ")
                     }
                 ),
-                hard: Some(class),
-                needs_user: true,
             };
         }
         Step::Scope { scope, ledger } => {
@@ -611,6 +610,31 @@ mod tests {
     fn apply_access_readonly_clears_desktop() {
         let g = apply_access(gate(PermMode::Auto, true), AccessMode::Readonly);
         assert!(!g.desktop);
+    }
+
+    #[test]
+    fn an_ungranted_provider_send_is_refused_with_its_settings_switch_not_parked() {
+        let none = ConsentLedger::empty();
+        assert_eq!(
+            decide(Step::Provider {
+                dest: "openrouter.ai",
+                data: &[DataClass::Chat, DataClass::Personal],
+                ledger: &none
+            }),
+            GateOutcome::Refuse {
+                reason: "hard-class send: Send to openrouter.ai (chat, personal) with no grant: allow it in Settings > AI models. Nothing was sent.".into()
+            }
+        );
+        assert_eq!(
+            decide(Step::Provider {
+                dest: "openrouter.ai",
+                data: &[],
+                ledger: &none
+            }),
+            GateOutcome::Refuse {
+                reason: "hard-class send: Send to openrouter.ai (model list) with no grant: allow it in Settings > AI models. Nothing was sent.".into()
+            }
+        );
     }
 
     #[test]

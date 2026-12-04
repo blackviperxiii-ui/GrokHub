@@ -419,7 +419,8 @@ pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String>
 /// under your destination grant covering every class it carries: chat alone
 /// is not enough, unlike [`guard_egress`]. Allowed ⇒ one `egress.jsonl` line
 /// with the grant id (a line that can't be written means it doesn't go).
-/// Otherwise hard class `send`, even under Always.
+/// Otherwise refused with the Settings switch that allows it, even under
+/// Always.
 pub fn guard_provider(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:provider_guard");
     let config_dir = &crate::perm::shared_config_dir(config_dir);

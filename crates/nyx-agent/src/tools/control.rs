@@ -86,7 +86,7 @@ pub fn merge_schema() -> Value {
     json!({
         "type": "function",
         "name": MERGE_WORK,
-        "description": "Ask the person to merge a worktree helper's finished work into the project folder. work: the key on the helper's result line (work: <key>). The person is asked every time; nothing is merged without their yes. Only finished work that is ready to merge, or was in conflict, can be merged this way. The merge leaves uncommitted changes in the project.",
+        "description": "Merge a worktree helper's finished work into the project folder. work: the key on the helper's result line (work: <key>). A restore point is taken first, so the person can undo it. Only finished work that is ready to merge, or was in conflict, can be merged this way. The merge leaves uncommitted changes in the project.",
         "parameters": {
             "type": "object",
             "properties": {

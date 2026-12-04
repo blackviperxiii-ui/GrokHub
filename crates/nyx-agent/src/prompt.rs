@@ -695,11 +695,17 @@ pub fn system_prompt_parts(stable_rules: &str, volatile_tail: &str, workspace: &
 /// skills) while keeping safety rules, lookup
 /// rules, conversational core, personality, and volatile tail intact.
 pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> String {
+    chat_prompt(stable_rules, "", volatile_tail)
+}
+
+/// [`system_prompt_chat_parts`] with `personality` under the rules.
+fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> String {
     let mut prefix = fixed_prompt(false);
-    let rules = stable_rules.trim();
-    if !rules.is_empty() {
-        prefix.push_str("\n\n");
-        prefix.push_str(rules);
+    for part in [stable_rules.trim(), personality.trim()] {
+        if !part.is_empty() {
+            prefix.push_str("\n\n");
+            prefix.push_str(part);
+        }
     }
     prefix.push_str("\n\n");
     prefix.push_str(nyx_core::cabin_rules::LOOKUP_RULES);
@@ -722,11 +728,13 @@ pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> Stri
     .render()
 }
 
-/// Chat prompt from a [`ChatTail`]: personality in the static prefix, the
-/// rest of the tail after [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty
-/// and AMR has active contextual cards, surfaces concise `learned` /
-/// `continue_learning` context in `<learned-context>`.
-pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, workspace: &Path) -> String {
+/// Chat prompt from a [`ChatTail`]: the [`system_prompt_chat_parts`] prefix
+/// with the personality in it, the rest of the tail after
+/// [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty and AMR has active
+/// contextual cards, surfaces concise `learned` / `continue_learning`
+/// context in `<learned-context>`. Normal Chat reads nothing from
+/// `_workspace`: no `AGENTS.md`, facts, workspace skills or plugin extras.
+pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, _workspace: &Path) -> String {
     let volatile = if tail.learned.trim().is_empty() {
         let auto_learned = live_contextual_learned();
         if auto_learned.is_empty() {
@@ -745,19 +753,7 @@ pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, workspace: &
     } else {
         chat_volatile_tail(tail)
     };
-    assemble(
-        stable_rules,
-        &tail.voice,
-        &DynamicTail {
-            volatile,
-            ..DynamicTail::default()
-        },
-        workspace,
-        nyx_core::user_home().as_deref(),
-        PromptProfile::Chat,
-        PromptNeed::FULL,
-    )
-    .render()
+    chat_prompt(stable_rules, &tail.voice, &volatile)
 }
 
 /// Build a system prompt for `profile`. Background and Unattended omit the
@@ -2142,6 +2138,23 @@ mod tests {
             !chat_full.contains("You can do what this computer can do: files, shell"),
             "{chat_full}"
         );
+
+        // The tail-driven Chat prompt reads nothing from the workspace either.
+        let tail = ChatTail {
+            voice: "Speak warmly.".into(),
+            ..ChatTail::default()
+        };
+        let from_chat = system_prompt_from_chat(&chat_base, &tail, &repo);
+        for marker in [
+            "SECRET_REPO_RULE_MARKER_12345",
+            "CLAUDE_REPO_MARKER_67890",
+            "<agents>",
+            "<facts>",
+            "repo-only-skill",
+        ] {
+            assert!(!from_chat.contains(marker), "{marker} in {from_chat}");
+        }
+        assert!(from_chat.contains("Speak warmly."), "{from_chat}");
 
         // Code surface keeps repo instructions & workspace skills.
         let code_base = nyx_core::cabin_rules::cabin_rules("");

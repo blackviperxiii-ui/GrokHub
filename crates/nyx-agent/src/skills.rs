@@ -612,8 +612,10 @@ pub fn discover(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) 
     discover_for(workspace, home, plugin_dirs, false)
 }
 
-/// The skills a normal Chat session can load: [`discover`] plus the preloaded
-/// Chat skills the user has not removed.
+/// The skills a normal Chat session can load: the user's and Cabin skills
+/// from [`discover`] plus the preloaded Chat skills the user has not
+/// removed. Built-in (vstack), project and plugin skills are coding skills
+/// and never listed here ([`is_coding_skill_source`]).
 pub fn discover_chat(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) -> Vec<Skill> {
     discover_for(workspace, home, plugin_dirs, true)
 }
@@ -633,6 +635,9 @@ fn discover_for(
     skills.retain(|s| {
         if s.source == SkillSource::Chat {
             return chat && !removed.contains(&normalize_name(&s.name));
+        }
+        if chat && is_coding_skill_source(s.source) {
+            return false;
         }
         if s.source == SkillSource::Builtin {
             return true;
@@ -2258,10 +2263,23 @@ mod tests {
             .collect();
         assert_eq!(want.len(), 28);
         want.sort();
+        fs::create_dir_all(repo.join(".grok/skills/repo-lint")).unwrap();
+        fs::write(
+            repo.join(".grok/skills/repo-lint/SKILL.md"),
+            "---\nname: repo-lint\ndescription: Lint this repo.\n---\nRun the linter.\n",
+        )
+        .unwrap();
         let chat = discover_chat(&repo, None, &[]);
         assert_eq!(names_of(&chat, SkillSource::Chat), want);
+        let coding: Vec<&str> = chat
+            .iter()
+            .filter(|s| is_coding_skill_source(s.source))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(coding, Vec::<&str>::new());
         let code = discover(&repo, None, &[]);
         assert_eq!(names_of(&code, SkillSource::Chat), Vec::<String>::new());
+        assert_eq!(names_of(&code, SkillSource::Project), ["repo-lint"]);
         assert!(!reminder(&code).contains("write-and-edit"));
 
         let chat_session = "conv-chat-skills-chat";

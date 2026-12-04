@@ -558,6 +558,12 @@ fn check_pre_gate_policy(
         refuse_call(GREETING_NO_AUTOMATION, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
+    // Before the gate: a call this turn may never make costs no judge call
+    // and takes no backup or snapshot.
+    if let Some(refusal) = scope_refusal(input, call) {
+        refuse_call(&refusal, history, on_event);
+        return Some(PreGateOutcome::RefusedAndContinue);
+    }
     // Before the gate: a request that would be refused after a yes
     // (a helper's, or one for work the lead may not merge) must not
     // put a card in front of the person.
@@ -576,6 +582,27 @@ fn check_pre_gate_policy(
         return Some(PreGateOutcome::RefusedAndContinue);
     }
     None
+}
+
+/// Why this turn may not make `call` at all: a tool outside the job's set,
+/// a coding tool in normal Chat, or coding work in Chat's PC shell.
+fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
+    // A read-only phase has no judge and takes no backup; its own refusal
+    // comes from the gate, and dispatch still checks the set.
+    if input.gate.readonly_session {
+        return None;
+    }
+    let session = input.conversation_id;
+    if turn_tool_set(session, input.model).is_some_and(|set| !set.allows(&call.name)) {
+        return Some(tools::tool_set_refusal(&call.name));
+    }
+    if !crate::code_guard::is_chat_only(session) {
+        return None;
+    }
+    if tools::is_code_only_tool(&call.name) {
+        return Some(tools::chat_code_tool_refusal(&call.name));
+    }
+    tools::chat_shell_refusal(&call.name, &call.arguments)
 }
 
 struct GatedCall {
@@ -1367,7 +1394,7 @@ fn run_readonly_tool_batch(
             .iter()
             .filter(|(c, _, _): &&(&FunctionCall, String, _)| repeat_key(c) == key)
             .count() as u32;
-        if repeats.count(&key) + queued >= REPEAT_LIMIT {
+        if repeats.count(&key) + queued >= REPEAT_LIMIT || scope_refusal(input, call).is_some() {
             // One at a time, so the refusal shows like any other.
             return ReadonlyBatchOutcome::Fallback;
         }
@@ -1780,5 +1807,141 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
         "scheduler_create" | "spawn_subagent" | "image_generate" | "image_edit"
         | "video_generate" | "video_edit" | "video_extend" => &["prompt"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::gate::{ClosedPermits, PermMode};
+    use crate::{CancelToken, ClientError, ModelClient, ResponsesRequest, SteerQueue, TurnOutput};
+
+    struct Never;
+
+    impl super::super::HaltCheck for Never {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    /// Asks for `call` once, then answers; counts every request it gets.
+    struct OneCall {
+        call: FunctionCall,
+        requests: Mutex<usize>,
+    }
+
+    impl ModelClient for OneCall {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            *requests += 1;
+            Ok(if *requests == 1 {
+                TurnOutput {
+                    calls: vec![self.call.clone()],
+                    ..Default::default()
+                }
+            } else {
+                TurnOutput {
+                    text: "done".into(),
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    fn run_chat_call(tag: &str, name: &str, arguments: &str) -> (Vec<InputItem>, usize) {
+        let dir = std::env::temp_dir().join(format!("tool-exec-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let session = format!("chat-pregate-{tag}-{}", std::process::id());
+        crate::code_guard::set_chat_only(&session, true);
+        let client = OneCall {
+            call: FunctionCall {
+                call_id: "c1".into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+            requests: Mutex::new(0),
+        };
+        let (cancel, steer, permits) = (CancelToken::new(), SteerQueue::new(), ClosedPermits);
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: "grok-4.7",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: Gate {
+                // Unattended Auto: the judge reviews each soft step.
+                mode: PermMode::Auto,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        crate::run_loop(
+            &input,
+            &mut history,
+            "look at my project",
+            None,
+            &mut |_| {},
+        );
+        crate::code_guard::set_chat_only(&session, false);
+        let requests = *client.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_dir_all(&dir);
+        (history, requests)
+    }
+
+    fn output_of(history: &[InputItem]) -> String {
+        history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_chat_coding_command_is_refused_before_the_judge_sees_it() {
+        let args = r#"{"command":"cargo build"}"#;
+        let (history, requests) = run_chat_call("shell", "run_terminal_command", args);
+        let refusal = tools::chat_shell_refusal("run_terminal_command", args).unwrap();
+        assert!(output_of(&history).contains(&refusal), "{history:?}");
+        assert_eq!(requests, 2, "the step and the reply, with no judge call");
+    }
+
+    #[test]
+    fn a_chat_coding_tool_is_refused_before_the_judge_sees_it() {
+        let args = r#"{"path":"notes.txt","content":"x"}"#;
+        let (history, requests) = run_chat_call("write", "write", args);
+        assert!(
+            output_of(&history).contains(&tools::chat_code_tool_refusal("write")),
+            "{history:?}"
+        );
+        assert_eq!(requests, 2, "the step and the reply, with no judge call");
     }
 }

@@ -1,0 +1,7 @@
+- Chat: routines started from a chat, the app's own read-only tool path and helpers now keep normal Chat's limits: no coding tools, no worktree, review or explore helpers, and no repository rules handed to a helper.
+- Chat: the PC shell also reads `bash -e -c`, `sudo bash -c`, `env -S`, `ksh`/`fish`, scripts piped into a shell and quoted `$(...)`, and refuses commands that name a folder or file inside a repository.
+- Chat: Chat's system prompt and skill list no longer read `AGENTS.md`, workspace facts, or built-in, project or plugin coding skills.
+- Agent: a call a chat may never make (outside its job's tools, a coding tool in Chat, a coding command in Chat's shell) is refused before the safety judge or any backup runs.
+- Agent: `tool_search` before any tool list is offered searches only what a read-only chat sees, its `limit` stops at the 50 its schema names, and a read-only chat is never handed a write tool's schema.
+- Agent: a send to a provider with no grant is refused with the Settings switch that allows it instead of waiting for an answer; the merge tool and safety notes no longer say the person is asked.
+- MCP Apps: the default policy for an app with no declared one no longer allows `eval`.
