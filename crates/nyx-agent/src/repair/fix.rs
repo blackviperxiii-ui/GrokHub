@@ -553,13 +553,11 @@ fn disables_boot_critical(words: &[String]) -> bool {
         || (has_seq(words, &["sc", "config"]) && words.iter().any(|w| w == "disabled"))
 }
 
-/// Run `command` with the OS's own admin prompt in front of it: polkit's
-/// `pkexec` on Linux, a UAC `RunAs` on Windows. The user types the password.
-pub fn elevate(os: Os, command: &str) -> String {
-    match os {
-        Os::Linux => format!("pkexec {command}"),
-        Os::Windows => format!("Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -Command {command}'"),
-    }
+/// Mark `command` as needing the OS admin prompt. The raw command is kept;
+/// [`super::elevate::run`] shows the prompt when the step runs (pkexec /
+/// UAC). Callers still chain [`.elevated()`](DraftStep::elevated).
+pub fn elevate(_os: Os, command: &str) -> String {
+    command.to_string()
 }
 
 /// A name from probe output that is safe to put on a command line.
