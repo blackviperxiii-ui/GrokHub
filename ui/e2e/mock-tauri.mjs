@@ -474,20 +474,6 @@ const EMPTY_LOCAL_AI = {
   tidy: { on: false, available: false, hint: "Off. Set up a local engine and model first." },
 };
 
-const EMPTY_PULSE_SOURCES = {
-  dailyDrop: {
-    enabled: false,
-    hackerNews: false,
-    reddit: false,
-    webSearch: false,
-    github: false,
-    youtube: false,
-    rss: false,
-  },
-  askOffersEnabled: false,
-  hobbyPaths: { printing3d: false, modeling3d: false, rust: false, gameModding: false, digitalArt: false, cad: false, dailyMax: 2 },
-  releaseRadarOn: false,
-};
 const EMPTY_PULSE_AUTO = {
   fixes: [],
   reminders: false,
@@ -609,7 +595,6 @@ export function initScript(theme = "ops-dark") {
     // A fresh install: no name or picture saved, no Grok sign-in.
     profile: { name: "", shownName: "You", initial: "Y", picture: null },
     localAi: EMPTY_LOCAL_AI,
-    pulseSources: EMPTY_PULSE_SOURCES,
     pulseAuto: EMPTY_PULSE_AUTO,
     steamPulse: EMPTY_STEAM_PULSE,
     knowMe: EMPTY_KNOW_ME,
@@ -867,8 +852,6 @@ export function initScript(theme = "ops-dark") {
         case "set_prompt_tidy":
         case "unload_local_model":
           return fix.localAi;
-        case "get_pulse_sources":
-          return fix.pulseSources;
         case "get_pulse_auto":
         case "set_pulse_auto_fix":
         case "set_proactive_reminders":

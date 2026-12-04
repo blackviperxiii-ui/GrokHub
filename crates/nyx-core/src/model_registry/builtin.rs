@@ -113,9 +113,8 @@ pub struct Profile {
 #[serde(deny_unknown_fields)]
 struct Doc {
     schema: u32,
-    #[serde(default)]
-    #[allow(dead_code)]
-    updated: Option<String>,
+    #[serde(default, rename = "updated")]
+    _updated: Option<String>,
     #[serde(default)]
     model: Vec<Profile>,
 }

@@ -1089,12 +1089,26 @@ fn engine_op(
     }
 }
 
-/// Only web pages and Obsidian notes open outside the app.
+/// Only web pages and Obsidian notes open outside the app. A web link needs a
+/// host and no login (`user:pass@host` is how a link hides where it goes); no
+/// link may carry whitespace, control characters or quotes.
 fn external_url_ok(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    ["https://", "http://", "obsidian://open?"]
-        .iter()
-        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+    if let Some(rest) = lower.strip_prefix("obsidian://open?") {
+        return !rest.is_empty()
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'));
+    }
+    if !nyx_core::md_link_ok(url) {
+        return false;
+    }
+    let after_scheme = lower.split_once("://").map_or("", |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@')
 }
 
 #[tauri::command]
@@ -1117,6 +1131,22 @@ mod external_url_tests {
             "obsidian://advanced-uri?commandid=x"
         ));
         assert!(!super::external_url_ok("ms-settings:privacy"));
+    }
+
+    #[test]
+    fn a_link_without_a_host_or_with_a_login_or_stray_characters_is_refused() {
+        assert!(super::external_url_ok("http://example.com:8080/a?b=c@d#e"));
+        assert!(super::external_url_ok("https://example.com/user@host"));
+        assert!(!super::external_url_ok("https:///x"));
+        assert!(!super::external_url_ok("https://?x=1"));
+        assert!(!super::external_url_ok("https://u:p@evil.example/"));
+        assert!(!super::external_url_ok("https://bank.example@evil.example/"));
+        assert!(!super::external_url_ok("https://a.example/\nx"));
+        assert!(!super::external_url_ok("https://a.example/ b"));
+        assert!(!super::external_url_ok("https://a.example/\"x"));
+        assert!(!super::external_url_ok("obsidian://open?"));
+        assert!(!super::external_url_ok("obsidian://open?path=a b"));
+        assert!(!super::external_url_ok("obsidian://open?path=\"x"));
     }
 }
 
@@ -7130,8 +7160,6 @@ pub fn run() {
             commands::pulse::get_learned,
             commands::pulse::learned_act,
             commands::pulse::learned_say,
-            commands::pulse::get_pulse_sources,
-            commands::pulse::save_pulse_sources,
             commands::pulse::get_interests,
             commands::pulse::add_interest,
             commands::pulse::interest_act,
@@ -7543,6 +7571,13 @@ pub fn run() {
                 if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {
                     share.save();
                 }
+            }
+            // macOS hands a clicked nyx:// link to the running app as an event,
+            // not as argv, so a skill install link would otherwise do nothing.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                let args: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+                skill_install::handle_args(app, &args);
             }
             #[cfg(not(desktop))]
             let _ = app;
