@@ -18,8 +18,9 @@
 #                     instead (needs Rust, npm and webkit2gtk-4.1)
 #   --app shell       the Tauri shell, the only app since the egui cabin was
 #                     retired
-# The channel is remembered in $GROKHUB_CONFIG/channel (the install receipt),
-# so a plain ./scripts/install.sh --user and the in-app Update stay on it.
+# The channel is remembered in $NYX_CONFIG/channel (falling back to
+# $GROKHUB_CONFIG/channel, else ~/.config/NyxAgent/channel), so a plain
+# ./scripts/install.sh --user and the in-app Update stay on it.
 set -euo pipefail
 
 # Piped into bash there is no script file and no clone.
@@ -135,7 +136,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-CONFIG_DIR="${GROKHUB_CONFIG:-$HOME/.config/GrokHub}"
+CONFIG_DIR="${NYX_CONFIG:-${GROKHUB_CONFIG:-$HOME/.config/NyxAgent}}"
 RECEIPT="$CONFIG_DIR/channel"
 SWITCH=0
 if [[ -n "$CHANNEL" ]]; then
@@ -563,7 +564,7 @@ fi
 
 # Overlay-safe package install. Never fail the overlay if sudo/pkg is
 # missing. Never call sudo without a TTY; remember a declined prompt.
-PKG_SKIP_FILE="${GROKHUB_CONFIG:-$HOME/.config/GrokHub}/skip-pkg-prompt"
+PKG_SKIP_FILE="$CONFIG_DIR/skip-pkg-prompt"
 try_pkgs() {
   local kind="$1"
   shift

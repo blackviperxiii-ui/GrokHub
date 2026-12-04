@@ -38,7 +38,13 @@ function Fail([string]$Why) {
     throw $Why
 }
 
-$ConfigDir = if ($env:GROKHUB_CONFIG) { $env:GROKHUB_CONFIG } else { Join-Path $env:APPDATA 'GrokHub' }
+$ConfigDir = if ($env:NYX_CONFIG -and $env:NYX_CONFIG.Trim()) {
+    $env:NYX_CONFIG.Trim()
+} elseif ($env:GROKHUB_CONFIG -and $env:GROKHUB_CONFIG.Trim()) {
+    $env:GROKHUB_CONFIG.Trim()
+} else {
+    Join-Path $env:APPDATA 'NyxAgent'
+}
 $Receipt = Join-Path $ConfigDir 'channel'
 $Switch = [bool]$Channel
 if (-not $Channel) {

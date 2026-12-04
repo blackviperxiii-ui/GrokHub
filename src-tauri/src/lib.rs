@@ -5975,6 +5975,7 @@ pub const AUTOMATIONS_ARG: &str = "--automations";
 /// release builds (`windows_subsystem = "windows"`) it goes nowhere.
 #[cfg(desktop)]
 pub fn run_automations() -> ! {
+    let _ = nyx_core::paths::migrate_startup_dirs();
     let config_dir = nyx_agent::perm::config_dir();
     nyx_agent::route::host::sync(&config_dir);
     nyx_agent::route::providers::use_os_vault();

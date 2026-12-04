@@ -334,3 +334,59 @@ fn update_explains_and_runs_nothing() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn non_serve_subcommand_migrates_legacy_config_dir_and_version_skips_it() {
+    let root = temp_config("startup-mig");
+    let appdata = root.join("appdata");
+    let home = root.join("home");
+    let (old_cfg, new_cfg) = if cfg!(windows) {
+        (appdata.join("GrokHub"), appdata.join("NyxAgent"))
+    } else {
+        (
+            home.join(".config").join("GrokHub"),
+            home.join(".config").join("NyxAgent"),
+        )
+    };
+    std::fs::create_dir_all(&old_cfg).unwrap();
+    std::fs::write(old_cfg.join("channel"), "beta\n").unwrap();
+
+    // `--version` must not touch or migrate config directories.
+    let ver = Command::new(env!("CARGO_BIN_EXE_nyx-hub"))
+        .arg("--version")
+        .env_remove("NYX_CONFIG")
+        .env_remove("GROKHUB_CONFIG")
+        .env("APPDATA", &appdata)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert!(
+        old_cfg.is_dir(),
+        "--version must leave legacy dir untouched"
+    );
+    assert!(!new_cfg.exists(), "--version must not create NyxAgent dir");
+
+    // A non-Serve subcommand (`--update`) migrates before reading `config_dir()`.
+    let upd = Command::new(env!("CARGO_BIN_EXE_nyx-hub"))
+        .arg("--update")
+        .env_remove("NYX_CONFIG")
+        .env_remove("GROKHUB_CONFIG")
+        .env("APPDATA", &appdata)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(upd.status.code(), Some(0));
+    assert!(
+        new_cfg.join("channel").is_file(),
+        "non-Serve subcommand must migrate legacy GrokHub dir to NyxAgent"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_cfg.join("channel")).unwrap(),
+        "beta\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

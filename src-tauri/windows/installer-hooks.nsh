@@ -148,14 +148,14 @@
     StrCpy $R0 "$LOCALAPPDATA\${LOADOUT_OLD_NAME}"
   ${EndIf}
   ${If} $R0 != $INSTDIR
-  ${AndIf} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
+  ${AndIf} ${FileExists} "$R0\grokhub-shell.exe"
     Delete "$R0\${MAINBINARYNAME}.exe"
     Delete "$R0\grokhub-shell.exe"
     Delete "$R0\grokhub-hub.exe"
     Delete "$R0\nyx-hub.exe"
     Delete "$R0\uninstall.exe"
     RMDir "$R0"
-    ${IfNot} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
+    ${IfNot} ${FileExists} "$R0\grokhub-shell.exe"
       DeleteRegKey SHCTX "${LOADOUT_OLD_UNINSTALL_KEY}"
       DeleteRegKey SHCTX "${LOADOUT_OLD_MANUKEY}\${LOADOUT_OLD_NAME}"
       DeleteRegKey /ifempty SHCTX "${LOADOUT_OLD_MANUKEY}"
