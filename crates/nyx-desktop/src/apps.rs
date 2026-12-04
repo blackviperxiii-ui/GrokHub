@@ -181,9 +181,7 @@ mod linux {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use nyx_core::desktop_mcp::{
-        DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG,
-    };
+    use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window,

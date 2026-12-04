@@ -665,10 +665,7 @@ impl DesktopBackend for LiveBackend {
     fn list_monitors(&mut self) -> Result<Vec<nyx_core::desktop_mcp::MonitorGeom>, String> {
         self.ensure()?.list_monitors()
     }
-    fn screenshot(
-        &mut self,
-        monitor: &str,
-    ) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
+    fn screenshot(&mut self, monitor: &str) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
         self.ensure()?.screenshot(monitor)
     }
     fn move_abs(&mut self, x: i32, y: i32) -> Result<(), String> {

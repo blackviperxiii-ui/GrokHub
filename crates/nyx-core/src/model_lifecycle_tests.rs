@@ -97,7 +97,10 @@ impl Fake {
     }
 
     fn serve(&self, file: &str, body: &[u8]) {
-        self.served.lock().unwrap().insert(file.into(), body.to_vec());
+        self.served
+            .lock()
+            .unwrap()
+            .insert(file.into(), body.to_vec());
     }
 
     fn opened(&self) -> Vec<String> {
@@ -226,7 +229,10 @@ fn a_same_id_row_with_a_new_file_is_replaced_in_place_under_the_same_name() {
         vec!["Updated Old Model to its newer build and removed the old files.".to_string()]
     );
     assert_eq!(fs::read(dir.join("old.bin")).unwrap(), NEW_BODY);
-    assert_eq!(md::installed(&dir).map(|r| r.sha256), Some(sha256_hex(NEW_BODY)));
+    assert_eq!(
+        md::installed(&dir).map(|r| r.sha256),
+        Some(sha256_hex(NEW_BODY))
+    );
     assert_eq!(pending(&cfg), Vec::new());
     let _ = fs::remove_dir_all(&cfg);
 }
@@ -271,7 +277,10 @@ fn a_failed_download_keeps_the_old_model_working_and_is_tried_again() {
     );
     assert_eq!(fs::read(dir.join("old.bin")).unwrap(), OLD_BODY);
     assert!(!dir.join("new.bin").exists());
-    assert_eq!(md::installed(&dir).map(|r| r.id), Some("old-q4".to_string()));
+    assert_eq!(
+        md::installed(&dir).map(|r| r.id),
+        Some("old-q4".to_string())
+    );
     let left = pending(&cfg);
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, "old-q4");
@@ -333,16 +342,23 @@ fn a_dropped_model_nothing_uses_is_removed_with_everything_it_left() {
 
     assert_eq!(
         notices,
-        vec!["Removed Old Model: it is no longer in the catalog and nothing was using it."
-            .to_string()]
+        vec![
+            "Removed Old Model: it is no longer in the catalog and nothing was using it."
+                .to_string()
+        ]
     );
     assert!(!dir.join("old.bin").exists());
     assert!(!dir.join("old.bin.part").exists());
     assert!(!staging_dir(&dir, "old-q4").exists());
     assert!(!dir.join(md::INSTALLED_FILE).exists());
-    assert_eq!(fs::read(dir.join("other.bin")).unwrap(), b"someone else's file");
     assert_eq!(
-        fs::read_to_string(cfg.join("autotune.json")).unwrap().replace([' ', '\n'], ""),
+        fs::read(dir.join("other.bin")).unwrap(),
+        b"someone else's file"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("autotune.json"))
+            .unwrap()
+            .replace([' ', '\n'], ""),
         r#"{"other.bin:19|gpu0":{"ngl":10}}"#
     );
     assert_eq!(
@@ -366,14 +382,19 @@ fn a_dropped_model_in_use_is_left_alone_until_it_is_free() {
 
     assert_eq!(run(&cfg, &dirs(&cfg), &env, 1_000), Vec::<String>::new());
     assert_eq!(fs::read(dir.join("old.bin")).unwrap(), OLD_BODY);
-    assert_eq!(md::installed(&dir).map(|r| r.id), Some("old-q4".to_string()));
+    assert_eq!(
+        md::installed(&dir).map(|r| r.id),
+        Some("old-q4".to_string())
+    );
     assert_eq!(pending(&cfg).len(), 1);
 
     *env.in_use.lock().unwrap() = false;
     assert_eq!(
         run(&cfg, &dirs(&cfg), &env, 2_000),
-        vec!["Removed Old Model: it is no longer in the catalog and nothing was using it."
-            .to_string()]
+        vec![
+            "Removed Old Model: it is no longer in the catalog and nothing was using it."
+                .to_string()
+        ]
     );
     assert!(!dir.join("old.bin").exists());
     let _ = fs::remove_dir_all(&cfg);
@@ -388,7 +409,10 @@ fn a_model_the_user_added_themselves_is_never_touched() {
     fs::write(dir.join("mine.bin"), b"my own model").unwrap();
     fs::write(
         cfg.join("local_ai.json"),
-        format!(r#"{{"ownFiles":["{}"]}}"#, mine.display().to_string().replace('\\', "\\\\")),
+        format!(
+            r#"{{"ownFiles":["{}"]}}"#,
+            mine.display().to_string().replace('\\', "\\\\")
+        ),
     )
     .unwrap();
     record(&cfg, retire(&[old_row()], &[]));
@@ -467,13 +491,20 @@ fn recent_notices_come_newest_first_and_expire() {
     push_notices(&cfg, 5_000, &["second".to_string(), "third".to_string()]);
     assert_eq!(
         recent_notices(&cfg, 6_000, 10_000, 5),
-        vec!["third".to_string(), "second".to_string(), "first".to_string()]
+        vec![
+            "third".to_string(),
+            "second".to_string(),
+            "first".to_string()
+        ]
     );
     assert_eq!(
         recent_notices(&cfg, 6_000, 2_000, 5),
         vec!["third".to_string(), "second".to_string()]
     );
-    assert_eq!(recent_notices(&cfg, 6_000, 10_000, 1), vec!["third".to_string()]);
+    assert_eq!(
+        recent_notices(&cfg, 6_000, 10_000, 1),
+        vec!["third".to_string()]
+    );
     let _ = fs::remove_dir_all(&cfg);
 }
 

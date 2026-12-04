@@ -677,8 +677,7 @@ pub fn is_coding_local_id(id: &str) -> bool {
     }
     let bare = raw.strip_prefix(LOCAL_PREFIX).unwrap_or(raw);
     if nyx_core::local_setup::model_by_id(bare).is_some() {
-        return nyx_core::local_setup::use_case(bare)
-            == nyx_core::local_setup::UseCase::Coding;
+        return nyx_core::local_setup::use_case(bare) == nyx_core::local_setup::UseCase::Coding;
     }
     let needle = coding_key(bare);
     if needle.is_empty() || needle == "small" || needle == "tiny" {
@@ -686,9 +685,7 @@ pub fn is_coding_local_id(id: &str) -> bool {
     }
     nyx_core::local_setup::local_models()
         .iter()
-        .filter(|m| {
-            nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding
-        })
+        .filter(|m| nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding)
         .any(|m| {
             let cat = coding_key(m.id);
             let name = coding_key(m.name);

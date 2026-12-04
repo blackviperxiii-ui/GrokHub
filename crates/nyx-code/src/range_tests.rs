@@ -5,8 +5,7 @@ use crate::repo;
 /// uncommitted edit made before the turn (b.txt), a turn mark, then one edit
 /// in the turn (c.txt) and one new file in the turn (d.txt).
 fn fixture(name: &str) -> Option<(PathBuf, PathBuf)> {
-    let root =
-        std::env::temp_dir().join(format!("nyx-code-range-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("nyx-code-range-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dir = root.join("ws");
     let config = root.join("cfg");

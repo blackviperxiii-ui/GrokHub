@@ -387,7 +387,6 @@ pub fn guard_egress(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
     outcome
 }
 
-
 /// Offline only (LU-13): a refused host sends nothing, with no card and no
 /// log line. Loopback and the LAN hub (`/sync`) still go.
 fn offline_refusal(target: &str) -> Result<(), String> {

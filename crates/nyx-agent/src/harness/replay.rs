@@ -378,7 +378,10 @@ mod tests {
         for f in files(&dir) {
             let raw = fs::read_to_string(&f).unwrap();
             assert!(raw.starts_with(at_rest::SEALED_PREFIX), "{raw}");
-            assert!(!raw.contains("secret") && !raw.contains("Nyx Agent"), "{raw}");
+            assert!(
+                !raw.contains("secret") && !raw.contains("Nyx Agent"),
+                "{raw}"
+            );
         }
         let _ = fs::remove_dir_all(dir);
     }

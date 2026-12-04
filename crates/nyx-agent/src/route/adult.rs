@@ -124,7 +124,9 @@ thread_local! {
 /// Tests: one is here unless a test says otherwise.
 #[cfg(test)]
 fn uncensored_here() -> bool {
-    UNCENSORED_FOR_TESTS.with(std::cell::Cell::get).unwrap_or(true)
+    UNCENSORED_FOR_TESTS
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// Pins [`uncensored_here`] on this thread until dropped.
@@ -214,8 +216,7 @@ pub fn leave_adult_out(input: &mut Vec<InputItem>) -> bool {
         }
         for part in content.iter_mut() {
             if let ContentPart::InputText(text) = part {
-                if let std::borrow::Cow::Owned(safe) = nyx_core::personality::online_safe(text)
-                {
+                if let std::borrow::Cow::Owned(safe) = nyx_core::personality::online_safe(text) {
                     *text = safe;
                 }
             }

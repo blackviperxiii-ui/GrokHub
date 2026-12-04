@@ -24,9 +24,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use nyx_core::findings::{
-    is_impossible_one_tap, Finding, Findings, Fix, Severity, MAX_FINDINGS,
-};
+use nyx_core::findings::{is_impossible_one_tap, Finding, Findings, Fix, Severity, MAX_FINDINGS};
 use nyx_core::talk::TalkStyle;
 
 use crate::brain::{Brief, Care, Intent};
@@ -1469,10 +1467,7 @@ mod tests {
         f.note("read_file", &json!({ "target_file": "./src/main.rs" }));
         assert_eq!(names(&f), ["src/main.rs"]);
         f.note("write", &json!({ "path": "a.txt" }));
-        f.note(
-            "run_terminal_command",
-            &shell("cargo test -p nyx-agent"),
-        );
+        f.note("run_terminal_command", &shell("cargo test -p nyx-agent"));
         assert_eq!(names(&f), Vec::<&str>::new());
         // A shell change is checked by any read-only look; a desktop action by a screenshot.
         f.note("run_terminal_command", &shell("systemctl restart nginx"));

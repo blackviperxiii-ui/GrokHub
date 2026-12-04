@@ -135,9 +135,7 @@ pub fn cloud_queue_note(class: &str) -> String {
 }
 
 /// Classify an HTTP error for [`nyx_core::connectivity::note_global_transport_hint`].
-pub fn classify_http_error(
-    err: &nyx_core::http::Error,
-) -> nyx_core::connectivity::TransportHint {
+pub fn classify_http_error(err: &nyx_core::http::Error) -> nyx_core::connectivity::TransportHint {
     nyx_core::connectivity::classify_http_error(err)
 }
 

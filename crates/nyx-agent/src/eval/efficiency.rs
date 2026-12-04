@@ -420,11 +420,7 @@ fn seed_board(cfg: &Path) {
         attempt: 1,
         ..Default::default()
     });
-    claim_run(
-        &mut tray,
-        HOST_CABIN,
-        nyx_core::wire::PermissionMode::Auto,
-    );
+    claim_run(&mut tray, HOST_CABIN, nyx_core::wire::PermissionMode::Auto);
     interrupt_card(&mut tray, InterruptCause::Restart, BOARD_NOW);
     cards.push(tray);
     let _ = std::fs::create_dir_all(cfg);

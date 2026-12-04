@@ -1221,9 +1221,8 @@ fn task_brief(care: crate::brain::Care) -> impl FnOnce(&str, &std::path::Path) {
 #[test]
 fn a_checklist_push_keeps_effort_and_a_repeated_unchecked_change_climbs_once() {
     let todos = r#"{"todos":[{"id":"a","content":"step a","status":"pending"},{"id":"b","content":"step b","status":"pending"}]}"#;
-    let done = |id: &str| {
-        format!(r#"{{"merge":true,"todos":[{{"id":"{id}","status":"completed"}}]}}"#)
-    };
+    let done =
+        |id: &str| format!(r#"{{"merge":true,"todos":[{{"id":"{id}","status":"completed"}}]}}"#);
     let sh = |id: &str, cmd: &str| {
         call(
             id,
@@ -1620,10 +1619,8 @@ fn a_refused_mcp_schema_is_sent_bare_and_the_step_goes_again_once() {
     let conversation = format!("bare-run-{}", std::process::id());
     crate::tools::registry::begin_turn(&conversation);
     assert!(
-        !crate::tools::registry::run_load_tool_schema(
-            &serde_json::json!({"name": "box__poke"})
-        )
-        .failed
+        !crate::tools::registry::run_load_tool_schema(&serde_json::json!({"name": "box__poke"}))
+            .failed
     );
     let gate = Gate {
         readonly_session: false,
@@ -1839,9 +1836,7 @@ fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
     let refused: Vec<String> = history
         .iter()
         .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { call_id, output }
-                if output.contains(REPEAT_REPLAN) =>
-            {
+            InputItem::FunctionCallOutput { call_id, output } if output.contains(REPEAT_REPLAN) => {
                 Some(call_id.clone())
             }
             _ => None,
@@ -1864,9 +1859,7 @@ fn repeat_refused(history: &[InputItem]) -> Vec<String> {
     history
         .iter()
         .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { call_id, output }
-                if output.contains(REPEAT_REPLAN) =>
-            {
+            InputItem::FunctionCallOutput { call_id, output } if output.contains(REPEAT_REPLAN) => {
                 Some(call_id.clone())
             }
             _ => None,
@@ -7819,8 +7812,14 @@ fn a_new_task_kind_ends_the_turn_on_a_plain_question() {
         .iter()
         .any(|ev| matches!(ev, LoopEvent::Text(t) if t.contains("never reached"))));
     let outputs = outputs_of(&history);
-    assert_eq!(outputs[0], "Asked them. Stop here and wait for their answer.");
-    assert!(outputs[1].contains(tools::preference::PAUSED), "{outputs:?}");
+    assert_eq!(
+        outputs[0],
+        "Asked them. Stop here and wait for their answer."
+    );
+    assert!(
+        outputs[1].contains(tools::preference::PAUSED),
+        "{outputs:?}"
+    );
     assert!(nyx_core::amr::is_task_question(question));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -7855,9 +7854,9 @@ fn a_known_task_kind_runs_on_without_asking() {
     assert!(events
         .iter()
         .any(|ev| matches!(ev, LoopEvent::Text(t) if t.contains("Tidied the installers."))));
-    assert!(!events.iter().any(
-        |ev| matches!(ev, LoopEvent::Text(t) if nyx_core::amr::is_task_question(t))
-    ));
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::Text(t) if nyx_core::amr::is_task_question(t))));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8301,11 +8300,13 @@ fn a_findings_card_written_as_text_becomes_the_card_and_other_tags_get_a_note() 
         LoopEvent::Findings(body) if body.contains("Aqir tokens go to the camp vendor")
     )));
     // The stored reply carries no tag, so a later turn can't copy it.
-    let stored = history.iter().any(|item| matches!(
-        item,
-        InputItem::Message { role, content } if role == "assistant"
-            && matches!(&content[0], ContentPart::InputText(t) if t.contains("report_findings"))
-    ));
+    let stored = history.iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content } if role == "assistant"
+                && matches!(&content[0], ContentPart::InputText(t) if t.contains("report_findings"))
+        )
+    });
     assert!(!stored);
     // A written call whose name this turn offered runs as a real call.
     let conv = format!("written-other-{}", std::process::id());
@@ -8477,7 +8478,8 @@ fn nonstop_failures_feed_the_stall_ladder_and_the_run_keeps_going() {
     let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
     crate::code_panel::bind_session(&conv, &cfg, Some(&ws));
     let _job = bind_job_tool_set(conv.clone(), crate::tools::ToolSet::only(["read_file"]));
-    let failing = "<function=read_file><parameter=target_file>missing-file.txt</parameter></function>";
+    let failing =
+        "<function=read_file><parameter=target_file>missing-file.txt</parameter></function>";
     let (out, history, events, seen) = run_local_script(
         &[failing, failing, failing, "Gave up on that file."],
         &ws,
@@ -8488,9 +8490,7 @@ fn nonstop_failures_feed_the_stall_ladder_and_the_run_keeps_going() {
     assert_eq!(out.stop, StopReason::EndTurn);
     let outputs = tool_outputs(&history);
     assert_eq!(outputs.len(), 3, "{outputs:?}");
-    assert!(!events
-        .iter()
-        .any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    assert!(!events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
     let texts = message_texts(&history);
     assert!(
         texts
@@ -8708,8 +8708,7 @@ fn a_careful_repair_must_cover_its_brief_done_list_or_end_naming_it() {
     crate::checkpoint::set_turn_brief(&conv, b.clone());
     // Covers the list and posts its findings card: ends after one push.
     let todos = r#"{"todos":[{"id":"e","content":"Confirm the error is gone","status":"completed"},{"id":"w","content":"It works again after restart","status":"completed"}]}"#;
-    let card =
-        r#"{"findings":[{"severity":"info","text":"The error is gone after the restart"}]}"#;
+    let card = r#"{"findings":[{"severity":"info","text":"The error is gone after the restart"}]}"#;
     let script = scripted(vec![
         turn(
             "",
@@ -8842,8 +8841,7 @@ fn replay_a_feature_ask_that_faked_done_ends_blocked_once() {
 }
 
 #[test]
-fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_says_it_is_not_done(
-) {
+fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_says_it_is_not_done() {
     let dir = workspace("claim-done");
     let conv = format!("claim-done-{}", std::process::id());
     crate::checkpoint::set_turn_brief(
@@ -9050,8 +9048,7 @@ fn last_user_text(history: &[InputItem]) -> String {
 
 fn system_text(history: &[InputItem]) -> String {
     match history.first() {
-        Some(InputItem::Message { role, content }) if role == "system" => match content.first()
-        {
+        Some(InputItem::Message { role, content }) if role == "system" => match content.first() {
             Some(ContentPart::InputText(t)) => t.clone(),
             _ => String::new(),
         },
@@ -9093,12 +9090,10 @@ fn with_the_stable_prompt_the_style_rides_in_the_user_turn() {
     let users = |req: &[InputItem]| -> Vec<String> {
         req.iter()
             .filter_map(|item| match item {
-                InputItem::Message { role, content } if role == "user" => {
-                    match content.first() {
-                        Some(ContentPart::InputText(t)) => Some(t.clone()),
-                        _ => None,
-                    }
-                }
+                InputItem::Message { role, content } if role == "user" => match content.first() {
+                    Some(ContentPart::InputText(t)) => Some(t.clone()),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect()
@@ -9323,10 +9318,7 @@ fn the_picked_playbook_reaches_the_prompt_and_a_later_turn_swaps_or_drops_it() {
     use nyx_core::playbook::{parse, BUILTIN};
     let dir = workspace("playbook-prompt");
     let conv = format!("playbook-prompt-{}", std::process::id());
-    let system = format!(
-        "CABIN RULES\n\n{}",
-        nyx_core::talk::VOLATILE_SAFETY_CLOSER
-    );
+    let system = format!("CABIN RULES\n\n{}", nyx_core::talk::VOLATILE_SAFETY_CLOSER);
     let code = parse(BUILTIN[2]).unwrap().prompt_block();
     let files = parse(BUILTIN[3]).unwrap().prompt_block();
     let allow = Answer {
@@ -10092,9 +10084,7 @@ fn a_saved_turn_label_never_reaches_the_model() {
         ]
     );
     // The shipped system prompt has no label for this to change.
-    assert!(!nyx_core::has_turn_label(
-        &crate::prompt::template_body()
-    ));
+    assert!(!nyx_core::has_turn_label(&crate::prompt::template_body()));
 }
 
 /// Calls `list_dir` once with a sealed reasoning item, then answers; keeps
@@ -10549,8 +10539,7 @@ fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
         .iter()
         .filter_map(|ev| match ev {
             LoopEvent::Tool { name, status, .. }
-                if status == "in_progress"
-                    && (name == "edit_lint" || name == "edit_verify") =>
+                if status == "in_progress" && (name == "edit_lint" || name == "edit_verify") =>
             {
                 Some(name.as_str())
             }
@@ -10806,9 +10795,7 @@ fn a_ruff_config_without_ruff_installed_skips_lint_and_still_runs_the_tests() {
     assert_eq!(*kinds.lock().unwrap(), vec!["pytest".to_string()]);
     let skip_notes = events
         .iter()
-        .filter(
-            |ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE),
-        )
+        .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE))
         .count();
     assert_eq!(skip_notes, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -11035,9 +11022,7 @@ fn edit_verify_retries_failing_check_then_finishes_when_fixed() {
     let verify_statuses: Vec<&str> = events
         .iter()
         .filter_map(|ev| match ev {
-            LoopEvent::Tool { name, status, .. } if name == "edit_verify" => {
-                Some(status.as_str())
-            }
+            LoopEvent::Tool { name, status, .. } if name == "edit_verify" => Some(status.as_str()),
             _ => None,
         })
         .collect();
@@ -11162,9 +11147,7 @@ fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
                 )],
                 Usage::default(),
             ),
-            ScriptTurn::text(
-                "QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`.",
-            ),
+            ScriptTurn::text("QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`."),
         ]),
         seen: Mutex::new(Vec::new()),
         cancel_on_text: false,
@@ -11279,11 +11262,7 @@ fn install_nyx_board() -> (
         calls: Mutex<Vec<serde_json::Value>>,
     }
     impl crate::board_notion::NotionCall for Tape {
-        fn call(
-            &self,
-            _tool: &str,
-            args: &serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
+        fn call(&self, _tool: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
             self.calls.lock().unwrap().push(args.clone());
             Ok(self.answer.clone())
         }
@@ -11679,10 +11658,7 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
             let mut content_len = 0usize;
             loop {
                 line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0
-                    || line == "\r\n"
-                    || line == "\n"
-                {
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
                 if let Some(len) = line
@@ -11730,8 +11706,8 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
                     b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
             } else {
-                let payload = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
-                    .to_string();
+                let payload =
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     payload.len(),
@@ -11884,8 +11860,7 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
         .iter()
         .filter_map(|item| match item {
             InputItem::FunctionCallOutput { output, .. }
-                if output.contains("notion__notion-op-00")
-                    && output.contains("[mcp:notion]") =>
+                if output.contains("notion__notion-op-00") && output.contains("[mcp:notion]") =>
             {
                 Some(output.as_str())
             }
@@ -12005,9 +11980,7 @@ fn narration_before_a_tool_call_stays_with_the_answer() {
     assert!(look < done, "{visible}");
     let reads = history
         .iter()
-        .filter(
-            |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
-        )
+        .filter(|item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"))
         .count();
     assert_eq!(reads, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -12056,9 +12029,7 @@ fn a_second_announced_miss_repairs_once_then_the_tool_runs() {
     drop(seen);
     let reads = history
         .iter()
-        .filter(
-            |item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"),
-        )
+        .filter(|item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"))
         .count();
     assert_eq!(reads, 1);
     assert_eq!(visible_reply(&events), "probe.txt has 3 lines.");
@@ -12183,8 +12154,7 @@ fn announced_not_done_guards_every_end_turn_intent_and_reply_branch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const UNREAD_CLAIM: &str =
-    "Yeah, I see the card... It's about checking the agent code structure";
+const UNREAD_CLAIM: &str = "Yeah, I see the card... It's about checking the agent code structure";
 const UNREAD_NOTE: &str = "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet.";
 
 /// AC-5 (0.117694): a card claim with no read is dropped and sent back once.
@@ -12209,12 +12179,8 @@ fn a_card_claim_with_no_read_is_dropped_and_sent_back_once() {
 fn a_card_claim_after_a_connector_fetch_is_left_alone() {
     let dir = workspace("unread-card-fetched");
     let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
-    let _mcp = crate::mcp::install_test_tools(&[(
-        "notion",
-        "notion-fetch",
-        "Fetch a Notion page",
-        true,
-    )]);
+    let _mcp =
+        crate::mcp::install_test_tools(&[("notion", "notion-fetch", "Fetch a Notion page", true)]);
     let script = scripted(vec![
         turn(
             "",

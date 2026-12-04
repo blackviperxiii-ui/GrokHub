@@ -564,8 +564,7 @@ fn decide_with_in(
     // The hard floor reads a shell command's relative words from the
     // workspace the shell tool runs it in.
     let step = crate::harness::Step::Tool { name, arguments };
-    let outcome =
-        nyx_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
+    let outcome = nyx_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);

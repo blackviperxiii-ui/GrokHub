@@ -630,10 +630,8 @@ impl LocalRuntime for HttpLocalRuntime {
                         let mut retried =
                             self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
                         if retried.calls.is_empty() {
-                            let _ = super::local_harmony::recover_harmony_turn(
-                                &mut retried,
-                                &offered,
-                            );
+                            let _ =
+                                super::local_harmony::recover_harmony_turn(&mut retried, &offered);
                         }
                         Ok(retried)
                     }
@@ -1958,10 +1956,7 @@ mod tests {
     #[test]
     fn a_long_error_body_is_capped() {
         let marker = "UNIQUE_TAIL_MARKER";
-        let body = format!(
-            "{}{marker}",
-            "x".repeat(nyx_core::http::STATUS_BODY_CAP)
-        );
+        let body = format!("{}{marker}", "x".repeat(nyx_core::http::STATUS_BODY_CAP));
         let (base, server) = http_hits(1, move |_, _| (400, body.clone()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let err = rt
@@ -2190,7 +2185,9 @@ mod tests {
             .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
             .collect();
         assert_eq!(posts.len(), 2);
-        assert!(posts[1].1.contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
+        assert!(posts[1]
+            .1
+            .contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
     }
 
     #[test]

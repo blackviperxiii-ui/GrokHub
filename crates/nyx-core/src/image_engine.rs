@@ -118,7 +118,9 @@ pub fn engine_failure(stderr: &str) -> Option<String> {
     // line that names the graphics card.
     fn cause(l: &str) -> bool {
         let l = l.to_ascii_lowercase();
-        ["error", "fail", "out of memory"].iter().any(|w| l.contains(w))
+        ["error", "fail", "out of memory"]
+            .iter()
+            .any(|w| l.contains(w))
             && ["memory", "alloc", "vk::", "vulkan", "buffer"]
                 .iter()
                 .any(|w| l.contains(w))
@@ -450,13 +452,24 @@ mod tests {
             Some("[ERROR] main.cpp:928 - generate failed")
         );
         assert_eq!(engine_failure("\n\n"), None);
-        let a: Vec<String> = ["--diffusion-model", "/m/z.gguf", "--diffusion-fa", "--offload-to-cpu"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let a: Vec<String> = [
+            "--diffusion-model",
+            "/m/z.gguf",
+            "--diffusion-fa",
+            "--offload-to-cpu",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(
             low_memory_args(&a),
-            ["--diffusion-model", "/m/z.gguf", "--offload-to-cpu", "--vae-tiling", "--clip-on-cpu"]
+            [
+                "--diffusion-model",
+                "/m/z.gguf",
+                "--offload-to-cpu",
+                "--vae-tiling",
+                "--clip-on-cpu"
+            ]
         );
     }
 

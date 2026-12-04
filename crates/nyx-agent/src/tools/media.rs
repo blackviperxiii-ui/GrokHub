@@ -534,8 +534,7 @@ fn video_extend_schema() -> Value {
 /// signed out.
 fn imagine_takes_it(imagine: Option<&Arc<dyn ImagineApi>>) -> bool {
     imagine.is_some_and(|api| {
-        nyx_core::offline::check_url(&endpoint("images/generations")).is_ok()
-            && api.signs().is_ok()
+        nyx_core::offline::check_url(&endpoint("images/generations")).is_ok() && api.signs().is_ok()
     })
 }
 
@@ -1786,12 +1785,7 @@ pub(crate) mod tests {
             )
         };
         let banned = go("a nude teen on a beach", true).unwrap();
-        assert!(
-            banned.failed
-                && banned
-                    .text
-                    .contains(nyx_core::adult_guard::MEDIA_BANNED)
-        );
+        assert!(banned.failed && banned.text.contains(nyx_core::adult_guard::MEDIA_BANNED));
         for signed_in in [true, false] {
             let adult = go("an erotic nude portrait", signed_in).unwrap();
             assert!(
@@ -1882,11 +1876,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert!(out.failed, "{prompt}");
-                assert_eq!(
-                    out.text,
-                    nyx_core::adult_guard::MEDIA_BANNED,
-                    "{prompt}"
-                );
+                assert_eq!(out.text, nyx_core::adult_guard::MEDIA_BANNED, "{prompt}");
             }
             assert_eq!(looked.get(), 0, "{prompt}");
         }

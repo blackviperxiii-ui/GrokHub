@@ -873,8 +873,7 @@ fn facts_block(workspace: &Path) -> String {
     };
     #[cfg(not(test))]
     let config = crate::perm::config_dir();
-    let facts =
-        nyx_core::env_facts::observe_workspace(&config, workspace, nyx_core::now_ms());
+    let facts = nyx_core::env_facts::observe_workspace(&config, workspace, nyx_core::now_ms());
     nyx_core::env_facts::prompt_block(&facts)
 }
 
@@ -2042,7 +2041,8 @@ mod tests {
 
     #[test]
     fn chat_prompt_tells_the_model_the_pc_is_reachable_without_opening_repo_work() {
-        let chat_full = system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
+        let chat_full =
+            system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
         for line in [
             "and for work on this computer itself: install or uninstall apps, change settings, run local actions.",
             "run the command with the shell tool and report what happened; do not just explain how.",
@@ -2082,13 +2082,20 @@ mod tests {
             "{chat_base}"
         );
         assert!(
-            chat_base.contains("Normal Chat is for conversation, lookups, media, and everyday help"),
+            chat_base
+                .contains("Normal Chat is for conversation, lookups, media, and everyday help"),
             "{chat_base}"
         );
 
         let chat_full = system_prompt_chat_parts(&chat_base, "");
-        assert!(!chat_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{chat_full}");
-        assert!(!chat_full.contains("CLAUDE_REPO_MARKER_67890"), "{chat_full}");
+        assert!(
+            !chat_full.contains("SECRET_REPO_RULE_MARKER_12345"),
+            "{chat_full}"
+        );
+        assert!(
+            !chat_full.contains("CLAUDE_REPO_MARKER_67890"),
+            "{chat_full}"
+        );
         assert!(!chat_full.contains("<agents>"), "{chat_full}");
         assert!(!chat_full.contains("<facts>"), "{chat_full}");
         assert!(!chat_full.contains("repo-only-skill"), "{chat_full}");
@@ -2104,7 +2111,10 @@ mod tests {
             "{code_base}"
         );
         let code_full = system_prompt_parts(&code_base, "", &repo);
-        assert!(code_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{code_full}");
+        assert!(
+            code_full.contains("SECRET_REPO_RULE_MARKER_12345"),
+            "{code_full}"
+        );
         assert!(code_full.contains("<agents>"), "{code_full}");
         assert!(code_full.contains("repo-only-skill"), "{code_full}");
 

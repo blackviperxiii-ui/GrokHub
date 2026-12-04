@@ -13,9 +13,9 @@ use super::shell::program_heads;
 const CODING_PROGRAMS: &[&str] = &[
     "git", "gh", "cargo", "rustc", "rustup", "rustfmt", "npm", "npx", "pnpm", "yarn", "bun",
     "deno", "node", "tsc", "make", "cmake", "ninja", "gradle", "gradlew", "mvn", "go", "dotnet",
-    "javac", "gcc", "g++", "clang", "clang++", "pytest", "python", "python3", "py", "pip",
-    "pip3", "poetry", "uv", "ruby", "gem", "bundle", "rake", "php", "composer", "docker",
-    "kubectl", "vim", "nvim", "nano", "emacs",
+    "javac", "gcc", "g++", "clang", "clang++", "pytest", "python", "python3", "py", "pip", "pip3",
+    "poetry", "uv", "ruby", "gem", "bundle", "rake", "php", "composer", "docker", "kubectl", "vim",
+    "nvim", "nano", "emacs",
 ];
 
 /// File names that mark a repository or its agent rules.

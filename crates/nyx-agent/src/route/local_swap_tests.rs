@@ -716,11 +716,7 @@ fn an_added_catalog_file_joins_on_disk_and_can_win_a_task() {
     // without a room reading, and it beats the home on Reason.
     let home_model = m(BIG);
     let stronger = m(REASONER);
-    std::fs::write(
-        nyx_core::model_download::final_path(&dir, home_model),
-        b"x",
-    )
-    .unwrap();
+    std::fs::write(nyx_core::model_download::final_path(&dir, home_model), b"x").unwrap();
     let own_path = dir.join("added").join(stronger.file);
     std::fs::create_dir_all(own_path.parent().unwrap()).unwrap();
     std::fs::write(&own_path, b"own").unwrap();
@@ -1852,7 +1848,9 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
     let hermes = PathBuf::from("/models/Hermes-4-14B-Q4_K_M.gguf");
     assert!(!uncensored(&hermes));
     assert!(uncensored(&file("nous-hermes4-14b-abliterated-q4_k_m")));
-    assert!(uncensored(Path::new("/models/Some-Model-14B-heretic.Q4_K_M.gguf")));
+    assert!(uncensored(Path::new(
+        "/models/Some-Model-14B-heretic.Q4_K_M.gguf"
+    )));
     assert!(uncensored(Path::new("/models/Other-7B-Uncensored.gguf")));
     let disk = disk();
     let adult = Now {

@@ -886,7 +886,9 @@ mod tests {
         let first = draw(&cli, &args, &|| false).unwrap_err();
         assert!(first.starts_with(ENGINE_STOPPED), "{first}");
         assert!(
-            first.ends_with(": [ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed."),
+            first.ends_with(
+                ": [ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed."
+            ),
             "{first}"
         );
         assert!(!out.is_file());

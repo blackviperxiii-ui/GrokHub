@@ -320,10 +320,7 @@ fn refresh(server: &str, signin: &mut McpSignIn) -> Result<(), String> {
             format!("{server}: the sign-in couldn't be renewed just now ({why})")
         });
     }
-    signin.take_tokens(nyx_core::oauth::parse_token_json(
-        &v,
-        nyx_core::now_ms(),
-    )?);
+    signin.take_tokens(nyx_core::oauth::parse_token_json(&v, nyx_core::now_ms())?);
     save(server, signin)
 }
 

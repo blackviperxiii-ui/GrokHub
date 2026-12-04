@@ -1752,13 +1752,21 @@ mod tests {
         let chat_defs = offered_defs(&gate, true);
         let chat_names: Vec<&str> = chat_defs.iter().map(|d| d.name).collect();
         for pc in crate::tools::PC_TOOLS {
-            assert!(chat_names.contains(pc), "chat must offer {pc}: {chat_names:?}");
+            assert!(
+                chat_names.contains(pc),
+                "chat must offer {pc}: {chat_names:?}"
+            );
         }
         bind_session(chat_session);
         let shell = chat_defs
             .iter()
             .find(|d| d.name == "run_terminal_command")
-            .map(|d| (d.schema)()["description"].as_str().unwrap_or("").to_string())
+            .map(|d| {
+                (d.schema)()["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
             .unwrap();
         assert!(
             shell.starts_with("Run a command on the user's own PC: install or uninstall apps"),
@@ -1783,7 +1791,9 @@ mod tests {
         );
         assert!(refused.failed);
         assert!(
-            refused.text.starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED),
+            refused
+                .text
+                .starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED),
             "{}",
             refused.text
         );
@@ -1847,14 +1857,22 @@ mod tests {
         for forbidden in ["read_file", "write", "search_replace", "grep"] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
-            assert_eq!(out.text, crate::tools::set::chat_code_tool_refusal(forbidden));
+            assert_eq!(
+                out.text,
+                crate::tools::set::chat_code_tool_refusal(forbidden)
+            );
         }
 
         // Code session still receives coding tools.
         bind_session(code_session);
         let code_defs = offered_defs(&gate, false);
         let code_names: Vec<&str> = code_defs.iter().map(|d| d.name).collect();
-        for expected in ["read_file", "run_terminal_command", "search_replace", "grep"] {
+        for expected in [
+            "read_file",
+            "run_terminal_command",
+            "search_replace",
+            "grep",
+        ] {
             assert!(
                 code_names.contains(&expected),
                 "code session should expose {expected}: {code_names:?}"
@@ -1863,9 +1881,17 @@ mod tests {
         let code_shell = code_defs
             .iter()
             .find(|d| d.name == "run_terminal_command")
-            .map(|d| (d.schema)()["description"].as_str().unwrap_or("").to_string())
+            .map(|d| {
+                (d.schema)()["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
             .unwrap();
-        assert!(code_shell.starts_with("Run a shell command in the workspace."), "{code_shell}");
+        assert!(
+            code_shell.starts_with("Run a shell command in the workspace."),
+            "{code_shell}"
+        );
 
         crate::code_guard::set_chat_only(chat_session, false);
         crate::code_guard::set_chat_only(code_session, false);

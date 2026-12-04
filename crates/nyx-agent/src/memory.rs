@@ -391,9 +391,7 @@ fn parse_dream_reply(text: &str) -> Option<DreamReply> {
     if let Ok(mut reply) = serde_json::from_str::<DreamReply>(json.trim()) {
         reply.workspace = nyx_core::redact_secrets(&reply.workspace);
         reply.global = nyx_core::redact_secrets(&reply.global);
-        if !nyx_core::is_plain_text(&reply.workspace)
-            || !nyx_core::is_plain_text(&reply.global)
-        {
+        if !nyx_core::is_plain_text(&reply.workspace) || !nyx_core::is_plain_text(&reply.global) {
             return None;
         }
         return Some(reply);
@@ -3831,9 +3829,7 @@ mod tests {
         let mut st = (header.len() as u64).to_le_bytes().to_vec();
         st.extend_from_slice(header.as_bytes());
         st.extend_from_slice(&data);
-        std::sync::Arc::new(
-            nyx_core::static_embed::StaticModel::from_parts(&vocab, &st).unwrap(),
-        )
+        std::sync::Arc::new(nyx_core::static_embed::StaticModel::from_parts(&vocab, &st).unwrap())
     }
 
     /// AC-6: "anything new for WoW tonight?" recalls "Plays World of

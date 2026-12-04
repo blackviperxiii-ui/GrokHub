@@ -5,9 +5,7 @@ use std::process::Output;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use nyx_core::desktop_mcp::{
-    current_desktop_is_kde, join_kscreen_with_eis, parse_kscreen_doctor,
-};
+use nyx_core::desktop_mcp::{current_desktop_is_kde, join_kscreen_with_eis, parse_kscreen_doctor};
 use nyx_core::desktop_mcp::{
     select_desktop_stack, union_monitor, CapturedShot, DesktopBackend, DesktopCaptureKind,
     DesktopInputKind, DesktopMonitorKind, DesktopProbes, DesktopSessionEnv, DesktopStack,

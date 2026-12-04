@@ -216,7 +216,9 @@ pub fn state(flavor_dir: &Path) -> AddonState {
         DirKind::Missing => {
             let addons = addons_root(flavor_dir);
             for legacy in LEGACY_FOLDERS {
-                if let DirKind::Owned { version, .. } = inspect_dir(&child_any_case(&addons, legacy)) {
+                if let DirKind::Owned { version, .. } =
+                    inspect_dir(&child_any_case(&addons, legacy))
+                {
                     return AddonState::Outdated { version };
                 }
             }
@@ -291,7 +293,10 @@ pub fn remove(flavor_dir: &Path) -> Result<(), String> {
         ));
     }
     if matches!(inspect_dir(&dir), DirKind::Owned { .. }) {
-        remove_owned_files(&dir, &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE])?;
+        remove_owned_files(
+            &dir,
+            &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE],
+        )?;
     }
     let addons = addons_root(flavor_dir);
     for legacy in LEGACY_FOLDERS {

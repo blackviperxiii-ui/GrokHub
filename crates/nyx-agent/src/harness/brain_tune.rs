@@ -871,8 +871,7 @@ mod tests {
             ..Default::default()
         };
         for i in 0..n {
-            nyx_core::run_metrics::append_run(root, &line(i, "pc-fix", i >= failed), 0)
-                .unwrap();
+            nyx_core::run_metrics::append_run(root, &line(i, "pc-fix", i >= failed), 0).unwrap();
         }
         for i in 0..8 {
             nyx_core::run_metrics::append_run(root, &line(50 + i, "", true), 0).unwrap();

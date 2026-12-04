@@ -315,8 +315,7 @@ pub struct Builtin {
 /// plugin skill sets `overridden_by` and does not remove the row.
 pub fn builtins(workspace: &Path, home: Option<&Path>, config_dir: &Path) -> Vec<Builtin> {
     let _config = ConfigGuard::set(config_dir);
-    let found =
-        nyx_agent::discover_all_skills(workspace, home, &plugins::skill_dirs(workspace));
+    let found = nyx_agent::discover_all_skills(workspace, home, &plugins::skill_dirs(workspace));
     let always = nyx_agent::active_always_on();
     let mut rows: Vec<Builtin> = nyx_agent::active_builtin_bodies()
         .iter()
@@ -558,10 +557,8 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nyx-code-builtins-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nyx-code-builtins-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["cfg", "home", "ws/.git"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();

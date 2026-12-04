@@ -1913,10 +1913,7 @@ fn explicit_chats_never_reach_openrouter_or_xai_and_banned_asks_never_leave() {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
     };
-    let voice = format!(
-        "Personality: Viper. {}",
-        nyx_core::adult_guard::ADULT_VOICE
-    );
+    let voice = format!("Personality: Viper. {}", nyx_core::adult_guard::ADULT_VOICE);
     let explicit = send(vec![say("user", "talk dirty to me, I'm horny")]);
     // A clean follow-up still carries the explicit history.
     let history = send(vec![
@@ -3077,8 +3074,7 @@ fn a_providers_thinking_is_read_and_goes_back_to_it_alone() {
 // ---- OpenRouter picks: its Models API, the request fields, provider health ----
 
 /// Shaped like OpenRouter's `GET /api/v1/models`.
-const OR_FIXTURE: &str =
-    include_str!("../../../nyx-core/tests/fixtures/openrouter_models.json");
+const OR_FIXTURE: &str = include_str!("../../../nyx-core/tests/fixtures/openrouter_models.json");
 
 /// The fixture listing as a refresh reads it: no xAI, no sign-in.
 fn or_fleet() -> Registry {

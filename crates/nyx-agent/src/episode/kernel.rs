@@ -1055,10 +1055,8 @@ impl Run<'_, '_> {
         if std::mem::take(&mut self.new_pass) {
             self.ep.outputs.clear();
         }
-        let clean = nyx_core::redact_held_secrets(
-            &nyx_core::redact_secrets(&out.text),
-            self.k.held,
-        );
+        let clean =
+            nyx_core::redact_held_secrets(&nyx_core::redact_secrets(&out.text), self.k.held);
         self.ep.outputs.push(StepOutput {
             view_ref: view_ref.into(),
             tool: tool.into(),

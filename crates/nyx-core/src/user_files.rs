@@ -84,12 +84,9 @@ pub fn default_files_root(config: &Path) -> PathBuf {
         config,
         crate::brand::product_name(),
     );
-    keep_older_folder(
-        picked,
-        config,
-        crate::brand::LEGACY_PRODUCT_NAMES,
-        |p| p.is_dir(),
-    )
+    keep_older_folder(picked, config, crate::brand::LEGACY_PRODUCT_NAMES, |p| {
+        p.is_dir()
+    })
 }
 
 /// The product was renamed (Loadout, then Nyx Agent). When the folder named

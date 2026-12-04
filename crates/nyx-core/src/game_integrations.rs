@@ -82,9 +82,9 @@ impl Integration {
         let ways: Vec<&str> = self.channels.iter().map(|c| c.describe()).collect();
         let mut line = ways.join("; ");
         match self.protection {
-            Protection::Kernel(ac) => {
-                line.push_str(&format!(". Has {ac}, so Nyx Agent adds nothing to the game"))
-            }
+            Protection::Kernel(ac) => line.push_str(&format!(
+                ". Has {ac}, so Nyx Agent adds nothing to the game"
+            )),
             Protection::UserMode(ac) => line.push_str(&format!(". Read-only alongside {ac}")),
             Protection::None => {}
         }

@@ -6,7 +6,9 @@ use crate::{
 };
 
 use super::compact::{run_compact_pass, CompactPass};
-use super::events::{cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id};
+use super::events::{
+    cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id,
+};
 use super::prepare::PreparedRequest;
 use super::{
     LoopEvent, LoopIn, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP, BAD_ARGS_TOOL,
@@ -319,11 +321,7 @@ pub(super) fn stream_and_decode_step(
                 if crate::compact::price_step_model(input.model)
                     && turn.usage.input_tokens >= crate::compact::XAI_PRICE_STEP_TOKENS
                 {
-                    record_price_step(
-                        input.conversation_id,
-                        input.model,
-                        turn.usage.input_tokens,
-                    );
+                    record_price_step(input.conversation_id, input.model, turn.usage.input_tokens);
                 }
                 if let Some(sent) = history.get(..prepared.sent_len) {
                     crate::compact::log_blob_sizes_once(sent, turn.usage.input_tokens);
@@ -385,9 +383,7 @@ pub(super) fn stream_and_decode_step(
             if !shown.trim().is_empty() {
                 history.push(InputItem::Message {
                     role: "assistant".into(),
-                    content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(
-                        &shown,
-                    ))],
+                    content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(&shown))],
                 });
             }
             // A busy, stalled or dropped model doesn't end the turn: the

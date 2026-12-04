@@ -1305,8 +1305,11 @@ mod tests {
             ))
         );
         assert_eq!(
-            model_by_id("openai-gpt-oss-20b-heretic-mxfp4_moe")
-                .map(|m| (m.tier, use_case(m.id), m.abliterated.map(|a| a.method))),
+            model_by_id("openai-gpt-oss-20b-heretic-mxfp4_moe").map(|m| (
+                m.tier,
+                use_case(m.id),
+                m.abliterated.map(|a| a.method)
+            )),
             Some(("T3", UseCase::Coding, Some("heretic")))
         );
         let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();

@@ -25,9 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use nyx_core::model_registry::cost_class::{probe_class, CostClass};
-use nyx_core::model_registry::probe::{
-    ProbeCall, ProbeKind, ProbeReply, ProbeTransport, DAY_MS,
-};
+use nyx_core::model_registry::probe::{ProbeCall, ProbeKind, ProbeReply, ProbeTransport, DAY_MS};
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json};
 use nyx_core::model_registry::{ModelState, Registry};

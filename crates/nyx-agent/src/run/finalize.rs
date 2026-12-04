@@ -119,7 +119,8 @@ pub(super) fn handle_empty_reply(
     // this run's results. Again after more calls ran, so a reply
     // after a checkpoint's extra check is read too.
     let mark = (kept.ran.len(), kept.ran.last().cloned());
-    if state.post_notes < crate::post_check::NOTES_PER_RUN && state.post_mark.as_ref() != Some(&mark)
+    if state.post_notes < crate::post_check::NOTES_PER_RUN
+        && state.post_mark.as_ref() != Some(&mark)
     {
         state.post_mark = Some(mark);
         let mut findings = crate::post_check::check(last_assistant, &kept.ran);
@@ -278,7 +279,8 @@ pub(super) fn handle_empty_reply(
                 state.announced_repair = true;
                 crate::route::ladder::note_low_check();
                 drop_failed_draft(history, on_event, last_assistant);
-                if crate::route::live::step_on_device() || crate::route::local::is_local(input.model)
+                if crate::route::live::step_on_device()
+                    || crate::route::local::is_local(input.model)
                 {
                     state.require_tool_next = true;
                 }
@@ -401,8 +403,12 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let lint_out =
-            crate::edit_verify::run_sandboxed(input.workspace, Some(input.conversation_id), lint, &stop);
+        let lint_out = crate::edit_verify::run_sandboxed(
+            input.workspace,
+            Some(input.conversation_id),
+            lint,
+            &stop,
+        );
         on_event(LoopEvent::Tool {
             id: lint_id,
             name: "edit_lint".into(),
@@ -438,7 +444,8 @@ fn run_edit_verification(
             match outcome {
                 crate::edit_verify::VerifyOutcome::Passed { .. } => {}
                 crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                    if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome) {
+                    if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome)
+                    {
                         crate::route::ladder::note_low_check();
                         drop_failed_draft(history, on_event, last_assistant);
                         history.push(cabin_note(&note));
@@ -497,8 +504,12 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let verify_out =
-            crate::edit_verify::run_sandboxed(input.workspace, Some(input.conversation_id), &cmd, &stop);
+        let verify_out = crate::edit_verify::run_sandboxed(
+            input.workspace,
+            Some(input.conversation_id),
+            &cmd,
+            &stop,
+        );
         on_event(LoopEvent::Tool {
             id: verify_id,
             name: "edit_verify".into(),

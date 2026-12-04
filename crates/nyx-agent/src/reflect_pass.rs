@@ -16,9 +16,7 @@ use nyx_core::amr::{
     category_for, detect_correction, is_clean_fact_body, note_context, skip_remember_line,
     unsafe_to_learn, AmrError, AmrStore, Category, ContextCard, EdgeRel, Node, Noted,
 };
-use nyx_core::learn_notes::{
-    is_imperative_task_prompt, is_noisy_chat_chatter, note_from_message,
-};
+use nyx_core::learn_notes::{is_imperative_task_prompt, is_noisy_chat_chatter, note_from_message};
 use nyx_core::learning::{classify_non_durable, is_greeting_chitchat};
 use nyx_core::reflect::fact_candidates_from;
 use nyx_core::{is_plain_text, redact_secrets};

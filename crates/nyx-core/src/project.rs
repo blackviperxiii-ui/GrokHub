@@ -322,7 +322,11 @@ pub fn resolve_acp_cwd(project_dir: &str, home: Option<&str>, work_root: &str) -
         return work;
     }
     match home.filter(|h| !h.is_empty()) {
-        Some(h) => format!("{}/{}", h.trim_end_matches('/'), crate::brand::WORK_DIR_NAME),
+        Some(h) => format!(
+            "{}/{}",
+            h.trim_end_matches('/'),
+            crate::brand::WORK_DIR_NAME
+        ),
         None => crate::brand::WORK_DIR_NAME.into(),
     }
 }

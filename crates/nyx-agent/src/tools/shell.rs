@@ -153,7 +153,11 @@ pub(crate) fn program_heads(command: &str) -> Vec<(String, Vec<String>)> {
                     || w.chars().all(|c| c.is_ascii_digit())
             });
             let first = words.next()?;
-            let leaf = first.rsplit(['/', '\\']).next().unwrap_or(&first).to_ascii_lowercase();
+            let leaf = first
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&first)
+                .to_ascii_lowercase();
             let name = leaf
                 .strip_suffix(".exe")
                 .or_else(|| leaf.strip_suffix(".cmd"))
@@ -1870,7 +1874,10 @@ mod tests {
         ] {
             assert!(guard.contains(part), "missing {part}");
         }
-        assert!(!guard.contains("SilentlyContinue"), "errors must not reach $Error");
+        assert!(
+            !guard.contains("SilentlyContinue"),
+            "errors must not reach $Error"
+        );
         // The same words as the shared check the Code tab and the app use.
         assert_eq!(
             nyx_core::open_guard::no_program_message("check_test"),
@@ -1905,7 +1912,9 @@ mod tests {
             &|| false,
         );
         assert!(
-            started.text.contains("'where.exe' is a file with no program to open it"),
+            started
+                .text
+                .contains("'where.exe' is a file with no program to open it"),
             "{}",
             started.text
         );
@@ -1925,7 +1934,12 @@ mod tests {
             &json!({"command": "Get-Content check_test; Remove-Item check_test; Test-Path check_test; cmd /c \"exit 0\""}),
             &|| false,
         );
-        assert_eq!(kept.text.trim_end().replace("\r\n", "\n"), "exit 0\nFalse", "{}", kept.text);
+        assert_eq!(
+            kept.text.trim_end().replace("\r\n", "\n"),
+            "exit 0\nFalse",
+            "{}",
+            kept.text
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

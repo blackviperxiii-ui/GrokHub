@@ -256,7 +256,14 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
     assert!(a.fit);
     assert_eq!(a.placement, Placement::Split);
     assert_eq!(
-        (a.ngl, a.n_cpu_moe, a.fallback_offload, a.ctx, a.kv, a.threads),
+        (
+            a.ngl,
+            a.n_cpu_moe,
+            a.fallback_offload,
+            a.ctx,
+            a.kv,
+            a.threads
+        ),
         (31, None, Some((31, Some(14))), 16_384, KvType::Q8, 8)
     );
     assert_eq!(
@@ -1815,7 +1822,14 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
         key_length_swa: 0,
         value_length_swa: 0,
     };
-    let a = autoconfig(&p, &m, Backend::Cuda, GovState::Normal, &Overrides::default(), None);
+    let a = autoconfig(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
     assert!(a.fit);
     assert_eq!(a.experts_mb, Some(57_600));
     // Budget 12,288 MiB - (KV 816 MiB @ 16K Q8, 2 slots + overhead 640 MiB) = 10,832 MiB room.
@@ -1887,7 +1901,12 @@ fn s4_ac5_planned_as_pins_vulkan_dgpu_only_when_igpu_also_present() {
                 integrated: true,
                 ..gpu(GpuVendor::Amd, "AMD Radeon(TM) Graphics", 512, Some(512))
             },
-            gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", 16_384, Some(16_000)),
+            gpu(
+                GpuVendor::Amd,
+                "AMD Radeon RX 9070 XT",
+                16_384,
+                Some(16_000),
+            ),
         ],
         32_768,
         Some(24_000),
@@ -1904,7 +1923,12 @@ fn s4_ac5_planned_as_pins_vulkan_dgpu_only_when_igpu_also_present() {
         .any(|w| w == ["--device", "Vulkan1"]));
 
     let dgpu_only = machine(
-        vec![gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", 16_384, Some(16_000))],
+        vec![gpu(
+            GpuVendor::Amd,
+            "AMD Radeon RX 9070 XT",
+            16_384,
+            Some(16_000),
+        )],
         32_768,
         Some(24_000),
         CpuInfo::new(16, 8, 0, CpuSimd::Avx2),

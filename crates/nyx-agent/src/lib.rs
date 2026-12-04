@@ -8,10 +8,10 @@ pub mod board_notion;
 pub mod board_obsidian;
 pub mod brain;
 mod builtin_skills;
-pub mod chat_skills;
 pub mod cache_watch;
 pub mod channels_email;
 pub mod channels_net;
+pub mod chat_skills;
 pub mod check_decide;
 mod checkpoint;
 pub mod circuit_breaker;
@@ -200,9 +200,8 @@ pub use plan_skills::{
 pub use prompt::{
     apply_no_tool_prompt, assemble, chat_volatile_tail, code_skills_section, paths_block,
     prompt_need_from_job, system_prompt, system_prompt_chat_parts, system_prompt_from_chat,
-    system_prompt_parts,
-    system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
-    PromptProfile, DYNAMIC_BOUNDARY,
+    system_prompt_parts, system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail,
+    DynamicTail, PromptNeed, PromptProfile, DYNAMIC_BOUNDARY,
 };
 pub use reflect_pass::{reflect_sessions, ReflectModel, ReflectPass};
 pub use repo_rules::{
@@ -236,10 +235,9 @@ pub use session_tools::{
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills,
-    discover_chat as discover_chat_skills, heavy_skill_in_prompt,
-    invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
-    skill_name_key, skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
-    BUILTIN_SKILL_BODIES,
+    discover_chat as discover_chat_skills, heavy_skill_in_prompt, invalidate_discover_cache,
+    is_vstack_skill_name, set_skill_off_in, skill_is_off_in, skill_name_key, skill_quarantine_in,
+    skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON, BUILTIN_SKILL_BODIES,
 };
 pub use sse::SseParser;
 pub use subagent::{

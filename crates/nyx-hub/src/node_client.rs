@@ -652,12 +652,10 @@ impl<'a> Node<'a> {
                     Err(e) => failed(e),
                 }
             }
-            "canvas_show" => {
-                match nyx_core::panel_spec::panel_spec_from_args(&args.to_string()) {
-                    Ok(spec) => self.show(Some(&spec)),
-                    Err(e) => failed(e),
-                }
-            }
+            "canvas_show" => match nyx_core::panel_spec::panel_spec_from_args(&args.to_string()) {
+                Ok(spec) => self.show(Some(&spec)),
+                Err(e) => failed(e),
+            },
             "canvas_clear" => self.show(None),
             "skills_list" => {
                 let list: Vec<Value> = self
@@ -688,8 +686,7 @@ impl<'a> Node<'a> {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(lent)
                     .cloned();
-                let Some(out) = qualified.and_then(|q| nyx_agent::mcp::call_lent(&q, args))
-                else {
+                let Some(out) = qualified.and_then(|q| nyx_agent::mcp::call_lent(&q, args)) else {
                     return failed(format!("{} has no tool named `{lent}`.", self.file.name));
                 };
                 let mut content = vec![json!({ "type": "text", "text": out.text })];
@@ -1115,9 +1112,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return fail("Pair first: nyx-hub node pair <address> <code>");
             };
             if f.offers.iter().any(|o| o == "mcp") {
-                nyx_agent::mcp::connect_in_background(
-                    &home_dir().unwrap_or_else(|| dir.clone()),
-                );
+                nyx_agent::mcp::connect_in_background(&home_dir().unwrap_or_else(|| dir.clone()));
             }
             let node = Node::new(f, kit, &RealRunner, dir);
             say(&format!(
