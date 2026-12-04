@@ -676,6 +676,7 @@ fn autostart_entry_owned(contents: &str) -> bool {
         || lower.contains("loadout")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn desktop_autostart_active(contents: &str) -> bool {
     let mut hidden = false;
     let mut enabled = true;

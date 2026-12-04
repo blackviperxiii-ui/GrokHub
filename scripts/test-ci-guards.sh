@@ -362,22 +362,22 @@ run_guard pass "Cargo.lock churn beside a Cargo.toml dependency edit passes"
 
 fresh_pr
 mkdir -p "$W/src-tauri"
-printf 'name = "grokhub-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
+printf 'name = "nyx-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
 commit_pr
 run_guard fail "src-tauri/Cargo.lock churn with no label fails"
 LABELS=dependencies run_guard pass "src-tauri/Cargo.lock churn with the dependencies label passes"
 
 fresh_pr
 mkdir -p "$W/src-tauri"
-printf 'name = "grokhub-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
+printf 'name = "nyx-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
 printf 'serde = "1"\n' >>"$W/Cargo.toml"
 commit_pr
 run_guard fail "src-tauri/Cargo.lock churn beside a dependency edit in the root Cargo.toml fails"
 
 fresh_pr
 mkdir -p "$W/src-tauri"
-printf 'name = "grokhub-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
-printf '[package]\nname = "grokhub-shell"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1"\n' >"$W/src-tauri/Cargo.toml"
+printf 'name = "nyx-shell"\nversion = "1.0.0"\n\nname = "serde"\nversion = "1.0.0"\n' >"$W/src-tauri/Cargo.lock"
+printf '[package]\nname = "nyx-shell"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1"\n' >"$W/src-tauri/Cargo.toml"
 commit_pr
 run_guard pass "src-tauri/Cargo.lock churn beside a src-tauri/Cargo.toml dependency edit passes"
 

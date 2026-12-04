@@ -4,7 +4,7 @@
 - Composer `/commands` (and `$ <cmd>`, which parses to `Slash::Sh`) that the desktop app runs locally; they never reach the model. Parsing lives in nyx-core and dispatch in the desktop app (src-tauri/src/slash.rs).
 ## Quick commands
 - `cargo test -p nyx-core slash` (parser, picker)
-- `cargo test -p grokhub-shell slash`, run in src-tauri/ (desktop dispatch)
+- `cargo test -p nyx-shell slash`, run in src-tauri/ (desktop dispatch)
 ## Key files
 - `crates/nyx-core/src/slash/mod.rs`: `Slash`, `parse_slash`, `slash_kind`, `SLASH_COMMANDS` (picker rows), `unknown_cabin_slash`, `is_cabin_slash_turn`.
 - `crates/nyx-core/src/slash/registry.rs` and `crates/nyx-core/src/slash/cmds/`: every command, declared with `register_slash!` and listed in `SLASH_REGISTRY`; `parse_slash` (`crates/nyx-core/src/slash/parser.rs`) splits the line and looks the command word up there. `crates/nyx-core/src/slash/effect.rs`: `slash_effect` (Local, AgentTurn, Action) and one sample line per variant.

@@ -49,7 +49,7 @@ pub fn take_profile(app: &AppHandle, dir: &Path) -> bool {
     match lock_start(held.as_ref(), crate::os_extras::at_login(std::env::args())) {
         LockStart::Go => true,
         LockStart::ExitQuietly => {
-            eprintln!("grokhub-shell: this profile is open in the other app; login start skipped");
+            eprintln!("nyx-agent: this profile is open in the other app; login start skipped");
             std::process::exit(0);
         }
         LockStart::Tell(text) => {

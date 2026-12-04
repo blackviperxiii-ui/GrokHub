@@ -217,7 +217,7 @@ fn dir_perm_line(dir: &Path) -> DoctorLine {
                     DoctorLine {
                         ok: false,
                         text: format!(
-                            "config dir mode {mode:04o} — want 0700 (grokhub-hub --doctor --fix)"
+                            "config dir mode {mode:04o} — want 0700 (nyx-hub --doctor --fix)"
                         ),
                     }
                 }
@@ -261,9 +261,7 @@ fn file_perm_line(path: &Path, rel: &str) -> DoctorLine {
                 } else {
                     DoctorLine {
                         ok: false,
-                        text: format!(
-                            "{rel} mode {mode:04o} — want 0600 (grokhub-hub --doctor --fix)"
-                        ),
+                        text: format!("{rel} mode {mode:04o} — want 0600 (nyx-hub --doctor --fix)"),
                     }
                 }
             }
@@ -283,7 +281,7 @@ fn file_perm_line(path: &Path, rel: &str) -> DoctorLine {
         } else {
             DoctorLine {
                 ok: false,
-                text: format!("{rel} world-readable ACL — run grokhub-hub --doctor --fix"),
+                text: format!("{rel} world-readable ACL — run nyx-hub --doctor --fix"),
             }
         }
     }

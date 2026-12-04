@@ -1,4 +1,4 @@
-//! `grokhub-hub node`: this device as a companion of the app on another
+//! `nyx-hub node`: this device as a companion of the app on another
 //! computer (docs/design/companion-nodes/README.md). It pairs with the
 //! app's companion host, holds a long poll, and answers the app's MCP
 //! requests with what this device can do and its person offers:
@@ -9,7 +9,7 @@
 //!   imagesnap on macOS), speech out, panels.
 //! - Anywhere: this device's own MCP servers and skills, and a wake event.
 //!
-//! Nothing is offered until its person runs `grokhub-hub node offer`. Every
+//! Nothing is offered until its person runs `nyx-hub node offer`. Every
 //! request prints a line, so the person sees each use. Programs run with an
 //! argument list, never through a shell.
 
@@ -1016,13 +1016,13 @@ impl Node<'_> {
     }
 }
 
-const HELP: &str = "grokhub-hub node — lend this device to the app on another computer\n\n  \
-grokhub-hub node pair <address> <code> [--name NAME]   pair with the code the app shows under Devices → Companions\n  \
-grokhub-hub node offer <list|none>   what to lend: camera,screen,location,sms,talk,wake,canvas,mcp,skills\n  \
-grokhub-hub node run                 stay connected and answer the app\n  \
-grokhub-hub node wake [--listen]     wake the app; with --listen, send what you say (Termux)\n  \
-grokhub-hub node status              what is paired and lent\n  \
-grokhub-hub node forget              forget the pairing on this device\n";
+const HELP: &str = "nyx-hub node — lend this device to the app on another computer\n\n  \
+nyx-hub node pair <address> <code> [--name NAME]   pair with the code the app shows under Devices → Companions\n  \
+nyx-hub node offer <list|none>   what to lend: camera,screen,location,sms,talk,wake,canvas,mcp,skills\n  \
+nyx-hub node run                 stay connected and answer the app\n  \
+nyx-hub node wake [--listen]     wake the app; with --listen, send what you say (Termux)\n  \
+nyx-hub node status              what is paired and lent\n  \
+nyx-hub node forget              forget the pairing on this device\n";
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -1058,7 +1058,7 @@ fn lending(offers: &[String], kit: &Kit) -> String {
     }
 }
 
-/// `grokhub-hub node …`; `args` are the words after `node`. Exit code.
+/// `nyx-hub node …`; `args` are the words after `node`. Exit code.
 pub fn run_cli(args: &[String]) -> i32 {
     let dir = nyx_core::paths::config_dir();
     let path = dir.join(nodes::NODE_FILE);
@@ -1077,7 +1077,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Ok(f) => {
                     say(&format!("Paired with {} as {}.", f.host_name, f.name));
                     say("Say yes on that computer under Devices → Companions, then choose what to lend:");
-                    say("  grokhub-hub node offer camera,location   and then   grokhub-hub node run");
+                    say("  nyx-hub node offer camera,location   and then   nyx-hub node run");
                     0
                 }
                 Err(e) => fail(&e),
@@ -1085,7 +1085,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         ["offer", list] => {
             let Some(mut f) = NodeFile::load(&path) else {
-                return fail("Pair first: grokhub-hub node pair <address> <code>");
+                return fail("Pair first: nyx-hub node pair <address> <code>");
             };
             let wanted: Vec<String> = if *list == "none" {
                 vec![]
@@ -1107,12 +1107,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return fail(&e);
             }
             say(&lending(&f.offers, &kit));
-            say("A running `grokhub-hub node run` picks this up when it restarts.");
+            say("A running `nyx-hub node run` picks this up when it restarts.");
             0
         }
         ["run"] => {
             let Some(f) = NodeFile::load(&path) else {
-                return fail("Pair first: grokhub-hub node pair <address> <code>");
+                return fail("Pair first: nyx-hub node pair <address> <code>");
             };
             if f.offers.iter().any(|o| o == "mcp") {
                 nyx_agent::mcp::connect_in_background(
@@ -1129,7 +1129,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         ["wake", rest @ ..] => {
             let Some(f) = NodeFile::load(&path) else {
-                return fail("Pair first: grokhub-hub node pair <address> <code>");
+                return fail("Pair first: nyx-hub node pair <address> <code>");
             };
             let node = Node::new(f, kit, &RealRunner, dir);
             let listen = rest.contains(&"--listen");

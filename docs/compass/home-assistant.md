@@ -7,7 +7,7 @@
 ## Quick commands
 - `cargo test -p nyx-core home_assistant --locked`
 - `cargo test -p nyx-agent home_assistant --locked`
-- `cargo test -p grokhub-shell home_assistant --locked`
+- `cargo test -p nyx-shell home_assistant --locked`
 
 ## Key files
 - `crates/nyx-core/src/home_assistant.rs`: settings shape, URL/entity gates, blocked domains, REST helpers.

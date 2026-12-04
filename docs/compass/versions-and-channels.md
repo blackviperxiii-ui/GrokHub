@@ -29,4 +29,4 @@
 - The app updates both channels from signed GitHub releases: stable from `releases/latest`, beta from the newest `vX.Y.Z-beta.N` or legacy `beta-v*` pre-release by `created_at` (`pick_release` in `crates/nyx-core/src/release_verify.rs`). `.github/workflows/release.yml` publishes those tags as prerelease, never Latest.
 - `.github/`, `clippy.toml`, and release scripts ship in PRs like other changes (open with the hold label; the maintainer's integrator merges into `beta` once CI is green).
 ## See also
-- [install-scripts](install-scripts.md), grokhub-shell
+- [install-scripts](install-scripts.md), nyx-shell

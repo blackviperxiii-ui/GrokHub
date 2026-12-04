@@ -418,7 +418,7 @@ jobs:
       - run: cargo test --doc ${{ steps.pick.outputs.pkgs }} --locked
       - run: cargo build -p nyx-hub
       - name: Hub and shim binaries exist
-        run: test -x target/debug/grokhub-hub && test -x target/debug/grokhub
+        run: test -x target/debug/nyx-hub && test -x target/debug/grokhub
 
   linux:
     needs: [changes, linux-clippy, linux-tests, shell-lint]

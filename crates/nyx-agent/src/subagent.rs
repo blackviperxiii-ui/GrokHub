@@ -5543,7 +5543,7 @@ mod tests {
             did_lines(&deep),
             format!(
                 "changed: {long}\n\
-                 unchecked: no check ran after the last change (crates/nyx-agent/assets/skills/chrom…ns/references/extensions/api-calling.md)"
+                 unchecked: no check ran after the last change (crates/nyx-agent/assets/skills/chrome-ex…ns/references/extensions/api-calling.md)"
             )
         );
         // A file name with a line break can't add a line of its own.

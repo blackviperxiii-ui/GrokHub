@@ -857,7 +857,7 @@ pub fn run_cli(args: &[String], config_dir: &Path) -> i32 {
         }
     }
     let Some(name) = name else {
-        eprintln!("usage: grokhub-hub routine run <name> [--dry-run] [--set key=value]…");
+        eprintln!("usage: nyx-hub routine run <name> [--dry-run] [--set key=value]…");
         return 2;
     };
     let dir = routine::routines_dir(config_dir).join(&name);
