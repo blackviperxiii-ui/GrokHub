@@ -46,6 +46,17 @@ describe("Playbooks", () => {
     for (const fn of Object.values(api)) fn.mockReset();
   });
 
+  it("offers Try again when the playbooks fail to load, and lists them once it works", async () => {
+    api.getPlaybooks.mockRejectedValueOnce("playbooks folder unreadable").mockResolvedValue(page([FILES]));
+    render(<Playbooks />);
+    expect(await screen.findByRole("status")).toHaveTextContent("playbooks folder unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getPlaybooks).toHaveBeenCalledTimes(2);
+    await screen.findByRole("list", { name: "All playbooks" });
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByText("playbooks folder unreadable")).toBeNull();
+  });
+
   it("lists a built-in with what it fits and offers no Reset for it", async () => {
     api.getPlaybooks.mockResolvedValue(page([FILES], ["bad.toml: missing `id`"]));
     render(<Playbooks />);

@@ -80,6 +80,7 @@ vi.mock("./api", async () => {
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return { ...chatTabApiStubs(), ...api };
 });
+const paneThrows = vi.hoisted(() => ({ chat: false, automations: false }));
 // Each page has its own tests; here only the tabs matter.
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
@@ -95,19 +96,23 @@ vi.mock("./Chat", () => ({
     deleted?: { id: string; ids?: string[]; n: number };
     clear?: { n: number };
     onSignIn: () => void;
-  }) => (
-    <div>
-      <p>Chat page{prefill && `: ${prefill.text} in ${prefill.conversationId ?? "this chat"}`}</p>
-      {prefill?.send && <p>Sends {prefill.text}</p>}
-      {open && <p>Opened {open.id}</p>}
-      {deleted && <p>Deleted {deleted.id}</p>}
-      {deleted && <p>Every deleted chat: {(deleted.ids ?? []).join(", ")}</p>}
-      {clear && <p>Cleared {clear.n}</p>}
-      <button type="button" onClick={onSignIn}>
-        Sign in
-      </button>
-    </div>
-  ),
+  }) => {
+    if (paneThrows.chat) throw new Error("chat blew up");
+    return (
+      <div>
+        <p>Chat page{prefill && `: ${prefill.text} in ${prefill.conversationId ?? "this chat"}`}</p>
+        {prefill?.send && <p>Sends {prefill.text}</p>}
+        {open && <p>Opened {open.id}</p>}
+        {deleted && <p>Deleted {deleted.id}</p>}
+        {deleted && <p>Every deleted chat: {(deleted.ids ?? []).join(", ")}</p>}
+        {clear && <p>Cleared {clear.n}</p>}
+        <button type="button" onClick={onSignIn}>
+          Sign in
+        </button>
+      </div>
+
+    );
+  },
 }));
 vi.mock("./Journal", () => ({
   Journal: ({ onMission }: { onMission: (m: { conversationId: string; title: string; prompt: string }) => void }) => (
@@ -180,7 +185,10 @@ vi.mock("./Workboard", () => ({
   ),
 }));
 vi.mock("./Automations", () => ({
-  Automations: () => null,
+  Automations: () => {
+    if (paneThrows.automations) throw new Error("automations blew up");
+    return null;
+  },
   resultLine: (r: { text: string; error: string }) => r.error || r.text,
 }));
 const memoryThrows = vi.hoisted(() => ({ current: false }));
@@ -329,6 +337,8 @@ async function openPage(name: string) {
 
 describe("App", () => {
   beforeEach(() => {
+    paneThrows.chat = false;
+    paneThrows.automations = false;
     api.getCapabilities.mockReset();
     api.getProfile.mockReset();
     api.getProfile.mockRejectedValue(new Error("not mocked"));
@@ -374,6 +384,24 @@ describe("App", () => {
     expect(await screen.findByText("Library page")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Settings" }));
     expect(await screen.findByText("Settings for a desktop")).toBeInTheDocument();
+  });
+
+  it("a Chat or Automations render error leaves the top bar and the rail usable", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    paneThrows.chat = true;
+    paneThrows.automations = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<App />);
+      await screen.findByRole("button", { name: "Pulse" });
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: chat blew up");
+      expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
+      expect(screen.getByRole("banner")).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Home" }));
+      expect(await screen.findByText("Home page for the last chat")).toBeVisible();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it("opens on Chat with Home as the first tab, and Home's tile opens Objectives", async () => {

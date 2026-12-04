@@ -34,6 +34,14 @@ export function save(state: SavedSetup) {
   }
 }
 
+export function clearSaved() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // A blocked store only means the choice is not remembered.
+  }
+}
+
 /** What this PC would get, or why nothing is downloaded. */
 export type Plan =
   | { kind: "ready" }
