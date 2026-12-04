@@ -34,6 +34,7 @@ pub use session::{
     note_store_error, remember_image, remember_result, remember_session, session_covers, HeldImage,
     HeldResult, GRANT_NOT_SAVED,
 };
+pub(crate) use store::shared_config_dir;
 pub use store::{
     add_grant_at, app_config_dir, config_dir, config_pinned, load_all_grants, load_grants,
     load_rules, pinned_config, project_key, remember_grant, remove_grant, save_rules, ConfigGuard,

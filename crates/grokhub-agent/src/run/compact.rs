@@ -1,0 +1,290 @@
+//! Context trimming, image masking, and automatic/background compaction passes.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::{InputItem, Usage};
+
+use super::events::emit_usage;
+use super::{LoopEvent, LoopIn, StopReason, TurnKept};
+
+pub(super) enum CompactPass {
+    /// `background`: the result came from a background compaction.
+    /// `turn_from`: where the turn's own items start in the new history;
+    /// `folded`: how many of its asks and replies the compaction folded.
+    Ok {
+        background: bool,
+        turn_from: usize,
+        folded: usize,
+    },
+    Cancelled,
+    Failed,
+}
+
+/// Runs pre-step trimming, image masking, and either synchronous or background
+/// compaction when context limits or price steps require it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_compact_before_step(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    config_dir: &Path,
+    ask_at: usize,
+    modified_paths: &[String],
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Option<StopReason> {
+    let sent_before = crate::compact::sent_estimate(history, state.prompt_mark);
+    let mut changed = 0;
+    if !state.trimmed {
+        changed = crate::compact::trim_pass(
+            history,
+            crate::compact::trim_window(input.model, input.context_length),
+            state.prompt_mark,
+            config_dir,
+            input.workspace,
+            input.conversation_id,
+        );
+        state.trimmed = changed > 0;
+    }
+    // Old images go in the same cache break as a trim, else once per batch.
+    changed += crate::compact::mask_images_pass(history, config_dir, changed > 0);
+    if changed > 0 {
+        state.prompt_mark = crate::compact::rebase_mark(state.prompt_mark, sent_before, history);
+        crate::prefix_guard::note_trim(&state.guard_key);
+    }
+    // Compact when the context fills (or before a long-context price step).
+    // Re-arm after at least one new turn since the last successful compact.
+    let trigger = crate::compact::trigger_tokens(history, state.prompt_mark);
+    let long = crate::route::live::crosses_long_context(
+        &crate::perm::app_config_dir(),
+        input.model,
+        trigger,
+    );
+    // xAI bills the whole request at about 2x from 200k prompt tokens, so a
+    // Grok chat compacts before that, whatever the model's window.
+    let projected = crate::compact::projected_prompt_tokens(history, state.prompt_mark);
+    let step = crate::compact::crosses_price_step(input.model, input.context_length, projected);
+    let over = crate::compact::needs_auto_compact_at(trigger, input.context_length) || long || step;
+    let rearmed = state.compacted_once.is_none() || state.turns_since_compact >= 1;
+    let may_compact = over && rearmed;
+    if may_compact {
+        // A background result can be older than the run's last steps: if
+        // the prompt is still over the line with it in, compact once more.
+        let mut passes = 0;
+        while passes < 2 {
+            passes += 1;
+            match run_compact_pass(
+                input,
+                history,
+                state.compacted_once.map_or(ask_at, |kept| kept.from),
+                modified_paths,
+                &state.last_tools,
+                &mut state.usage,
+                on_event,
+            ) {
+                CompactPass::Ok {
+                    background,
+                    turn_from,
+                    folded,
+                } => {
+                    state.compacted_once = Some(TurnKept {
+                        from: turn_from,
+                        folded: state.compacted_once.map_or(0, |kept| kept.folded) + folded,
+                    });
+                    state.stall.forget_seen();
+                    state.turns_since_compact = 0;
+                    state.prompt_mark = None;
+                    let now = crate::compact::trigger_tokens(history, None);
+                    let still = crate::compact::needs_auto_compact_at(now, input.context_length)
+                        || crate::compact::crosses_price_step(
+                            input.model,
+                            input.context_length,
+                            crate::compact::projected_prompt_tokens(history, None),
+                        );
+                    if !(background && still) {
+                        break;
+                    }
+                }
+                CompactPass::Cancelled => {
+                    return Some(StopReason::Cancelled);
+                }
+                CompactPass::Failed => break,
+            }
+        }
+    } else if rearmed
+        && crate::compact::bg::soft_due(input.model, input.context_length, trigger, projected)
+        && crate::compact::bg::enabled(config_dir)
+        && !crate::route::local::is_local(input.model)
+    {
+        // Past the soft line: start the compaction now on a worker, so the
+        // hard line swaps it in instead of making the person wait. A local
+        // model is left alone: a second call would slow the run on the
+        // same machine.
+        if let Some(client) = &input.shared_client {
+            crate::compact::bg::start_unless_fresh(&state.guard_key, history, || {
+                crate::compact::bg::Start {
+                    key: state.guard_key.clone(),
+                    client: Arc::clone(client),
+                    model: input.model.to_string(),
+                    effort: input.effort.map(str::to_string),
+                    conversation_id: input.conversation_id.to_string(),
+                    history: history.clone(),
+                    modified_paths: modified_paths.to_vec(),
+                    tools: state.last_tools.clone(),
+                }
+            });
+        }
+    }
+    None
+}
+
+/// `last_tools` is the tool list of the chat's last request, so a summary
+/// compaction sends the same prefix and reuses its cache.
+pub(super) fn run_compact_pass(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    turn_from: usize,
+    modified_paths: &[String],
+    last_tools: &[serde_json::Value],
+    usage: &mut Usage,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> CompactPass {
+    on_event(LoopEvent::Compact {
+        started: true,
+        usage: usage.clone(),
+        error: None,
+        server: None,
+    });
+    crate::hooks::on_compact(input.conversation_id, input.workspace, true);
+    let key = crate::prefix_guard::run_key(input.conversation_id, input.depth, input.agent_id);
+    // A compaction already made in the background is used first, waiting for
+    // it if it is still running; it falls through when it failed or no
+    // longer fits the history.
+    let background = if crate::compact::bg::has(&key) {
+        if input.depth == 0 && !crate::scratch::is_scratch(input.conversation_id) {
+            let _ = crate::memory::flush_pending(input.workspace, history);
+        }
+        crate::compact::bg::take(&key, history)
+    } else {
+        None
+    };
+    let from_background = background.is_some();
+    let turn = history.get(turn_from..).unwrap_or(&[]).to_vec();
+    // Only the chat writes its session log to memory: a subagent's history
+    // is one task, and a fork's starts with the chat's own.
+    let compact_result = if let Some((rebuilt, done)) = background {
+        *history = rebuilt;
+        Ok(done)
+    } else if input.depth == 0 {
+        crate::compact::compact_after_flush(
+            input.workspace,
+            input.client,
+            input.cancel,
+            input.model,
+            input.effort,
+            input.conversation_id,
+            history,
+            modified_paths,
+            last_tools,
+        )
+    } else {
+        crate::compact::compact_transcript(
+            input.client,
+            input.cancel,
+            input.model,
+            input.effort,
+            input.conversation_id,
+            history,
+            modified_paths,
+            last_tools,
+        )
+    };
+    crate::hooks::on_compact(input.conversation_id, input.workspace, false);
+    crate::outbound_hooks::emit_turn(
+        &crate::perm::config_dir(),
+        "PostCompact",
+        input.conversation_id,
+        serde_json::json!({}),
+    );
+    match compact_result {
+        Ok(done) => {
+            crate::prefix_guard::note_compaction(&crate::prefix_guard::run_key(
+                input.conversation_id,
+                input.depth,
+                input.agent_id,
+            ));
+            // Item 34: a compaction is a boundary where the route may move.
+            crate::route::boundary::note_compaction(input.conversation_id);
+            usage.add(&done.usage);
+            on_event(LoopEvent::Compact {
+                started: false,
+                usage: usage.clone(),
+                error: None,
+                server: done.server,
+            });
+            emit_usage(on_event, usage, history, input.context_length);
+            let (turn_from, folded) = settle(&turn, history);
+            CompactPass::Ok {
+                background: from_background,
+                turn_from,
+                folded,
+            }
+        }
+        Err(crate::compact::CompactError::Cancelled) => {
+            on_event(LoopEvent::Compact {
+                started: false,
+                usage: usage.clone(),
+                error: Some("cancelled".into()),
+                server: None,
+            });
+            CompactPass::Cancelled
+        }
+        Err(crate::compact::CompactError::Failed(message)) => {
+            on_event(LoopEvent::Compact {
+                started: false,
+                usage: usage.clone(),
+                error: Some(message),
+                server: None,
+            });
+            CompactPass::Failed
+        }
+    }
+}
+
+/// Pairs the calls a compaction kept without their outputs, then finds
+/// where the turn's own items start ([`own_start`]). Pairing first keeps that
+/// index right to the end of the turn: no output is added before it later.
+pub(super) fn settle(turn: &[InputItem], history: &mut Vec<InputItem>) -> (usize, usize) {
+    crate::client::pair_orphan_calls(history);
+    own_start(turn, history)
+}
+
+/// Where a turn's own items (`turn`, as they were before a compaction) start
+/// in the history the compaction left, and how many of its asks and replies
+/// it folded. Each kept item is matched, newest first and in order, to a turn
+/// item that shows the same; the first match starts them. With none kept,
+/// what the turn adds next starts them.
+pub(super) fn own_start(turn: &[InputItem], history: &[InputItem]) -> (usize, usize) {
+    let mut left = turn.len();
+    let mut start = history.len();
+    let mut kept = vec![false; turn.len()];
+    for (at, item) in history.iter().enumerate().rev() {
+        if left == 0 {
+            break;
+        }
+        if let Some(found) = turn[..left]
+            .iter()
+            .rposition(|t| crate::session::shows_same(t, item))
+        {
+            kept[found] = true;
+            left = found;
+            start = at;
+        }
+    }
+    let folded = turn
+        .iter()
+        .zip(&kept)
+        .filter(|(item, kept)| !**kept && crate::session::is_counted(item))
+        .count();
+    (start, folded)
+}

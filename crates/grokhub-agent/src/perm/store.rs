@@ -58,15 +58,19 @@ pub fn config_dir() -> PathBuf {
     grokhub_core::paths::config_dir()
 }
 
+/// Unwraps an active agent home folder to the app's own config folder; returns
+/// `dir` unchanged when it is not an active agent home.
+pub(crate) fn shared_config_dir(dir: &Path) -> PathBuf {
+    grokhub_core::agent_team::agent_turn(dir)
+        .map(|(root, _)| root)
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
 /// The app's own config folder, also inside an agent's turn (pinned to the
 /// agent's home): the model list, the router's state and local models stay
 /// the app's, while chats, memory and rules are the agent's.
 pub fn app_config_dir() -> PathBuf {
-    let dir = config_dir();
-    match grokhub_core::agent_team::agent_turn(&dir) {
-        Some((root, _)) => root,
-        None => dir,
-    }
+    shared_config_dir(&config_dir())
 }
 
 pub fn project_key(workspace: &Path) -> String {

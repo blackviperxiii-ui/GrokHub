@@ -359,7 +359,7 @@ pub fn model_text_classes(text: &str) -> &'static [DataClass] {
 /// [`decide`]: crate::harness::decide
 pub fn guard_egress(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:egress_guard");
-    let config_dir = &shared_dir(config_dir);
+    let config_dir = &crate::perm::shared_config_dir(config_dir);
     if let Err(reason) = offline_refusal(req.target) {
         return GateOutcome::Refuse { reason };
     }
@@ -387,14 +387,6 @@ pub fn guard_egress(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
     outcome
 }
 
-/// The folder egress consent, its log and its cards live in: the app's, also
-/// for an agent's home, so an agent's sends follow the person's grants and
-/// show in the app's log and inbox.
-pub(crate) fn shared_dir(config_dir: &Path) -> PathBuf {
-    grokhub_core::agent_team::agent_turn(config_dir)
-        .map(|(root, _)| root)
-        .unwrap_or_else(|| config_dir.to_path_buf())
-}
 
 /// Offline only (LU-13): a refused host sends nothing, with no card and no
 /// log line. Loopback and the LAN hub (`/sync`) still go.
@@ -407,7 +399,7 @@ fn offline_refusal(target: &str) -> Result<(), String> {
 
 /// Log a send the user approved once on a hard card (no standing grant).
 pub fn record_approved_once(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String> {
-    let config_dir = &shared_dir(config_dir);
+    let config_dir = &crate::perm::shared_config_dir(config_dir);
     let dest = egress_dest(req.target);
     append_egress(
         config_dir,
@@ -431,7 +423,7 @@ pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String>
 /// Otherwise hard class `send`, even under Always.
 pub fn guard_provider(config_dir: &Path, req: &EgressReq<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:provider_guard");
-    let config_dir = &shared_dir(config_dir);
+    let config_dir = &crate::perm::shared_config_dir(config_dir);
     if let Err(reason) = offline_refusal(req.target) {
         return GateOutcome::Refuse { reason };
     }
@@ -731,7 +723,7 @@ mod tests {
         let home = d.join("agents").join("kid");
         let req = EgressReq::new("https://example.org/upload", &[DataClass::Personal]);
         // A folder shaped like a home that no team file lists is its own.
-        assert_eq!(shared_dir(&home), home);
+        assert_eq!(crate::perm::shared_config_dir(&home), home);
         TeamFile {
             version: VERSION,
             agents: vec![Profile::new(Kind::Family, "kid", "Kid")],
@@ -739,7 +731,7 @@ mod tests {
         }
         .save(&d)
         .unwrap();
-        assert_eq!(shared_dir(&home), d);
+        assert_eq!(crate::perm::shared_config_dir(&home), d);
         assert_eq!(
             guard_egress(&home, &req),
             send_rail("example.org", "personal")
