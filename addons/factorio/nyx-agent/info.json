@@ -1,0 +1,10 @@
+{
+  "name": "nyx-agent",
+  "version": "1.0.0",
+  "title": "Nyx Agent stats",
+  "author": "Nyx Agent",
+  "factorio_version": "2.0",
+  "description": "Writes a small read-only summary of your game (research, rockets, deaths, play time, a few production rates) to script-output/nyx-agent/state.json for the Nyx Agent app. Changes nothing in the game.",
+  "dependencies": ["base >= 2.0"],
+  "nyx_app": "installed by the Nyx Agent app"
+}

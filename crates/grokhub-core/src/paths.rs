@@ -46,6 +46,11 @@ pub enum DirMigration {
     Copied,
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::CrossesDevices
+        || err.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
+}
+
 /// Idempotently migrate a data directory from `old` to `new` without ever
 /// deleting the only copy or clobbering an existing `new` directory.
 pub fn migrate_dir_if_needed(
@@ -63,7 +68,7 @@ pub fn migrate_dir_if_needed(
     }
     match std::fs::rename(old, new) {
         Ok(()) => Ok(DirMigration::Moved),
-        Err(_) => {
+        Err(err) if is_cross_device_error(&err) => {
             let staging = new.with_extension("migrating-tmp");
             if staging.exists() {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -73,6 +78,105 @@ pub fn migrate_dir_if_needed(
             let _ = std::fs::remove_dir_all(old);
             Ok(DirMigration::Copied)
         }
+        Err(err) => Err(err),
+    }
+}
+
+/// Back up `old` alongside itself before calling [`migrate_dir_if_needed`] so
+/// small data/config directories always keep a recoverable pre-migration copy.
+pub fn migrate_dir_with_backup(
+    old: &std::path::Path,
+    new: &std::path::Path,
+) -> Result<DirMigration, std::io::Error> {
+    if new.exists() {
+        return Ok(DirMigration::KeptExistingNew);
+    }
+    if !old.exists() {
+        return Ok(DirMigration::NothingToMigrate);
+    }
+    if let (Some(parent), Some(name)) = (old.parent(), old.file_name().and_then(|s| s.to_str())) {
+        let backup = parent.join(format!("{name}.pre-nyx-backup"));
+        if !backup.exists() {
+            copy_dir_recursive(old, &backup)?;
+        }
+    }
+    migrate_dir_if_needed(old, new)
+}
+
+/// Summary of startup legacy-folder migrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupMigrationReport {
+    pub config: DirMigration,
+    pub work: DirMigration,
+    pub models: DirMigration,
+}
+
+/// Migrate config, workspace, and model folders from legacy `GrokHub` / `.grokhub`
+/// / `GrokHub-Work` paths to their `NyxAgent` names idempotently on startup.
+pub fn migrate_startup_dirs() -> StartupMigrationReport {
+    migrate_startup_dirs_in(
+        cfg!(windows),
+        std::env::var_os("APPDATA"),
+        user_home(),
+        env_config_dir().is_some(),
+    )
+}
+
+/// Pure testable core of [`migrate_startup_dirs`].
+pub fn migrate_startup_dirs_in(
+    windows: bool,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    has_env_config_override: bool,
+) -> StartupMigrationReport {
+    if has_env_config_override {
+        return StartupMigrationReport {
+            config: DirMigration::NothingToMigrate,
+            work: DirMigration::NothingToMigrate,
+            models: DirMigration::NothingToMigrate,
+        };
+    }
+    let old_cfg = legacy_default_config_dir_in(windows, appdata.clone(), home.clone());
+    let new_cfg = default_config_dir_in(windows, appdata, home.clone());
+    let config = migrate_dir_with_backup(&old_cfg, &new_cfg).unwrap_or_else(|err| {
+        eprintln!("startup config migration skipped ({}): {err}", old_cfg.display());
+        DirMigration::NothingToMigrate
+    });
+    // Work and models directories can hold large repos and multi-GB model weights,
+    // so they rely on atomic same-volume rename / staging copy fallback rather
+    // than duplicating full trees on disk first.
+    let (work, models) = match home {
+        Some(ref h) => {
+            let old_work = h.join(crate::brand::LEGACY_WORK_DIR_NAME);
+            let new_work = h.join(crate::brand::WORK_DIR_NAME);
+            let work_res = migrate_dir_if_needed(&old_work, &new_work).unwrap_or_else(|err| {
+                eprintln!(
+                    "startup work folder migration skipped ({}): {err}",
+                    old_work.display()
+                );
+                DirMigration::NothingToMigrate
+            });
+            let old_models = h.join(crate::brand::LEGACY_INTERNAL_ID).join("models");
+            let new_models = h.join(crate::brand::NEW_INTERNAL_ID).join("models");
+            let models_res =
+                migrate_dir_if_needed(&old_models, &new_models).unwrap_or_else(|err| {
+                    eprintln!(
+                        "startup models folder migration skipped ({}): {err}",
+                        old_models.display()
+                    );
+                    DirMigration::NothingToMigrate
+                });
+            (work_res, models_res)
+        }
+        None => (
+            DirMigration::NothingToMigrate,
+            DirMigration::NothingToMigrate,
+        ),
+    };
+    StartupMigrationReport {
+        config,
+        work,
+        models,
     }
 }
 
@@ -93,11 +197,35 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
 }
 
 /// The app's own data folder when nothing pins another one:
-/// `%APPDATA%\GrokHub` on Windows, else `<home>/.config/GrokHub`, else
-/// `.grokhub`. Every crate's `config_dir()` falls back to this, so the cabin,
+/// `%APPDATA%\NyxAgent` on Windows, else `<home>/.config/NyxAgent`, else
+/// `.nyxagent`. Every crate's `config_dir()` falls back to this, so the cabin,
 /// the agent, the shell and the hub all land in the same folder.
 pub fn default_config_dir() -> PathBuf {
     default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home())
+}
+
+/// Legacy pre-rename default data folder (`%APPDATA%\GrokHub`,
+/// `<home>/.config/GrokHub`, or `.grokhub`).
+pub fn legacy_default_config_dir() -> PathBuf {
+    legacy_default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home())
+}
+
+fn default_config_dir_for(
+    internal_id: &str,
+    fallback_dotdir: &str,
+    windows: bool,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    if windows {
+        if let Some(app) = appdata.filter(|a| !a.to_string_lossy().trim().is_empty()) {
+            return PathBuf::from(app).join(internal_id);
+        }
+    }
+    match home {
+        Some(home) => home.join(".config").join(internal_id),
+        None => PathBuf::from(fallback_dotdir),
+    }
 }
 
 fn default_config_dir_in(
@@ -105,15 +233,21 @@ fn default_config_dir_in(
     appdata: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
 ) -> PathBuf {
-    if windows {
-        if let Some(app) = appdata.filter(|a| !a.to_string_lossy().trim().is_empty()) {
-            return PathBuf::from(app).join(crate::brand::INTERNAL_ID);
-        }
-    }
-    match home {
-        Some(home) => home.join(".config").join(crate::brand::INTERNAL_ID),
-        None => PathBuf::from(".grokhub"),
-    }
+    default_config_dir_for(crate::brand::INTERNAL_ID, ".nyxagent", windows, appdata, home)
+}
+
+fn legacy_default_config_dir_in(
+    windows: bool,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    default_config_dir_for(
+        crate::brand::LEGACY_INTERNAL_ID,
+        ".grokhub",
+        windows,
+        appdata,
+        home,
+    )
 }
 
 /// `NYX_CONFIG` / `GROKHUB_CONFIG`, else [`default_config_dir`].
@@ -146,19 +280,42 @@ fn looks_like_windows_path(path: &str) -> bool {
     (path.len() >= 2 && path.as_bytes()[1] == b':') || path.starts_with('\\') || path.contains('\\')
 }
 
-/// Unbound cabin tree: `{session_home}/GrokHub-Work`, with Windows separators
+/// Unbound cabin tree: `{session_home}/NyxAgent-Work`, with Windows separators
 /// when the home is a drive path.
 pub fn cabin_work_root(windows: bool, home: Option<&str>, userprofile: Option<&str>) -> String {
+    work_root_named(crate::brand::WORK_DIR_NAME, windows, home, userprofile)
+}
+
+/// Legacy unbound cabin tree: `{session_home}/GrokHub-Work`.
+pub fn legacy_cabin_work_root(
+    windows: bool,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
+    work_root_named(
+        crate::brand::LEGACY_WORK_DIR_NAME,
+        windows,
+        home,
+        userprofile,
+    )
+}
+
+fn work_root_named(
+    dir_name: &str,
+    windows: bool,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
     match session_home(windows, home, userprofile) {
         Some(h) => {
             let h = h.trim_end_matches(['/', '\\']);
             if windows && looks_like_windows_path(h) {
-                format!("{}\\GrokHub-Work", h.replace('/', "\\"))
+                format!("{}\\{dir_name}", h.replace('/', "\\"))
             } else {
-                format!("{h}/GrokHub-Work")
+                format!("{h}/{dir_name}")
             }
         }
-        None => "GrokHub-Work".into(),
+        None => dir_name.into(),
     }
 }
 
@@ -271,18 +428,30 @@ mod tests {
                 Some(r"C:\Users\user\AppData\Roaming".into()),
                 home.clone()
             ),
-            PathBuf::from(r"C:\Users\user\AppData\Roaming").join("GrokHub")
+            PathBuf::from(r"C:\Users\user\AppData\Roaming").join("NyxAgent")
         );
         assert_eq!(
             default_config_dir_in(true, Some("  ".into()), home.clone()),
-            PathBuf::from("/home/user").join(".config").join("GrokHub")
+            PathBuf::from("/home/user").join(".config").join("NyxAgent")
         );
         assert_eq!(
             default_config_dir_in(false, Some("/ignored".into()), home),
-            PathBuf::from("/home/user").join(".config").join("GrokHub")
+            PathBuf::from("/home/user").join(".config").join("NyxAgent")
         );
         assert_eq!(
             default_config_dir_in(false, None, None),
+            PathBuf::from(".nyxagent")
+        );
+        assert_eq!(
+            legacy_default_config_dir_in(
+                false,
+                None,
+                Some(PathBuf::from("/home/user"))
+            ),
+            PathBuf::from("/home/user").join(".config").join("GrokHub")
+        );
+        assert_eq!(
+            legacy_default_config_dir_in(false, None, None),
             PathBuf::from(".grokhub")
         );
     }
@@ -313,22 +482,22 @@ mod tests {
         let home = Some(r"C:\Users\user\AppData\Local");
         let profile = Some(r"C:\Users\user");
         let list = cabin_session_cwd("", true, home, profile);
-        assert_eq!(list, r"C:\Users\user\GrokHub-Work");
+        assert_eq!(list, r"C:\Users\user\NyxAgent-Work");
         assert!(!list.contains("AppData"));
         assert!(!list.contains("Programs"));
         assert!(chat_appears_in_history(
             &list,
-            Some(r"C:\Users\user\GrokHub-Work"),
+            Some(r"C:\Users\user\NyxAgent-Work"),
             true
         ));
         assert!(
-            !chat_appears_in_history(&list, Some(r"C:\Users\user\GrokHub-Work"), false),
+            !chat_appears_in_history(&list, Some(r"C:\Users\user\NyxAgent-Work"), false),
             "an empty draft is not a saved session"
         );
         assert!(
             !chat_appears_in_history(
                 r"C:\Users\user\AppData\Local",
-                Some(r"C:\Users\user\GrokHub-Work"),
+                Some(r"C:\Users\user\NyxAgent-Work"),
                 true
             ),
             "listing HOME or %LOCALAPPDATA% drops the dialogue session"
@@ -342,8 +511,8 @@ mod tests {
             "the install directory is not the session cwd"
         );
         assert!(chat_appears_in_history(
-            r"C:\Users\user/GrokHub-Work",
-            Some(r"\\?\C:\Users\user\GrokHub-Work\"),
+            r"C:\Users\user/NyxAgent-Work",
+            Some(r"\\?\C:\Users\user\NyxAgent-Work\"),
             true
         ));
         let bound = cabin_session_cwd(r"D:\src\app", true, home, profile);
@@ -360,10 +529,10 @@ mod tests {
     #[test]
     fn unix_session_cwd_stays_under_home() {
         let list = cabin_session_cwd("", false, Some("/home/user"), Some(r"C:\Users\user"));
-        assert_eq!(list, "/home/user/GrokHub-Work");
+        assert_eq!(list, "/home/user/NyxAgent-Work");
         assert!(chat_appears_in_history(
             &list,
-            Some("/home/user/GrokHub-Work/"),
+            Some("/home/user/NyxAgent-Work/"),
             true
         ));
         assert!(!chat_appears_in_history("/home/user", Some(&list), true));
@@ -397,9 +566,9 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let home_str = root.to_string_lossy().into_owned();
 
-        // Unbound chat creates `<home>/GrokHub-Work` if missing.
+        // Unbound chat creates `<home>/NyxAgent-Work` if missing.
         let created = ensure_chat_workspace("", false, Some(&home_str), None);
-        assert_eq!(created, root.join("GrokHub-Work"));
+        assert_eq!(created, root.join("NyxAgent-Work"));
         assert!(created.is_dir());
 
         // Missing custom folder is NOT silently created.
@@ -464,6 +633,111 @@ mod tests {
             std::fs::read_to_string(old.join("legacy.txt")).unwrap(),
             "old-copy"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_startup_dirs_in_migrates_old_and_spares_existing_new() {
+        let root = std::env::temp_dir().join(format!("gh-startup-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home").join("user");
+        let old_cfg = home.join(".config").join("GrokHub");
+        let new_cfg = home.join(".config").join("NyxAgent");
+        let old_work = home.join("GrokHub-Work");
+        let new_work = home.join("NyxAgent-Work");
+        let old_models = home.join("GrokHub").join("models");
+        let new_models = home.join("NyxAgent").join("models");
+
+        std::fs::create_dir_all(&old_cfg).unwrap();
+        std::fs::write(old_cfg.join("settings.json"), r#"{"theme":"ops"}"#).unwrap();
+        std::fs::create_dir_all(&old_work).unwrap();
+        std::fs::write(old_work.join("notes.md"), "workspace note").unwrap();
+        std::fs::create_dir_all(&old_models).unwrap();
+        std::fs::write(old_models.join("installed.json"), "[]").unwrap();
+
+        // Only old folders exist: config is backed up + moved, work + models are moved.
+        let report = migrate_startup_dirs_in(false, None, Some(home.clone()), false);
+        assert_eq!(report.config, DirMigration::Moved);
+        assert_eq!(report.work, DirMigration::Moved);
+        assert_eq!(report.models, DirMigration::Moved);
+        assert!(!old_cfg.exists());
+        assert!(home.join(".config").join("GrokHub.pre-nyx-backup").join("settings.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(new_cfg.join("settings.json")).unwrap(),
+            r#"{"theme":"ops"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_work.join("notes.md")).unwrap(),
+            "workspace note"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_models.join("installed.json")).unwrap(),
+            "[]"
+        );
+
+        // Idempotent second run keeps new folders intact.
+        let second = migrate_startup_dirs_in(false, None, Some(home.clone()), false);
+        assert_eq!(second.config, DirMigration::KeptExistingNew);
+        assert_eq!(second.work, DirMigration::KeptExistingNew);
+        assert_eq!(second.models, DirMigration::KeptExistingNew);
+
+        // Env config override skips config migration even if old exists and new does not.
+        std::fs::remove_dir_all(&new_cfg).unwrap();
+        std::fs::create_dir_all(&old_cfg).unwrap();
+        std::fs::write(old_cfg.join("override.txt"), "keep-old").unwrap();
+        let skipped = migrate_startup_dirs_in(false, None, Some(home.clone()), true);
+        assert_eq!(skipped.config, DirMigration::NothingToMigrate);
+        assert!(old_cfg.join("override.txt").is_file());
+        assert!(!new_cfg.exists());
+
+        // Windows AppData config migration when only old exists vs both exist.
+        let appdata = root.join("AppData").join("Roaming");
+        let old_win_cfg = appdata.join("GrokHub");
+        let new_win_cfg = appdata.join("NyxAgent");
+        std::fs::create_dir_all(&old_win_cfg).unwrap();
+        std::fs::create_dir_all(&new_win_cfg).unwrap();
+        std::fs::write(old_win_cfg.join("a.txt"), "old").unwrap();
+        std::fs::write(new_win_cfg.join("b.txt"), "new").unwrap();
+        let both = migrate_startup_dirs_in(
+            true,
+            Some(appdata.as_os_str().to_os_string()),
+            Some(home),
+            false,
+        );
+        assert_eq!(both.config, DirMigration::KeptExistingNew);
+        assert_eq!(std::fs::read_to_string(old_win_cfg.join("a.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(new_win_cfg.join("b.txt")).unwrap(), "new");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_startup_dirs_in_skips_all_folders_when_env_config_override_is_set() {
+        let root = std::env::temp_dir().join(format!(
+            "gh-startup-override-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let old_cfg = home.join(".config").join("GrokHub");
+        let new_cfg = home.join(".config").join("NyxAgent");
+        let old_work = home.join("GrokHub-Work");
+        let new_work = home.join("NyxAgent-Work");
+        let old_models = home.join("GrokHub").join("models");
+        let new_models = home.join("NyxAgent").join("models");
+
+        std::fs::create_dir_all(&old_cfg).unwrap();
+        std::fs::create_dir_all(&old_work).unwrap();
+        std::fs::create_dir_all(&old_models).unwrap();
+
+        let report = migrate_startup_dirs_in(false, None, Some(home), true);
+        assert_eq!(report.config, DirMigration::NothingToMigrate);
+        assert_eq!(report.work, DirMigration::NothingToMigrate);
+        assert_eq!(report.models, DirMigration::NothingToMigrate);
+        assert!(old_cfg.exists() && !new_cfg.exists());
+        assert!(old_work.exists() && !new_work.exists());
+        assert!(old_models.exists() && !new_models.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

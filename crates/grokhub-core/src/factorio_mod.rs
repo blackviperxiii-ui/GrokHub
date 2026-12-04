@@ -1,13 +1,14 @@
-//! The Nyx Agent mod for Factorio (`addons/factorio/loadout/`), built into the
+//! The Nyx Agent mod for Factorio (`addons/factorio/nyx-agent/`), built into the
 //! app.
 //!
 //! The mod only listens to Factorio's official mod API events and writes
-//! `script-output/loadout/state.json` on the player's own computer (see its
-//! README); `factorio_state` reads that file. The app installs the mod into
-//! Factorio's `mods` folder when the user clicks Install, keeps that copy in
-//! step with the version built into the app, and removes only that folder on
-//! Remove. A `loadout` folder this app didn't write is never touched, and
-//! `mod-list.json` is never edited: the game asks the user to enable it.
+//! `script-output/nyx-agent/state.json` on the player's own computer (see its
+//! README); `factorio_state` reads that file (with `script-output/loadout/state.json`
+//! fallback). The app installs the mod into Factorio's `mods` folder when the user
+//! clicks Install, keeps that copy in step with the version built into the app,
+//! migrates app-owned legacy `loadout` copies, and removes only app-owned folders
+//! on Remove. A folder this app didn't write is never touched, and `mod-list.json`
+//! is never edited: the game asks the user to enable it.
 
 use std::path::{Path, PathBuf};
 
@@ -18,16 +19,18 @@ pub const APP_ID: u32 = 427520;
 pub const NAME: &str = "Factorio";
 
 /// The repo copy, built in.
-pub const INFO: &str = include_str!("../../../addons/factorio/loadout/info.json");
-pub const CONTROL: &str = include_str!("../../../addons/factorio/loadout/control.lua");
+pub const INFO: &str = include_str!("../../../addons/factorio/nyx-agent/info.json");
+pub const CONTROL: &str = include_str!("../../../addons/factorio/nyx-agent/control.lua");
 
 /// The mod's folder and file names under `mods`.
-pub const FOLDER: &str = "loadout";
+pub const FOLDER: &str = "nyx-agent";
 const INFO_FILE: &str = "info.json";
 const CONTROL_FILE: &str = "control.lua";
 /// The `info.json` key that marks a copy this app wrote. Factorio ignores
 /// keys it doesn't know.
-const MARK: &str = "loadout_app";
+const MARK: &str = "nyx_app";
+const LEGACY_FOLDER: &str = "loadout";
+const LEGACY_MARK: &str = "loadout_app";
 
 /// Factorio's user data folder: `%AppData%\Factorio` on Windows,
 /// `~/.factorio` on Linux, `~/Library/Application Support/factorio` on
@@ -64,7 +67,29 @@ fn version(info: &str) -> Option<String> {
 fn marked(info: &str) -> bool {
     serde_json::from_str::<Value>(info)
         .ok()
-        .is_some_and(|v| v.get(MARK).is_some())
+        .is_some_and(|v| v.get(MARK).is_some() || v.get(LEGACY_MARK).is_some())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirKind {
+    Missing,
+    Foreign,
+    Owned { version: String },
+}
+
+fn inspect_dir(dir: &Path) -> DirKind {
+    if !dir.exists() {
+        return DirKind::Missing;
+    }
+    let Ok(info) = std::fs::read_to_string(dir.join(INFO_FILE)) else {
+        return DirKind::Foreign;
+    };
+    if !marked(&info) {
+        return DirKind::Foreign;
+    }
+    DirKind::Owned {
+        version: version(&info).unwrap_or_else(|| "0".into()),
+    }
 }
 
 /// The version of the mod built into this app.
@@ -99,35 +124,46 @@ impl ModState {
 }
 
 pub fn state(mods: &Path) -> ModState {
-    let dir = mod_dir(mods);
-    if !dir.exists() {
-        return ModState::NotInstalled;
-    }
-    let Ok(info) = std::fs::read_to_string(dir.join(INFO_FILE)) else {
-        return ModState::Foreign;
-    };
-    if !marked(&info) {
-        return ModState::Foreign;
-    }
-    let version = version(&info).unwrap_or_else(|| "0".into());
-    if version_key(&version) < version_key(&bundled_version()) {
-        ModState::Outdated { version }
-    } else {
-        ModState::Current { version }
+    match inspect_dir(&mod_dir(mods)) {
+        DirKind::Foreign => ModState::Foreign,
+        DirKind::Owned { version } => {
+            if version_key(&version) < version_key(&bundled_version()) {
+                ModState::Outdated { version }
+            } else {
+                ModState::Current { version }
+            }
+        }
+        DirKind::Missing => match inspect_dir(&mods.join(LEGACY_FOLDER)) {
+            DirKind::Owned { version } => ModState::Outdated { version },
+            _ => ModState::NotInstalled,
+        },
     }
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("loadout-tmp");
+    let tmp = path.with_extension("nyx-tmp");
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
+fn remove_owned_mod(dir: &Path) -> Result<(), String> {
+    for f in [INFO_FILE, CONTROL_FILE] {
+        let p = dir.join(f);
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
+        }
+    }
+    // Only an empty folder goes; anything else in it stays.
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
 /// Install (or update) the built-in mod into a `mods` folder. Factorio's
 /// user folder must exist (the game has run once).
 pub fn install(mods: &Path) -> Result<(), String> {
-    if state(mods) == ModState::Foreign {
+    if inspect_dir(&mod_dir(mods)) == DirKind::Foreign {
         return Err(format!(
             "{} already holds a mod named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             mod_dir(mods).display()
@@ -144,31 +180,31 @@ pub fn install(mods: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     write_file(&dir.join(CONTROL_FILE), CONTROL)?;
     // info.json goes last: a folder with the mark is a complete copy.
-    write_file(&dir.join(INFO_FILE), INFO)
+    write_file(&dir.join(INFO_FILE), INFO)?;
+    let legacy = mods.join(LEGACY_FOLDER);
+    if matches!(inspect_dir(&legacy), DirKind::Owned { .. }) {
+        let _ = remove_owned_mod(&legacy);
+    }
+    Ok(())
 }
 
 /// Remove this app's copy. What the mod wrote to `script-output` stays.
 pub fn remove(mods: &Path) -> Result<(), String> {
-    match state(mods) {
-        ModState::NotInstalled => Ok(()),
-        ModState::Foreign => Err(format!(
+    let dir = mod_dir(mods);
+    if inspect_dir(&dir) == DirKind::Foreign {
+        return Err(format!(
             "{} is a mod Nyx Agent didn't install, so it was left alone.",
-            mod_dir(mods).display()
-        )),
-        ModState::Current { .. } | ModState::Outdated { .. } => {
-            let dir = mod_dir(mods);
-            for f in [INFO_FILE, CONTROL_FILE] {
-                let p = dir.join(f);
-                if p.exists() {
-                    std::fs::remove_file(&p)
-                        .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
-                }
-            }
-            // Only an empty folder goes; anything else in it stays.
-            let _ = std::fs::remove_dir(&dir);
-            Ok(())
-        }
+            dir.display()
+        ));
     }
+    if matches!(inspect_dir(&dir), DirKind::Owned { .. }) {
+        remove_owned_mod(&dir)?;
+    }
+    let legacy = mods.join(LEGACY_FOLDER);
+    if matches!(inspect_dir(&legacy), DirKind::Owned { .. }) {
+        remove_owned_mod(&legacy)?;
+    }
+    Ok(())
 }
 
 /// Bring an installed, older copy up to the built-in version. `Ok(true)`
@@ -254,12 +290,12 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_loadout_folder_is_never_touched() {
+    fn a_foreign_nyx_agent_folder_is_never_touched() {
         let user = tmp("foreign");
         let mods = mods_dir(&user);
         let dir = mod_dir(&mods);
         std::fs::create_dir_all(&dir).unwrap();
-        let theirs = r#"{"name":"loadout","version":"3.0.0","factorio_version":"2.0"}"#;
+        let theirs = r#"{"name":"nyx-agent","version":"3.0.0","factorio_version":"2.0"}"#;
         std::fs::write(dir.join("info.json"), theirs).unwrap();
         assert_eq!(state(&mods), ModState::Foreign);
         assert!(install(&mods).is_err());
@@ -270,6 +306,43 @@ mod tests {
             theirs
         );
         let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn legacy_loadout_mod_migrates_and_foreign_legacy_is_spared() {
+        let user = tmp("legacy-factorio");
+        let mods = mods_dir(&user);
+        let legacy = mods.join("loadout");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("control.lua"), "-- old").unwrap();
+        std::fs::write(
+            legacy.join("info.json"),
+            r#"{"name":"loadout","version":"1.0.0","factorio_version":"2.0","loadout_app":"installed"}"#,
+        )
+        .unwrap();
+        assert!(matches!(state(&mods), ModState::Outdated { .. }));
+        assert_eq!(sync(&mods), Ok(true));
+        assert!(matches!(state(&mods), ModState::Current { .. }));
+        assert!(mods.join("nyx-agent/info.json").is_file());
+        assert!(!legacy.exists());
+
+        // Foreign `loadout` mod is never removed on install or remove.
+        let user2 = tmp("legacy-factorio-foreign");
+        let mods2 = mods_dir(&user2);
+        let foreign_legacy = mods2.join("loadout");
+        std::fs::create_dir_all(&foreign_legacy).unwrap();
+        std::fs::write(
+            foreign_legacy.join("info.json"),
+            r#"{"name":"loadout","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        assert_eq!(state(&mods2), ModState::NotInstalled);
+        install(&mods2).unwrap();
+        assert!(foreign_legacy.join("info.json").is_file());
+        remove(&mods2).unwrap();
+        assert!(foreign_legacy.join("info.json").is_file());
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&user2);
     }
 
     #[test]

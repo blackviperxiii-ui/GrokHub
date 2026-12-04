@@ -201,8 +201,7 @@ fn test_base() -> Option<String> {
     if let Some(base) = TEST_BASE.with(|b| b.borrow().clone()) {
         return loopback(&base);
     }
-    std::env::var(TEST_URL_ENV)
-        .ok()
+    grokhub_core::brand::env_var_compat("NYX_SHELL_OAUTH_URL", TEST_URL_ENV)
         .and_then(|raw| loopback(&raw))
 }
 

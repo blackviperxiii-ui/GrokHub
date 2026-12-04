@@ -263,7 +263,10 @@ mod win {
 
     /// Whether commands run in a process container on this machine.
     pub fn available() -> bool {
-        if std::env::var_os("GROKHUB_SANDBOX_NO_MXC").is_some() || BROKEN.load(Ordering::Relaxed) {
+        if grokhub_core::brand::env_var_os_compat("NYX_SANDBOX_NO_MXC", "GROKHUB_SANDBOX_NO_MXC")
+            .is_some()
+            || BROKEN.load(Ordering::Relaxed)
+        {
             return false;
         }
         if let Some(build) = current_os_build() {

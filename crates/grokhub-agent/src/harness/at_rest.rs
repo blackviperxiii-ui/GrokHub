@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 /// Every sealed line starts with this. Anything else in a sealed file is not ours.
 pub const SEALED_PREFIX: &str = "gh-sealed:v1:";
 /// OS keyring service and account for the learned-tier key.
-pub const KEY_SERVICE: &str = "GrokHub";
+pub const KEY_SERVICE: &str = grokhub_core::brand::INTERNAL_ID;
 pub const KEY_ACCOUNT: &str = "learned-tier-key";
 /// `{config}/learned-key.id`: a 16-hex hash of the key, never the key.
 pub const KEY_ID_FILE: &str = "learned-key.id";

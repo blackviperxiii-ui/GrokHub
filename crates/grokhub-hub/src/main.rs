@@ -72,6 +72,9 @@ fn main() {
     if launch.uses_os_stores() {
         use_os_stores();
     }
+    if matches!(launch, Launch::Serve) {
+        let _ = grokhub_core::paths::migrate_startup_dirs();
+    }
     match launch {
         Launch::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -155,8 +158,7 @@ fn main() {
 }
 
 fn hub_port() -> u16 {
-    env::var("GROKHUB_HUB_PORT")
-        .ok()
+    grokhub_core::brand::env_var_compat("NYX_HUB_PORT", "GROKHUB_HUB_PORT")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_PORT)
 }
@@ -220,5 +222,33 @@ mod tests {
         adopt_legacy_state(&path, Some(&legacy));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\":2}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_port_prefers_nyx_and_falls_back_to_grokhub() {
+        let prev_new = std::env::var_os("NYX_HUB_PORT");
+        let prev_old = std::env::var_os("GROKHUB_HUB_PORT");
+        unsafe {
+            std::env::remove_var("NYX_HUB_PORT");
+            std::env::remove_var("GROKHUB_HUB_PORT");
+        }
+        assert_eq!(hub_port(), DEFAULT_PORT);
+
+        unsafe { std::env::set_var("GROKHUB_HUB_PORT", "19001") };
+        assert_eq!(hub_port(), 19001);
+
+        unsafe { std::env::set_var("NYX_HUB_PORT", "19002") };
+        assert_eq!(hub_port(), 19002);
+
+        unsafe {
+            match prev_new {
+                Some(v) => std::env::set_var("NYX_HUB_PORT", v),
+                None => std::env::remove_var("NYX_HUB_PORT"),
+            }
+            match prev_old {
+                Some(v) => std::env::set_var("GROKHUB_HUB_PORT", v),
+                None => std::env::remove_var("GROKHUB_HUB_PORT"),
+            }
+        }
     }
 }

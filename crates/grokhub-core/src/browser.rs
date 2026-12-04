@@ -14,6 +14,11 @@ pub const CDP_PORTS: &[u16] = &[9222, 9223];
 /// window (close-to-tray) and keeps the values here, so a browser it starts
 /// can still use Wayland.
 pub const SAVED_WAYLAND: [(&str, &str); 2] = [
+    ("WAYLAND_DISPLAY", "NYX_SAVED_WAYLAND_DISPLAY"),
+    ("WAYLAND_SOCKET", "NYX_SAVED_WAYLAND_SOCKET"),
+];
+
+pub const LEGACY_SAVED_WAYLAND: [(&str, &str); 2] = [
     ("WAYLAND_DISPLAY", "GROKHUB_SAVED_WAYLAND_DISPLAY"),
     ("WAYLAND_SOCKET", "GROKHUB_SAVED_WAYLAND_SOCKET"),
 ];
@@ -26,8 +31,14 @@ pub fn wayland_for_child(
 ) -> Vec<(&'static str, String)> {
     SAVED_WAYLAND
         .iter()
-        .filter(|(name, _)| !set(name))
-        .filter_map(|(name, key)| saved(key).filter(|v| !v.is_empty()).map(|v| (*name, v)))
+        .zip(LEGACY_SAVED_WAYLAND.iter())
+        .filter(|((name, _), _)| !set(name))
+        .filter_map(|((name, new_key), (_, old_key))| {
+            saved(new_key)
+                .filter(|v| !v.is_empty())
+                .or_else(|| saved(old_key).filter(|v| !v.is_empty()))
+                .map(|v| (*name, v))
+        })
         .collect()
 }
 

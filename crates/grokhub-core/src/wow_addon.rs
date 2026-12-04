@@ -1,11 +1,12 @@
-//! The Nyx Agent addon for World of Warcraft (`addons/wow/Loadout/`), built
+//! The Nyx Agent addon for World of Warcraft (`addons/wow/NyxAgent/`), built
 //! into the app.
 //!
 //! The addon only listens to Blizzard's public addon events and writes the
-//! `LoadoutDB` saved variable (see its README). The app installs it into a
-//! flavor's `Interface/AddOns/Loadout` when the user clicks Install, keeps
-//! that copy in step with the version built into the app, and removes only
-//! that folder on Remove. A folder named `Nyx Agent` that this app didn't
+//! `NyxAgentDB` saved variable (see its README). The app installs it into a
+//! flavor's `Interface/AddOns/NyxAgent` when the user clicks Install, keeps
+//! that copy in step with the version built into the app, migrates legacy
+//! `Loadout` / `Nyx Agent` copies written by older versions of this app, and
+//! removes only app-owned copies on Remove. A folder that this app didn't
 //! write is never touched.
 //!
 //! WoW marks an addon whose `## Interface:` is older than the client as out
@@ -18,15 +19,19 @@ use std::path::{Path, PathBuf};
 use crate::battlenet::WowFlavor;
 
 /// The repo copy, built in.
-pub const TOC: &str = include_str!("../../../addons/wow/Loadout/Loadout.toc");
-pub const LUA: &str = include_str!("../../../addons/wow/Loadout/Loadout.lua");
+pub const TOC: &str = include_str!("../../../addons/wow/NyxAgent/NyxAgent.toc");
+pub const LUA: &str = include_str!("../../../addons/wow/NyxAgent/NyxAgent.lua");
 
 /// The addon's folder and file names under `Interface/AddOns`.
-pub const FOLDER: &str = "Nyx Agent";
-const TOC_FILE: &str = "Loadout.toc";
-const LUA_FILE: &str = "Loadout.lua";
+pub const FOLDER: &str = "NyxAgent";
+const TOC_FILE: &str = "NyxAgent.toc";
+const LUA_FILE: &str = "NyxAgent.lua";
 /// The toc line that marks a copy this app wrote.
-const MARK: &str = "## X-Loadout-App:";
+const MARK: &str = "## X-Nyx-App:";
+const LEGACY_MARK: &str = "## X-Loadout-App:";
+const LEGACY_FOLDERS: &[&str] = &["Loadout", "Nyx Agent"];
+const LEGACY_TOC_FILE: &str = "Loadout.toc";
+const LEGACY_LUA_FILE: &str = "Loadout.lua";
 
 fn toc_field<'a>(toc: &'a str, key: &str) -> Option<&'a str> {
     toc.lines()
@@ -132,11 +137,45 @@ pub(crate) fn child_any_case(dir: &Path, name: &str) -> PathBuf {
         .map_or(exact, |e| e.path())
 }
 
+fn addons_root(flavor_dir: &Path) -> PathBuf {
+    let interface = child_any_case(flavor_dir, "Interface");
+    child_any_case(&interface, "AddOns")
+}
+
 /// The addon folder in one flavor's game folder.
 pub fn addon_dir(flavor_dir: &Path) -> PathBuf {
-    let interface = child_any_case(flavor_dir, "Interface");
-    let addons = child_any_case(&interface, "AddOns");
-    child_any_case(&addons, FOLDER)
+    child_any_case(&addons_root(flavor_dir), FOLDER)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirKind {
+    Missing,
+    Foreign,
+    Owned {
+        version: String,
+        has_current_toc: bool,
+    },
+}
+
+fn inspect_dir(dir: &Path) -> DirKind {
+    if !dir.exists() {
+        return DirKind::Missing;
+    }
+    for toc_name in [TOC_FILE, LEGACY_TOC_FILE] {
+        let Ok(toc) = std::fs::read_to_string(dir.join(toc_name)) else {
+            continue;
+        };
+        let owned = toc_field(&toc, MARK).is_some() || toc_field(&toc, LEGACY_MARK).is_some();
+        if owned {
+            let version = toc_field(&toc, "## Version:").unwrap_or("0").to_owned();
+            let has_current_toc = toc_name == TOC_FILE && toc_field(&toc, MARK).is_some();
+            return DirKind::Owned {
+                version,
+                has_current_toc,
+            };
+        }
+    }
+    DirKind::Foreign
 }
 
 /// Where the addon stands in one flavor.
@@ -151,7 +190,7 @@ pub enum AddonState {
     Outdated {
         version: String,
     },
-    /// A `Nyx Agent` folder this app didn't write; left alone.
+    /// A `NyxAgent` folder this app didn't write; left alone.
     Foreign,
 }
 
@@ -162,34 +201,53 @@ impl AddonState {
 }
 
 pub fn state(flavor_dir: &Path) -> AddonState {
-    let dir = addon_dir(flavor_dir);
-    if !dir.exists() {
-        return AddonState::NotInstalled;
-    }
-    let Ok(toc) = std::fs::read_to_string(dir.join(TOC_FILE)) else {
-        return AddonState::Foreign;
-    };
-    if toc_field(&toc, MARK).is_none() {
-        return AddonState::Foreign;
-    }
-    let version = toc_field(&toc, "## Version:").unwrap_or("0").to_owned();
-    if version_key(&version) < version_key(bundled_version()) {
-        AddonState::Outdated { version }
-    } else {
-        AddonState::Current { version }
+    match inspect_dir(&addon_dir(flavor_dir)) {
+        DirKind::Foreign => AddonState::Foreign,
+        DirKind::Owned {
+            version,
+            has_current_toc,
+        } => {
+            if !has_current_toc || version_key(&version) < version_key(bundled_version()) {
+                AddonState::Outdated { version }
+            } else {
+                AddonState::Current { version }
+            }
+        }
+        DirKind::Missing => {
+            let addons = addons_root(flavor_dir);
+            for legacy in LEGACY_FOLDERS {
+                if let DirKind::Owned { version, .. } = inspect_dir(&child_any_case(&addons, legacy)) {
+                    return AddonState::Outdated { version };
+                }
+            }
+            AddonState::NotInstalled
+        }
     }
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("loadout-tmp");
+    let tmp = path.with_extension("nyx-tmp");
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
+fn remove_owned_files(dir: &Path, files: &[&str]) -> Result<(), String> {
+    for f in files {
+        let p = dir.join(f);
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
+        }
+    }
+    // Only an empty folder goes; anything else in it stays.
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
 /// Install (or update) the built-in addon into one flavor of an install.
 pub fn install(install: &Path, flavor_dir: &Path) -> Result<(), String> {
-    if state(flavor_dir) == AddonState::Foreign {
+    if inspect_dir(&addon_dir(flavor_dir)) == DirKind::Foreign {
         return Err(format!(
             "{} already holds an addon named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             addon_dir(flavor_dir).display()
@@ -202,31 +260,50 @@ pub fn install(install: &Path, flavor_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     write_file(&dir.join(LUA_FILE), LUA)?;
     // The toc goes last: a folder with the mark is a complete copy.
-    write_file(&dir.join(TOC_FILE), &toc_for(install))
+    write_file(&dir.join(TOC_FILE), &toc_for(install))?;
+    // Clean up any legacy files/folders owned by earlier versions of this app.
+    for old in [LEGACY_TOC_FILE, LEGACY_LUA_FILE] {
+        let p = dir.join(old);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let addons = addons_root(flavor_dir);
+    for legacy in LEGACY_FOLDERS {
+        let legacy_dir = child_any_case(&addons, legacy);
+        if matches!(inspect_dir(&legacy_dir), DirKind::Owned { .. }) {
+            let _ = remove_owned_files(
+                &legacy_dir,
+                &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE],
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Remove this app's copy from one flavor. Saved data in `WTF` stays.
 pub fn remove(flavor_dir: &Path) -> Result<(), String> {
-    match state(flavor_dir) {
-        AddonState::NotInstalled => Ok(()),
-        AddonState::Foreign => Err(format!(
+    let dir = addon_dir(flavor_dir);
+    if inspect_dir(&dir) == DirKind::Foreign {
+        return Err(format!(
             "{} is an addon Nyx Agent didn't install, so it was left alone.",
-            addon_dir(flavor_dir).display()
-        )),
-        AddonState::Current { .. } | AddonState::Outdated { .. } => {
-            let dir = addon_dir(flavor_dir);
-            for f in [TOC_FILE, LUA_FILE] {
-                let p = dir.join(f);
-                if p.exists() {
-                    std::fs::remove_file(&p)
-                        .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
-                }
-            }
-            // Only an empty folder goes; anything else in it stays.
-            let _ = std::fs::remove_dir(&dir);
-            Ok(())
+            dir.display()
+        ));
+    }
+    if matches!(inspect_dir(&dir), DirKind::Owned { .. }) {
+        remove_owned_files(&dir, &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE])?;
+    }
+    let addons = addons_root(flavor_dir);
+    for legacy in LEGACY_FOLDERS {
+        let legacy_dir = child_any_case(&addons, legacy);
+        if matches!(inspect_dir(&legacy_dir), DirKind::Owned { .. }) {
+            remove_owned_files(
+                &legacy_dir,
+                &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE],
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Bring an installed, older copy up to the built-in version. `Ok(true)`
@@ -280,10 +357,10 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
 
     #[test]
     fn the_built_in_addon_declares_its_saved_variable_and_version() {
-        assert_eq!(toc_field(TOC, "## SavedVariables:"), Some("LoadoutDB"));
+        assert_eq!(toc_field(TOC, "## SavedVariables:"), Some("NyxAgentDB"));
         assert_eq!(bundled_version(), "1.3.0");
         assert!(toc_field(TOC, MARK).is_some());
-        assert!(LUA.contains("LoadoutDB"));
+        assert!(LUA.contains("NyxAgentDB"));
         // Read-only: no protected or automation calls.
         for banned in [
             "CastSpell",
@@ -326,12 +403,12 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
 "),
             "{toc}"
         );
-        assert!(toc.contains("## SavedVariables: LoadoutDB\n"));
-        assert!(toc.ends_with("Loadout.lua\n"));
+        assert!(toc.contains("## SavedVariables: NyxAgentDB\n"));
+        assert!(toc.ends_with("NyxAgent.lua\n"));
     }
 
     #[test]
-    fn install_update_and_remove_touch_only_loadouts_own_copy() {
+    fn install_update_and_remove_touch_only_apps_own_copy() {
         let root = tmp("install");
         std::fs::write(root.join(".build.info"), BUILD_INFO).unwrap();
         let retail = root.join("_retail_");
@@ -345,11 +422,11 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
             }
         );
         assert_eq!(
-            std::fs::read_to_string(addon_dir(&retail).join("Loadout.lua")).unwrap(),
+            std::fs::read_to_string(addon_dir(&retail).join("NyxAgent.lua")).unwrap(),
             LUA
         );
         // An older copy is brought up to date; a current one is left.
-        let toc = addon_dir(&retail).join("Loadout.toc");
+        let toc = addon_dir(&retail).join("NyxAgent.toc");
         std::fs::write(
             &toc,
             TOC.replace(
@@ -375,14 +452,14 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
     }
 
     #[test]
-    fn a_loadout_folder_this_app_didnt_write_is_left_alone() {
+    fn a_nyxagent_folder_this_app_didnt_write_is_left_alone() {
         let root = tmp("foreign");
         let classic = root.join("_classic_");
         let dir = addon_dir(&classic);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("Loadout.toc"),
-            "## Interface: 11508\n## Title: Someone else's Loadout\n",
+            dir.join("NyxAgent.toc"),
+            "## Interface: 11508\n## Title: Someone else's NyxAgent\n",
         )
         .unwrap();
         assert_eq!(state(&classic), AddonState::Foreign);
@@ -390,9 +467,57 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         assert!(remove(&classic).is_err());
         assert_eq!(sync(&root, &classic), Ok(false));
         assert_eq!(
-            std::fs::read_to_string(dir.join("Loadout.toc")).unwrap(),
-            "## Interface: 11508\n## Title: Someone else's Loadout\n"
+            std::fs::read_to_string(dir.join("NyxAgent.toc")).unwrap(),
+            "## Interface: 11508\n## Title: Someone else's NyxAgent\n"
         );
+    }
+
+    #[test]
+    fn legacy_loadout_and_half_renamed_folders_migrate_and_spare_foreign() {
+        let root = tmp("legacy-wow");
+        std::fs::write(root.join(".build.info"), BUILD_INFO).unwrap();
+        let retail = root.join("_retail_");
+        let addons = retail.join("Interface/AddOns");
+        // App-owned `Loadout` copy from before the rebrand.
+        let legacy = addons.join("Loadout");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("Loadout.lua"), "-- old").unwrap();
+        std::fs::write(
+            legacy.join("Loadout.toc"),
+            "## Interface: 110207\n## Version: 1.2.0\n## X-Loadout-App: 1\nLoadout.lua\n",
+        )
+        .unwrap();
+        // Half-renamed `"Nyx Agent"` folder with `Loadout.toc`.
+        let half = addons.join("Nyx Agent");
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join("Loadout.lua"), "-- half").unwrap();
+        std::fs::write(
+            half.join("Loadout.toc"),
+            "## Interface: 110207\n## Version: 1.3.0\n## X-Loadout-App: 1\nLoadout.lua\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state(&retail),
+            AddonState::Outdated {
+                version: "1.2.0".into()
+            }
+        );
+        assert_eq!(sync(&root, &retail), Ok(true));
+        assert!(matches!(state(&retail), AddonState::Current { .. }));
+        assert!(addons.join("NyxAgent/NyxAgent.toc").is_file());
+        assert!(!legacy.exists());
+        assert!(!half.exists());
+
+        // A foreign `Loadout` folder is never touched by install or remove.
+        let classic = root.join("_classic_");
+        let foreign_legacy = classic.join("Interface/AddOns/Loadout");
+        std::fs::create_dir_all(&foreign_legacy).unwrap();
+        std::fs::write(foreign_legacy.join("Loadout.toc"), "## Title: Theirs\n").unwrap();
+        assert_eq!(state(&classic), AddonState::NotInstalled);
+        install(&root, &classic).unwrap();
+        assert!(foreign_legacy.join("Loadout.toc").is_file());
+        remove(&classic).unwrap();
+        assert!(foreign_legacy.join("Loadout.toc").is_file());
     }
 
     #[test]
@@ -421,10 +546,10 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         for f in ["_retail_", "_classic_", "_anniversary_", "_classic_era_"] {
             std::fs::create_dir_all(root.join(f).join("WTF")).unwrap();
         }
-        // Someone else's Nyx Agent folder in Classic Era stays as it is.
-        let foreign = root.join("_classic_era_/Interface/AddOns/Loadout");
+        // Someone else's NyxAgent folder in Classic Era stays as it is.
+        let foreign = root.join("_classic_era_/Interface/AddOns/NyxAgent");
         std::fs::create_dir_all(&foreign).unwrap();
-        std::fs::write(foreign.join("Loadout.toc"), "## Interface: 11509\n").unwrap();
+        std::fs::write(foreign.join("NyxAgent.toc"), "## Interface: 11509\n").unwrap();
         let done = install_all(&root);
         assert_eq!(
             done.iter()
@@ -470,23 +595,23 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         assert_eq!(names(&retail.join("interface")), vec!["Addons"]);
         assert_eq!(
             names(&retail.join("interface/Addons")),
-            vec!["Details", "Nyx Agent"]
+            vec!["Details", "NyxAgent"]
         );
-        assert!(addon_dir(&retail).join("Loadout.toc").is_file());
+        assert!(addon_dir(&retail).join("NyxAgent.toc").is_file());
         assert!(state(&retail).installed());
         // With no folder yet, the game's own spelling is used.
         let fresh = root.join("_ptr_");
         std::fs::create_dir_all(&fresh).unwrap();
-        assert_eq!(addon_dir(&fresh), fresh.join("Interface/AddOns/Loadout"));
+        assert_eq!(addon_dir(&fresh), fresh.join("Interface/AddOns/NyxAgent"));
     }
 
     #[test]
-    fn the_toc_shows_loadout_in_the_addon_menu() {
+    fn the_toc_shows_nyxagent_in_the_addon_menu() {
         assert_eq!(
             toc_field(TOC, "## AddonCompartmentFunc:"),
-            Some("Loadout_OnAddonCompartmentClick")
+            Some("NyxAgent_OnAddonCompartmentClick")
         );
-        assert!(LUA.contains("function Loadout_OnAddonCompartmentClick()"));
+        assert!(LUA.contains("function NyxAgent_OnAddonCompartmentClick()"));
         assert!(TOC.starts_with("## Interface:"));
         // Gold and item level read as 0 at logout, so the addon never
         // reads then.

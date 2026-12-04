@@ -388,6 +388,7 @@ pub fn setup(app: &AppHandle, loaded: &ShellSettings) {
             eprintln!("summon hotkey: {err}");
         }
     }
+    migrate_autostart(app);
 }
 
 fn on_click(app: &AppHandle, performed: &ActionPerformed) {
@@ -664,6 +665,201 @@ fn store(state: &ShellState, next: ShellSettings) -> Result<SettingsView, String
     Ok(crate::view(&next))
 }
 
+const LEGACY_WIN_OLD_AUTOSTART_NAME: &str = "GrokHub Shell";
+
+fn autostart_entry_owned(contents: &str) -> bool {
+    let lower = contents.to_ascii_lowercase();
+    lower.contains("--autostart")
+        || lower.contains("grokhub-shell")
+        || lower.contains("nyx-agent")
+        || lower.contains("nyxagent")
+        || lower.contains("loadout")
+}
+
+fn desktop_autostart_active(contents: &str) -> bool {
+    let mut hidden = false;
+    let mut enabled = true;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if let Some(v) = line.strip_prefix("Hidden=") {
+            hidden = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = line.strip_prefix("X-GNOME-Autostart-enabled=") {
+            enabled = !v.trim().eq_ignore_ascii_case("false");
+        }
+    }
+    !hidden && enabled
+}
+
+/// Migrate app-owned legacy Linux `.desktop` autostart files in `autostart_dir`.
+/// Enables the new entry first, then removes only app-owned legacy entries.
+/// Foreign files without an app marker are untouched.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn migrate_linux_autostart_in(
+    autostart_dir: &std::path::Path,
+    mut enable_new: impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut migrated = false;
+    for legacy_name in [
+        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        LEGACY_WIN_OLD_AUTOSTART_NAME,
+    ] {
+        let path = autostart_dir.join(format!("{legacy_name}.desktop"));
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !autostart_entry_owned(&contents) {
+            continue;
+        }
+        if desktop_autostart_active(&contents) {
+            enable_new()?;
+            migrated = true;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(migrated)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn remove_legacy_linux_autostart_in(autostart_dir: &std::path::Path) {
+    for legacy_name in [
+        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        LEGACY_WIN_OLD_AUTOSTART_NAME,
+    ] {
+        let path = autostart_dir.join(format!("{legacy_name}.desktop"));
+        if let Ok(contents) = std::fs::read_to_string(&path) {
+            if autostart_entry_owned(&contents) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_dir() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = xdg {
+        return Some(dir.join("autostart"));
+    }
+    grokhub_core::paths::user_home().map(|h| h.join(".config").join("autostart"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn migrate_macos_autostart_in(
+    launch_agents_dir: &std::path::Path,
+    mut enable_new: impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut migrated = false;
+    for legacy_name in [
+        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        LEGACY_WIN_OLD_AUTOSTART_NAME,
+    ] {
+        let path = launch_agents_dir.join(format!("{legacy_name}.plist"));
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !autostart_entry_owned(&contents) {
+            continue;
+        }
+        enable_new()?;
+        let _ = std::fs::remove_file(&path);
+        migrated = true;
+    }
+    Ok(migrated)
+}
+
+#[cfg(windows)]
+fn windows_reg_run_command(args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(args);
+    grokhub_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(2), 16 * 1024)
+}
+
+#[cfg(windows)]
+fn migrate_windows_autostart(enable_new: impl FnMut() -> Result<(), String>) {
+    let mut enable_new = enable_new;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    for legacy_name in [
+        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        LEGACY_WIN_OLD_AUTOSTART_NAME,
+    ] {
+        let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
+            continue;
+        };
+        if !autostart_entry_owned(&body) {
+            continue;
+        }
+        if enable_new().is_ok() {
+            let _ = windows_reg_run_command(&["delete", RUN_KEY, "/v", legacy_name, "/f"]);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_legacy_windows_autostart() {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    for legacy_name in [
+        grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+        LEGACY_WIN_OLD_AUTOSTART_NAME,
+    ] {
+        let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
+            continue;
+        };
+        if autostart_entry_owned(&body) {
+            let _ = windows_reg_run_command(&["delete", RUN_KEY, "/v", legacy_name, "/f"]);
+        }
+    }
+}
+
+fn migrate_autostart(app: &AppHandle) {
+    if !capabilities::current().autostart {
+        return;
+    }
+    let login = app.autolaunch();
+    let ensure_enabled = || -> Result<(), String> {
+        if !login.is_enabled().unwrap_or(false) {
+            login.enable().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux_autostart_dir() {
+        let _ = migrate_linux_autostart_in(&dir, ensure_enabled);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = grokhub_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
+        let _ = migrate_macos_autostart_in(&dir, ensure_enabled);
+    }
+    #[cfg(windows)]
+    migrate_windows_autostart(ensure_enabled);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let _ = ensure_enabled;
+}
+
+fn cleanup_legacy_autostart() {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux_autostart_dir() {
+        remove_legacy_linux_autostart_in(&dir);
+    }
+    #[cfg(windows)]
+    remove_legacy_windows_autostart();
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = grokhub_core::paths::user_home().map(|h| h.join("Library/LaunchAgents")) {
+        for legacy_name in [
+            grokhub_core::brand::LEGACY_AUTOSTART_NAME,
+            LEGACY_WIN_OLD_AUTOSTART_NAME,
+        ] {
+            let path = dir.join(format!("{legacy_name}.plist"));
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                if autostart_entry_owned(&contents) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 /// Settings → General → start at login, as the OS has it.
 #[tauri::command]
 pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
@@ -675,8 +871,18 @@ pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
 pub fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
     capabilities::needs(capabilities::current().autostart, "Start at login")?;
     let login = app.autolaunch();
-    if on { login.enable() } else { login.disable() }.map_err(|err| err.to_string())?;
-    login.is_enabled().map_err(|err| err.to_string())
+    if on {
+        login.enable().map_err(|err| err.to_string())?;
+        let active = login.is_enabled().map_err(|err| err.to_string())?;
+        if active {
+            cleanup_legacy_autostart();
+        }
+        Ok(active)
+    } else {
+        login.disable().map_err(|err| err.to_string())?;
+        cleanup_legacy_autostart();
+        login.is_enabled().map_err(|err| err.to_string())
+    }
 }
 
 /// Settings → General → the summon hotkey. Saved only once it is set.
@@ -1055,5 +1261,53 @@ mod tests {
         assert_eq!(unread_count(), 2);
         UNREAD_COUNT.store(0, Ordering::Relaxed);
         assert_eq!(unread_count(), 0);
+    }
+
+    #[test]
+    fn autostart_migration_creates_one_new_entry_and_spares_foreign_files() {
+        let root = std::env::temp_dir().join(format!("gh-autostart-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let old_desktop = root.join("Loadout.desktop");
+        let new_desktop = root.join(format!("{}.desktop", grokhub_core::brand::AUTOSTART_NAME));
+        std::fs::write(
+            &old_desktop,
+            "[Desktop Entry]\nName=Loadout\nExec=/usr/bin/grokhub-shell --autostart\n",
+        )
+        .unwrap();
+
+        let migrated = migrate_linux_autostart_in(&root, || {
+            std::fs::write(
+                &new_desktop,
+                "[Desktop Entry]\nName=Nyx Agent\nExec=/usr/bin/grokhub-shell --autostart\n",
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(migrated);
+        assert!(!old_desktop.exists(), "legacy Loadout entry should be removed");
+        assert!(new_desktop.is_file(), "Nyx Agent entry should be written");
+
+        // Disabling removes the new entry cleanly leaving zero app entries.
+        std::fs::remove_file(&new_desktop).unwrap();
+        remove_legacy_linux_autostart_in(&root);
+        assert!(!new_desktop.exists());
+        assert!(!old_desktop.exists());
+
+        // Foreign file with the same name is never touched.
+        std::fs::write(
+            &old_desktop,
+            "[Desktop Entry]\nName=Other Tool\nExec=/usr/bin/other-tool\n",
+        )
+        .unwrap();
+        let skipped = migrate_linux_autostart_in(&root, || {
+            panic!("foreign desktop entry must not enable autostart")
+        })
+        .unwrap();
+        assert!(!skipped);
+        assert!(old_desktop.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

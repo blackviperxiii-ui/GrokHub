@@ -122,7 +122,9 @@ pub struct StreamTarget {
 /// preferred/pinned, `chat` runs on this computer, or no credential is
 /// ready. Like the upload, the socket dials direct.
 pub fn target_for(config_dir: &Path, chat: &str) -> Option<StreamTarget> {
-    if let Some(url) = ws_loopback_override(std::env::var(TEST_WS_ENV).ok().as_deref()) {
+    if let Some(url) = ws_loopback_override(
+        grokhub_core::brand::env_var_compat("NYX_SHELL_STT_WS_URL", TEST_WS_ENV).as_deref(),
+    ) {
         return Some(StreamTarget {
             url,
             bearer: crate::credential::LOOPBACK_TEST_BEARER.into(),

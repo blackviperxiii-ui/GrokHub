@@ -210,7 +210,8 @@ fn parse_category(raw: &str) -> Result<ErrorCategory, String> {
 }
 
 fn commit_short() -> String {
-    option_env!("GROKHUB_SHELL_COMMIT")
+    option_env!("NYX_SHELL_COMMIT")
+        .or(option_env!("GROKHUB_SHELL_COMMIT"))
         .or(option_env!("GIT_COMMIT"))
         .unwrap_or("unknown")
         .chars()

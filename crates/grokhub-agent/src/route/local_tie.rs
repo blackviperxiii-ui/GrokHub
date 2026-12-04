@@ -162,7 +162,7 @@ mod tests {
     /// tied `sleep` from a thread that then ends, print its pid, and wait.
     #[test]
     fn tied_child_helper() {
-        if std::env::var_os(HELPER_ENV).is_none() {
+        if grokhub_core::brand::env_var_os_compat("NYX_TIE_HELPER", HELPER_ENV).is_none() {
             return;
         }
         let mut child = std::thread::spawn(|| {

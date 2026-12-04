@@ -108,14 +108,19 @@ pub fn plan_room(utterance: &str, home: &str) -> RoomPlan {
     } else {
         slug.clone()
     };
-    let root = format!("{}/GrokHub-Work/{workspace}", home.trim_end_matches('/'));
+    let root = format!(
+        "{}/{}/{}",
+        home.trim_end_matches('/'),
+        crate::brand::WORK_DIR_NAME,
+        workspace
+    );
     let quoted = sh_single(&root);
     let script = format!(
         "mkdir -p {quoted} && command -v hyprctl >/dev/null && hyprctl dispatch workspace name:{workspace} || true && command -v qdbus >/dev/null && qdbus org.kde.KWin /KWin org.kde.KWin.showDesktop false || true"
     );
     RoomPlan {
         slug,
-        project_rel: format!("GrokHub-Work/{workspace}"),
+        project_rel: format!("{}/{workspace}", crate::brand::WORK_DIR_NAME),
         workspace,
         host_script: script,
     }
@@ -498,9 +503,9 @@ mod tests {
         assert_eq!(plan_room("nul", "/home/user").workspace, "nul-room");
         assert_eq!(plan_room("COM1", "/home/user").workspace, "com1-room");
         assert_eq!(plan_room("com10", "/home/user").workspace, "com10");
-        assert_eq!(r.project_rel, "GrokHub-Work/docs");
+        assert_eq!(r.project_rel, "NyxAgent-Work/docs");
         assert!(
-            r.host_script.contains("'/home/user/GrokHub-Work/docs'"),
+            r.host_script.contains("'/home/user/NyxAgent-Work/docs'"),
             "bind path and mkdir must be the same folder: {}",
             r.host_script
         );

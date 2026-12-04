@@ -85,7 +85,9 @@ fn sockaddr(path: &Path) -> Result<libc::sockaddr_un, String> {
 pub fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        if std::env::var_os("GROKHUB_SANDBOX_NO_NETNS").is_some() {
+        if grokhub_core::brand::env_var_os_compat("NYX_SANDBOX_NO_NETNS", "GROKHUB_SANDBOX_NO_NETNS")
+            .is_some()
+        {
             return false;
         }
         let Ok(setup) = Setup::new(&[], None) else {

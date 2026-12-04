@@ -6,19 +6,25 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-/// Folder, keychain and app-id name. Stays on `GrokHub` until the migration
-/// phase flips it to [`NEW_INTERNAL_ID`].
-pub const INTERNAL_ID: &str = "GrokHub";
+/// Folder, keychain and app-id name.
+pub const INTERNAL_ID: &str = NEW_INTERNAL_ID;
 /// Target folder, keychain and app-id name for the Nyx Agent internal rename.
 pub const NEW_INTERNAL_ID: &str = "NyxAgent";
 /// Legacy folder, keychain and app-id name preserved for migration reads.
 pub const LEGACY_INTERNAL_ID: &str = "GrokHub";
+
+/// Default unbound workspace directory name under the user's home folder.
+pub const WORK_DIR_NAME: &str = "NyxAgent-Work";
+/// Legacy default workspace directory name preserved for migration and display.
+pub const LEGACY_WORK_DIR_NAME: &str = "GrokHub-Work";
 
 /// Target Tauri bundle identifier.
 pub const NEW_BUNDLE_ID: &str = "dev.nyxagent.shell";
 /// Legacy Tauri bundle identifier.
 pub const LEGACY_BUNDLE_ID: &str = "dev.grokhub.shell";
 
+/// Provider-keys keychain service name.
+pub const KEY_SERVICE_PROVIDERS: &str = NEW_KEY_SERVICE_PROVIDERS;
 /// Target provider-keys keychain service name.
 pub const NEW_KEY_SERVICE_PROVIDERS: &str = "NyxAgent provider keys";
 /// Legacy provider-keys keychain service name preserved for migration reads.
@@ -26,9 +32,9 @@ pub const LEGACY_KEY_SERVICE_PROVIDERS: &str = "GrokHub provider keys";
 
 /// Product names the app shipped under before, newest first. Folders named
 /// after the product (the user files folder) keep an existing older one.
-/// The Start at login entry's name (`~/.config/autostart/Loadout.desktop`,
-/// the `Loadout` value under Windows' Run key, the macOS launch agent).
-pub const AUTOSTART_NAME: &str = "Loadout";
+/// The Start at login entry's name (`~/.config/autostart/Nyx Agent.desktop`,
+/// the `Nyx Agent` value under Windows' Run key, the macOS launch agent).
+pub const AUTOSTART_NAME: &str = NEW_AUTOSTART_NAME;
 /// Target Start at login entry name for the Nyx Agent internal rename.
 pub const NEW_AUTOSTART_NAME: &str = "Nyx Agent";
 /// Legacy Start at login entry name removed during autostart migration.
@@ -182,14 +188,17 @@ mod tests {
 
     #[test]
     fn internal_id_stays_put() {
-        assert_eq!(INTERNAL_ID, "GrokHub");
+        assert_eq!(INTERNAL_ID, "NyxAgent");
         assert_eq!(NEW_INTERNAL_ID, "NyxAgent");
         assert_eq!(LEGACY_INTERNAL_ID, "GrokHub");
+        assert_eq!(WORK_DIR_NAME, "NyxAgent-Work");
+        assert_eq!(LEGACY_WORK_DIR_NAME, "GrokHub-Work");
         assert_eq!(NEW_BUNDLE_ID, "dev.nyxagent.shell");
         assert_eq!(LEGACY_BUNDLE_ID, "dev.grokhub.shell");
+        assert_eq!(KEY_SERVICE_PROVIDERS, "NyxAgent provider keys");
         assert_eq!(NEW_KEY_SERVICE_PROVIDERS, "NyxAgent provider keys");
         assert_eq!(LEGACY_KEY_SERVICE_PROVIDERS, "GrokHub provider keys");
-        assert_eq!(AUTOSTART_NAME, "Loadout");
+        assert_eq!(AUTOSTART_NAME, "Nyx Agent");
         assert_eq!(NEW_AUTOSTART_NAME, "Nyx Agent");
         assert_eq!(LEGACY_AUTOSTART_NAME, "Loadout");
         assert_eq!(LEGACY_PRODUCT_NAMES, &["Loadout", "GrokHub"]);
@@ -217,6 +226,32 @@ mod tests {
         unsafe {
             std::env::remove_var(new_k);
             std::env::remove_var(old_k);
+        }
+    }
+
+    #[test]
+    fn nyx_and_grokhub_channel_env_vars_resolve_identically() {
+        unsafe {
+            std::env::remove_var("NYX_CHANNEL");
+            std::env::remove_var("GROKHUB_CHANNEL");
+        }
+        assert_eq!(env_var_compat("NYX_CHANNEL", "GROKHUB_CHANNEL"), None);
+        unsafe { std::env::set_var("GROKHUB_CHANNEL", "beta") };
+        assert_eq!(
+            env_var_compat("NYX_CHANNEL", "GROKHUB_CHANNEL").as_deref(),
+            Some("beta")
+        );
+        unsafe {
+            std::env::remove_var("GROKHUB_CHANNEL");
+            std::env::set_var("NYX_CHANNEL", "beta");
+        }
+        assert_eq!(
+            env_var_compat("NYX_CHANNEL", "GROKHUB_CHANNEL").as_deref(),
+            Some("beta")
+        );
+        unsafe {
+            std::env::remove_var("NYX_CHANNEL");
+            std::env::remove_var("GROKHUB_CHANNEL");
         }
     }
 }

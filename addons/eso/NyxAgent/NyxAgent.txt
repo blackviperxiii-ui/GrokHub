@@ -4,7 +4,7 @@
 ## Version: 1.0.0
 ## AddOnVersion: 1
 ## APIVersion: 101047 101048
-## SavedVariables: LoadoutDB
-## X-Loadout-App: 1
+## SavedVariables: NyxAgentDB
+## X-Nyx-App: 1
 
-Loadout.lua
+NyxAgent.lua

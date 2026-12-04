@@ -1,7 +1,8 @@
 //! What the Nyx Agent Factorio mod wrote (`factorio_mod`), read back from
-//! `script-output/loadout/state.json` in Factorio's user folder. The file is
-//! data: it is size-capped, parsed as JSON and never run. A broken, partly
-//! written or too-big file reads as nothing.
+//! `script-output/nyx-agent/state.json` (with `script-output/loadout/state.json`
+//! fallback) in Factorio's user folder. The file is data: it is size-capped,
+//! parsed as JSON and never run. A broken, partly written or too-big file reads
+//! as nothing.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,11 @@ const MAX_FILE: u64 = 256 * 1024;
 
 /// The mod's file under Factorio's user folder.
 pub fn state_path(user_dir: &Path) -> PathBuf {
+    user_dir.join("script-output/nyx-agent/state.json")
+}
+
+/// Legacy pre-rebrand state file under Factorio's user folder.
+pub fn legacy_state_path(user_dir: &Path) -> PathBuf {
     user_dir.join("script-output/loadout/state.json")
 }
 
@@ -61,14 +67,23 @@ pub fn parse(text: &str) -> Option<FactorioState> {
     serde_json::from_str(text).ok()
 }
 
-/// Read the state file, size-capped.
-pub fn read(user_dir: &Path) -> Option<FactorioState> {
-    let path = state_path(user_dir);
-    let meta = std::fs::metadata(&path).ok()?;
+fn read_path(path: &Path) -> Option<FactorioState> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
     parse(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Read the state file, size-capped. Falls back to legacy
+/// `script-output/loadout/state.json` when the new file does not exist yet.
+pub fn read(user_dir: &Path) -> Option<FactorioState> {
+    let path = state_path(user_dir);
+    if path.exists() {
+        read_path(&path)
+    } else {
+        read_path(&legacy_state_path(user_dir))
+    }
 }
 
 /// `electronic-circuit` → `electronic circuit`.
@@ -239,6 +254,18 @@ mod tests {
         std::fs::write(&path, " ".repeat(MAX_FILE as usize + 1)).unwrap();
         assert_eq!(read(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Falls back to legacy `script-output/loadout/state.json` when new file is absent.
+        let legacy_dir = std::env::temp_dir().join(format!(
+            "loadout-factorio-legacy-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&legacy_dir);
+        let legacy_path = legacy_state_path(&legacy_dir);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, STATE).unwrap();
+        assert_eq!(read(&legacy_dir).map(|s| s.rockets), Some(1));
+        let _ = std::fs::remove_dir_all(&legacy_dir);
     }
 
     #[test]

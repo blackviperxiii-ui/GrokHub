@@ -1,5 +1,6 @@
-//! What the Nyx Agent WoW addon saved (`LoadoutDB`, see `wow_addon`), read
-//! back from `WTF/Account/<account>/SavedVariables/Loadout.lua`.
+//! What the Nyx Agent WoW addon saved (`NyxAgentDB` or legacy `LoadoutDB`,
+//! see `wow_addon`), read back from
+//! `WTF/Account/<account>/SavedVariables/NyxAgent.lua` (with `Loadout.lua` fallback).
 //!
 //! WoW writes saved variables as a Lua table literal. This reads that
 //! literal with a small parser (strings, numbers, booleans, nil, nested
@@ -493,7 +494,7 @@ pub fn from_db(db: &Value) -> WowSaved {
     out
 }
 
-/// The addon's saved-variables files in one flavor, one per account.
+/// The addon's saved-variables files in one flavor, one or more per account.
 pub fn saved_files(flavor_dir: &Path) -> Vec<PathBuf> {
     use crate::wow_addon::child_any_case as child;
     let Ok(rd) = std::fs::read_dir(child(&child(flavor_dir, "WTF"), "Account")) else {
@@ -501,7 +502,10 @@ pub fn saved_files(flavor_dir: &Path) -> Vec<PathBuf> {
     };
     let mut out: Vec<PathBuf> = rd
         .flatten()
-        .map(|e| child(&child(&e.path(), "SavedVariables"), "Loadout.lua"))
+        .flat_map(|e| {
+            let sv = child(&e.path(), "SavedVariables");
+            [child(&sv, "NyxAgent.lua"), child(&sv, "Loadout.lua")]
+        })
         .filter(|p| p.is_file())
         .collect();
     out.sort();
@@ -518,14 +522,20 @@ pub fn read_flavor(flavor_dir: &Path) -> WowSaved {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(db) = parse_saved(&text).get("LoadoutDB") {
-            let one = from_db(db);
-            out.characters.extend(one.characters);
-            out.events.extend(one.events);
+        let parsed = parse_saved(&text);
+        for key in ["NyxAgentDB", "LoadoutDB"] {
+            if let Some(db) = parsed.get(key) {
+                let one = from_db(db);
+                out.characters.extend(one.characters);
+                out.events.extend(one.events);
+            }
         }
     }
     out.characters
         .sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.name.cmp(&b.name)));
+    let mut seen = std::collections::HashSet::new();
+    out.characters
+        .retain(|c| seen.insert((c.name.clone(), c.realm.clone())));
     out.events.sort_by_key(|e| e.at);
     out
 }
@@ -853,6 +863,28 @@ OtherAddonDB = nil
         let names: Vec<&str> = saved.characters.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["New", "Testchar", "Alt"]);
         assert_eq!(saved.events.first().map(|e| e.kind.as_str()), Some("level"));
+
+        // Merging NyxAgent.lua + legacy Loadout.lua keeps newest record without duplicating.
+        let merge_root = std::env::temp_dir().join(format!("loadout-saved-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&merge_root);
+        let sv = merge_root.join("WTF/Account/ACC1/SavedVariables");
+        std::fs::create_dir_all(&sv).unwrap();
+        std::fs::write(
+            sv.join("Loadout.lua"),
+            r#"LoadoutDB = { ["characters"] = { ["Hero-Stormrage"] = { ["name"] = "Hero", ["realm"] = "Stormrage", ["level"] = 70, ["lastSeen"] = 100 }, ["Banker-Stormrage"] = { ["name"] = "Banker", ["realm"] = "Stormrage", ["level"] = 10, ["lastSeen"] = 50 } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sv.join("NyxAgent.lua"),
+            r#"NyxAgentDB = { ["characters"] = { ["Hero-Stormrage"] = { ["name"] = "Hero", ["realm"] = "Stormrage", ["level"] = 80, ["lastSeen"] = 200 } } }"#,
+        )
+        .unwrap();
+        let merged = read_flavor(&merge_root);
+        assert_eq!(merged.characters.len(), 2);
+        assert_eq!(merged.characters[0].name, "Hero");
+        assert_eq!(merged.characters[0].level, 80);
+        assert_eq!(merged.characters[1].name, "Banker");
+        let _ = std::fs::remove_dir_all(&merge_root);
     }
 
     #[test]

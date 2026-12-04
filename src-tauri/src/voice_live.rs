@@ -479,7 +479,7 @@ struct TtsTarget {
 
 /// The loopback mock in tests, else xAI with Grok sign-in or the saved API key.
 fn tts_target() -> Option<TtsTarget> {
-    let test = std::env::var(TEST_TTS_ENV).ok();
+    let test = grokhub_core::brand::env_var_compat("NYX_SHELL_TTS_URL", TEST_TTS_ENV);
     if let Some(url) = crate::voice::loopback_override(test.as_deref()) {
         return Some(TtsTarget {
             url,
@@ -500,7 +500,7 @@ fn tts_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv {
     grokhub_agent::route::connectivity::sync_from_core();
     VoiceEnv {
         loopback_override: crate::voice::loopback_override(
-            std::env::var(TEST_TTS_ENV).ok().as_deref(),
+            grokhub_core::brand::env_var_compat("NYX_SHELL_TTS_URL", TEST_TTS_ENV).as_deref(),
         )
         .is_some(),
         offline_only: grokhub_core::offline::enabled(),

@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 /// File name under the config dir.
 pub const OFFLINE_FILE: &str = "offline.toml";
 /// `1` (or `true`) forces Offline only on for this process.
-pub const OFFLINE_ENV: &str = "GROKHUB_OFFLINE_ONLY";
+pub const OFFLINE_ENV: &str = "NYX_OFFLINE_ONLY";
+/// Legacy env var preserved for `OFFLINE_ENV` compatibility.
+pub const LEGACY_OFFLINE_ENV: &str = "GROKHUB_OFFLINE_ONLY";
 
 /// What every refused call says (chat, MCP rows, downloads, updates).
 pub static OFFLINE_MSG: LazyLock<&'static str> = LazyLock::new(|| {
@@ -73,7 +75,7 @@ impl From<OfflineError> for String {
 }
 
 fn env_forced() -> bool {
-    std::env::var(OFFLINE_ENV)
+    crate::brand::env_var_compat(OFFLINE_ENV, LEGACY_OFFLINE_ENV)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         .unwrap_or(false)
 }
@@ -508,5 +510,38 @@ mod tests {
         fs::write(dir.join(OFFLINE_FILE), "offline_only = [").unwrap();
         assert!(!read_from(&dir), "a broken file is off");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_env_compat_accepts_nyx_and_grokhub_equally() {
+        assert_eq!(OFFLINE_ENV, "NYX_OFFLINE_ONLY");
+        assert_eq!(LEGACY_OFFLINE_ENV, "GROKHUB_OFFLINE_ONLY");
+        let prev_new = std::env::var_os(OFFLINE_ENV);
+        let prev_old = std::env::var_os(LEGACY_OFFLINE_ENV);
+        unsafe {
+            std::env::remove_var(OFFLINE_ENV);
+            std::env::remove_var(LEGACY_OFFLINE_ENV);
+        }
+        assert!(!env_forced());
+
+        unsafe { std::env::set_var(LEGACY_OFFLINE_ENV, "1") };
+        assert!(env_forced());
+
+        unsafe {
+            std::env::remove_var(LEGACY_OFFLINE_ENV);
+            std::env::set_var(OFFLINE_ENV, "1");
+        }
+        assert!(env_forced());
+
+        unsafe {
+            match prev_new {
+                Some(v) => std::env::set_var(OFFLINE_ENV, v),
+                None => std::env::remove_var(OFFLINE_ENV),
+            }
+            match prev_old {
+                Some(v) => std::env::set_var(LEGACY_OFFLINE_ENV, v),
+                None => std::env::remove_var(LEGACY_OFFLINE_ENV),
+            }
+        }
     }
 }

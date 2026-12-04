@@ -24,6 +24,25 @@ pub trait Backend {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
     fn delete(&self, account: &str) -> Result<(), String>;
+
+    /// Legacy service backend to migrate from on read when an entry exists under
+    /// an earlier internal name (`GrokHub` / `GrokHub provider keys`), and to clear
+    /// on delete so deleted secrets cannot resurrect from the old service.
+    fn legacy_backend(&self) -> Option<Box<dyn Backend + '_>> {
+        None
+    }
+}
+
+/// Legacy keychain service name preserved for verified read-through migration
+/// when reading entries stored under a renamed service.
+pub fn legacy_service_for(service: &str) -> Option<&'static str> {
+    if service == grokhub_core::brand::NEW_INTERNAL_ID {
+        Some(grokhub_core::brand::LEGACY_INTERNAL_ID)
+    } else if service == grokhub_core::brand::NEW_KEY_SERVICE_PROVIDERS {
+        Some(grokhub_core::brand::LEGACY_KEY_SERVICE_PROVIDERS)
+    } else {
+        None
+    }
 }
 
 /// System keychain entries for `service`, with caller-chosen error wording.
@@ -71,6 +90,11 @@ impl Backend for OsBackend {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err((self.map_err)(err)),
         }
+    }
+
+    fn legacy_backend(&self) -> Option<Box<dyn Backend + '_>> {
+        legacy_service_for(self.service)
+            .map(|legacy| Box::new(Self::new(legacy, self.map_err)) as Box<dyn Backend>)
     }
 }
 
@@ -154,8 +178,7 @@ fn clear_chunks(backend: &dyn Backend, base: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the full secret for `account`. A legacy single entry wins over chunks.
-pub fn get(backend: &dyn Backend, account: &str) -> Result<Option<String>, String> {
+fn get_raw(backend: &dyn Backend, account: &str) -> Result<Option<String>, String> {
     if let Some(v) = backend.get(account)? {
         if !v.trim().is_empty() {
             return Ok(Some(v));
@@ -187,6 +210,57 @@ pub fn get(backend: &dyn Backend, account: &str) -> Result<Option<String>, Strin
     }
 }
 
+fn delete_raw(backend: &dyn Backend, account: &str) -> Result<(), String> {
+    backend.delete(account)?;
+    clear_chunks(backend, account)?;
+    Ok(())
+}
+
+/// Read `account` from `new`, falling back to `legacy`. When found only in
+/// `legacy`, copy to `new` and read back to verify before returning, keeping the
+/// legacy entry intact unless write + read-back verification succeeds.
+pub fn get_with_migration(
+    new: &dyn Backend,
+    legacy: &dyn Backend,
+    account: &str,
+) -> Result<Option<String>, String> {
+    if let Some(v) = get_raw(new, account)? {
+        return Ok(Some(v));
+    }
+    let Some(old_val) = get_raw(legacy, account)? else {
+        return Ok(None);
+    };
+    if set(new, account, &old_val).is_ok() {
+        if let Ok(Some(verified)) = get_raw(new, account) {
+            if verified == old_val {
+                let _ = delete_raw(legacy, account);
+            }
+        }
+    }
+    Ok(Some(old_val))
+}
+
+/// Remove `account` from both `new` and `legacy` stores so a deleted secret
+/// never resurrects from the legacy service.
+pub fn delete_with_migration(
+    new: &dyn Backend,
+    legacy: &dyn Backend,
+    account: &str,
+) -> Result<(), String> {
+    let first = delete_raw(new, account);
+    let second = delete_raw(legacy, account);
+    first.and(second)
+}
+
+/// Read the full secret for `account`, migrating automatically from `legacy_backend`
+/// when configured. A legacy single entry wins over chunks.
+pub fn get(backend: &dyn Backend, account: &str) -> Result<Option<String>, String> {
+    if let Some(legacy) = backend.legacy_backend() {
+        return get_with_migration(backend, &*legacy, account);
+    }
+    get_raw(backend, account)
+}
+
 /// Store `value` under `account`, splitting when it exceeds the platform limit.
 pub fn set(backend: &dyn Backend, account: &str, value: &str) -> Result<(), String> {
     if utf16_units(value) <= PLATFORM_UTF16_LIMIT {
@@ -205,11 +279,13 @@ pub fn set(backend: &dyn Backend, account: &str, value: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Remove the single entry and every chunk for `account`.
+/// Remove the single entry and every chunk for `account` (and any legacy
+/// service entry paired with `backend`).
 pub fn delete(backend: &dyn Backend, account: &str) -> Result<(), String> {
-    backend.delete(account)?;
-    clear_chunks(backend, account)?;
-    Ok(())
+    if let Some(legacy) = backend.legacy_backend() {
+        return delete_with_migration(backend, &*legacy, account);
+    }
+    delete_raw(backend, account)
 }
 
 #[cfg(test)]
@@ -388,5 +464,88 @@ mod tests {
         assert!((got.as_deref()) == (Some(secret.as_str())));
         delete(&backend, &account).expect("delete");
         assert!(get(&backend, &account).expect("get after delete").is_none());
+    }
+
+    #[test]
+    fn legacy_service_mapping_covers_both_services() {
+        assert_eq!(legacy_service_for("NyxAgent"), Some("GrokHub"));
+        assert_eq!(
+            legacy_service_for("NyxAgent provider keys"),
+            Some("GrokHub provider keys")
+        );
+        assert_eq!(legacy_service_for("GrokHub"), None);
+    }
+
+    #[test]
+    fn get_with_migration_copies_verifies_and_spares_legacy_until_verified() {
+        let legacy = Mem::default();
+        let new = Mem::default();
+        set(&legacy, "provider-openrouter", "sk-legacy-123").unwrap();
+
+        // Read migrates old entry to new service, verifies read-back, then clears legacy.
+        assert_eq!(
+            get_with_migration(&new, &legacy, "provider-openrouter")
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-123")
+        );
+        assert_eq!(
+            get(&new, "provider-openrouter").unwrap().as_deref(),
+            Some("sk-legacy-123")
+        );
+        assert!(get(&legacy, "provider-openrouter").unwrap().is_none());
+
+        // Chunked long secret under legacy service also migrates intact.
+        let long_secret: String = "K".repeat(PLATFORM_UTF16_LIMIT + 90);
+        set(&legacy, "shell-xai-oauth", &long_secret).unwrap();
+        assert_eq!(
+            get_with_migration(&new, &legacy, "shell-xai-oauth")
+                .unwrap()
+                .as_deref(),
+            Some(long_secret.as_str())
+        );
+        assert_eq!(
+            get(&new, "shell-xai-oauth").unwrap().as_deref(),
+            Some(long_secret.as_str())
+        );
+        assert!(get(&legacy, "shell-xai-oauth").unwrap().is_none());
+
+        // If writing new fails, legacy stays intact and the secret is still returned.
+        struct FailingNew;
+        impl Backend for FailingNew {
+            fn get(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn set(&self, _account: &str, _value: &str) -> Result<(), String> {
+                Err("locked keychain".into())
+            }
+            fn delete(&self, _account: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        set(&legacy, "shell-console-key", "console-old").unwrap();
+        assert_eq!(
+            get_with_migration(&FailingNew, &legacy, "shell-console-key")
+                .unwrap()
+                .as_deref(),
+            Some("console-old")
+        );
+        assert_eq!(
+            get(&legacy, "shell-console-key").unwrap().as_deref(),
+            Some("console-old"),
+            "legacy entry must never be deleted when new store write fails"
+        );
+
+        // When both exist, new wins and delete clears both stores.
+        set(&new, "shell-console-key", "console-new").unwrap();
+        assert_eq!(
+            get_with_migration(&new, &legacy, "shell-console-key")
+                .unwrap()
+                .as_deref(),
+            Some("console-new")
+        );
+        delete_with_migration(&new, &legacy, "shell-console-key").unwrap();
+        assert!(get_with_migration(&new, &legacy, "shell-console-key").unwrap().is_none());
+        assert!(get(&legacy, "shell-console-key").unwrap().is_none());
     }
 }

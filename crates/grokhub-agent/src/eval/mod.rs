@@ -124,7 +124,7 @@ pub fn imagine_send_count() -> u64 {
 /// Parse harness flags. `--live` is gated here (key + budget) before a client
 /// is built; dry-run stays the default.
 pub fn parse_args(args: &[String]) -> Result<Opts, String> {
-    let key = std::env::var(LIVE_KEY).ok();
+    let key = grokhub_core::brand::env_var_compat("NYX_EVAL_API_KEY", LIVE_KEY);
     parse_args_with_key(args, key.as_deref())
 }
 
@@ -251,7 +251,7 @@ pub fn run_suite(opts: &Opts) -> Vec<ItemResult> {
 /// Opt-in live path: builds an [`XaiClient`] from `GROKHUB_EVAL_API_KEY` and
 /// runs under the dollar/token budget cap. Never called from default PR CI.
 pub fn run_live_suite(opts: &Opts) -> LiveSuite {
-    let key = std::env::var(LIVE_KEY).unwrap_or_default();
+    let key = grokhub_core::brand::env_var_compat("NYX_EVAL_API_KEY", LIVE_KEY).unwrap_or_default();
     let budget_ticks = live_budget_ticks(opts.budget_cents.unwrap_or(0));
     let client = Arc::new(XaiClient::new(
         key.trim(),

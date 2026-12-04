@@ -30,7 +30,9 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// `GROKHUB_SANDBOX_NO_SEATBELT=1` turns it off.
 #[cfg(target_os = "macos")]
 pub fn available() -> bool {
-    std::env::var_os("GROKHUB_SANDBOX_NO_SEATBELT").is_none() && Path::new(SANDBOX_EXEC).is_file()
+    grokhub_core::brand::env_var_os_compat("NYX_SANDBOX_NO_SEATBELT", "GROKHUB_SANDBOX_NO_SEATBELT")
+        .is_none()
+        && Path::new(SANDBOX_EXEC).is_file()
 }
 
 /// A string literal in the profile language.

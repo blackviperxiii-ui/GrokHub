@@ -984,7 +984,7 @@ pub fn wall_curate_seed(gifs: &[WallGif]) -> u64 {
 pub fn imagine_dest(project: Option<&str>) -> String {
     match project.filter(|s| !s.is_empty()) {
         Some(p) => format!("{p}/imagine"),
-        None => "GrokHub-Work/imagine".into(),
+        None => format!("{}/imagine", crate::brand::WORK_DIR_NAME),
     }
 }
 
@@ -1845,7 +1845,7 @@ mod tests {
             media_ext_from_bytes(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0], "mp4"),
             "webm"
         );
-        assert_eq!(imagine_dest(None), "GrokHub-Work/imagine");
+        assert_eq!(imagine_dest(None), "NyxAgent-Work/imagine");
         assert_eq!(
             extract_imagine_prompt("ok\nIMAGINE_PROMPT: a cabin at night\n").as_deref(),
             Some("a cabin at night")

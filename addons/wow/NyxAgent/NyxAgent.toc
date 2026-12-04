@@ -4,8 +4,8 @@
 ## Author: Nyx Agent
 ## Version: 1.3.0
 ## IconTexture: Interface\Icons\INV_Misc_Note_01
-## AddonCompartmentFunc: Loadout_OnAddonCompartmentClick
-## SavedVariables: LoadoutDB
-## X-Loadout-App: 1
+## AddonCompartmentFunc: NyxAgent_OnAddonCompartmentClick
+## SavedVariables: NyxAgentDB
+## X-Nyx-App: 1
 
-Loadout.lua
+NyxAgent.lua

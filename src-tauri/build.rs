@@ -35,10 +35,23 @@ fn newest_stable_tag(tags: &str) -> Option<&str> {
     best.map(|(_, t)| t)
 }
 
-/// The shell's channel and beta number: `GROKHUB_CHANNEL` wins, else a `beta` checkout builds as beta, and
+/// The shell's channel and beta number: `NYX_CHANNEL` (or legacy `GROKHUB_CHANNEL`) wins, else a `beta` checkout builds as beta, and
 /// N counts commits since the newest stable tag (0 without tags). The shell
 /// updater (src/shell_update.rs) compares releases against this version.
+fn resolve_channel(new_val: Option<&str>, legacy_val: Option<&str>, branch: &str) -> &'static str {
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| matches!(*s, "beta" | "stable"))
+    }
+    match clean(new_val).or_else(|| clean(legacy_val)) {
+        Some("beta") => "beta",
+        Some("stable") => "stable",
+        _ if branch == "beta" => "beta",
+        _ => "stable",
+    }
+}
+
 fn build_info(manifest: &Path) {
+    println!("cargo:rerun-if-env-changed=NYX_CHANNEL");
     println!("cargo:rerun-if-env-changed=GROKHUB_CHANNEL");
     let root = manifest.join("..");
     let version = root.join("VERSION");
@@ -47,16 +60,9 @@ fn build_info(manifest: &Path) {
         .map(|v| v.trim().to_string())
         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
     let branch = git(&root, &["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default();
-    let channel = match std::env::var("GROKHUB_CHANNEL")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("beta") => "beta",
-        Some("stable") => "stable",
-        _ if branch == "beta" => "beta",
-        _ => "stable",
-    };
+    let new_channel = std::env::var("NYX_CHANNEL").ok();
+    let legacy_channel = std::env::var("GROKHUB_CHANNEL").ok();
+    let channel = resolve_channel(new_channel.as_deref(), legacy_channel.as_deref(), &branch);
     let n = if channel == "beta" {
         git(&root, &["tag", "-l", "v*"])
             .and_then(|tags| {
