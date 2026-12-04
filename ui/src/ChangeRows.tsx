@@ -9,7 +9,7 @@ import {
   type ChangeRowsView,
 } from "./changeRowsApi";
 import { ConfirmRow } from "./ui";
-import "./Code.css";
+import "./features/code/Code.css";
 
 /** Undo, Keep and Restore answer a pointer click only: Enter or Space on a focused pill does nothing. */
 function pointer(e: MouseEvent) {

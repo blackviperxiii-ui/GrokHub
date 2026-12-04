@@ -9,7 +9,7 @@ import {
   type LiveView,
 } from "./api";
 import { useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const START_FIX = "Start fix";
 export const STOP_FIX = "Stop fix";

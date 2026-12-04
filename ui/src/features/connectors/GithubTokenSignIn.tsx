@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { PRODUCT_NAME } from "./brand";
-import { openExternal } from "./external";
+import { PRODUCT_NAME } from "../../brand";
+import { openExternal } from "../../external";
 
 /** GitHub's token page with the name and the scopes the GitHub connector
  * needs filled in, so making a token is one tap and one click on GitHub. */

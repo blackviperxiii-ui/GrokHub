@@ -2,7 +2,7 @@
 // suggested apps (MCP Connectors), skills, local-model offer, IDE import,
 // sandbox confirmation (never turns it off), first task, and a short tour.
 import { useCallback, useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   addCatalogConnector,
   connectorCatalog,

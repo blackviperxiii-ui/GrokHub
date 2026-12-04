@@ -27,7 +27,7 @@ import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useModalFocus, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
 export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot something worth doing.";

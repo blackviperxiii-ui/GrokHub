@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ReactionEntry } from "./api";
+import type { ReactionEntry } from "../../api";
 
 export const QUICK_REACTIONS = ["🔥", "❤️", "👍", "😂", "🤔", "👎", "😡"] as const;
 

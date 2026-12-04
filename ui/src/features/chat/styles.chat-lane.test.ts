@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import RAW_CSS from "./styles.css?raw";
+import RAW_CSS from "../../styles.css?raw";
 
 // Order 0.11774: the conversation fills its chat column instead of sitting in a
 // centered 96ch lane. ui/e2e/layout-sweep.mjs measures the same thing in a real

@@ -13,7 +13,7 @@ import { ago } from "./Devices";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
-import "./Fleet.css";
+import "./features/fleet/Fleet.css";
 
 /** Machines re-read this often while the page shows, so a computer that went to sleep dims. */
 export const MACHINES_MS = 60_000;

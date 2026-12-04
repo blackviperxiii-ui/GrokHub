@@ -165,7 +165,7 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
-import { MessageActionBar, ReactionPills } from "./EmojiPicker";
+import { MessageActionBar, ReactionPills } from "./features/chat/EmojiPicker";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:

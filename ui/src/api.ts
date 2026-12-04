@@ -9,7 +9,7 @@ import {
   subscribe,
   type UnlistenFn,
 } from "./transport";
-import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./apiTypes";
+import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
 

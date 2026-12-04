@@ -31,7 +31,7 @@ import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
 import { inShell } from "./transport";
 import { PageHead, useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 /** How often the page reads the queue again while it is on screen. */
 export const POLL_MS = 2000;

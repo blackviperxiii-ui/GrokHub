@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   approveCompanion,
   forgetAllDevices,

@@ -1,6 +1,6 @@
 // Single source of truth for top-level views: ids, labels, capability gating,
 // tab/palette order, dock eligibility, and lazy page loaders.
-import type { Capabilities } from "./api";
+import type { Capabilities } from "../../api";
 
 export type View =
   | "home"
@@ -112,27 +112,27 @@ export function dockableViews(caps: Capabilities): View[] {
 // load the first time they open, and again in the background once the app is
 // idle so that first click does not wait on the network or disk.
 export const VIEW_LOADERS = {
-  agents: () => import("./Agents").then((m) => ({ default: m.Agents })),
-  code: () => import("./Code").then((m) => ({ default: m.Code })),
-  command: () => import("./CommandBox").then((m) => ({ default: m.CommandBox })),
-  connectors: () => import("./Connectors").then((m) => ({ default: m.Connectors })),
-  marketplace: () => import("./Marketplace").then((m) => ({ default: m.Marketplace })),
-  devices: () => import("./Devices").then((m) => ({ default: m.Devices })),
-  fleet: () => import("./Fleet").then((m) => ({ default: m.Fleet })),
-  journal: () => import("./Journal").then((m) => ({ default: m.Journal })),
-  meetings: () => import("./Meetings").then((m) => ({ default: m.Meetings })),
-  workboard: () => import("./Workboard").then((m) => ({ default: m.Workboard })),
-  history: () => import("./History").then((m) => ({ default: m.History })),
-  home: () => import("./Home").then((m) => ({ default: m.Home })),
-  library: () => import("./Library").then((m) => ({ default: m.Library })),
-  memory: () => import("./Memory").then((m) => ({ default: m.Memory })),
-  mods: () => import("./Mods").then((m) => ({ default: m.Mods })),
-  objectives: () => import("./Objectives").then((m) => ({ default: m.Objectives })),
-  skills: () => import("./Skills").then((m) => ({ default: m.Skills })),
-  team: () => import("./Team").then((m) => ({ default: m.Team })),
-  pulse: () => import("./Pulse").then((m) => ({ default: m.Pulse })),
-  settings: () => import("./Settings").then((m) => ({ default: m.Settings })),
-  updates: () => import("./UpdatesDrivers").then((m) => ({ default: m.UpdatesDrivers })),
+  agents: () => import("../../Agents").then((m) => ({ default: m.Agents })),
+  code: () => import("../../Code").then((m) => ({ default: m.Code })),
+  command: () => import("../../CommandBox").then((m) => ({ default: m.CommandBox })),
+  connectors: () => import("../../Connectors").then((m) => ({ default: m.Connectors })),
+  marketplace: () => import("../../Marketplace").then((m) => ({ default: m.Marketplace })),
+  devices: () => import("../../Devices").then((m) => ({ default: m.Devices })),
+  fleet: () => import("../../Fleet").then((m) => ({ default: m.Fleet })),
+  journal: () => import("../../Journal").then((m) => ({ default: m.Journal })),
+  meetings: () => import("../../Meetings").then((m) => ({ default: m.Meetings })),
+  workboard: () => import("../../Workboard").then((m) => ({ default: m.Workboard })),
+  history: () => import("../../History").then((m) => ({ default: m.History })),
+  home: () => import("../../Home").then((m) => ({ default: m.Home })),
+  library: () => import("../../Library").then((m) => ({ default: m.Library })),
+  memory: () => import("../../Memory").then((m) => ({ default: m.Memory })),
+  mods: () => import("../../Mods").then((m) => ({ default: m.Mods })),
+  objectives: () => import("../../Objectives").then((m) => ({ default: m.Objectives })),
+  skills: () => import("../../Skills").then((m) => ({ default: m.Skills })),
+  team: () => import("../../Team").then((m) => ({ default: m.Team })),
+  pulse: () => import("../../Pulse").then((m) => ({ default: m.Pulse })),
+  settings: () => import("../../Settings").then((m) => ({ default: m.Settings })),
+  updates: () => import("../../UpdatesDrivers").then((m) => ({ default: m.UpdatesDrivers })),
 } as const;
 
 export function preloadViews(): void {

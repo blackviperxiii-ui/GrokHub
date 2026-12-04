@@ -13,7 +13,7 @@ import {
 import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
 import { ago } from "./ago";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const ROUTINES_NOTE =
   "Routines are fixed steps saved from a chat turn. They run with no model unless a step needs one, so they're fast and cheap.";

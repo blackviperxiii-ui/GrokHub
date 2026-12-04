@@ -20,7 +20,7 @@ import {
 import { ago } from "./Devices";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
-import "./Team.css";
+import "./features/team/Team.css";
 
 export const KINDS: { kind: AgentKind; label: string; hint: string }[] = [
   { kind: "role", label: "Role", hint: "A job to hand off, like research or writing." },

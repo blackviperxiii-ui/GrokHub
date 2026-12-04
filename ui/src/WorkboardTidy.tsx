@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getWorkboardTidy, setWorkboardTidy, type BoardTidy } from "./api";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const TIDY_NOTE =
   "Cards are archived on their own: after 30 days with no activity, or after a day for an agent's finished card you never opened.";

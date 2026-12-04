@@ -729,12 +729,17 @@ fn set_dock_panels(state: State<'_, ShellState>, on: bool) -> Result<SettingsVie
 
 /// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
 #[tauri::command]
-fn set_grok_cli_proxy(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
+async fn set_grok_cli_proxy(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<SettingsView, String> {
     let next = ShellSettings {
         grok_cli_proxy: on,
         ..current(&state)
     };
-    settings::save(&state.config_dir, &next)?;
+    let dir = state.config_dir.clone();
+    let saved_next = next.clone();
+    off_main(move || settings::save(&dir, &saved_next)).await??;
     nyx_agent::providers::grok_cli_proxy::set_enabled(on);
     if on {
         nyx_agent::providers::grok_cli_proxy::clear_pause();

@@ -9,7 +9,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const PLAYBOOKS_NOTE =
   "How the agent works through a task: look first, then safe steps, then risky ones, with a backup, a check and a way back. Risky steps run on their rails or are refused with the reason; nothing waits for your OK.";

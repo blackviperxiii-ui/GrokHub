@@ -57,7 +57,7 @@ import { VstackSyncBar } from "./VstackSync";
 import { StatusLine, useNote } from "./ui";
 import { DiffView, readDiffLayout, writeDiffLayout } from "./features/diff/DiffView";
 import { DIFF_RANGES, type DiffLayout, type DiffRange } from "./features/diff/diffModel";
-import "./Code.css";
+import "./features/code/Code.css";
 
 /** Right-column panes (former under-stack panels). */
 export type CodeSideTab = "projects" | "editor" | "tests" | "skills" | "helpers" | "settings";

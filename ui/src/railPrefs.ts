@@ -1,7 +1,7 @@
 /** Sidebar prefs: pins, and which sections are folded.
  * Kept in localStorage so the rail remembers without a shell.json bump.
  * A legacy `mode` field is ignored. */
-import type { View } from "./viewRegistry";
+import type { View } from "./features/views/viewRegistry";
 
 export type RailSectionId = "core" | "work" | "make" | "you" | "pc";
 

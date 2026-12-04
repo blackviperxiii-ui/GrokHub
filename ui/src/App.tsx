@@ -96,7 +96,7 @@ import {
   isDockable,
   preloadViews,
   type View,
-} from "./viewRegistry";
+} from "./features/views/viewRegistry";
 import { AutoNote, FirstRun, useAutoSetup } from "./AutoSetup";
 import { FirstRunV2 } from "./FirstRunV2";
 import { OnboardStage } from "./GetToKnowYou";

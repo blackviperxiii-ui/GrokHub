@@ -12,7 +12,7 @@ import {
 } from "./api";
 import { CodeSecrets } from "./CodeSecrets";
 import { Toggle } from "./Toggle";
-import "./Code.css";
+import "./features/code/Code.css";
 
 export const CODE_SETTINGS_NOTE =
   "Tests, deploys, pushes and PRs run when you click them, with no confirm. The rules below decide what can run.";

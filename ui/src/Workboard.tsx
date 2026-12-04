@@ -51,7 +51,7 @@ import {
   laneOf,
   type DragTarget,
 } from "./features/workboard-drag/dragTargets";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
