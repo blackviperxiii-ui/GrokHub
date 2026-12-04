@@ -14,10 +14,13 @@ const desktop = vi.hoisted(() => ({
   call: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
-vi.mock("./api", async () => {
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return {
   ...chatTabApiStubs(),
+  nyxLook: actual.nyxLook,
+  nyxTiles: actual.nyxTiles,
   quickChips: () => Promise.resolve([]),
   chipOutcome: () => Promise.resolve(true),
   sendChat: api.sendChat,

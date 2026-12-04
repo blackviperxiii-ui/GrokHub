@@ -57,7 +57,7 @@ import { Chat, newConversationId, type Prefill } from "./Chat";
 import { useChipRow } from "./Chips";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
-import { NO_SOURCES, Palette, VIEW_LABELS, hasPage, type PaletteAction, type View } from "./Palette";
+import { NO_SOURCES, Palette, type PaletteAction } from "./Palette";
 import { COMPOSER_SLASH, shellKeys, type CommandRunners } from "./paletteCommands";
 import {
   loadRailPrefs,
@@ -78,74 +78,53 @@ import { ChatLeft, ChatSide, ChatSnapshot } from "./ChatSide";
 import { StatusPills } from "./StatusPills";
 import { ChatTabMenu, ClearChatDialog } from "./ClearChat";
 import {
-  DOCKABLE,
   Dock,
   cleanLayout,
   cycleFocus,
   emptyLayout,
   focusPage,
   focusedPage,
-  isDockable,
 } from "./Dock";
+import {
+  NON_DOCKABLE_VIEWS,
+  VIEW_LABELS,
+  VIEW_LOADERS,
+  VIEW_ORDER,
+  dockableViews,
+  hasPage,
+  isDockable,
+  preloadViews,
+  type View,
+} from "./viewRegistry";
 import { AutoNote, FirstRun, useAutoSetup } from "./AutoSetup";
 import { FirstRunV2 } from "./FirstRunV2";
 import { OnboardStage } from "./GetToKnowYou";
 import { WindowControls } from "./WindowControls";
 
-// Chat and Automations stay mounted, so they load up front. The other screens
-// load the first time they open, and again in the background once the app is
-// idle so that first click does not wait on the network or disk.
-const loaders = {
-  agents: () => import("./Agents").then((m) => ({ default: m.Agents })),
-  code: () => import("./Code").then((m) => ({ default: m.Code })),
-  command: () => import("./CommandBox").then((m) => ({ default: m.CommandBox })),
-  connectors: () => import("./Connectors").then((m) => ({ default: m.Connectors })),
-  marketplace: () => import("./Marketplace").then((m) => ({ default: m.Marketplace })),
-  devices: () => import("./Devices").then((m) => ({ default: m.Devices })),
-  fleet: () => import("./Fleet").then((m) => ({ default: m.Fleet })),
-  journal: () => import("./Journal").then((m) => ({ default: m.Journal })),
-  meetings: () => import("./Meetings").then((m) => ({ default: m.Meetings })),
-  workboard: () => import("./Workboard").then((m) => ({ default: m.Workboard })),
-  history: () => import("./History").then((m) => ({ default: m.History })),
-  home: () => import("./Home").then((m) => ({ default: m.Home })),
-  library: () => import("./Library").then((m) => ({ default: m.Library })),
-  memory: () => import("./Memory").then((m) => ({ default: m.Memory })),
-  mods: () => import("./Mods").then((m) => ({ default: m.Mods })),
-  objectives: () => import("./Objectives").then((m) => ({ default: m.Objectives })),
-  skills: () => import("./Skills").then((m) => ({ default: m.Skills })),
-  team: () => import("./Team").then((m) => ({ default: m.Team })),
-  pulse: () => import("./Pulse").then((m) => ({ default: m.Pulse })),
-  settings: () => import("./Settings").then((m) => ({ default: m.Settings })),
-  updates: () => import("./UpdatesDrivers").then((m) => ({ default: m.UpdatesDrivers })),
-};
-const Agents = lazy(loaders.agents);
-const Connectors = lazy(loaders.connectors);
-const Marketplace = lazy(loaders.marketplace);
-const Devices = lazy(loaders.devices);
-const Fleet = lazy(loaders.fleet);
-const History = lazy(loaders.history);
-const Home = lazy(loaders.home);
-const Journal = lazy(loaders.journal);
-const Meetings = lazy(loaders.meetings);
-const Code = lazy(loaders.code);
-const CommandBox = lazy(loaders.command);
-const Library = lazy(loaders.library);
-const Memory = lazy(loaders.memory);
-const Mods = lazy(loaders.mods);
-const Objectives = lazy(loaders.objectives);
-const Pulse = lazy(loaders.pulse);
-const Skills = lazy(loaders.skills);
-const Team = lazy(loaders.team);
-const Settings = lazy(loaders.settings);
-const Workboard = lazy(loaders.workboard);
-const UpdatesDrivers = lazy(loaders.updates);
+const Agents = lazy(VIEW_LOADERS.agents);
+const Connectors = lazy(VIEW_LOADERS.connectors);
+const Marketplace = lazy(VIEW_LOADERS.marketplace);
+const Devices = lazy(VIEW_LOADERS.devices);
+const Fleet = lazy(VIEW_LOADERS.fleet);
+const History = lazy(VIEW_LOADERS.history);
+const Home = lazy(VIEW_LOADERS.home);
+const Journal = lazy(VIEW_LOADERS.journal);
+const Meetings = lazy(VIEW_LOADERS.meetings);
+const Code = lazy(VIEW_LOADERS.code);
+const CommandBox = lazy(VIEW_LOADERS.command);
+const Library = lazy(VIEW_LOADERS.library);
+const Memory = lazy(VIEW_LOADERS.memory);
+const Mods = lazy(VIEW_LOADERS.mods);
+const Objectives = lazy(VIEW_LOADERS.objectives);
+const Pulse = lazy(VIEW_LOADERS.pulse);
+const Skills = lazy(VIEW_LOADERS.skills);
+const Team = lazy(VIEW_LOADERS.team);
+const Settings = lazy(VIEW_LOADERS.settings);
+const Workboard = lazy(VIEW_LOADERS.workboard);
+const UpdatesDrivers = lazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
-
-function preloadViews() {
-  for (const load of Object.values(loaders)) void load().catch(() => {});
-}
 
 class PageBoundary extends Component<{ shown?: boolean; children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
@@ -203,7 +182,35 @@ export function runNoticeAction(run: RunNotice): NoticeAction {
 }
 
 export function App() {
-  const [view, setView] = useState<View>("chat");
+  const [nav, setNav] = useState<{
+    view: View;
+    before: View;
+    dockView: View;
+    opened: ReadonlySet<View>;
+  }>(() => ({
+    view: "chat",
+    before: "chat",
+    dockView: "chat",
+    opened: new Set(["chat"]),
+  }));
+  const view = nav.view;
+  const before = nav.before;
+  const setView = useCallback((next: View) => {
+    setNav((now) => {
+      const opened = now.opened.has(next) ? now.opened : new Set(now.opened).add(next);
+      const nextBefore = next !== "settings" ? next : now.before;
+      const dockView = isDockable(next) ? next : now.dockView;
+      if (
+        now.view === next &&
+        now.opened === opened &&
+        now.before === nextBefore &&
+        now.dockView === dockView
+      ) {
+        return now;
+      }
+      return { view: next, before: nextBefore, dockView, opened };
+    });
+  }, []);
   const [prefill, setPrefill] = useState<Prefill>();
   // A browser is the web app from its first render: it must not run a
   // desktop-only step (the last chat, say) while its capabilities load.
@@ -285,32 +292,26 @@ export function App() {
     agentNow.current = id;
     setAgentSession(id);
   }, []);
-  // The pages opened so far. Each mounts the first time it opens, not before.
-  const [opened, setOpened] = useState<ReadonlySet<View>>(() => new Set(["chat"]));
-  if (!opened.has(view)) setOpened(new Set(opened).add(view));
   // Settings → Behavior → Dockable panels: off, the pages render as they
   // always have; on (desktop shell only), they sit in the dock's panes.
   const [dockPanels, setDockPanels] = useState(false);
   const [dockLayout, setDockLayout] = useState<DockLayout>(emptyLayout);
   const dockOn = dockPanels && inShell() && !caps.remote;
-  if (dockOn) {
-    // The focused pane follows the page: a tab, the palette or a notice
-    // opens a page, and the pane holding it takes focus (the cabin's
-    // sidebar rule). Adjusted during render, like `opened` above.
-    const available = DOCKABLE.filter((page) => hasPage(caps, page));
-    const synced = focusPage(cleanLayout(dockLayout, available), view);
-    if (synced !== dockLayout) setDockLayout(synced);
-    const tabs = dockLayout.panes.flatMap((pane) => pane.tabs) as View[];
-    if (tabs.some((tab) => !opened.has(tab))) setOpened(new Set([...opened, ...tabs]));
-  }
+  // Derived layout & opened set: keeps the focused pane synced to the active
+  // dockable page and ensures every mounted dock tab is marked opened.
+  const syncedDockLayout = dockOn
+    ? focusPage(cleanLayout(dockLayout, dockableViews(caps)), nav.dockView)
+    : dockLayout;
+  const opened = (() => {
+    if (!dockOn) return nav.opened;
+    const tabs = syncedDockLayout.panes.flatMap((pane) => pane.tabs) as View[];
+    if (tabs.every((tab) => nav.opened.has(tab))) return nav.opened;
+    return new Set([...nav.opened, ...tabs]);
+  })();
   // A screen recording or an audio check is running: the bar holding its
   // clock and Stop stays on screen in a narrow window too.
   const [recLive, setRecLive] = useState(false);
   const barAway = useHidingBar(palette !== false || (canHalt && recLive));
-  // Closing Settings goes back to the screen that was open before it, and its
-  // Back button names that screen.
-  const [before, setBefore] = useState<View>("chat");
-  if (view !== "settings" && before !== view) setBefore(view);
   useOverscroll();
   const notify = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => {
     setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
@@ -556,7 +557,7 @@ export function App() {
       dropped = true;
       stop?.();
     };
-  }, [notify]);
+  }, [notify, setView]);
   // An auto-resume stopped for the day: the card waits in Blocked, and the
   // bell says so.
   useEffect(() => {
@@ -611,6 +612,11 @@ export function App() {
       stop?.();
     };
   }, [notifyRun]);
+  /** A fresh conversation, as the chat's own New chat button starts. */
+  const newChat = useCallback(() => {
+    setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
+    setView("chat");
+  }, [setView]);
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (canHalt && isHaltKey(event)) {
@@ -633,7 +639,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canHalt, halt]);
+  }, [canHalt, halt, newChat, setView]);
   // The dock switch lives in Settings, so it can only have changed while
   // Settings was open: re-read it on the way out.
   const viewBefore = useRef(view);
@@ -649,23 +655,23 @@ export function App() {
   // The layout is kept in shell.json as it changes, like the cabin kept its.
   useEffect(() => {
     if (!dockOn) return;
-    void saveDockLayout(dockLayout).catch(() => {});
-  }, [dockOn, dockLayout]);
+    void saveDockLayout(syncedDockLayout).catch(() => {});
+  }, [dockOn, syncedDockLayout]);
   // F6 walks pane focus, Shift+F6 back.
   useEffect(() => {
     if (!dockOn) return;
     function onF6(event: KeyboardEvent) {
       if (event.key !== "F6") return;
       event.preventDefault();
-      const next = cycleFocus(dockLayout, event.shiftKey ? -1 : 1);
-      if (next === dockLayout) return;
+      const next = cycleFocus(syncedDockLayout, event.shiftKey ? -1 : 1);
+      if (next === syncedDockLayout) return;
       setDockLayout(next);
       const page = focusedPage(next);
       if (page) setView(page);
     }
     window.addEventListener("keydown", onF6);
     return () => window.removeEventListener("keydown", onF6);
-  }, [dockOn, dockLayout]);
+  }, [dockOn, syncedDockLayout, setView]);
 
   /** A page a tile, a chip or the chat asks for: opened only if this app has
    * it (`hasPage`). Whether it opened, so `/hub` can say when it did not. */
@@ -691,12 +697,6 @@ export function App() {
   /** Text for the chat box; with `conversationId`, in that chat (a Pulse card's own). */
   function ask(text: string, conversationId?: string) {
     setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, ...(conversationId ? { conversationId } : {}) }));
-    setView("chat");
-  }
-
-  /** A fresh conversation, as the chat's own New chat button starts. */
-  function newChat() {
-    setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
     setView("chat");
   }
 
@@ -1180,28 +1180,11 @@ export function App() {
               {/* Pages the dock does not hold still take the whole area; the
                   dock stays mounted underneath, so Chat never unmounts. */}
               <div hidden={isDockable(view)}>
-                {pageNode("home", view === "home")}
-                {pageNode("objectives", view === "objectives")}
-                {pageNode("code", view === "code")}
-                {pageNode("command", view === "command")}
-                {pageNode("journal", view === "journal")}
-                {pageNode("meetings", view === "meetings")}
-                {pageNode("history", view === "history")}
-                {pageNode("memory", view === "memory")}
-                {pageNode("connectors", view === "connectors")}
-                {pageNode("marketplace", view === "marketplace")}
-                {pageNode("updates", view === "updates")}
-                {pageNode("library", view === "library")}
-                {pageNode("mods", view === "mods")}
-                {pageNode("settings", view === "settings")}
-                {pageNode("devices", view === "devices")}
-                {pageNode("fleet", view === "fleet")}
-                {pageNode("agents", view === "agents")}
-                {pageNode("team", view === "team")}
+                {NON_DOCKABLE_VIEWS.map((name) => pageNode(name, view === name))}
               </div>
               <div hidden={!isDockable(view)}>
                 <Dock
-                  layout={cleanLayout(dockLayout, DOCKABLE.filter((page) => hasPage(caps, page)))}
+                  layout={syncedDockLayout}
                   onLayout={setDockLayout}
                   onFocusPage={setView}
                   renderPage={(page, active) => pageNode(page, true, active)}
@@ -1209,31 +1192,7 @@ export function App() {
               </div>
             </>
           ) : (
-            <>
-              {pageNode("chat", view === "chat")}
-              {pageNode("automations", view === "automations")}
-              {pageNode("home", view === "home")}
-              {pageNode("objectives", view === "objectives")}
-              {pageNode("pulse", view === "pulse")}
-              {pageNode("workboard", view === "workboard")}
-              {pageNode("code", view === "code")}
-              {pageNode("command", view === "command")}
-              {pageNode("journal", view === "journal")}
-              {pageNode("meetings", view === "meetings")}
-              {pageNode("history", view === "history")}
-              {pageNode("memory", view === "memory")}
-              {pageNode("skills", view === "skills")}
-              {pageNode("connectors", view === "connectors")}
-              {pageNode("marketplace", view === "marketplace")}
-              {pageNode("updates", view === "updates")}
-              {pageNode("library", view === "library")}
-              {pageNode("mods", view === "mods")}
-              {pageNode("settings", view === "settings")}
-              {pageNode("devices", view === "devices")}
-              {pageNode("fleet", view === "fleet")}
-              {pageNode("agents", view === "agents")}
-              {pageNode("team", view === "team")}
-            </>
+            VIEW_ORDER.map((name) => pageNode(name, view === name))
           )}
         </main>
       </div>
