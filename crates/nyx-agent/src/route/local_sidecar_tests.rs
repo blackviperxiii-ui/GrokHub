@@ -2249,6 +2249,7 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 fn tiny_gguf_bytes() -> Vec<u8> {
     let mut gguf = Vec::new();
     gguf.extend_from_slice(b"GGUF");
@@ -2449,4 +2450,98 @@ fn warming_guard_resets_on_panic_and_failed_co_run_reports_failure() {
     assert!(!take_co_run_failed());
     assert!(CO_RUN_PICK.lock().unwrap().is_none());
     super::local_gov::reset_for_test();
+}
+
+#[test]
+fn user_models_dir_isolates_across_crate_boundaries_when_config_or_models_overridden() {
+    let home = PathBuf::from("/real-home");
+    let custom_cfg = PathBuf::from("/tmp/isolated-cfg");
+    let custom_models = PathBuf::from("/tmp/isolated-models");
+
+    // Cross-crate calls have is_test == false: overriding GROKHUB_CONFIG / NYX_CONFIG
+    // must still isolate model discovery from host ~/nyx/models.
+    assert_eq!(
+        user_models_dir_with(false, false, Some(&custom_cfg), None, Some(&home)),
+        None
+    );
+    assert_eq!(
+        user_models_dir_with(false, true, None, None, Some(&home)),
+        None
+    );
+    // Explicit NYX_MODELS_DIR wins even in tests or with config overrides.
+    assert_eq!(
+        user_models_dir_with(
+            true,
+            true,
+            Some(&custom_cfg),
+            Some(&custom_models),
+            Some(&home)
+        ),
+        Some(custom_models.clone())
+    );
+    // Unpinned production without overrides still discovers ~/nyx/models (or ~/grokhub/models).
+    assert_eq!(
+        user_models_dir_with(false, false, None, None, Some(&home)),
+        Some(home.join(nyx_core::brand::INTERNAL_ID).join("models"))
+    );
+}
+
+#[test]
+fn unified_ladder_selection_and_loading_note_share_one_path() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("sidecar-unified-ladder");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let standard = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let standard_path = nyx_core::model_download::final_path(&models, standard);
+    let coding_path = nyx_core::model_download::final_path(&models, coding);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&standard_path, b"standard").unwrap();
+    std::fs::write(&coding_path, b"coding").unwrap();
+    nyx_core::model_download::activate(&models, standard).unwrap();
+    clear_paths_cache();
+
+    // Plant running Light sidecar so will_start_or_switch_for & swap_plan_for can inspect it.
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = light_path.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
+
+    // Asking for Light keeps Light (no switch).
+    assert!(!will_start_or_switch_for(&dir, Some(light.id)));
+    // Asking for Standard (local_ladder escalation) triggers immediate switch even inside cooldown/QUIET_SECS!
+    assert!(will_start_or_switch_for(&dir, Some(standard.id)));
+
+    // Refusal check: under CodingOnlyGuard with no coding model selected/allowed vs NonCodingOnlyGuard
+    // when running is coding and no non-coding model is on disk.
+    {
+        let mut slot = global_slot().lock().unwrap();
+        slot.as_mut().unwrap().model = coding_path.clone();
+    }
+    {
+        let _nc = super::super::local_swap::NonCodingOnlyGuard::arm(true);
+        // Non-coding models exist on disk, so Chat switches off coding to Standard (not blocked).
+        assert!(will_start_or_switch_for(&dir, Some(standard.id)));
+        // When only a coding file is on disk, acquire_for_request_model refuses to serve Chat on it.
+        std::fs::remove_file(&light_path).unwrap();
+        std::fs::remove_file(&standard_path).unwrap();
+        clear_paths_cache();
+        let _on = crate::route::local::ForceOn::with(None);
+        let err = acquire_for_request_model(&dir, None, false)
+            .err()
+            .expect("must refuse coding model under NonCodingOnlyGuard");
+        assert!(err.contains("non-coding"), "unexpected error: {err}");
+    }
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
 }

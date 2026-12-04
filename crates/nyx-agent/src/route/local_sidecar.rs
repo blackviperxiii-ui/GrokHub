@@ -1273,7 +1273,7 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
             .join("models")
             .join(nyx_core::model_download::INSTALLED_FILE),
     ];
-    if let Some(user) = user_models_dir() {
+    if let Some(user) = user_models_dir_for(config_dir) {
         looked.push(user.join(nyx_core::model_download::INSTALLED_FILE));
         looked.push(user);
     }
@@ -1384,11 +1384,47 @@ fn user_models_dir_in(home: &Path) -> PathBuf {
     }
 }
 
-fn user_models_dir() -> Option<PathBuf> {
-    if cfg!(test) {
+fn user_models_dir_with(
+    is_test: bool,
+    config_pinned: bool,
+    env_config: Option<&Path>,
+    env_models: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_models {
+        return Some(dir.to_path_buf());
+    }
+    if is_test || config_pinned || env_config.is_some() {
         return None;
     }
-    Some(user_models_dir_in(&nyx_core::paths::user_home()?))
+    Some(user_models_dir_in(home?))
+}
+
+fn user_models_dir() -> Option<PathBuf> {
+    let env_models =
+        nyx_core::brand::env_var_compat("NYX_MODELS_DIR", "GROKHUB_MODELS_DIR").map(PathBuf::from);
+    let env_config = nyx_core::paths::env_config_dir();
+    let home = nyx_core::paths::user_home();
+    user_models_dir_with(
+        cfg!(test),
+        crate::perm::config_pinned(),
+        env_config.as_deref(),
+        env_models.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn user_models_dir_for(config_dir: &Path) -> Option<PathBuf> {
+    if let Some(dir) = nyx_core::brand::env_var_compat("NYX_MODELS_DIR", "GROKHUB_MODELS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    // Across crate boundaries (e.g. src-tauri tests), cfg!(test) is false;
+    // when the caller passes an isolated temp dir instead of the app's own
+    // config dir, do not bleed host ~/nyx/models into discovery.
+    if config_dir != crate::perm::app_config_dir() {
+        return None;
+    }
+    user_models_dir()
 }
 
 /// Model files the user added in Settings → Local AI (`ownFiles` in
@@ -1428,7 +1464,10 @@ pub fn own_model(config_dir: &Path) -> Option<PathBuf> {
 /// published or measured speed), then the first `*.gguf` in the models
 /// folders. There is no picker.
 fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
-    let dirs = [user_models_dir(), Some(config_dir.join("models"))];
+    let dirs = [
+        user_models_dir_for(config_dir),
+        Some(config_dir.join("models")),
+    ];
     let mut files: Vec<nyx_core::local_picker::AutoFile> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for dir in dirs.iter().flatten() {
@@ -1607,9 +1646,12 @@ pub fn maybe_auto_switch_too_slow(
     let current = autoconfig::catalog_model_for(current_model)?;
     let mut cursor = current;
     while let Some(smaller) = autoconfig::next_smaller(cursor.id) {
-        for dir in [user_models_dir(), Some(config_dir.join("models"))]
-            .into_iter()
-            .flatten()
+        for dir in [
+            user_models_dir_for(config_dir),
+            Some(config_dir.join("models")),
+        ]
+        .into_iter()
+        .flatten()
         {
             if nyx_core::model_download::complete(&dir, smaller)
                 && nyx_core::model_download::activate(&dir, smaller).is_ok()
@@ -1721,12 +1763,57 @@ pub fn acquire(config_dir: &Path) -> Result<Busy, String> {
 /// since the request checked the toggle (a request already holding its
 /// [`Busy`] still finishes).
 pub fn acquire_for_request(config_dir: &Path) -> Result<Busy, String> {
-    load(config_dir, Want::Request)
+    load_for(config_dir, Want::Request, None, false)
+}
+
+/// [`acquire_for_request`] honoring an explicit routed model pick (such as a
+/// `local_ladder` Light/Standard selection or `local:reuse_loaded`).
+pub fn acquire_for_request_model(
+    config_dir: &Path,
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Result<Busy, String> {
+    load_for(
+        config_dir,
+        Want::Request,
+        requested_model,
+        allow_loaded_reuse,
+    )
 }
 
 /// [`acquire`]; a keep-warm load passes the [`WARM_GEN`] it started under and
 /// gives up when Local AI was turned off or the sidecar stopped since.
 fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
+    load_for(config_dir, want, None, false)
+}
+
+enum PromotedPlan {
+    Ready(Plan),
+    DeferredLater(PathBuf, Option<super::local_swap::StandIn>),
+}
+
+fn promote_later(swap: Plan) -> PromotedPlan {
+    match swap {
+        Plan::Later {
+            model,
+            stand_in: stand_in @ Some(super::local_swap::StandIn::BestFor(_)),
+        } if super::local_warm::resident_pct(&model).unwrap_or(0) >= WARM_LOAD_PCT => {
+            PromotedPlan::Ready(Plan::Load { model, stand_in })
+        }
+        Plan::Later { model, stand_in } if secs_since_use() < QUIET_SECS => {
+            PromotedPlan::DeferredLater(model, stand_in)
+        }
+        Plan::Later { model, stand_in } => PromotedPlan::Ready(Plan::Load { model, stand_in }),
+        other => PromotedPlan::Ready(other),
+    }
+}
+
+fn load_for(
+    config_dir: &Path,
+    want: Want,
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Result<Busy, String> {
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
@@ -1763,7 +1850,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
             restart_locked(&mut slot, false);
         }
         // A dead sidecar starts again as it was (the crash breaker counts it).
-        let (swap, vision) = match slot.as_ref() {
+        let (swap, vision, resolved_home) = match slot.as_ref() {
             Some(side) if !side.alive() => {
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
@@ -1779,27 +1866,22 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                 };
                 let sees = dead.sees_pictures();
                 retire(dead);
-                (again, sees)
+                (again, sees, paths.model.clone())
             }
-            running if matches!(want, Want::CoRun(_)) => (co_run_plan(running.is_some()), false),
-            running => swap_plan(config_dir, &paths.model, running, want),
+            running if matches!(want, Want::CoRun(_)) => {
+                (co_run_plan(running.is_some()), false, paths.model.clone())
+            }
+            running => swap_plan_for(config_dir, &paths.model, running, want, requested_model),
         };
         // A step up waits for a quiet chat, so a reply never sits through a
         // reload; a request after a quiet spell is a new task and takes it now.
-        let swap = match swap {
-            Plan::Later {
-                model,
-                stand_in: stand_in @ Some(super::local_swap::StandIn::BestFor(_)),
-            } if super::local_warm::resident_pct(&model).unwrap_or(0) >= WARM_LOAD_PCT => {
-                Plan::Load { model, stand_in }
-            }
-            Plan::Later { model, stand_in } if secs_since_use() < QUIET_SECS => {
+        let swap = match promote_later(swap) {
+            PromotedPlan::Ready(plan) => plan,
+            PromotedPlan::DeferredLater(model, stand_in) => {
                 *PENDING_STEP_UP.lock().expect("pending step up") =
                     Some((model, stand_in, want_need(want), want_kind(want)));
                 Plan::Keep
             }
-            Plan::Later { model, stand_in } => Plan::Load { model, stand_in },
-            other => other,
         };
         // A heavy skill without LocalAnyway never keeps or starts on a silent
         // capacity stand-in (tight memory, OOM, lighter, battery, game).
@@ -1819,8 +1901,27 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                 ));
             }
         }
+        // Fail closed when coding_only() or non_coding_only() is active and the
+        // chosen/running model is forbidden for the surface (unless reusing the
+        // already-loaded local model in local-only mode).
+        if matches!(want, Want::Any | Want::Request) && !allow_loaded_reuse {
+            let target_path: Option<&Path> = match &swap {
+                Plan::Load { model, .. } => Some(model.as_path()),
+                Plan::Keep | Plan::Later { .. } => slot.as_ref().map(|s| s.model.as_path()),
+            };
+            if let Some(target_model) = target_path
+                && !super::local_swap::path_allowed(target_model)
+            {
+                if super::local_swap::coding_only() {
+                    return Err(super::local::no_coding_local_fail_reason());
+                }
+                if super::local_swap::non_coding_only() {
+                    return Err("No non-coding local model fits this turn.".into());
+                }
+            }
+        }
         let (model, stand_in) = match swap {
-            Plan::Keep | Plan::Later { .. } => (paths.model.clone(), None),
+            Plan::Keep | Plan::Later { .. } => (resolved_home.clone(), None),
             Plan::Load { model, stand_in } => {
                 // The same file, already serving, is not a switch. A path
                 // that only looks different (a symlink, a prefix) must not
@@ -1891,7 +1992,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
         // and a stop never wait for a cold start.
         drop(slot);
         let began = Instant::now();
-        let home = paths.model.clone();
+        let home = resolved_home;
         let paths = SidecarPaths {
             binary: paths.binary,
             model,
@@ -2512,10 +2613,13 @@ static LAST_IDLE_UNLOAD: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
 /// The catalog chat models on disk: downloads in the models folders, plus
 /// added files that match a catalog chat model so Auto can score them.
 pub(super) fn on_disk(config_dir: &Path) -> Vec<(&'static LocalModel, PathBuf)> {
-    let dirs: Vec<PathBuf> = [user_models_dir(), Some(config_dir.join("models"))]
-        .into_iter()
-        .flatten()
-        .collect();
+    let dirs: Vec<PathBuf> = [
+        user_models_dir_for(config_dir),
+        Some(config_dir.join("models")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     super::local_swap::with_own(super::local_swap::on_disk(&dirs), &own_files(config_dir))
 }
 
@@ -2674,19 +2778,87 @@ fn wait_until_idle(deadline: Duration, cancelled: &dyn Fn() -> bool) -> Drain {
     }
 }
 
-/// What the next load runs: the pick, or another model on disk for a reason
-/// [`super::local_swap::plan`] gives, and whether it loads its vision
-/// projector: a request whose newest message carries a picture plans with
-/// [`super::local_swap::vision_plan`] when what runs can't see it, and
-/// keeps what runs when it can. The caller holds the slot.
+/// True when `loaded_path` corresponds to `model_id` (catalog id, `local:<id>`,
+/// full path, or GGUF filename).
+pub(crate) fn model_matches_id(loaded_path: &Path, model_id: &str) -> bool {
+    let raw = model_id.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let bare = raw.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(raw);
+    if super::local_swap::catalog_for(loaded_path).is_some_and(|m| m.id == bare) {
+        return true;
+    }
+    loaded_path == Path::new(raw) || loaded_path.file_name().and_then(|n| n.to_str()) == Some(bare)
+}
+
+fn resolve_requested_home(
+    config_dir: &Path,
+    default_home: &Path,
+    requested_model: Option<&str>,
+    on_disk: &[(&'static LocalModel, PathBuf)],
+    running: Option<&Sidecar>,
+) -> (PathBuf, bool) {
+    let forced =
+        nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL").is_some();
+    if forced {
+        return (default_home.to_path_buf(), false);
+    }
+    let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (default_home.to_path_buf(), false);
+    };
+    if raw == super::local::PROVIDER_LOCAL || super::local::TIERS.contains(&raw) {
+        return (default_home.to_path_buf(), false);
+    }
+    let bare = raw.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(raw);
+    if let Some((_, p)) = on_disk.iter().find(|(m, p)| {
+        m.id == bare || *p == Path::new(raw) || p.file_name().and_then(|n| n.to_str()) == Some(bare)
+    }) {
+        return (p.clone(), true);
+    }
+    if let Some(side) = running
+        && model_matches_id(&side.model, raw)
+        && side.model.is_file()
+    {
+        return (side.model.clone(), true);
+    }
+    if let Some(p) = own_files(config_dir)
+        .into_iter()
+        .find(|p| *p == Path::new(raw) || p.file_name().and_then(|n| n.to_str()) == Some(bare))
+    {
+        return (p, true);
+    }
+    (default_home.to_path_buf(), false)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn swap_plan(
     config_dir: &Path,
     home: &Path,
     running: Option<&Sidecar>,
     want: Want,
 ) -> (Plan, bool) {
+    let (plan, vision, _) = swap_plan_for(config_dir, home, running, want, None);
+    (plan, vision)
+}
+
+/// What the next load runs: the pick (or `requested_model` when resolved from
+/// `local_ladder` / `LocalSource`), or another model on disk for a reason
+/// [`super::local_swap::plan`] gives, and whether it loads its vision
+/// projector: a request whose newest message carries a picture plans with
+/// [`super::local_swap::vision_plan`] when what runs can't see it, and
+/// keeps what runs when it can. The caller holds the slot.
+fn swap_plan_for(
+    config_dir: &Path,
+    default_home: &Path,
+    running: Option<&Sidecar>,
+    want: Want,
+    requested_model: Option<&str>,
+) -> (Plan, bool, PathBuf) {
     let loaded = running.map(|s| (s.model.as_path(), s.stand_in));
     let on_disk = on_disk(config_dir);
+    let (home, explicit_pick) =
+        resolve_requested_home(config_dir, default_home, requested_model, &on_disk, running);
     // Background work never loads a model, so it sizes no pairs (and never
     // asks the engine for its flags).
     let binary = match running {
@@ -2706,7 +2878,7 @@ fn swap_plan(
     }
     let marks = super::local_task::marks(config_dir);
     let now = super::local_swap::Now {
-        home,
+        home: &home,
         loaded,
         on_disk: &on_disk,
         paired: &paired,
@@ -2725,6 +2897,7 @@ fn swap_plan(
         dynamic: super::local_task::dynamic(config_dir),
         marks: &marks,
         chat: want_chat(want),
+        explicit_pick,
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -2736,7 +2909,7 @@ fn swap_plan(
         && super::local_vision::wants_picture();
     if picture {
         if running.is_some_and(Sidecar::sees_pictures) {
-            return (Plan::Keep, false);
+            return (Plan::Keep, false, home);
         }
         let all_seeing = binary
             .as_deref()
@@ -2773,10 +2946,10 @@ fn swap_plan(
             // With nothing running, the start walks down by itself.
             let (Some(s), Some(b), Plan::Load { model, .. }) = (running, binary.as_deref(), &p)
             else {
-                return (p, true);
+                return (p, true, home);
             };
             match autoconfig::vision_fit(b, model, Some(autoconfig::replan_free())) {
-                Ok(()) => return (p, true),
+                Ok(()) => return (p, true, home),
                 Err(r) => {
                     let hold = r.map_or(
                         super::local_swap::Hold::UntilUnload,
@@ -2794,7 +2967,7 @@ fn swap_plan(
             }
         }
     }
-    (super::local_swap::plan(now), false)
+    (super::local_swap::plan(now), false, home)
 }
 
 thread_local! {
@@ -2845,6 +3018,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         dynamic: super::local_task::dynamic(config_dir),
         marks: &marks,
         chat: None,
+        explicit_pick: false,
     }) {
         Plan::Load {
             model,
@@ -3232,7 +3406,18 @@ pub(crate) fn answers_now() -> bool {
 
 /// This turn will cold-start the server, or stop it and start a different
 /// model file. Looking does not start or stop anything.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn will_start_or_switch(config_dir: &Path) -> bool {
+    will_start_or_switch_for(config_dir, None)
+}
+
+/// [`will_start_or_switch`] honoring an explicit routed model pick (such as a
+/// `local_ladder` pick). Shares the same [`promote_later`] and [`swap_plan_for`]
+/// selection path as [`acquire_for_request_model`].
+pub(crate) fn will_start_or_switch_for(config_dir: &Path, requested_model: Option<&str>) -> bool {
+    if STARTING.load(Ordering::SeqCst) {
+        return true;
+    }
     let slot = global_slot().lock().expect("sidecar global");
     let Some(side) = slot.as_ref().filter(|s| s.alive()) else {
         return true;
@@ -3243,12 +3428,20 @@ pub(crate) fn will_start_or_switch(config_dir: &Path) -> bool {
     let Ok(paths) = runtime_paths(config_dir) else {
         return false;
     };
-    let (plan, vision) = swap_plan(config_dir, &paths.model, Some(side), Want::Request);
-    match plan {
-        Plan::Load { ref model, .. } => {
+    let (swap, vision, _) = swap_plan_for(
+        config_dir,
+        &paths.model,
+        Some(side),
+        Want::Request,
+        requested_model,
+    );
+    match promote_later(swap) {
+        PromotedPlan::Ready(Plan::Load { ref model, .. }) => {
             !same_file(&side.model, model) || side.sees_pictures() != vision
         }
-        Plan::Keep | Plan::Later { .. } => false,
+        PromotedPlan::Ready(Plan::Keep | Plan::Later { .. }) | PromotedPlan::DeferredLater(..) => {
+            false
+        }
     }
 }
 

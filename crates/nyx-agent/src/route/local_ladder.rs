@@ -212,7 +212,9 @@ mod tests {
     use crate::route::table::RoutingTable;
     use crate::route::{ladder, local_resident, local_swap, RouteInput, Router};
     use nyx_core::model_registry::profile::ModelProfile;
-    use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
+    use nyx_core::model_registry::{
+        CatalogSource, Credential, Listing, ModelMeta, Prices, Registry, SourceKind,
+    };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -522,5 +524,64 @@ mod tests {
             assert!(local_swap::non_coding_only());
         }
         assert!(!local_swap::non_coding_only());
+    }
+
+    #[test]
+    fn local_source_lists_installed_catalog_models_so_ladder_picks_are_reachable() {
+        let dir = crate::harness::test_dir("ladder-local-source");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        for id in [CHAT_LIGHT, CHAT_STANDARD, CODE_LIGHT, CODE_STANDARD] {
+            let m = nyx_core::local_setup::model_by_id(id).unwrap();
+            let p = nyx_core::model_download::final_path(&models, m);
+            std::fs::write(&p, b"gguf").unwrap();
+        }
+
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let listing = local::LocalSource.fetch().expect("LocalSource fetch");
+        let ids: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        for expected in [
+            "local:small",
+            "local:tiny",
+            CHAT_LIGHT,
+            CHAT_STANDARD,
+            CODE_LIGHT,
+            CODE_STANDARD,
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        reg.apply_refresh(&[listing], &[], 1);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let mut gate = LocalGate::now(false, false, false);
+        gate.offline = true;
+        gate.offline_switch = true;
+
+        let chat_light = Router::choose(
+            &base_input("chat:default", false, "hi", 0.2, gate.clone()),
+            &reg,
+            &profiles,
+            &table,
+            10,
+        );
+        assert_eq!(chat_light.model, CHAT_LIGHT);
+
+        let mut hard_code = base_input(
+            "code:refactor",
+            true,
+            "Refactor the distributed task scheduler to eliminate worker deadlocks across shards.",
+            0.85,
+            gate,
+        );
+        hard_code.steer = ladder::Steer::Harder;
+        let code_std = Router::choose(&hard_code, &reg, &profiles, &table, 20);
+        assert_eq!(code_std.model, CODE_STANDARD);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
