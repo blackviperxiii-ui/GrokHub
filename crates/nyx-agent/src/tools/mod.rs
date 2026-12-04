@@ -46,7 +46,6 @@ pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
 
-pub use hangout::CANT_DO_HERE;
 pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
@@ -452,6 +451,10 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         registry::LOAD_TOOL_SCHEMA => registry::run_load_tool_schema(args),
         "skill" => crate::skills::tool_run_for_session(ctx.workspace, ctx.session, args),
         "diagnose" => crate::repair::tool_run(args),
+        crate::repair::RESTORE_TOOL
+        | crate::repair::REPAIR_TOOL
+        | crate::repair::APPLY_TOOL
+        | crate::repair::UNDO_TOOL => crate::repair::stub_tool_run(args),
         local_ai::STATUS => local_ai::status(args),
         models_check::NAME => models_check::run(args),
         session_search::NAME => session_search::run(ctx.session, args),

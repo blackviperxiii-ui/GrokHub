@@ -34,6 +34,10 @@ const READONLY: &[&str] = &[
     // Saves only the user's own answer; the gate never reads it.
     "preference",
     "diagnose",
+    "restore_point",
+    "repair_step",
+    "repair_apply",
+    "repair_undo",
     "local_ai_status",
     "models_check",
     "session_search",

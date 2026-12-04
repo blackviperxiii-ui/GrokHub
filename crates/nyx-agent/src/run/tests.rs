@@ -5739,16 +5739,20 @@ fn failed_image_generate_does_not_early_stop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Order 0.5: a casual Hangout turn offers no tools and never runs one.
+/// Order 0.5: a casual Hangout turn offers no tools on its first step; a tool
+/// call there re-runs the step with tools on instead of refusing.
 #[test]
-fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
+fn a_casual_hangout_turn_offers_no_tools_and_reruns_with_tools_on_a_search_call() {
     let dir = workspace("hangout-chat-only");
     let conv = "hangout-chat-only-05";
     crate::perm::clear_conversation(conv);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     crate::checkpoint::set_turn_brief(
         conv,
-        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        crate::brain::Brief {
+            by: "rules".into(),
+            ..brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[])
+        },
     );
     let fetch_calls = std::sync::Arc::new(AtomicUsize::new(0));
     let fetch = std::sync::Arc::new(HitFetch {
@@ -5842,21 +5846,23 @@ fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
         LoopEvent::Text(t) if t.contains("hey, same")
     )));
 
-    // A misbehaving model still cannot run web_search on a chat-only turn.
-    let sneaky = script_calls(vec![vec![
-        call(
+    // A model that reaches for web_search on a small-talk turn is not
+    // refused: its first reply is dropped and the step runs again with tools.
+    let reaches = script_calls(vec![
+        vec![call(
             "flirt-search",
             "web_search",
             r#"{"query":"how to flirt with a guy"}"#,
-        ),
-        call(
+        )],
+        vec![call(
             "flirt-again",
             "web_search",
             r#"{"query":"how to flirt with a guy"}"#,
-        ),
-    ]]);
+        )],
+    ]);
+    let record = ToolListRecord::start();
     let (out, history, events) = drive(
-        &sneaky,
+        &reaches,
         &dir,
         conv,
         "lol same",
@@ -5868,21 +5874,28 @@ fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
         },
         None,
     );
+    let lists = ToolListRecord::lists();
+    drop(record);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lists.len(), 3, "dropped step, rerun with tools, then done");
+    assert!(lists[0].is_empty(), "first step offered tools: {:?}", lists[0]);
+    assert!(
+        lists[1].iter().any(|name| name == "web_search"),
+        "rerun step offered no web_search: {:?}",
+        lists[1]
+    );
+    assert!(fetch_calls.load(Ordering::SeqCst) >= 1);
     let outputs = tool_outputs(&history);
-    assert_eq!(outputs[0].1, tools::CANT_DO_HERE);
-    assert_eq!(outputs[1].1, tools::CANT_DO_HERE);
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        LoopEvent::Text(t) if t == tools::CANT_DO_HERE
-    )));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].0, "flirt-again");
+    assert!(!outputs[0].1.contains("I can't do that here"));
+    assert!(!shown_text(&events).contains("I can't do that here"));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
+fn a_read_on_a_small_talk_turn_runs_with_tools_instead_of_being_refused() {
     let dir = workspace("hangout-readonly-batch");
     let conv = "hangout-readonly-batch-01";
     crate::perm::clear_conversation(conv);
@@ -5890,14 +5903,20 @@ fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
     std::fs::write(dir.join("secret.txt"), "top-secret-body\n").unwrap();
     crate::checkpoint::set_turn_brief(
         conv,
-        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        crate::brain::Brief {
+            by: "rules".into(),
+            ..brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[])
+        },
     );
-    let sneaky = script_calls(vec![vec![
-        call("r1", "read_file", r#"{"target_file":"secret.txt"}"#),
-        call("r2", "list_dir", r#"{"path":"."}"#),
-    ]]);
+    let reaches = script_calls(vec![
+        vec![call("r0", "read_file", r#"{"target_file":"secret.txt"}"#)],
+        vec![
+            call("r1", "read_file", r#"{"target_file":"secret.txt"}"#),
+            call("r2", "list_dir", r#"{"path":"."}"#),
+        ],
+    ]);
     let (out, history, events) = drive(
-        &sneaky,
+        &reaches,
         &dir,
         conv,
         "lol same",
@@ -5912,15 +5931,58 @@ fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
     assert_eq!(out.stop, StopReason::EndTurn);
     let outputs = tool_outputs(&history);
     assert_eq!(outputs.len(), 2);
-    assert_eq!(outputs[0].1, tools::CANT_DO_HERE);
-    assert_eq!(outputs[1].1, tools::CANT_DO_HERE);
-    assert!(!outputs[0].1.contains("top-secret-body"));
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        LoopEvent::Text(t) if t == tools::CANT_DO_HERE
-    )));
+    assert!(outputs[0].1.contains("top-secret-body"), "{outputs:?}");
+    assert!(outputs[1].1.contains("secret.txt"), "{outputs:?}");
+    assert!(!shown_text(&events).contains("I can't do that here"));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A misread ask never ends in "I can't do that here": the turn offers tools
+/// on its first step, and a Brief that said small talk is overruled by a call.
+#[test]
+fn a_misread_pc_or_connector_ask_gets_tools_and_no_refusal() {
+    for (n, ask) in ["my PC is acting weird", "hook up Spotify"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = workspace("hangout-misread");
+        let conv = format!("hangout-misread-{n}");
+        crate::perm::clear_conversation(&conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::checkpoint::set_turn_brief(
+            &conv,
+            brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        );
+        let script = said(&["Tell me what it is doing."]);
+        let record = ToolListRecord::start();
+        let (out, history, events) = drive(
+            &script,
+            &dir,
+            &conv,
+            ask,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &Answer {
+                answer: PermAnswer::Allow,
+                asks: AtomicUsize::new(0),
+            },
+            None,
+        );
+        let lists = ToolListRecord::lists();
+        drop(record);
+        assert_eq!(out.stop, StopReason::EndTurn, "{ask}");
+        assert_eq!(lists.len(), 1, "{ask}");
+        assert!(
+            lists[0].iter().any(|name| name == "run_terminal_command"),
+            "{ask}: first step offered {:?}",
+            lists[0]
+        );
+        assert!(!shown_text(&events).contains("I can't do that here"), "{ask}");
+        assert!(!input_text(&history).contains("I can't do that here"), "{ask}");
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Order 27: a local coding turn offers only the lean code tools.
@@ -9626,6 +9688,10 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         ("diagnose", r#"{"probes":["disk"],"command":"df -h"}"#, ALL),
+        ("restore_point", "{}", ALL),
+        ("repair_step", "{}", ALL),
+        ("repair_apply", r#"{"plan_id":"disk_usage"}"#, ALL),
+        ("repair_undo", r#"{"run_id":"run-1"}"#, ALL),
         ("local_ai_status", "{}", ALL),
         (
             "show_panel",
@@ -9941,7 +10007,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 85);
+    assert_eq!(native.len(), 89);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

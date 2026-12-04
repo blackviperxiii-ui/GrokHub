@@ -88,7 +88,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 21] = [
+    static DEFS: [ToolDef; 25] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -171,6 +171,34 @@ pub fn read_defs() -> &'static [ToolDef] {
             blurb: "Run a read-only system diagnose probe",
             defer: false,
             schema: || crate::repair::schema(),
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::RESTORE_TOOL,
+            blurb: "Take a restore point before a repair",
+            defer: true,
+            schema: crate::repair::restore_point_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::REPAIR_TOOL,
+            blurb: "Run one repair step",
+            defer: true,
+            schema: crate::repair::repair_step_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::APPLY_TOOL,
+            blurb: "Apply a diagnose fix plan by plan_id",
+            defer: true,
+            schema: crate::repair::repair_apply_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::UNDO_TOOL,
+            blurb: "Undo a repair apply run by run_id",
+            defer: true,
+            schema: crate::repair::repair_undo_schema,
             visible: always,
         },
         ToolDef {

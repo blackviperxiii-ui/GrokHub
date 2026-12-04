@@ -38,6 +38,8 @@ pub const REPAIR_TOOL: &str = "repair_step";
 pub const APPLY_TOOL: &str = "repair_apply";
 /// Span tool for Undo.
 pub const UNDO_TOOL: &str = "repair_undo";
+/// What the four repair tools return until 3.4b wires ApplyRun.
+pub const NOT_YET: &str = "not yet available";
 /// What Grok Build replies when a step worked.
 pub const STEP_OK: &str = "STEP_OK";
 /// What Grok Build replies when a step didn't.

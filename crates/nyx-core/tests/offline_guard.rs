@@ -143,6 +143,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),
     ("crates/nyx-agent/src/drive.rs", 1, "tool label word list (\"fetch\" for fetch_page)"),
     ("crates/nyx-agent/src/harness/rails.rs", 1, "fetcher command word list (`\"fetch\"` in FETCHERS)"),
+    ("crates/nyx-agent/src/tools/pc_scope.rs", 3, "Chat shell scope's git and gh read-verb lists (`\"clone\"`, `\"ls-remote\"`)"),
     ("crates/nyx-agent/src/mcp/rpc.rs", 1, "read-only MCP tool verb list (`\"fetch\"` in READ_VERBS)"),
     ("crates/nyx-agent/src/route/intent.rs", 2, "intent keyword word list (`\"fetch\"` and `\"pull\"`)"),
     ("crates/nyx-agent/src/post_check.rs", 1, "unread-card phrase check (`\"pull\"` + `\"request\"`)"),

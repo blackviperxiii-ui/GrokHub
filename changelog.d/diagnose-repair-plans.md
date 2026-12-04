@@ -1,0 +1,1 @@
+- Diagnose returns fix plans with plan_id and steps; register repair_apply stubs as not yet available.
