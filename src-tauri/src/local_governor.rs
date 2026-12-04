@@ -11,6 +11,10 @@ pub fn start(config_dir: PathBuf) {
     nyx_agent::route::local_sampler::set_gpu_probe(std::sync::Arc::new(|| {
         nyx_desktop::signals::external_gpu_pct(Some(std::process::id()))
     }));
+    let dir = config_dir.clone();
+    nyx_agent::route::local_sampler::set_quiet_probe(std::sync::Arc::new(move || {
+        crate::quiet_now(&dir, nyx_core::now_ms())
+    }));
     nyx_agent::route::local_sampler::start(config_dir, game);
 }
 
