@@ -30,7 +30,12 @@ pub const GROK_CLI_PROXY_ALLOWED: bool = true;
 pub const GROK_CLI_PROXY_BASE: &str = "https://cli-chat-proxy.grok.com/v1";
 
 /// Static CLI version header required by the proxy; fixed constant so it is never fetched dynamically.
-pub const GROK_CLI_VERSION_HEADER: (&str, &str) = ("x-grok-cli-version", "1.0.0");
+pub const GROK_CLI_VERSION_HEADER: (&str, &str) = ("x-grok-client-version", "1.0.45");
+pub const GROK_CLI_TOKEN_AUTH_HEADER: (&str, &str) = ("X-XAI-Token-Auth", "xai-grok-cli");
+pub const GROK_CLI_AUTH_RESPONSE_HEADER: (&str, &str) =
+    ("x-authenticateresponse", "authenticate-response");
+pub const GROK_CLI_CLIENT_ID_HEADER: (&str, &str) = ("x-grok-client-identifier", "grok-shell");
+pub const GROK_CLI_CLIENT_MODE_HEADER: (&str, &str) = ("x-grok-client-mode", "interactive");
 
 /// Automatic pause duration (24 hours) after 401/403/404/426 or non-JSON responses.
 pub const AUTO_TRIP_MS: u64 = 24 * 60 * 60 * 1000;
@@ -232,6 +237,12 @@ impl GrokCliProxyClient {
         }
 
         let body: Value = responses_body(req);
+        let sent_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::client::DEFAULT_MODEL)
+            .to_string();
         let auth_value = format!("Bearer {token}");
         let conv = crate::subagent::cache_key(req.conversation_id.trim());
         let mut call = self
@@ -239,7 +250,15 @@ impl GrokCliProxyClient {
             .post(&url)
             .header("Authorization", &auth_value)
             .header("User-Agent", USER_AGENT)
+            .header(GROK_CLI_TOKEN_AUTH_HEADER.0, GROK_CLI_TOKEN_AUTH_HEADER.1)
+            .header(
+                GROK_CLI_AUTH_RESPONSE_HEADER.0,
+                GROK_CLI_AUTH_RESPONSE_HEADER.1,
+            )
             .header(GROK_CLI_VERSION_HEADER.0, GROK_CLI_VERSION_HEADER.1)
+            .header(GROK_CLI_CLIENT_ID_HEADER.0, GROK_CLI_CLIENT_ID_HEADER.1)
+            .header(GROK_CLI_CLIENT_MODE_HEADER.0, GROK_CLI_CLIENT_MODE_HEADER.1)
+            .header("x-grok-model-override", &sent_model)
             .header("x-grok-conv-id", &conv)
             .header("Accept", "text/event-stream")
             .any_status();
@@ -286,7 +305,10 @@ impl GrokCliProxyClient {
                 Ok(0) => break,
                 Ok(n) => {
                     read_len += n;
-                    if head[..read_len].contains(&b'\n') {
+                    let slice = &head[..read_len];
+                    if let Some(first_non_ws) = slice.iter().position(|b| !b.is_ascii_whitespace())
+                        && slice[first_non_ws..].contains(&b'\n')
+                    {
                         break;
                     }
                 }
@@ -327,13 +349,19 @@ impl GrokCliProxyClient {
             rest: reader,
         };
         let idle = idle_for(req.effort.as_deref(), self.idle);
-        read_sse(combined, cancel, idle, sink).map_err(|err| {
+        let mut turn = read_sse(combined, cancel, idle, sink).map_err(|err| {
             let msg = redact_bearer(&err.to_string());
             ProxyError::Fallback(match err {
                 ClientError::Protocol(_) => ClientError::Protocol(msg),
                 other => other,
             })
-        })
+        })?;
+        for item in &mut turn.reasoning_items {
+            if let crate::InputItem::Reasoning { model, .. } = item {
+                *model = sent_model.clone();
+            }
+        }
+        Ok(turn)
     }
 }
 

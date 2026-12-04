@@ -1237,7 +1237,19 @@ fn decide_inspect_inner(
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
         // (PR 3) and the turn's explicitness, decided by the call site.
-        quota: load_quota(config_dir),
+        quota: {
+            let mut quota = load_quota(config_dir);
+            if reg.entitlement.credential == nyx_core::model_registry::Credential::Plan
+                && quota.xai.team_blocked == Some(true)
+                && crate::providers::grok_cli_proxy::should_try(
+                    crate::providers::grok_cli_proxy::is_enabled(),
+                    now_ms,
+                )
+            {
+                quota.xai.team_blocked = Some(false);
+            }
+            quota
+        },
         adult: call.adult,
         // Failover step 9: one low-risk episode in twenty that runs in the
         // open (no tuner mark, nothing sensitive or explicit, no pinned
@@ -3067,7 +3079,9 @@ mod card_964_tests {
             OpenRouterQuota, OpenRouterState, QuotaLedger, XaiQuota,
         };
         use nyx_core::model_registry::store::{load_quota, save_quota, save_registry};
-        use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
+        use nyx_core::model_registry::{
+            Credential, Listing, ModelMeta, Prices, Registry, SourceKind,
+        };
 
         let _proxy_guard = crate::providers::grok_cli_proxy::tests::test_lock();
         crate::providers::grok_cli_proxy::clear_pause();
@@ -3130,7 +3144,11 @@ mod card_964_tests {
         );
         save_registry(&dir, &reg).unwrap();
         for meta in [xai_meta, or_meta] {
-            let mut p = ModelProfile::build(&meta, nyx_core::model_registry::profile::ProbeResult::default(), 1);
+            let mut p = ModelProfile::build(
+                &meta,
+                nyx_core::model_registry::profile::ProbeResult::default(),
+                1,
+            );
             let _ = nyx_core::model_registry::profile::write_profile(&dir, &mut p);
         }
         save_quota(
@@ -3164,7 +3182,11 @@ mod card_964_tests {
         };
 
         let active = decide(&dir, &call, now);
-        assert_eq!(active.route.model, "grok-4.7", "{:?}", active.route.rule_ids);
+        assert_eq!(
+            active.route.model, "grok-4.7",
+            "{:?}",
+            active.route.rule_ids
+        );
         assert!(
             !active.route.rule_ids.iter().any(|r| r == "score:quota:xai"),
             "{:?}",
@@ -3175,7 +3197,11 @@ mod card_964_tests {
         crate::providers::grok_cli_proxy::set_enabled(false);
         let disabled = decide(&dir, &call, now + 10);
         assert!(
-            disabled.route.rule_ids.iter().any(|r| r == "score:quota:xai"),
+            disabled
+                .route
+                .rule_ids
+                .iter()
+                .any(|r| r == "score:quota:xai"),
             "{:?}",
             disabled.route.rule_ids
         );

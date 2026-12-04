@@ -1406,28 +1406,33 @@ impl XaiClient {
                 let parsed = read_error_parts(resp);
                 let mut status_for_map = status;
                 let mut message = parsed.message;
-                if status == 402
-                    && self.auth_kind == AuthKind::OAuth
-                    && parsed
+                if status == 429
+                    && (parsed
                         .code
                         .as_deref()
-                        .is_some_and(crate::credit_guard::is_spending_limit_code)
+                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
+                        || crate::credit_guard::credit_exhausted(429, &message).is_some())
                 {
+                    status_for_map = 402;
+                }
+                let is_spending_limit = parsed
+                    .code
+                    .as_deref()
+                    .is_some_and(crate::credit_guard::is_spending_limit_code)
+                    || message.to_ascii_lowercase().contains("spending limit");
+                if status_for_map == 402 && self.auth_kind == AuthKind::OAuth && is_spending_limit {
+                    let code = parsed
+                        .code
+                        .as_deref()
+                        .unwrap_or(crate::credit_guard::SPENDING_LIMIT_CODE);
                     message = crate::credit_guard::friendly_credit_notice(
                         &crate::credit_guard::CreditProvider::Xai,
-                        parsed.code.as_deref(),
+                        Some(code),
                         true,
                         None,
                         None,
                         false,
                     );
-                } else if status == 429
-                    && parsed
-                        .code
-                        .as_deref()
-                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
-                {
-                    status_for_map = 402;
                 }
                 if self.auth_kind == AuthKind::OAuth
                     && crate::plan_room::plan_refusal(status_for_map, &message)

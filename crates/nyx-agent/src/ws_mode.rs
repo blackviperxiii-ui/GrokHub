@@ -494,13 +494,20 @@ fn read_turn(
             } else {
                 raw_status
             };
-            let message = if status == 402
-                && auth_kind == AuthKind::OAuth
-                && crate::credit_guard::is_spending_limit_code(code)
-            {
+            let is_spending_limit = crate::credit_guard::is_spending_limit_code(code)
+                || parsed
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("spending limit");
+            let message = if status == 402 && auth_kind == AuthKind::OAuth && is_spending_limit {
+                let limit_code = if crate::credit_guard::is_spending_limit_code(code) {
+                    code
+                } else {
+                    crate::credit_guard::SPENDING_LIMIT_CODE
+                };
                 crate::credit_guard::friendly_credit_notice(
                     &crate::credit_guard::CreditProvider::Xai,
-                    Some(code),
+                    Some(limit_code),
                     true,
                     None,
                     None,
