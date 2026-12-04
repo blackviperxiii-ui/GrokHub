@@ -10,9 +10,11 @@
 
 use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_ALL, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
@@ -41,7 +43,8 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ROOT_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 
 /// A SID in owned memory.
-struct Sid(Vec<u8>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sid(Vec<u8>);
 
 impl Sid {
     /// SAFETY: `p` must point at a valid SID.
@@ -69,11 +72,10 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// The sandbox SID's sub-authorities ("LOAD" "OUTS" "ANDB" "OX" 1), under
-/// the resource-manager authority (S-1-9), which is set aside for SIDs an
-/// application defines. With a capability SID (S-1-15-3) among the
-/// restricting SIDs, `CreateRestrictedToken` failed with error 87.
-const SANDBOX_SUBAUTHORITIES: [u32; 4] = [0x4C4F_4144, 0x4F55_5453, 0x414E_4442, 0x4F58_0001];
+/// First sub-authority ("NYXW") for per-workspace restricting SIDs under the
+/// resource-manager authority (`S-1-9`), followed by 128 bits of the
+/// canonical workspace path's SHA-256 digest.
+const WORKSPACE_SID_NAMESPACE: u32 = 0x4E59_5857;
 
 /// The bytes of a SID: revision 1, the sub-authority count, a 48-bit
 /// big-endian authority, then each sub-authority little-endian.
@@ -85,11 +87,32 @@ fn sid_bytes(authority: u8, subs: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Nyx Agent's sandbox SID (the same on every run and machine). Writable roots
-/// grant it write access; the restricted token lists it as a restricting SID.
-fn sandbox_sid() -> &'static Sid {
-    static SID: OnceLock<Sid> = OnceLock::new();
-    SID.get_or_init(|| Sid(sid_bytes(9, &SANDBOX_SUBAUTHORITIES)))
+fn canonical_key(path: &Path) -> String {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    crate::tools::shell::plain_dir(&canon.to_string_lossy()).to_lowercase()
+}
+
+pub(crate) fn workspace_temp_dir(workspace: &Path) -> PathBuf {
+    let key = canonical_key(workspace);
+    let digest = Sha256::digest(key.as_bytes());
+    let mut tag = String::with_capacity(16);
+    for b in &digest[..8] {
+        tag.push_str(&format!("{b:02x}"));
+    }
+    std::env::temp_dir().join("nyx-sbx-tmp").join(tag)
+}
+
+/// Derive a deterministic per-workspace restricting `S-1-9-...` SID from the
+/// canonical workspace path so grants on one workspace (or prior global ACEs
+/// on `%USERPROFILE%` / `%TEMP%`) never grant write access to another folder.
+pub(crate) fn workspace_sid(workspace: &Path) -> Sid {
+    let key = canonical_key(workspace);
+    let digest = Sha256::digest(key.as_bytes());
+    let d0 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let d1 = u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]);
+    let d2 = u32::from_le_bytes([digest[8], digest[9], digest[10], digest[11]]);
+    let d3 = u32::from_le_bytes([digest[12], digest[13], digest[14], digest[15]]);
+    Sid(sid_bytes(9, &[WORKSPACE_SID_NAMESPACE, d0, d1, d2, d3]))
 }
 
 fn well_known(kind: i32) -> Result<Sid, String> {
@@ -139,9 +162,10 @@ impl Drop for Restricted {
 // SAFETY: a token handle may be used and closed from any thread.
 unsafe impl Send for Restricted {}
 
-/// The write-restricted copy of this process's token.
-pub fn restricted_token() -> Result<Restricted, String> {
-    let cap = sandbox_sid();
+/// The write-restricted copy of this process's token, scoped to `workspace`'s
+/// own `S-1-9-...` restricting SID.
+pub fn restricted_token_for(workspace: &Path) -> Result<Restricted, String> {
+    let cap = workspace_sid(workspace);
     let world = well_known(WinWorldSid)?;
     let system = well_known(WinLocalSystemSid)?;
     let mut own: HANDLE = ptr::null_mut();
@@ -156,7 +180,7 @@ pub fn restricted_token() -> Result<Restricted, String> {
     if opened == 0 {
         return Err(last_error("OpenProcessToken"));
     }
-    let result = build(own, cap, &world, &system);
+    let result = build(own, &cap, &world, &system);
     // SAFETY: `own` came from OpenProcessToken.
     unsafe { CloseHandle(own) };
     result
@@ -165,7 +189,7 @@ pub fn restricted_token() -> Result<Restricted, String> {
 /// For tests: try a write-restricted token with each restricting SID on its
 /// own, so a failure names the SID it comes from.
 #[cfg(test)]
-pub(crate) fn probe_restricting_sids() -> String {
+pub(crate) fn probe_restricting_sids(workspace: &Path) -> String {
     let mut own: HANDLE = ptr::null_mut();
     // SAFETY: the pseudo handle needs no closing; `own` is closed below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own) }
@@ -174,8 +198,7 @@ pub(crate) fn probe_restricting_sids() -> String {
         return last_error("OpenProcessToken");
     }
     let mut lines = Vec::new();
-    let mut candidates: Vec<(&str, Sid)> =
-        vec![("sandbox", Sid(sid_bytes(9, &SANDBOX_SUBAUTHORITIES)))];
+    let mut candidates: Vec<(&str, Sid)> = vec![("sandbox", workspace_sid(workspace))];
     if let Ok(world) = well_known(WinWorldSid) {
         candidates.push(("everyone", world));
     }
@@ -307,20 +330,71 @@ fn default_dacl(sids: &[&Sid]) -> Result<Vec<u64>, String> {
     Ok(buf)
 }
 
-/// Give the sandbox SID write access beneath `root` (inherited by
-/// everything in it), once. Already granted, directly or from a parent: no
-/// change, so a big tree is walked only the first time.
+fn is_drive_or_share_root(path: &Path) -> bool {
+    path.parent().is_none()
+        || path
+            .components()
+            .all(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
+fn ensure_safe_grant_root(root: &Path) -> Result<PathBuf, String> {
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if is_drive_or_share_root(root) || is_drive_or_share_root(&canon) {
+        return Err(format!(
+            "refusing sandbox ACL grant on drive or share root: {}",
+            root.display()
+        ));
+    }
+    if let Some(home) = nyx_core::user_home() {
+        let home_key = canonical_key(&home);
+        let root_key = canonical_key(&canon);
+        if Path::new(&home_key).starts_with(Path::new(&root_key)) {
+            return Err(format!(
+                "refusing sandbox ACL grant on home or ancestor folder: {}",
+                root.display()
+            ));
+        }
+    }
+    let temp = std::env::temp_dir();
+    let temp_key = canonical_key(&temp);
+    let root_key = canonical_key(&canon);
+    if Path::new(&temp_key).starts_with(Path::new(&root_key)) {
+        return Err(format!(
+            "refusing sandbox ACL grant on host temp or ancestor folder: {}",
+            root.display()
+        ));
+    }
+    Ok(canon)
+}
+
+/// Give `workspace`'s sandbox SID write access beneath `root` (inherited by
+/// everything in it), once per `(root, sid)`. Already granted, directly or
+/// from a parent: no change, so a big tree is walked only the first time.
+/// Refuses drive/share roots and `user_home()` (or its ancestors).
+pub fn grant_for(workspace: &Path, root: &Path) -> Result<(), String> {
+    let cap = workspace_sid(workspace);
+    grant_sid(root, &cap)
+}
+
+/// Give `root`'s own per-workspace sandbox SID write access beneath `root`.
+/// Refuses drive/share roots and `user_home()` (or its ancestors).
 pub fn grant(root: &Path) -> Result<(), String> {
-    static DONE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let cap = workspace_sid(root);
+    grant_sid(root, &cap)
+}
+
+pub(crate) fn grant_sid(root: &Path, cap: &Sid) -> Result<(), String> {
+    let canon = ensure_safe_grant_root(root)?;
+    static DONE: OnceLock<Mutex<HashSet<(PathBuf, Vec<u8>)>>> = OnceLock::new();
     let done = DONE.get_or_init(Default::default);
+    let cache_key = (canon, cap.0.clone());
     if done
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(root)
+        .contains(&cache_key)
     {
         return Ok(());
     }
-    let cap = sandbox_sid();
     let name = wide(root);
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -353,7 +427,7 @@ pub fn grant(root: &Path) -> Result<(), String> {
     if result.is_ok() {
         done.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(root.to_path_buf());
+            .insert(cache_key);
     }
     result
 }
@@ -454,13 +528,19 @@ pub struct Prepared {
 }
 
 pub fn prepare(plan: &super::Plan) -> Prepared {
-    let env = proxy_env(plan);
-    let token = match plan.writable.first().map(|ws| grant(ws)) {
-        Some(Ok(())) => {
-            for root in &plan.writable[1..] {
-                let _ = grant(root);
+    let mut env = proxy_env(plan);
+    let token = match plan.writable.first() {
+        Some(ws) if grant_for(ws, ws).is_ok() => {
+            let ws_temp = workspace_temp_dir(ws);
+            if std::fs::create_dir_all(&ws_temp).is_ok() && grant_for(ws, &ws_temp).is_ok() {
+                let plain = crate::tools::shell::plain_dir(&ws_temp.to_string_lossy());
+                env.push(("TEMP".to_string(), plain.clone()));
+                env.push(("TMP".to_string(), plain));
             }
-            restricted_token().ok()
+            for root in &plan.writable[1..] {
+                let _ = grant_for(ws, root);
+            }
+            restricted_token_for(ws).ok()
         }
         _ => None,
     };
@@ -492,11 +572,11 @@ mod tests {
 
     #[test]
     fn has_grant_rejects_null_dacl_and_finds_applied_grant() {
-        assert!(!unsafe { has_grant(ptr::null(), sandbox_sid()) });
-
         let dir = std::env::temp_dir().join(format!("gh-win-acl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
+        let sid = workspace_sid(&dir);
+        assert!(!unsafe { has_grant(ptr::null(), &sid) });
         grant(&dir).expect("grant");
         let name = wide(&dir);
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -514,10 +594,62 @@ mod tests {
             )
         };
         assert_eq!(rc, 0);
-        let found = !dacl.is_null() && unsafe { has_grant(dacl, sandbox_sid()) };
+        let found = !dacl.is_null() && unsafe { has_grant(dacl, &sid) };
+        let other_sid = workspace_sid(&dir.join("other"));
+        let other_found = !dacl.is_null() && unsafe { has_grant(dacl, &other_sid) };
         unsafe { LocalFree(sd) };
-        assert!(found, "sandbox ACE should be detected via has_grant");
+        assert!(
+            found,
+            "per-workspace sandbox ACE should be detected via has_grant"
+        );
+        assert!(!other_found, "different workspace SID must not match");
         grant(&dir).expect("idempotent grant");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_refuses_drive_roots_user_home_and_host_temp() {
+        let drive_err = grant(Path::new(r"C:\")).expect_err("drive root must be refused");
+        assert!(drive_err.contains("drive or share root"), "{drive_err}");
+        let verbatim_err = grant(Path::new(r"\\?\C:\")).expect_err("verbatim root must be refused");
+        assert!(
+            verbatim_err.contains("drive or share root"),
+            "{verbatim_err}"
+        );
+        let temp_err = grant(&std::env::temp_dir()).expect_err("host temp must be refused");
+        assert!(temp_err.contains("host temp or ancestor"), "{temp_err}");
+        if let Some(home) = nyx_core::user_home() {
+            let home_err = grant(&home).expect_err("user_home must be refused");
+            assert!(home_err.contains("home or ancestor"), "{home_err}");
+            if let Some(parent) = home.parent() {
+                let parent_err = grant(parent).expect_err("home parent must be refused");
+                assert!(
+                    parent_err.contains("home or ancestor")
+                        || parent_err.contains("drive or share root"),
+                    "{parent_err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_sids_are_deterministic_and_distinct_per_workspace() {
+        let base = std::env::temp_dir().join(format!("gh-win-sid-{}", std::process::id()));
+        let a = base.join("ws-a");
+        let b = base.join("ws-b");
+        let _ = std::fs::create_dir_all(&a);
+        let _ = std::fs::create_dir_all(&b);
+        let sid_a1 = workspace_sid(&a);
+        let sid_a2 = workspace_sid(&a);
+        let sid_b = workspace_sid(&b);
+        let legacy = Sid(sid_bytes(
+            9,
+            &[0x4C4F_4144, 0x4F55_5453, 0x414E_4442, 0x4F58_0001],
+        ));
+        assert_eq!(sid_a1, sid_a2);
+        assert_ne!(sid_a1, sid_b);
+        assert_ne!(sid_a1, legacy);
+        assert_ne!(sid_b, legacy);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

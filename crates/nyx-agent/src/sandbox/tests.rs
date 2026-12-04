@@ -702,10 +702,10 @@ fn a_sandboxed_command_writes_only_in_the_workspace_on_windows() {
         plan.writable
     );
     crate::sandbox::windows::grant(&ws).expect("grant on the workspace");
-    if let Err(e) = crate::sandbox::windows::restricted_token() {
+    if let Err(e) = crate::sandbox::windows::restricted_token_for(&ws) {
         panic!(
             "the restricted token: {e} ({})",
-            crate::sandbox::windows::probe_restricting_sids()
+            crate::sandbox::windows::probe_restricting_sids(&ws)
         );
     }
     let acl = |path: &std::path::Path| {
